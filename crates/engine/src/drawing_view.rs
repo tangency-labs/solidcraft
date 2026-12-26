@@ -60,6 +60,7 @@ pub use threads::ThreadLine;
 mod flat;
 
 pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
+pub(crate) use flat::{HOLE_RECORDS, hole_items, holes_fit, holes_left_out};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -377,6 +378,10 @@ pub struct DrawnView {
     /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
     /// other view, or a flat whose bends have no notes.
     pub bend_notes: Option<Arc<FlatNotes>>,
+    /// The perforation fields of a flat pattern view's body; none for any other view. A field that
+    /// isn't cut into the solid (`cut: annotate`) leaves the body as it was, so the view keeps the
+    /// fields themselves: a change to one draws it again.
+    pub perforations: Vec<solidcraft_doc::sheet::SheetPerforation>,
 }
 
 /// What a flat pattern view writes along its bend lines (RFC 0025 §4.6): the text of each bend
@@ -401,23 +406,25 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design, bend_notes: None }
+        DrawnView { view, design, bend_notes: None, perforations: Vec::new() }
     }
 
     /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
-    /// `s`'s design ([`FlatNotes`]).
+    /// `s`'s design ([`FlatNotes`]), and its perforation fields.
     pub fn of(s: &Session, d: &Drawing, view: ResolvedView) -> DrawnView {
         let bend_notes = view.flat.as_ref().and_then(|of| {
             let notes = flat_bend_notes(s, &of.body, s.doc.drawing_units(d));
             (!notes.is_empty()).then(|| Arc::new(FlatNotes { notes, font: d.font.clone(), language: d.language.clone() }))
         });
-        DrawnView { bend_notes, ..DrawnView::new(s, view) }
+        let sheet = |body: &str| s.model.state().surface_sheets.iter().find(|sheet| sheet.body == body).map(|sheet| sheet.perforations.clone());
+        let perforations = view.flat.as_ref().and_then(|of| sheet(&of.body)).unwrap_or_default();
+        DrawnView { bend_notes, perforations, ..DrawnView::new(s, view) }
     }
 
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None, bend_notes: None }
+        DrawnView { view, design: None, bend_notes: None, perforations: Vec::new() }
     }
 }
 
@@ -932,7 +939,12 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
 pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static str> {
     let view = drawn_view(s, drawing, id).ok()?;
     let shown = shown_by(&mut ViewSessions::new(s), &view);
-    let misses = match measured(&shown, &view) {
+    cut_miss_reason(&measured(&shown, &view))
+}
+
+/// Check a staged section without intersecting its bodies again for placement.
+pub(crate) fn cut_miss_reason(measured: &std::result::Result<(Cow<'_, ShownSet>, Extents), Unmeasured>) -> Option<&'static str> {
+    let misses = match measured {
         Err(Unmeasured::CutAway) => true,
         Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
         Err(_) => false,
@@ -1080,6 +1092,15 @@ enum SectionCut {
     Failed(String),
 }
 
+/// A conservative subset of the kernel's half-space shortcut, before constructing its tool.
+/// Tangencies and near misses still need the original history and cut-face classification.
+fn clear_of_plane(body: &ModelBody, plane: &Plane) -> Option<SectionCut> {
+    // For retained bodies the regular section constructor resets placement-dependent mesh
+    // sharing and creates the two-operand history. Reusing the original body instead can
+    // change which tessellation supplies an occurrence, even when the plane misses it.
+    solidcraft_kernel::measure::box_clear_behind_plane(&body.body, plane).ok()?.then_some(SectionCut::Away)
+}
+
 /// Pre-warms the display meshes of unmeshed bodies in parallel so measuring extents across
 /// many-body assemblies does not tessellate serially on one thread. Rigid placements of one
 /// definition share one lazy source mesh, so each definition is warmed once.
@@ -1110,9 +1131,17 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
     sectioned_reusing(set, cut, &[]).map(|(set, _)| set)
 }
 
+// Count whole section passes on the calling thread, including those that find warm body caches.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SECTION_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of
 /// cutting it again; with what each body's cut came to now, for the next.
 fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::result::Result<(ShownSet, Vec<EarlierCut>), Unmeasured> {
+    #[cfg(test)]
+    SECTION_RUNS.set(SECTION_RUNS.get() + 1);
     let offset = cut.line.kind().cuts_by_region();
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
     let mut state = ModelState::clone(&set.state);
@@ -1125,6 +1154,12 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     let cut_one = |body: &ModelBody, planes: &[Plane]| -> SectionCut {
         if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
             return SectionCut::Failed("cancelled".into());
+        }
+        if cut.line.kind() == SectionKind::Full
+            && let [plane] = planes
+            && let Some(outcome) = clear_of_plane(body, plane)
+        {
+            return outcome;
         }
         let section = if offset {
             body.offset_section(&cut.line, &cut.parent)
@@ -1561,6 +1596,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_section_skips_only_boxes_clear_of_the_plane() {
+        let mut s = Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+        let set = shown(&s).unwrap();
+        let body = set.body(&set.bodies[0]).unwrap();
+        let plane = |z| Plane { origin: cad_values::Vec3::new(0.0, 0.0, z), ..Plane::XY };
+        assert!(clear_of_plane(body, &plane(-1.0)).is_none(), "retained bodies need their section history");
+        assert!(matches!(clear_of_plane(body, &plane(11.0)), Some(SectionCut::Away)));
+        for z in [-1e-12, 0.0, 5.0, 10.0, 10.0 + 1e-12] {
+            assert!(clear_of_plane(body, &plane(z)).is_none(), "z = {z}");
+        }
+    }
+
     /// Parallel section cuts, extents measurement and reference growth match sequential per-body
     /// sectioning in exact body order, cut-face map, extents and repeated determinism.
     #[test]
@@ -1592,7 +1641,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(300.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let cut = Cut { parent, line, hatch_thin_faces: false };
         let plane = cut.line.planes(&cut.parent).unwrap().into_iter().next().unwrap();
 
         let par_a = sectioned(&set, &cut).unwrap();
@@ -1656,7 +1705,7 @@ mod tests {
         let set = shown(&s).unwrap();
         let parent = NamedView::Front.basis();
         let line = CuttingLine::new(SectionKind::Full, vec![Vec2::new(-10.0, 10.0), Vec2::new(100.0, 10.0)], ArrowSide::Left).unwrap();
-        let cut = Cut { parent, line };
+        let cut = Cut { parent, line, hatch_thin_faces: false };
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
@@ -1676,7 +1725,11 @@ mod tests {
         s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 20})).unwrap();
         let set = shown(&s).unwrap();
         let points = vec![Vec2::new(-10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(20.0, 30.0)];
-        let cut = Cut { parent: NamedView::Front.basis(), line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap() };
+        let cut = Cut {
+            parent: NamedView::Front.basis(),
+            hatch_thin_faces: false,
+            line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap(),
+        };
         assert_eq!(not_cut_yet_kind(SectionKind::Half), None);
 
         let half = sectioned(&set, &cut).unwrap();

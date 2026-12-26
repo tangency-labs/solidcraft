@@ -134,9 +134,11 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
 /// as one component, as before cadmpeg 0.7.2: 0.7.2 makes each Body a definition of its own,
 /// placed in the document by one occurrence. A definition the document places once that holds
 /// only bodies, and that no look, mesh or layer names, gives its bodies to the document, its
-/// placement put on each; anything else stays as cadmpeg read it.
+/// placement put on each, and a drawing view of it shows its first body; anything else stays as
+/// cadmpeg read it.
 pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     use cadmpeg_ir::appearance::AppearanceTarget;
+    use cadmpeg_ir::pmi::PmiTarget;
     use cadmpeg_ir::tessellation::Meshed;
     if ir.native.namespace("fcstd").is_none() {
         return;
@@ -173,6 +175,7 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
             continue;
         }
         let bodies = d.bodies.clone();
+        let first = bodies.first().cloned();
         // Each body placed where the occurrence put it.
         let mut placed_bodies = Vec::with_capacity(bodies.len());
         for id in &bodies {
@@ -201,6 +204,19 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
         }
         ir.model.occurrences.retain(|x| x.id != occurrence);
         ir.model.product_definitions.retain(|d| d.id != definition);
+        // A drawing view, or a note, of the Body shows its solid instead (#37556): one that still
+        // named what is gone here would make the whole model invalid.
+        let shown = ir.model.drawings.iter_mut().filter_map(|d| d.shows_mut()).flatten();
+        for target in shown.chain(ir.model.pmi.iter_mut().flat_map(|a| &mut a.targets)) {
+            let gone = match &target.entity {
+                PmiTarget::Occurrence { occurrence: x } => *x == occurrence,
+                PmiTarget::Product { product: x } => *x == definition,
+                _ => false,
+            };
+            if gone && let Some(body) = &first {
+                target.entity = PmiTarget::Body { body: body.clone() };
+            }
+        }
         for f in &mut ir.design.features {
             // The document's own features name no component.
             if f.component.as_ref() == Some(&definition) {
@@ -208,6 +224,11 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
             }
         }
     }
+}
+
+/// What an import of file `name` says when the file holds drawings: they do not come in.
+pub(crate) fn drawings_note(name: &str, ir: &CadIr) -> Option<String> {
+    (!ir.model.drawings.is_empty()).then(|| format!("{name}: the file's drawings are not imported, only its parts"))
 }
 
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
@@ -226,6 +247,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
         ctx.finish_session().map_err(|e| e.to_string())?;
         Ok(validation)
     };
+    relink_unread_entries(ir);
     let left_out = drop_loose_shells(ir);
     if !left_out.is_empty() {
         let shells: std::collections::HashSet<&str> = ir.geometry.shells.iter().map(|s| s.id.as_str()).collect();
@@ -240,6 +262,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
+    warnings.extend(drawings_note(name, ir));
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {
@@ -252,6 +275,27 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
         return Err(format!("{name}: the {format} model is invalid ({} errors: {})", validation.error_count(), errors.join("; ")));
     }
     Ok(())
+}
+
+/// Link each archive entry of a FreeCAD file that could not be read to the document. cadmpeg 0.7.12
+/// links such an entry to its span of the archive, which it lists at `DecodeDepth::Design` only, so
+/// at `DecodeDepth::Geometry` the check would refuse the whole file for a damaged preview picture.
+/// What could not be read stays among the decode's warnings.
+fn relink_unread_entries(ir: &mut CadIr) {
+    let Some(arenas) = ir.native.namespace("fcstd").map(|n| n.arenas()) else { return };
+    let Some(document) = arenas.get("document").and_then(|d| d.first()).map(|d| d.id().to_string()) else { return };
+    let spans: std::collections::HashSet<&str> = arenas.get("physical_ledger").into_iter().flatten().map(|s| s.id()).collect();
+    let unlinked = |links: serde_json::Value| {
+        links.as_array().into_iter().flatten().filter_map(|l| l.as_str()).any(|l| l.starts_with("fcstd:native:archive-span#") && !spans.contains(l))
+    };
+    let unread: Vec<String> =
+        arenas.get("unknowns").into_iter().flatten().filter(|r| r.field("links").is_some_and(unlinked)).map(|r| r.id().to_string()).collect();
+    for id in unread {
+        if let Ok(document) = cadmpeg_ir::ids::Identity::new(document.clone()) {
+            // An entry that cannot be linked is left for the check to name.
+            let _ = cadmpeg_ir::unknown::part::link_committed(ir, "fcstd", &id, document);
+        }
+    }
 }
 
 /// cadmpeg's loss for an edge of a wire shell that a face's boundary owns as well.

@@ -70,7 +70,7 @@ const CURVE_TOLERANCE: f64 = 0.02;
 const MAX_CURVE_SEGMENTS: usize = 4_096;
 /// Copper foil thickness (1 oz) in millimetres.
 const COPPER_THICKNESS: f64 = 0.035;
-/// The copper plated on the wall of a via's hole (mm), for its barrel. KiCad's board file states
+/// The copper plated on the wall of a via's or a pad's hole (mm), for its barrel. KiCad's board file states
 /// no plating thickness (its stackup has none), so this is the usual 25 µm of a finished board.
 const PLATING_THICKNESS: f64 = 0.025;
 /// How far (mm) the flat copper overlay floats above (or below) the board's own surface: far
@@ -235,6 +235,8 @@ pub struct KicadOptions {
     pub component_bodies: KicadComponentBodies,
     /// Board thickness override in millimetres (`None`: the board's own).
     pub thickness: Option<f64>,
+    /// Use complete stackup dielectric dimensions instead of general thickness.
+    pub stackup_exact: bool,
     /// Load the referenced 3D models (STEP and VRML).
     pub components: bool,
     /// The front and back copper: left out, an overlay, or modelled with thickness.
@@ -256,6 +258,7 @@ impl Default for KicadOptions {
         KicadOptions {
             component_bodies: KicadComponentBodies::default(),
             thickness: None,
+            stackup_exact: false,
             components: true,
             copper: KicadCopper::Overlay,
             solder_mask: KicadSolderMask::None,
@@ -317,6 +320,11 @@ pub struct KicadBoard {
     /// The copper layers whose foil thickness (mm) the board's stackup gives, by layer name
     /// (`F.Cu`, `In1.Cu`, …, `B.Cu`). A copper layer it does not give is 0.035 mm (1 oz).
     pub copper_thicknesses: Vec<(String, f64)>,
+    /// The copper layers whose stackup row gives a thickness that cannot be used (unreadable, or
+    /// outside 0.001 to 1 mm), so they keep the default: modelled copper says so in a warning.
+    pub unread_copper_thicknesses: Vec<String>,
+    /// Absolute inner foil bottom and top faces for an exact stackup.
+    pub inner_bottoms: Vec<(u32, (f64, f64))>,
     /// The board's surface finish, as its stackup names it (`copper_finish`, such as `ENIG`).
     pub copper_finish: Option<String>,
     pub color: [f32; 3],
@@ -421,6 +429,8 @@ pub struct KicadPad {
     /// `(drill … (offset dx dy))`. The hole stays at `at`.
     pub offset: [f64; 2],
     pub roundrect_ratio: f64,
+    /// A trapezoid pad's `(rect_delta dx dy)`: how much each pair of opposite sides is skewed.
+    pub rect_delta: [f64; 2],
     /// Pad margin, inherited from its footprint when absent; explicit zero is retained.
     pub solder_mask_margin: Option<f64>,
 }
@@ -610,7 +620,8 @@ pub fn parse_kicad_board(bytes: &[u8], file: &str) -> Result<KicadBoard> {
     parse_kicad_board_with(bytes, file, KicadOptions::default())
 }
 
-/// Parse a KiCad PCB board with the importer's options (only the colour affects parsing).
+/// Parse a KiCad PCB board with the importer's options (the colour, the opt-in stackup dimensions, and
+/// whether a thickness is given to replace the board's, affect parsing).
 pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -> Result<KicadBoard> {
     if bytes.len() > MAX_KICAD_BYTES {
         return Err(IoError::Invalid(format!("KiCad PCB file too large (limit {} MB)", MAX_KICAD_BYTES >> 20)));
@@ -629,12 +640,19 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     let general = field(&root, "general");
     // Vias are tented on both sides unless the board says otherwise (KiCad's default).
     let tented = field(&root, "setup").map_or([true, true], |setup| tenting(setup, [true, true]));
-    let thickness = general
-        .and_then(|g| field(g, "thickness"))
-        .and_then(|e| numbers(e, 1).ok())
-        .and_then(|n| n.first().copied())
-        .filter(|v| (BOARD_THICKNESS_MIN_MM..=BOARD_THICKNESS_MAX_MM).contains(v))
-        .unwrap_or(1.6);
+    let stated_thickness = general.and_then(|g| field(g, "thickness"));
+    let read_thickness = stated_thickness.and_then(|e| numbers(e, 1).ok()).and_then(|n| n.first().copied());
+    let thickness = read_thickness.filter(|v| (BOARD_THICKNESS_MIN_MM..=BOARD_THICKNESS_MAX_MM).contains(v)).unwrap_or(1.6);
+    // A thickness the board states but the import does not believe is replaced by 1.6 mm, and says
+    // so; a caller who gives a thickness replaces it anyway, so there is nothing to say then.
+    let mut thickness_note = match (stated_thickness, read_thickness, options.thickness) {
+        (_, _, Some(_)) => None,
+        (Some(_), Some(v), None) if thickness != v => {
+            Some(format!("the board's thickness {v} mm is outside {BOARD_THICKNESS_MIN_MM} to {BOARD_THICKNESS_MAX_MM} mm, so 1.6 mm is used"))
+        }
+        (Some(_), None, None) => Some("the board's thickness could not be read, so 1.6 mm is used".to_string()),
+        _ => None,
+    };
 
     let color = options.color.map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]).unwrap_or(DEFAULT_BOARD_COLOR);
     let mut board = KicadBoard {
@@ -662,6 +680,8 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         }),
         mask_min_width: field(&root, "setup").and_then(|e| scalar(e, "solder_mask_min_width")).is_some_and(|v| v != 0.0),
         copper_thicknesses: Vec::new(),
+        unread_copper_thicknesses: Vec::new(),
+        inner_bottoms: Vec::new(),
         copper_finish: None,
         color,
         warnings: Vec::new(),
@@ -837,9 +857,22 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     if let Some(warning) = unmodelled.warning() {
         board.warnings.push(warning);
     }
+    board.warnings.extend(approximated_pad_warnings(&board));
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
-    (board.copper_thicknesses, board.copper_finish) = stackup_copper(&root);
+    (board.copper_thicknesses, board.unread_copper_thicknesses, board.copper_finish) = stackup_copper(&root);
+    if options.stackup_exact {
+        match exact_stackup(&root, &board) {
+            Ok((span, bottoms)) => {
+                board.thickness = options.thickness.unwrap_or(span);
+                board.inner_bottoms = bottoms;
+                // The stackup gives the thickness, so the 1.6 mm is not used.
+                thickness_note = None;
+            }
+            Err(reason) => board.warnings.push(format!("KiCad exact stackup ignored: {reason}")),
+        }
+    }
+    board.warnings.extend(thickness_note);
     expand_text_variables(&mut board, &root);
     Ok(board)
 }
@@ -912,6 +945,60 @@ fn stackup_depths(root: &Expr<'_>, inner: &std::collections::BTreeSet<u32>) -> O
     Some(depths)
 }
 
+type StackupBands = Vec<(u32, (f64, f64))>;
+
+/// Read bounded stackup dimensions; no partial result changes the legacy placement.
+fn exact_stackup(root: &Expr<'_>, board: &KicadBoard) -> std::result::Result<(f64, StackupBands), &'static str> {
+    let stackup = field(root, "setup").and_then(|e| field(e, "stackup")).ok_or("no setup stackup")?;
+    let rows: Vec<_> = children(stackup).iter().filter(|e| head(e) == Some("layer")).collect();
+    if rows.iter().any(|row| field(row, "addsublayer").is_some() || children(row).iter().any(|e| atom(e) == Some("addsublayer"))) {
+        return Err("sublayers are unsupported");
+    }
+    let name = |row: &Expr<'_>| children(row).get(1).and_then(atom).map(str::to_string);
+    let front = rows.iter().position(|r| name(r).as_deref() == Some("F.Cu")).ok_or("missing F.Cu")?;
+    let back = rows.iter().position(|r| name(r).as_deref() == Some("B.Cu")).ok_or("missing B.Cu")?;
+    let between = rows.get(front + 1..back).ok_or("invalid copper order")?;
+    let mut dimensions = Vec::new();
+    let mut ids = Vec::new();
+    for row in between.iter().rev() {
+        let name = name(row).ok_or("unnamed layer")?;
+        let t = field(row, "thickness").ok_or("layer missing thickness")?;
+        let values = numbers_but(t, 1, "locked").map_err(|_| "unreadable layer thickness")?;
+        let [t] = values.as_slice() else {
+            return Err("unreadable layer thickness");
+        };
+        let t = *t;
+        let copper = copper_layer(&name);
+        if !t.is_finite() || t < 0.0 || t > BOARD_THICKNESS_MAX_MM || (copper.is_some() && !COPPER_THICKNESS_RANGE.contains(&t)) {
+            return Err("layer thickness out of range");
+        }
+        if let Some(CopperLayer::Inner(n)) = copper {
+            if ids.contains(&Some(n)) {
+                return Err("duplicate inner copper");
+            }
+            ids.push(Some(n));
+        } else if copper.is_some() || !name.starts_with("dielectric") {
+            return Err("unsupported layer between outer copper");
+        } else {
+            ids.push(None);
+        }
+        dimensions.push(t);
+    }
+    let bands = cad_geom::vec_geom::stacked_bands(&dimensions, BOARD_THICKNESS_MAX_MM).ok_or("stackup sum out of range")?;
+    let span = bands.last().map_or(0.0, |band| band.1);
+    let bottoms: Vec<_> = ids.into_iter().zip(bands).filter_map(|(id, band)| id.map(|id| (id, band))).collect();
+    if span <= 0.0 {
+        return Err("stackup sum is zero");
+    }
+    if span < BOARD_THICKNESS_MIN_MM {
+        return Err("stackup sum out of range");
+    }
+    if board.inner_layers.iter().any(|(n, _)| !bottoms.iter().any(|(id, _)| id == n)) {
+        return Err("missing inner copper");
+    }
+    Ok((span, bottoms))
+}
+
 /// The thinnest and thickest copper foil the import believes (mm): KiCad's stackup offers foils of
 /// a few micrometres to a few ounces; a value outside this is not read and the layer keeps 1 oz.
 const COPPER_THICKNESS_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
@@ -919,23 +1006,33 @@ const COPPER_THICKNESS_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
 /// The copper layers' thicknesses and the surface finish the board's stackup gives (see
 /// [`KicadBoard::copper_thicknesses`] and [`KicadBoard::copper_finish`]). A copper row whose
 /// thickness is missing, unreadable or out of range is left out, so its layer keeps the default.
-fn stackup_copper(root: &Expr<'_>) -> (Vec<(String, f64)>, Option<String>) {
-    let Some(stackup) = field(root, "setup").and_then(|setup| field(setup, "stackup")) else { return (Vec::new(), None) };
+fn stackup_copper(root: &Expr<'_>) -> (Vec<(String, f64)>, Vec<String>, Option<String>) {
+    let Some(stackup) = field(root, "setup").and_then(|setup| field(setup, "stackup")) else { return (Vec::new(), Vec::new(), None) };
     // By the layer each row names (`In1.Cu` and `In01.Cu` are one layer), so the table holds at
     // most one row per copper layer; the first usable row for a layer wins.
     let mut copper: BTreeMap<CopperLayer, (String, f64)> = BTreeMap::new();
+    // A layer whose only rows give a thickness that cannot be used; a row the file leaves without
+    // one is the default and not reported.
+    let mut unread: BTreeMap<CopperLayer, String> = BTreeMap::new();
     for layer in children(stackup).iter().filter(|e| head(e) == Some("layer")) {
         let Some((name, id)) = children(layer).get(1).and_then(atom).and_then(|name| Some((name, copper_layer(name)?))) else { continue };
         if copper.contains_key(&id) {
             continue;
         }
-        let thickness = field(layer, "thickness").and_then(|e| numbers_but(e, 1, "locked").ok()).and_then(|n| n.first().copied());
-        if let Some(thickness) = thickness.filter(|t| COPPER_THICKNESS_RANGE.contains(t)) {
-            copper.insert(id, (name.to_string(), thickness));
+        let Some(given) = field(layer, "thickness") else { continue };
+        let thickness = numbers_but(given, 1, "locked").ok().and_then(|n| n.first().copied());
+        match thickness.filter(|t| COPPER_THICKNESS_RANGE.contains(t)) {
+            Some(thickness) => {
+                unread.remove(&id);
+                copper.insert(id, (name.to_string(), thickness));
+            }
+            None => {
+                unread.entry(id).or_insert_with(|| name.to_string());
+            }
         }
     }
     let finish = field(stackup, "copper_finish").and_then(|e| children(e).get(1)).and_then(atom).map(str::to_string);
-    (copper.into_values().collect(), finish)
+    (copper.into_values().collect(), unread.into_values().collect(), finish)
 }
 
 /// The foil thickness (mm) of one copper layer of `board`: its stackup's, else 1 oz.
@@ -2015,17 +2112,18 @@ fn near2(a: [f64; 2], b: [f64; 2]) -> bool {
 /// Make a mesh body for the board: its largest (or several) closed outlines, with board cutouts
 /// and drilled holes removed. `thickness` is in millimetres.
 pub fn kicad_board_mesh(board: &KicadBoard, thickness: f64) -> Result<crate::MeshObject> {
-    kicad_board_mesh_noted(board, thickness, &mut Vec::new())
+    kicad_board_mesh_noted(board, thickness, &mut Vec::new()).map(|(mesh, _)| mesh)
 }
 
 /// [`kicad_board_mesh`], also saying in `notes` which drills could not be cut as a notch (kept as
-/// holes) and whether the drilled holes were lost altogether.
-fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<String>) -> Result<crate::MeshObject> {
+/// holes); returned with whether the drilled holes were lost altogether, which `notes` says too.
+fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<String>) -> Result<(crate::MeshObject, bool)> {
     if !thickness.is_finite() || thickness <= 0.0 || thickness > 1000.0 {
         return Err(IoError::Invalid("KiCad board thickness must be finite and between 0 and 1000 mm".into()));
     }
     let loops = outline_loops(board)?;
     let mut cut_notes = Vec::new();
+    let mut holes_lost = false;
     let regions = regions_from_loops_noted(loops.clone(), Some(&board.drills), &mut cut_notes);
     let parts = match extrude_regions(&regions, 0.0, thickness) {
         Ok(parts) => {
@@ -2034,7 +2132,8 @@ fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<St
         }
         Err(_) => {
             // A drill that touches a cutout can defeat the profile: keep the board and lose the holes.
-            if !board.drills.is_empty() {
+            holes_lost = !board.drills.is_empty();
+            if holes_lost {
                 notes.push("the board's drilled holes could not be cut: the board is built without them".into());
             }
             extrude_regions(&regions_from_loops(loops, None), 0.0, thickness)?
@@ -2045,13 +2144,14 @@ fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<St
     for part in &parts {
         mesh.append(part, 0);
     }
-    Ok(crate::MeshObject {
+    let mesh = crate::MeshObject {
         name: board.name.clone(),
         positions: mesh.positions,
         triangles: mesh.triangles,
         color: Some(board.color),
         ..Default::default()
-    })
+    };
+    Ok((mesh, holes_lost))
 }
 
 /// The board substrate as exact solids, its outline with cutouts and drilled holes extruded to
@@ -2157,13 +2257,16 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     let mut meshes = Vec::new();
     let mut plan = crate::MeshPlan::default();
     let mut board_step = None;
+    // Was the board built without its drilled holes? No barrel lines a hole that is not there.
+    let holes_lost;
     let mut component_steps = BTreeMap::new();
     let mut solid_files = HashMap::new();
     let mut fallback_warned = HashSet::new();
     if options.representation == KicadRepresentation::Brep {
         match board_solid(&board, thickness, options.copper != KicadCopper::None) {
-            Ok((step, holes_lost, notes)) => {
+            Ok((step, lost, notes)) => {
                 warnings.extend(notes);
+                holes_lost = lost;
                 if holes_lost {
                     warnings.push("the board's drilled holes could not be cut: the board is built without them".into());
                 }
@@ -2173,13 +2276,15 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 // A profile the kernel cannot build (or a drill touching a cutout) must not lose
                 // the board: it comes in as the mesh it used to be.
                 warnings.push(format!("the board is a mesh: {error}"));
-                let board_mesh = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+                let (board_mesh, lost) = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+                holes_lost = lost;
                 meshes.push(mesh_data(board_mesh.name, board_mesh.positions, board_mesh.triangles, board_mesh.color));
                 plan.bodies.push(None);
             }
         }
     } else {
-        let board_mesh = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+        let (board_mesh, lost) = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+        holes_lost = lost;
         meshes.push(mesh_data(board_mesh.name, board_mesh.positions, board_mesh.triangles, board_mesh.color));
         plan.bodies.push(None);
     }
@@ -2354,7 +2459,7 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     }
     report_import(3);
     if options.copper != KicadCopper::None {
-        for (plate, name, color) in copper_meshes(&board, thickness, options.copper, &mut warnings) {
+        for (plate, name, color) in copper_meshes(&board, thickness, options.copper, !holes_lost, MAX_COPPER_ITEMS, &mut warnings) {
             for (index, (positions, triangles)) in plate.into_meshes().into_iter().enumerate() {
                 // A layer whose copper touches itself only at points is several pieces; the first
                 // keeps the layer's name.
@@ -3020,10 +3125,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                 }
                 #[cfg(test)]
                 REGION_TESTS.with(|c| c.set(c.get() + 1));
-                // A centre exactly on the outline counts as on the board: `contains` answers for
-                // one side of an edge only, which dropped the drills on the other two edges.
-                let on_board = region.outer.contains(center) || distance_to_loop(&region.outer, center).is_some_and(|d| d < 1e-6);
-                if on_board && !region.holes.iter().any(|h| h.contains(center)) {
+                if region_takes_drill(region, center) {
                     let area = *areas[i].get_or_insert_with(|| region.outer.signed_area().abs());
                     if best.is_none_or(|(_, best_area)| area < best_area) {
                         best = Some((i, area));
@@ -3060,6 +3162,14 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
         }
     }
     regions.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Is a drill centred at `center` cut from this region? A centre exactly on the outline counts as
+/// on the board: `contains` answers for one side of an edge only, which dropped the drills on the
+/// other two edges. A drill centred off the board or in a cutout is not cut.
+fn region_takes_drill(region: &Region2, center: Vec2) -> bool {
+    let on_board = region.outer.contains(center) || distance_to_loop(&region.outer, center).is_some_and(|d| d < 1e-6);
+    on_board && !region.holes.iter().any(|h| h.contains(center))
 }
 
 /// A box around everything `contains` and `distance_to_loop` can answer for within 1e-6 of the
@@ -4327,7 +4437,18 @@ fn trim_around_drills(points: &[[f64; 2]], width: f64, bare: &[Vec<[f64; 2]>], c
 /// Copper plates: the front and back (tracks, vias, pads and zones), modelled with their thickness
 /// or as a thin film overlaid on the board's surfaces, and, when modelled, one plate for each
 /// inner layer at its own depth inside the board.
-fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings: &mut Vec<String>) -> Vec<(Plate, String, [f32; 3])> {
+///
+/// `drilled` is whether the board has its drilled holes: one that had to be built without them is
+/// solid there, so no barrel is made. At most `limit` items are built; the pads' barrels come
+/// last, so they never take the place of the copper on the board's layers.
+fn copper_meshes(
+    board: &KicadBoard,
+    thickness: f64,
+    mode: KicadCopper,
+    drilled: bool,
+    limit: usize,
+    warnings: &mut Vec<String>,
+) -> Vec<(Plate, String, [f32; 3])> {
     let surface = mode == KicadCopper::Overlay;
     let mut front = Plate { surface: surface.then_some(true), ..Default::default() };
     let mut back = Plate { surface: surface.then_some(false), ..Default::default() };
@@ -4345,6 +4466,11 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
     // Where an inner layer's foil sits: centred at its depth, kept inside the board.
     let inner_heights = |n: u32| -> (f64, f64) {
+        if let Some((_, (z0, z1))) = board.inner_bottoms.iter().find(|(id, _)| *id == n) {
+            // A typed thickness can end the board below this foil: it moves down to stay inside.
+            let above = (z1 - thickness).max(0.0);
+            return (z0 - above, z1 - above);
+        }
         let half = foil_thickness(board, CopperLayer::Inner(n)) / 2.0;
         let centre = thickness * (1.0 - inner_depth.get(&n).copied().unwrap_or(0.5));
         let centre = centre.min(thickness - half).max(half);
@@ -4362,6 +4488,9 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     // The barrels of the vias through the board, apart from the faces' copper: a barrel meets its
     // rings only along a circle, which one body cannot do and stay manifold.
     let mut barrels = Plate::default();
+    // The barrels of the plated pad holes, a body of their own for the same reason, and because
+    // no mask covers them: they take the pads' finish, where the vias' keep the foil's colour.
+    let mut pad_barrels = Plate::default();
     let inner_skipped = std::cell::Cell::new(false);
     let heights = |layer: CopperLayer| -> (f64, f64) {
         match layer {
@@ -4392,7 +4521,7 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let mut items = 0usize;
     let mut too_many = false;
     let mut add = |plate: &mut Plate, f: &dyn Fn(&mut Plate)| {
-        if items >= MAX_COPPER_ITEMS {
+        if items >= limit {
             too_many = true;
             return;
         }
@@ -4449,7 +4578,7 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         let hole = if via_drill(via).is_some() { via.drill * 0.5 } else { 0.0 };
         let [on_front, on_back] = via.faces();
         // Modelled copper through a hole also lines it, from one face of the board to the other.
-        if mode == KicadCopper::Mesh && hole > 0.0 {
+        if mode == KicadCopper::Mesh && drilled && hole > 0.0 {
             add(&mut barrels, &|p| p.add_ring(center, hole, hole - PLATING_THICKNESS, 0.0, thickness));
         }
         if on_front {
@@ -4489,6 +4618,8 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             }
         }
     }
+    // The board and its drills, for the pads and barrels cut along its edge.
+    let cutter = BoardCutter::new(board);
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
         for pad in &footprint.pads {
@@ -4499,25 +4630,55 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             if !on_front && !on_back && on_inner.is_empty() {
                 continue;
             }
+            // A pad whose hole reaches the board's edge or a cutout (a castellated pad) is cut
+            // where the board is: the router that cuts the half-hole cuts its copper too.
+            let castellated = pad_drill(&transform, pad).is_some_and(|drill| reaches_an_outline(&board.outlines, &drill));
             let loops = pad_loops(pad);
             for loop_ in loops {
                 let points: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
-                let holes = clean_loop(&points).map(|outer| pad_holes(&outer, &points, &board.drills)).unwrap_or_default();
-                if on_front {
-                    let exposed = mask_open(pad, "F.Mask");
-                    let plate = if exposed { &mut front_pads } else { &mut front };
-                    let (z0, z1) = if exposed { (top, bottom + PAD_PROUD) } else { (top, bottom) };
-                    add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
-                }
-                if on_back {
-                    let exposed = mask_open(pad, "B.Mask");
-                    let plate = if exposed { &mut back_pads } else { &mut back };
-                    let (z0, z1) = if exposed { (under - PAD_PROUD, under_top) } else { (under, under_top) };
-                    add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
-                }
-                for n in &on_inner {
-                    let (z0, z1) = heights(CopperLayer::Inner(*n));
-                    add(inner.entry(*n).or_default(), &|p| p.add_pad(&points, &holes, z0, z1));
+                // Its arcs stay arcs for the cut: a round pad is a few segments, not 128.
+                let on_board = if castellated {
+                    mask_pad_loop(pad, &transform).or_else(|| clean_loop(&points)).and_then(|outer| cutter.pad(outer))
+                } else {
+                    None
+                };
+                let Some(pieces) = on_board else {
+                    let holes = clean_loop(&points).map(|outer| pad_holes(&outer, &points, &board.drills)).unwrap_or_default();
+                    if on_front {
+                        let exposed = mask_open(pad, "F.Mask");
+                        let plate = if exposed { &mut front_pads } else { &mut front };
+                        let (z0, z1) = if exposed { (top, bottom + PAD_PROUD) } else { (top, bottom) };
+                        add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
+                    }
+                    if on_back {
+                        let exposed = mask_open(pad, "B.Mask");
+                        let plate = if exposed { &mut back_pads } else { &mut back };
+                        let (z0, z1) = if exposed { (under - PAD_PROUD, under_top) } else { (under, under_top) };
+                        add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
+                    }
+                    for n in &on_inner {
+                        let (z0, z1) = heights(CopperLayer::Inner(*n));
+                        add(inner.entry(*n).or_default(), &|p| p.add_pad(&points, &holes, z0, z1));
+                    }
+                    continue;
+                };
+                for piece in &pieces {
+                    if on_front {
+                        let exposed = mask_open(pad, "F.Mask");
+                        let plate = if exposed { &mut front_pads } else { &mut front };
+                        let (z0, z1) = if exposed { (top, bottom + PAD_PROUD) } else { (top, bottom) };
+                        add(plate, &|p| p.add_region(piece, z0, z1));
+                    }
+                    if on_back {
+                        let exposed = mask_open(pad, "B.Mask");
+                        let plate = if exposed { &mut back_pads } else { &mut back };
+                        let (z0, z1) = if exposed { (under - PAD_PROUD, under_top) } else { (under, under_top) };
+                        add(plate, &|p| p.add_region(piece, z0, z1));
+                    }
+                    for n in &on_inner {
+                        let (z0, z1) = heights(CopperLayer::Inner(*n));
+                        add(inner.entry(*n).or_default(), &|p| p.add_region(piece, z0, z1));
+                    }
                 }
             }
         }
@@ -4565,6 +4726,29 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             }
         }
     }
+    // Modelled copper also lines every plated pad hole that is drilled, as it does a via's: a hole
+    // the import leaves out has no drill by now (see `keep_holes`), and an unplated one has no
+    // copper on its wall. A hole that reaches the board's edge or a cutout (a castellated pad) is
+    // open on one side: its barrel is the part of the tube on the board, the half-barrel that
+    // lines the notch.
+    if mode == KicadCopper::Mesh && drilled {
+        for footprint in &board.footprints {
+            let transform = footprint_world(footprint);
+            for drill in footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)).filter(|drill| drill.plated) {
+                match cutter.barrel(&drill, reaches_an_outline(&board.outlines, &drill)) {
+                    Some(pieces) => {
+                        for piece in &pieces {
+                            add(&mut pad_barrels, &|p| p.add_region(piece, 0.0, thickness));
+                        }
+                    }
+                    None => warnings.push(format!(
+                        "the barrel of the plated hole at ({:.3}, {:.3}) mm could not be cut to the board: it is left out",
+                        drill.center[0], -drill.center[1]
+                    )),
+                }
+            }
+        }
+    }
     if text_failed {
         warnings.push("some copper text could not be built".into());
     }
@@ -4589,14 +4773,23 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     if !barrels.is_empty() {
         out.push((barrels, "Copper vias".to_string(), COPPER_COLOR));
     }
+    if !pad_barrels.is_empty() {
+        out.push((pad_barrels, "Copper pad barrels".to_string(), finish_color(board.copper_finish.as_deref())));
+    }
     for (n, plate) in inner {
         if !plate.is_empty() {
             out.push((plate, format!("Copper In{n}.Cu"), COPPER_COLOR));
         }
     }
+    if mode == KicadCopper::Mesh && !board.unread_copper_thicknesses.is_empty() {
+        warnings.push(format!(
+            "the stackup gives {} a copper thickness that cannot be used, so it is 0.035 mm",
+            board.unread_copper_thicknesses.join(", ")
+        ));
+    }
     if inner_skipped.get() {
         warnings.push(if thin {
-            "the inner copper layers are left out: the board is thinner than the copper".into()
+            "the inner copper layers are left out: they do not fit in the board's thickness, one beside the next".into()
         } else {
             "the inner copper layers are left out: they come in only with copper modelled".into()
         });
@@ -4895,8 +5088,9 @@ fn silkscreen_meshes(board: &KicadBoard, thickness: f64, mask: bool, warnings: &
     out
 }
 
-/// Mask outlines retain circular arcs through placement, margins and booleans. Copper keeps
-/// its existing outline path; the plate samples mask curves only when making the final mesh.
+/// Mask outlines, and the outlines of pads cut along the board's edge, retain circular arcs
+/// through placement, margins and booleans. Other copper keeps its existing outline path; the
+/// plate samples these curves only when making the final mesh.
 fn mask_pad_loop(pad: &KicadPad, transform: &Mat) -> Option<Loop2> {
     use cad_geom::profile::ArcMap;
     use cad_geom::rigid::Rigid2;
@@ -4974,6 +5168,139 @@ fn via_region(center: [f64; 2], radius: f64, hole: f64) -> Option<Region2> {
     let outer = Loop2::circle(center, radius);
     let holes = if hole.is_finite() && hole > 1e-9 && hole < radius { vec![Loop2::circle(center, hole).reversed()] } else { Vec::new() };
     Some(Region2 { outer, holes })
+}
+
+/// A drill's outline in the board frame, `inset` in from its wall: a circle, or a stadium for a
+/// slot. None for a drill that cannot be read, or that has nothing left inside the inset.
+fn drill_region(drill: &KicadDrill, inset: f64) -> Option<Region2> {
+    let size = drill.size.map(|side| side.abs() - 2.0 * inset);
+    let readable = drill.center.iter().chain(&size).all(|value| value.is_finite()) && drill.angle.is_finite();
+    if !readable || size[0].min(size[1]) <= 1e-6 || size[0].max(size[1]) > MAX_NUMBER {
+        return None;
+    }
+    let center = Vec2::new(drill.center[0], drill.center[1]);
+    let outer = if (size[0] - size[1]).abs() <= 1e-6 {
+        Loop2::circle_from(center, size[0] * 0.5, 0.0)
+    } else {
+        slot_loop(center, size[0], size[1], drill.angle)
+    };
+    Some(Region2 { outer, holes: Vec::new() })
+}
+
+/// A box, its lower and upper corners.
+type Box2 = (Vec2, Vec2);
+
+fn boxes_meet(a: Box2, b: Box2) -> bool {
+    a.0.x <= b.1.x && b.0.x <= a.1.x && a.0.y <= b.1.y && b.0.y <= a.1.y
+}
+
+/// The board as copper is cut to it: its regions with their cutouts, without the drills, and the
+/// drills by themselves, each with a box so that a cut only sees what is near it. The cuts are the
+/// kernel's exact planar booleans.
+struct BoardCutter {
+    /// A region, its outline's box and its cutouts' (None: a box that cannot be told, always near).
+    regions: Vec<(Region2, Option<Box2>, Vec<Option<Box2>>)>,
+    /// The drills in order of X, and the longest reach of any from its centre.
+    drills: Vec<KicadDrill>,
+    reach: f64,
+}
+
+impl BoardCutter {
+    fn new(board: &KicadBoard) -> Self {
+        let regions = outline_loops(board).map(|loops| regions_from_loops(loops, None)).unwrap_or_default();
+        Self::from_regions(regions, &board.drills)
+    }
+
+    fn from_regions(regions: Vec<Region2>, drills: &[KicadDrill]) -> Self {
+        let regions = regions
+            .into_iter()
+            .map(|region| {
+                let holes = region.holes.iter().map(loop_frame).collect();
+                (region.clone(), loop_frame(&region.outer), holes)
+            })
+            .collect();
+        let mut drills: Vec<KicadDrill> = drills.iter().filter(|drill| drill_region(drill, 0.0).is_some()).cloned().collect();
+        drills.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
+        let reach = drills.iter().map(|drill| drill.size[0].abs().max(drill.size[1].abs()) * 0.5).fold(0.0, f64::max);
+        Self { regions, drills, reach }
+    }
+
+    /// The drills whose own box meets `near`.
+    fn drills_near(&self, near: Box2) -> impl Iterator<Item = &KicadDrill> {
+        let from = self.drills.partition_point(|drill| drill.center[0] < near.0.x - self.reach);
+        let last = near.1.x + self.reach;
+        self.drills.iter().skip(from).take_while(move |drill| drill.center[0] <= last).filter(move |drill| boxes_meet(near, drill_box(drill)))
+    }
+
+    /// The part of `shape`, which lies in the box `near`, on the board. None when the cut fails.
+    fn on_board(&self, shape: &[Region2], near: Box2) -> Option<Vec<Region2>> {
+        let meets = |frame: &Option<Box2>| frame.is_none_or(|frame| boxes_meet(near, frame));
+        let mut out = Vec::new();
+        for (region, frame, holes) in &self.regions {
+            if shape.is_empty() || !meets(frame) {
+                continue;
+            }
+            let holes = region.holes.iter().zip(holes).filter(|(_, frame)| meets(frame)).map(|(hole, _)| hole.clone()).collect();
+            let region = Region2 { outer: region.outer.clone(), holes };
+            out.extend(planar_cut(shape, &[region], solidcraft_kernel::BoolOp::Intersect)?);
+        }
+        Some(out)
+    }
+
+    /// The copper of a pad on the board: its outline without the drills it covers, inside the
+    /// board's edge and outside its cutouts. None when a cut fails, so the caller keeps the whole
+    /// pad.
+    fn pad(&self, outer: Loop2) -> Option<Vec<Region2>> {
+        let outer = outer.ccw();
+        let near = loop_frame(&outer)?;
+        let mut copper = vec![Region2 { outer, holes: Vec::new() }];
+        for drill in self.drills_near(near) {
+            copper = planar_cut(&copper, &[drill_region(drill, 0.0)?], solidcraft_kernel::BoolOp::Cut)?;
+        }
+        self.on_board(&copper, near)
+    }
+
+    /// The barrel of a plated hole: the drill's outline around the opening its plating leaves, one
+    /// wall in on every side. Where other holes run into it, their openings are open there too.
+    /// At the board's `edge` or a cutout's (a castellated pad) it is the part of the tube on the
+    /// board, which lines the notch the hole leaves. Empty for a drill that is not cut from the
+    /// board (see [`region_takes_drill`]), that cannot be read, or that its plating would fill;
+    /// None when a cut fails.
+    fn barrel(&self, drill: &KicadDrill, edge: bool) -> Option<Vec<Region2>> {
+        let center = Vec2::new(drill.center[0], drill.center[1]);
+        let (Some(outer), Some(opening)) = (drill_region(drill, 0.0), drill_region(drill, PLATING_THICKNESS)) else { return Some(Vec::new()) };
+        if !self.regions.iter().any(|(region, _, _)| region_takes_drill(region, center)) {
+            return Some(Vec::new());
+        }
+        let near = drill_box(drill);
+        let mut tube = vec![Region2 { outer: outer.outer, holes: vec![opening.outer.reversed()] }];
+        for other in self.drills_near(near) {
+            // The drill itself, or another pad's just like it.
+            if other.center == drill.center && other.size == drill.size && other.angle == drill.angle && other.plated {
+                continue;
+            }
+            let inset = if other.plated { PLATING_THICKNESS } else { 0.0 };
+            let Some(open) = drill_region(other, inset) else { continue };
+            tube = planar_cut(&tube, &[open], solidcraft_kernel::BoolOp::Cut)?;
+        }
+        if edge { self.on_board(&tube, near) } else { Some(tube) }
+    }
+}
+
+/// The box a drill lies in, whichever way it is turned.
+fn drill_box(drill: &KicadDrill) -> Box2 {
+    let reach = drill.size[0].abs().max(drill.size[1].abs()) * 0.5;
+    let [x, y] = drill.center;
+    (Vec2::new(x - reach, y - reach), Vec2::new(x + reach, y + reach))
+}
+
+/// The kernel's planar boolean on outlines that close within the import's own weld; None when it
+/// refuses them.
+fn planar_cut(a: &[Region2], b: &[Region2], op: solidcraft_kernel::BoolOp) -> Option<Vec<Region2>> {
+    if a.is_empty() {
+        return Some(Vec::new());
+    }
+    solidcraft_kernel::planar_regions_boolean(a, b, op, 1e-6).ok()
 }
 
 /// The outline of a pad's drill in the footprint frame (a circle, or a slot for an oblong drill).
@@ -5090,6 +5417,32 @@ impl UnmodelledText {
             format!("{n} {what} in a form the import cannot lay out, so only {whose} text is drawn")
         })
     }
+}
+
+/// One warning for each kind of pad the import draws as a plain rectangle of its size, with how
+/// many there are: a trapezoid with skewed sides, a custom pad (its own shapes are not read), or a
+/// shape this import does not know.
+fn approximated_pad_warnings(board: &KicadBoard) -> Vec<String> {
+    let (mut trapezoid, mut custom, mut other) = (0usize, 0usize, 0usize);
+    for pad in board.footprints.iter().flat_map(|f| &f.pads) {
+        match pad.shape.to_ascii_lowercase().as_str() {
+            "circle" | "rect" | "oval" | "roundrect" => {}
+            "trapezoid" if pad.rect_delta.iter().all(|d| d.abs() < 1e-9) => {}
+            "trapezoid" => trapezoid += 1,
+            "custom" => custom += 1,
+            _ => other += 1,
+        }
+    }
+    let line = |n: usize, kind: &str| {
+        (n > 0).then(|| {
+            format!(
+                "{n} {kind} pad{} drawn as a plain rectangle of {} size",
+                if n == 1 { " is" } else { "s are" },
+                if n == 1 { "its" } else { "their" }
+            )
+        })
+    };
+    [line(trapezoid, "trapezoid"), line(custom, "custom"), line(other, "other-shaped")].into_iter().flatten().collect()
 }
 
 fn parse_footprint(
@@ -5278,6 +5631,7 @@ fn parse_pad(expr: &Expr<'_>) -> std::result::Result<KicadPad, String> {
         .and_then(|n| n.first().copied())
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.5)
         .unwrap_or(0.0);
+    let rect_delta = field(expr, "rect_delta").and_then(|e| numbers(e, 2).ok()).and_then(|n| Some([*n.first()?, *n.get(1)?])).unwrap_or([0.0, 0.0]);
     Ok(KicadPad {
         at: [x, y, angle],
         size: [sx, sy],
@@ -5287,6 +5641,7 @@ fn parse_pad(expr: &Expr<'_>) -> std::result::Result<KicadPad, String> {
         drill,
         offset,
         roundrect_ratio,
+        rect_delta,
         solder_mask_margin: scalar(expr, "solder_mask_margin"),
     })
 }

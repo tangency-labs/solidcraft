@@ -1,1 +1,0 @@
-boolean: a face on a closed spline surface that ends a rounding error from where it starts no longer counts as folded for that gap, so its surface is not cut down to the face

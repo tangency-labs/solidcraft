@@ -428,6 +428,55 @@ fn asking_whether_bodies_are_shown_builds_nothing_while_no_body_is_hidden() {
     assert!(!s.body_visible(&name(&s, &[second])), "a hidden copy is still hidden");
 }
 
+/// A copy of a placement is marked as its source is: a body hidden, locked or drawn see-through
+/// under the source is so under the copy (#25107 did the hide only).
+#[test]
+fn a_copied_placement_keeps_its_bodys_lock_and_opacity_as_it_keeps_its_hide() {
+    for command in ["occurrence.copy", "component.paste_new"] {
+        let mut s = Session::default();
+        let (component, first) = created(&mut s, "Knob");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cap"}));
+        let name = |s: &Session, path: &[u64]| s.occurrence_placement(path).unwrap().bodies[0].world.clone();
+        let source = name(&s, &[first]);
+        run(&mut s, "browser.visibility", json!({"items": [source.clone()], "visible": false}));
+        s.visibility.locked_bodies.push(source.clone());
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": [source.clone()]}));
+        let copy = run(&mut s, command, json!({"component": component, "occurrence": first, "translate": [20, 0, 0]}));
+        let copied = copy["occurrence"].as_u64().unwrap();
+        let shown = name(&s, &[copied]);
+        assert_ne!(shown, source, "{command}");
+        assert!(!s.body_visible(&shown), "{command}: the copy of a hidden body is hidden");
+        assert_eq!(s.visibility.locked_bodies, [source.clone(), shown.clone()], "{command}: the copy of a locked body is locked");
+        assert_eq!(s.visibility.opacity.body(&shown), 40, "{command}: the copy of a see-through body is as see-through");
+        assert_eq!(s.visibility.opacity.body(&source), 40, "{command}");
+    }
+}
+
+/// A copy made from the placement `path` names takes that placement's marks, not those of the
+/// first placement of the parent: the first placement's body is hidden, locked and see-through,
+/// the second's is plain, and a copy from the second is plain.
+#[test]
+fn a_copy_from_a_later_placement_takes_that_placements_marks() {
+    let mut s = Session::default();
+    let (parent_component, first_parent) = created(&mut s, "Parent");
+    let (_, child) = created(&mut s, "Child");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cap"}));
+    let second_parent =
+        run(&mut s, "occurrence.copy", json!({"component": parent_component, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, path: &[u64]| s.occurrence_placement(path).unwrap().bodies[0].world.clone();
+    let (marked, plain) = (name(&s, &[first_parent, child]), name(&s, &[second_parent, child]));
+    assert_ne!(marked, plain);
+    run(&mut s, "browser.visibility", json!({"items": [marked.clone()], "visible": false}));
+    s.visibility.locked_bodies.push(marked.clone());
+    run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": [marked.clone()]}));
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": child, "path": [second_parent, child], "translate": [0, 20, 0]}));
+    let copied = copy["occurrence"].as_u64().unwrap();
+    let shown = name(&s, &[first_parent, copied]);
+    assert!(s.body_visible(&shown), "the copy of a plain placement is shown");
+    assert!(!s.visibility.locked_bodies.contains(&shown), "the copy of a plain placement is not locked: {:?}", s.visibility.locked_bodies);
+    assert_eq!(s.visibility.opacity.body(&shown), s.visibility.opacity.body(&plain), "the copy is as see-through as its source");
+}
+
 #[test]
 fn body_and_component_renames_keep_hidden_copies_through_history() {
     let mut s = Session::default();
@@ -686,6 +735,33 @@ fn component_rename_carries_into_placement_names() {
     run(&mut s, "component.rename", json!({"component": component, "name": "box"}));
     assert_eq!([name(&s, first), name(&s, second), name(&s, third)], ["box:1", "box:2", "Blockade:3"]);
     assert_eq!(run(&mut s, "component.list", json!({}))["components"][0]["children"][0]["name"], "box:1");
+}
+
+/// A component renamed to a name another part has already must not take that part's placement
+/// names: commands find a placement by its name, so each placement keeps a name of its own, as a
+/// part renamed in its linked design does and as a new placement does.
+#[test]
+fn component_rename_to_a_name_another_part_has_keeps_placement_names_apart() {
+    let mut s = Session::default();
+    let (nut, nut_first) = created(&mut s, "Nut");
+    let (washer, washer_first) = created(&mut s, "Washer");
+    let washer_second = run(&mut s, "occurrence.copy", json!({"component": washer, "translate": [20,0,0]}))["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().name.clone();
+    run(&mut s, "component.rename", json!({"component": washer, "name": "Nut"}));
+    let mut names: Vec<String> = s.doc.occurrences.iter().map(|o| o.name.clone()).collect();
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all, "every placement has a name of its own: {names:?}");
+    assert_eq!(name(&s, nut_first), "Nut:1", "the part that had the name keeps its placement name");
+    assert_eq!([name(&s, washer_first), name(&s, washer_second)], ["Nut:2", "Nut:3"]);
+    // Each placement is still found by its name.
+    for (id, name) in [(nut_first, "Nut:1"), (washer_first, "Nut:2"), (washer_second, "Nut:3")] {
+        assert_eq!(crate::cmd::component::occurrence(&s, &json!({"occurrence": name}), "test").unwrap(), id);
+    }
+    assert!(s.doc.components.iter().any(|c| c.id == nut));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!([name(&s, washer_first), name(&s, washer_second)], ["Washer:1", "Washer:2"]);
 }
 
 #[test]
@@ -1118,7 +1194,7 @@ fn instance_styles_follow_source_identity_after_collision_rename_and_pending_mov
     let body = painted.body(&secondname).unwrap();
     assert_eq!(body.body.color(), Some([1.0, 0.0, 0.0]));
     assert!(body.body.paint().unwrap().faces.iter().any(|f| f.color == [0.0, 1.0, 0.0]));
-    let bytes = solidcraft_io::export(&painted, &[secondname], solidcraft_io::Format::Step, "InstanceStyles").unwrap();
+    let bytes = solidcraft_io::export(&painted, &[secondname], solidcraft_io::Format::STEP, "InstanceStyles").unwrap();
     let imported = solidcraft_kernel::step_import(&String::from_utf8(bytes).unwrap()).unwrap();
     assert_eq!(imported.bodies.len(), 1);
     assert_eq!(imported.bodies[0].body.color(), Some([1.0, 0.0, 0.0]));
@@ -1827,6 +1903,149 @@ fn pasted_bodies_go_into_the_component_where_the_body_is() {
     assert!(s.model.state().body(&copy).is_none());
 }
 
+/// #34353: a body with an offset of its own (as a STEP import places a body in its part) is
+/// pasted where it is shown, offset included, both into its own component and into another one.
+/// The part's 20 mm cube is offset up 100, so it and both copies span z 100…120; without the
+/// offset the copies sat at z 0…20.
+#[test]
+fn pasted_bodies_keep_the_bodys_own_offset() {
+    let mut s = Session::default();
+    let (part, _) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (other, other_at) = created(&mut s, "Other");
+    run(&mut s, "occurrence.move", json!({"occurrence": other_at, "translate": [0,50,0]}));
+    let mut up = solidcraft_doc::IDENTITY;
+    up[3][2] = 100.0;
+    s.doc_mut().body_offsets.insert("Cube".into(), up);
+    s.refresh();
+    run(&mut s, "component.activate", json!({"component": part}));
+    let copy = |s: &mut Session, p: Value| run(s, "component.copy_bodies", p)["bodies"][0].as_str().unwrap().to_string();
+    let beside = copy(&mut s, json!({"bodies": ["Cube"]}));
+    let elsewhere = copy(&mut s, json!({"bodies": ["Cube"], "component": other}));
+    let world = s.world_state().unwrap();
+    let shown = world.body("Cube").unwrap().mesh().bounds();
+    assert!((shown.min.z - 100.0).abs() < 1e-6 && (shown.max.z - 120.0).abs() < 1e-6, "{shown:?}");
+    for (name, component) in [(&beside, part), (&elsewhere, other)] {
+        let copied = world.body(name).unwrap().mesh().bounds();
+        assert!(shown.min.dist(copied.min) < 1e-6 && shown.max.dist(copied.max) < 1e-6, "{name}: {shown:?} vs {copied:?}");
+        let state = s.model.state();
+        assert_eq!(s.doc.model_body_component(state.body(name).unwrap()), component, "{name}");
+    }
+}
+
+/// The body's own offset `O` for the #34353 turned cases: turned 45° about Z, then shifted 100
+/// along Y (columns are the matrix's first index, as `IDENTITY[3]` is the translation).
+fn turned_offset() -> solidcraft_doc::Mat {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    [[h, h, 0.0, 0.0], [-h, h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 100.0, 0.0, 1.0]]
+}
+
+/// A 40 × 20 × 10 block (corner at the origin, so it has no symmetry a 45° or 90° turn hides) in
+/// `Part`, whose placement `P` turns it 90° about X and shifts it 50 along Y, with the body offset
+/// `O` of [`turned_offset`]; `Other` is placed turned 90° about Y and shifted (200, 0, 0). The
+/// block is pasted beside itself and into `Other`. Returns the session, `Part`, `Other` and the
+/// two copies.
+fn pasted_turned_offset_block() -> (Session, u64, u64, String, String) {
+    let mut s = Session::default();
+    let (part, part_at) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (other, other_at) = created(&mut s, "Other");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part_at, "translate": [0, 50, 0], "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": other_at, "translate": [200, 0, 0], "axis": [0, 1, 0], "angle": "90 deg"}));
+    s.doc_mut().body_offsets.insert("Block".into(), turned_offset());
+    s.refresh();
+    run(&mut s, "component.activate", json!({"component": part}));
+    let copy = |s: &mut Session, p: Value| run(s, "component.copy_bodies", p)["bodies"][0].as_str().unwrap().to_string();
+    let beside = copy(&mut s, json!({"bodies": ["Block"]}));
+    let elsewhere = copy(&mut s, json!({"bodies": ["Block"], "component": other}));
+    (s, part, other, beside, elsewhere)
+}
+
+/// Where [`pasted_turned_offset_block`]'s block is shown, worked out by hand: the world point of
+/// a block point (x, y, z) is P·O applied to it, O first. Rz45 gives (h(x−y), h(x+y), z) with
+/// h = 1/√2; O's shift makes it (h(x−y), h(x+y) + 100, z); Rx90 takes (a, b, c) to (a, −c, b):
+/// (h(x−y), −z, h(x+y) + 100); P's shift: (h(x−y), 50 − z, 100 + h(x+y)).
+///
+/// So the centre of mass (20, 10, 5) is at (10h, 45, 100 + 30h) = (7.0711, 45, 121.2132), the
+/// box spans x −14.142…28.284, y 40…50, z 100…142.426, and the volume stays 8000.
+///
+/// The frames in the wrong order (O·P: P first) put the centre at (−25h, 100 + 65h, 10) =
+/// (−17.678, 145.962, 10); leaving O out (the bug) puts it at (20, 45, 10).
+fn assert_shown_as_the_turned_offset_block(s: &mut Session, name: &str) {
+    use cad_values::Vec3;
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let mesh = s.world_state().unwrap().body(name).unwrap_or_else(|| panic!("no body {name}")).mesh();
+    let b = mesh.bounds();
+    let (min, max) = (Vec3::new(-20.0 * h, 40.0, 100.0), Vec3::new(40.0 * h, 50.0, 100.0 + 60.0 * h));
+    assert!(b.min.dist(min) < 1e-6 && b.max.dist(max) < 1e-6, "{name}: {b:?}, want {min:?}…{max:?}");
+    // Every corner of the block where the formula above puts it.
+    for x in [0.0, 40.0] {
+        for y in [0.0, 20.0] {
+            for z in [0.0, 10.0] {
+                let corner = Vec3::new(h * (x - y), 50.0 - z, 100.0 + h * (x + y));
+                assert!(mesh.positions.iter().any(|p| p.dist(corner) < 1e-6), "{name}: no vertex at {corner:?} (block corner {x}, {y}, {z})");
+            }
+        }
+    }
+    let com = run(s, "inspect.center_of_mass", json!({"bodies": [name]}));
+    near(&com["volume"], 8000.0);
+    for (i, want) in [10.0 * h, 45.0, 100.0 + 30.0 * h].into_iter().enumerate() {
+        near(&com["center"][i], want);
+    }
+}
+
+/// #34353 with turns: the body's offset turns it 45° about Z and shifts it, inside a part that is
+/// itself turned and moved, and the paste into another turned part. A frame taken in the wrong
+/// order still passes the pure up-shift case above, not this one (see
+/// [`assert_shown_as_the_turned_offset_block`]).
+#[test]
+fn pasted_bodies_keep_a_turning_offset_in_a_turned_part() {
+    let (mut s, part, other, beside, elsewhere) = pasted_turned_offset_block();
+    for name in ["Block", beside.as_str(), elsewhere.as_str()] {
+        assert_shown_as_the_turned_offset_block(&mut s, name);
+    }
+    let state = s.model.state();
+    assert_eq!(s.doc.model_body_component(state.body(&beside).unwrap()), part);
+    assert_eq!(s.doc.model_body_component(state.body(&elsewhere).unwrap()), other);
+}
+
+/// #34353 saved: the copies keep the body's offset in their Move's `copy_frames`, so a saved and
+/// reopened design shows them where the body is.
+#[test]
+fn pasted_bodies_keep_the_bodys_own_offset_when_reopened() {
+    let (mut s, _, _, beside, elsewhere) = pasted_turned_offset_block();
+    for name in ["Block", beside.as_str(), elsewhere.as_str()] {
+        assert_shown_as_the_turned_offset_block(&mut s, name);
+    }
+    let saved = s.doc.to_json();
+    let parsed: Value = serde_json::from_str(&saved).unwrap();
+    let offset = turned_offset();
+    let copies: Vec<&Value> = parsed["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["type"] == "move" && f["copy"] == true && f["bodies"] == json!(["Block"]))
+        .collect();
+    assert_eq!(copies.len(), 2, "one copying Move per paste: {copies:?}");
+    for f in copies {
+        let frames = f["copy_frames"].as_array().unwrap_or_else(|| panic!("no copy_frames: {f}"));
+        assert_eq!(frames.len(), 1, "{f}");
+        for (c, column) in offset.iter().enumerate() {
+            for (r, want) in column.iter().enumerate() {
+                near(&frames[0][c][r], *want);
+            }
+        }
+    }
+    let mut reopened = Session::opened(solidcraft_doc::Document::from_json(&saved).unwrap(), None);
+    reopened.refresh();
+    for name in ["Block", beside.as_str(), elsewhere.as_str()] {
+        assert_shown_as_the_turned_offset_block(&mut reopened, name);
+    }
+}
+
 /// A component pasted into another component, as an instance or as a new copy, sits where the
 /// copied placement is in the world; a new copy can't go inside the component itself.
 #[test]
@@ -2047,6 +2266,27 @@ fn reparent_carries_a_sketch_on_a_face_inside_the_moved_part() {
     assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "and after reopening");
 }
 
+/// A projection's link names its source placement by path; moving that placement one level down
+/// rewrites the path, so the link is not lost (#34741).
+#[test]
+fn reparent_carries_a_projection_link_to_the_moved_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 1.5, "height": 10, "body_name": "pin"}));
+    run(&mut s, "component.activate.parent", json!({}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": 4, "translate": [10, 0, 0]}));
+    run(&mut s, "component.activate.parent", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [11.5, 0, 10], "body": "pin", "path": [2, 6]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "Group", "activate": false}));
+    run(&mut s, "browser.reparent", json!({"occurrences": [2], "component": "Group"}));
+    let lost =
+        s.doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.links.iter().any(|l| l.lost)));
+    assert!(!lost, "the projection follows the moved placement");
+}
+
 /// A parent placed twice is one definition: a sketch on the child's face made through the
 /// second placement moves along when the child is moved out through the first one, to the
 /// child's one new place.
@@ -2094,7 +2334,15 @@ fn a_component_placed_in_another_cannot_then_hold_it() {
     let b = run(&mut s, "component.create", json!({"name": "B", "activate": false}));
     let (b, b_occurrence) = (b["component"].as_u64().unwrap(), b["occurrence"].as_u64().unwrap());
     run(&mut s, "occurrence.copy", json!({"component": a, "parent": b}));
-    assert!(s.execute("occurrence.copy", &json!({"component": b, "parent": a})).is_err(), "B inside A inside B");
+    let before = s.doc.to_json();
+    let refused = s.execute("occurrence.copy", &json!({"component": b, "parent": a})).unwrap_err().to_string();
+    assert!(
+        refused.contains("occurrence.copy") && refused.contains("copy of B") && refused.contains("inside itself"),
+        "B inside A inside B: {refused}"
+    );
+    let itself = s.execute("occurrence.copy", &json!({"component": a, "parent": a})).unwrap_err().to_string();
+    assert!(itself.contains("copy of A") && itself.contains("inside itself"), "A inside A: {itself}");
+    assert_eq!(s.doc.to_json(), before, "a refused copy changes nothing");
     assert!(s.execute("occurrence.reparent", &json!({"occurrence": b_occurrence, "parent": a})).is_err(), "moved, too");
 }
 
@@ -2494,6 +2742,67 @@ fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opp
     assert_eq!(once["mirrored"][0]["follows"], false);
     assert_eq!(once["mirrored"][0]["name"], "Bracket (mirror 2):1");
     assert_eq!(s.doc.assembly.mirrors.len(), 1);
+}
+
+/// Paste New of a subassembly that holds a mirrored placement copies the mirror too, when the
+/// mirror's plane and source are in the copy; otherwise the reply says the copy no longer follows.
+#[test]
+fn a_pasted_subassembly_keeps_its_mirrored_part_following_the_copy() {
+    let mut s = Session::default();
+    let (rig, _) = created(&mut s, "Rig");
+    let (_, plate) = created(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [30, 10, 0]}));
+    run(&mut s, "component.activate", json!({"component": rig}));
+    // With Rig active, the plane is Rig's own YZ plane.
+    run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": "YZ", "as": "instance"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 200, 0]}));
+    assert_eq!(pasted["notices"], json!([]), "{pasted}");
+    let copy = pasted["component"].as_u64().unwrap();
+    let children: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == copy).map(|o| o.id).collect();
+    let [new_plate, new_image] = children[..] else { panic!("two placements in the copy: {children:?}") };
+    assert_eq!(s.doc.assembly.mirrors.len(), 2);
+    let (bbox, _) = placed(&mut s, new_image);
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["min"][1], 210.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": new_plate, "translate": [10, 0, 0]}));
+    let (bbox, _) = placed(&mut s, new_image);
+    near(&bbox["min"][0], -80.0);
+    near(&bbox["max"][0], -40.0);
+    // The original's mirrored plate stays where it is.
+    let image = s.doc.assembly.mirrors[0].occurrence;
+    let (bbox, _) = placed(&mut s, image);
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["min"][1], 10.0);
+
+    // A mirror in the design's own YZ plane is not part of Rig: the copy is free, and says so.
+    s.doc_mut().assembly.mirrors.truncate(1);
+    s.doc_mut().assembly.mirrors[0].frame = 0;
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 400, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1);
+    let notices = pasted["notices"].to_string();
+    assert!(notices.contains("no longer follows its mirror"), "{notices}");
+
+    // Nor is another part's origin plane, though the mirror's frame is Rig's.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (_, other) = created(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    s.doc_mut().assembly.mirrors.clear();
+    run(&mut s, "component.activate", json!({"component": rig}));
+    run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": format!("o:{other}/origin/YZ"), "as": "instance"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 600, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
+
+    // Nor is an offset by a dimension of the other part's box.
+    let outside = s.doc.features.iter().rev().find_map(|f| f.param_names.first().cloned()).unwrap();
+    let base = Box::new(solidcraft_doc::PlaneRef::Origin { name: "YZ".into() });
+    s.doc_mut().assembly.mirrors[0].plane = solidcraft_doc::PlaneRef::Offset { base, distance: outside.as_str().into() };
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 800, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
 }
 
 /// The Mirror window sends a picked face as the plane: a component is mirrored across it as a
@@ -5031,6 +5340,53 @@ fn move_until_contact_misses_no_short_contact() {
     assert_eq!(r["until_contact"]["stopped_by"]["b"], "SliverBody", "{r}");
 }
 
+/// A ring standing on its edge (its axis square to the move) stops at contact however short the
+/// way: over a short slide the ring and what its faces sweep do not join into one solid, and they
+/// are tested apart. It reaches `R + r` along the move; a pin in its hole meets the tube's inner
+/// side after `R - r` less the pin's radius.
+#[test]
+fn move_until_contact_stops_a_ring_on_its_edge() {
+    let stop = |(major, minor): (f64, f64), wall: &str, gap: f64, travel: f64, clearance: f64| {
+        let mut s = Session::default();
+        let (_, ring) = created(&mut s, "Ring");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, major], "radius": minor}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.revolve",
+            json!({"sketch": "R", "axis": {"origin": [0, 0, 0], "dir": [1, 0, 0]}, "angle": "360 deg", "operation": "new", "body_name": "RingBody"}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let reach = major + minor;
+        created(&mut s, "Wall");
+        match wall {
+            "flat" => run(&mut s, "solid.box", json!({"corner": [-9, reach + gap, -9], "length": 18, "width": 2, "height": 18})),
+            "post" => run(&mut s, "solid.cylinder", json!({"base": [0, reach + gap + 2.0, -9], "radius": 2, "height": 18})),
+            _ => {
+                run(&mut s, "solid.cylinder", json!({"base": [0, 0, -9], "radius": major - minor - gap, "height": 18, "body_name": "Pin"}));
+                run(&mut s, "solid.move", json!({"bodies": ["Pin"], "origin": [0, 0, 0], "axis": [0, 1, 0], "angle": "90 deg"}))
+            }
+        };
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let r = run(&mut s, "occurrence.move", json!({"occurrence": ring, "translate": [0, travel, 0], "until_contact": {"clearance": clearance}}));
+        let went = r["until_contact"]["travel_mm"].as_f64().unwrap();
+        let expected = gap - clearance;
+        assert!((expected - 0.0101..=expected + 1e-6).contains(&went), "{major}/{minor}, {wall} at {gap}: {r}");
+        assert_eq!(r["until_contact"]["stopped_by"]["a"], "RingBody", "{r}");
+    };
+    // the first six are the moves 0.69.0 stops
+    for ring in [(3.0, 1.0), (2.0, 0.419), (5.0, 0.6)] {
+        stop(ring, "flat", 0.2, 0.5, 0.0);
+        stop(ring, "flat", 0.3, 5.0, 0.0);
+    }
+    // with a clearance, and against a round post
+    stop((3.0, 1.0), "flat", 0.3, 0.5, 0.1);
+    stop((3.0, 1.0), "post", 0.2, 0.5, 0.0);
+    // a union that lost a side of the hole let the ring go 0.14 past the pin
+    stop((3.0, 1.0), "pin", 0.2, 0.5, 0.0);
+}
+
 /// A part within the clearance where it starts may move away from what is near it, and is
 /// stopped only where the move would bring them closer; every pair where it starts is listed.
 #[test]
@@ -5094,4 +5450,190 @@ fn move_until_contact_reports_no_travel_when_joints_put_it_back() {
     let r = run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [0, 0, 5], "until_contact": {}}));
     assert_eq!(r["reverted"], true, "{r}");
     assert_eq!(r["until_contact"]["travel_mm"], 0.0, "{r}");
+}
+
+#[test]
+fn occurrence_align_frame_match_turns_only_the_requested_copy() {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name":"Insert"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component":c["component"],"translate":[40,0,0]}))["occurrence"].as_u64().unwrap();
+    let before = s.doc.clone();
+    run(
+        &mut s,
+        "occurrence.align",
+        json!({
+            "path":[copy],"flip":true,
+            "from_frame":{"occurrence":copy,"frame":{"origin":[40,0,0],"x":[1,0,0],"z":[0,0,1]}},
+            "to_frame":{"occurrence":0,"frame":{"origin":[30,10,5],"x":[0,1,0],"z":[0,0,1]}},
+            "match_axes":[true,true,true,true,true,true]
+        }),
+    );
+    assert_eq!(s.doc.features, before.features);
+    let st = s.world_state().unwrap();
+    let b = st.body("Tab (Insert:2)").unwrap().mesh().bounds();
+    assert!(b.min.dist(Vec3::new(26., 10., 5.)) < 1e-6 && b.max.dist(Vec3::new(30., 20., 7.)) < 1e-6, "{b:?}");
+    assert!(st.body("Tab").unwrap().mesh().bounds().min.dist(Vec3::ZERO) < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn occurrence_align_frame_match_rejects_a_target_attached_to_the_moving_parent() {
+    let mut s = Session::default();
+    let (_, parent) = created(&mut s, "Holder");
+    let (_, child) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length":4,"width":6,"height":10}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let frame = json!({"origin":[5,3,2],"x":[1,0,0],"z":[0,0,1]});
+    run(&mut s, "joint.origin", json!({"name":"Seat","occurrence":child,"frame":frame}));
+    let before = s.doc.clone();
+    for target in [json!("Seat"), json!({"occurrence":child,"frame":frame})] {
+        let p = json!({"path":[parent],"flip":true,
+            "from_frame":{"occurrence":parent,"frame":{"origin":[0,0,0],"x":[1,0,0],"z":[0,0,1]}},
+            "to_frame":target,"match_axes":[true,true,true,true,true,true]});
+        let err = s.execute("occurrence.align", &p).unwrap_err();
+        assert!(err.to_string().contains("outside the moving components"), "{err}");
+        assert_eq!(s.doc, before);
+    }
+}
+
+#[test]
+fn occurrence_align_frame_match_keeps_the_parent_rotation_and_child_standoff() {
+    let mut s = Session::default();
+    let (_, parent) = created(&mut s, "Frame");
+    run(&mut s, "occurrence.move", json!({"occurrence":parent,"axis":[0,0,1],"angle":"90 deg"}));
+    let (_, child) = created(&mut s, "Insert");
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let initial = s.occurrence_placement(&[parent, child]).unwrap();
+    let parent_before = s.occurrence_placement(&[parent]).unwrap().world;
+    let mut p = json!({"path":[parent,child],"flip":true,
+        "from_frame":{"occurrence":child,"frame":{"origin":[0,0,0],"x":[0,1,0],"z":[0,0,1]}},
+        "to_frame":{"occurrence":0,"frame":{"origin":[30,10,5],"x":[-1,0,0],"z":[0,0,1]}},
+        "match_axes":[true,false,false,false,false,false]});
+    let slide = run(&mut s, "occurrence.align", p.clone());
+    let after = s.occurrence_placement(&[parent, child]).unwrap();
+    assert!((after.local[3][0] - 10.).abs() < 1e-8 && after.local[3][1].abs() < 1e-8, "{:?}", after.local);
+    assert!((after.world[3][1] - 10.).abs() < 1e-8 && after.world[3][2].abs() < 1e-8);
+    run(&mut s, "edit.undo", json!({}));
+    p["match_axes"] = json!([false, false, false, false, false, true]);
+    run(&mut s, "occurrence.align", p.clone());
+    let turned = s.occurrence_placement(&[parent, child]).unwrap();
+    assert!((turned.world[0][0] + 1.).abs() < 1e-8 && turned.world[3] == initial.world[3]);
+    assert_eq!(s.occurrence_placement(&[parent]).unwrap().world, parent_before);
+    run(&mut s, "edit.undo", json!({}));
+    p["match_axes"] = json!([true, false, false, false, false, false]);
+    assert_eq!(run(&mut s, "occurrence.align", p)["world_transform"], slide["world_transform"]);
+}
+
+/// #34100: a shown exploded view that leaves a placement where the design has it (a zero move)
+/// does not block a pattern of that placement; one it moves away still does.
+#[test]
+fn a_shown_view_that_does_not_move_a_placement_lets_a_pattern_take_it() {
+    let mut s = Session::default();
+    let (_, a) = created(&mut s, "A");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, b) = created(&mut s, "B");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let view = run(
+        &mut s,
+        "explode.create",
+        json!({"moves": [{"occurrence": a, "translate": [0, 0, 60]}, {"occurrence": b, "translate": [0, 0, 0]}]}),
+    )["view"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "explode.show", json!({"view": view}));
+    let pattern = |o: u64| json!({"occurrences": [[o]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+    let moved = s.execute("solid.pattern.rectangular", &pattern(a)).unwrap_err().to_string();
+    assert!(moved.contains("is shown in an exploded view"), "{moved}");
+    s.execute("solid.pattern.rectangular", &pattern(b)).unwrap();
+}
+
+/// Where `path` is shown now, and its copies at `copies` one pattern step of 20 mm along Y apart.
+fn placed_one_step_apart(s: &Session, path: &[u64], copies: &[u64]) {
+    let from = s.occurrence_placement(path).unwrap().world;
+    let parent = &path[..path.len() - 1];
+    for (k, copy) in copies.iter().enumerate() {
+        let mut copy_path = parent.to_vec();
+        copy_path.push(*copy);
+        let at = s.occurrence_placement(&copy_path).unwrap().world;
+        let step = 20.0 * (k as f64 + 1.0);
+        for (row, (got, want)) in at.iter().zip(from).enumerate() {
+            let want = if row == 3 { [want[0], want[1] + step, want[2], want[3]] } else { want };
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "copy {copy} of {path:?}: {at:?}, want {from:?} + {step} along Y");
+        }
+    }
+}
+
+/// #34100, the issue's own sequence: an automatic exploded view made at scale 0 (no `moves`),
+/// shown, leaves every placement where the design has it, so a pattern of a placement builds.
+/// Beside the issue's A and B: a part turned 37° about a skew axis and shifted by non-round
+/// amounts, and a part inside it turned and shifted again, so a shown pose that came out of the
+/// view's arithmetic not quite equal to the design's would be refused here.
+#[test]
+fn a_view_shown_at_scale_zero_lets_a_pattern_take_any_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let b = run(&mut s, "component.create", json!({"name": "B"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, c) = created(&mut s, "C");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0]}));
+    let (_, d) = created(&mut s, "D");
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [60, 20, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": d, "translate": [-3.21, 6.54, 0.987], "axis": [-2, 1, 5], "angle": "23.7 deg"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [12.3, -45.6, 7.89], "axis": [1, 2, 3], "angle": "37 deg"}));
+    run(&mut s, "explode.create", json!({"name": "V0", "scale": 0}));
+    for (path, what) in [(vec![b], "the issue's placement"), (vec![c], "a skew-turned placement"), (vec![c, d], "a placement inside it")] {
+        // Shown again before each: every case is the issue's order, view shown then pattern.
+        run(&mut s, "explode.show", json!({"view": "V0"}));
+        assert!(s.exploded.contains_key(&path[0]), "{what}: the view is shown and lists {path:?}");
+        let r = s
+            .execute("solid.pattern.rectangular", &json!({"occurrences": [path], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20}))
+            .unwrap_or_else(|e| panic!("{what} {path:?}: {e}"));
+        let copies: Vec<u64> = r["occurrences"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+        assert_eq!(copies.len(), 2, "{what}: {r}");
+        placed_one_step_apart(&s, &path, &copies);
+    }
+}
+
+/// #34100: a shown view that moves a placement by a small but real amount (0.01 mm) still blocks
+/// a pattern of it; one that moves it by far less than any placement is read to (1e-9 mm) does not.
+#[test]
+fn a_view_moving_a_placement_by_a_hundredth_blocks_a_pattern_and_a_rounding_move_does_not() {
+    let mut s = Session::default();
+    let (_, a) = created(&mut s, "A");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, b) = created(&mut s, "B");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [12.3, -45.6, 7.89], "axis": [1, 2, 3], "angle": "37 deg"}));
+    let pattern = json!({"occurrences": [[b]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+    for (step, accepted) in [(0.01, false), (1e-9, true)] {
+        run(
+            &mut s,
+            "explode.create",
+            json!({"name": format!("by {step}"), "moves": [{"occurrence": a, "translate": [0, 0, 0]}, {"occurrence": b, "translate": [0, 0, step]}]}),
+        );
+        run(&mut s, "explode.show", json!({"view": format!("by {step}")}));
+        let count = s.doc.occurrences.len();
+        let r = s.execute("solid.pattern.rectangular", &pattern);
+        if accepted {
+            let r = r.unwrap_or_else(|e| panic!("moved by {step}: {e}"));
+            assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "{r}");
+        } else {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("is shown in an exploded view"), "moved by {step}: {e}");
+            assert_eq!(s.doc.occurrences.len(), count, "nothing placed");
+        }
+    }
 }

@@ -1,1 +1,0 @@
-blend: surfaces that touch with equal curvature (a contact of higher order) give their contact point and their tangent curve instead of nothing or two end points (#33606)

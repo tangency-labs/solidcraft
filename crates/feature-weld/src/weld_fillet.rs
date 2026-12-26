@@ -476,21 +476,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         FilletSize::Legs([z1, z2]) if positive(z1) && positive(z2) => Size::Legs([z1, z2]),
         _ => return Err(FilletRefusal::Invalid("a fillet weld size that is not finite and positive")),
     };
-    // each half's sagitta: > 0 convex, < 0 concave, 0 flat
-    let sagitta = |face: FilletFace| match face {
-        FilletFace::Flat => Ok(0.0),
-        FilletFace::Convex { height } if positive(height) => Ok(height),
-        FilletFace::Concave { depth } if positive(depth) => Ok(-depth),
-        _ => Err(FilletRefusal::Invalid("a fillet weld face height that is not finite and positive")),
-    };
-    // two flat halves are the chord: one arc, with no ridge where they meet
-    let face = match weld.second {
-        None => BeadFace::Arc(sagitta(weld.face)?),
-        Some(second) => match [sagitta(weld.face)?, sagitta(second)?] {
-            [0.0, 0.0] => BeadFace::Arc(0.0),
-            halves => BeadFace::Halves(halves),
-        },
-    };
+    let face = bead_face(weld.face, weld.second)?;
     if !weld.spans.iter().all(|&[from, to]| from.is_finite() && to.is_finite() && from < to) {
         return Err(FilletRefusal::Invalid("a fillet weld span whose ends are not finite and in order"));
     }
@@ -1251,6 +1237,101 @@ fn shared_edges(part: &Body, f: usize, g: usize) -> Vec<usize> {
         .filter(|(_, (faces, _))| faces.contains(&(f as u32)) && faces.contains(&(g as u32)))
         .map(|(e, _)| e)
         .collect()
+}
+
+/// The bead's face for a fillet's `face`, or its two halves' with a `second`: each a sagitta,
+/// `> 0` convex, `< 0` concave, 0 flat.
+fn bead_face(face: FilletFace, second: Option<FilletFace>) -> Result<BeadFace> {
+    let sagitta = |face: FilletFace| match face {
+        FilletFace::Flat => Ok(0.0),
+        FilletFace::Convex { height } if positive(height) => Ok(height),
+        FilletFace::Concave { depth } if positive(depth) => Ok(-depth),
+        _ => Err(FilletRefusal::Invalid("a fillet weld face height that is not finite and positive")),
+    };
+    // two flat halves are the chord: one arc, with no ridge where they meet
+    Ok(match second {
+        None => BeadFace::Arc(sagitta(face)?),
+        Some(second) => match [sagitta(face)?, sagitta(second)?] {
+            [0.0, 0.0] => BeadFace::Arc(0.0),
+            halves => BeadFace::Halves(halves),
+        },
+    })
+}
+
+/// The least and the greatest angle (radians) between the faces of each joint `picks` name among
+/// `parts`, read as the build reads them; `other_side` as [`FilletWeld::other_side`].
+pub(crate) fn joint_angles(parts: &[&Body], picks: &[FilletPick], other_side: bool) -> Result<Vec<[f64; 2]>> {
+    let reach = profiles::zone_tolerance()?;
+    let along = |part: &Body, edge: usize, faces: [usize; 2]| -> Result<[f64; 2]> {
+        // (the size does not enter the angle)
+        let run = Run { edge, faces: Some(faces), size: Size::Throat(1.0) };
+        Ok(run_range(part, &run, bead::angle(part, edge, run.faces)?))
+    };
+    let mut angles = Vec::with_capacity(picks.len());
+    for (i, pick) in picks.iter().enumerate() {
+        let joint = i + 1;
+        match *pick {
+            FilletPick::Edge(p) => {
+                let mut found = None;
+                for part in parts {
+                    if let Some(edge) = bead::edge_near(part, p)?
+                        && !bead::corners(part, edge)?.is_empty()
+                    {
+                        found = Some((*part, edge));
+                        break;
+                    }
+                }
+                let (part, edge) = found.ok_or(FilletRefusal::NoCorner { joint })?;
+                angles.push(along(part, edge, corner(part, edge, other_side, joint, &mut Vec::new())?)?);
+            }
+            FilletPick::Faces(pair) => {
+                let mut on = [(0, 0); 2];
+                for (on, point) in on.iter_mut().zip(pair) {
+                    let mut face = None;
+                    for (at, part) in parts.iter().enumerate() {
+                        if let Some(f) = part.face_within(point.into(), reach)? {
+                            face = Some((at, f));
+                            break;
+                        }
+                    }
+                    *on = face.ok_or(FilletRefusal::NoFace { joint })?;
+                }
+                let [(a, f), (b, g)] = on;
+                if a == b {
+                    let edges = joint_edges(parts[a], f, g)?;
+                    if edges.is_empty() {
+                        return Err(FilletRefusal::FacesApart { joint });
+                    }
+                    for (edge, faces) in edges {
+                        angles.push(along(parts[a], edge, faces)?);
+                    }
+                } else {
+                    let meet = Meet { parts: [a, b], faces: [f, g], size: Size::Throat(1.0) };
+                    let read = bead::meet_read(parts, &meet)?.ok_or(FilletRefusal::FacesApart { joint })?;
+                    angles.push([read.range.least.0, read.range.most.0]);
+                }
+            }
+        }
+    }
+    Ok(angles)
+}
+
+/// The equal leg whose bead has the throat `throat` with this face at every one of `angles` (the
+/// least and the greatest of each joint): `None` where they need different legs, or the kernel
+/// has no bead at one of them.
+pub(crate) fn leg_for_throat(throat: f64, face: FilletFace, second: Option<FilletFace>, angles: &[[f64; 2]]) -> Option<f64> {
+    let face = bead_face(face, second).ok()?;
+    let zone = profiles::zone_tolerance().ok()?;
+    let mut leg: Option<f64> = None;
+    for &angle in angles.iter().flatten() {
+        let ([here, _], _) = bead::legs_and_throat(Size::Throat(throat), angle, face)?;
+        match leg {
+            Some(leg) if (leg - here).abs() > zone => return None,
+            Some(_) => {}
+            None => leg = Some(here),
+        }
+    }
+    leg
 }
 
 /// One bead's joint as the angle notices read it: the angle between its faces (radians) at the

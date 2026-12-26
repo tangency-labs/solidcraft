@@ -1,0 +1,27 @@
+{
+  "es": {
+    "cmd.view.quick_measure": "Medición rápida",
+    "constrain.center_faces": "Centrar las caras",
+    "file_menu.visible_bodies_only": "Solo cuerpos visibles",
+    "help.view.quick_measure": "Muestra las medidas de la selección en la esquina inferior derecha de la vista cuando Medir está cerrado.",
+    "import_report.unit_assumed": "No se reconoció la unidad de longitud del archivo, así que sus medidas se tomaron como milímetros. Si se dibujó en pulgadas, escálalo por 25,4.",
+    "import_report.unit_assumed_parts": "No se reconoció la unidad de longitud en {files}: sus medidas se tomaron como milímetros. Si una pieza se dibujó en pulgadas, escala solo esa pieza por 25,4.",
+    "import_report.unit_assumed_positions": "No se reconoció la unidad de longitud en {files}: las posiciones de las piezas que coloca se tomaron como milímetros.",
+    "measure.quick_on_selection": "Medición rápida de la selección",
+    "move.constrained_by_joint": "Restringido por la unión",
+    "move.joint_handles": "Tiradores de unión",
+    "move.joint_handles_hint": "Mueve la pieza a lo largo de su unión con tiradores en la vista, solo para este movimiento.",
+    "nav.freecad-gesture.help": "Arrastrar con el botón izquierdo orbita, con el derecho desplaza, arrastrar de lado con ambos inclina, la rueda o el desplazamiento con dos dedos hace zoom; en un boceto mantén Alt y arrastra con el izquierdo para orbitar; clic con el botón central fija el centro de rotación",
+    "nav.freecad_gesture.scroll": "La navegación por gestos usa el desplazamiento con dos dedos para hacer zoom.",
+    "nav.preset.freecad_gesture": "Gestos de FreeCAD (izquierdo orbita, derecho desplaza)",
+    "ui.drawing_dimension_tool.prefer_hidden": "Preferir líneas ocultas",
+    "ui.end_cap.offset": "Desfase de arista",
+    "ui.exported_visible_only": " (solo cuerpos visibles)",
+    "ui.mirror_ok_joins": "La copia toca su cuerpo, así que la operación ahora es Unir. Pulsa Aceptar de nuevo para aplicarla, o elige Nuevo cuerpo.",
+    "ui.mirror_ok_new_body": "La copia está separada de su cuerpo, así que la operación ahora es Nuevo cuerpo. Pulsa Aceptar de nuevo para aplicarla.",
+    "ui.offset_free_ends": "Extremos libres",
+    "ui.offset_free_ends_tip": "Deja que los dos extremos de una cadena abierta de líneas y arcos se deslicen sin cambiar la distancia de desfase.",
+    "update.not_installed": "La actualización no se instaló (error {code} de Windows Installer), así que sigue la versión anterior. Cierra todas las ventanas de SolidCraft e instala la actualización de nuevo, o consigue el instalador con Descargar en el navegador web.",
+    "update.not_installed_busy": "La actualización no se instaló: Windows Installer seguía ocupado con otra instalación. Espera a que termine, o reinicia Windows, y luego instala la actualización de nuevo."
+  }
+}

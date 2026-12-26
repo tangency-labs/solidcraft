@@ -771,6 +771,15 @@ impl<'a> MenuItem<'a> {
         job.wrap.max_rows = 1;
         let galley = painter.layout_job(job);
         if self.show_label {
+            // A label cut short says the rest on hover, as the note on the right does, also on a row
+            // that is off. Only shown: it is the row's name already, and a hover text would take the
+            // place of the description the row's own tip gives a screen reader.
+            if galley.elided {
+                response.clone().backing_on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.label(label);
+                });
+            }
             painter.galley(pos2(left, r.center().y - galley.size().y / 2.0), galley, ink);
         }
         response.widget_info(|| match self.checked {
@@ -1096,6 +1105,48 @@ mod tests {
             }
             let want: Vec<String> = if hovered { vec![note.to_owned()] } else { Vec::new() };
             assert_eq!(texts, want, "the hover of a row noted {note}");
+        }
+    }
+
+    /// A label wider than its row is cut short, and says the whole of it on hover; one that fits
+    /// adds no hover.
+    #[test]
+    fn a_cut_short_label_says_the_whole_of_it_on_hover() {
+        let long = "d7 (Left mounting bracket contour flange, Distance)";
+        for (label, on, hovered) in [(long, true, true), (long, false, true), ("d7 (Flange, Distance)", true, false)] {
+            let ctx = crate::test_support::context();
+            ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+            let row = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 24.0));
+            let at = row.center();
+            let mut texts = Vec::new();
+            for frame in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 40.0))),
+                    events: if frame == 0 { vec![egui::Event::PointerMoved(at)] } else { Vec::new() },
+                    time: Some(f64::from(frame)),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
+                        MenuItem { enabled: on, ..MenuItem::new("id", label, "") }.show(ui);
+                    });
+                });
+                output.textures_delta.clear();
+                let tips: Vec<Rect> = ctx.memory(|m| {
+                    m.areas()
+                        .visible_layer_ids()
+                        .into_iter()
+                        .filter(|layer| layer.order == egui::Order::Tooltip)
+                        .filter_map(|layer| m.area_rect(layer.id))
+                        .collect()
+                });
+                texts = crate::test_support::text_shapes(&output)
+                    .filter(|text| tips.iter().any(|tip| tip.contains(text.pos)))
+                    .map(|text| text.galley.job.text.to_owned())
+                    .collect();
+            }
+            let want: Vec<String> = if hovered { vec![label.to_owned()] } else { Vec::new() };
+            assert_eq!(texts, want, "the hover of a row labelled {label}, on: {on}");
         }
     }
 

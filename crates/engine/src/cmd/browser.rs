@@ -167,7 +167,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_APPLY_CONTRACT)
         .output(output_schema_for::<CameraReply>)
         .params(
-        "view?: front|back|top|bottom|left|right|iso|home (frames the model; these names come first, in any letter case, so a saved view of the same name is not reached) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
+        "view?: front|back|top|bottom|left|right|iso|home (frames the model; these names come first, in any letter case, so a saved view of the same name is not reached) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused here: the up axis comes from the design settings) | camera?: {eye: [x,y,z], target: [x,y,z], up?: [x,y,z], fov?, roll?} (world mm: looks from eye at target, the screen's up leaning to the world direction up, default +Z; not with yaw, pitch, distance or frame; the reply gives the angles) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
     ),
     CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame))
         .icon("camera")
@@ -196,9 +196,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "visible: bool; items?: [sketch id (a number) or name | body name | construction name | joint name | joint origin name | O|X|Y|Z|XY|XZ|YZ] (text is a name first, so a body named 1 is that body; text that names nothing is read as an id); \
          or joints?: [joint id or name | joint origin name | {origin: name}] (glyphs only. A joint takes precedence over a joint origin of the same name); \
+         or routes?: [cable route id or name] (their centrelines; their Cable bodies stay as they are); \
          or features?: [feature id or name] (the bodies they made; path?: [occurrence ids] for only that placement's); \
-         or folder?: bodies|sketches|construction|origin|joints|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
-         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
+         or folder?: bodies|sketches|construction|origin|joints|routes|all (all of it; showing also shows its browser folders and groups, and `all` takes in the occurrence hides too); \
+         or tree_folders?: [browser folder or group key: c0/bodies, o:4/sketches, o:4/origin, c0/g7, c0/joints, c0/routes, c0/canvases, c0/point_clouds, c0/annotations, or one kind in it: c0/annotations/dimensions|frames|datums|notes|welds, or one weld's symbol: c0/annotations/welds/<weld id>] (the folder or group itself: its items keep their own state; component origin items use o:4/origin/XY etc. in items), \
          contents?: bool (with tree_folders of groups, Bodies folders, Sketches folders or the Canvases folder only, such as c0/g7, c0/bodies, o:4/sketches or c0/canvases: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
@@ -208,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Otherwise the sketch just before the history marker is drawn anyway, unless it was hidden with items. \
          Showing a used sketch with items keeps it drawn until it is hidden. \
          Saved with the design and undone like any other change (the camera is not). \
-         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, canvas, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
+         → changed: how many hide or show settings really changed (a body, placement, sketch, construction or origin item, joint, joint origin, cable route, canvas, folder or group already as asked is not counted; not given by an isolate); hidden_by_folder?: [{body, folder}] (bodies asked to show that a hidden browser folder or group still hides; show it with tree_folders)",
     ),
     CommandSpec::new("browser.opacity", "Opacity", crate::checked!("browser.opacity", opacity))
         .icon("style_translucent")
@@ -250,7 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+Shift+U")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
-        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
+        .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, cable route, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
     CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
         .icon("eye")
         .key("Ctrl+Shift+B")
@@ -259,7 +260,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "origin_shown?: bool (whether the design's Origin folder shows while the design keeps no choice of its own: the app's Origin \
          preference; default true). Everything Show All would show (bodies, placements, sketches and their copies on other placements, \
-         construction geometry, origin items, joints) is hidden if it shows now and shown if it is hidden, in one undo step; what \
+         construction geometry, origin items, joints, cable routes) is hidden if it shows now and shown if it is hidden, in one undo step; what \
          shows is judged with its folders and placements. Ends any Isolate. Run again with nothing changed in between, it puts \
          back the view exactly as it was",
     ),
@@ -695,6 +696,8 @@ enum Shown {
     Occurrence(Vec<u64>),
     /// The triad of a named joint origin.
     JointOrigin(String),
+    /// A saved cable route's centreline, by route id.
+    Route(u64),
     /// A canvas, by id: its eye is kept in the design, not in `Visibility`.
     Canvas(ObjectId),
 }
@@ -884,7 +887,7 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let scope_ok =
         scope == "c0" || scope.strip_prefix("o:").is_some_and(|ids| ids.split('/').count() <= 64 && ids.split('/').all(|i| i.parse::<u64>().is_ok()));
     let last_ok = FOLDERS.contains(&last)
-        || ["joints", "canvases", "point_clouds"].contains(&last)
+        || ["joints", "routes", "canvases", "point_clouds"].contains(&last)
         || last.strip_prefix('g').is_some_and(|g| g.parse::<u64>().is_ok());
     k.len() <= 2048 && scope_ok && last_ok
 }
@@ -898,7 +901,7 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "isolate requires visible:true"));
     }
-    if ["folder", "features", "joints"].iter().any(|k| p.get(*k).is_some()) {
+    if ["folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(cmd, "isolate takes `paths` or `items` (bodies)"));
     }
     let keys = item_keys(p, cmd)?;
@@ -1069,7 +1072,7 @@ fn enable_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
 /// `browser.isolate`: Isolate on the selection, for its key (#3504): placements when components
 /// are selected, else the bodies the selection names.
 fn isolate_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    if bool_(p, "clear").unwrap_or(false) {
+    if flag(p, "clear", "browser.isolate")? {
         return unisolate_all(s, &json!({}));
     }
     // Select All's whole-body scope counts as its bodies.
@@ -1200,6 +1203,8 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|n| (n.to_string(), origin_folder && !s.visibility.hidden_origin.iter().any(|h| h == n)))
         .collect();
     let joints: Vec<(u64, bool)> = s.doc.assembly.joints.iter().map(|j| (j.id, s.joint_drawn(j.id))).collect();
+    let routes_folder = !s.folder_hidden("c0/routes");
+    let routes: Vec<(u64, bool)> = s.doc.cable_routes.iter().map(|r| (r.id, routes_folder && !s.visibility.hidden_routes.contains(&r.id))).collect();
 
     // Each placement: does it draw anything, and does everything drawn in it show now? One pass
     // over the items and their paths' prefixes, not one over the items for each placement.
@@ -1224,8 +1229,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    // Everything else one by one. A sketch has one eye for all its copies: it shows if any copy
-    // is to show (a copy to hide then needs its hidden placement).
+    // Keep a sketch's shared eye on if any of its copies is to show.
     let mut hidden_bodies: Vec<String> = Vec::new();
     let mut sketch_shows: BTreeMap<u64, bool> = BTreeMap::new();
     let (mut to_hide, mut to_show): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
@@ -1240,32 +1244,40 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, show) in &sketch_shows {
         (if *show { &mut to_show } else { &mut to_hide }).push(Shown::Sketch(*id));
     }
-    // A copy to hide whose sketch stays shown for another copy, at a placement not hidden whole:
-    // that placement's own Sketches folder hides it, where every sketch copy there is to hide.
-    // Where a placement holds sketch copies to hide beside ones to show, no setting hides one
-    // sketch at one placement only (the view has no per-placement sketch eye), so those copies
-    // stay shown: the swap shows too much there rather than hiding what should show.
-    let mut sketches_at: BTreeMap<&[u64], (bool, bool)> = BTreeMap::new();
+    // Hide a placement's Sketches folder where all its sketches are to hide. Where a sibling
+    // needs to show, hide only the copies whose shared eye stays on for another placement.
+    let mut sketches_at: BTreeMap<&[u64], (bool, Vec<u64>)> = BTreeMap::new();
     for (item, path, shown) in &drawn {
         if let Swapped::Sketch(id) = item
             && !path.is_empty()
             && !covered(&hidden, path)
         {
-            let (all_shown, eye_stays) = sketches_at.entry(path.as_slice()).or_insert((true, false));
+            let (all_shown, hide) = sketches_at.entry(path.as_slice()).or_insert_with(|| (true, Vec::new()));
             *all_shown &= *shown;
-            *eye_stays |= sketch_shows.get(id).copied().unwrap_or(false);
+            if *shown && sketch_shows.get(id) == Some(&true) {
+                hide.push(*id);
+            }
         }
     }
-    let sketch_folders: Vec<String> = sketches_at
-        .into_iter()
-        .filter(|(_, (all_shown, eye_stays))| *all_shown && *eye_stays)
-        .map(|(path, _)| format!("{}/sketches", Session::folder_scope(path)))
-        .collect();
+    let mut sketch_folders = Vec::new();
+    let mut hidden_sketch_copies: BTreeMap<u64, BTreeSet<Vec<u64>>> = BTreeMap::new();
+    for (path, (all_shown, hide)) in sketches_at {
+        if all_shown && !hide.is_empty() {
+            sketch_folders.push(format!("{}/sketches", Session::folder_scope(path)));
+        } else {
+            for id in hide {
+                hidden_sketch_copies.entry(id).or_default().insert(path.to_vec());
+            }
+        }
+    }
     for (name, shown) in &origin {
         (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Origin(name.clone()));
     }
     for (id, shown) in &joints {
         (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Joint(*id));
+    }
+    for (id, shown) in &routes {
+        (if *shown { &mut to_hide } else { &mut to_show }).push(Shown::Route(*id));
     }
     let show_origin = origin.iter().any(|(_, shown)| !shown);
 
@@ -1281,6 +1293,7 @@ fn swap_visibility(s: &mut Session, p: &Value) -> Result<Value> {
     }
     set_items_visible(s, &to_hide, false);
     set_items_visible(s, &to_show, true);
+    s.visibility.hidden_sketch_copies.extend(hidden_sketch_copies);
     s.refresh_display();
     let changed = OwnStates::of(&before).changed(&s.visibility);
     s.swap_memory = Some(Box::new(SwapMemory { doc: s.doc.clone(), before, after: s.visibility.clone(), open }));
@@ -1303,7 +1316,10 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "unisolate requires visible:true"));
     }
-    if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate", "path"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if ["items", "folder", "features", "joints", "routes", "paths", "tree_folders", "isolate", "path"]
+        .iter()
+        .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+    {
         return Err(bad(cmd, "unisolate takes no targets"));
     }
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
@@ -1365,6 +1381,16 @@ fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
+/// The yes or no parameter `key`, off when it is left out. Anything else is refused, so a flag
+/// written as `"true"` or `1` is not read as off and left out of what the call does.
+fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+    }
+}
+
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.visibility";
     let visible = bool_(p, "visible").ok_or_else(|| bad(cmd, "`visible` must be true or false"))?;
@@ -1376,7 +1402,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if contents && p.get("tree_folders").is_none() {
         return Err(bad(cmd, "`contents` goes with `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder"));
     }
-    if bool_(p, "unisolate").unwrap_or(false) {
+    let isolate = flag(p, "isolate", cmd)?;
+    if flag(p, "unisolate", cmd)? {
         return unisolate(s, p, visible);
     }
     // `changed` counts the settings the call really changes, not the targets it names.
@@ -1385,8 +1412,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`path` goes with `features`; use `paths` to show or hide occurrences"));
     }
     if let Some(value) = p.get("tree_folders") {
-        if ["items", "folder", "features", "joints", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
-            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints` or `paths`, not several"));
+        if ["items", "folder", "features", "joints", "routes", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints`, `routes` or `paths`, not several"));
         }
         let keys = value
             .as_array()
@@ -1440,11 +1467,11 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
-            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features` or `joints`, not several"));
+        if ["items", "folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features`, `joints` or `routes`, not several"));
         }
         let paths = placement_paths(s, value, cmd)?;
-        if bool_(p, "isolate").unwrap_or(false) {
+        if isolate {
             if !visible {
                 return Err(bad(cmd, "isolate requires visible:true"));
             }
@@ -1523,19 +1550,21 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder: Vec::new(), visibility, param_warnings: Vec::new() },
         );
     }
-    if bool_(p, "isolate").unwrap_or(false) {
+    if isolate {
         return isolate_bodies(s, p, visible);
     }
+    // A target given as null is not given, as the typed parameters take it.
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let items: Vec<Shown> = match (str_(p, "folder"), p.get("items")) {
         _ if p.get("features").is_some() => {
-            if ["items", "folder", "joints"].iter().any(|k| p.get(*k).is_some()) {
-                return Err(bad(cmd, "give `features`, `items`, `folder` or `joints`, not several"));
+            if ["items", "folder", "joints", "routes"].iter().any(|k| given(k)) {
+                return Err(bad(cmd, "give `features`, `items`, `folder`, `joints` or `routes`, not several"));
             }
             feature_items(s, p, cmd)?
         }
         _ if p.get("joints").is_some() => {
-            if p.get("items").is_some() || p.get("folder").is_some() {
-                return Err(bad(cmd, "give `joints`, `items` or `folder`, not several"));
+            if ["items", "folder", "routes"].iter().any(|k| given(k)) {
+                return Err(bad(cmd, "give `joints`, `routes`, `items` or `folder`, not several"));
             }
             let list = p
                 .get("joints")
@@ -1544,23 +1573,36 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, "`joints` must list 1..10000 joints or joint origins"))?;
             list.iter().map(|j| shown_joint(s, j, cmd)).collect::<Result<_>>()?
         }
+        _ if given("routes") => {
+            if given("items") || given("folder") {
+                return Err(bad(cmd, "give `routes`, `items` or `folder`, not several"));
+            }
+            let list = p
+                .get("routes")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty() && a.len() <= 10_000)
+                .ok_or_else(|| bad(cmd, "`routes` must list 1..10000 cable route ids or names"))?;
+            list.iter().map(|r| super::motion::route_id(s, r, cmd).map(Shown::Route)).collect::<Result<_>>()?
+        }
         (Some(_), Some(_)) => return Err(bad(cmd, "give `items` or `folder`, not both")),
         (Some("bodies"), None) => s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect(),
         (Some("sketches"), None) => s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)).collect(),
         (Some("construction"), None) => s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())).collect(),
         (Some("origin"), None) => crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())).collect(),
         (Some("joints"), None) => joint_items(s).collect(),
+        (Some("routes"), None) => s.doc.cable_routes.iter().map(|r| Shown::Route(r.id)).collect(),
         // Everything at once, for a single "show all" step: every body, sketch, construction
-        // item, origin item, joint and joint origin.
+        // item, origin item, joint, joint origin and cable route.
         (Some("all"), None) => {
             let mut all: Vec<Shown> = s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect();
             all.extend(s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)));
             all.extend(s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())));
             all.extend(crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())));
             all.extend(joint_items(s));
+            all.extend(s.doc.cable_routes.iter().map(|r| Shown::Route(r.id)));
             all
         }
-        (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, all)"))),
+        (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, routes, all)"))),
         (None, Some(_)) => {
             let keys = item_keys(p, cmd)?;
             if keys.is_empty() {
@@ -1620,9 +1662,11 @@ struct OwnStates {
     occurrences: Vec<Vec<u64>>,
     origin: Vec<String>,
     hidden_sketches: Vec<u64>,
+    hidden_sketch_copies: BTreeMap<u64, BTreeSet<Vec<u64>>>,
     shown_sketches: Vec<u64>,
     joints: Vec<u64>,
     joint_origins: Vec<String>,
+    routes: Vec<u64>,
     folders: Vec<String>,
     component_origins: Vec<Vec<u64>>,
     weld_symbols: Vec<u64>,
@@ -1636,9 +1680,11 @@ impl OwnStates {
             occurrences: v.hidden_occurrences.clone(),
             origin: v.hidden_origin.clone(),
             hidden_sketches: v.hidden_sketches.clone(),
+            hidden_sketch_copies: v.hidden_sketch_copies.clone(),
             shown_sketches: v.shown_sketches.clone(),
             joints: v.hidden_joints.clone(),
             joint_origins: v.hidden_joint_origins.clone(),
+            routes: v.hidden_routes.clone(),
             folders: v.hidden_folders.clone(),
             component_origins: v.shown_component_origins.clone(),
             weld_symbols: v.hidden_weld_symbols.clone(),
@@ -1646,7 +1692,7 @@ impl OwnStates {
         }
     }
 
-    /// How many bodies, placements, construction and origin items, joints, sketches, browser
+    /// How many bodies, placements, construction and origin items, joints, cable routes, sketches, browser
     /// folders and groups and weld symbols are hidden or shown in `v` and were not before, each
     /// counted once.
     fn changed(&self, v: &crate::Visibility) -> usize {
@@ -1657,14 +1703,21 @@ impl OwnStates {
             let (before, after): (HashSet<&T>, HashSet<&T>) = (before.iter().collect(), after.iter().collect());
             before.symmetric_difference(&after).copied().collect()
         }
-        // A sketch has two settings (hidden, shown although a feature uses it) but one state.
-        let sketches = moved(&self.hidden_sketches, &v.hidden_sketches).union(&moved(&self.shown_sketches, &v.shown_sketches)).count();
+        // Count each sketch once even if both its shared eye and its copy settings changed.
+        let mut sketches = moved(&self.hidden_sketches, &v.hidden_sketches);
+        sketches.extend(moved(&self.shown_sketches, &v.shown_sketches));
+        for id in self.hidden_sketch_copies.keys().chain(v.hidden_sketch_copies.keys()) {
+            if self.hidden_sketch_copies.get(id) != v.hidden_sketch_copies.get(id) {
+                sketches.insert(id);
+            }
+        }
         moved(&self.bodies, &v.hidden_bodies).len()
             + moved(&self.occurrences, &v.hidden_occurrences).len()
             + moved(&self.origin, &v.hidden_origin).len()
-            + sketches
+            + sketches.len()
             + moved(&self.joints, &v.hidden_joints).len()
             + moved(&self.joint_origins, &v.hidden_joint_origins).len()
+            + moved(&self.routes, &v.hidden_routes).len()
             + moved(&self.folders, &v.hidden_folders).len()
             + moved(&self.component_origins, &v.shown_component_origins).len()
             + moved(&self.weld_symbols, &v.hidden_weld_symbols).len()
@@ -1705,6 +1758,7 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
         // change at all (no undo step, no unsaved changes).
         match it {
             Shown::Sketch(id) => {
+                v.hidden_sketch_copies.remove(id);
                 if visible {
                     v.hidden_sketches.retain(|x| x != id);
                     if used.contains(id) && !v.shown_sketches.contains(id) {
@@ -1731,6 +1785,13 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     v.hidden_joints.retain(|x| x != id);
                 } else if !v.hidden_joints.contains(id) {
                     v.hidden_joints.push(*id);
+                }
+            }
+            Shown::Route(id) => {
+                if visible {
+                    v.hidden_routes.retain(|x| x != id);
+                } else if !v.hidden_routes.contains(id) {
+                    v.hidden_routes.push(*id);
                 }
             }
             Shown::Occurrence(path) => {
@@ -2046,6 +2107,7 @@ fn toggle_category(s: &mut Session, cmd: &str, names: &[String], sketches: bool)
         }
     }
     for id in &sketch_ids {
+        v.hidden_sketch_copies.remove(id);
         if visible {
             v.hidden_sketches.retain(|x| x != id);
         } else if !v.hidden_sketches.contains(id) {
@@ -2320,7 +2382,7 @@ fn sketch_row_visible(s: &Session, prefix: &str, component: u64, path: Option<&[
         return false;
     }
     !s.item_folder_hidden(prefix, component, "sketches", &id.to_string())
-        && !s.visibility.hidden_sketches.contains(&id)
+        && !s.sketch_hidden(id, path)
         && (s.active_sketch == Some(id)
             || s.feature_edit_sketch == Some(id)
             || s.visibility.shown_sketches.contains(&id)
@@ -2522,6 +2584,16 @@ fn collect_component_keys(
             keys.add_closed("namedviews".into())?;
             keys.add_closed("origin".into())?;
         }
+        // Named Selections and Exploded Views start open: Expand All and Collapse All fold them
+        // like the other root folders (#35493). Expand All Visible leaves them as they are.
+        if !visible_only {
+            if !s.doc.named_selections.is_empty() {
+                keys.open.insert("namedselections".into());
+            }
+            if !s.doc.assembly.exploded.is_empty() || !s.exploded.is_empty() {
+                keys.open.insert("explodedviews".into());
+            }
+        }
         if !s.doc.canvases.is_empty() {
             keys.add_open_or_close("canvases".into(), !visible_only || !s.folder_hidden("c0/canvases"))?;
         }
@@ -2693,10 +2765,11 @@ fn feature_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Shown>> {
 
 fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "document.units";
-    let u = str_(p, "units").ok_or_else(|| bad(cmd, "`units` is required"))?;
-    if !["mm", "cm", "m", "in", "ft"].contains(&u) {
-        return Err(bad(cmd, "`units` must be mm, cm, m, in or ft"));
-    }
+    let u = match p.get("units") {
+        None => return Err(bad(cmd, "`units` is required")),
+        Some(Value::String(u)) if crate::schema::browser::DESIGN_UNITS.contains(&u.as_str()) => u.as_str(),
+        Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
+    };
     let old = s.doc.units.clone();
     let reply = |kept: Vec<String>| {
         serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
@@ -2708,6 +2781,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
     let before = s.doc.length_inputs();
     let solved = s.solved_sketches();
+    let was = s.doc.clone();
     s.doc_mut().units = u.to_string();
     // Unit-less user parameters holding a bare number read it in the design's units where they
     // stand for lengths. If any input moved, those numbers keep the old unit, written out.
@@ -2753,9 +2827,32 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, kind) in rewritten {
         s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
     }
-    s.doc_mut().preserve_configuration_units(&old, &kept);
+    let scale = match solidcraft_doc::expr::unit_info(&old) {
+        Some((solidcraft_doc::expr::Kind::Length, scale)) => Some(scale),
+        _ => None,
+    };
+    let with_unit = |cell: &str, values: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>| {
+        use solidcraft_doc::expr;
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+        // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
+        // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
+        let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
+            expr::differs_between_design_units(cell, &look)
+        } else {
+            expr::eval_with_units_given(cell, &look).is_some()
+        };
+        if stays {
+            return None;
+        }
+        super::clipboard_foreign::length_with_unit(cell, &old, scale?, values)
+    };
+    s.doc_mut().preserve_configuration_units(&old, &kept, &with_unit);
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
+    }
+    // The open Edit Face is no feature yet: its moves keep their size too.
+    if let Some(form) = s.forms_prototype.as_deref_mut() {
+        form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
     reply(kept)
@@ -2786,7 +2883,7 @@ pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_vi
     solidcraft_viewport::stated_frame(c)?;
     let cam: solidcraft_viewport::Camera = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     if !cam.is_valid() {
-        return Err(camera_problem(&cam).into());
+        return Err(camera_problem(&cam));
     }
     Ok((cam, has_frame(c)))
 }
@@ -2811,6 +2908,12 @@ pub(crate) fn saved_view_form(c: &Value) -> std::result::Result<solidcraft_doc::
 /// The camera `view.apply` turns to for a `camera` it is given, as the handler reads it (and
 /// `ApplyCamera`, its contract type), or the message the handler refuses it with.
 pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera, String> {
+    if has_eye(c) {
+        return eye_camera_form(c);
+    }
+    if c.get("position").is_some() && !has_orbit_angles(c) {
+        return Err("camera `position` is not read: give the point the camera looks from as `eye`, with `target`".into());
+    }
     if c.get("up").is_some() {
         return Err("camera `up` is not supported: the up axis comes from the design settings".into());
     }
@@ -2826,18 +2929,90 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
     }
     let cam = solidcraft_viewport::Camera { roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI), ..camera_of(&v) };
     if !usable_camera(&cam) {
-        return Err(camera_problem(&cam).into());
+        return Err(camera_problem(&cam));
     }
     Ok(cam)
 }
 
-/// Why a camera that is not [`usable_camera`] is refused: its field of view when the camera would be
-/// usable at 0 (orthographic), else the numbers or the distance.
-pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> &'static str {
+/// Whether a camera is placed by the point it looks from ([`eye_camera_form`]).
+fn has_eye(c: &Value) -> bool {
+    c.get("eye").is_some() && !has_orbit_angles(c)
+}
+
+/// A complete angle form keeps its original interpretation even with extra camera metadata.
+fn has_orbit_angles(c: &Value) -> bool {
+    ["target", "yaw", "pitch", "distance"].iter().all(|key| c.get(*key).is_some())
+}
+
+/// A camera given by the point it looks from: `eye` and `target` in world mm, the screen's up
+/// leaning to `up` (a world direction; default: the world's +Z, as `roll` 0) or turned by `roll`,
+/// and `fov`. Its angles come out about the world's Z-up axes (`frame: null`); `view.apply`
+/// expresses them in the design's frame or viewport up axis, keeping the view. Agents think
+/// of a camera this way, and the angles the other form wants are easy to get
+/// wrong (degrees for radians, the sign of the yaw).
+fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera, String> {
+    use cad_geom::view_orientation::{EyeRefusal, eye_angles};
+    for key in ["yaw", "pitch", "distance", "frame"] {
+        if c.get(key).is_some() {
+            return Err(format!("camera `{key}` is not read with `eye`: the eye and the target give the direction and the distance"));
+        }
+    }
+    if c.get("up").is_some() && c.get("roll").is_some() {
+        return Err("give camera `up` or `roll`, not both".into());
+    }
+    let point = |key: &str| -> std::result::Result<cad_values::Vec3, String> {
+        let v = c.get(key).ok_or_else(|| format!("camera `{key}` is required with `eye`"))?;
+        serde_json::from_value::<cad_values::Vec3>(v.clone())
+            .ok()
+            .filter(|p| p.is_finite())
+            .ok_or_else(|| format!("camera `{key}` must be a point [x, y, z] of finite numbers in mm"))
+    };
+    let (eye, target) = (point("eye")?, point("target")?);
+    let fov = match c.get("fov") {
+        Some(value) => value.as_f64().ok_or("camera `fov` must be a number in radians")?,
+        None => 0.0,
+    };
+    let up = match c.get("up") {
+        Some(up) => Some(
+            serde_json::from_value::<cad_values::Vec3>(up.clone())
+                .ok()
+                .filter(|u| u.is_finite())
+                .ok_or("camera `up` with `eye` must be a world direction [x, y, z]")?,
+        ),
+        None => None,
+    };
+    let angles = eye_angles(eye, target, up).map_err(|refusal| match refusal {
+        EyeRefusal::EyeOnTarget => "camera `eye` must be away from `target`",
+        EyeRefusal::UpAlongSight => "camera `up` must not point along the line from `eye` to `target`",
+    })?;
+    let roll = match (up, c.get("roll")) {
+        (None, Some(value)) => value.as_f64().filter(|r| r.is_finite()).ok_or("camera `roll` must be a finite number in radians")?,
+        _ => angles.roll,
+    };
+    let cam = solidcraft_viewport::Camera {
+        target,
+        yaw: angles.yaw,
+        pitch: angles.pitch,
+        distance: angles.distance,
+        fov,
+        roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI),
+        frame: None,
+        ..Default::default()
+    };
+    if !usable_camera(&cam) {
+        return Err(camera_problem(&cam));
+    }
+    Ok(cam)
+}
+
+/// Why a camera that is not [`usable_camera`] is refused: its field of view, named with its value
+/// and the limit, when the camera would be usable at 0 (orthographic), else the numbers or the
+/// distance. Every command that takes a camera, and the screenshot tool, give this one rule.
+pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> String {
     if (solidcraft_viewport::Camera { fov: 0.0, ..*cam }).is_valid() {
-        "camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"
+        format!("camera `fov` is {}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)", cam.fov)
     } else {
-        "the camera must be finite with a positive distance"
+        "the camera must be finite with a positive distance".into()
     }
 }
 
@@ -2871,6 +3046,11 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_frame(c) {
         v.frame = s.doc.view_frame;
     }
+    // Saved for `view.apply` to go to, as Home is: a view it would refuse (a field of view outside
+    // 0 up to π, say) is not kept.
+    if !usable_camera(&camera_of(&v)) {
+        return Err(bad(cmd, camera_problem(&camera_of(&v))));
+    }
     let n = s.doc.named_views.len();
     v.name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.chars().count() <= 128 => n.to_string(),
@@ -2895,10 +3075,10 @@ fn view_set_home(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_frame(c) {
         v.frame = s.doc.view_frame;
     }
-    // Home must be a camera `view.apply` can go to: a field of view below 0 is refused here,
-    // and the Home kept so far stays.
+    // Home must be a camera `view.apply` can go to: a field of view outside 0 up to π is refused
+    // here, and the Home kept so far stays.
     if !usable_camera(&camera_of(&v)) {
-        return Err(bad(cmd, "the camera's field of view must be 0 or more"));
+        return Err(bad(cmd, camera_problem(&camera_of(&v))));
     }
     s.doc_mut().home_view = Some(solidcraft_doc::NamedView { name: String::new(), ..v });
     reply(cmd, ViewHome { home: s.doc.home_view.clone(), param_warnings: Vec::new() })
@@ -3004,10 +3184,17 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `view` or `camera`, not both")),
         (None, None) => return Err(bad(cmd, "`view` (a name) or `camera` is required")),
         // A camera given without a `frame` key is read in the design's own frame; one with a
-        // `frame` (null: no design frame) is turned into it, keeping the view it shows.
+        // `frame` (null: no design frame) is turned into it, keeping the view it shows. So is one
+        // given by its `eye`, whose angles are about the world's axes.
         (None, Some(c)) => {
             let cam = applied_camera_form(c).map_err(|e| bad(cmd, e))?;
-            if has_frame(c) { cam.in_frame(s.doc.view_frame) } else { solidcraft_viewport::Camera { frame: s.doc.view_frame, ..cam } }
+            if has_eye(c) {
+                cam.in_frame(s.doc.view_frame).in_up_axis(s.view_up_axis)
+            } else if has_frame(c) {
+                cam.in_frame(s.doc.view_frame)
+            } else {
+                solidcraft_viewport::Camera { frame: s.doc.view_frame, ..cam }
+            }
         }
         (Some(name), None) => match crate::view::home_view(s).filter(|_| name.eq_ignore_ascii_case("home")) {
             // The design's own Home view, when it keeps one (#19972).
@@ -3249,6 +3436,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         cusp_healed: report.cusp_healed.as_ref().map(solidcraft_kernel::CurveCuspHeal::summary),
         seam_healed: report.seam_healed.as_ref().map(solidcraft_kernel::SeamHeal::summary),
+        loop_healed: report.loop_healed.as_ref().map(solidcraft_kernel::LoopHeal::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -3405,7 +3593,7 @@ enum Aside {
 }
 
 /// The history marker at `marker`, and the model built to it.
-fn set_marker(s: &mut Session, marker: Option<usize>) {
+pub(super) fn set_marker(s: &mut Session, marker: Option<usize>) {
     if s.doc.marker != marker {
         let before = s.doc.clone();
         s.doc_mut().marker = marker;
@@ -3560,6 +3748,14 @@ fn validate_body_rename(s: &Session, cmd: &str, old: &str, name: &str, live_has:
 /// renames (`A -> X`, `B -> A`) double-remapping a reference that typed/anchor remapping
 /// already rewrote.
 fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BTreeMap<String, String>, has_chain: bool) -> Result<()> {
+    // A consumed tool is absent from the live bodies, but Combine still needs its name on replay.
+    // Compare both sides after the simultaneous rename, including when a tool itself moves aside.
+    if let FeatureKind::Combine { target, tools, .. } = &f.kind {
+        let renamed = renames.get(&target.0).unwrap_or(&target.0);
+        if tools.iter().any(|tool| tool != target && renames.get(&tool.0).unwrap_or(&tool.0) == renamed) {
+            return Err(bad(cmd, format!("`{renamed}` would be both target and tool of Combine feature `{}`; choose a different body name", f.name)));
+        }
+    }
     // The bodies a join/cut/intersect may change (a primitive's `targets`) are kept beside
     // the feature's kind, not in it (#1108).
     for b in &mut f.participants {
@@ -3879,12 +4075,23 @@ fn apply_feature_body_renames(
         f.body_names.clear();
     } else if let Some((names, slots)) = f.pattern_pins(&siblings, &own_left_out, own_layout.as_ref()) {
         // A body Pattern keeps the names of the skipped copies and left-out sources in their places.
+        f.pattern_names_by_place = f.stores_by_place(siblings.len(), own_layout.as_ref());
         f.body_names = names;
         for &(_, k, target) in &indexed {
             if let Some(slot) = slots.get(k) {
                 f.set_requested_body_name(*slot, target);
             }
             if let Some(stored) = slots.get(k).and_then(|slot| f.body_names.get_mut(*slot)) {
+                *stored = target.to_string();
+            }
+        }
+    } else if let Some(places) = f.pin_touching_names(&siblings, own_layout.as_ref()) {
+        // While some of a Join's copies touch, a piece has the place of one of them, and the names
+        // of the others wait in theirs.
+        for &(_, k, target) in &indexed {
+            let Some(place) = places.get(k) else { continue };
+            f.set_requested_body_name(*place, target);
+            if let Some(stored) = f.body_names.get_mut(*place) {
                 *stored = target.to_string();
             }
         }
@@ -4253,6 +4460,14 @@ pub(crate) fn only_lost_before(before: &solidcraft_doc::Model, trial: &Session, 
     earlier && trial.model.failed_sketch_shown(&trial.doc, id).is_some()
 }
 
+/// Validated placement and explicit-plane frame shared by `redefine_sketch`, `redefine_in_place`,
+/// and `redefine_after` so invalid inputs fail before any timeline reorder runs.
+struct RedefineTarget {
+    author_path: Vec<u64>,
+    frame: Option<&'static str>,
+    placement: solidcraft_doc::Mat,
+}
+
 fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.redefine";
     let key = match p.get("sketch") {
@@ -4267,14 +4482,20 @@ fn redefine_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("plane").is_none() {
         return Err(bad(cmd, "`plane` is required"));
     }
+    let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
+    let component = feature.component;
+    let author_path = super::sketch::author_path_for_rebind(s, feature, p, cmd)?;
+    let frame = super::sketch::plane_frame(p, cmd)?;
+    let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
+    let target = RedefineTarget { author_path, frame, placement };
     let later = later_plane(s, id, p, cmd)?;
-    let out = match redefine_in_place(s, id, p, cmd) {
+    let out = match redefine_in_place(s, id, p, cmd, &target) {
         Ok(out) => out,
         // A construction plane made after the sketch may be built from features that come after
         // the sketch too, which redefine can't see where the sketch is (#14675). The sketch moves
         // to just after the plane first, in the same step.
         Err(error) => match later {
-            Some(plane) => redefine_after(s, id, plane, p, cmd)?,
+            Some(plane) => redefine_after(s, id, plane, p, cmd, &target)?,
             None => return Err(error),
         },
     };
@@ -4293,7 +4514,7 @@ fn later_plane(s: &Session, id: u64, p: &Value, cmd: &str) -> Result<Option<u64>
 /// Redefine sketch `id` onto construction plane `plane`, which comes after it: the sketch moves to
 /// just after the plane in the timeline, then goes on it. Refused, with why, when the plane uses
 /// the sketch or the move breaks a feature that worked.
-fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) -> Result<RedefineSketchResult> {
+fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str, target: &RedefineTarget) -> Result<RedefineSketchResult> {
     let name = |s: &Session, id: u64| s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let (sketch, plane_name) = (name(s, id), name(s, plane));
     let to = s.doc.feature_index(plane).ok_or_else(|| bad(cmd, "plane disappeared"))?;
@@ -4328,7 +4549,7 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) ->
             ),
         ));
     }
-    let mut out = redefine_in_place(&mut moved, id, p, cmd)?;
+    let mut out = redefine_in_place(&mut moved, id, p, cmd, target)?;
     s.doc = moved.doc;
     s.pending_moves = moved.pending_moves;
     s.exploded = moved.exploded;
@@ -4341,13 +4562,9 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) ->
 }
 
 /// Redefine sketch `id` where it is in the timeline: its new plane may only use what comes before it.
-fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<RedefineSketchResult> {
-    let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
-    let component = feature.component;
+fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str, target: &RedefineTarget) -> Result<RedefineSketchResult> {
+    let component = s.doc.feature(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?.component;
     let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "sketch disappeared"))?;
-    let author_path = super::sketch::author_path_for_rebind(s, feature, p, cmd)?;
-    let frame = super::sketch::plane_frame(p, cmd)?;
-    let placement = solidcraft_doc::EmbossFace::component_frame(&s.placed_document(), component, &author_path)?;
     let marker = s.doc.marker;
     let mut baseline = s.scratch();
     baseline.doc_mut().marker = Some(index + 1);
@@ -4356,7 +4573,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     let evaluated_plane = baseline.model.state().sketch(id).map(|resolved| resolved.plane);
     let mut trial = s.scratch();
     trial.active_component = component;
-    trial.active_occurrence_path = (!author_path.is_empty()).then_some(author_path);
+    trial.active_occurrence_path = (!target.author_path.is_empty()).then(|| target.author_path.clone());
     // A new attachment may only depend on geometry preceding this sketch.
     trial.doc_mut().marker = Some(index);
     trial.refresh();
@@ -4422,6 +4639,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     }
     if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
+        sketch.plane_translation = None;
         // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
         sketch.view.no_plane_chosen = false;
     }
@@ -4448,8 +4666,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
         }
         _ => None,
     });
-    let note = frame.and_then(|f| super::sketch::frame_note(Some(f), &placement)).map(str::to_string);
-    let frame = frame.and_then(PlaneFrame::from_name);
+    let note = target.frame.and_then(|f| super::sketch::frame_note(Some(f), &target.placement)).map(str::to_string);
+    let frame = target.frame.and_then(PlaneFrame::from_name);
     let flip = flipped.map(|about_y| if about_y { FlipAxis::Y } else { FlipAxis::X });
     Ok(RedefineSketchResult { sketch: id, attachment, flip, frame, note, created: None, param_warnings: Vec::new() })
 }
@@ -4826,6 +5044,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "solidcore")]
+    /// #38276: `doc.open` answers with the parts of a STEP file as their check healed them, so a
+    /// join right after the first open of a file builds as it does once the checked import is kept.
+    /// So does a design holding the file, saved without its model.
+    ///
+    /// The part is the prism 10 high over the region between y = 0 and the wavy curve from (40, 20)
+    /// to (0, 20), two cubic Béziers. With h the height over y = 20, a Bézier's area is the sum
+    /// over i = 0..3, j = 0..2 of 3 h_i (x_j - x_(j+1)) C(3,i) C(2,j) / (6 C(5,i+j)):
+    /// h (0, 6, 0, 1/4), x (40, 33, 26.5, 20.25) gives 4979/160, and h (1/4, 1/2, 7, 0),
+    /// x (20.25, 14, 8, 0) gives 6333/160, 70.7 together. Volume 10 (40 * 20 + 70.7) = 8707 mm3.
+    /// The box adds the half of it outside the part, 5 * 5 * 5 = 125 mm3. The file's wall lies
+    /// within 1.24e-3 mm of the curve over less than 440 mm2, which moves either by under 0.55 mm3.
+    #[test]
+    fn a_join_right_after_the_first_open_of_a_step_file_works_on_the_part_its_check_healed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-38276-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let step = dir.join("part.step");
+        std::fs::write(&step, text).unwrap();
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(text.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        let design = dir.join("holder.sc");
+        std::fs::write(&design, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        let volume = |s: &Session| {
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            solidcraft_kernel::measure_mass(&state.bodies[0].body).unwrap().volume
+        };
+        for path in [&step, &design] {
+            // Neither this process's last read nor a kept import: the check is this open's own.
+            solidcraft_kernel::forget_recent_step_imports();
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "reuse_import": false}));
+            assert!(!s.model.has_pending_import_checks(), "{}: the check ended and what it healed is in", path.display());
+            assert!((volume(&s) - 8707.0).abs() < 0.55, "{}: {}", path.display(), volume(&s));
+            let part = s.model.state().bodies[0].name.clone();
+            let corner = json!({"length": 10, "width": 5, "height": 5, "corner": [-5, 5, 2], "operation": "join", "targets": [part]});
+            run(&mut s, "solid.box", corner);
+            assert!((volume(&s) - 8832.0).abs() < 0.55, "{}: {}", path.display(), volume(&s));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// `doc.open` waits for the check of the parts only where the session answers with it (a
+    /// window's own open shows at the speed of the read), and a stop ends the wait: the design
+    /// opens, says the check still runs, and leaves it running.
+    #[test]
+    fn a_step_file_opens_at_once_when_the_session_does_not_wait_or_is_stopped() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-stop-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A name of its own, so no other test's ended check is taken.
+        let text = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoOpened'");
+        let step = dir.join("block.step");
+        std::fs::write(&step, &text).unwrap();
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(text.as_bytes(), "block.step").unwrap().kind, None).unwrap();
+        let design = dir.join("holder.sc");
+        std::fs::write(&design, solidcraft_io::write_design_container(&doc).unwrap()).unwrap();
+        let note = "stopped waiting for SMLib's check of the imported parts; the check is still running";
+        let noted = |r: &Value| r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str() == Some(note)));
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        for path in [&step, &design] {
+            solidcraft_kernel::forget_recent_step_imports();
+            let params = json!({"path": path.to_string_lossy(), "reuse_import": false});
+            let mut shown = Session::default();
+            shown.set_answers_import_checks(false);
+            let r = run(&mut shown, "doc.open", params.clone());
+            assert!(shown.model.checking_imports() && !noted(&r), "{r}");
+            let mut s = Session::default();
+            let stop = s.stop_token();
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                stop.stop();
+            });
+            let r = run(&mut s, "doc.open", params);
+            stopper.join().unwrap();
+            assert!(noted(&r), "{r}");
+            assert!(s.model.checking_imports(), "the check is left running");
+        }
+        drop(open);
+        // With the check free to end, the reply names the part it finds needs repair.
+        solidcraft_kernel::forget_recent_step_imports();
+        let mut s = Session::default();
+        let r = run(&mut s, "doc.open", json!({"path": step.to_string_lossy(), "reuse_import": false}));
+        let named = "solid 'BlocoOpened': needs repair before it can be modelled: SMLib's check fails it: ";
+        assert!(r["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with(named)))), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn body_repair_covers_bad_gap_and_unlocks_boolean_join() {
         let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
@@ -4979,6 +5287,50 @@ mod tests {
             Ok(_) => s.model.results.last().and_then(|r| r.error.clone()).expect("the join fails once its check is settled"),
         };
         assert!(error.contains("SMLib's check refuses the result"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A window's cut that the check refuses is tried again beside the window, not by the frame
+    /// that settles the check: that frame evaluates nothing, and a later one takes what was made.
+    #[test]
+    fn a_windows_refused_cut_is_tried_again_beside_the_session() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-retry-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            assert!(!s.doc.certify_geometry);
+            let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+            let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
+            s.model.result(id).and_then(|f| f.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+            s.set_background_checks(true);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 10, "width": 10, "height": 10, "corner": [15, 25, 5], "operation": "cut", "targets": ["Bloco"]}),
+            );
+            if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
+                return; // One core: the checks run in line.
+            }
+            assert!(s.model.checking_features(), "the cut's check runs beside the window");
+            assert!(s.model.settle_feature_checks(true), "it refuses the cut");
+            let before = s.evaluations;
+            assert!(!s.settle_feature_checks(false), "this frame only starts the second try");
+            let began = std::time::Instant::now();
+            loop {
+                assert!(s.evaluations == before && s.model.checking_features(), "nothing is evaluated here while it runs");
+                if s.settle_feature_checks(false) {
+                    break;
+                }
+                assert!(began.elapsed().as_secs() < 300);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!s.model.checking_features() && !s.settle_feature_checks(false), "it is not tried without end");
+            let error = s.model.results.last().and_then(|r| r.error.clone()).expect("the certified try is refused too");
+            assert!(error.contains("SMLib's check refuses the result"), "{error}");
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5291,6 +5643,41 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": ["C"], "visible": false}));
         assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
         assert_eq!(s.visibility.hidden_bodies, ["C"], "and nothing is shown");
+    }
+
+    /// An `isolate`, `unisolate` or `clear` that is not true or false is refused with its name. It
+    /// used to be read as off, so `isolate: "true"` showed the body without hiding the rest, and
+    /// `clear: 1` on `browser.isolate` isolated the selection instead of ending the Isolate.
+    #[test]
+    fn an_isolate_flag_that_is_not_true_or_false_is_refused_not_read_as_off() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        s.selection = vec![crate::Sel::Face { body: "B".into(), index: 0, point: Default::default() }];
+        for clear in [json!("true"), json!(1), json!([true])] {
+            let error = s.execute("browser.isolate", &json!({"clear": clear})).unwrap_err().to_string();
+            assert!(error.contains("`clear` must be true or false"), "{error}");
+            assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.before_isolate.is_none(), "nothing was isolated");
+        }
+        for isolate in [json!("true"), json!(1), json!({})] {
+            let error = s.execute("browser.visibility", &json!({"items": ["B"], "visible": true, "isolate": isolate})).unwrap_err().to_string();
+            assert!(error.contains("`isolate` must be true or false"), "{error}");
+            assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.before_isolate.is_none(), "nothing was isolated");
+        }
+        run(&mut s, "browser.visibility", json!({"items": ["B"], "visible": true, "isolate": true}));
+        assert_eq!(s.visibility.hidden_bodies, ["A"]);
+        for unisolate in [json!("true"), json!(1)] {
+            let error = s.execute("browser.visibility", &json!({"visible": true, "unisolate": unisolate})).unwrap_err().to_string();
+            assert!(error.contains("`unisolate` must be true or false"), "{error}");
+            assert_eq!(s.visibility.hidden_bodies, ["A"], "the Isolate is still in effect");
+        }
+        // A flag left out, null or false is a plain show, as before.
+        for isolate in [json!(null), json!(false)] {
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": true, "isolate": isolate}));
+            assert!(s.visibility.hidden_bodies.is_empty(), "shown, nothing else hidden");
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        }
+        run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
+        assert!(s.visibility.hidden_bodies.is_empty());
     }
 
     /// #8120: a body hidden before the Isolate and renamed during it stays hidden after Unisolate,
@@ -5812,6 +6199,25 @@ mod tests {
             solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rename_body_cannot_turn_a_combine_tool_into_its_target() {
+        let mut s = Session::default();
+        for x in [0, 5] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2"], "operation": "join", "name": "JoinBoxes"}));
+        assert_eq!(names(&s), ["Body1"]);
+        let before = serde_json::to_value(&*s.doc).unwrap();
+        for params in [json!({"body": "Body1", "name": "Body2"}), json!({"bodies": ["Body1"], "name": "Body2"})] {
+            let error = s.execute("body.rename", &params).unwrap_err().to_string();
+            assert!(error.contains("JoinBoxes") && error.contains("Body2"), "{error}");
+            assert_eq!(serde_json::to_value(&*s.doc).unwrap(), before);
+            assert_eq!(names(&s), ["Body1"]);
+        }
+        run(&mut s, "body.rename", json!({"body": "Body1", "name": "Joined"}));
+        assert_eq!(names(&s), ["Joined"]);
     }
 
     /// A body takes the name of a body a Remove feature removed (#28147): the removed body moves
@@ -6752,6 +7158,61 @@ mod tests {
     }
 
     #[test]
+    fn redefine_onto_a_later_plane_rejects_ambiguous_author_path_before_reordering() {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "parent": 0}));
+        let first = part["occurrence"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch4"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch4", "distance": 5, "name": "Extrude1"}));
+        let path = line_sketch(&mut s, "Sketch5", json!("XZ"), [0.0, 0.0], [0.0, 40.0]);
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Sketch5", "curve": path}, "t": 0.5, "name": "Plane5"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [20, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let before = order(&s);
+
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5"})).unwrap_err().to_string();
+        assert!(err.contains("sketch author placement is ambiguous"), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "author_path": [999_999]})).unwrap_err().to_string();
+        assert!(err.contains("the placement no longer exists"), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+
+        // With a valid author_path, validation succeeds and the later-plane reorder check runs.
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "author_path": [first]})).unwrap_err().to_string();
+        assert!(err.contains("Plane5") && err.contains("comes after Sketch4") && err.contains("Extrude1"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+    }
+
+    #[test]
+    fn redefine_onto_a_later_plane_rejects_invalid_frame_before_reordering() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sketch4"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Sketch4", "distance": 5, "name": "Extrude1"}));
+        let path = line_sketch(&mut s, "Sketch5", json!("XZ"), [0.0, 0.0], [0.0, 40.0]);
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Sketch5", "curve": path}, "t": 0.5, "name": "Plane5"}));
+        let before = order(&s);
+
+        // Rejected by PlaneFrame::deserialize at contract check time.
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "frame": "bogus"})).unwrap_err().to_string();
+        assert!(err.contains("`frame` must be \"world\" or \"component\""), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+
+        // Passes contract check, rejected by super::sketch::plane_frame before later_plane/redefine_after.
+        let err = s.execute("sketch.redefine", &json!({"sketch": "Sketch4", "plane": "Plane5", "frame": "component"})).unwrap_err().to_string();
+        assert!(err.contains("`frame` is for an explicit plane {origin, x_dir, y_dir}"), "{err}");
+        assert!(!err.contains("Extrude1") && !err.contains("comes after"), "{err}");
+        assert_eq!(order(&s), before, "nothing moved");
+    }
+
+    #[test]
     fn design_units_change_without_moving_geometry() {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
@@ -6774,6 +7235,39 @@ mod tests {
         assert!(s.doc.param("n").is_some_and(|p| p.expr == "3"), "the count stays bare");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.units, "mm");
+    }
+
+    /// A units value the command cannot use is refused with what is wrong with it and the units it
+    /// takes: a number, a list or a flag is not text (it used to be called missing), and a unit
+    /// in the wrong letter case or with a space is named back as it was typed.
+    #[test]
+    fn a_design_units_value_that_cannot_be_used_is_refused_naming_the_cause_and_the_units() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let (undo, units) = (s.undo.len(), s.doc.units.clone());
+        let refused =
+            |s: &mut Session, p: Value| s.execute("document.units", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        for (given, cause) in [
+            (json!({}), "is required"),
+            (json!({"units": null}), "(it is null)"),
+            (json!({"units": 5}), "(it is a number)"),
+            (json!({"units": true}), "(it is a true or false value)"),
+            (json!({"units": ["in"]}), "(it is a list)"),
+            (json!({"units": {"in": 1}}), "(it is an object)"),
+            (json!({"units": "MM"}), "(not `MM`)"),
+            (json!({"units": " mm"}), "(not ` mm`)"),
+            (json!({"units": "furlong"}), "(not `furlong`)"),
+            (json!({"units": ""}), "(not ``)"),
+        ] {
+            let message = refused(&mut s, given.clone());
+            assert!(message.contains(cause), "{given}: {message}");
+            assert!(cause == "is required" || message.contains("mm, cm, m, in, ft"), "the units it takes: {given}: {message}");
+        }
+        let long = refused(&mut s, json!({"units": "x".repeat(5000)}));
+        assert!(long.len() < 300, "a long value is not echoed whole: {} bytes", long.len());
+        assert_eq!((s.undo.len(), s.doc.units.clone()), (undo, units), "a refusal changes nothing");
+        run(&mut s, "document.units", json!({"units": "in"}));
+        assert_eq!(s.doc.units, "in");
     }
 
     /// A sum or a parameter with no unit typed straight into a feature is a length in the
@@ -6904,6 +7398,85 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("up") && message.contains("design") && message.contains("settings"), "{message}");
         assert_eq!(serde_json::to_value(s.camera).unwrap(), before);
+    }
+
+    /// A camera given by the point it looks from (`eye`, `target`, `up`) turns to that view: the
+    /// standard views come out the same as by name, the reply's angles replay it, and in a design
+    /// with its own frame it is the same world view. A refused one leaves the view alone.
+    #[test]
+    fn applying_a_camera_by_its_eye_looks_from_that_point() {
+        use cad_values::Vec3;
+        use solidcraft_viewport::vec::Vec3Ops;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let r = run(&mut s, "view.apply", json!({"camera": {"eye": [200, -200, 150], "target": [0, 0, 0]}}));
+        let c = s.camera.expect("a camera from the eye");
+        assert!(c.eye().dist(Vec3::new(200.0, -200.0, 150.0)) < 1e-9, "{c:?}");
+        assert!((c.yaw + std::f64::consts::FRAC_PI_4).abs() < 1e-12 && (c.distance - 102_500.0_f64.sqrt()).abs() < 1e-9, "{c:?}");
+        assert!(c.basis().1.dot(Vec3::Z) > 0.0 && c.roll == 0.0, "the screen's up leans to +Z: {c:?}");
+        // The reply is the camera as angles, and replays the same view (without its `up` axis,
+        // which `view.apply` leaves to the design settings).
+        assert!(r["camera"]["yaw"].is_number() && r["camera"].get("eye").is_none(), "{r}");
+        let mut replay = r["camera"].clone();
+        replay.as_object_mut().unwrap().remove("up");
+        run(&mut s, "view.apply", json!({"camera": replay}));
+        assert!(s.camera.unwrap().eye().dist(c.eye()) < 1e-9);
+        // Each standard view, looked at from its eye with its screen's up, is the same picture.
+        for view in ["front", "back", "left", "right", "top", "bottom", "iso"] {
+            run(&mut s, "view.apply", json!({"view": view}));
+            let named = s.camera.unwrap();
+            let (right, up, back) = named.basis();
+            let [e, t] = [named.eye(), named.target].map(|p| [p.x, p.y, p.z]);
+            run(&mut s, "view.apply", json!({"camera": {"eye": e, "target": t, "up": [up.x, up.y, up.z], "fov": named.fov}}));
+            let by_eye = s.camera.unwrap();
+            let (r2, u2, b2) = by_eye.basis();
+            assert!(
+                by_eye.eye().dist(named.eye()) < 1e-9 && r2.dist(right) < 1e-9 && u2.dist(up) < 1e-9 && b2.dist(back) < 1e-9,
+                "{view}: {named:?} {by_eye:?}"
+            );
+        }
+        // `up` turns the picture: from the front, +X up (its part along the line of sight left out).
+        run(&mut s, "view.apply", json!({"camera": {"eye": [0, -100, 0], "target": [0, 0, 0], "up": [1, 0.3, 0]}}));
+        assert!(s.camera.unwrap().basis().1.dist(Vec3::X) < 1e-9, "{:?}", s.camera);
+        // A design with its own frame (FRONT is +X): the angles are in that frame, the view is the same.
+        let mut right = solidcraft_viewport::Camera::default();
+        right.set_view(solidcraft_viewport::StandardView::Right);
+        run(&mut s, "view.frame", json!({"set": "front", "camera": right}));
+        assert!(s.doc.view_frame.is_some());
+        run(&mut s, "view.apply", json!({"camera": {"eye": [30, 40, 50], "target": [1, 2, 3]}}));
+        let framed = s.camera.unwrap();
+        assert_eq!(framed.frame, s.doc.view_frame);
+        assert!(framed.eye().dist(Vec3::new(30.0, 40.0, 50.0)) < 1e-9 && framed.basis().1.dot(Vec3::Z) > 0.0, "{framed:?}");
+        let before = serde_json::to_value(s.camera).unwrap();
+        for (camera, says) in [
+            (json!({"eye": [0, 0, 0], "target": [0, 0, 0]}), "away from"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "yaw": 0}), "`yaw` is not read with `eye`"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "distance": 5}), "`distance` is not read with `eye`"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "frame": null}), "`frame` is not read with `eye`"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "up": [0, 0, 1], "roll": 1}), "`up` or `roll`, not both"),
+            (json!({"eye": [0, 0, 9], "target": [0, 0, 0], "up": [0, 0, 1]}), "along the line"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "up": "z"}), "world direction"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "up": [0, 0, 0]}), "along the line"),
+            (json!({"eye": [0, -1], "target": [0, 0, 0]}), "`eye` must be a point"),
+            (json!({"eye": [0, -1, 0]}), "`target` is required"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "fov": -1}), "`fov` is -1, but must be a number"),
+            (json!({"position": [0, -1, 0], "target": [0, 0, 0]}), "as `eye`"),
+            (json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 9, "up": [0, 0, 1]}), "`up` is not supported"),
+        ] {
+            let err = s.execute("view.apply", &json!({"camera": camera})).unwrap_err().to_string();
+            assert!(err.contains(says), "{camera}: {err}");
+            assert_eq!(serde_json::to_value(s.camera).unwrap(), before, "{camera}: a refused camera leaves the view alone");
+        }
+    }
+
+    #[test]
+    fn applying_orbit_angles_ignores_eye_and_position_metadata() {
+        let mut s = Session::default();
+        let mut camera = json!({"target":[0,0,0],"yaw":0.2,"pitch":0.3,"distance":100});
+        let plain = run(&mut s, "view.apply", json!({"camera":camera}));
+        camera["eye"] = json!("metadata");
+        camera["position"] = json!([0, 0, 20]);
+        assert_eq!(run(&mut s, "view.apply", json!({"camera":camera})), plain);
     }
 
     #[test]
@@ -7046,6 +7619,52 @@ mod tests {
 
     /// The design keeps its own Home view (#19972): set from a camera, saved with the design,
     /// taken by `view.apply` home, undone in one step and reset to the iso view framing the model.
+    #[test]
+    fn a_named_view_the_camera_could_not_go_to_is_not_saved() {
+        let fov_limit = "must be a number from 0 up to, but not including, π radians";
+        // The same rule, naming the value and the limit, wherever a camera is saved, set as Home or applied.
+        {
+            let mut s = Session::default();
+            for fov in [json!(-1), json!(std::f64::consts::PI), json!(4), json!(1e9)] {
+                let camera = json!({"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.2, "distance": 100, "fov": fov});
+                for (id, p) in [
+                    ("view.save", json!({"name": "A", "camera": camera})),
+                    ("view.set_home", json!({"camera": camera})),
+                    ("view.apply", json!({"camera": camera})),
+                ] {
+                    let e = s.execute(id, &p).unwrap_err().to_string();
+                    assert!(e.contains(&format!("`fov` is {},", fov.as_f64().unwrap_or(f64::NAN))) && e.contains(fov_limit), "{id} {fov}: {e}");
+                }
+            }
+            assert!(s.doc.named_views.is_empty() && s.doc.home_view.is_none());
+            // A view an older file kept with such a field of view is refused naming it too.
+            let old = json!({"name": "Old", "target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 4.0});
+            s.doc_mut().named_views.push(serde_json::from_value(old).unwrap());
+            let e = s.execute("view.apply", &json!({"view": "Old"})).unwrap_err().to_string();
+            assert!(e.contains("`fov` is 4,") && e.contains(fov_limit), "{e}");
+            // A distance that is not positive is still a distance problem.
+            let flat = json!({"name": "Flat", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 0, "fov": 4}});
+            assert!(s.execute("view.save", &flat).unwrap_err().to_string().contains("positive distance"));
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+        // A field of view below 0 is a camera `view.apply` refuses, so it is refused here, not listed.
+        let unusable = json!({"name": "Bad", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": -1}});
+        let why = s.execute("view.save", &unusable).unwrap_err().to_string();
+        assert!(why.contains("`fov` is -1,"), "{why}");
+        assert!(s.doc.named_views.is_empty(), "nothing was saved");
+        // The upper limit is named too: 3.5 is not below 0, yet the camera cannot go there.
+        let too_wide = json!({"name": "Wide", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 3.5}});
+        let why = s.execute("view.save", &too_wide).unwrap_err().to_string();
+        assert!(why.contains("`fov` is 3.5,") && why.contains("not including, π"), "{why}");
+        assert!(s.doc.named_views.is_empty(), "nothing was saved");
+        let ok = json!({"name": "Good", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 0.5}});
+        run(&mut s, "view.save", ok);
+        let applied = run(&mut s, "view.apply", json!({"view": "Good"}));
+        assert_eq!(applied["camera"]["fov"], 0.5);
+        assert_eq!(run(&mut s, "view.list", json!({}))["views"].as_array().map(Vec::len), Some(1));
+    }
+
     #[test]
     fn the_home_view_is_set_saved_applied_and_reset() {
         let mut s = Session::default();
@@ -9766,6 +10385,79 @@ mod tests {
         assert!(!crate::view::sketch_shown(&s, sketch), "the copy that showed is hidden");
         assert!(crate::view::sketch_shown_at(&s, sketch, &[copy]), "the hidden copy shows");
         assert_eq!(r["changed"].as_u64(), Some(crate::cmd::browser::OwnStates::of(&before).changed(&s.visibility) as u64), "{r}");
+    }
+
+    #[test]
+    fn swap_visibility_moving_a_sketch_path_preserves_a_concurrent_hide() {
+        let mut start = solidcraft_doc::Visibility::default();
+        start.hidden_sketch_copies.entry(3).or_default().insert(vec![1, 2]);
+        let mut worker = start.clone();
+        worker.hidden_sketch_copies.insert(3, [vec![4, 2]].into());
+        let mut live = start.clone();
+        crate::merge_view(&mut live, &start, worker.clone());
+        assert_eq!(live, worker);
+        live.hidden_sketches.push(3);
+        live.hidden_sketch_copies.clear();
+        crate::merge_view(&mut live, &start, worker);
+        assert!(live.hidden_sketches.contains(&3) && live.hidden_sketch_copies.is_empty());
+    }
+
+    /// Two placements of the same assembly share their child occurrence id. One placement
+    /// shows just the rectangle and the other is hidden whole (#36863).
+    #[test]
+    fn swap_visibility_flips_mixed_sketches_in_repeated_assemblies() {
+        let mut s = Session::default();
+        let parent = run(&mut s, "component.create", json!({"name": "Assembly"}))["occurrence"].as_u64().unwrap();
+        let child = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+        let rect = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-12, -8], "p1": [12, 8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let circle = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence": parent, "translate": [36, 0, 0]}))["occurrence"].as_u64().unwrap();
+        let shown = |s: &Session, id| [crate::view::sketch_shown(s, id), crate::view::sketch_shown_at(s, id, &[copy, child])];
+        run(&mut s, "browser.visibility", json!({"items": [circle], "visible": false}));
+        run(&mut s, "browser.visibility", json!({"paths": [[copy]], "visible": false}));
+        assert_eq!(shown(&s, rect), [true, false]);
+        assert_eq!(shown(&s, circle), [false, false]);
+        let before = s.visibility.clone();
+        let result = run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(shown(&s, rect), [false, true]);
+        assert_eq!(shown(&s, circle), [true, true]);
+        assert!(!crate::view::sketch_shown_at(&s, rect, &[parent, child]));
+        let swapped = s.visibility.clone();
+        assert_eq!(result["visibility"], json!(swapped));
+        // A build that knows only the shared eyes may omit the last visibility setting
+        // on save. It keeps unknown top-level fields, so the hidden rectangle must survive.
+        let mut file: serde_json::Value = serde_json::from_str(&s.design().to_json()).unwrap();
+        assert_eq!(file["hidden_sketch_copies"], json!(swapped.hidden_sketch_copies));
+        assert!(file["visibility"].get("hidden_sketch_copies").is_none());
+        file.as_object_mut().unwrap().remove("visibility");
+        let kept = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+        assert_eq!(shown(&kept, rect), [false, true]);
+        let mut opened = reopen(&s);
+        assert_eq!(opened.visibility, swapped);
+        assert_eq!(shown(&opened, rect), [false, true]);
+        run(&mut opened, "browser.swap_visibility", json!({}));
+        assert_eq!(shown(&opened, rect), [true, false]);
+        assert_eq!(shown(&opened, circle), [false, false]);
+        run(&mut s, "browser.swap_visibility", json!({}));
+        assert_eq!(s.visibility, before);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, swapped);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.visibility, before);
+
+        run(&mut s, "browser.swap_visibility", json!({}));
+        let r = run(&mut s, "browser.visibility", json!({"items": [rect], "visible": true}));
+        assert_eq!(r["changed"], 1);
+        assert_eq!(shown(&s, rect), [true, true]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown(&s, rect), [false, true]);
+        run(&mut s, "browser.show_all", json!({}));
+        assert_eq!(shown(&s, rect), [true, true]);
     }
 
     #[test]

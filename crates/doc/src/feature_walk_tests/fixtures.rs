@@ -72,7 +72,38 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type":"surface_tspline","definition":{
                 "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
                 "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
-                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]}}),
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "attached":[{"side":"t0","body":"B","edges":[[5,0,0]],"order":"g1","pins":[{"edge":[5,0,0],"face":[5,-1,0]}]}]}),
+        ),
+        (
+            "surface_tspline_curves",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "attached":[{"side":"t1","curves":[{"sketch":1,"curve":"w1"}],"order":"g0"}]}),
+        ),
+        // A filled opening joined to its body: its rim's body, edges, own orders and marks.
+        (
+            "surface_tspline_fill",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "sewn":{"body":"B"},
+                "start":{"kind":"fill","spans":1,"offsets":[[0,0,1]],"rim":{"body":"B","edges":[[5,0,0],[5,10,0]],"order":"g1",
+                    "edge_orders":[{"edge":[5,0,0],"order":"g0"}],"corners":[{"at":[0,0,0],"as":"corner"}]}}}),
+        ),
+        // A replaced face: the face it takes the place of, and an edge with its own order. The
+        // offsets are displacements in the definition's frame, which its placement carries.
+        (
+            "surface_tspline_replace",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]},
+                "sewn":{"body":"B","face":{"name":"F1:top","at":[5,5,0]}},
+                "start":{"kind":"replace","spans":1,"offsets":[[0,0,1]],"order":"g0","edge_orders":[{"edge":[5,0,0],"order":"g1"}]}}),
         ),
         (
             "dogbone",
@@ -420,7 +451,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "edit_face", "body": "B", "face": o,
                 "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
                     "vectors": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]},
-                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true}),
+                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true,
+                "driven": [{"by": ["eface.x", "eface.y", "eface.z"], "points": [{"at": [0, 1]}, {"at": [1, 1], "weight": 0.5}]}]}),
         ),
         (
             "surface_morph",
@@ -459,6 +491,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "surface_trim_mutual",
             json!({"type": "surface_trim", "body": "B", "plane": plane("trim"), "keep": o, "with": "B", "keep_with": [o, o], "stitch": true, "extend": true}),
         ),
+        ("surface_inset", json!({"type": "surface_inset", "body": "B", "distance": "inset.distance", "keep": [o]})),
         ("move", json!({"type": "move", "bodies": ["B"], "translate": ["move.x", "move.y", "move.z"], "angle": "move.angle"})),
         (
             "capture_position",
@@ -573,7 +606,8 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "transform_face" => json!({"origin": p(8.0)}),
         "move" => json!({"rotate_axis": [0.0, 1.0, 0.0]}),
         "split_face" => json!({"wires": ["w1"], "direction": [0.0, 0.6, 0.8]}),
-        "unstitch" | "reverse_normal" => json!({"faces": [p(10.0)]}),
+        "unstitch" => json!({"faces": [p(10.0)], "edges": [p(11.0)]}),
+        "reverse_normal" => json!({"faces": [p(10.0)]}),
         _ => json!({}),
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {

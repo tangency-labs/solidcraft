@@ -602,6 +602,7 @@ fn rust(k: &Kernel, i: &Inputs) -> Result<Output, HarnessError> {
                 deriv_surfs: ds.as_ref().map(|[a, b]| [a.as_ref(), b.as_ref()]),
                 degree: *degree,
                 section_params: None,
+                homogeneous_spacing: false,
             };
             BSplineSurface::create_skinned_surface(k, &secs, opts).map(|s| {
                 o.push(1.0);

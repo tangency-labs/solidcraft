@@ -1677,7 +1677,9 @@ impl<'a> Celled<'a> {
 /// largest bound of the cells kept is the result, returned with the number of cells
 /// enclosed. A cell where either rate is not
 /// enclosed (a curve without one, or one discontinuous there) takes the plain bound and
-/// is halved like any other.
+/// is halved like any other. A cell whose bound is at most `enough` is not halved: a result
+/// of at most `enough` is a bound that halving might lower, one past `enough` is the same as
+/// without it, as long as the budget lasts.
 fn centred(
     first: &Curve,
     a: [f64; 2],
@@ -1685,7 +1687,7 @@ fn centred(
     second: &Curve,
     b: [f64; 2],
     br: Ivl,
-    halving: Halving,
+    (halving, enough): (Halving, f64),
 ) -> Result<(f64, usize)> {
     let mapped = |range: [f64; 2], s: Ivl, clip: Ivl| {
         let x = Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
@@ -1747,7 +1749,7 @@ fn centred(
             used += 1;
             let (bound, small) = cell(s0, s1)?;
             let m = 0.5 * (s0 + s1);
-            if small || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
+            if small || bound <= enough || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
                 upper = upper.max(bound);
             } else {
                 split.push((s0, m, s1, bound));
@@ -1772,8 +1774,77 @@ fn centred(
     Ok((upper, used))
 }
 
+/// Cells [`proved_apart`] encloses for one point before it gives the point up.
+const APART_BUDGET: usize = 256;
+
+/// Whether `first` over `a` is proved to leave `second` over `b` by more than `tol`: one of three
+/// points of `first` lies farther than `tol` from every point of `second`. `true` is a proof
+/// (every distance is a lower bound over a box of `second`), so every pairing of the two curves'
+/// points has a pair farther apart than `tol`, and no bound of [`curves`] over all of both, under
+/// any correspondence, is `tol` or less. `false` says nothing.
+///
+/// The cells of `second` that may come within `tol` of the point are halved, level by level. A
+/// cell wholly within `tol` of it ends the search for that point at once, so two curves that do
+/// lie together cost a few boxes, where the largest gap of two that do not is found by
+/// [`curves`] with thousands.
+pub(crate) fn proved_apart(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let ar = checked_range(a)?;
+    let br = checked_range(b)?;
+    let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
+    'point: for s in [0.5, 0.25, 0.75] {
+        let along = |r: [f64; 2], clip: Ivl| (r[0] + (r[1] - r[0]) * s).max(clip.lo).min(clip.hi);
+        let p = p_curve.enclosure(Ivl::from(along(a, ar)))?;
+        // The point of `second` at the same share of its range is within `tol`: no proof here.
+        let paired = q_curve.enclosure(Ivl::from(along(b, br)))?;
+        if norm(difference(p, paired))? <= tol {
+            continue;
+        }
+        let mut used = 0_usize;
+        let mut cells = vec![(br.lo, br.hi)];
+        while !cells.is_empty() {
+            used += cells.len();
+            if used > APART_BUDGET {
+                continue 'point;
+            }
+            let mut near = Vec::new();
+            for (lo, hi) in cells {
+                let gap = difference(p, q_curve.enclosure(Ivl::new(lo, hi))?);
+                if norm_lower(gap)? > tol {
+                    continue;
+                }
+                let m = 0.5 * (lo + hi);
+                if norm(gap)? <= tol || !(lo < m && m < hi) {
+                    continue 'point;
+                }
+                near.extend([(lo, m), (m, hi)]);
+            }
+            cells = near;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
+    curves_within(first, a, second, b, f64::NEG_INFINITY)
+}
+
+/// [`curves`] for a caller that takes any bound of at most `enough` as readily as the
+/// tightest one: the mean-value form ([`centred`]) does not refine a cell already within it.
+pub(crate) fn curves_within(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    enough: f64,
+) -> Result<f64> {
     let ar = checked_range(a)?;
     let br = checked_range(b)?;
     // With a common positive rational basis the difference is a convex combination
@@ -1847,7 +1918,8 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             )
         })
     {
-        return centred(first, a, ar, second, b, br, Halving::StopsAtRounding).map(|(u, _)| u);
+        let stop = (Halving::StopsAtRounding, enough);
+        return centred(first, a, ar, second, b, br, stop).map(|(u, _)| u);
     }
     // Affine curves attain the maximum norm of their difference at an endpoint.
     // Otherwise enclose every parameter cell, never only its sample stations.
@@ -2033,7 +2105,8 @@ mod tests {
         halving: Halving,
     ) -> (f64, usize) {
         let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
-        let (bound, cells) = centred(first, a, ar, second, b, br, halving).unwrap();
+        let all = f64::NEG_INFINITY;
+        let (bound, cells) = centred(first, a, ar, second, b, br, (halving, all)).unwrap();
         if halving == Halving::StopsAtRounding {
             let through = curves(first, a, second, b).unwrap();
             assert_eq!(bound.to_bits(), through.to_bits(), "{a:?} {b:?}");
@@ -2109,6 +2182,43 @@ mod tests {
             }
         }
         assert_eq!(compared, 15);
+    }
+
+    /// A bound within `enough` is not refined: two curves about `1e-4` apart, asked about
+    /// within `1e-3`, are settled on the 32 starting cells, and the bound still holds. Asked
+    /// about within less than their distance, the bound is the refined one, bit for bit.
+    #[test]
+    fn a_bound_within_enough_is_not_refined_and_one_past_it_is_the_same() {
+        let curve = wave(40, |_| NOW, &[]);
+        let (a, b) = ([3.0, 3.25], [3.0 + 1.0e-4, 3.25 + 1.0e-4]);
+        let (ar, br) = (checked_range(a).unwrap(), checked_range(b).unwrap());
+        let asked = |enough: f64| {
+            let stop = (Halving::StopsAtRounding, enough);
+            let (bound, cells) = centred(&curve, a, ar, &curve, b, br, stop).unwrap();
+            let through = curves_within(&curve, a, &curve, b, enough).unwrap();
+            assert_eq!(bound.to_bits(), through.to_bits(), "within {enough}");
+            (bound, cells)
+        };
+        let k = Kernel::default();
+        let apart = (0..=200)
+            .map(|i| {
+                let t = a[0] + (a[1] - a[0]) * f64::from(i) / 200.0;
+                let p = curve.evaluate_point(&k, t).unwrap();
+                p.distance(curve.evaluate_point(&k, t + 1.0e-4).unwrap())
+            })
+            .fold(0.0_f64, f64::max);
+        let (refined, all) = asked(f64::NEG_INFINITY);
+        let (within, cells) = asked(1.0e-3);
+        assert!(refined < 1.0e-3 && within <= 1.0e-3, "{refined} {within}");
+        assert!(
+            apart <= within && refined <= within,
+            "{apart} {refined} {within}"
+        );
+        assert_eq!(cells, 32);
+        assert!(all > cells, "{all} cells refined");
+        let (past, past_cells) = asked(0.5 * apart);
+        assert_eq!(past.to_bits(), refined.to_bits());
+        assert_eq!(past_cells, all);
     }
 
     fn cp(x: f64, y: f64, w: f64) -> CPoint {

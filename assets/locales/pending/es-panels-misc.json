@@ -61,7 +61,7 @@
     "parts_library.sort_name_ascending": "Nombre A–Z",
     "parts_library.sort_name_descending": "Nombre Z–A",
     "pattern.alignment": "Alineación",
-    "pattern.components_placed_once": "Estas colocaciones se hacen una sola vez y no se guardan en la línea de tiempo. Solo la primera colocación de un componente, fuera de cualquier subensamblaje, da un patrón que puedes editar después.",
+    "pattern.components_placed_once": "Estas colocaciones se hacen una sola vez y no se guardan en la línea de tiempo. Solo las colocaciones fuera de cualquier subensamblaje, o todas dentro de la primera colocación de un mismo subensamblaje, que no haya creado otro patrón, dan un patrón que puedes editar después. Mientras haya un componente movido o girado activo, las colocaciones elegidas que no sean la primera de un componente se hacen siempre una sola vez.",
     "plugin_install.file_only": "En esta versión, instala los complementos desde un archivo.",
     "render.quick_environment_dark": "Estudio oscuro",
     "render.quick_environment_help": "Elige un entorno para ver su iluminación y su suelo. El encuadre no cambia.",

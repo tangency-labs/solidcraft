@@ -67,6 +67,8 @@ pub struct State {
     dimension: Option<dimension::Draft>,
     edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
+    /// Only applies while the Dimension tool is in hand.
+    prefer_hidden_dimension: bool,
     balloon: Option<balloon::Draft>,
     balloon_edit: Option<balloon::Edit>,
     /// The picture Insert Image places next (#19031).
@@ -151,6 +153,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.section = None;
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
+        app.drawing_workspace.prefer_hidden_dimension = false;
         app.drawing_workspace.edge_hover = None;
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
@@ -260,6 +263,11 @@ pub(crate) fn left_for_new(app: &SolveApp) -> Option<&solidcraft_engine::doc::dr
 /// reverse. Drawing's own is kept only while its objects are still there.
 pub(crate) fn swap_selection(app: &mut SolveApp) {
     select_receiver(app, active(app));
+}
+
+/// Whether the selection is the sheet's, not the model's.
+pub(crate) fn selection_is_drawings(app: &SolveApp) -> bool {
+    app.drawing_workspace.selection_is_drawings
 }
 
 pub(crate) fn select_receiver(app: &mut SolveApp, drawings: bool) {
@@ -449,6 +457,13 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app)
 }
 
+/// Whether a command works on a drawing's sheet: the drawing's own commands, and the design
+/// windows its ribbon also opens (Bill of Materials, Flat Pattern, Design Properties). The command
+/// search offers these on a sheet, and their shortcut keys run there.
+pub(crate) fn runs_on_sheet(id: &str) -> bool {
+    id.starts_with("drawing.") || matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata")
+}
+
 /// The Drawing tool that does on a sheet what the sketch tool `command` does in a sketch, if
 /// there is one: it starts from that tool's key, so the key learnt in a sketch works here.
 pub(crate) fn counterpart(command: &'static str) -> Option<&'static str> {
@@ -566,6 +581,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
+    app.drawing_workspace.prefer_hidden_dimension = false;
     app.drawing_workspace.edge_hover = None;
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;
@@ -1919,6 +1935,39 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+
+    /// A key bound to a command the sheet has runs it on the sheet, as in the model: Design
+    /// Properties on a plain key, the Bill of Materials on a Ctrl chord. A model command's key
+    /// still runs nothing there, so it can't change the design behind the drawing.
+    #[test]
+    fn a_key_bound_to_a_sheet_command_runs_it_on_the_sheet() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        crate::keymap::bind(&mut h.app, "document.metadata", "F9", false).unwrap();
+        crate::keymap::bind(&mut h.app, "assembly.bom", "Ctrl+Shift+K", false).unwrap();
+        crate::keymap::bind(&mut h.app, "solid.extrude", "F8", false).unwrap();
+        assert!(active(&h.app) && h.app.session.open_drawing.is_some(), "on the sheet");
+
+        h.step(&json!({"key": "F8"})).unwrap();
+        h.frames(3);
+        assert!(h.app.tool.is_none() && h.app.dialog.is_none(), "a model command's key runs nothing on the sheet");
+
+        h.step(&json!({"key": "F9"})).unwrap();
+        h.frames(3);
+        assert!(h.app.design_properties.is_some(), "Design Properties opens from its key on the sheet");
+        h.app.design_properties = None;
+        h.frames(3);
+
+        h.step(&json!({"key": "K", "cmd": true, "shift": true})).unwrap();
+        h.frames(3);
+        assert!(h.app.bom.is_some(), "the Bill of Materials opens from its chord on the sheet");
+    }
 
     #[test]
     fn inline_sheet_object_editors_finish_the_previous_sketch_at_entry() {
@@ -5065,6 +5114,38 @@ mod tests {
         assert!(first.app.session.open_drawing.is_none());
         assert!(first.app.session.doc.drawings.is_empty(), "no Drawing or Sheet is created before confirmation");
         assert!(first.app.drawing_workspace.add_sheet.is_none());
+    }
+
+    /// The drawing panels' number fields take a decimal comma, as every other number field does
+    /// (#1347): a tolerance of `0,1` greyed out OK, though a sketch dimension reads it.
+    #[test]
+    fn the_panels_number_fields_take_a_decimal_comma() {
+        type Read = fn(&str) -> Option<f64>;
+        let fields: [(&str, Read); 5] = [
+            ("tolerance", |text| panels::tolerance_number(text, "mm")),
+            ("offset", panels::offset_mm),
+            ("margin", margins::millimetres),
+            ("parts list size", |text| parts_list::millimetres(text).ok()),
+            ("angle", placement::parse_angle_deg),
+        ];
+        for (name, read) in fields {
+            assert_eq!(read("12.5"), Some(12.5), "{name}");
+            assert_eq!(read("12,5"), Some(12.5), "{name}");
+            for bad in ["1.234,5", "1,2,3", ",", "abc", "", "NaN", "inf"] {
+                assert_eq!(read(bad), None, "{name}: {bad}");
+            }
+        }
+        for text in ["-0,05 mm", "\u{2212}0,05", "-0.05mm"] {
+            assert_eq!(panels::tolerance_number(text, "mm"), Some(-0.05), "{text}");
+        }
+        assert_eq!(panels::offset_mm("7,5 mm"), Some(7.5));
+        assert_eq!(placement::parse_angle_deg("22,5°"), Some(22.5));
+        // A custom sheet's sides.
+        use solidcraft_engine::geom::drawing_sheet::{Orientation, Sheet, SheetSize};
+        let mut choice =
+            panels::PaperChoice::new(Sheet { size: SheetSize::Custom { sides_mm: [200.0, 400.0] }, orientation: Orientation::Landscape });
+        (choice.short, choice.long) = ("210,5".into(), "297,25".into());
+        assert_eq!(choice.selected().unwrap().size, SheetSize::Custom { sides_mm: [210.5, 297.25] });
     }
 
     #[test]

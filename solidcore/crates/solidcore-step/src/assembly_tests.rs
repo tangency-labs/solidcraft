@@ -966,6 +966,33 @@ fn a_closed_patch_started_elsewhere_is_the_same_surface_a_period_on() {
     assert!(reseam::reseamed(&half_cylinder(), 0, 1.0).is_none());
 }
 
+/// A closed patch whose two ends a file writes a rounding apart, which the evaluator takes as
+/// closed, is started elsewhere too, its ends their mean; ends farther apart than that are no
+/// seam (#38249).
+#[test]
+fn a_patch_whose_ends_are_a_rounding_apart_is_started_elsewhere() {
+    let apart = |gap: f64| {
+        let mut s = whole_cylinder();
+        let BSurface::RationalSpline { homogeneous, .. } = &mut s else { panic!("a rational cylinder") };
+        for p in homogeneous.last_mut().unwrap() {
+            p[1] += gap;
+        }
+        s
+    };
+    let s = apart(1e-14);
+    assert!(SurfaceEval::new(&s).unwrap().domain().period[0].is_some());
+    let moved = reseam::reseamed(&s, 0, 1.5).expect("started elsewhere");
+    let (old, new) = (SurfaceEval::new(&whole_cylinder()).unwrap(), SurfaceEval::new(&moved).unwrap());
+    assert!(new.domain().period[0].is_some());
+    for i in 0..=40 {
+        let u = 1.5 + 4.0 * f64::from(i) / 40.0;
+        let back = if u > 4.0 { u - 4.0 } else { u };
+        let (p, q) = (new.point([u, 0.3]).unwrap(), old.point([back, 0.3]).unwrap());
+        assert!(crate::vec::Vec3Geom::len(p - q) < 1e-12, "{u}: {p:?} against {q:?}");
+    }
+    assert!(reseam::reseamed(&apart(1e-3), 0, 1.5).is_none());
+}
+
 /// A start a rounding off an interior knot is that knot: no second knot is raised beside it.
 #[test]
 fn a_patch_started_a_rounding_off_a_knot_starts_on_it() {
@@ -1765,6 +1792,22 @@ fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
     assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
 }
 
+/// A void the reader leaves out (a flat sheet written on both sides, [`Assembly::drop_flat_voids`])
+/// keeps its faces in the assembly, out of every shell, and they settle nothing (#34575). On the
+/// ball cut flat, such a face on the cut's circle that runs it the same way as the sphere face
+/// does not stop the flat in the ball's shell from settling the loop; and the flat, left out of
+/// the shell, does not settle it alone.
+#[test]
+fn faces_left_out_of_the_shells_neither_confirm_nor_stop_a_completion() {
+    let plane = BSurface::Plane { origin: [6.0, 0.0, 0.0], u_axis: [0.0, 1.0, 0.0], v_axis: [0.0, 0.0, 1.0] };
+    let (mut asm, ball) = ball_cut_flat(4);
+    let rim = asm.faces[ball].loops.clone();
+    asm.add_face(3, plane, rim, Some(0), true).unwrap();
+    assert_eq!(asm.complete_outsides(&[vec![(0, true), (1, true)]]), Ok(1), "a face out of the shells runs the rim the same way");
+    let (mut asm, _) = ball_cut_flat(4);
+    assert_eq!(asm.complete_outsides(&[vec![(0, true)]]), Ok(0), "the flat is out of the shells");
+}
+
 /// A ball of radius 10.5 about the origin (axis +z, seam towards +x) as OpenCASCADE writes its
 /// sphere when holes miss the seam (#7075): one face bounded by `pole` as a vertex loop and by
 /// one circle of radius 3 for each of `rims`, about the unit direction it is given (`true`:
@@ -1801,8 +1844,13 @@ fn ball_with_pole_loop(pole: [f64; 3], rims: &[([f64; 3], bool)]) -> (Assembly<'
 /// where the rims miss it, and where one lies across it the frame is turned about its axis to
 /// angles no rim reaches (a rim of radius 3 on the ball of 10.5 reaches asin(3 / 10.5) either
 /// side of its centre). Every other mix is left as read, nothing refused: a rim running
-/// counter-clockwise (the face would be its patch), a rim round the axis (it gets a seam to
-/// the pole instead), and a vertex loop off the poles.
+/// counter-clockwise (the face would be its patch), and a rim round the axis (it gets a seam to
+/// the pole instead).
+///
+/// A vertex loop off the poles takes nothing from the face (#38243): it goes, and the two rims,
+/// each clockwise and outside the other's patch, bound the sphere less the holes by themselves. The
+/// sphere is turned to have its upper pole inside the first rim's patch, that rim is the outer
+/// bound, and both are kept as written.
 #[test]
 fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     let shells = vec![vec![(0, true)]];
@@ -1837,13 +1885,35 @@ fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     for (case, pole, rims) in [
         ("a rim running counter-clockwise", north, [(y, true), (down, false)]),
         ("a rim round the axis", north, [(y, true), ([0.0, 0.0, -1.0], true)]),
-        ("a vertex loop off the poles", [0.0, 6.3, 8.4], [(x, true), (down, true)]),
     ] {
         let (mut asm, bounds) = ball_with_pole_loop(pole, &rims);
         let before = asm.faces[0].surface.clone();
         assert_eq!(asm.complete_outsides(&shells), Ok(0), "{case}: nothing completed, nothing refused");
         assert_eq!((&asm.faces[0].surface, &asm.faces[0].loops, asm.faces[0].outer), (&before, &bounds, None), "{case}: the face is kept as read");
     }
+    let (mut asm, bounds) = ball_with_pole_loop([0.0, 6.3, 8.4], &[(x, true), (down, true)]);
+    assert_eq!(asm.complete_outsides(&shells), Ok(1), "a vertex loop off the poles");
+    let face = &asm.faces[0];
+    assert_eq!((&face.loops[..], face.outer), (&bounds[1..], Some(0)), "the rims stay as written, the point goes");
+    let BSurface::Sphere { frame, radius } = &face.surface else { panic!("{:?}", face.surface) };
+    assert_eq!((*radius, frame.origin), (10.5, [0.0; 3]), "the same sphere");
+    let up = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+    assert!(det::acos(up.dot(Vec3::from(x)).min(1.0)) < reach, "the pole is in the first rim's patch: {up:?}");
+}
+
+/// #38243: a vertex loop off the poles takes nothing from a sphere's face. Two holes' rims, each
+/// clockwise with the other on its left, bound the sphere less both patches with the point or
+/// without it: the face is completed the same way, and the point is gone.
+#[test]
+fn a_point_off_the_poles_changes_nothing_about_a_sphere_face_between_rims() {
+    let shells = vec![vec![(0, true)]];
+    let rims = [([1.0, 0.0, 0.0], true), ([0.0, -1.0, 0.0], true)];
+    let (mut with, _) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    let (mut without, _) = ball_with_pole_loop([0.0, 6.3, 8.4], &rims);
+    without.faces[0].loops.remove(0);
+    assert_eq!((with.complete_outsides(&shells), without.complete_outsides(&shells)), (Ok(1), Ok(1)));
+    let (with, without) = (&with.faces[0], &without.faces[0]);
+    assert_eq!((&with.surface, &with.loops, with.outer), (&without.surface, &without.loops, without.outer));
 }
 
 /// #34295: a slit among the bounds of a sphere face, beside holes' rims. One that runs from pole to
@@ -2316,6 +2386,30 @@ fn a_three_band_cylinder_with_inner_window_assigns_window_to_its_band() {
     assert_eq!(loop_counts, vec![1, 2, 1], "middle band carries the window hole, outer bands have 1 loop each");
 }
 
+/// Faces with one circle each around a cylinder, which has no pole to close them at: one refusal
+/// names all of them, and a band between two circles is not among them. One such face alone is
+/// named as before.
+#[test]
+fn every_face_with_one_bound_around_an_open_surface_is_named_in_one_refusal() {
+    let refusal = |faces: u64| {
+        let mut asm = Assembly::new(1e-6, None);
+        let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+        let (low, l) = add_circle_edge(&mut asm, 101, 3.0, -2.0, 0.0);
+        let (high, h) = add_circle_edge(&mut asm, 102, 3.0, -1.0, 0.0);
+        let band = vec![Bound::Edges(vec![(low, l)]), Bound::Edges(vec![(high, !h)])];
+        let mut shell = vec![(asm.add_face(100, cylinder.clone(), band, None, true).unwrap(), true)];
+        for k in 1..=faces {
+            let (e, forward) = add_circle_edge(&mut asm, k, 3.0, k as f64, 0.0);
+            shell.push((asm.add_face(k, cylinder.clone(), vec![Bound::Edges(vec![(e, forward)])], None, true).unwrap(), true));
+        }
+        asm.add_seams(&mut [shell]).unwrap_err()
+    };
+    assert_eq!(refusal(1), "face #1: a face around an open surface of revolution with one bound");
+    let named = refusal(3);
+    assert!(named.starts_with("face #1: a face around an open surface of revolution with one bound"), "{named}");
+    assert!(named.ends_with("(3 such faces: face #1, face #2, face #3)"), "{named}");
+}
+
 /// The rim's winding and height range also come from its whole spline, even though it has no
 /// analytic circle record. Construct it as the exact rational form of the upper circle.
 #[test]
@@ -2437,8 +2531,9 @@ fn invalid_multi_band_loop_layouts_are_refused() {
     check_refused("mis-ordered ++--", run_circles(&[(0.0, true), (4.0, true), (6.0, false), (10.0, false)]));
     // Leading - on open cylinder (-, +, -, +).
     check_refused("leading - on cylinder", run_circles(&[(0.0, false), (4.0, true), (6.0, false), (10.0, true)]));
-    // Two same-sign loops (+, +).
-    check_refused("two +u loops", run_circles(&[(0.0, true), (10.0, true)]));
+    // Two same-sign loops (+, +) that nowhere meet bound one band (#36157); on one circle, none.
+    assert_eq!(run_circles(&[(0.0, true), (10.0, true)]).unwrap().brep.faces.len(), 1);
+    check_refused("two +u loops on one circle", run_circles(&[(0.0, true), (0.0, true)]));
     // Coincident rims at the same z = 4.
     check_refused("coincident rims", run_circles(&[(0.0, true), (4.0, false), (4.0, true), (10.0, false)]));
 
@@ -2486,6 +2581,56 @@ fn invalid_multi_band_loop_layouts_are_refused() {
             vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)]), hole];
         let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
         check_refused(label, asm.finish(0, "hole".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+    }
+}
+
+/// Two rims winding alike bound a band only where they are the face's only loops and apart
+/// (#36157): otherwise the face keeps its typed refusal. On a cylinder, and on an elliptic spline
+/// closed around u (semi-axes 3 and 2), above a rim at z = 0:
+/// - a rim in the plane z = 1 - x/3, which touches the first at (3, 0, 0). Its vertex is a 32nd of
+///   a turn on from there, so the 16 samples of its turn lie either side of the touch, none nearer
+///   than 1 - cos(π/16) = 0.019;
+/// - a rim half the tolerance above the first;
+/// - a rim at z = 2 with a third one winding the same way between them.
+#[test]
+fn two_rims_winding_alike_that_meet_or_have_a_third_are_refused() {
+    use std::f64::consts::{PI, TAU};
+    let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+    let (mut oval, _) = crate::kernel::form::surface_within(&cylinder, [[0.0, TAU], [0.0, 2.0]], 0.0).unwrap();
+    let BSurface::RationalSpline { homogeneous, .. } = &mut oval else { panic!("{oval:?}") };
+    for point in homogeneous.iter_mut().flatten() {
+        point[1] *= 2.0 / 3.0;
+    }
+    // A rim's height and its rise towards -x (over the semi-axis 3), and where its vertex is.
+    let level = |z: f64| (z, 0.0, 0.0);
+    let touching = (1.0, 1.0, PI / 16.0);
+    for (wall, y) in [(&cylinder, 3.0), (&oval, 2.0)] {
+        for forward in [true, false] {
+            let seams = |rims: &[(f64, f64, f64)]| {
+                let mut asm = Assembly::new(1e-6, None);
+                let mut loops = Vec::new();
+                for (i, &(z, rise, start)) in rims.iter().enumerate() {
+                    let (s, c) = det::sin_cos(start);
+                    let v = asm.add_vertex([3.0 * c, y * s, z - rise * c]).unwrap();
+                    let long = det::sqrt(9.0 + rise * rise);
+                    let frame = Frame { origin: [0.0, 0.0, z], x_axis: [3.0 / long, 0.0, -rise / long], y_axis: [0.0, 1.0, 0.0] };
+                    let rim = BCurve::Ellipse { frame, radii: [long, y] };
+                    let (e, along) = asm.add_edge(i as u64 + 1, rim, [start, start + TAU], [v, v]).unwrap();
+                    loops.push(Bound::Edges(vec![(e, along == forward)]));
+                }
+                let face = asm.add_face(9, wall.clone(), loops, None, true).unwrap();
+                asm.add_seams(&mut [vec![(face, true)]])
+            };
+            assert_eq!(seams(&[level(0.0), level(2.0)]), Ok((1, 0)), "apart, forward {forward}");
+            for (what, rims) in [
+                ("touching between samples", vec![level(0.0), touching]),
+                ("within the tolerance", vec![level(0.0), level(5e-7)]),
+                ("a third loop", vec![level(0.0), level(2.0), level(1.0)]),
+            ] {
+                let refused = seams(&rims).expect_err(what);
+                assert!(refused.contains("not supported yet: a face with several loops around its axis"), "{what}, forward {forward}: {refused}");
+            }
+        }
     }
 }
 
@@ -2727,4 +2872,26 @@ fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
     let refused =
         asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
     assert!(refused.contains("held from its own start"), "{refused}");
+}
+
+#[test]
+fn whole_spline_requires_all_sides_to_be_accounted_for() {
+    // A piecewise linear square swept between two poles. Opening either end leaves
+    // a rim, and opening the square leaves an unpaired side even with both poles.
+    let mut asm = Assembly::new(1e-6, None);
+    let surface = |open: bool, south: bool, north: bool| {
+        let mut points = Vec::new();
+        for i in [0, 1, 3, 2, usize::from(open)] {
+            let [x, y, _] = corner(i);
+            let end = |pole, z| if pole { [5.0, 5.0, z] } else { [x, y, z] };
+            points.push(vec![end(south, -5.0), [x, y, 0.0], end(north, 5.0)]);
+        }
+        BSurface::Spline { u_knots: vec![0., 0., 1., 2., 3., 4., 4.], v_knots: vec![0., 0., 1., 2., 2.], points }
+    };
+    for (open, south, north) in [(true, true, true), (false, false, true), (false, true, false), (false, false, false)] {
+        assert!(asm.whole_spline(&surface(open, south, north), &[]).is_err());
+        assert!(asm.edges.is_empty() && asm.vertices.is_empty());
+    }
+    assert!(asm.whole_spline(&surface(false, true, true), &[]).is_ok());
+    assert_eq!((asm.edges.len(), asm.vertices.len()), (1, 2));
 }

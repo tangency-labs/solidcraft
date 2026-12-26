@@ -229,6 +229,9 @@ pub struct SkinnedSurfaceOptions<'a> {
     /// used where there are no rails (with rails, `intersections_with_rails` governs);
     /// `None` takes the chord-length parameters, as upstream.
     pub section_params: Option<&'a [f64]>,
+    /// Not upstream: chord-length parameters as before #33625
+    /// ([`SkinBoundaryOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for SkinnedSurfaceOptions<'_> {
@@ -244,6 +247,7 @@ impl Default for SkinnedSurfaceOptions<'_> {
             deriv_surfs: None,
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         }
     }
 }
@@ -1065,6 +1069,7 @@ impl BSplineSurface {
             deriv_surfs,
             degree,
             section_params,
+            homogeneous_spacing,
         } = opts;
         let num_sections = cross_sections.len();
 
@@ -1364,6 +1369,7 @@ impl BSplineSurface {
                     int_params.or_else(|| section_params.map(<[f64]>::to_vec))
                 },
                 kns: nl_knots,
+                homogeneous_spacing,
             };
             match create_skin_srf_boundary_continuity_mapped(
                 &mut curves,

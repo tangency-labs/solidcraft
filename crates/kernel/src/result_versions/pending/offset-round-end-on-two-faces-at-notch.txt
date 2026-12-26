@@ -1,1 +1,0 @@
-offset: none for Move or Offset Faces: its put-back reblend never asks a fillet session for the notch split, so it is unchanged; added by the coupled-family rule for the FilletSession change (#34108)

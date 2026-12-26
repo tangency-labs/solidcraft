@@ -127,14 +127,14 @@ fn plane_point(p: Vec2) -> bool {
 impl Boundary {
     /// A circle about `centre` of `radius` (above 0), both finite.
     pub fn circle(centre: Vec2, radius: f64) -> Result<Boundary> {
-        require(plane_point(centre), "a detail's centre is finite")?;
-        require(radius.is_finite() && radius > 0.0 && radius <= MAX_NUMBER, "a detail's radius is finite and above 0")?;
+        require(plane_point(centre), "a detail's centre is finite and at most 1e12 mm from the plane's origin on each axis")?;
+        require(radius.is_finite() && radius > 0.0 && radius <= MAX_NUMBER, "a detail's radius is above 0 and at most 1e12 mm")?;
         Ok(Boundary { shape: Shape::Circle { centre, radius } })
     }
 
     /// The rectangle with opposite corners `a` and `b`, in either order; its sides are above 0.
     pub fn rectangle(a: Vec2, b: Vec2) -> Result<Boundary> {
-        require(plane_point(a) && plane_point(b), "a detail's corners are finite")?;
+        require(plane_point(a) && plane_point(b), "a detail's corners are finite and at most 1e12 mm from the plane's origin on each axis")?;
         require(a.x != b.x && a.y != b.y, "a detail's rectangle is wider and higher than 0")?;
         let min = Vec2::new(a.x.min(b.x), a.y.min(b.y));
         let max = Vec2::new(a.x.max(b.x), a.y.max(b.y));

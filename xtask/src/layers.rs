@@ -54,6 +54,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
     // workspace dependencies)
     ("ui-text-macros", Class::Standalone),
+    // `#[plugin]`: UI kit functions a plugin panel may call (proc-macro, no workspace dependencies)
+    ("ui-kit-macros", Class::Shared),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
     // security-scoped bookmarks for the Mac App Store build (no workspace dependencies; #26091)

@@ -984,6 +984,9 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
     let cadmpeg_reads = step || solidcraft_engine::io::is_iges_path(path) || solidcraft_engine::io::is_native_cad_path(path);
     if cadmpeg_reads && app.preferences.cadmpeg_import {
         out.insert("reader".into(), json!("cadmpeg"));
+    } else if step && crate::toolbar::STEP_PMI_BY_DEFAULT {
+        // Only SolidCraft's own reader reads it.
+        out.insert("pmi".into(), json!(true));
     }
     out
 }
@@ -1085,7 +1088,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 r
             }
             Kind::Open => {
-                let r = app.open_path_with(&request.path, &request.options);
+                let r = if let Some(name) = request.linked_name.take() {
+                    app.open_linked_path_with(&request.path, &request.options, name)
+                } else {
+                    app.open_path_with(&request.path, &request.options)
+                };
                 // Opened in place of the blank tab it made, with no switch to it.
                 crate::edit_in_place::attach(app);
                 r.map(|()| Value::Null)
@@ -1123,6 +1130,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                     && let Ok(result) = &result
                 {
                     crate::linked_source::report_configuration_changed(app, result);
+                }
+                if request.kind == Kind::UpdateLinks
+                    && let Ok(result) = &result
+                {
+                    say_update_problems(app, result);
                 }
                 result
             }
@@ -1184,7 +1196,10 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {
-        Ok(result) => crate::toolbar::exported(app, &request.path, result),
+        Ok(result) => {
+            let visible_only = request.options.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+            crate::toolbar::exported(app, &request.path, result, visible_only)
+        }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
     }
@@ -1641,11 +1656,11 @@ fn start(app: &mut SolveApp) {
     if insert {
         scratch.selection = app.session.selection.clone();
     }
-    // An agent's insert answers with the parts SMLib's check finds need repair, as its other
+    // An agent's insert or open answers with SMLib's check of the parts ended, as its other
     // requests answer with every feature checked (`control::agent_background_checks`); the
-    // window's own insert shows at the speed of the read.
-    if insert && request.reply.is_some() && !crate::control::agent_background_checks() {
-        scratch.set_answers_import_checks(true);
+    // window's own shows at the speed of the read.
+    if insert || request.kind == Kind::Open {
+        scratch.set_answers_import_checks(request.reply.is_some() && !crate::control::agent_background_checks());
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
@@ -2532,7 +2547,7 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
 /// A design just opened from a link is a clean copy under the link's name: its saved state is
 /// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
 /// design is dirty) records nothing until the first edit (#17519).
-fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
+pub(crate) fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
     session.path = None;
     session.doc_mut().name = name;
     session.mark_saved();
@@ -2796,11 +2811,11 @@ fn again(app: &mut SolveApp, mut running: Running) {
     app.file_load.queued.push_front(request);
 }
 
-/// The `note` of a `doc.open` the Assistant sent while Follow tabs opened by the Assistant is off:
-/// the design opened behind the one shown, and the turn goes on with it there.
+/// The `note` of a `doc.open` or `file.import` the Assistant sent while Follow tabs opened by the
+/// Assistant is off: the design opened behind the one shown, and the turn goes on with it there.
 const OPENED_IN_BACKGROUND: &str = "Opened behind the shown design: Follow tabs opened by the Assistant is off, so the window \
      keeps showing the design the person is on. Your next commands act on this design in its background tab, where commands \
-     that need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are \
+     that need it on screen (inserting a file, picking in the viewport, ui.screenshot) are \
      refused. Ask the person to show this tab, or to turn that setting on, before such a command.";
 
 /// Add `background: true` and its `note` to a `doc.open` reply whose design the Assistant's turn
@@ -2904,6 +2919,39 @@ pub(crate) fn cancel_waiting(app: &mut SolveApp, serial: u64) {
     crate::operations::ended(app, &format!("file:{serial}"), Outcome::Cancelled);
     app.set_status(tr!("file_load.cancelled"), false);
     running.request.answer(Err("file operation cancelled".into()));
+}
+
+/// What Update Links could not do, from its reply: each design it could not read, then each
+/// warning (one that only repeats why such a design was not read is left out). Several are
+/// counted on the status line and each is listed in Messages. All but a single unread design
+/// stay until dismissed.
+pub(crate) fn say_update_problems(app: &mut SolveApp, result: &Value) {
+    let mut lines = Vec::new();
+    let mut repeats = Vec::new();
+    for failure in result["failed"].as_array().into_iter().flatten() {
+        let (name, why) = (failure["name"].as_str().unwrap_or_default(), failure["error"].as_str().unwrap_or_default());
+        lines.push(format!("{name}: {}", crate::i18n::tr_diagnostic(why)));
+        repeats.push(format!("{name} keeps its bodies: {why}"));
+    }
+    let unread = lines.len();
+    let warnings = result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    lines.extend(warnings.filter(|w| !repeats.iter().any(|r| r == w)).map(crate::i18n::tr_diagnostic));
+    let Some((first, rest)) = lines.split_first() else { return };
+    // Oldest first, so the window, newest first, reads in order under the status line's message.
+    for line in rest.iter().rev() {
+        app.messages.push(line, true, crate::now_ms());
+    }
+    let text = if rest.is_empty() {
+        first.clone()
+    } else {
+        let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+        format!("{first} {}", tr!(language, "delete.and_more", count = &rest.len().to_string()))
+    };
+    if rest.is_empty() && unread == 1 {
+        app.set_localized_status(text, true);
+    } else {
+        app.set_localized_status_sticky(text);
+    }
 }
 
 /// Take up a finished file operation now.
@@ -3016,7 +3064,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if request.kind == Kind::ReloadCloud
                         && let Some(panel) = app.tree.cloud_panel.as_mut()
                     {
-                        panel.depth = app.session.undo.len();
+                        panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     }
                     if request.kind == Kind::ChangeConfiguration {
                         if let Ok(result) = &r {
@@ -3027,7 +3075,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         app.set_status(tr!(language, "ui.command_done", command = language.command(id, crate::command_label(id))), false);
                     }
                     // A design it could not read is said as when that was all it was asked.
-                    if let Some(f) = r.as_ref().ok().and_then(|v| v["failed"].as_array()).and_then(|f| f.first()) {
+                    if request.kind == Kind::UpdateLinks {
+                        if let Ok(result) = &r {
+                            say_update_problems(app, result);
+                        }
+                    } else if let Some(f) = r.as_ref().ok().and_then(|v| v["failed"].as_array()).and_then(|f| f.first()) {
                         let (name, why) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
                         app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(why)), true);
                     }
@@ -3135,6 +3187,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         crate::stand_up::offer(app, &request.path, &running.before, Some(&made.result));
                     }
                     crate::frame_watch::step(app, "stand-up offer");
+                    crate::timeline::keep_warnings(app, &made.result);
                     if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
@@ -3154,6 +3207,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            crate::timeline::offer_rebuilt(app, &made.result);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, false);
                             }
@@ -3185,6 +3239,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }
                         }
+                        crate::toolbar::say_pmi_read(app, &made.result, true);
                         if !request.insert() {
                             app.say_newer_file();
                             app.say_plugin_data();
@@ -4755,6 +4810,28 @@ M30
         assert_eq!(asked.get(), 1, "a later Insert SVG asks for its file");
     }
 
+    /// The Canvas tool holds one picture, so a drop of several names the ones it does not place
+    /// instead of leaving them out without a word.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_drop_of_several_pictures_names_the_ones_not_placed() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let file = |name: &str| h.dir.join(name).to_string_lossy().into_owned();
+        let paths = [file("front.png"), file("side.jpg"), file("top.jpeg")];
+        h.app.drop_paths(&paths);
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some("canvas.insert"));
+        let (said, error) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).expect("a message");
+        assert!(error && said.contains("front.png, side.jpg") && said.contains("top.jpeg"), "{said}");
+
+        // One picture says nothing of the kind.
+        h.app.status = None;
+        h.app.drop_path(&paths[0]);
+        h.settle();
+        assert!(h.app.status.as_ref().is_none_or(|s| !s.2), "{:?}", h.app.status);
+    }
+
     /// A file dropped while an earlier dropped SVG is read for its placement window, or placed in
     /// it, is refused with a message naming that SVG: going in, it could open a design or start a
     /// sketch and so cancel the placement. Once the SVG is placed or cancelled, a drop goes in
@@ -6043,7 +6120,6 @@ M30
         dir.join(STITCH_FILE).to_string_lossy().into_owned()
     }
 
-    #[cfg(unix)]
     fn status_line(app: &SolveApp) -> String {
         app.status.as_ref().map(|status| status.0.clone()).unwrap_or_default()
     }
@@ -6305,6 +6381,59 @@ M30
         assert!(matches!(landing(&app, &r), Land::Again));
         r.request.tries = MAX_TRIES;
         assert!(matches!(landing(&app, &r), Land::Now));
+    }
+
+    /// Land an Update Links that answered `result`, as the window does.
+    fn updated_links(app: &mut SolveApp, result: Value) {
+        completed_open(app, Request::new("", Kind::UpdateLinks), solidcraft_engine_app::session());
+        let mut running = app.file_load.running.take().expect("Update Links is running");
+        running.ready = Some(Ok(Made { session: solidcraft_engine_app::session(), result, thumbnail: false, configurations: None }));
+        app.messages.clear();
+        land_now(app, running);
+    }
+
+    /// The messages that are errors, oldest first.
+    fn errors_said(app: &SolveApp) -> Vec<String> {
+        app.messages.iter().filter(|m| m.error).map(|m| m.text.clone()).collect()
+    }
+
+    #[test]
+    fn update_links_keeps_its_warning_until_dismissed() {
+        let _language = solidcraft_ui_text::scope("en");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.language = "en".into();
+        let older = "host: host.sc holds older bodies of parts/a.sc";
+        updated_links(&mut app, json!({"updated": [], "failed": [], "warnings": [older]}));
+        assert_eq!(status_line(&app), older);
+        assert!(app.status_sticky_at.is_some(), "it must not be missed");
+        assert_eq!(errors_said(&app), [older]);
+    }
+
+    #[test]
+    fn update_links_counts_several_failures_and_lists_each() {
+        let _language = solidcraft_ui_text::scope("en");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.language = "en".into();
+        // Each unread design also has a warning that repeats why: two problems, not four.
+        updated_links(
+            &mut app,
+            json!({"failed": [{"name": "a", "error": "no such row"}, {"name": "b", "error": "no such file"}],
+                "warnings": ["a keeps its bodies: no such row", "b keeps its bodies: no such file"]}),
+        );
+        assert_eq!(status_line(&app), "a: no such row … and 1 more");
+        assert!(app.status_sticky_at.is_some());
+        assert_eq!(errors_said(&app), ["b: no such file", "a: no such row … and 1 more"]);
+    }
+
+    #[test]
+    fn update_links_says_a_single_failure_as_before() {
+        let _language = solidcraft_ui_text::scope("en");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.language = "en".into();
+        updated_links(&mut app, json!({"failed": [{"name": "a", "error": "no such row"}], "warnings": ["a keeps its bodies: no such row"]}));
+        assert_eq!(status_line(&app), "a: no such row");
+        assert!(app.status_sticky_at.is_none(), "one unread design fades, as it did");
+        assert_eq!(errors_said(&app), ["a: no such row"]);
     }
 
     #[test]

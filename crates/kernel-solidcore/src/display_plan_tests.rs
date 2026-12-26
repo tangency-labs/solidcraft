@@ -596,6 +596,36 @@ fn a_thread_root_band_running_out_through_an_end_face_lies_on_its_surface() {
     }
 }
 
+/// #33086: a ball screw's groove flank (`ball_screw_flank`, tests/step-regressions), as the
+/// viewport draws it: one helicoidal band 0.45 mm wide (radius 7.55 to 8 mm) winding 120 turns
+/// of 5 mm, at the display tolerance of its size (a 0.6 mm chord, 20 degrees). The band has more
+/// boundary nodes than a face may have at 20 degrees, so its two helices were sampled again at a
+/// coarser angle, their chords sagged up to the 0.6 mm chord, past the band's other side, and its
+/// triangles turned over onto each other (stacked, shaded the wrong way, flickering): 1023 of
+/// its 2052 triangles faced against the surface. Every triangle must face the way the surface
+/// does on average at its corners (the sum of its corners' normals): near the band's run-out,
+/// where its surface has a pole, the normal turns by more than a right angle within one triangle,
+/// so one corner's normal alone does not tell a turned triangle. The band's inner helix leads the outer by 11.25 degrees, so the nodes of
+/// its two sides fall at different angles, as on a real screw's lands.
+#[test]
+fn a_long_narrow_thread_band_s_display_triangles_all_face_the_surface_s_way() {
+    let imp = ok(crate::step_import(include_str!("../../../tests/step-regressions/ball_screw_flank.step")));
+    let body = &imp.bodies[0].body;
+    let m = ok(body.mesh(&crate::display_tolerance(body.size())));
+    // A flank that lost its triangles would have none turned: it must be drawn at all.
+    assert!(!m.triangles.is_empty(), "the flank has no display triangles");
+    let turned = m
+        .triangles
+        .iter()
+        .filter(|t| {
+            let [a, b, c] = t.map(|i| m.positions[i as usize]);
+            let n = t.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, &i| s + m.normals[i as usize]);
+            (b - a).cross(c - a).dot(n) < 0.0
+        })
+        .count();
+    assert_eq!(turned, 0, "{turned} of {} triangles face against the surface", m.triangles.len());
+}
+
 /// #793: a coil (a 1 mm wire at 20 mm, six turns of pitch 4) cut in two across its axis. Its
 /// halves go to the display plan for their mesh; at the measuring tolerance a half's wall wants
 /// more cells than a grid may have, and its cut grid gave up for an under-refined Delaunay (the
@@ -862,10 +892,17 @@ fn a_ring_touching_itself_at_a_vertex_meshes_strictly() {
     };
     let stepped =
         ok(crate::boolean(&prism(Vec2::ZERO, 20.0, 0.0, 5.0), &prism(Vec2::new(10.0, 0.0), 10.0, 5.0, 15.0), crate::BoolOp::Union)).unwrap();
-    let (_, stats) = ok(plan(&record(&stepped), 1e-4, None));
+    let (plan, stats) = ok(plan(&record(&stepped), 1e-4, None));
     assert!(stats.lenient.is_empty(), "{:?}", stats.lenient.iter().map(|r| &r.reason).collect::<Vec<_>>());
-    let ring = ok(stepped.faces(1e-4)).into_iter().find(|f| (f.centroid.z - 5.0).abs() < 1e-6).unwrap();
-    assert!((ring.area - 300.0 * PI).abs() < 0.05, "ring area {}", ring.area);
+    let mesh = plan.evaluate_mesh();
+    let area: f64 = mesh
+        .triangles
+        .iter()
+        .filter_map(|t| mesh.tri(t))
+        .filter(|corners| corners.iter().all(|p| (p.z - 5.0).abs() < 1e-6))
+        .map(|[a, b, c]| (b - a).cross(c - a).len() * 0.5)
+        .sum();
+    assert!((area - 300.0 * PI).abs() < 0.05, "ring area {area}");
 }
 
 /// `rod_doubled_edge` (tests/step-regressions): one of its edges runs twice round its loop, and

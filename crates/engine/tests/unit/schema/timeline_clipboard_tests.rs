@@ -39,7 +39,7 @@ fn issues(id: &str, p: Value) -> Vec<String> {
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CopyParams>(), &["features"]);
     assert_keys(input_schema_for::<PasteParams>(), &["component", "component_path", "from_design", "translate"]);
-    assert_keys(input_schema_for::<AddParams>(), &["feature", "params"]);
+    assert_keys(input_schema_for::<AddParams>(), &["feature", "format", "format_pending", "params"]);
     assert_keys(input_schema_for::<ExportScriptParams>(), &["path"]);
 }
 
@@ -121,6 +121,25 @@ fn paste_strict_keeps_todays_errors() {
             assert_eq!(error(ParamCheck::Strict), error(ParamCheck::Off), "{p}");
         }
     }
+}
+
+/// A hole pasted to the side of the plate it is in still changes that plate alone (#39383), and
+/// the reply says which body that is: the plate it now lies over is left whole.
+#[test]
+fn a_paste_moved_off_its_body_says_which_body_it_changes() {
+    let mut s = warn_session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [100, 0, 0], "body_name": "Side"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "direction": [0, 0, -1], "diameter": 5, "body": "Plate", "name": "Hole"}));
+    run(&mut s, "timeline.copy", json!({"features": ["Hole"]}));
+    let reply = run(&mut s, "timeline.paste", json!({"translate": [100, 0, 0]}));
+    matches(output_schema_for::<PasteResult>(), "timeline.paste", &reply);
+    assert_eq!(reply["errors"], json!([]));
+    assert_eq!(reply["notices"], json!(["Hole (2) changes only the bodies Hole does: Plate"]));
+    let side = s.model.state().body("Side").map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).unwrap();
+    assert!((side - 16000.0).abs() < 1e-6, "{side}");
+    // Pasted in place it says nothing: it lies where its original does.
+    assert_eq!(run(&mut s, "timeline.paste", json!({}))["notices"], json!([]));
 }
 
 /// The types read each key as the handlers do: what the handler's reader takes the type takes,
@@ -336,7 +355,10 @@ fn add_and_export_replies_match_the_output_schema() {
     assert_eq!(exported["steps"].as_u64(), exported["script"]["commands"].as_array().map(|c| c.len() as u64), "{exported}");
     let mut about: Vec<_> = exported["script"]["about"].as_object().into_iter().flat_map(|o| o.keys().cloned()).collect();
     about.sort();
-    assert_eq!(about, ["design", "format", "replay", "version"], "{exported}");
+    // `format_pending` only while this build has pending format changes (#34235).
+    let pending = !solidcraft_doc::format::pending_names().is_empty();
+    let expected: Vec<&str> = ["design", "format"].into_iter().chain(pending.then_some("format_pending")).chain(["replay", "version"]).collect();
+    assert_eq!(about, expected, "{exported}");
     assert!(exported["script"]["commands"].as_array().is_some_and(|c| c.iter().all(|c| c["command"].is_string() && c.get("params").is_some())));
 
     let mut t = warn_session();

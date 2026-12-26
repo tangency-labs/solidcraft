@@ -1,1 +1,0 @@
-offset: a crossing curve of a surface intersection that ends where the intersection's crossing curves meet, the two surfaces touching there, ends on one span from its last trace station clear of that point, and on a surface singular there (a sphere's pole) at its branch's own parameter (solidcore#3774)

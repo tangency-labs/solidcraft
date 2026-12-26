@@ -712,7 +712,8 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 
 impl Body {
     /// Whether any pair of exact trimmed faces lies within `tol`.
-    /// Face boxes reject faces with no partner within `tol`; the faces left are solved in one
+    /// Face boxes and analytic cylinder radius bands reject faces with no possible partner
+    /// within `tol`; the faces left are solved in one
     /// exact closest-face query. `None` means bounds are unavailable and the caller must use
     /// the full exact closest-face query.
     ///
@@ -723,13 +724,26 @@ impl Body {
             return Ok(None);
         }
         let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
+        let cylinders = |body: &Body, count: usize| {
+            (0..count)
+                .map(|i| {
+                    let form = body.ops_body()?;
+                    let (ops, order) = &*form;
+                    ops.face_cylinder_band(order, i, tol).ok()?
+                })
+                .collect::<Vec<_>>()
+        };
+        let (cylinders_a, cylinders_b) = (cylinders(self, boxes_a.len()), cylinders(other, boxes_b.len()));
+        let rejects = |cylinder: Option<&Option<cad_geom::cylinder::RadiusBand>>, bounds: &Aabb3| {
+            cylinder.and_then(Option::as_ref).is_some_and(|band| band.excludes_box(bounds.min.into(), bounds.max.into()))
+        };
         // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
         // is a lower bound on the exact face gap. Those faces go to one exact solve, which
         // copies both bodies once and searches the selections together.
         let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
         for (a, ba) in boxes_a.iter().enumerate() {
             for (b, bb) in boxes_b.iter().enumerate() {
-                if ba.distance_to_box(bb) <= tol {
+                if ba.distance_to_box(bb) <= tol && !rejects(cylinders_a.get(a), bb) && !rejects(cylinders_b.get(b), ba) {
                     if let Some(x) = near_a.get_mut(a) {
                         *x = true;
                     }
@@ -771,6 +785,28 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     let c = ops_b.closest_to_point(order_b, faces, edges, [p.x, p.y, p.z]).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+}
+
+/// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
+/// measures them one by one. All of it is one kernel call, so the body is copied once and not for
+/// each face and point (#38879). `None` for a mesh body.
+///
+/// # Errors
+///
+/// As [`point_closest`]'s, for any of the faces.
+pub(crate) fn points_to_every_face(points: &[Vec3], b: &Body) -> Result<Option<Vec<Vec<f64>>>> {
+    if b.held_body().is_some() {
+        // Another kernel answers face by face, and copies no record to do it.
+        let to = |p: &Vec3, face: usize| point_closest(*p, b, Members::Faces(&[face])).map(|found| found.map(|c| c.distance));
+        return points.iter().map(|p| (0..b.face_count()).map(|face| to(p, face)).collect()).collect();
+    }
+    let Some(form) = exact_body(b)? else { return Ok(None) };
+    let (ops, order) = &*form;
+    let at: Vec<_> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    // The reach only leaves out faces further than it: none here.
+    let rows = ops.face_distances_within(order, &at, f64::MAX).map_err(|e| failed(&e))?;
+    let none = || KernelError::Failed("measure: the kernel found no closest point".into());
+    (0..points.len()).map(|j| rows.iter().map(|row| row.get(j).copied().flatten().ok_or_else(none)).collect()).collect::<Result<_>>().map(Some)
 }
 
 /// The closest points of a bounded line segment and the selected faces or edges of a body.

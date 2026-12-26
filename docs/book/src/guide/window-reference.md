@@ -127,6 +127,8 @@ The design as a tree: document settings and units, named views, the
 origin, bodies, sketches, construction planes, canvases, joints and components. A component's
 radio button makes it the active component, and right-clicking any row gives that item's menu.
 Rows drag into groups and other components.
+**Move/Copy** in a body group's menu opens the command with every body in the group already picked,
+the groups inside it included.
 
 ### Showing and hiding
 
@@ -307,6 +309,12 @@ Vertical two-finger scrolling zooms in this preset, regardless of the saved two-
 setting; switching presets restores that setting. Release the modifier to stop navigating.
 Shift+click and Shift+left-drag still select. Combined Shift+Alt or Ctrl/Cmd modifiers do not
 start pointer-only navigation.
+
+**FreeCAD Gesture (Left orbit, Right pan)** orbits with a left drag and pans with a right drag.
+Hold both buttons and drag sideways to tilt the view. The wheel and two-finger scroll zoom; a
+middle click sets the point under the pointer as the rotation centre. A left click still selects.
+While editing a sketch or using a tool, hold Alt while left dragging to orbit; an ordinary left
+drag remains available for editing.
 
 Navigation › **Alias** uses Alias's camera keys: Shift+Alt+left drag orbits, Shift+Alt+middle
 drag pans and Shift+Alt+right drag zooms (drag down to move away, up to move closer). Without

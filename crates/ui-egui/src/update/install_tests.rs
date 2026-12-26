@@ -213,7 +213,8 @@ fn the_portable_zip_swaps_both_executables() {
     assert_eq!(out, Outcome::Restart(exe.clone()));
     assert_eq!(std::fs::read(&exe).unwrap(), b"new app");
     assert_eq!(std::fs::read(dir.join("solidcraft-cli.exe")).unwrap(), b"new cli");
-    assert!(!dir.join("staging").join(name).exists(), "the zip is removed");
+    assert_eq!(names(&dir.join("staging")), [""; 0], "the zip and its folder are removed");
+    assert_eq!(names(&dir), ["solidcraft-cli.exe", "solidcraft.exe", "staging"], "nothing is left beside the program");
     // A zip without the app is refused and changes nothing.
     std::fs::write(dir.join("empty.zip"), {
         let mut b = Vec::new();
@@ -223,10 +224,225 @@ fn the_portable_zip_swaps_both_executables() {
     .unwrap();
     assert!(apply(&Method::PortableZip(exe.clone()), &dir.join("empty.zip")).is_err());
     assert_eq!(std::fs::read(&exe).unwrap(), b"new app");
-    // The moved-aside executable of an update goes at the next start.
-    std::fs::write(dir.join("solidcraft.exe.old"), b"x").unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A `.old` file beside the program that no update made (a copy the user kept) stays, at a start
+/// and through an update.
+#[test]
+fn an_old_file_of_the_users_is_kept() {
+    let dir = scratch("own-old");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, b"app 1").unwrap();
+    for name in ["solidcraft.exe.old", "solidcraft-cli.exe.old"] {
+        std::fs::write(dir.join(name), b"my copy").unwrap();
+    }
     clean_up_after_update(Some(&exe));
-    assert!(!dir.join("solidcraft.exe.old").exists());
+    std::fs::write(dir.join("new"), b"app 2").unwrap();
+    swap(&exe, &dir.join("new")).unwrap();
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"app 2");
+    assert_eq!(names(&dir), ["solidcraft-cli.exe.old", "solidcraft.exe", "solidcraft.exe.old"]);
+    assert_eq!(std::fs::read(dir.join("solidcraft.exe.old")).unwrap(), b"my copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program moved aside with nothing in its place is the last copy: it stays until an update has
+/// put a program there.
+#[test]
+fn the_last_copy_of_a_program_is_kept() {
+    let dir = scratch("last-copy");
+    let cli = dir.join("solidcraft-cli.exe");
+    let old = dir.join("solidcraft-cli.exe.old");
+    std::fs::write(&old, b"cli 1").unwrap();
+    let header = "Files the SolidCraft update moved aside, deleted at the next start (size, time, name):";
+    let record = format!("{header}\n5 {} solidcraft-cli.exe.old\n", super::install::file_ticks(&old).unwrap());
+    std::fs::write(dir.join("solidcraft-cli.exe.update-old"), record).unwrap();
+    let kept = ["solidcraft-cli.exe.old", "solidcraft-cli.exe.update-old"];
+    clean_up_after_update(Some(&dir.join("solidcraft.exe")));
+    assert_eq!(names(&dir), kept, "at a start");
+    // An update that can't put the new program in place either.
+    assert!(swap(&cli, &dir.join("missing")).is_err());
+    assert_eq!(names(&dir), kept, "after a failed update");
+    assert_eq!(std::fs::read(&old).unwrap(), b"cli 1");
+    // A folder of the program's name is not a program.
+    std::fs::create_dir(&cli).unwrap();
+    clean_up_after_update(Some(&dir.join("solidcraft.exe")));
+    assert!(old.exists());
+    std::fs::remove_dir(&cli).unwrap();
+    std::fs::write(dir.join("new"), b"cli 2").unwrap();
+    swap(&cli, &dir.join("new")).unwrap();
+    assert_eq!(names(&dir), ["solidcraft-cli.exe"]);
+    assert_eq!(std::fs::read(&cli).unwrap(), b"cli 2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record that can't be written stops the update before anything is moved, and leaves no part.
+#[test]
+fn a_record_that_cannot_be_written_changes_nothing() {
+    let dir = scratch("record-fails");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, b"app 1").unwrap();
+    std::fs::write(dir.join("new"), b"app 2").unwrap();
+    // A folder where the record is prepared makes the write fail.
+    std::fs::create_dir(dir.join("solidcraft.exe.update-old.new")).unwrap();
+    assert!(swap(&exe, &dir.join("new")).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"app 1");
+    assert_eq!(names(&dir), ["new", "solidcraft.exe", "solidcraft.exe.update-old.new"]);
+    std::fs::remove_dir(dir.join("solidcraft.exe.update-old.new")).unwrap();
+    swap(&exe, &dir.join("new")).unwrap();
+    assert_eq!(names(&dir), ["solidcraft.exe"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program that is a link is still updated; the link stays under the old name.
+#[cfg(unix)]
+#[test]
+fn a_linked_program_is_still_updated() {
+    let dir = scratch("linked");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(dir.join("real"), b"app 1").unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), &exe).unwrap();
+    std::fs::write(dir.join("new"), b"app 2").unwrap();
+    swap(&exe, &dir.join("new")).unwrap();
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"app 2");
+    assert_eq!(names(&dir), ["real", "solidcraft.exe", "solidcraft.exe.old"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows keeps a running program's file: it is deleted at a later start, once it has ended, and
+/// only while it is still the file the update moved aside.
+#[cfg(windows)]
+#[test]
+fn a_program_that_still_runs_is_deleted_at_a_later_start() {
+    let dir = scratch("running-old");
+    let exe = dir.join("solidcraft.exe");
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let swap_while_running = || {
+        std::fs::copy(system.join("cmd.exe"), &exe).unwrap();
+        // Waits for a line on its input, which never comes.
+        let mut running = std::process::Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        std::fs::write(dir.join("new"), b"new app").unwrap();
+        swap(&exe, &dir.join("new")).unwrap();
+        clean_up_after_update(Some(&exe));
+        assert_eq!(names(&dir), ["solidcraft.exe", "solidcraft.exe.old", "solidcraft.exe.update-old"], "still running");
+        running.kill().unwrap();
+        running.wait().unwrap();
+    };
+    swap_while_running();
+    // Windows can hold the file a moment longer than the process.
+    for _ in 0..100 {
+        clean_up_after_update(Some(&exe));
+        if !dir.join("solidcraft.exe.old").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(names(&dir), ["solidcraft.exe"]);
+    std::fs::remove_file(&exe).unwrap();
+    swap_while_running();
+    // The user put another file there since.
+    let old = dir.join("solidcraft.exe.old");
+    for _ in 0..100 {
+        if std::fs::write(&old, b"my copy").is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&old).unwrap(), b"my copy");
+    assert_eq!(names(&dir), ["solidcraft.exe", "solidcraft.exe.old"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The record names files; only one the update could have made, unchanged, is deleted.
+#[test]
+fn a_record_of_other_files_deletes_nothing() {
+    let dir = scratch("record");
+    let exe = dir.join("solidcraft.exe");
+    let record = dir.join("solidcraft.exe.update-old");
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    for name in ["solidcraft.exe", "notes.txt", "solidcraft.exe.old"] {
+        std::fs::write(dir.join(name), b"12345").unwrap();
+    }
+    let ticks = |name: &str| super::install::file_ticks(&dir.join(name)).unwrap();
+    let header = "Files the SolidCraft update moved aside, deleted at the next start (size, time, name):";
+    let kept = ["notes.txt", "solidcraft.exe", "solidcraft.exe.old", "sub"];
+    for line in [
+        format!("5 {} notes.txt", ticks("notes.txt")),
+        format!("5 {} solidcraft.exe", ticks("solidcraft.exe")),
+        format!("5 {} solidcraft.exe.old/../notes.txt", ticks("notes.txt")),
+        format!("6 {} solidcraft.exe.old", ticks("solidcraft.exe.old")),
+        "5 1 solidcraft.exe.old".into(),
+        "junk".into(),
+    ] {
+        std::fs::write(&record, format!("{header}\n{line}\n")).unwrap();
+        clean_up_after_update(Some(&exe));
+        assert_eq!(names(&dir), kept, "{line}");
+    }
+    // The file it does describe goes, and the record with it.
+    std::fs::write(&record, format!("{header}\n5 {} solidcraft.exe.old\n", ticks("solidcraft.exe.old"))).unwrap();
+    clean_up_after_update(Some(&exe));
+    assert_eq!(names(&dir), ["notes.txt", "solidcraft.exe", "sub"]);
+    // A file of the record's name that is not one is left alone, and stops the update unchanged.
+    std::fs::write(&record, b"mine").unwrap();
+    clean_up_after_update(Some(&exe));
+    std::fs::write(dir.join("new"), b"new app").unwrap();
+    assert!(swap(&exe, &dir.join("new")).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"12345");
+    assert_eq!(std::fs::read(&record).unwrap(), b"mine");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every installer download gets a new folder; a refused one leaves nothing, and what earlier
+/// updates left goes after a day.
+#[test]
+fn each_installer_is_downloaded_into_a_folder_of_its_own() {
+    let dir = scratch("own-folder");
+    let staging = dir.join("staging");
+    let name = "solidcraft-windows-x64.msi";
+    let r = release_with(&[(name, 3), (SUMS, 100)]);
+    let m = Method::Msi { per_user: false };
+    let install = |sums: String| {
+        let n = net(vec![(name.into(), b"msi".to_vec()), (SUMS.into(), sums.into_bytes())]);
+        run(&r, &InstallKind::WindowsMsi, &m, "x86_64", &n, &staging, &Progress::default())
+    };
+    assert!(install(format!("{}  {name}\n", hex(b"other"))).unwrap_err().contains("doesn't match"));
+    assert_eq!(names(&staging), [""; 0]);
+    let package = || match install(format!("{}  {name}\n", hex(b"msi"))).unwrap() {
+        Outcome::Installer(_, args) => PathBuf::from(&args[1]),
+        other => panic!("{other:?}"),
+    };
+    let (first, second) = (package(), package());
+    assert_ne!(first.parent(), second.parent());
+    for p in [&first, &second] {
+        assert_eq!(p.parent().unwrap().parent(), Some(staging.as_path()));
+        assert_eq!(std::fs::read(p).unwrap(), b"msi", "the installer still has to read it");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+    // A day later the next update clears them, and nothing else that is there.
+    #[cfg(unix)]
+    {
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60);
+        std::fs::create_dir(staging.join("mine")).unwrap();
+        for d in [first.parent().unwrap(), &staging.join("mine")] {
+            std::fs::File::open(d).unwrap().set_modified(long_ago).unwrap();
+        }
+        let third = package();
+        assert!(!first.exists() && second.exists() && third.exists() && staging.join("mine").exists());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -342,12 +558,14 @@ fn macos_disk_image_is_quarantined_before_finder_opens_it() {
 fn windows_installer_is_followed_by_the_new_version() {
     let args =
         vec!["/i".to_string(), r"C:\Users\a b\Temp\solidcraft-update\x.msi".to_string(), "/passive".to_string(), "REBOOT=ReallySuppress".to_string()];
-    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"));
+    let result = Path::new(r"C:\Users\a b\Temp\solidcraft-update-result.txt");
+    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"), result);
     assert_eq!(program, PathBuf::from("powershell"));
     assert_eq!(
         out.last().unwrap(),
         &concat!(
-            r#"Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait; "#,
+            r#"$p = Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait -PassThru; "#,
+            r"Set-Content -LiteralPath 'C:\Users\a b\Temp\solidcraft-update-result.txt' -Value ('{0} {1}' -f $p.ExitCode, (Get-Item -LiteralPath 'C:\Program Files\SolidCraft\it''s.exe').LastWriteTimeUtc.Ticks); ",
             r"Start-Process -FilePath 'C:\Program Files\SolidCraft\it''s.exe'"
         )
     );
@@ -364,8 +582,106 @@ fn windows_passive_update_always_suppresses_system_reboot() {
     assert_eq!(&args[0..3], ["/i", pkg.to_str().unwrap(), "/passive"]);
     assert!(args.iter().any(|arg| arg == "REBOOT=ReallySuppress"));
     assert_eq!(args.iter().filter(|arg| arg.starts_with("REBOOT=")).count(), 1);
-    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"));
+    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"), Path::new("r.txt"));
     assert!(command.last().unwrap().contains("'REBOOT=ReallySuppress'"), "suppression survives the PowerShell relaunch");
+}
+
+/// #33082: a failed Windows update restarted the old version without a word. The relaunch now
+/// writes the installer's exit code before it starts the program again, and still starts it
+/// whatever the code is (the old version must come back after a failure or a cancel).
+#[test]
+fn the_windows_relaunch_keeps_the_installers_exit_code_for_the_next_start() {
+    let args = vec!["/i".to_string(), "x.msi".to_string()];
+    let (_, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\S\solidcraft.exe"), Path::new(r"C:\T\result.txt"));
+    let script = out.last().unwrap();
+    let wait = script.find("-Wait -PassThru").expect("the installer's process is kept to read its exit code");
+    let keep = script
+        .find(r"Set-Content -LiteralPath 'C:\T\result.txt' -Value ('{0} {1}' -f $p.ExitCode, (Get-Item -LiteralPath 'C:\S\solidcraft.exe').LastWriteTimeUtc.Ticks)")
+        .expect("the exit code is written with the program's time of last change");
+    let start = script.find(r"Start-Process -FilePath 'C:\S\solidcraft.exe'").expect("the program still starts");
+    assert!(wait < keep && keep < start, "wait for the installer, keep its code, then start the program: {script}");
+    assert!(!script.contains("exit") && !script.contains("if ("), "the program starts whatever the code is: {script}");
+}
+
+/// #33082: which Windows Installer exit codes mean the update did not install. Success (0), the
+/// two success codes with a restart of Windows (3010 pending, 1641 started) and a cancel by the
+/// user (1602) give no message; 1618 is the busy installer the issue saw; any other code is named.
+#[test]
+fn windows_installer_exit_codes_tell_whether_the_update_installed() {
+    for code in [0, 1602, 1641, 3010] {
+        assert_eq!(not_installed(code), None, "code {code}");
+    }
+    assert_eq!(not_installed(1618), Some(NotInstalled::InstallerBusy));
+    for code in [1603, 1625, 2203, -1] {
+        assert_eq!(not_installed(code), Some(NotInstalled::Failed(code)), "code {code}");
+    }
+}
+
+/// #34881 review: two installations side by side read different result files, and one program's
+/// file is the same whatever the case of its path (Windows paths ignore case).
+#[test]
+fn each_installation_reads_its_own_update_result() {
+    let user = install_result_file(Path::new(r"C:\Users\a\AppData\Local\Programs\SolidCraft\solidcraft.exe"));
+    let all = install_result_file(Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"));
+    assert_ne!(user, all);
+    assert_eq!(all, install_result_file(Path::new(r"C:\PROGRAM FILES\SolidCraft\SOLIDCRAFT.EXE")));
+    assert_eq!(all.parent(), Some(std::env::temp_dir().as_path()));
+}
+
+/// #33082: the exit code is read at one start only (the file is removed), and a file that holds
+/// no number gives nothing rather than a wrong message.
+#[test]
+fn an_update_result_is_read_once() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-update-result-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("result.txt");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, "program").unwrap();
+    std::fs::write(&file, format!("1603 {}\r\n", file_ticks(&exe).unwrap())).unwrap();
+    assert_eq!(take_install_result(&file, &exe), Some(1603));
+    assert!(!file.exists(), "read once");
+    assert_eq!(take_install_result(&file, &exe), None);
+    std::fs::write(&file, "not a code").unwrap();
+    assert_eq!(take_install_result(&file, &exe), None);
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #34881 review: a failed attempt's result is dropped once the program file has changed since
+/// (the MSI installed by hand after it), so a successful recovery is never reported as a failure;
+/// the file is still removed. A result without the program's time is dropped the same way.
+#[test]
+fn an_update_result_is_dropped_once_another_version_is_installed() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-update-result-replaced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("result.txt");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, "old version").unwrap();
+    let stamp = file_ticks(&exe).unwrap();
+    std::fs::write(&file, format!("1603 {}", stamp + 1)).unwrap();
+    assert_eq!(take_install_result(&file, &exe), None, "the program changed after the failed attempt");
+    assert!(!file.exists());
+    std::fs::write(&file, "1603").unwrap();
+    assert_eq!(take_install_result(&file, &exe), None, "no time of last change: nothing ties it to this program");
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #34881 review: the relaunch script writes PowerShell's `LastWriteTimeUtc.Ticks` and the next
+/// start compares it with [`file_ticks`], so both must read the same number for the same file,
+/// down to the 100 ns tick; checked against PowerShell itself, on a file written just now.
+#[cfg(windows)]
+#[test]
+fn file_ticks_read_what_powershell_writes() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-update-ticks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, "program").unwrap();
+    let script = format!("(Get-Item -LiteralPath '{}').LastWriteTimeUtc.Ticks", exe.display());
+    let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+    let theirs: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    assert_eq!(file_ticks(&exe), Some(theirs));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

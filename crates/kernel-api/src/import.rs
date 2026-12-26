@@ -104,6 +104,12 @@ pub enum IssueKind {
     NeedsRepair,
     /// Something was repaired on the way (edges split at a pole, faces turned, gaps covered).
     Repaired,
+    /// The file's length unit is one the reader does not know: its sizes were taken as millimetres.
+    /// In an assembly of several files, [`ImportIssue::part`] names the part's file.
+    UnitAssumed,
+    /// The same of an assembly file ([`ImportIssue::part`]) whose parts are files of their own: the
+    /// places it puts them in were taken as millimetres, and their sizes do not depend on it.
+    PositionUnitAssumed,
     /// The file as a whole: its assembly structure, its limits, its entity ids.
     File,
 }
@@ -115,7 +121,8 @@ pub struct ImportIssue {
     /// The STEP item of the part (`None`: the file as a whole).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<u64>,
-    /// The part's name in the file (empty: it has none).
+    /// The part's name in the file (empty: it has none), or the name of the file the issue is about
+    /// when the import is made of several.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub part: String,
     /// For each place the file puts the part, the product names from the root to the product

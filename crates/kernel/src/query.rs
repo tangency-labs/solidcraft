@@ -178,6 +178,18 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] at `sag`
+    /// taken once by a caller measuring many points from one edge: the same answer, bit for bit.
+    /// A body another kernel holds is asked of that kernel ([`Query::edge_distance`]), its points
+    /// unused.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, points: &[(f64, Vec3)], p: Vec3, sag: f64) -> Option<f64> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_edge_distance_from(form, e, points, p),
+            Form::Held { held, .. } => held.edge_distance(e, p, sag),
+        }
+    }
+
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     #[must_use]
     pub fn face_uv(&self, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]> {
@@ -299,6 +311,17 @@ impl<'a> Query<'a> {
         match &self.form {
             Form::Record { form, .. } => kernel().query_closest_in_ball_known(form, center, radius, accept),
             Form::Held { held, .. } => held.closest_in_ball_known(center, radius, accept),
+        }
+    }
+
+    /// Whether manifold edge `e` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    #[must_use]
+    pub fn sharp_edge_side(&self, e: usize, min_angle_rad: f64, accept: f64) -> Option<bool> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_sharp_edge_side(form, e, min_angle_rad, accept),
+            Form::Held { held, .. } => held.sharp_edge_side(e, min_angle_rad, accept),
         }
     }
 
@@ -460,6 +483,12 @@ mod tests {
             assert_eq!(got.edge_points(e, sag), want.edge_points(e, sag), "edge {e}");
             let p = Vec3::new(5.0, 5.0, 15.0);
             assert_eq!(got.edge_distance(e, p, sag), want.edge_distance(e, p, sag), "edge {e}");
+            // From the edge's points on the record path; asked of the kernel holding it, whatever
+            // points it is given.
+            let distance = want.edge_distance(e, p, sag).map(f64::to_bits);
+            let points = want.edge_points(e, sag).unwrap_or_default();
+            assert_eq!(want.edge_distance_from(e, &points, p, sag).map(f64::to_bits), distance, "edge {e}");
+            assert_eq!(got.edge_distance_from(e, &[], p, sag).map(f64::to_bits), distance, "edge {e}");
         }
         let points = [Vec3::new(5.0, 5.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(50.0, 0.0, 0.0)];
         for p in points {
@@ -499,6 +528,10 @@ mod tests {
         let sharp = want.sharp_convex_edges(0.1, 1e-6);
         assert!(!sharp.is_empty(), "the drilled block has sharp convex edges");
         assert_eq!(got.sharp_convex_edges(0.1, 1e-6), sharp);
+        for e in 0..drilled.edge_count() {
+            assert_eq!(got.sharp_edge_side(e, 0.1, 1e-6), want.sharp_edge_side(e, 0.1, 1e-6), "edge {e}");
+        }
+        assert!(sharp.iter().any(|&(e, _)| want.sharp_edge_side(e, 0.1, 1e-6) == Some(true)));
         for p in points {
             assert_eq!(got.point_near_edges(&sharp, p, 1.0), want.point_near_edges(&sharp, p, 1.0), "{p:?}");
         }
@@ -630,6 +663,9 @@ mod tests {
             fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
                 let (closest, untested) = self.0.closest_in_ball_known(Vec3::new(center[0], center[1], center[2]), radius, accept);
                 (closest.map(|(d, f, p)| (d, id(f), [p.x, p.y, p.z])), untested.into_iter().map(id).collect())
+            }
+            fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool> {
+                self.0.sharp_edge_side(index(edge)?, min_angle_rad, accept)
             }
             fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])> {
                 self.0.sharp_convex_edges(min_angle_rad, accept).into_iter().map(|(e, span)| (id(e), span)).collect()

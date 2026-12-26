@@ -1,1 +1,0 @@
-offset: a round put back by a face move, as in the fillet: two curvature-continuous (G2) rounds of one radius on one plane whose other faces lean on it by one angle (two drafted walls that meet at a corner) are mitred section by section instead of traced, so they build instead of being left open, in either pick order; a pair whose section mitre is not proved keeps its trace

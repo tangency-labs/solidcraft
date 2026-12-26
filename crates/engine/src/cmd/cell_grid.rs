@@ -166,7 +166,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
     let stagger = match expr(p, "stagger") {
         Some(e) => {
             check_expr(s, &e, Kind::Unitless, cmd, "stagger")?;
-            let v = s.doc.eval(&e, Kind::Unitless).map_err(|err| bad(cmd, format!("stagger: {err}")))?;
+            let v = crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless).map_err(|err| bad(cmd, format!("stagger: {err}")))?;
             if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
                 return Err(bad(cmd, format!("`stagger` must be from 0 to 1, not {v}")));
             }
@@ -178,7 +178,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
     let cell_angle = match expr(p, "cell_angle") {
         Some(e) => {
             check_expr(s, &e, Kind::Angle, cmd, "cell_angle")?;
-            let v = s.doc.eval(&e, Kind::Angle).map_err(|err| bad(cmd, format!("cell_angle: {err}")))?;
+            let v = crate::cmd::features::typed_value(&s.doc, &e, Kind::Angle).map_err(|err| bad(cmd, format!("cell_angle: {err}")))?;
             if !v.is_finite() {
                 return Err(bad(cmd, "`cell_angle` must be a finite angle"));
             }
@@ -266,7 +266,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let snap_inset = expr(p, "snap_inset");
     if let Some(e) = &snap_inset {
         check_expr(s, e, Kind::Unitless, cmd, "snap_inset")?;
-        let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("snap_inset: {err}")))?;
+        let n = crate::cmd::features::typed_value(&s.doc, e, Kind::Unitless).map_err(|err| bad(cmd, format!("snap_inset: {err}")))?;
         let most = f64::from(solidcraft_doc::CELL_GRID_MAX_SNAP_INSET);
         if !(n.is_finite() && n.fract() == 0.0 && (0.0..=most).contains(&n)) {
             return Err(bad(cmd, format!("`snap_inset` must be a whole number from 0 to {most}, not {n}")));
@@ -285,7 +285,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     if !is_sketch {
         if let Some(e) = &sides {
             check_expr(s, e, Kind::Unitless, cmd, "sides")?;
-            let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("sides: {err}")))?;
+            let n = crate::cmd::features::typed_value(&s.doc, e, Kind::Unitless).map_err(|err| bad(cmd, format!("sides: {err}")))?;
             let most = f64::from(CELL_GRID_MAX_SIDES);
             if !(n.is_finite() && n.fract() == 0.0 && (3.0..=most).contains(&n)) {
                 return Err(bad(cmd, format!("`sides` must be a whole number from 3 to {most}, not {n}")));
@@ -297,7 +297,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let seed = expr(p, "seed");
     if let Some(e) = &seed {
         check_expr(s, e, Kind::Unitless, cmd, "seed")?;
-        let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("seed: {err}")))?;
+        let n = crate::cmd::features::typed_value(&s.doc, e, Kind::Unitless).map_err(|err| bad(cmd, format!("seed: {err}")))?;
         let most = f64::from(u32::MAX);
         if !(n.is_finite() && n.fract() == 0.0 && (0.0..=most).contains(&n)) {
             return Err(bad(cmd, format!("`seed` must be a whole number from 0 to {most}, not {n}")));
@@ -308,7 +308,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let irregularity = expr(p, "irregularity");
     if let Some(e) = &irregularity {
         check_expr(s, e, Kind::Unitless, cmd, "irregularity")?;
-        let n = s.doc.eval(e, Kind::Unitless).map_err(|err| bad(cmd, format!("irregularity: {err}")))?;
+        let n = crate::cmd::features::typed_value(&s.doc, e, Kind::Unitless).map_err(|err| bad(cmd, format!("irregularity: {err}")))?;
         if !(n.is_finite() && (0.0..=1.0).contains(&n)) {
             return Err(bad(cmd, format!("`irregularity` must be from 0 to 1, not {n}")));
         }

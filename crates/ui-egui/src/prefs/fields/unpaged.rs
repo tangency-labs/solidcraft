@@ -31,6 +31,11 @@ macro_rules! unpaged_preferences {
             /// Agents the user added (the installed ones are found by themselves). API keys are never
             /// here: they live in the system keychain.
             agents: Vec<crate::agent_chat::agents::AgentConfig> = Vec::new();
+            /// Read with ambient occlusion on by default. Missing (false) only in preferences saved
+            /// before that, which all carry `ambient_occlusion: false` unless it was turned on:
+            /// [`migrate`] turns it on once and sets this, so turning it off again stays.
+            #[serde(default)]
+            ambient_occlusion_migrated: bool = true;
             /// The programs the user added to Send to App (RFC 0018): a name, a program, an argument
             /// template and the formats it takes. Added and removed in the Send to App window; no
             /// command adds one, so a script can start only what the user chose.
@@ -55,6 +60,11 @@ macro_rules! unpaged_preferences {
             /// back on in Preferences stays.
             #[serde(default)]
             escape_twice_migrated: bool = true;
+            /// File › Export › Visible bodies only (#26619): ticked, an export from the File menu writes only
+            /// the bodies the view shows, and Export STL and Export 3MF start with them in Bodies. Kept as
+            /// last ticked, across restarts too. Set by the menu's own tick; no Preferences page shows or
+            /// resets it. Off until the person first ticks it: every body, as before.
+            export_visible_only: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -143,6 +153,9 @@ macro_rules! unpaged_preferences {
             /// in any design and across restarts, so a name is typed once. Set by the window; no
             /// Preferences page shows or resets it. Empty until a row is added with one.
             revision_drawn_last: String = String::new();
+            /// Save as mesh: how flat faces were last meshed (`shaped`, the default, or `compact`: each
+            /// flat face from its boundary alone, so a solid converted from a mesh keeps its triangle count).
+            save_mesh_flat_faces: String = "shaped".into();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
@@ -197,6 +210,9 @@ macro_rules! unpaged_preferences {
             slicer_copy_overwrite: bool = false;
             /// The line about sending again replacing the slicer's file has been shown.
             slicer_resend_hint_seen: bool = false;
+            /// Send to Slicer: each body of a 3MF sent as an object of its own, not a placed component's
+            /// bodies as one (#35939); the Send window's choice, kept for the next send.
+            slicer_separate_objects: bool = false;
             /// The 3D mice read through smed (`smed V:P`) that are done taking over what was saved for them
             /// read directly (`space_mouse::adopt_direct_settings`): they have a calibration or button jobs of
             /// their own, carried over or set before, so a later reset of those stays a reset. Kept when settings

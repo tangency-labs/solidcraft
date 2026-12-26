@@ -1253,6 +1253,7 @@ impl PrimitiveCreation {
                     degree,
                     approx_tol,
                     params,
+                    starts.homogeneous_spacing,
                     want_maps,
                 );
             }
@@ -1264,6 +1265,7 @@ impl PrimitiveCreation {
                     degree,
                     deriv_surfs: Some([None, None]),
                     section_params: params,
+                    homogeneous_spacing: starts.homogeneous_spacing,
                     ..Default::default()
                 },
                 want_maps,
@@ -1370,7 +1372,13 @@ impl PrimitiveCreation {
                 let mut chord_ends = Vec::new();
                 for curves in &layer_curves {
                     chord_ends.push(skinned_surface_with_chord_ends(
-                        curves, left, degree, approx_tol, None, want_maps,
+                        curves,
+                        left,
+                        degree,
+                        approx_tol,
+                        None,
+                        starts.homogeneous_spacing,
+                        want_maps,
                     )?);
                 }
                 surfaces = chord_ends;
@@ -1398,6 +1406,7 @@ impl PrimitiveCreation {
                     leaves,
                     approx_tol,
                     made_at.as_deref(),
+                    starts.homogeneous_spacing,
                     want_maps,
                 )?;
                 // Not upstream: a conditioned wall that folds is refused in every mode.

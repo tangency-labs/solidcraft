@@ -94,7 +94,8 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
     }
 }
 
-fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
+/// The body a feature that edits one body at its picks names.
+pub(super) fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
     match kind {
         FeatureKind::Fillet { body, .. }
         | FeatureKind::Chamfer { body, .. }
@@ -829,6 +830,7 @@ pub(super) fn prepare_brought_feature(
     old: &Feature,
     info: &BroughtExternal,
     source: &Document,
+    before: &solidcraft_doc::ModelState,
     features: &BTreeMap<u64, u64>,
     brought: &BTreeMap<u64, BroughtExternal>,
 ) -> crate::Result<()> {
@@ -853,6 +855,7 @@ pub(super) fn prepare_brought_feature(
     ) && !info.affected_bodies.is_empty()
     {
         f.participants = info.affected_bodies.clone();
+        f.participant_features.retain(|id| cloned_ids.contains(&id.0));
     }
     if let Some(delta) = info.frame_delta
         && !solidcraft_doc::is_identity(&delta)
@@ -877,11 +880,11 @@ pub(super) fn prepare_brought_feature(
         }
     }
     if let Some(m) = f.profile_frame
-        && let Some(sketch_id) = f.kind.constructor_profile_sketch()
-        && let Some(old_o) = source.feature(sketch_id).map(|g| g.component)
+        && let Some(read) = solidcraft_doc::frame_source(source, before, old.component, &old.kind)
     {
+        let old_o = read.component;
         let delta = info.frame_delta.unwrap_or(solidcraft_doc::IDENTITY);
-        let sketch_brought = brought.get(&sketch_id);
+        let sketch_brought = read.feature.and_then(|id| brought.get(&id));
         let new_o = sketch_brought.map_or(old_o, |b| b.target_comp);
         let old_lca = source.common_ancestor(old.component, old_o);
         let new_lca = source.common_ancestor(info.target_comp, new_o);
@@ -909,12 +912,18 @@ pub(super) fn prepare_brought_feature(
     Ok(())
 }
 
-pub(super) fn rebase_owned_profile_frame(f: &mut Feature, old: &Feature, source: &Document, brought: &BTreeMap<u64, BroughtExternal>) {
+pub(super) fn rebase_owned_profile_frame(
+    f: &mut Feature,
+    old: &Feature,
+    source: &Document,
+    before: &solidcraft_doc::ModelState,
+    brought: &BTreeMap<u64, BroughtExternal>,
+) {
     if let Some(m) = f.profile_frame
-        && let Some(sketch_id) = f.kind.constructor_profile_sketch()
-        && let Some(sketch_brought) = brought.get(&sketch_id)
-        && let Some(old_o) = source.feature(sketch_id).map(|g| g.component)
+        && let Some(read) = solidcraft_doc::frame_source(source, before, old.component, &old.kind)
+        && let Some(sketch_brought) = read.feature.and_then(|id| brought.get(&id))
     {
+        let old_o = read.component;
         let new_o = sketch_brought.target_comp;
         let old_lca = source.common_ancestor(old.component, old_o);
         let new_lca = source.common_ancestor(old.component, new_o);

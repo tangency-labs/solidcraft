@@ -693,6 +693,50 @@ fn a_fillet_brings_two_offset_lines_that_do_not_meet_to_their_corner() {
     assert!(u0.dist(Vec2::new(-50.0, 10.0)) < 1e-6 || u1.dist(Vec2::new(-50.0, 10.0)) < 1e-6, "undo: {u0:?} {u1:?}");
 }
 
+/// #34795: a square stands on a plate whose top edge runs past the square's corner on both sides.
+/// A solved sketch leaves the square's corner a few millionths of a millimetre off the plate's
+/// top edge (the solver accepts such a residual, and profiles count the end as touching), and
+/// Sketch Fillet refused the corner as if the two lines did not meet: "doesn't reach the other
+/// line, and its end that would move there is held by other geometry". It refused the same way
+/// after Break split the plate's edge at the corner. The corner is rounded, the plate's edge is
+/// split there and its far piece is kept.
+#[test]
+fn a_fillet_rounds_a_corner_standing_a_hair_off_an_edge_that_runs_past_it() {
+    let off = 5e-6;
+    let side = |r: &Value, k: &str| r["sides"][k].as_str().unwrap().to_string();
+    for broken in [false, true] {
+        let mut s = new_sketch();
+        let sq = run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [17, 17]}));
+        let plate = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-45, -21], "p1": [35, -17.0 - off]}));
+        let (left, top) = (side(&sq, "left"), side(&plate, "top"));
+        if broken {
+            run(&mut s, "sketch.break", json!({"curve": top, "points": [[-17.0, -17.0 - off]]}));
+        }
+        let r = s.execute("sketch.fillet", &json!({"a": top, "b": left, "end": "start", "radius": 2}));
+        let r = r.unwrap_or_else(|e| panic!("broken {broken}: {e}"));
+        assert!(solved(&s), "broken {broken}: {r}");
+        let k = sk(&s);
+        let arc = k.curve_index(&curves(&r)[0]).unwrap();
+        let CurveKind::Arc { c, .. } = k.curves[arc].kind else { panic!("an arc") };
+        assert!((k.radius(arc).unwrap() - 2.0).abs() < 1e-7, "broken {broken}");
+        assert!(k.point(c).unwrap().dist(Vec2::new(-15.0, -15.0)) < 1e-4, "broken {broken}: centre {:?}", k.point(c));
+        // The plate's edge still reaches its far corner (-45, -17): its piece past the corner is kept.
+        let reaches = k.curves.iter().any(|cv| {
+            matches!(cv.kind, CurveKind::Line { a, b } if [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-45.0, -17.0)) < 1e-4))
+                && [a, b].iter().any(|&e| k.point(e).is_some_and(|q| q.dist(Vec2::new(-17.0, -17.0)) < 1e-4)))
+        });
+        assert!(reaches, "broken {broken}: the plate's edge from the corner to (-45, -17) is kept");
+    }
+    // An end exactly on a line, 5e-6 mm from the line's held end (the origin): still a T-junction
+    // split there, as before, though that end lies within `END_TOL` of the origin.
+    let mut s = new_sketch();
+    let line = |s: &mut Session, pts: Value| curves(&run(s, "sketch.line", json!({"points": pts, "connect": false, "infer": false})))[0].clone();
+    let bar = line(&mut s, json!(["origin", [10, 0]]));
+    let stem = line(&mut s, json!([[5e-6, 0], [5e-6, 10]]));
+    let r = run(&mut s, "sketch.fillet", json!({"a": bar, "b": stem, "end": "end", "radius": 0.1}));
+    assert!(solved(&s), "{r}");
+}
+
 /// Two parallel lines are joined by a half circle at the chosen end, tangent to both, and each
 /// line is cut back to its ends (#16238). Lines that lie on each other, or that do not overlap,
 /// are refused, and an ordinary corner fillet is as before.
@@ -1969,5 +2013,81 @@ fn a_fillet_by_point_names_the_projected_line_it_left_out() {
     assert_eq!(s.doc.to_json(), before, "nothing changed");
     run(&mut s, "sketch.break_link", json!({"link": link}));
     let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
+}
+
+#[test]
+fn a_corner_given_by_a_missing_or_repeated_curve_says_so() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})));
+    let before = s.doc.to_json();
+    // A curve that is not in the sketch is named; it used to be reported as "must be a line".
+    // The same curve twice used to be reported as "the lines are parallel".
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let size = if command == "sketch.fillet" { json!({"radius": 2}) } else { json!({"distance": 2}) };
+        let mut ask = |a: &str, b: &str| {
+            let mut p = size.clone();
+            p["a"] = json!(a);
+            p["b"] = json!(b);
+            s.execute(command, &p).unwrap_err().to_string()
+        };
+        let e = ask(&c[0], "l99");
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        let e = ask("l99", &c[1]);
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        let e = ask(&c[0], &c[0]);
+        assert!(e.contains("two different curves") && !e.contains("parallel"), "{command}: {e}");
+        // A side left out is still asked for.
+        let mut p = size.clone();
+        p["a"] = json!(c[0]);
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("`b` must be a line"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+        // A later corner of the same call is named the same way, and nothing is cut.
+        let mut p = size.clone();
+        p["points"] = json!([{"a": c[0], "b": c[1]}, {"a": c[2], "b": "l99"}]);
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+    }
+    run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 2}));
+}
+
+/// The refusal for a curve that is not there does not depend on which side it is given as, nor on
+/// the other side being a curve of a group (a group's corner refusal came first for a chamfer).
+#[test]
+fn an_unknown_curve_is_named_on_either_side_and_before_a_groups_refusal() {
+    let mut s = new_sketch();
+    run(
+        &mut s,
+        "sketch.insert_svg",
+        json!({"text": r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M5 5 H35 V35 H5 Z"/></svg>"#, "group": true}),
+    );
+    let ids: Vec<String> = sk(&s).curves.iter().map(|c| c.id.clone()).collect();
+    assert!(ids.len() >= 2, "{ids:?}");
+    let before = s.doc.to_json();
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let size = if command == "sketch.fillet" { json!({"radius": 2}) } else { json!({"distance": 2}) };
+        for (a, b) in [(ids[0].as_str(), "l99"), ("l99", ids[1].as_str())] {
+            let mut p = size.clone();
+            p["a"] = json!(a);
+            p["b"] = json!(b);
+            let e = s.execute(command, &p).unwrap_err().to_string();
+            assert!(e.contains("unknown curve `l99`"), "{command} {a} {b}: {e}");
+        }
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+    }
+}
+
+/// #35322: a fillet by corner point rounds a line and an arc when a construction line ends at the
+/// corner too, as the `a`, `b` form does.
+#[test]
+fn a_fillet_by_point_rounds_a_line_and_an_arc_beside_a_construction_line() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -10]]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [0, -20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": "l1.end", "end": "l1.start", "through": [-5, -5]}));
+    run(&mut s, "sketch.construction", json!({"value": true, "curves": ["l1"]}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 mm"}));
     assert_eq!(curves(&f).len(), 1, "{f}");
 }

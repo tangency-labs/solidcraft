@@ -753,6 +753,10 @@ pub struct OffsetParams {
     /// Offset the whole connected chain, ends that only coincide included. Default: true.
     #[serde(default)]
     pub chain: Option<bool>,
+    /// Let both ends of an open offset of lines and arcs slide along the offset
+    /// without changing its distance. Default: false.
+    #[serde(default)]
+    pub free_ends: Option<bool>,
     /// Reverse the primary side. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -844,6 +848,7 @@ impl OffsetParams {
         // The handler reads a `side` that is not a point as left out, so this does too.
         let side = p.get("side").and_then(params::vec2).map(Point2);
         let chain = flag(p, "chain")?;
+        let free_ends = flag(p, "free_ends")?;
         let direction = p.get("direction").filter(|v| !v.is_null()).cloned();
         let symmetric = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
             None | Some("positive") | Some("one_side") => flag(p, "symmetric")?,
@@ -859,7 +864,22 @@ impl OffsetParams {
         let param = name_or_null(p, "param")?;
         let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
+        Ok(OffsetParams {
+            curves,
+            distance,
+            side,
+            chain,
+            free_ends,
+            flip,
+            direction,
+            symmetric,
+            distance2,
+            instances,
+            construction,
+            param,
+            param2,
+            sketch,
+        })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a
@@ -1002,9 +1022,9 @@ pub struct MoveParams {
     /// unchanged. Default: true. Not used with `copy`.
     #[serde(default)]
     pub rotate_constraints: Option<bool>,
-    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines
-    /// and fit-point splines (or their copies) become drawn 3D curves that far off the plane.
-    /// Default: 0.
+    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines,
+    /// arcs, circles and fit-point splines (or their copies) become drawn 3D curves that far off
+    /// the plane, a circle staying one exact circle. Default: 0.
     #[serde(default)]
     pub z: Option<f64>,
     /// Rigid world-space Move/Copy, instead of `translate`, `angle`, `center` and `z`.
@@ -1308,8 +1328,9 @@ pub struct CircularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PointOrId")]
     pub center: Option<PointOrId>,
-    /// How many, the original included: a whole number from 2 to 500 or a unitless expression
-    /// (kept as an expression). Left out only with `pattern`.
+    /// How many, the original included: a whole number from 1 to 500 (1 keeps the original alone,
+    /// with no copy) or a unitless expression that works out to a whole number from 2 to 500 (kept
+    /// as an expression). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "count_schema")]
     pub count: Option<Value>,
@@ -1737,8 +1758,11 @@ pub struct ExtendResult {
 pub struct UsedUpLine {
     /// The line that was removed.
     pub line: String,
-    /// The construction line left where it was, which the arc stays tangent to. Left out when the
-    /// arc runs on into a curve that was already tangent to the line at its far end.
+    /// The construction line left where it was, which the arc stays tangent to. Constraints that
+    /// set the line's direction or held a point on it are now on this one; those holding points
+    /// are in `released` instead when they would stop the sketch from solving or move its geometry.
+    /// Left out when the arc runs on into a curve that was already tangent to the line at its far
+    /// end: every constraint left on the line then goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construction: Option<String>,
 }
@@ -1942,9 +1966,26 @@ pub struct TransformResult {
     pub param_warnings: Vec<String>,
 }
 
+/// A constraint or dimension that went with a sketch pattern's copy.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LostWithCopy {
+    /// The name of the sketch it was in; left out for the sketch being edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<String>,
+    /// Its id.
+    pub constraint: String,
+    /// What it was, such as `Coincident` or `LinearDimension`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 /// What the `sketch.pattern.*` commands return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PatternResult {
+    /// The constraints and dimensions that were on copies the edited pattern no longer makes: they
+    /// went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<LostWithCopy>,
     /// The pattern's id: give it as `pattern` to edit it.
     pub pattern: String,
     /// A circular pattern's centre point id; `null` for a rectangular one.

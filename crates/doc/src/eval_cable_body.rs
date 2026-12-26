@@ -160,7 +160,7 @@ pub fn swept_ribbon_body(path: &[kernel::PathSeg], lay: &Lay, width: f64, thickn
         )));
     }
     let sections: Vec<(Plane, Loop2)> = stations.iter().map(|s| (plane(s), rectangle.clone())).collect();
-    Ok(kernel::loft_along_centerline(&sections, path)?)
+    Ok(kernel::loft_along_centerline(&sections, path, false)?)
 }
 
 /// A flat cable's face normal at anchor `a` in the world, where its part is placed (of any

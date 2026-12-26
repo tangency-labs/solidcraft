@@ -3365,6 +3365,37 @@ fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_c
     assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
 }
 
+/// #34710: `scale-about-cap-face-before-34710.sc`, saved with its model by a build of main from
+/// before the change (da0f968e064). `Stock` is read from STEP (no make-family result before the
+/// Scale): a cylinder of radius 10 from z = 0 to 5 with a through bore of radius 2 at x = 3,
+/// scaled by 10 about a pick on its top cap. That build took the cap's centre from its mesh; the
+/// cap's area centroid is x = -(4 pi * 3) / (96 pi) = -0.125, z = 5, so the scaled body runs from
+/// x = -0.125 + 10 * (-10 + 0.125) = -98.875 to 101.125 and from z = -45 to 5. Only the salt in the
+/// Scale's fingerprint has it evaluated again: the design is shown as saved at first, the rebuild
+/// beside the window says `Stock` came out differently, and Undo shows it rebuilt there.
+#[test]
+fn a_scale_about_a_flat_face_saved_with_its_mesh_centre_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/scale-about-cap-face-before-34710.sc");
+    let bounds = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Stock"]}));
+        let at = |end: &str, i: usize| m["bodies"][0]["bbox"][end][i].as_f64().unwrap_or(f64::NAN);
+        [at("min", 0), at("max", 0), at("min", 2), at("max", 2)]
+    };
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = bounds(&mut opened);
+    assert!((saved[0] + 98.875).abs() > 1e-3, "shown as saved at first, scaled about the mesh's centre: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Stock came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((bounds(&mut opened)[0] - saved[0]).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = bounds(&mut opened);
+    for (got, want) in rebuilt.into_iter().zip([-98.875, 101.125, -45.0, 5.0]) {
+        assert!((got - want).abs() < 1e-6, "rebuilt about the cap's area centroid: {rebuilt:?}");
+    }
+}
+
 /// A pick 0.01 mm below the rim is on the seam, whose endpoints are z=0 and z=20.
 #[test]
 fn seam_near_rim_keeps_its_path_and_straight_axis() {

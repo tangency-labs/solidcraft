@@ -124,6 +124,8 @@ macro_rules! navigation_preferences {
             quick_menu_after_selection: bool = false, PAGE_NAVIGATION => check_id_help("prefs.quick_menu_after_selection", "prefs.quick_menu_after_selection_tip");
             /// Show the radial ring and enable hold/flick gestures for viewport context menus.
             radial_context_menu: bool = false, PAGE_NAVIGATION => check("Radial context menu");
+            /// Independent tool orders for the model and sketch context rings.
+            radial_tools: crate::radial_context::Config = Default::default(), PAGE_NAVIGATION;
             /// Off: a right drag that the mouse mapping would orbit leaves the camera alone (#6492).
             right_drag_orbits: bool = true, PAGE_NAVIGATION => check_tr("nav.right_drag_orbits.label");
             /// A key that, held when a mouse orbit drag starts, makes that drag roll the view about
@@ -134,6 +136,9 @@ macro_rules! navigation_preferences {
             roll_key: String = "none".into(), PAGE_NAVIGATION;
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
+            /// A touchpad scroll or pinch borrows the Touchpad preset; a mouse wheel notch or middle
+            /// press gives the chosen one back (#22442). Off by default: the preset never changes.
+            touchpad_auto_preset: bool = false, PAGE_NAVIGATION => check_tr("nav.touchpad_auto.label");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.
             trackpad_pan: bool = true, PAGE_NAVIGATION;
             /// With the two-finger twist on, it rolls the view about the line of sight through the

@@ -418,7 +418,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     assert_eq!(points(&h.app), 3);
     assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Reload Point Cloud done"));
     // The open card folds its edits from here on, so an edit does not take the reload with it.
-    assert_eq!(h.app.tree.cloud_panel.as_ref().map(|p| p.depth), Some(h.app.session.undo.len()));
+    assert!(h.app.tree.cloud_panel.as_ref().is_some_and(|p| p.start.first_step(&h.app.session.undo).is_none()));
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(points(&h.app), 2);
 
@@ -1980,6 +1980,45 @@ fn an_opened_files_import_warnings_are_said_on_the_web_as_on_the_desktop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The status line has room for the first warning only: the others are read in Messages, after
+/// a web or desktop open and after a drawing goes into a sketch.
+#[test]
+fn every_import_warning_is_kept_in_messages() {
+    let dir = scratch("every-warning");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\nl 1 2\n").unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let second = "1 line (l) element(s) are not faces and were left out";
+    let kept = |w: &Win, text: &str| w.app.messages.iter().any(|m| m.text == text);
+    let units = json!({"units": "mm"});
+
+    let mut web = Win::new();
+    web.app.open_path_with(&path, units.as_object().unwrap()).unwrap();
+    assert!(kept(&web, second), "web open");
+
+    let mut desktop = Win::new();
+    desktop.app.open_path_async_with_options(&path, units);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while desktop.app.file_load.busy() || desktop.app.session.model.state().bodies.is_empty() {
+        desktop.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "the open finishes");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(kept(&desktop, second), "desktop open");
+
+    let svg = concat!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20mm\" height=\"20mm\" viewBox=\"0 0 20 20\">",
+        "<rect width=\"5\" height=\"5\"/><image width=\"1\" height=\"1\" href=\"p.png\"/><use href=\"#nothing\"/></svg>"
+    );
+    let drawing = dir.join("drawing.svg");
+    std::fs::write(&drawing, svg).unwrap();
+    let mut sketch = Win::new();
+    sketch.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    sketch.app.run("sketch.insert_svg", json!({"path": drawing.to_string_lossy()})).unwrap();
+    assert!(kept(&sketch, "1 <use> element(s) point at an id the file does not hold and were left out"), "sketch.insert_svg");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Use the engine's original component, including its existing unsupported, invalid-input and
 /// trap cases: the refusal requires no new WIT variant or importer rebuild.
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -2979,6 +3018,14 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     let (faces_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
     let (sketch_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "sketch.inspect", "params": {}}));
     let (joint_inspect, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "joint.inspect", "params": {}}));
+    let (timeline_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "timeline.inspect", "params": {"feature": 1}}));
+    let (params_list, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "parameters.list", "params": {}}));
+    let (material_inspect, _) =
+        crate::control::ControlRequest::new("engine.execute", json!({"command": "material.inspect", "params": {"material": "Steel"}}));
+    let (browser_find, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "browser.find", "params": {"text": "plate"}}));
+    let (body_features, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.body_features", "params": {}}));
+    let (model_threads, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "model.threads", "params": {}}));
     let (mutate_box, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
     let (open_req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "doc.open", "params": {"path": "a.sc"}}));
     let (plugin_cmd, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": "acme.gear", "params": {}}));
@@ -2995,6 +3042,16 @@ fn read_only_inspection_requests_bypass_hold_while_file_load_waits() {
     assert!(crate::control_job::is_read_only_request(&faces_req));
     assert!(crate::control_job::is_read_only_request(&sketch_inspect));
     assert!(crate::control_job::is_read_only_request(&joint_inspect));
+    for req in [&timeline_inspect, &params_list, &material_inspect, &browser_find, &body_features, &model_threads] {
+        assert!(crate::control_job::is_read_only_request(req));
+        assert!(crate::control_job::reads_design_contents(req));
+        assert!(!w.app.request_must_hold(req, true, false));
+    }
+    // Commands that mutate session or viewport state stay classified as non-read-only.
+    for cmd in ["inspect.interference", "inspect.thickness", "inspect.draft", "inspect.curvature_comb", "inspect.curvature_map"] {
+        let (req, _) = crate::control::ControlRequest::new("engine.execute", json!({"command": cmd, "params": {}}));
+        assert!(!crate::control_job::is_read_only_request(&req), "{cmd}");
+    }
     assert!(!crate::control_job::is_read_only_request(&mutate_box));
     assert!(!crate::control_job::is_read_only_request(&open_req));
     // A plugin command may change the design: it waits for the load like any change.

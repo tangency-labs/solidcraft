@@ -4,8 +4,8 @@
     "update.exceeds_approval": "هذا الإصدار أحدث من الإصدار الذي وافقت عليه مؤسستك. لم يُثبَّت شيء."
   },
   "en": {
-    "update.approved_up_to": "Your organisation has approved updates up to {version}.",
-    "update.exceeds_approval": "This release is newer than your organisation’s approved version. Nothing was installed."
+    "update.approved_up_to": "Your organization has approved updates up to {version}.",
+    "update.exceeds_approval": "This release is newer than your organization’s approved version. Nothing was installed."
   },
   "he": {
     "update.approved_up_to": "הארגון שלך אישר עדכונים עד גרסה {version}.",

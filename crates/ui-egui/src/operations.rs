@@ -349,7 +349,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
         rows.push(Row { queued: true, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), command_name(id)) });
     }
-    if app.agent_computing().is_some() {
+    if app.agent_computing().is_some() && !app.agent_quiet() {
         let steps = app.agent_steps();
         let label = steps.as_ref().map(|s| s.current()).or_else(|| app.agent_computing().map(|(_, label)| label)).unwrap_or_default();
         // A batch counts its steps; one command, the features it evaluates; a plugin, what it reports.
@@ -367,6 +367,9 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     // Each design change waiting behind it is an operation of its own, named by its place in the
     // queue (1 runs next).
     for (place, (serial, name)) in app.agent_held().into_iter().enumerate() {
+        if crate::plugin_menu::quiet_panel_run(app, serial) {
+            continue;
+        }
         let label = numbered(place + 1, &name);
         rows.push(Row { queued: true, agent: true, cancel: Some(Cancel::AgentQueued(serial)), ..Row::new(format!("{HELD}{serial}"), label) });
     }
@@ -473,7 +476,11 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
     // The summary row cancels the commands it stands for (each by its own serial, so the ones
     // after it do not shift).
     if key == HELD_MORE {
-        let keys = folded(&current(app));
+        let rows = current(app);
+        let drawn = std::mem::take(&mut app.operations.folded);
+        // Those still waiting; with no panel drawn (off in Preferences), those past the first few.
+        let keys: Vec<String> =
+            if drawn.is_empty() { folded(&rows) } else { drawn.into_iter().filter(|key| rows.iter().any(|r| r.key == *key)).collect() };
         if keys.is_empty() {
             return Err(format!("no operation `{key}` is under way"));
         }
@@ -674,11 +681,14 @@ pub struct Panel {
     /// a file operation when it has not; it reads the last frame's value, because it decides
     /// before the panel is laid out. True until the first frame, which assumes the room is there.
     pub(crate) panel_drew: bool,
+    /// The keys of the waiting commands the summary row stood for when the panel was last drawn:
+    /// its X cancels those, even if the queue has moved since.
+    folded: Vec<String>,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        Panel { shown: Vec::new(), rect: None, finished: Vec::new(), labels: Vec::new(), panel_drew: true }
+        Panel { shown: Vec::new(), rect: None, finished: Vec::new(), labels: Vec::new(), panel_drew: true, folded: Vec::new() }
     }
 }
 
@@ -768,6 +778,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     if !app.preferences.operations_panel {
         // Not shown, but the names are kept for `ui.operations`' list of those that ended.
         app.operations.shown.clear();
+        app.operations.folded.clear();
         app.operations.update(rows, now);
         app.operations.shown.clear();
         app.operations.panel_drew = false;
@@ -782,6 +793,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     }
     // An agent can queue dozens of commands: those past the first few are one row.
     let more = folded(&rows);
+    app.operations.folded.clone_from(&more);
     if !more.is_empty() {
         rows.retain(|r| !more.contains(&r.key));
         let label = tr!("operations.more_waiting", count = &more.len().to_string());
@@ -1334,5 +1346,110 @@ mod tests {
         assert_eq!((healing.key.as_str(), healing.label.as_str()), ("import-heal:7:3", tr!("operations.import_heal")));
         assert_eq!(healing.steps, None, "one item: the stripe says it runs");
         assert!(healing.cancelling && !healing.cancellable());
+    }
+
+    /// A window with the stand-up note over the rows of two operations that just ended (as after opening a file, one
+    /// row alone fits beside the navigation bar), and where the note's "Don't ask again" is. The rows go [`FADE_MS`] later.
+    fn note_over_rows() -> (crate::scenario::Harness, egui::Pos2) {
+        let mut h = crate::scenario::Harness::new();
+        h.frames(3);
+        h.app.stand_up = Some(vec!["Part".into()]);
+        h.app.stand_up_note = true;
+        h.frames(3);
+        let low = crate::scenario::handle_at("stand_up:never").expect("the note");
+        let now = frame_ms(&h.ctx);
+        h.app.operations.update(vec![row("open", None), row("mesh", None)], now);
+        h.frames(2);
+        let at = crate::scenario::handle_at("stand_up:never").expect("the note");
+        assert!(at.y < low.y - ROW / 2.0, "the rows lift the note: {low:?}, {at:?}");
+        (h, at)
+    }
+
+    fn until_the_rows_went(h: &mut crate::scenario::Harness) {
+        for _ in 0..60 {
+            if h.app.operations.is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        h.frames(2);
+        assert!(h.app.operations.rect.is_none(), "the rows went");
+    }
+
+    /// The rows below a note go while the pointer is on the note's button (#36935): the button stays under the
+    /// pointer, so the click is its. It used to drop into their place, and the click missed it.
+    #[test]
+    fn a_note_the_pointer_is_on_stays_when_the_rows_below_it_go() {
+        let (mut h, at) = note_over_rows();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        until_the_rows_went(&mut h);
+        assert_eq!(crate::scenario::handle_at("stand_up:never"), Some(at));
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+        assert!(h.app.stand_up.is_none(), "clicked");
+        assert!(!h.app.preferences.offer_stand_up);
+    }
+
+    /// A note the pointer is on gives up its place where a new message would have no room above it: in a corner just
+    /// high enough for both, both are drawn. With more room the note stays.
+    #[test]
+    fn a_note_the_pointer_is_on_leaves_room_for_a_new_message() {
+        use crate::ui_kit::{present::notices, toast::Place};
+        let mut h = crate::scenario::Harness::new();
+        h.frames(3);
+        h.app.stand_up = Some(vec!["Part".into()]);
+        h.app.stand_up_note = true;
+        h.frames(3);
+        let described = |h: &crate::scenario::Harness| h.app.ui_runtime.placement(&h.app, "notices", None).expect("the notices");
+        let note = described(&h);
+        h.app.status = Some(("The file could not be saved".into(), h.app.status_now_ms(), true));
+        h.frames(1);
+        let both = described(&h);
+        let sink = h.app.ui_runtime.post();
+        let ctx = h.ctx.clone();
+        let draw = |module: &_, free: egui::Rect, pointer: egui::Pos2| {
+            let mut rects = Vec::new();
+            let raw = egui::RawInput { events: vec![egui::Event::PointerMoved(pointer)], ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let (shown, _) = notices::stack(ui, free, None, Place::Corner, module, &sink, None, |_| None);
+                rects = shown.iter().map(|p| p.toast.rect).collect();
+            });
+            output.textures_delta.clear();
+            rects
+        };
+        let away = egui::pos2(5.0, 5.0);
+        let corner = |height: f32| egui::Rect::from_min_max(egui::pos2(100.0, 700.0 - height), egui::pos2(500.0, 700.0));
+        let packed = draw(&both, corner(600.0), away);
+        assert_eq!(packed.len(), 2);
+        for (height, stays) in [(700.0 - packed[1].top() + 1.0, false), (700.0 - packed[1].top() + 1.0 + ROW, true)] {
+            let free = corner(height);
+            draw(&note, free, away);
+            // Over a row, then the row is gone while a message comes.
+            let over = egui::Rect::from_min_max(free.min, free.max - egui::vec2(0.0, ROW));
+            let held = draw(&note, over, away)[0];
+            draw(&note, over, held.center());
+            let now = draw(&both, free, held.center());
+            assert_eq!(now.len(), 2, "both are drawn in {height}: {now:?}");
+            assert!(now[1].bottom() <= now[0].top() && now[1].top() >= free.top(), "{now:?} in {free:?}");
+            assert_eq!(now[0] == held, stays, "{height}: {held:?}, {now:?}");
+        }
+    }
+
+    /// The note takes the rows' place once the pointer leaves it, and rows that come up under the pointer lift it: they
+    /// never overlap.
+    #[test]
+    fn a_note_takes_the_rows_place_and_makes_room_for_new_ones() {
+        let (mut h, at) = note_over_rows();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        until_the_rows_went(&mut h);
+        h.call("ui.move", json!({"x": 700.0, "y": 300.0}));
+        let low = crate::scenario::handle_at("stand_up:never").unwrap();
+        assert!(low.y > at.y + ROW / 2.0, "down in the rows' place: {at:?}, {low:?}");
+        h.call("ui.move", json!({"x": low.x, "y": low.y}));
+        let now = frame_ms(&h.ctx);
+        h.app.operations.update(vec![row("save", None), row("check", None)], now);
+        h.frames(2);
+        let (panel, note) = (h.app.operations.rect.unwrap(), crate::scenario::rect_of("toast:stand_up").unwrap());
+        assert!(note.bottom() <= panel.top(), "{note:?} over {panel:?}");
     }
 }

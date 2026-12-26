@@ -1,1 +1,0 @@
-blend: a convex blend whose bands swallow a small face bounded by picked edges (a corner cut under a corner of rounds) builds as the blend of the part with that face taken out, where it was refused

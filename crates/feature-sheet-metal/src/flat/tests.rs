@@ -4,7 +4,7 @@
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]
 use cad_geom::det::DetMath;
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
 use super::cut_holes;
 use super::{
@@ -65,6 +65,7 @@ fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
         tails: (Tail::Keep, Tail::Trim),
         relief: (Relief::None, Relief::None),
         k_factor: None,
+        keeps_overhang: [[false; 2]; 2],
     }
 }
 
@@ -1761,4 +1762,242 @@ fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
     let one = [((base, 1.0), 7, true)];
     assert_eq!(cut_holes(&panels, &material, &bends, &one, &[footprint(50.5)]), Err(HoleRefusal::KeepOut { field: 7 }));
     assert!(cut_holes(&panels, &material, &bends, &one, &[footprint(52.5)]).is_ok());
+}
+
+/// #34871: a slanted panel edge that widens into a bend's band past the bend's end, with nothing
+/// supporting it past the bend relief's width on the kept side of the tangent line, must be
+/// trimmed off by the band trim with no relief slot; cutting a relief slot through an unsupported
+/// triangular overhang would sever its tip into a loose piece. When the kept side does reach past
+/// the relief width, the slot is still cut and the band stops at the bend's end.
+#[test]
+fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
+    let build = |bend_end: f64, keeps: bool| {
+        // Panel 0 widens at 45° toward the anchor y = 0: x = 100 at y = 30, x = 125 at the tangent
+        // line y = 5 (setback = R + T = 5), and x = 130 at the anchor y = 0.
+        let panel_a = Panel {
+            name: "end".into(),
+            surface: Surface::Plane,
+            region: Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(130.0, 0.0), Vec2::new(100.0, 30.0), Vec2::new(0.0, 30.0)]).ccw(),
+                holes: Vec::new(),
+            },
+        };
+        let panel_b = Panel { name: "flange".into(), surface: Surface::Plane, region: rect(0.0, -14.5, bend_end, 0.0) };
+        let b = Bend {
+            angle: FRAC_PI_2,
+            radius: 2.5,
+            toward_material: true,
+            datum: Datum::Sharp,
+            length: bend_end,
+            ends: ZoneEnds { near: (0.0, bend_end), far: (0.0, bend_end) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::Outline, Relief::Slot { width: 2.5, depth: 1.25 }),
+            k_factor: None,
+            keeps_overhang: [[false, keeps], [false; 2]],
+        };
+        let sheet = Sheet {
+            thickness: 2.5,
+            k_factor: 0.44,
+            panels: vec![panel_a, panel_b],
+            joints: vec![Joint {
+                a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+                b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::X },
+                kind: JointKind::Bend(b),
+            }],
+            ..Sheet::default()
+        };
+        develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap()
+    };
+
+    // Bend ends at x = 125 (where the 45° side meets the tangent line y = 5) and x = 122 (where
+    // the tangent line reaches 125 > 122 + 2.5, but the 1.25 mm relief depth reaches y = 6.25 where
+    // the slanted edge is only at x = 123.75 < 124.5): in both cases cutting the relief slot would
+    // sever the triangular overhang, so the band trim must extend past x = 130 with no relief slot.
+    for bend_end in [125.0, 122.0] {
+        let unsupported = build(bend_end, false);
+        let trims_a: Vec<_> = unsupported.trims.iter().filter(|tr| tr.panel == 0).collect();
+        assert_eq!(trims_a.len(), 1, "bend_end={bend_end}: no relief slot cut through unsupported overhang: {trims_a:?}");
+        let max_x = trims_a[0].region.outer.segs.iter().map(|s| s.start().x).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x > 130.0, "bend_end={bend_end}: band trim must extend past x = 130, got {max_x}");
+        assert_eq!(unsupported.overhangs, [(0, 0, 1)], "bend_end={bend_end}: the trimmed overhang is listed");
+        assert_eq!(unsupported.trimmed_corners, [(0, 0, bend_end)], "bend_end={bend_end}: a corner of the panel's own");
+        // Left there by a cut (#37295), the overhang stays: the band stops at the bend's end, and the
+        // relief slot is cut beside it.
+        let kept = build(bend_end, true);
+        let trims_a: Vec<_> = kept.trims.iter().filter(|tr| tr.panel == 0).collect();
+        assert_eq!(trims_a.len(), 2, "bend_end={bend_end}: a kept overhang has its relief slot: {trims_a:?}");
+        assert!(kept.overhangs.is_empty(), "bend_end={bend_end}: {:?}", kept.overhangs);
+    }
+
+    // Control: bend ends at x = 120 (at y = 6.25 past the relief depth, the slanted edge is at
+    // x = 123.75 > 120 + 2.5 = 122.5): the kept side supports material past the full relief
+    // footprint, so the band stops at 120 and the relief slot is cut.
+    let supported = build(120.0, false);
+    let trims_a: Vec<_> = supported.trims.iter().filter(|tr| tr.panel == 0).collect();
+    assert_eq!(trims_a.len(), 2, "supported panel keeps its relief slot: {trims_a:?}");
+}
+
+/// #37295: a cut-out beside the bend's end leaves a strip of the panel under the bend's band, made
+/// before the bend. The strip has an end of its own there, so it stays, with the bend's relief slot
+/// beside it, where a corner that widens towards the bend is trimmed.
+#[test]
+fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
+    let build_of = |region: Region2| {
+        let panel_a = Panel { name: "plate".into(), surface: Surface::Plane, region };
+        let panel_b = Panel { name: "flange".into(), surface: Surface::Plane, region: rect(0.0, -12.0, 100.0, 0.0) };
+        let b = Bend {
+            angle: FRAC_PI_2,
+            radius: 1.0,
+            toward_material: true,
+            datum: Datum::Sharp,
+            length: 100.0,
+            ends: ZoneEnds { near: (0.0, 100.0), far: (0.0, 100.0) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::Outline, Relief::Slot { width: 2.0, depth: 1.0 }),
+            k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
+        };
+        let sheet = Sheet {
+            thickness: 2.0,
+            k_factor: 0.44,
+            panels: vec![panel_a, panel_b],
+            joints: vec![Joint {
+                a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+                b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::X },
+                kind: JointKind::Bend(b),
+            }],
+            ..Sheet::default()
+        };
+        develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap()
+    };
+    let build = |outline: &[Vec2]| build_of(Region2 { outer: Loop2::polygon(outline).ccw(), holes: Vec::new() });
+    // The band is 3 mm deep (radius and thickness): strips 1 mm deep, square, cut slanting at
+    // their tip, and running out to a point.
+    let past = |strip: &[(f64, f64)]| {
+        let mut outline = vec![Vec2::new(0.0, 0.0)];
+        outline.extend(strip.iter().map(|&(x, y)| Vec2::new(x, y)));
+        outline.extend([Vec2::new(100.0, 40.0), Vec2::new(0.0, 40.0)]);
+        outline
+    };
+    for (what, strip) in [
+        ("square", &[(150.0, 0.0), (150.0, 1.0), (100.0, 1.0)][..]),
+        ("slanting", &[(150.0, 0.0), (148.0, 1.0), (100.0, 1.0)][..]),
+        ("pointed", &[(150.0, 0.0), (100.0, 1.0)][..]),
+        ("split", &[(150.0, 0.0), (150.0, 0.5), (150.0, 1.0), (125.0, 1.0), (100.0, 1.0)][..]),
+        ("past the tangent line", &[(150.0, 0.0), (150.0, 3.5), (100.0, 3.5)][..]),
+        ("cut out from inside the relief's width on", &[(150.0, 0.0), (150.0, 1.0), (100.5, 1.0), (100.5, 40.0)][..]),
+        ("rising past the tangent line in the bend", &[(150.0, 0.0), (150.0, 1.0), (60.0, 5.0), (60.0, 20.0)][..]),
+        ("with a peak past the band", &[(150.0, 0.0), (150.0, 1.0), (104.0, 6.0), (103.0, 2.0), (98.0, 1.0), (98.0, 20.0)][..]),
+        ("cut into the bend", &[(150.0, 0.0), (150.0, 1.0), (90.0, 1.0), (90.0, 20.0)][..]),
+    ] {
+        let dev = build(&past(strip));
+        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "{what}: {:?}", dev.overhangs);
+        assert_eq!(dev.trims.iter().filter(|t| t.panel == 0).count(), 2, "{what}: the band to the bend's end, and the slot");
+        let reaches = dev.trims.iter().filter(|t| t.panel == 0).flat_map(|t| &t.region.outer.segs).map(|s| s.start().x).fold(0.0, f64::max);
+        assert!((reaches - 102.0).abs() < 1e-9, "{what}: nothing is taken past the 2 mm slot: {reaches}");
+    }
+    // A corner that starts at the bend's end on its tangent line (y = 3) and widens towards the bend,
+    // the panel stepping back past it: no strip, but cut away whole (#34871).
+    let corner = build(&past(&[(105.0, 0.0), (100.0, 3.0), (102.0, 3.0), (102.0, 40.0)]));
+    assert_eq!(corner.overhangs, [(0, 0, 1)]);
+    assert!(corner.trimmed_corners.is_empty(), "nothing to say of a corner closed at the bend's end");
+    let reaches = corner.trims.iter().filter(|t| t.panel == 0).flat_map(|t| &t.region.outer.segs).map(|s| s.start().x).fold(0.0, f64::max);
+    assert!(reaches > 105.0, "the corner goes with the band: {reaches}");
+
+    // A corner whose side runs on into the panel is cut away however its outline is drawn: sharp, with
+    // a point more on its side, chamfered, rounded by 0.5 mm, and with its side crossing the bend's
+    // end inside the band, with a point more too.
+    let corner = |side: &[Seg2]| {
+        let (first, last) = (side.first().unwrap().start(), side.last().unwrap().end());
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let mut segs = vec![line(Vec2::ZERO, first)];
+        segs.extend(side);
+        segs.extend([line(last, Vec2::new(0.0, 40.0)), line(Vec2::new(0.0, 40.0), Vec2::ZERO)]);
+        build_of(Region2 { outer: Loop2 { segs }, holes: Vec::new() })
+    };
+    let lines = |pts: &[(f64, f64)]| -> Vec<Seg2> {
+        pts.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0].0, w[0].1), b: Vec2::new(w[1].0, w[1].1) }).collect()
+    };
+    // A side at 45 degrees from (105, 0) to (65, 40): a 0.5 mm round there touches it and the front
+    // 0.5 (1 + sqrt 2) from the corner.
+    let back = 0.5 * (1.0 + SQRT_2);
+    let on_the_side = Vec2::new(105.0 - back * FRAC_1_SQRT_2, back * FRAC_1_SQRT_2);
+    let round = [
+        Seg2::Arc { center: Vec2::new(105.0 - back, 0.5), radius: 0.5, start: -FRAC_PI_2, sweep: 0.75 * PI },
+        Seg2::Line { a: on_the_side, b: Vec2::new(65.0, 40.0) },
+    ];
+    for (what, side) in [
+        ("sharp", lines(&[(105.0, 0.0), (65.0, 40.0)])),
+        ("split", lines(&[(105.0, 0.0), (104.0, 1.0), (65.0, 40.0)])),
+        ("chamfered", lines(&[(104.0, 0.0), (104.3, 0.7), (65.0, 40.0)])),
+        ("rounded", round.to_vec()),
+        ("chamfered, over the bend's end in the band", lines(&[(102.6, 0.0), (102.9, 0.7), (63.6, 40.0)])),
+    ] {
+        let dev = corner(&side);
+        assert_eq!((dev.overhangs, dev.trimmed_corners), (vec![(0, 0, 1)], vec![(0, 0, 100.0)]), "{what}");
+    }
+    for (what, side) in
+        [("crossing", &[(103.0, 0.0), (63.0, 40.0)][..]), ("crossing, split", &[(103.0, 0.0), (101.0, 2.0), (99.0, 4.0), (63.0, 40.0)][..])]
+    {
+        assert_eq!(corner(&lines(side)).overhangs, [(0, 0, 1)], "{what}");
+    }
+
+    // So is one whose side bows into the panel: a concave arc of 70 mm from (104, 0) at 45 degrees up
+    // to 65 degrees, whole and as six lines, the same behind a 0.4 mm chamfer, a shallow one of
+    // 420 mm from (112, 0) at 14 to 20 degrees with the panel's side square up from its end, and a side
+    // with a 10 degree kink. Each turns in by less than 6 degrees in the 3 mm under the bend, or by 10.
+    let deg = PI / 180.0;
+    let bow = |x: f64, r: f64, from: f64, to: f64| {
+        // Its center lies square off the side, away from the panel; the side runs up to the left.
+        let center = Vec2::new(x + r * (from * deg).det_sin(), r * (from * deg).det_cos());
+        let at = move |a: f64| center - Vec2::new((a * deg).det_sin(), (a * deg).det_cos()) * r;
+        (Seg2::Arc { center, radius: r, start: -(90.0 + from) * deg, sweep: (from - to) * deg }, at)
+    };
+    let (arc, at) = bow(104.0, 70.0, 45.0, 65.0);
+    let as_lines: Vec<(f64, f64)> = (0..=6).map(|i| at(45.0 + f64::from(i) * 20.0 / 6.0)).map(|p| (p.x, p.y)).collect();
+    let (shallow, shallow_at) = bow(112.0, 420.0, 14.0, 20.0);
+    let end = shallow_at(20.0);
+    let mut chamfered = vec![(103.5, 0.0), (103.6, 0.4)];
+    chamfered.extend(&as_lines[1..]);
+    for (what, side) in [
+        ("concave", vec![arc]),
+        ("concave, as lines", lines(&as_lines)),
+        ("concave, its tip cut off", lines(&chamfered)),
+        ("shallow", vec![shallow, Seg2::Line { a: end, b: Vec2::new(end.x, 40.0) }]),
+        ("kinked", lines(&[(103.0, 0.0), (101.0, 2.0), (81.0, 2.0 + 20.0 * (55.0 * deg).det_tan())])),
+    ] {
+        let dev = corner(&side);
+        assert_eq!((dev.overhangs, dev.trimmed_corners), (vec![(0, 0, 1)], vec![(0, 0, 100.0)]), "{what}");
+    }
+    // A cut-out's inner corner rounded by 1 mm and by 5 mm still leaves a strip, 1 mm deep. So does
+    // one just under the tangent line (y = 3), rounded by about the bend's size (#38093): one of 4.5 mm
+    // is at y = 7.4 - sqrt(4.5^2 - 2.5^2) = 3.66 where it crosses the relief's far side (x = 102), inside
+    // the relief, which reaches y = 4, and has turned by only 12 degrees at the tangent line.
+    for (deep, r) in [(1.0, 1.0), (1.0, 5.0), (2.9, 1.8), (2.9, 3.0), (2.9, 3.5), (2.9, 4.5), (2.9, 6.0), (2.9, 12.0)] {
+        let dev = corner(&[
+            Seg2::Line { a: Vec2::new(150.0, 0.0), b: Vec2::new(150.0, deep) },
+            Seg2::Line { a: Vec2::new(150.0, deep), b: Vec2::new(100.0 + r, deep) },
+            Seg2::Arc { center: Vec2::new(100.0 + r, deep + r), radius: r, start: -FRAC_PI_2, sweep: -FRAC_PI_2 },
+            Seg2::Line { a: Vec2::new(100.0, deep + r), b: Vec2::new(100.0, 40.0) },
+        ]);
+        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "{deep} deep, rounded by {r}: {:?}", dev.overhangs);
+        assert_eq!(dev.trims.iter().filter(|t| t.panel == 0).count(), 2, "{deep} deep, rounded by {r}: the band, and the slot");
+    }
+    // And one whose side leans on by 30 degrees from the end of a 3 mm round (60 degrees of it).
+    let (center, turned) = (Vec2::new(103.5, 5.9), PI / 3.0);
+    let end = center - Vec2::new(3.0 * turned.det_sin(), 3.0 * turned.det_cos());
+    let dev = corner(&[
+        Seg2::Line { a: Vec2::new(150.0, 0.0), b: Vec2::new(150.0, 2.9) },
+        Seg2::Line { a: Vec2::new(150.0, 2.9), b: Vec2::new(103.5, 2.9) },
+        Seg2::Arc { center, radius: 3.0, start: -FRAC_PI_2, sweep: -turned },
+        Seg2::Line { a: end, b: end + Vec2::new(-20.0 * turned.det_cos(), 20.0 * turned.det_sin()) },
+    ]);
+    assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "a leaning side: {:?}", dev.overhangs);
+    // So does one rounded by 3 mm and drawn as four lines from the strip's top on, each turning 11 or
+    // 22 degrees, cut 4 mm into the bend.
+    let mut drawn = vec![(150.0, 0.0), (150.0, 1.0)];
+    drawn.extend((0..=4).map(|i| f64::from(i) * PI / 8.0).map(|a| (99.0 - 3.0 * a.det_sin(), 4.0 - 3.0 * a.det_cos())));
+    drawn.push((96.0, 40.0));
+    let dev = corner(&lines(&drawn));
+    assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "rounded, as lines: {:?}", dev.overhangs);
 }

@@ -544,19 +544,13 @@ fn flat_plane(
 ///
 /// Those of reading the control points.
 fn straight(curve: &Curve, start: Point3, end: Point3, tol: f64) -> Result<bool> {
-    let (points, weights) = match curve.kind() {
-        CurveKind::Line(_) => return Ok(true),
-        CurveKind::BSpline(c) => c.control_polygon()?,
-        _ => return Ok(false),
-    };
-    if (end - start).length() <= tol || !weights.iter().all(|&w| w > 0.0) {
+    if matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(true);
+    }
+    if (end - start).length() <= tol {
         return Ok(false);
     }
-    let dir = (end - start).unitize()?;
-    Ok(points.iter().all(|&p| {
-        let v = p - start;
-        (v - dir * v.dot(dir)).length() <= tol
-    }))
+    crate::blend::straight_wedge::straight_along(curve, start, (end - start).unitize()?, tol)
 }
 
 impl Frame {
@@ -1607,6 +1601,16 @@ pub fn beads_among_with_notices(
     beads_among_within(k, parts, joints, sizes, face, spans, &[], ends, corner)
 }
 
+fn least_corner_point(points: impl IntoIterator<Item = Point3>) -> Option<Point3> {
+    let norm = |x: f64| if x == 0.0 { 0.0 } else { x };
+    points.into_iter().min_by(|p, q| {
+        norm(p.x)
+            .total_cmp(&norm(q.x))
+            .then_with(|| norm(p.y).total_cmp(&norm(q.y)))
+            .then_with(|| norm(p.z).total_cmp(&norm(q.z)))
+    })
+}
+
 /// [`beads_among_with_notices`] with each joint's bead only within stretches of it (#24180
 /// W20: a fillet weld round a branch tube on a main tube, two parts, stops where the angle
 /// between the faces passes its limit or a leg runs off its face, [`joint_stretches`]):
@@ -1725,11 +1729,7 @@ pub fn beads_among_within(
             .map(|(&e, _)| e)
             .collect();
         // the corner's point: the least of its ends by x, then y, then z, whatever their order
-        let Some(at) = members.iter().map(|e| e.2).min_by(|p, q| {
-            (p.x, p.y, p.z)
-                .partial_cmp(&(q.x, q.y, q.z))
-                .unwrap_or(core::cmp::Ordering::Equal)
-        }) else {
+        let Some(at) = least_corner_point(members.iter().map(|e| e.2)) else {
             continue;
         };
         let site = Site::point(at);
@@ -4908,5 +4908,16 @@ mod tests {
             .into_error();
         let kept = no_leg_below_resolution(1e-6, no_leg);
         assert_eq!((kept.fit(), kept.none_builds()), (None, None));
+    }
+
+    #[test]
+    fn least_corner_point_treats_signed_zeros_as_equal_and_survives_nan() {
+        let p = Point3::new(0.0, 0.0, 0.0);
+        let q = Point3::new(-0.0, 0.001, 0.0);
+        assert_eq!(super::least_corner_point([p, q]).unwrap().y, 0.0);
+        assert_eq!(super::least_corner_point([q, p]).unwrap().y, 0.0);
+        let nan = Point3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(super::least_corner_point([nan, q, p]), Some(p));
+        assert_eq!(super::least_corner_point([p, q, nan]), Some(p));
     }
 }

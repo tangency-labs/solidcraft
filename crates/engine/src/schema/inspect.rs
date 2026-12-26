@@ -336,8 +336,9 @@ pub struct KernelFeatureTime {
     pub id: u64,
     /// Its name in the timeline.
     pub name: String,
-    /// How long its last build took (ms). A design opened from a file keeps the times it was saved
-    /// with until the feature is built again; `null` when the feature has no result.
+    /// How long its last build took (ms); `null` when that is not known: the feature has no result,
+    /// or the design was opened from a file that keeps no times (all but a model cache too large
+    /// to hold every state) and the feature was not built since.
     pub ms: Option<f64>,
 }
 
@@ -804,6 +805,14 @@ pub struct DocumentInspectParams {
     /// Give each sketch also its plane and its number of points and constraints. Default: false.
     #[serde(default)]
     pub sketch_counts: Option<bool>,
+    /// Also name the undo and redo steps, as `undo_history` and `redo_history`: what `edit.undo`
+    /// and `edit.redo` would take next, the next one first, without undoing anything. Only the
+    /// steps of the part they act on are listed (the open drawing's, else the model's), while
+    /// `undo` and `redo` count all parts. In a sketch opened and not yet changed, `edit.undo`
+    /// closes the sketch instead of taking the first label. Default: false (only how many
+    /// there are).
+    #[serde(default)]
+    pub history: Option<bool>,
     /// How much of the timeline to give: true (the default) each feature with its state and
     /// timing; `"summary"` each as its id, name and type, with `error`, `warning`, `suppressed`
     /// and `rolled_back` only when it has them (a reply a large design keeps small). Both include
@@ -970,6 +979,14 @@ pub struct DocumentInspectResult {
     pub undo: usize,
     /// How many redo steps there are.
     pub redo: usize,
+    /// With `history`: the undo steps `edit.undo` would take, the next one first. Left out
+    /// otherwise, and when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo_history: Vec<HistoryStep>,
+    /// With `history`: the redo steps `edit.redo` would take, the next one first. Left out
+    /// otherwise, and when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redo_history: Vec<HistoryStep>,
     /// The parts of the origin that are hidden, by name.
     pub hidden_origin: Vec<String>,
     /// What imports found wrong with the geometry of the parts they brought in, as the Browser
@@ -979,6 +996,15 @@ pub struct DocumentInspectResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// One undo or redo step in `document.inspect`'s `history`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HistoryStep {
+    /// The step's label, as `edit.undo` answers it in `undone` (`Update Links`).
+    pub label: String,
+    /// How many commands the step takes back at once: 1, or more for a step that grouped several.
+    pub steps: usize,
 }
 
 /// A folder in `document.inspect`'s timeline.
@@ -1023,8 +1049,11 @@ pub struct DocumentParam {
     pub expression: String,
     /// `mm`, `deg` or empty (no unit).
     pub unit: String,
-    /// What the expression comes to; `null` when it doesn't evaluate.
+    /// What the expression comes to, in mm for a length and degrees for an angle; `null` when
+    /// it doesn't evaluate.
     pub value: Option<f64>,
+    /// Its value in its own unit, as the Parameters window shows it; `null` when it doesn't evaluate.
+    pub display_value: Option<f64>,
     /// Whether a dimension or feature made it, not the user.
     pub model: bool,
     pub comment: String,
@@ -1079,7 +1108,9 @@ pub struct TimelineEntry {
     /// A notice when a join kept touching bodies separate, with the edit to make one body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<super::features::FeatureNotice>,
-    /// How long it took to evaluate (ms); `null` when it has no result.
+    /// How long it took to evaluate (ms); `null` when it has no result, or the design was opened
+    /// from a file that keeps no times (all but a model cache too large to hold every state) and
+    /// the feature was not evaluated since.
     pub ms: Option<f64>,
 }
 
@@ -1664,6 +1695,28 @@ pub struct MeasuredItems {
     /// Three or more round items: their spacing, centre to centre.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    /// One flat face of a solid or surface body, or such a face and a straight line that runs along
+    /// it: the face's second moments of area.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_moments: Option<AreaMoments>,
+}
+
+/// A flat face's second moments of area about axes in the face through its centroid.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct AreaMoments {
+    /// The face's centroid.
+    pub centroid: [f64; 3],
+    /// The direction of the X axis: along the picked line, else along the world's X as seen on the
+    /// face, or its Y on a face square to X.
+    pub x_axis: [f64; 3],
+    /// The direction of the Y axis: a quarter turn to the left of X, seen from outside the body.
+    pub y_axis: [f64; 3],
+    /// ∫ y² dA (mm⁴): bending about the X axis.
+    pub ixx_mm4: f64,
+    /// ∫ x² dA (mm⁴): bending about the Y axis.
+    pub iyy_mm4: f64,
+    /// ∫ x·y dA (mm⁴).
+    pub ixy_mm4: f64,
 }
 
 /// What the centres of three or more round items lie on, seen along their axis.

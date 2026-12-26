@@ -33,6 +33,15 @@ fn fresh(query: &str, setup: impl Fn(&mut SolveApp)) -> Vec<super::command_searc
 }
 
 #[test]
+fn quick_measurement_is_searchable_by_name_and_task() {
+    let app = app();
+    for query in ["Quick Measurement", "quickmeasure", "measure on selection", "edge length", "selection measurements", "automatic measurement"] {
+        assert!(search(&app, query).iter().any(|row| row.0 == "view.quick_measure"), "{query}");
+    }
+    assert_eq!(search(&app, "measure").first().map(|row| row.0), Some("inspect.measure"));
+}
+
+#[test]
 fn the_same_query_reuses_its_ranking_until_what_it_reads_changes() {
     let mut app = app();
     let before = rankings();

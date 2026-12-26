@@ -1,5 +1,5 @@
-//! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, the budget, and the
-//! pairs it keeps from one call to the next.
+//! `inspect.interference`: the contact pre-filter, the bodies it must not clear, the budget, and
+//! the pairs it keeps from one call to the next.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -30,8 +30,8 @@ fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or(f64::NAN)
 }
 
-/// Curved bodies whose boxes overlap but which stay apart are answered from their meshes: no
-/// boolean runs. Two cylinders on a diagonal (centres 12.7 mm apart, radii 5), and a torus
+/// Curved bodies whose boxes overlap but which stay apart are cleared by their exact contact
+/// test: no boolean runs. Two cylinders on a diagonal (centres 12.7 mm apart, radii 5), and a torus
 /// beside a sphere that sits in the corner of its box.
 #[test]
 fn separated_curved_bodies_are_cleared_without_a_boolean() {
@@ -60,8 +60,8 @@ fn separated_curved_bodies_are_cleared_without_a_boolean() {
     assert!((got - 10.0 * lens).abs() < 1e-3 * 10.0 * lens, "{got} against {}: {i}", 10.0 * lens);
 }
 
-/// A body wholly inside another has meshes that never meet: it is still intersected, and its
-/// whole volume is the overlap.
+/// A body wholly inside another has a boundary that never meets the other's: it is still
+/// intersected, and its whole volume is the overlap.
 #[test]
 fn a_body_inside_another_is_still_found() {
     let mut s = Session::default();
@@ -76,7 +76,7 @@ fn a_body_inside_another_is_still_found() {
 }
 
 /// A body in two pieces, one of them wholly inside a block and the other outside it: the boxes
-/// are not nested and the meshes never meet, but a point of the inner piece's faces is inside
+/// are not nested and the boundaries never meet, but a point of the inner piece's faces is inside
 /// the block, so the pair is intersected. The whole bodies' boolean comes out empty there, so
 /// the pieces are intersected one by one.
 #[test]
@@ -1451,7 +1451,8 @@ fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
     assert_eq!(world.bodies.len(), 6);
     let warm = world.bodies[0].name.clone();
     assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
-    world.bodies[0].body.exact_bounds().unwrap();
+    // (A measure of a placed copy keeps none, #26513; the check of the form does.)
+    world.bodies[0].body.native_form_check().unwrap();
     assert_eq!(holding_forms(&s), vec![warm.clone()]);
 
     let first = now(&mut s, &p);
@@ -1629,14 +1630,12 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Then prune by contact: pairs whose boundaries stay apart and neither encloses the other
     // are clear without a boolean.
-    let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| {
-        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
-            return Ok(true);
-        };
-        if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
-            return Ok(false);
-        }
-        a.body.meets(&b.body)
+    // Solids whose faces come near go to the boolean, as the handler sends them.
+    let near = super::NearFaces::new(bodies.len());
+    let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| match near.contact(&bodies, i, j) {
+        super::Contact::Apart => Ok(false),
+        super::Contact::Meets | super::Contact::Near => Ok(true),
+        super::Contact::Undecided | super::Contact::TimedOut => Err(solidcraft_kernel::KernelError::ContactUndecided("contact undecided".into())),
     });
     let mut jobs = Vec::new();
     let mut cleared = 0usize;
@@ -1751,6 +1750,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         total_volume_mm3: None,
         omitted: None,
         thread_engagements,
+        assumed_thread_engagements: Vec::new(),
         thread_hand_mismatches,
         interferences: hits,
         // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
@@ -2154,19 +2154,43 @@ fn pinned_plates(n: u32) -> Session {
 }
 
 /// Pins through two plates, each plate in a pair with every pin: answered as the old handler
-/// answers, every pair cleared by its contact test.
+/// answers. A pin 0.3 mm clear of its bore is near on the exact faces, so each pair goes to the
+/// boolean, which finds nothing shared, rather than to the exact contact test.
 #[test]
 fn pins_through_plates_answer_as_the_old_handler_does() {
     let mut s = pinned_plates(6);
     let (cold, _) = same_twice(&mut s, &json!({}));
-    assert_eq!(cold, (12, 0));
+    assert_eq!(cold, (12, 12));
     let v = now(&mut s, &json!({}));
-    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(12), &json!(12)), "{v}");
+    assert_eq!(
+        (&v["count"], &v["pairs_candidate"], &v["pairs_cleared"], &v["pairs_intersected"]),
+        (&json!(0), &json!(12), &json!(0), &json!(12)),
+        "{v}"
+    );
 }
 
-/// What the contact tests of one call cost on 30 pins through two plates (32 bodies): the bodies
-/// meshed for them (kernel `mesh` calls and the plans that made a mesh afresh) and the time. Run
-/// with `-- --ignored --nocapture`.
+/// The same pins with bores of Ø12 (3 mm clear, about a tenth of a pin's size): their face boxes
+/// meet, but the exact faces stay further apart than the near reach, so the exact contact test
+/// clears every pair without a boolean.
+#[test]
+fn pins_well_clear_of_their_bores_are_cleared_by_the_contact_test() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 8, "corner": [0, 0, 0], "operation": "new", "body_name": "P1"}));
+    for k in 0..2u32 {
+        let x = 15.0 + 30.0 * f64::from(k);
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 12, "base": [x, 20, -2], "operation": "cut", "targets": ["P1"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [x, 20, -10], "operation": "new", "body_name": format!("Pin{k}")}));
+    }
+    let (cold, _) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (2, 0));
+    let v = now(&mut s, &json!({}));
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(2), &json!(2)), "{v}");
+}
+
+/// What the contact phase of one call costs on 30 pins through two plates (32 bodies), each pin
+/// 0.3 mm clear of its bores: the bodies meshed for it (kernel `mesh` calls and the plans that
+/// made a mesh afresh), the booleans the near pairs go to, and the time. Run with
+/// `-- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn contact_meshes_bench() {
@@ -2179,7 +2203,7 @@ fn contact_meshes_bench() {
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     let rep = mark.report();
     let count = |name: &str| rep.rows.iter().filter(|r| r.category == "kernel" && r.name == name).map(|r| r.count).sum::<u64>();
-    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_cleared"]), (&json!(0), &json!(60), &json!(60)), "{v}");
+    assert_eq!((&v["count"], &v["pairs_candidate"], &v["pairs_intersected"]), (&json!(0), &json!(60), &json!(60)), "{v}");
     println!(
         "INTERFERENCE_CONTACT_MESHES bodies=32 pairs={} contact_tests={contacts} checks={checks} mesh_calls={} mesh_plans={} ms={ms:.0}",
         v["pairs_candidate"],
@@ -2462,6 +2486,33 @@ fn motion_interference_lists_a_saved_intended_pair_apart() {
     assert_eq!(intended[0]["reason"], "pressed in", "{r}");
 }
 
+/// A study checked at fewer poses than its steps says so: a `clear` answer says nothing of the
+/// steps between them.
+#[test]
+fn motion_interference_says_when_it_does_not_check_every_step() {
+    let mut s = pressed_pin();
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Pin:1", "b": "Base:1", "reason": "pressed in"}));
+    // Every step has its pose: nothing to say.
+    let r = run(&mut s, "motion.interference", json!({"study": "Move"}));
+    assert!(r.get("note").is_none(), "{r}");
+
+    let r = run(&mut s, "motion.interference", json!({"study": "Move", "samples": 3}));
+    assert_eq!(r["clear"], true, "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("4 steps") && n.contains("only 3 poses")), "{r}");
+
+    // The most poses a check takes is 1000: 999 steps have one each, 1000 steps do not.
+    for (steps, sampled) in [(999, false), (1000, true)] {
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name": format!("Long{steps}"), "steps": steps, "keys": [{"joint": "Rail", "points": [[0, 0], [steps, 5]]}]}),
+        );
+        let r = run(&mut s, "motion.interference", json!({"study": format!("Long{steps}")}));
+        assert_eq!(r["samples"], 1000, "{r}");
+        assert_eq!(r.get("note").is_some(), sampled, "{r}");
+    }
+}
+
 /// #32248 review: a pair that a study's configuration brings in (a body suppressed in the base
 /// design) and that is saved as intended is listed under `intended` too, once.
 #[test]
@@ -2503,4 +2554,55 @@ fn sweep_clearance_lists_a_saved_intended_pair_apart() {
     let r = run(&mut s, "inspect.sweep_clearance", sweep);
     assert_eq!(r["pairs"], json!([]), "{r}");
     assert_eq!(r["intended"], json!([{"a": "PinBody", "b": "BaseBody", "reason": "pressed in"}]), "{r}");
+}
+
+/// A panel with a blind hole along X of radius `hole`, 12.7 deep from `base`, and a pin of radius
+/// `pin` as long as the hole, in it: the `inspect.interference` answer, and whether the pair's
+/// boolean stayed within 10,000 of the kernel's checks (a count of work, not of time).
+fn pin_in_a_hole(base: [f64; 3], hole: f64, pin: f64) -> (Value, bool) {
+    let mut s = Session::default();
+    let [x, y, z] = base;
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 19.05, "width": 60, "height": 60, "corner": [x, y - 30.0, z - 30.0], "operation": "new", "body_name": "Panel"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": hole, "height": 12.7, "base": base, "axis": "X", "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": pin, "height": 12.7, "base": base, "axis": "X", "operation": "new", "body_name": "Pin"}));
+    let st = s.model.state();
+    let body = |name: &str| st.bodies.iter().find(|b| b.name == name).map(|b| b.body.clone()).unwrap();
+    // Its answer is not read here: the check retries an order the boolean refuses, and is asked below.
+    let (_, spent) = solidcraft_kernel::within_polls(10_000, || {
+        solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+            solidcraft_kernel::boolean(&body("Panel"), &body("Pin"), solidcraft_kernel::BoolOp::Intersect)
+        })
+        .0
+    });
+    (run(&mut s, "inspect.interference", json!({})), !spent)
+}
+
+/// #36208: a pin that fills its hole up to the rounding of its place 3 m from the origin is
+/// answered in the work any other pin takes (a few hundred checks). It took 204,000: the
+/// boolean tried to prove both bodies at a zone finer than their coordinates.
+/// A pin wider than the hole is still found, by the ring it shares with the panel.
+#[test]
+fn a_pin_that_fills_its_hole_far_from_the_origin_is_checked_in_little_work() {
+    for base in [[3028.95, 3251.2, 2392.8749999999995], [0.0; 3]] {
+        // The hole's radius over the pin's 2.5: none, the issue's, a few on either side of the
+        // 9.3e-10 two evaluations of a point can differ by at the far place, and a clear fit.
+        for gap in [0.0, 1.0716e-12, 1.2e-11, 1e-10, 9e-10, 1e-9, 1.2e-9, 3e-9, 1e-8, 1e-6, 0.1] {
+            let (i, in_little) = pin_in_a_hole(base, 2.5 + gap, 2.5);
+            assert!(in_little, "{base:?}, gap {gap:e}");
+            assert_eq!(i["count"], 0, "{base:?}, gap {gap:e}: {i}");
+            assert_eq!(i["unchecked"], json!([]), "{base:?}, gap {gap:e}: {i}");
+        }
+        for wider in [1e-3, 0.1] {
+            let (i, in_little) = pin_in_a_hole(base, 2.5, 2.5 + wider);
+            assert!(in_little, "{base:?}, wider by {wider}");
+            assert_eq!(i["count"], 1, "{base:?}, wider by {wider}: {i}");
+            let ring = std::f64::consts::PI * wider * (5.0 + wider) * 12.7;
+            let got = f(&i["interferences"][0]["volume_mm3"]);
+            assert!((got - ring).abs() < 1e-6 * ring, "{base:?}, wider by {wider}: {got} against {ring}");
+        }
+    }
 }

@@ -113,6 +113,12 @@ impl<'a> Query<'a> {
         None
     }
 
+    /// How far `p` is from edge `e`, from its points: none, in the stub build.
+    #[must_use]
+    pub fn edge_distance_from(&self, _e: usize, _points: &[(f64, Vec3)], _p: Vec3, _sag: f64) -> Option<f64> {
+        None
+    }
+
     /// The parameters of `p` on face `f`: none, in the stub build.
     #[must_use]
     pub fn face_uv(&self, _f: usize, _p: Vec3, _accept: f64) -> Option<[f64; 2]> {
@@ -136,6 +142,13 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn closest_in_ball_known(&self, _center: Vec3, _radius: f64, _accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
         unanswered("query::closest_in_ball_known", (None, Vec::new()))
+    }
+
+    /// Whether manifold edge `e` meets its two adjacent faces outward or inward by more than
+    /// `min_angle_rad`: none, in the stub build.
+    #[must_use]
+    pub fn sharp_edge_side(&self, _e: usize, _min_angle_rad: f64, _accept: f64) -> Option<bool> {
+        None
     }
 
     /// The spans of edges whose faces meet convexly by more than `min_angle_rad`: counted, since

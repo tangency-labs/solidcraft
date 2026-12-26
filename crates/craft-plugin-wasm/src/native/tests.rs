@@ -20,6 +20,8 @@ struct App {
     no_design: bool,
     fail_commit: bool,
     unchanged_at_commit: Option<PathBuf>,
+    /// Each path `hidden_beside_import` was asked about.
+    hidden_asked: std::cell::RefCell<Vec<PathBuf>>,
     /// The sensitive group `app.write` is in, and the groups the user granted.
     write_group: Option<String>,
     groups: BTreeSet<String>,
@@ -47,6 +49,10 @@ struct App {
     reply_bytes: usize,
 }
 impl PluginHost for App {
+    fn hidden_beside_import(&self, _: &Path, relative: &Path) -> bool {
+        self.hidden_asked.borrow_mut().push(relative.to_path_buf());
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    }
     fn time_limit_clock_stopped(&self) -> bool {
         !self.real_clock
     }
@@ -885,6 +891,42 @@ fn dialog_hook_loops_traps_and_edit_attempts_stop_without_changing_the_host() {
         assert_eq!(serde_json::to_value(&error).unwrap()["kind"], expected, "{error}");
         assert_eq!(host.value, 0);
     }
+}
+
+/// #31381: a dialog hook's fuel is the fuel its entry asks for, within the host ceiling, and not
+/// a fixed 10,000,000 that no setting reaches. A stop then names a budget that Max plugin fuel or
+/// an approved request can raise, as the stop's own message says.
+#[test]
+fn dialog_hook_fuel_follows_its_request_and_the_ceiling() {
+    let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
+    let mut manifest = hook_manifest();
+    manifest.runtime.as_mut().unwrap().limits.fuel = 12_000_000;
+    let (_, result) = crate::dialog_fields(App::default(), &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 12_000_000 });
+    // The ceiling still holds it: 12,000,000 asked, 77 allowed by the host.
+    let (_, result) = crate::dialog_fields(
+        App::default(),
+        &manifest,
+        &bytes,
+        "make",
+        &json!({}),
+        craft_plugin::HostLimits { max_fuel: 77, ..craft_plugin::HostLimits::default() },
+    );
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "fuel".into(), allowed: 77 });
+}
+
+#[test]
+fn a_job_entrys_dialog_hook_stops_at_the_dialog_deadline() {
+    let bytes = dialog_component("0.2.0", "(loop $forever br $forever)", "{}");
+    let mut manifest = hook_manifest();
+    manifest.runtime.as_mut().unwrap().entries[0].job = true;
+    manifest.runtime.as_mut().unwrap().limits.deadline_ms = 5000;
+    manifest.runtime.as_mut().unwrap().limits.fuel = u64::MAX / 2;
+    // A job entry alone runs up to the job deadline (600 s by default); its dialog hook must
+    // still stop at the dialog deadline of 250 ms.
+    let (_, result) =
+        crate::dialog_fields(App { real_clock: true, ..App::default() }, &manifest, &bytes, "make", &json!({}), craft_plugin::HostLimits::default());
+    assert_eq!(result.unwrap_err(), HostError::Exhausted { limit: "deadline_ms".into(), allowed: 250 });
 }
 
 #[test]
@@ -2752,6 +2794,7 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     let mut importing = make();
     importing.import = Some(ImportState {
         dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+        folder: root.clone(),
         dialog: None,
         name: "Part.BIN".into(),
         input_folder: true,
@@ -2783,6 +2826,17 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     {
         std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
         assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
+        // A link beside the import is refused before the host, which may follow it, sees the path.
+        std::os::unix::fs::symlink(root.join("parts"), root.join("linked-parts")).unwrap();
+        source::Host::size(&mut importing, "parts/sub.bin".into()).unwrap();
+        assert_eq!(importing.host.hidden_asked.borrow().last().unwrap(), Path::new("parts/sub.bin"));
+        importing.host.hidden_asked.borrow_mut().clear();
+        for path in ["linked", "linked-parts/sub.bin"] {
+            importing.failed = None;
+            let refused = source::Host::size(&mut importing, path.into()).unwrap_err();
+            assert!(format!("{refused:?}").contains("links are not followed"), "{path}: {refused:?}");
+        }
+        assert!(importing.host.hidden_asked.borrow().is_empty());
     }
     // Each state keeps the folder open, and Windows refuses to delete an open folder (os error 32).
     drop((allowed, edge, importing, exhausted, cancelled));

@@ -25,7 +25,7 @@
     "thread.saved_sizes.delete_prompt": "هل تحذف هذا المقاس المحفوظ؟ اللوالب الموجودة في التصاميم لا تتغير.",
     "thread.saved_sizes.full": "المقاسات المحفوظة بلغت 64 بالفعل.",
     "thread.saved_sizes.invalid_name": "أدخل اسمًا قصيرًا بلا فواصل أسطر ولا محارف تحكم.",
-    "thread.saved_sizes.invalid_values": "أكمل صفوف المقطع والقطر والخطوة أولًا: يجب أن تكوّن لولبًا مخصصًا تقرؤه خدمة اللوالب.",
+    "thread.saved_sizes.invalid_values": "أكمل صفوف شكل السن والقطر والخطوة أولًا: يجب أن تكوّن لولبًا مخصصًا تقرؤه خدمة اللوالب.",
     "thread.saved_sizes.missing": "المقاس المحفوظ المحدد لم يعد متاحًا.",
     "thread.saved_sizes.name": "اسم المقاس",
     "thread.saved_sizes.name_exists": "يوجد مقاس محفوظ بهذا الاسم. استخدم اسمًا آخر.",

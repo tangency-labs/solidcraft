@@ -15,7 +15,7 @@ pub(crate) type Read = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refus
 /// A model cadmpeg's codec `codec` decoded from `bytes` (the contents of file `name`), read into
 /// records written by the program `system` names, with what cadmpeg could not bring over: the
 /// body members FreeCAD shows only through its body hidden, the model validated, its bodies traced
-/// ([`traced_records`], with `colours` and `shown`), and the figures the file states for its parts
+/// ([`traced_records_with`], with `colours`, `shown` and `externals`), and the figures the file states for its parts
 /// checked against them ([`crate::validation::check`]). `limit` is the size limit the decode caps
 /// were scaled with.
 #[allow(clippy::too_many_arguments)]
@@ -29,18 +29,27 @@ pub(crate) fn records_of(
     system: &dyn Fn(&CadIr) -> String,
     colours: bool,
     shown: bool,
+    externals: Option<&crate::creo::Externals>,
 ) -> Result<Read, ExchangeError> {
     decode::hide_binders(&mut ir);
     decode::fold_freecad_bodies(&mut ir);
-    if !report.geometry_transferred() {
+    // A Creo assembly holds no geometry of its own: its parts are in the files it places.
+    let placed_files = externals.is_some() && crate::creo::places_files(&ir);
+    if !report.geometry_transferred() && !placed_files {
         return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
     }
-    let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
+    let mut warnings: Vec<String> = report
+        .losses
+        .iter()
+        .map(|l| (l.code.to_string(), l))
+        .filter(|(code, _)| externals.is_none() || code != crate::creo::NOT_OPENED)
+        .map(|(code, l)| format!("{code}: {}", l.message))
+        .collect();
     decode::validated(name, codec, &mut ir, bytes, limit, &mut warnings).map_err(ExchangeError::Unreadable)?;
 
-    let product = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let product = crate::creo::stem(name).unwrap_or_else(|| name.to_string());
     let system = system(&ir);
-    let (mut records, origins, mut refused) = traced_records(&ir, &product, &system, colours, shown);
+    let (mut records, origins, mut refused) = traced_records_with(&ir, &product, &system, colours, shown, externals);
     if records.bodies.is_empty() {
         let why = records.warnings.first().map(|w| format!(" ({w})")).unwrap_or_default();
         return Err(ExchangeError::NothingToImport(format!("{name}: this {codec} file has no solids that can be imported{why}")));
@@ -63,6 +72,18 @@ pub(crate) fn records_of(
     Ok((records, warnings, refused))
 }
 
+/// [`traced_records_with`], with no Creo assembly's files to read.
+#[cfg(test)]
+pub(crate) fn traced_records(
+    ir: &CadIr,
+    product: &str,
+    system: &str,
+    colours: bool,
+    shown: bool,
+) -> (solidcraft_kernel::ImportRecords, Vec<Origin>, Vec<Refused>) {
+    traced_records_with(ir, product, system, colours, shown, None)
+}
+
 /// `ir`'s bodies as an import kept as records, written by `system`: each body region assembled
 /// into a record by [`solidcore_cadir::read_bodies`], its pcurves without a closed form made as a STEP import's
 /// are ([`solidcraft_kernel::import_trims`]). Nothing passes through STEP text. CADIR's bodies
@@ -74,13 +95,15 @@ pub(crate) fn records_of(
 /// warnings, each naming its body; with `shown`, a body whose B-rep cannot be read comes in as the
 /// mesh the file shows it with, where it has one. Also returns where each record body came from
 /// ([`Origin`]), for checking the file's own figures ([`crate::validation::check`]), and the bodies
-/// whose B-rep was not read, with the reason.
-pub(crate) fn traced_records(
+/// whose B-rep was not read, with the reason. A Creo assembly's parts, files of their own, are
+/// read through `externals` and placed as it places them ([`crate::creo`]).
+pub(crate) fn traced_records_with(
     ir: &CadIr,
     product: &str,
     system: &str,
     colours: bool,
     shown: bool,
+    externals: Option<&crate::creo::Externals>,
 ) -> (solidcraft_kernel::ImportRecords, Vec<Origin>, Vec<Refused>) {
     use solidcraft_kernel::{ImportRecords, RecordBody, StepNode};
     let _span = solidcraft_profile::span("import", "cadir.records");
@@ -223,7 +246,7 @@ pub(crate) fn traced_records(
         }];
         (bodies, tree, origins)
     } else {
-        assembly::placed(ir, product, unplaced, &layers, &mut warnings)
+        assembly::placed(ir, product, unplaced, &layers, externals, &mut warnings)
     };
     (ImportRecords::new(bodies, tree, warnings, system.to_string()), origins, refused)
 }

@@ -244,6 +244,94 @@ fn an_edit_shows_the_offsets_of_a_located_member() {
     assert_eq!(c[0].1["params"]["locate"], json!([0.0, -70.0]), "{}", c[0].1);
 }
 
+/// A file can hold a `locate` beside a member's `offset` (0.70.0 saves one): the member is built from
+/// its `locate`, and an edit of only its name leaves it there, alone and in groups.
+#[test]
+fn renaming_a_member_saved_with_a_locate_and_an_offset_leaves_it_in_place() {
+    fn add_locate(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.values_mut().for_each(add_locate);
+                if o.contains_key("offset") && o.contains_key("anchor") {
+                    o.insert("locate".into(), json!([0, -30]));
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(add_locate),
+            _ => {}
+        }
+    }
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    for grouped in [false, true] {
+        let mut app = frame_app();
+        let lines = frame_lines(&app);
+        let member_params = if grouped {
+            let groups = json!([
+                {"lines": [&lines[0]], "anchor": "bottom", "offset": [0, 50]},
+                {"lines": [&lines[1]], "anchor": "bottom", "offset": [0, 50]}
+            ]);
+            json!({"sketch": "Frame", "profile": tube, "groups": groups})
+        } else {
+            json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "offset": [0, 50]})
+        };
+        app.run("frame.member", member_params).unwrap();
+        let mut file: Value = serde_json::from_str(&app.session.doc.to_json()).unwrap();
+        add_locate(&mut file);
+        app.session = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&file.to_string()).unwrap());
+        app.session.refresh();
+        let boxes = |app: &mut SolveApp| {
+            let r = app.session.execute("inspect.measure", &json!({})).unwrap();
+            r["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| [b["bbox"]["min"][2].as_f64().unwrap(), b["bbox"]["max"][2].as_f64().unwrap()])
+                .collect::<Vec<_>>()
+        };
+        let before = boxes(&mut app);
+        assert!(before.iter().all(|z| (z[0] - 10.0).abs() < 1e-6 && (z[1] - 50.0).abs() < 1e-6), "built from its `locate`: {before:?}");
+        let f = app.session.doc.features.last().unwrap().id;
+        let mut e = edit_dialog(&app, f, None).unwrap();
+        assert_eq!(member(&mut e).offset[1], "10 mm", "the dialog shows where it is");
+        member(&mut e).name = "Rail".into();
+        let c = apply_commands(&app, &e).unwrap();
+        run_all(&mut app, c);
+        assert_eq!(boxes(&mut app), before, "grouped: {grouped}");
+    }
+}
+
+/// A member saved with `offset` opens with it in Offset A and B, in each group, and an edit of
+/// another value keeps it as an offset. Typing an offset over a `locate` saves an offset.
+#[test]
+fn an_edit_keeps_a_saved_offset_and_a_typed_one_replaces_a_located_point() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    let groups = json!([
+        {"lines": [&lines[0]], "anchor": "bottom", "offset": [0, 50.1234567891]},
+        {"lines": [&lines[1]], "anchor": "top", "offset": [5, 0]}
+    ]);
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "groups": groups})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    assert!(member(&mut e).offset[1].starts_with("50.12"), "{:?}", member(&mut e).offset);
+    member(&mut e).name = "Rail".into();
+    let c = apply_commands(&app, &e).unwrap();
+    let sent = &c[0].1["params"]["groups"];
+    assert_eq!((&sent[0]["offset"], &sent[1]["offset"]), (&json!([0.0, 50.1234567891]), &json!([5.0, 0.0])), "{sent}");
+    assert!(sent[0].get("locate").is_none() && sent[1].get("locate").is_none(), "{sent}");
+    run_all(&mut app, c);
+
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "locate": [0, -70]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    member(&mut e).offset[1] = "30 mm".into();
+    let c = apply_commands(&app, &e).unwrap();
+    let sent = &c[0].1["params"];
+    assert_eq!(sent["offset"], json!([0.0, 30.0]), "{sent}");
+    assert!(sent.get("locate").is_none(), "{sent}");
+    run_all(&mut app, c);
+}
+
 /// A parameter a profile dimension names, changed while the dialog is open, moves the anchors: the
 /// offsets stay as they were and `locate` is worked out again from them, as OK would.
 #[test]
@@ -264,7 +352,7 @@ fn a_parameter_change_while_open_works_locate_out_again() {
 }
 
 /// A `locate` the engine takes can be farther from the anchor than any one coordinate may be: an
-/// unchanged edit keeps it, and only a `locate` past the largest profile is refused.
+/// unchanged edit keeps it. A saved `offset` as far goes through an edit too; a larger one is refused.
 #[test]
 fn an_edit_keeps_a_located_point_far_from_its_anchor() {
     let mut app = frame_app();
@@ -275,8 +363,15 @@ fn an_edit_keeps_a_located_point_far_from_its_anchor() {
     assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "-10020 mm".to_string()]);
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].1["params"]["locate"], json!([0.0, 10000.0]), "{}", c[0].1);
-    member(&mut e).offset[1] = "-20000 mm".into();
+    member(&mut e).offset[1] = "-20001 mm".into();
     assert!(apply_commands(&app, &e).is_err());
+
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "offset": [15000, 0]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    member(&mut e).name = "Rail".into();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["offset"], json!([15000.0, 0.0]), "{}", c[0].1);
 }
 
 /// Without lines there is nothing to place; lines and the section in one sketch are refused.
@@ -2488,6 +2583,9 @@ fn an_override_row_copes_its_own_butt() {
 #[test]
 fn a_corner_ticked_back_to_the_frames_coped_follows_the_frame() {
     let (mut h, _) = overrides_dialog("butt");
+    // One corner, so its card is in the window.
+    h.app.dialog.as_mut().unwrap().inputs[2].items.truncate(1);
+    h.frames(2);
     let ([x, y], _) = frame_coped(&h);
     let corner = |h: &crate::scenario::Harness| {
         let [_, card] = h.widget("Corner 1").unwrap();
@@ -2744,6 +2842,61 @@ fn overrides_dialog(corner: &str) -> (crate::scenario::Harness, [Sel; 2]) {
     (h, picks)
 }
 
+/// With two or more corners picked, "All n corners" rows above the corners' own rows give them one type, gap and
+/// Coped at once; what they set goes into the command as each corner's own, a Coped equal to the frame's as the frame's.
+#[test]
+fn several_corners_are_set_at_once() {
+    let (mut h, picks) = overrides_dialog("mitre");
+    assert!(h.widget("All 2 corners").is_some(), "the rows for every corner are shown");
+    let m = member(h.app.dialog.as_mut().unwrap());
+    set_corners(m, &picks, Some(corner_type("butt")), Some("3 mm"), Some(true));
+    assert!(m.overrides.iter().all(|o| o.corner == corner_type("butt") && o.gap == "3 mm" && o.coped == Some(true)));
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    for k in 0..2 {
+        let row = &c[0].1["corners"][k];
+        assert_eq!((row["kind"].as_str(), row["gap"].as_str(), row["coped"].as_bool()), (Some("butt"), Some("3 mm"), Some(true)), "{}", c[0].1);
+    }
+    // Set back to the frame's Coped, the corners follow the frame again.
+    let m = member(h.app.dialog.as_mut().unwrap());
+    set_corners(m, &picks, None, None, Some(false));
+    assert!(m.overrides.iter().all(|o| o.coped.is_none()), "the frame's: {:?}", m.overrides.iter().map(|o| o.coped).collect::<Vec<_>>());
+    // A mitre can't be coped, so it saves no Coped; the butt beside it does.
+    set_corners(m, &picks[..1], Some(corner_type("mitre")), None, None);
+    set_corners(m, &picks, None, None, Some(true));
+    let coped = |m: &Member, pick: &Sel| m.overrides.iter().find(|o| o.pick == *pick).unwrap().coped;
+    assert_eq!((coped(m, &picks[0]), coped(m, &picks[1])), (None, Some(true)), "the mitre, then the butt");
+    // One corner alone has only its own rows.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[2].items.truncate(1);
+    h.frames(2);
+    assert!(h.widget("All 1 corners").is_none() && h.widget("All 2 corners").is_none());
+}
+
+/// With a mitre among the corners picked, the card's Coped shows and sets the butt's alone: clicked, it stays ticked
+/// and the butt is coped; clicked again, it is clear and the butt follows the frame.
+#[test]
+fn the_coped_of_several_corners_leaves_a_mitre_out() {
+    let (mut h, picks) = overrides_dialog("butt");
+    let m = member(h.app.dialog.as_mut().unwrap());
+    m.overrides.iter_mut().find(|o| o.pick == picks[0]).unwrap().corner = corner_type("mitre");
+    h.frames(2);
+    let ([x, y], _) = frame_coped(&h);
+    let tick = |h: &crate::scenario::Harness| {
+        let [_, card] = h.widget("All 2 corners").unwrap();
+        let mut boxes: Vec<[f64; 2]> = h.widgets("Coped").into_iter().filter(|&[bx, by]| by > card && [bx, by] != [x, y]).collect();
+        boxes.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        *boxes.first().unwrap_or_else(|| panic!("no Coped under All 2 corners"))
+    };
+    for want in [Some(true), None] {
+        let [cx, cy] = tick(&h);
+        h.call("ui.click", json!({"x": cx, "y": cy}));
+        h.frames(2);
+        let m = member(h.app.dialog.as_mut().unwrap());
+        let coped = |pick: &Sel| m.overrides.iter().find(|o| o.pick == *pick).unwrap().coped;
+        assert_eq!((coped(&picks[0]), coped(&picks[1])), (None, want), "the mitre, then the butt");
+    }
+}
+
 /// A corner taken out of Corner Overrides forgets its own type and flip: picked again, it starts
 /// as the feature's type, unflipped.
 #[test]
@@ -2835,7 +2988,7 @@ fn coped_is_a_tick_box_beside_fit_ends() {
     // Each override card offers its own Coped, under the card's header.
     let boxes = h.widgets("Coped");
     let [_, card] = h.widget("Corner 1").unwrap();
-    assert_eq!(boxes.len(), 3, "the frame's Coped and one per corner: {boxes:?}");
+    assert_eq!(boxes.len(), 4, "the frame's Coped, All 2 corners' and one per corner: {boxes:?}");
     assert!(boxes.iter().any(|&[bx, by]| by > card && [bx, by] != [x, y]), "Corner 1's own Coped under {card}: {boxes:?}");
     member(h.app.dialog.as_mut().unwrap()).corner = corner_type("none");
     h.frames(2);

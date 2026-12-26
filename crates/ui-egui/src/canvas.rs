@@ -67,12 +67,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
     let item = anchor_item(app, d);
     // A section's distance arrow ends where its rings sit (the point it turns about), whatever
     // was picked: it starts that far back, on the plane at no distance.
-    if matches!(d.kind, Kind::Section { .. })
-        && let Some((centre, _)) = crate::dialogs::section_shown(app, d)
-        && let Ok((cut, _)) = crate::dialogs::section_cut(&app.session, d)
-    {
+    if matches!(d.kind, Kind::Section { .. }) {
+        let (centre, _) = crate::dialogs::section_shown(app, d)?;
+        let (cut, _) = crate::dialogs::section_cut(&app.session, d).ok()?;
         let n = cut.normal();
-        return Some((centre - n * n.dot(centre - cut.origin), Some(-n)));
+        return Some((cut.intersect_ray(centre, n)?, Some(-n)));
     }
     let Some(first) = &item else { return stored_plane(d) };
     // Placed only for a dialog with a pick to sit on: a dialog without one (a motion study playing
@@ -268,6 +267,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => {
             (at, app.session.active_sketch.and_then(|id| st.sketch(id)).and_then(|ss| ss.plane.x.normalized()))
         }
+        // A sketch corner's radius or distance grows into the corner, from its point (#38923).
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => match crate::sketch_modify_ui::corner_handle(app, d) {
+            Some((corner, into)) => (corner, Some(into)),
+            None => (at, normal),
+        },
         // The rectangular pattern's spacing grows along the direction it was given, which the
         // module works out per variant. Offset's arrow is already computed above, per picked
         // curve, and `arrow` returns None for it so that one stands.
@@ -671,9 +675,14 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The triad only registers an egui hit widget after a handle is under the pointer.
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
+        // Edit Canvas's image and grips: a press there drags the image, also where a preset's
+        // left drag on empty space orbits (OpenSCAD).
+        || crate::browser_canvas::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
-        || app.dialog.as_ref().and_then(|d| crate::tspline_edit::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || crate::tspline_edit::owns_pointer(app, proj, p)
+        || crate::dialogs_tspline::owns_pointer(app, proj, p)
         || app
             .dialog
             .as_ref()
@@ -747,14 +756,28 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     if matches!(d.kind, Kind::TsplineEdit(_)) {
-        crate::tspline_edit::canvas(app, ui, painter, proj, &mut d);
         app.dialog = Some(d);
+        crate::tspline_edit::canvas(app, ui, painter, proj);
+        crate::tspline_edit::marks_menu(app, ui, proj);
         return;
+    }
+    if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(&d) {
+        crate::dialogs_align::frames::overlay(app, painter, proj, &d);
     }
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::overlay(app, painter, proj, &d);
         app.dialog = Some(d);
         return;
+    }
+    // An Opening's layout, from its preview's reply: over the canvas, as the other picks show.
+    if matches!(d.kind, Kind::Tspline(_)) {
+        crate::dialogs_tspline::overlay(app, ui, painter, proj, &mut d);
+        app.dialog = Some(d);
+        crate::dialogs_tspline::marks_menu(app, ui);
+        match app.dialog.take() {
+            Some(open) => d = open,
+            None => return,
+        }
     }
     if crate::dialogs_sheet::overlay(app, painter, proj.rect, &d) {
         app.dialog = Some(d);
@@ -771,6 +794,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             app.dialog = Some(d);
             return;
         }
+    }
+    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+        crate::dialogs_move::paint_preview(app, &d, painter, proj, pos);
     }
     if matches!(d.kind, Kind::TransformFace { .. }) {
         if let Some(t) = crate::dialogs::transform_face::triad(app, &d)
@@ -939,6 +965,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // Loft and Surface Loft: the connectors' dots and the end arrows (#16528).
     if crate::loft_handles::applies(&d) {
         crate::loft_handles::show(app, ui, painter, proj, &mut d);
+    }
+    if matches!(d.kind, Kind::Section { .. }) {
+        section_references(app, &d, painter, proj);
     }
     // Section Analysis: orbit rings turn the plane (its X and Y Angle); the distance arrow and
     // box below then run along the turned normal. While a ring turns, its angle is beside the
@@ -1259,6 +1288,50 @@ fn offset_plane_shown(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>)
     let height = |p| cad_geom::symmetry::MirrorPlane::through(base, n).map(|plane| plane.height(p));
     let off = through.and_then(height).or_else(|| crate::length_input::eval(&app.session.doc, offset, ValueKind::Length).ok())?;
     Some((base + n * off, if d.reverse { -n } else { n }))
+}
+
+/// Draw the inferred axes even before a plane exists. The arrow into the retained
+/// half-space follows Keep. Only the confirmed frame owns the drag handles.
+fn section_references(app: &SolveApp, d: &Dialog, painter: &egui::Painter, proj: &Proj) {
+    use crate::dialogs::section::{self, Reference};
+    let t = Tokens::get();
+    let bounds = std::cell::LazyCell::new(|| crate::viewport::view_bounds(app));
+    let mark = |item: &Sel, col: Color32| match section::reference(&app.session, item) {
+        Some(Reference::Axis((o, axis))) => {
+            let (a, b) = crate::viewport::axis_span(app, &bounds, o, axis);
+            if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
+                painter.extend(crate::ui_kit::dashed_line(&[a, b], painter.clip_rect(), Stroke::new(1.7, col), 9.0, 5.0));
+            }
+        }
+        Some(Reference::Point(p)) => {
+            if let Some(at) = proj.to_screen(p) {
+                painter.circle_stroke(at, 6.0, Stroke::new(2.0, col));
+            }
+        }
+        _ => {}
+    };
+    for item in crate::selection::items(&d.inputs, 0) {
+        mark(item, t.sel_edge);
+    }
+    let Some(item) = section::hover(app, d) else { return };
+    mark(&item, t.hover_edge);
+    if d.extra.get("planes_hidden").and_then(serde_json::Value::as_bool) == Some(true) {
+        return;
+    }
+    let Some((mut plane, slice)) = section::ghost(&app.session, d, &item) else { return };
+    let n = plane.normal();
+    if matches!(d.kind, Kind::Section { ref placement, .. } if placement.target == 0) {
+        let Some(centre) = plane.intersect_ray(app.cam.target, n) else { return };
+        plane.origin = centre;
+    }
+    let c = plane.origin;
+    let size = app.cam.half_height() * 0.4;
+    if let Some(q) = offset_plane_quad(proj, c, n, size) {
+        painter.extend(projected_polygon(&q, t.construction_plane, Stroke::new(1.4, t.hover_edge)));
+    }
+    if !slice && let (Some(a), Some(b)) = (proj.to_screen(c), proj.to_screen(plane.offset(-size * 0.55).origin)) {
+        arrow(painter, a, b, t.hover_edge);
+    }
 }
 
 fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>> {
@@ -1797,7 +1870,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
     }
     // A placement marker at the base: the arrow stands above it and the base dot is the marker's.
-    let clear = crate::place_gizmo::arrow_clearance(app, d);
+    // A sketch corner's arrow starts past the corner point, which a click still picks or lets go (#38923).
+    let clear = match &d.kind {
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Corner { .. }) => ARROW_TIP,
+        _ => crate::place_gizmo::arrow_clearance(app, d),
+    };
     // While an extrude's arrow is dragged, the flat faces it can stop at (#2398).
     let arrow_id = egui::Id::unique("sc_manipulator");
     let stops = match dir {
@@ -2486,7 +2563,8 @@ fn value_box_full(
     // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
     let pointer = ui.ctx().pointer_hover_pos();
-    let held = ui.ctx().memory(|m| m.area_rect(area)).filter(|r| crate::value_step::enabled(ui.ctx()) && pointer.is_some_and(|p| r.contains(p)));
+    let held =
+        ui.ctx().memory(|m| m.area_rect(area)).filter(|r| pointer.is_some_and(|p| r.contains(p)) && crate::value_step::holds_box(ui.ctx(), id));
     let at = held.map_or(at, |r| pivot.pos_in_rect(&r));
     let place = if held.is_some() { BoxPlace { handles: None, handle_obstacles: &[], ..place } } else { place };
     // #6608: the box moves out of the command window it would otherwise cover, and out of the
@@ -3185,7 +3263,7 @@ fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d:
     let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.ctx().dragged_id().is_none());
     let mut told = None;
     for (k, at) in weld_corner_points(p, proj) {
-        let Some(&(point, now, swaps)) = p.preview_corners.get(k) else { continue };
+        let Some(&(point, now, swaps, rounds)) = p.preview_corners.get(k) else { continue };
         let over = hover.is_some_and(|h| corner_box(at).contains(h));
         if !swaps {
             if over {
@@ -3195,12 +3273,12 @@ fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d:
         }
         let r = crate::motion::handle(ui, corner_box(at), egui::Id::unique("sc_weld_corner").with(k), egui::Sense::click());
         if r.clicked() {
-            p.turn_corner(point, now);
+            p.turn_corner(point, now, rounds);
         }
         painter.circle(at, 6.0, t.panel, Stroke::new(1.5, if over { t.accent } else { t.text }));
         if over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            let next = match p.corner_next(now) {
+            let next = match p.corner_next(now, rounds) {
                 "mitred" => tr!("ui.weld.corner.to_mitred"),
                 "rounded" => tr!("ui.weld.corner.to_rounded"),
                 _ => tr!("ui.weld.corner.to_wrapped"),
@@ -3547,7 +3625,7 @@ pub(crate) fn arrow_ends(base: Vec3, n: Vec3, l: f64, min: f64, head_on_value: b
 /// or spline fillet has several radii).
 fn one_size_blend(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Fillet { .. })
-        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance"))
+        && !matches!(d.extra.get("type").and_then(serde_json::Value::as_str), Some("variable" | "spline" | "two_distance" | "full_round"))
 }
 
 /// The most the main arrow of a Fillet or Chamfer window may be dragged to: the largest size
@@ -3744,20 +3822,31 @@ fn radius_spline_handles(
     let t = Tokens::get();
     let Kind::Fillet { chamfer: false, .. } = d.kind else { return false };
     let st = crate::open_meshing::session_world(&app.session);
-    let edges: Vec<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> = d
-        .inputs
-        .first()
-        .into_iter()
-        .flat_map(|i| &i.items)
+    let picks: &[Sel] = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    let edge_of = |body: &str, index: usize| -> Option<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> {
+        let m = st.body(body)?.mesh();
+        let (a, b) = m.edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?)))?;
+        Some((m, index, a, b))
+    };
+    let mut edges: Vec<(std::sync::Arc<Mesh>, usize, Vec3, Vec3)> = picks
+        .iter()
         .filter_map(|x| match x {
-            Sel::Edge { body, index, .. } => {
-                let m = st.body(body)?.mesh();
-                let (a, b) = m.edges.get(*index).and_then(|e| Some((*e.first()?, *e.last()?)))?;
-                Some((m, *index, a, b))
-            }
+            Sel::Edge { body, index, .. } => edge_of(body, *index),
             _ => None,
         })
         .collect();
+    // A spline fillet on faces alone: the edges they round, the first face's first one holding
+    // the start (as the dialog sends it), so its curve and handles show where it starts and Swap
+    // Ends moves them (#34073).
+    if edges.is_empty() && d.extra.get("type").and_then(Value::as_str) == Some("spline") {
+        for x in picks {
+            if let Sel::Face { body, index, .. } = x
+                && let Some(b) = st.body(body)
+            {
+                edges.extend(crate::dialogs::face_round_edges(b, *index).into_iter().filter_map(|e| edge_of(body, e)));
+            }
+        }
+    }
     let Some(&(_, _, a0, b0)) = edges.first() else { return false };
     let eval = |e: &str| crate::length_input::eval(&app.session.doc, e, ValueKind::Length).ok().filter(|v| v.is_finite());
     let style = d.extra.get("type").and_then(Value::as_str).unwrap_or("constant").to_string();
@@ -3773,7 +3862,8 @@ fn radius_spline_handles(
         };
         let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii);
         let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-        let start = if swap { b0 } else { a0 };
+        // Where the command starts it: an edited fillet's saved start at neither end too (#34073).
+        let start = crate::dialogs::fillet_start(d, Some((a0, b0))).unwrap_or(a0);
         // Each edge runs from its end nearest the start, as the fillet builds it.
         let laws = edges.iter().map(|(_, _, a, b)| Some((spline.clone(), if start.dist(*a) <= start.dist(*b) { *a } else { *b }))).collect();
         (laws, Some(spline), swap, false)
@@ -4692,16 +4782,20 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
 
 /// Plane at Angle from one sketch line (#17274): the plane it turns from and the axis it turns
 /// about, read as the saved plane reads them (`PlaneRef::from_one_line`): at 0 degrees the plane
-/// goes through the line square to the line's sketch, and it turns about the line, pointing as
-/// a model edge does.
-fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
+/// goes through the line square to the line's sketch, and it turns about the line, the way an
+/// edited plane keeps on it (#38476), else pointing as a model edge does.
+pub(crate) fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
     use solidcraft_engine::doc::construct::{GeoRef, model_axis_in, sketch_line_plane};
     let pick = d.inputs.get(1)?.items.first()?;
     let Sel::SketchCurve { id, sketch } = pick else { return None };
     let sketch = sketch.or_else(|| crate::dialogs::picks_sketch(app, std::slice::from_ref(pick), None))?;
     let st = crate::open_meshing::session_world(&app.session);
     let line = GeoRef::SketchCurve { sketch, curve: id.clone() };
-    let axis = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let (origin, dir) = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let axis = match crate::dialogs::axis_of(app, pick) {
+        Some((_, drawn)) => (origin, crate::dialogs::turning_dir(app, d, pick, drawn)),
+        None => (origin, dir),
+    };
     let square = solidcraft_engine::doc::PlaneRef::Perpendicular { plane: Box::new(sketch_line_plane(&st, &line).ok()?), line: Box::new(line) };
     let base = app.session.doc.resolve_plane_in(&Default::default(), &square, 0, 0, Some(&st)).ok()?;
     Some((base, axis))

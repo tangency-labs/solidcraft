@@ -53,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<NoteResult>)
         .params(
-            "anchor: {sheet: id or name}, {view: id}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
+            "anchor: {sheet: id or name}, {view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority)}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
              or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or \
              {corner}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
@@ -145,14 +145,14 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
     let on_view = |view: u64| record.view(view).map(|_| view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))));
     Ok(match param {
         AnchorParam::Sheet(named) => Anchor::Sheet(crate::drawing_scene::sheet_id(record, &named, cmd)?),
-        AnchorParam::View(view) => Anchor::View(on_view(view.0)?),
+        AnchorParam::View(view) => Anchor::View(on_view(view.resolve(s, cmd)?)?),
         AnchorParam::Edge { view, edge: picked } => {
             let edge = s.doc.edge_reference(&s.model, &picked.pick, &picked.path).map_err(|why| bad(cmd, why.to_string()))?;
             let along = super::drawing_balloon::leader_along(s, &edge, &picked.pick, at_edge, cmd)?;
-            Anchor::Edge { view: on_view(view.0)?, edge, along }
+            Anchor::Edge { view: on_view(view.resolve(s, cmd)?)?, edge, along }
         }
         AnchorParam::Corner { view, corner } => Anchor::Corner {
-            view: on_view(view.0)?,
+            view: on_view(view.resolve(s, cmd)?)?,
             point: s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?,
         },
     })

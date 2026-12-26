@@ -1,1 +1,0 @@
-blend: fillet run-out fill using local operations keeps the UV loop crossing when polishing a shallow crossing onto the 3D edge curves moves it farther off the face and adjacent wall surfaces (#33018)

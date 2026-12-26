@@ -533,13 +533,15 @@ fn each_status_gives_its_kind() {
         label: None,
         hatches: Vec::new(),
         records: None,
+        left_out: None,
     };
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
-    assert!(
-        view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
-            .is_none()
-    );
+    assert!(view_finding(7, &ViewState { status: ViewStatus::Drawn, ..failed.clone() }).is_none());
+    // A drawn view that leaves its perforations' holes out (#38911) says so.
+    let left_out = ViewState { status: ViewStatus::Drawn, left_out: Some("40 holes".into()), ..failed };
+    let finding = view_finding(7, &left_out).unwrap();
+    assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "40 holes", object_of(CheckedKind::View, 9)));
     // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
     let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
     for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
@@ -1104,7 +1106,7 @@ fn suppressed_and_rolled_back_features_are_not_applicable() {
 fn imported_and_aligned_faces_are_named_from_exact_history() {
     let mut source = Session::default();
     run(&mut source, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
-    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "Plate").unwrap();
+    let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::STEP, "Plate").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "plate.step").unwrap();
     let mut doc = solidcraft_doc::Document::new("Imported plate");
     let import = doc.add_feature(imported.kind, None).unwrap();

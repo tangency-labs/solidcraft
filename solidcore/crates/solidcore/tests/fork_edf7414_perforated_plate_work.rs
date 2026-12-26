@@ -836,3 +836,133 @@ fn gear_union_loops_classified(z: u32) -> u64 {
 fn a_gear_union_classifies_no_tooth_root_loop() {
     assert_eq!([12, 24, 48].map(gear_union_loops_classified), [0, 0, 0]);
 }
+
+/// Not the fork's: the UV trims built while [`woven_grid`] and [`diagonal_wavy_strip`] unite
+/// ([`solidcore::kernel::WorkCounters::uv_trim_builds`]), after checking the union is the one
+/// [`grid_and_strip_union`] pins.
+fn grid_and_strip_trim_builds(n: u32) -> u64 {
+    let mut k = Kernel::default();
+    let w = 1.0;
+    let grid = woven_grid(&mut k, n, w);
+    let strip = diagonal_wavy_strip(&mut k, n, w);
+    k.work_counters.reset();
+    let u = boolean_union(&mut k, grid, strip).unwrap();
+    let built = k.work_counters.uv_trim_builds();
+    let topology = [
+        p1::faces(&u, None).unwrap().len(),
+        p1::edges(&u, None).unwrap().len(),
+        p1::vertices(&u, None).unwrap().len(),
+    ];
+    println!("{n} x {n} grid and a diagonal strip: {built} UV trims built, faces, edges, vertices {topology:?}");
+    assert_eq!(
+        topology,
+        if n == 4 {
+            [91, 289, 191]
+        } else {
+            [271, 945, 627]
+        }
+    );
+    built
+}
+
+/// Not the fork's: the union's cleanup merges the pieces of each grid wall the strip split
+/// back into one face, one piece at a time, each merge asking whether the face's plane covers
+/// the next piece. Each cover drops points of the piece on the plane; when the drop tested each
+/// against the trims of the face, which the merge before had deleted, every cover built the
+/// whole merged face's UV trims again, growing with the square of the pieces. The cover now
+/// works out a plane's foot directly, so the counts stay at 321 and 1155 for 4 x 4 and 8 x 8
+/// strips: the trims the intersections and the merges themselves make.
+#[test]
+fn a_strip_across_a_woven_grid_merges_its_walls_back_without_rebuilding_their_trims() {
+    let counts = [4, 8].map(grid_and_strip_trim_builds);
+    assert_eq!(counts, [321, 1155]);
+}
+
+// ---- a spline wall with many holes ------------------------------------------------------
+
+/// The work of cutting `n` x `rows` square holes, 2 wide on a 6 and a 4 pitch, through a
+/// slab's spline wall in one boolean (#36481). The slab is 60 long, its wall the cubic
+/// `y = 10 + 18 t - 54 t^2 + 36 t^3`, `x = 60 t`; the cutters start at y = 5 inside it. Checks
+/// the exact volume and returns the inner loops classified.
+///
+/// Each hole imprinted in the wall was classified against every hole there before it, for a
+/// spline surface had no box test: n rows (n rows - 1) / 2 loops at the least.
+fn spline_wall_loops_classified(n: u32, rows: u32) -> u64 {
+    use solidcore::boolean::api_brep::combine_disjoint_breps;
+    use solidcore::eval::Frame;
+    use solidcore::math::Point2;
+    use solidcore::prism::extrude::extrude_region;
+    use solidcore::prism::profile::{Loop2, Region2, Seg2};
+
+    let mut k = Kernel::default();
+    let height = 4.0 * f64::from(rows);
+    let (p, q, r, s) = (
+        Point2::new(0.0, 0.0),
+        Point2::new(60.0, 0.0),
+        Point2::new(60.0, 10.0),
+        Point2::new(0.0, 10.0),
+    );
+    let outer = Loop2 {
+        segs: vec![
+            Seg2::Line { a: p, b: q },
+            Seg2::Line { a: q, b: r },
+            Seg2::Cubic {
+                p0: r,
+                p1: Point2::new(40.0, 4.0),
+                p2: Point2::new(20.0, 16.0),
+                p3: s,
+            },
+            Seg2::Line { a: s, b: p },
+        ],
+    };
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let region = Region2 {
+        outer,
+        holes: vec![],
+    };
+    let slab = extrude_region(&mut k, &frame, &region, 0.0, height).unwrap();
+    // the integral of the wall's y over x from 0
+    let area = |x: f64| {
+        let t = x / 60.0;
+        60.0 * t * (10.0 + t * (9.0 + t * (-18.0 + t * 9.0)))
+    };
+    let mut exact = area(60.0) * height;
+    let mut cutters = Vec::new();
+    for i in 0..n {
+        let x = 2.0 + 6.0 * f64::from(i);
+        for j in 0..rows {
+            let at = Vec3::new(x, 5.0, 1.0 + 4.0 * f64::from(j));
+            cutters.push(create_box(&mut k, at, 2.0, 15.0, 2.0).unwrap());
+            exact -= 2.0 * (area(x + 2.0) - area(x) - 2.0 * 5.0);
+        }
+    }
+    let cutters = combine_disjoint_breps(&mut k, cutters).unwrap();
+    k.work_counters.reset();
+    let mut cut = boolean_3d(&mut k, slab, cutters, BooleanOperation::Difference)
+        .unwrap()
+        .result;
+    let loops = k.work_counters.loops_classified();
+    let volume = brep_volume_default(&k, &mut cut, 1e-9).unwrap();
+    assert!(
+        (volume - exact).abs() <= 1e-7 * exact,
+        "volume {volume}, exact {exact}"
+    );
+    assert_eq!(
+        cut.face_list().len(),
+        6 + 5 * (n * rows) as usize,
+        "each hole has four sides and a floor"
+    );
+    loops
+}
+
+#[test]
+fn holes_through_a_spline_wall_classify_no_loop() {
+    assert_eq!(
+        [(4, 1), (8, 2)].map(|(n, rows)| spline_wall_loops_classified(n, rows)),
+        [0, 0]
+    );
+}

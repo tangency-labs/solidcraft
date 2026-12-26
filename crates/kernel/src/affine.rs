@@ -26,6 +26,12 @@ pub fn linear_determinant(matrix: &Matrix) -> f64 {
     cad_geom::affine::linear_determinant(matrix)
 }
 
+/// The scale by `factors` that keeps `fixed`, along X, Y and Z or, with `turn`, along the
+/// directions that rotation gives them.
+pub fn scaling_along(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+    cad_geom::affine::scaling(fixed, factors, turn)
+}
+
 /// Unit direction with the input's sense.
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     cad_geom::affine::directed_unit(axis)
@@ -414,6 +420,17 @@ pub fn region_extent_along(region: &Region2, d: Vec2, eps: f64) -> Option<(f64, 
     match which(OpKind::Affine) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.region_extent_along(region, d, eps),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// How far `region` reaches behind the point `p` against the unit `d` (`d · p` less its least
+/// coordinate along `d`, within `eps`): `None` for a malformed region, direction or point.
+pub fn region_reach_behind(region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.region_reach_behind(region, p, d, eps),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => None,
     }

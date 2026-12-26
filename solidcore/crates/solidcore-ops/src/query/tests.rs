@@ -789,6 +789,49 @@ fn a_tubes_outline_across_its_axis_is_its_rims_near_halves() {
     }
 }
 
+/// A distance measured from an edge's points taken once is the one measured from scratch, bit for
+/// bit, at each sag the points are taken at: the tube's circles and seam, from points around
+/// them, on them, past their ends, far off and not a number; an edge the record lacks has none
+/// either way.
+#[test]
+fn a_distance_from_an_edges_points_taken_once_is_the_same() {
+    let b = tube();
+    let q = Query::new(&b);
+    let mut seed = 28_830u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64 * 16.0 - 4.0
+    };
+    let mut points: Vec<Vec3> = (0..200)
+        .map(|_| Vec3::new(next(), next(), next()))
+        .collect();
+    points.extend([
+        Vec3::new(3., 2., 3.),
+        Vec3::new(1., 2., 5.5),
+        Vec3::new(3., 2., 9.),
+        Vec3::new(1e300, -1e300, 0.),
+        Vec3::new(f64::NAN, 2., 3.),
+        Vec3::new(f64::INFINITY, 2., 3.),
+    ]);
+    for sag in [1e-6, 1e-4, 1e-2, 0.5] {
+        for e in 0..3 {
+            let sampled = q.edge_points(e, sag).unwrap();
+            for &p in &points {
+                let from = q.edge_distance_from(e, &sampled, p).map(f64::to_bits);
+                assert_eq!(
+                    from,
+                    q.edge_distance(e, p, sag).map(f64::to_bits),
+                    "edge {e} at {p:?}, sag {sag}"
+                );
+            }
+        }
+        assert_eq!(q.edge_distance(7, Vec3::new(1., 2., 3.), sag), None);
+    }
+    assert_eq!(q.edge_distance_from(7, &[], Vec3::new(1., 2., 3.)), None);
+}
+
 /// On an unfilleted T-junction (2 mm plate + 2 mm rib), the shrinking ball from `(0, 0, 0)` on
 /// the bottom face settles at exact radius `r = 1.25 mm` (diameter `2.50 mm`), touching the two
 /// concave root edges `(±1, 0, 2)`.
@@ -876,4 +919,54 @@ fn cylinder_axial_extent_and_angle_in_v_read_a_tube_face() {
         ext.range[0].abs() < 1e-9 && (ext.range[1] - 5.0).abs() < 1e-9,
         "{ext:?}"
     );
+}
+
+/// `sharp_edge_side` distinguishes outward, inward, and unreadable/unclassifiable edges instead of
+/// collapsing failures and smooth edges into inward.
+#[test]
+fn sharp_edge_side_classifies_outward_inward_and_unreadable() {
+    let b = tetra();
+    let q = Query::new(&b);
+    for e in 0..b.edges.len() {
+        assert_eq!(q.sharp_edge_side(e, 0.05, 1e-6), Some(true), "edge {e}");
+    }
+    assert_eq!(q.sharp_edge_side(b.edges.len(), 0.05, 1e-6), None);
+    for angle in [0.0, f64::NAN, std::f64::consts::PI, 2.5] {
+        assert_eq!(q.sharp_edge_side(0, angle, 1e-6), None, "angle {angle}");
+    }
+
+    let mut inverted = tetra();
+    for shell in &mut inverted.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for f in faces {
+                f.forward = !f.forward;
+            }
+        }
+    }
+    let qi = Query::new(&inverted);
+    for e in 0..inverted.edges.len() {
+        assert_eq!(qi.sharp_edge_side(e, 0.05, 1e-6), Some(false), "edge {e}");
+    }
+
+    let mut bad_interval = tetra();
+    bad_interval.edges[0].interval = [f64::NAN, 1.0];
+    assert_eq!(
+        Query::new(&bad_interval).sharp_edge_side(0, 0.05, 1e-6),
+        None
+    );
+
+    let mut moved_face = tetra();
+    let f = moved_face.edges[0].uses[0].face as usize;
+    moved_face.faces[f].surface = Surface::Plane {
+        origin: [0., 0., 100.],
+        u_axis: [1., 0., 0.],
+        v_axis: [0., 1., 0.],
+    };
+    assert_eq!(Query::new(&moved_face).sharp_edge_side(0, 0.05, 1e-6), None);
+
+    let t = tube();
+    let qt = Query::new(&t);
+    for e in 0..t.edges.len() {
+        assert_eq!(qt.sharp_edge_side(e, 0.05, 1e-6), None, "tube edge {e}");
+    }
 }

@@ -8,6 +8,19 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
+// Only caches with drafted or separate walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features. A design
+// with both names both, so a reader that knows only one of them evaluates it again.
+fn model_format(records: &Value) -> &'static str {
+    let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    match (has("rib_draft_records"), has("rib_new_body_records")) {
+        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
+        (true, false) => "solidcraft-model-cache/10+rib-draft",
+        (false, true) => "solidcraft-model-cache/10+rib-new-body",
+        (false, false) => FORMAT,
+    }
+}
+
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
 const MANIFEST: &str = "cache/model.json";
 const PAYLOAD: &str = "cache/bodies.bin";
@@ -23,6 +36,13 @@ const MIN_MANIFEST: usize = 32 << 20;
 /// large keeps its model cache (#20724). Still bounded by that limit, never unbounded.
 pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
+}
+
+/// The most text a kept model's records can take: a model with more is never kept, so a caller
+/// that keeps a copy only to open faster need not make one
+/// ([`solidcraft_doc::Model::final_sketches_fit`]).
+pub fn max_model_records() -> usize {
+    max_manifest()
 }
 
 /// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
@@ -41,7 +61,7 @@ fn build() -> String {
 /// computes the same numbers, so only caches of that source are its results. An update that left
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
-fn evaluation() -> String {
+pub(super) fn evaluation() -> String {
     format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
 }
 
@@ -772,7 +792,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: FORMAT,
+            format: model_format(records),
             kernel: &kernel,
             model: records,
             payload: digest(&data),
@@ -788,8 +808,7 @@ impl Encoded {
 /// A model cache's manifest as written: the model's records are written where they are, not
 /// copied into a JSON tree first (copying a large model's records took as long as writing them,
 /// and a cache too big for the file is written again for each try at fewer states). The fields
-/// are in the order a JSON object keeps its keys (sorted), so the manifest is the one a tree
-/// wrote, byte for byte.
+/// are in the order a JSON object keeps its keys (sorted).
 #[derive(serde::Serialize)]
 struct Manifest<'a> {
     app: &'a str,
@@ -799,11 +818,55 @@ struct Manifest<'a> {
     evaluation: String,
     format: &'a str,
     kernel: &'a str,
+    #[serde(serialize_with = "write_records")]
     model: &'a Value,
     payload: String,
     producer: &'a str,
     shares: Vec<usize>,
     slices: Vec<Value>,
+}
+
+/// Keep evaluation times available to SavedModel::thinned_without when choosing states.
+/// On disk the reader still expects a numeric time, but two runs of the same feature should
+/// write the same bytes (#33202). Only replace model.features[*].ms, without copying records.
+/// A cache that left states out (a feature without one that did not fail) keeps the times: which
+/// states it holds follows them already, and a design opened from it and saved again needs them
+/// to choose the same states. Without them the features evaluated while opening, the quick ones,
+/// outranked the ones taken from the file, and every other save dropped the slowest feature's
+/// state.
+fn write_records<S: serde::Serializer>(records: &Value, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::{Serialize, SerializeMap};
+
+    struct Feature<'a>(&'a Value);
+    impl Serialize for Feature<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            let Some(fields) = self.0.as_object() else { return self.0.serialize(serializer) };
+            let zero = Value::from(0.0);
+            serializer.collect_map(fields.iter().map(|(key, value)| (key, if key == "ms" && value.is_number() { &zero } else { value })))
+        }
+    }
+
+    struct Features<'a>(&'a [Value]);
+    impl Serialize for Features<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(Feature))
+        }
+    }
+
+    let Some(fields) = records.as_object() else { return records.serialize(serializer) };
+    let left_out = |feature: &Value| feature.get("state").is_none() && feature.get("errored").and_then(Value::as_bool) != Some(true);
+    if fields.get("features").and_then(Value::as_array).is_some_and(|features| features.iter().any(left_out)) {
+        return records.serialize(serializer);
+    }
+    let mut map = serializer.serialize_map(Some(fields.len()))?;
+    for (key, value) in fields {
+        if let ("features", Value::Array(features)) = (key.as_str(), value) {
+            map.serialize_entry(key, &Features(features))?;
+        } else {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.end()
 }
 
 /// The final state of the model a design keeps, when this build's evaluation source computed it
@@ -834,12 +897,74 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
+    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
+    {
         return None;
     }
     let ours =
         is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
+}
+
+/// The fitted rounds a model cache another build wrote holds, and where the bodies they were made
+/// on are in its payload.
+#[derive(Default)]
+pub(super) struct OtherRounds {
+    /// `None` where this build wrote the cache.
+    rounds: Option<solidcraft_doc::saved_radii::RecordedRounds>,
+    slices: Value,
+    bodies: Value,
+    payload: Value,
+}
+
+impl OtherRounds {
+    /// Those of `manifest`; none where this build wrote it.
+    pub(super) fn of(manifest: &Value) -> Self {
+        let rounds = manifest.get("model").filter(|_| by_another_build(manifest)).map(solidcraft_doc::saved_radii::rounds_in_records);
+        if rounds.is_none() {
+            return Self::default();
+        }
+        let part = |k: &str| manifest.get(k).cloned().unwrap_or(Value::Null);
+        Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
+    }
+
+    /// Whether another build wrote the cache.
+    pub(super) fn by_another(&self) -> bool {
+        self.rounds.is_some()
+    }
+
+    /// Give `doc`'s reduced fillets the radii they have here, reading the bodies they were made on
+    /// from `reader`'s payload with the checks [`decode_geometry`] has. The fillets whose saved
+    /// round is not all here are returned ([`Document::keep_saved_radii`]).
+    pub(super) fn keep<R: Read + Seek>(&self, reader: &mut PackageReader<R>, doc: &mut Document) -> Vec<String> {
+        let Some(rounds) = &self.rounds else { return Vec::new() };
+        let mut data: Option<Option<Vec<u8>>> = None;
+        let mut read = std::collections::BTreeMap::new();
+        let mut body = |i: usize| -> Option<solidcraft_kernel::Body> {
+            let number = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            let slice = number(self.bodies.get(i)?.get(0))?;
+            let data = data.get_or_insert_with(|| {
+                let data = reader.limited_part(PAYLOAD, max_design()).ok()?;
+                (self.payload.as_str() == Some(digest(&data).as_str())).then_some(data)
+            });
+            let data = data.as_ref()?;
+            read.entry(slice)
+                .or_insert_with(|| {
+                    let at = self.slices.get(slice)?;
+                    let (offset, length) = (number(at.get(0))?, number(at.get(1))?);
+                    decode_cached_body(data.get(offset..offset.checked_add(length)?)?)
+                })
+                .clone()
+        };
+        doc.keep_saved_radii(rounds, &mut body)
+    }
+}
+
+/// Whether another build's evaluation wrote `manifest`: not one this build saved while its checks
+/// still ran, which stands as another's ([`CacheStanding::Stale`]) though its sizes are ours.
+pub(super) fn by_another_build(manifest: &Value) -> bool {
+    let by = manifest.get("evaluation").and_then(Value::as_str).unwrap_or_default();
+    by.strip_suffix("/unchecked").unwrap_or(by) != evaluation()
 }
 
 /// The native bodies the last save encoded, by [`solidcraft_kernel::EncodedIdentity`] (#28222):
@@ -918,12 +1043,45 @@ thread_local! {
 /// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
 /// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
-pub(super) fn import_store_identity() -> Option<String> {
+pub fn import_store_identity() -> Option<String> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestIdentity {
+    app: Option<String>,
+    build: Option<String>,
+    evaluation: Option<String>,
+    format: Option<String>,
+    kernel: Option<String>,
+    producer: Option<String>,
+}
+
+/// Whether a model cache manifest stream (`cache/model.json`) matches this running build's
+/// import-cache identity (format, producer, app version, build commit/target, evaluation source,
+/// and persistent kernel). Deserializes only the small identity fields so large `bodies`/`model`
+/// sections are skipped without allocating a full JSON tree. Returns `None` when persistent
+/// kernel caching is disabled or reading hits a transient I/O error (indeterminate), and
+/// `Some(false)` on confirmed corruption or mismatched identity.
+pub(super) fn manifest_matches_import_build(reader: impl std::io::Read) -> Option<bool> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
+    let manifest = match serde_json::from_reader::<_, ManifestIdentity>(std::io::BufReader::new(reader)) {
+        Ok(manifest) => manifest,
+        Err(e) if e.is_io() => return None,
+        Err(_) => return Some(false),
+    };
+    Some(
+        manifest.format.as_deref() == Some(FORMAT)
+            && manifest.producer.as_deref() == Some(PRODUCER)
+            && manifest.app.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && manifest.build.as_deref() == Some(build().as_str())
+            && manifest.evaluation.as_deref() == Some(evaluation().as_str())
+            && manifest.kernel.as_deref() == Some(kernel.as_str()),
+    )
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,
@@ -934,11 +1092,11 @@ pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
 
 /// [`read_geometry_with`], a cache another build computed too, saying which it read.
 pub(super) fn read_geometry_any_build<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document, true)
+    read_geometry(reader, document)
 }
 
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
-    current_only(read_geometry(reader, document, true))
+    current_only(read_geometry(reader, document))
 }
 
 fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel> {
@@ -948,24 +1106,14 @@ fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel>
     }
 }
 
-/// [`read_geometry_with`] for a reader whose document is read next: reading it runs the same
-/// migrations and validation and fails the open when they fail, so validating it here as well
-/// parsed and validated a large design twice (the model is dropped with the failed open).
-/// It reads a stale cache too ([`CacheStanding::Stale`]), and says which it read.
-pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document, false)
-}
-
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
     let (manifest, standing) = read_manifest(reader, document)?;
     // Validate the small parametric metadata before decoding any geometry.
-    if validate {
-        #[cfg(test)]
-        VALIDATED.with(|n| n.set(n.get() + 1));
-        Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
-    }
+    #[cfg(test)]
+    VALIDATED.with(|n| n.set(n.get() + 1));
+    Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
     Ok((decode_geometry(reader, manifest)?, standing))
 }
 

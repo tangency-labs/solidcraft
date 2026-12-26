@@ -282,7 +282,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if changed.iter().any(|k| k == BOM_QUANTITY)
         && let Some(text) = metadata.bom_quantity()
     {
-        bom::amount(&s.doc, text).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
+        crate::cmd::features::typed(text).and_then(|()| bom::amount(&s.doc, text)).map_err(|e| bad(cmd, format!("`{BOM_QUANTITY}`: {e}")))?;
     }
     // What a virtual component may not hold is `Session::execute`'s check, for every command.
     if metadata.is_virtual() && s.active_component == id {

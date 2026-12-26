@@ -103,6 +103,13 @@ impl DependencyGraph {
                 }
             }
 
+            // Upstream features referenced dynamically as body, tool, or target inputs.
+            for feat_id in f.feature_body_ids() {
+                if feat_id.0 != f.id && id_to_index.contains_key(&feat_id.0) {
+                    prereqs.insert(feat_id.0);
+                }
+            }
+
             // 2. Persistent face and edge references (e.g. F<id>:face)
             for name in &f.face_names {
                 if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name)
@@ -1025,5 +1032,36 @@ mod tests {
 
         assert!(graph.is_prerequisite(edge_point_id, box_id));
         assert!(graph.corridor_for(edge_point_id).expect("edge point corridor").min_slot > box_slot);
+    }
+
+    /// Features referencing upstream features via `tool_features`, `body_features`, or
+    /// `target_features` record those upstream features as prerequisites in the 2D timeline graph.
+    #[test]
+    fn feature_body_selection_links_dependencies_and_corridors() {
+        let mut s = solidcraft_engine_app::session();
+        for (cmd, p) in [
+            ("solid.box", serde_json::json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base", "name": "BaseBox"})),
+            (
+                "solid.box",
+                serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 10], "operation": "new", "body_name": "Boss", "name": "BossBox"}),
+            ),
+            ("solid.pattern.rectangular", serde_json::json!({"bodies": ["Boss"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "BossPat"})),
+            ("solid.combine", serde_json::json!({"target": "Base", "tool_features": ["BossPat"], "operation": "join", "name": "JoinBosses"})),
+            ("solid.move", serde_json::json!({"body_features": ["JoinBosses"], "translate": [0, 5, 0], "name": "MoveJoined"})),
+        ] {
+            s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let pat_id = s.doc.find_feature("BossPat").unwrap().id;
+        let combine_id = s.doc.find_feature("JoinBosses").unwrap().id;
+        let move_id = s.doc.find_feature("MoveJoined").unwrap().id;
+
+        let graph = DependencyGraph::from_doc(&s.doc);
+        assert!(graph.is_prerequisite(combine_id, pat_id), "Combine must depend on its tool_features");
+        assert!(graph.is_prerequisite(move_id, combine_id), "Move must depend on its body_features");
+        assert!(graph.is_dependent(pat_id, move_id), "Transitive dependency must flow through feature_body_ids");
+
+        let move_corridor = graph.corridor_for(move_id).expect("corridor for MoveJoined");
+        let combine_slot = graph.id_to_index[&combine_id];
+        assert!(move_corridor.min_slot > combine_slot, "MoveJoined cannot reorder before JoinBosses: {move_corridor:?}");
     }
 }

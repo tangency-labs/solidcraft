@@ -95,7 +95,7 @@ pub use overflow::OverflowInput;
 pub use rational::NodalArc;
 pub use rational::SectionShape;
 pub use rational::WeightStep;
-pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+pub use refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy};
 pub use removal::removal_class;
 pub use removal::RemovalInput;
 pub use removal::RemovalRefusal;
@@ -5374,6 +5374,7 @@ mod tests {
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),
+            (KeepStop::FeatureLost, ErrorKind::NotFound),
             (KeepStop::RoundNotClosed, ErrorKind::NotFound),
             (KeepStop::RoundNotSewn, ErrorKind::Failed),
         ] {

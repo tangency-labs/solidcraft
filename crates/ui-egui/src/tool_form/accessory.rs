@@ -52,14 +52,25 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .rect,
             );
         }
-        Accessory::FilteredChoice { label, value, placeholder, options, pending, highlighted } => {
+        Accessory::FilteredChoice { label, value, placeholder, options, pending, font_preview, highlighted } => {
             let options: Vec<_> =
                 options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
             let response = kit::row(ui, label, |ui| {
                 let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("filter");
                 let mut filter = ui.data(|data| data.get_temp::<String>(state)).unwrap_or_default();
                 let current = if value.is_empty() { placeholder } else { value.as_str() };
-                if let Some(chosen) = kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true) {
+                let chosen = match font_preview {
+                    Some(kind) => {
+                        let builtin = match kind {
+                            solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
+                            solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
+                        };
+                        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                        kit::searchable_dropdown_fitting_with_painter(ui, id, current, &mut filter, &options, pending, true, &mut preview)
+                    }
+                    None => kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true),
+                };
+                if let Some(chosen) = chosen {
                     *value = chosen;
                     filter.clear();
                 } else if ui.is_enabled() {
@@ -95,8 +106,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, secondary_label, rows, chosen, hovered } => {
-            super::readouts::show(ui, id, namespace, secondary_label, &rows, chosen, hovered)
+        Accessory::Readouts { namespace, secondary_label, wrapped, rows, chosen, hovered } => {
+            super::readouts::show(ui, id, namespace, secondary_label, wrapped, &rows, chosen, hovered)
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
@@ -220,6 +231,19 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             crate::panel_runtime::register_content_focus(ui.ctx(), &response);
             *activated = response.clicked();
             *control_rect = Some(response.rect);
+        }
+        Accessory::ColorWheelToggle { label, caption, rgb, automatic, activated } => {
+            let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
+
+            kit::row(ui, label, |ui| {
+                ui.add_enabled_ui(!*automatic, |ui| {
+                    let response = kit::color_wheel_field(ui, size, rgb, solidcraft_ui_text::tr_by_id("sketch.brush_3d.custom_color"));
+                    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                    *activated = response.clicked();
+                });
+
+                kit::checkbox(ui, caption, automatic);
+            });
         }
         Accessory::Paint { rgb, alpha, label, caption } => {
             kit::row(ui, label, |ui| {

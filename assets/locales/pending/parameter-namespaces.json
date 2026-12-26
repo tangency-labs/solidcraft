@@ -78,5 +78,15 @@
     "parameters.hierarchy.namespace_kind": "命名空间",
     "parameters.hierarchy.root": "顶层",
     "parameters.hierarchy.to_named": "已命名 → {name}"
+  },
+  "uk": {
+    "parameters.hierarchy.child": "Нова підгрупа",
+    "parameters.hierarchy.choose_group": "Групу чернетки було видалено. Виберіть «Додати параметр» в іншій групі, щоб продовжити.",
+    "parameters.hierarchy.finish_draft": "Спершу завершіть або скасуйте поточну чернетку параметра.",
+    "parameters.hierarchy.move": "Перемістити групу до",
+    "parameters.hierarchy.namespace": "Використовувати назву групи у виразах",
+    "parameters.hierarchy.namespace_kind": "Простір імен",
+    "parameters.hierarchy.root": "Верхній рівень",
+    "parameters.hierarchy.to_named": "Іменований → {name}"
   }
 }

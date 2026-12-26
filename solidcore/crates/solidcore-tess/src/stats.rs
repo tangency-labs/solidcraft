@@ -31,6 +31,10 @@ pub struct PlanStats {
     /// each keeps its nodes at the rules' own level (valid, only finer), no face is refused, and
     /// the edge is named here with the coarser sampling's error.
     pub kept_strict: Vec<RefusedEdge>,
+    /// Edges of a narrow band whose finer sampling, to the band's width, failed: each keeps its
+    /// nodes at the rules' own level, so its chords may cross the band, and is named here with
+    /// the finer sampling's error.
+    pub kept_coarse: Vec<RefusedEdge>,
     /// Edges whose sampling stopped at a bound ([`EdgeCap`]) with a segment still wanting a
     /// split: their chords may lie off them by more than the tolerance (no refinement follows an
     /// edge's sampling), each named with the bound and how far its chords lie off.

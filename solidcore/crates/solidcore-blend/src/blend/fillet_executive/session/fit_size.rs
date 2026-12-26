@@ -1249,7 +1249,7 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         if on_edge {
             return Ok(None); // a radius law: no single size
         }
-    } else if solver_type == FilletSolverType::ConstDist && base.station_setbacks().is_none() {
+    } else if solver_type == FilletSolverType::ConstDist && base.station_size().is_none() {
         kind = FitKind::Chord; // a ball of any radius, sized by its chord
         max = 20.0 * smos_max(off[0], off[1]);
     } else if let (FilletSolverType::ConstDist, Some([a, b])) =
@@ -1340,6 +1340,199 @@ pub fn size_reaching(
     )
 }
 
+/// Whether `a` and `b` are one surface, within `tolerance`: their directions within it, and
+/// their points and sizes.
+fn same_surface(
+    a: crate::surface::implicit::Implicit,
+    b: crate::surface::implicit::Implicit,
+    tolerance: f64,
+) -> bool {
+    use crate::surface::implicit::Implicit;
+    let along = |a: Vec3, b: Vec3| a.cross(b).length() <= tolerance;
+    match (a, b) {
+        (
+            Implicit::Sphere { centre, radius },
+            Implicit::Sphere {
+                centre: c,
+                radius: r,
+            },
+        ) => (centre - c).length() <= tolerance && (radius - r).abs() <= tolerance,
+        (
+            Implicit::Plane { origin, normal },
+            Implicit::Plane {
+                origin: o,
+                normal: n,
+            },
+        ) => along(normal, n) && (origin - o).dot(n).abs() <= tolerance,
+        (
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            },
+            Implicit::Cone {
+                origin: o,
+                axis: x,
+                radius: r,
+                tan_angle: t,
+            },
+        ) => {
+            // from `o` along its axis to the foot of `origin`: the axis passes there, and the
+            // radius is `origin`'s
+            let apart = origin - o;
+            let up = apart.dot(x);
+            let turned = if axis.dot(x) < 0.0 { -t } else { t };
+            along(axis, x)
+                && (apart - x * up).length() <= tolerance
+                && (r + t * up - radius).abs() <= tolerance
+                && (tan_angle - turned).abs() <= tolerance
+        }
+        (
+            Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            },
+            Implicit::Torus {
+                centre: c,
+                axis: x,
+                major: m,
+                minor: n,
+            },
+        ) => {
+            along(axis, x)
+                && (centre - c).length() <= tolerance
+                && (major - m).abs() <= tolerance
+                && (minor - n).abs() <= tolerance
+        }
+        _ => false,
+    }
+}
+
+/// Whether edge `e` only splits a surface: a seam (one face on both its sides), or an edge
+/// between two faces of one surface ([`same_surface`]). The shape is smooth across it, and the
+/// same shape has it elsewhere, or not at all.
+///
+/// # Errors
+/// Those of the topology lookups and the seam test.
+fn splits_one_surface(k: &Kernel, target: &mut Brep, e: EdgeId) -> Result<bool> {
+    use crate::surface::implicit::AnalyticSupport;
+    let faces = edge::faces(target, e, None)?;
+    match faces.as_slice() {
+        [_] => edge::is_seam(k, target, e),
+        &[f, g] => {
+            let implicit = |f: FaceId| -> Result<Option<_>> {
+                Ok(crate::topology::face::p2::surface(target, f)?
+                    .and_then(AnalyticSupport::of)
+                    .map(|a| a.implicit()))
+            };
+            Ok(match (implicit(f)?, implicit(g)?) {
+                (Some(a), Some(b)) => same_surface(a, b, target.tolerance()),
+                _ => false,
+            })
+        }
+        _ => Ok(false),
+    }
+}
+
+/// The pieces of edge `e`'s curve from `e` on past its end `at`, `e` first, and the vertex the
+/// last one ends at. At a vertex with one other edge, that edge is `e`'s own curve run on between
+/// the same two faces (#37799: a slanted rim is two edges that meet at its highest point). So is
+/// the one other edge at a vertex where the second splits a surface ([`splits_one_surface`]),
+/// split only by the surface's parameterisation.
+///
+/// # Errors
+/// Those of the topology lookups and the seam test.
+fn run_across_splits(
+    k: &Kernel,
+    target: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+) -> Result<(Vec<EdgeId>, VertexId)> {
+    use crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS;
+    let (mut pieces, mut at) = (vec![e], at);
+    for _ in 0..SIDE_EDGE_CHAIN_STEPS {
+        let last = pieces.last().copied().unwrap_or(e);
+        let mut others = crate::topology::vertex::edges(target, at, None)?;
+        others.retain(|&x| x != last);
+        let next = match *others.as_slice() {
+            [a] => a,
+            [a, b] => match (
+                splits_one_surface(k, target, a)?,
+                splits_one_surface(k, target, b)?,
+            ) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => break,
+            },
+            _ => break,
+        };
+        let (start, end) = edge::start_end_vertices(target, next)?;
+        let far = if start == Some(at) { end } else { start };
+        let Some(far) = far.filter(|&far| far != at && !pieces.contains(&next)) else {
+            break;
+        };
+        pieces.push(next);
+        at = far;
+    }
+    Ok((pieces, at))
+}
+
+/// Edge `e` with every piece its curve runs on into at either end ([`run_across_splits`]),
+/// and the vertices the whole of it ends at (none for a closed
+/// edge).
+///
+/// # Errors
+/// Those of [`run_across_splits`].
+pub(super) fn whole_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    e: EdgeId,
+) -> Result<(Vec<EdgeId>, Vec<VertexId>)> {
+    let (start, end) = edge::start_end_vertices(target, e)?;
+    let (mut pieces, mut ends) = (vec![e], Vec::new());
+    if start != end {
+        for at in [start, end].into_iter().flatten() {
+            let (run, last) = run_across_splits(k, target, e, at)?;
+            pieces.extend(run.into_iter().skip(1));
+            ends.push(last);
+        }
+    }
+    Ok((pieces, ends))
+}
+
+/// The side edges at the ends of edge `e`: each with the vertex of `e`'s end it leaves, its
+/// pieces across splits of its faces' surfaces, and the vertex the last of them ends at. `e`
+/// itself is taken whole ([`whole_edge`]), and no edge that splits a surface is a side edge.
+///
+/// # Errors
+/// Those of [`run_across_splits`].
+pub(super) fn whole_side_edges(
+    k: &Kernel,
+    target: &mut Brep,
+    e: EdgeId,
+) -> Result<Vec<(Vec<EdgeId>, VertexId)>> {
+    let (pieces, ends) = whole_edge(k, target, e)?;
+    let mut sides = Vec::new();
+    for at in ends {
+        for side in crate::topology::vertex::edges(target, at, None)? {
+            if pieces.contains(&side) || splits_one_surface(k, target, side)? {
+                continue;
+            }
+            let (start, end) = edge::start_end_vertices(target, side)?;
+            let far = if start == Some(at) { end } else { start };
+            match far {
+                Some(far) if far != at => sides.push(run_across_splits(k, target, side, far)?),
+                Some(far) => sides.push((vec![side], far)),
+                None => {}
+            }
+        }
+    }
+    Ok(sides)
+}
+
 /// Whether edge `e` of face `face` lies between `face` and the face `other` or another face on
 /// `other`'s surface (the same sphere, plane, cylinder or cone, within `tolerance`): a place
 /// where `face` meets that surface again.
@@ -1353,8 +1546,8 @@ fn meets_surface_of(
     other: FaceId,
     tolerance: f64,
 ) -> Result<bool> {
-    use crate::surface::implicit::{AnalyticSupport, Implicit};
-    let implicit = |f: FaceId| -> Result<Option<Implicit>> {
+    use crate::surface::implicit::AnalyticSupport;
+    let implicit = |f: FaceId| -> Result<Option<_>> {
         Ok(crate::topology::face::p2::surface(target, f)?
             .and_then(AnalyticSupport::of)
             .map(|a| a.implicit()))
@@ -1368,20 +1561,7 @@ fn meets_surface_of(
             return Ok(true);
         }
         let same = match (implicit(g)?, theirs) {
-            (
-                Some(Implicit::Sphere { centre, radius }),
-                Some(Implicit::Sphere {
-                    centre: c,
-                    radius: r,
-                }),
-            ) => (centre - c).length() <= tolerance && (radius - r).abs() <= tolerance,
-            (
-                Some(Implicit::Plane { origin, normal }),
-                Some(Implicit::Plane {
-                    origin: o,
-                    normal: n,
-                }),
-            ) => normal.cross(n).length() <= tolerance && (origin - o).dot(n).abs() <= tolerance,
+            (Some(a), Some(b)) => same_surface(a, b, tolerance),
             _ => false,
         };
         if same {
@@ -1448,6 +1628,19 @@ pub fn largest_size_on_its_faces(
     // touching both surfaces at that point at once, which bounds nothing the rails reach
     let pair = [eu::face(target, eu0)?, eu::face(target, eu1)?];
     let tolerance = target.tolerance();
+    // (T-7073, #36895) a chamfer held at every station is refused by this size, so it must be the
+    // shape's, wherever its surfaces are split: a split bounds no rail, and a side edge at an end
+    // of the filleted edge is one edge past each split of it. Its far piece can come back onto the
+    // other face (a cylinder's rim cut by a slanted plane, split by the cylinder's seam), where a
+    // ball of size 0 touches both faces
+    let mut beside: Vec<EdgeId> = Vec::new();
+    if station.is_some() {
+        let (pieces, _) = whole_edge(k, target, blended)?;
+        beside.extend(pieces);
+        for (pieces, _) in whole_side_edges(k, target, blended)? {
+            beside.extend(pieces);
+        }
+    }
     for (rail, edgeuse) in [eu0, eu1].into_iter().enumerate() {
         // A rail rolled onto a sharp edge stays on that edge rather than sweeping a face.
         if rolled_edges.get(rail).copied().flatten().is_some() {
@@ -1478,7 +1671,10 @@ pub fn largest_size_on_its_faces(
             }
         }
         for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
-            if e == blended || over.contains(&e) {
+            if e == blended || over.contains(&e) || beside.contains(&e) {
+                continue;
+            }
+            if station.is_some() && splits_one_surface(k, target, e)? {
                 continue;
             }
             let other = pair.get(1 - rail).copied().flatten();
@@ -1654,6 +1850,17 @@ fn rolls_through(
     Ok(contact.map(|on| on.distance(q) <= tol))
 }
 
+/// Where [`bands_meet_at`] looks for two bands' meeting. A place is left out only where none is
+/// there, so the answer is that of both.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MeetingPlaces {
+    /// Abreast of both edges: not where the bands are proved apart
+    /// ([`super::band_reach::BandReach::apart_from`]).
+    pub(super) along: bool,
+    /// Past an end of either edge: not where each edge of the face there is blended too.
+    pub(super) past_an_end: bool,
+}
+
 /// `SmFilletSolver::BandsMeetAt(rOther, lMine, lTheirs, ...)`: the radius at which this
 /// constant ball's rail on its face `mine` first reaches into the band `other` takes off
 /// the same face (its face `theirs`), both blends at that radius. `None` where the two do
@@ -1661,20 +1868,20 @@ fn rolls_through(
 /// Both solvers' radii are their own again after. Not the fork's (#21345): the least of that
 /// and the radius at which the two rails, run on past an end of either edge, meet on the
 /// face's boundary there, which the stations along the edge do not reach, on an edge that none
-/// of the call's `blended` edges is.
+/// of the call's `blended` edges is. Each of the two is looked for where `places` says it may be.
 ///
 /// # Errors
 ///
 /// Those of the section solves, [`ball_through`] and the evaluations; `SM_ERR_NULL_POINTER` without an offset
 /// surface the fit reads ([`SolverFailure::OffsetSurfaceMissing`]).
-pub fn bands_meet_at(
+pub(super) fn bands_meet_at(
     k: &Kernel,
     target: &mut Brep,
     this: &mut SolverObject,
     other: &mut SolverObject,
-    mine: usize,
-    theirs: usize,
+    [mine, theirs]: [usize; 2],
     blended: &[EdgeId],
+    places: MeetingPlaces,
 ) -> Result<Option<f64>> {
     let (rolls, law) = rolls_a_ball(this);
     let (other_rolls, other_law) = rolls_a_ball(other);
@@ -1805,6 +2012,10 @@ pub fn bands_meet_at(
         Ok(smos_min(least, smos_min(f1, f2)))
     };
     let stations = 'stations: {
+        if !places.along {
+            break 'stations None;
+        }
+        k.work_counters.add_band_meet_search();
         let (mut hi, mut lo) = (own, 0.0);
         let least = least_at(target, this, other, hi)?;
         if !(least <= 0.0) {
@@ -1835,7 +2046,11 @@ pub fn bands_meet_at(
         )?
     };
     // the stations lie along the edge: rails that run on past its ends meet beyond them
-    let past = bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?;
+    let past = if places.past_an_end {
+        bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?
+    } else {
+        None
+    };
     Ok(match (stations, past) {
         (Some(s), Some(p)) => Some(smos_min(s, p)),
         (s, p) => s.or(p),
@@ -1891,11 +2106,11 @@ fn bands_meet_past_an_end(
     let search_other = BallSearch::prepare(k, other)?;
     let mut found: Option<f64> = None;
     for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
-        if e == ea || e == eb || blended.contains(&e) {
-            continue;
-        }
         let (p0, p1) = edge::start_end_vertices(target, e)?;
         if ![p0, p1].iter().any(|v| v.is_some() && ends.contains(v)) {
+            continue;
+        }
+        if e == ea || e == eb || blended.contains(&e) {
             continue;
         }
         let Some(curve) = edge::evaluation_curve(target, e)? else {
@@ -3422,7 +3637,7 @@ mod tests {
     /// each bounding face's tangent plane outside it, and negative distance on the back side.
     #[test]
     fn edge_spine_circle_signed_distance_matches_wedge_geometry() {
-        use crate::blend::edge_support::{edge_support, FanParameter};
+        use crate::blend::edge_support::{edge_support, FanParameter, FanReach};
         use crate::curve::curve::Curve;
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
@@ -3436,9 +3651,18 @@ mod tests {
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
         // Fan from +radial (cylinder wall) to +Z (top cap): [0 deg, 90 deg].
-        let sup = edge_support(&k, &circle, ivl, [Vec3::X, Vec3::Z], 0.0, 50.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let sup = edge_support(
+            &k,
+            &circle,
+            ivl,
+            [Vec3::X, Vec3::Z],
+            0.0,
+            50.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(sup.fan, FanParameter::V);
         let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
         let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)
@@ -3510,7 +3734,7 @@ mod tests {
     /// outside it.
     #[test]
     fn edge_spine_line_signed_distance_matches_wedge_geometry() {
-        use crate::blend::edge_support::{edge_support, FanParameter};
+        use crate::blend::edge_support::{edge_support, FanParameter, FanReach};
         use crate::curve::curve::Curve;
         use crate::curve::line::Line;
         use crate::math::{Point3, Vec3};
@@ -3519,9 +3743,18 @@ mod tests {
         let line: Curve =
             Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 20.0), 3).into();
         let ivl = line.natural_interval();
-        let sup = edge_support(&k, &line, ivl, [Vec3::X, Vec3::Y], ivl.min(), 10.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let sup = edge_support(
+            &k,
+            &line,
+            ivl,
+            [Vec3::X, Vec3::Y],
+            ivl.min(),
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(sup.fan, FanParameter::U);
         let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
         let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)

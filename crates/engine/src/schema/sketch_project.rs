@@ -30,7 +30,7 @@ use crate::params;
 const REF_FORMS: &str = "a reference: `{\"edge\": [x, y, z], \"body\"?}` (the edge through that point), `{\"face\": [x, y, z], \"body\"?}` (the edges of the face), `{\"vertex\": [x, y, z], \"body\"?}`, `{\"body\": name}` (its silhouette or outline), `{\"sketch\": id or name, \"curve\": id}` or `{\"sketch\": id or name, \"point\": id}` (a curve or point of another sketch), `\"origin\"` or `{\"origin\": …}`, `{\"axis\": \"X\"|\"Y\"|\"Z\"|a construction axis's name|a component's origin axis, \"o:<ids>/origin/X\"}`, `{\"plane\": \"XY\"|\"XZ\"|\"YZ\"|a plane's name}`; text alone is `origin`, X, Y, Z (any case) or a body's name";
 
 /// The most references one `refs` takes into account: the handler reads no more.
-const MAX_REFS: usize = 1000;
+pub(crate) const MAX_REFS: usize = 1000;
 
 /// Whether text is what `cmd/sketch_project.rs` reads as the origin or an origin axis, which is
 /// settled without the design; any other text may be a body's name.
@@ -438,6 +438,11 @@ pub struct ProjectToSurfaceParams {
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceDirectionParam")]
     pub direction: Option<SurfaceDirectionParam>,
+    /// A curve that runs past the face's edge goes on along the face's surface continued (the
+    /// cylinder, cone, sphere, plane or spline surface the face lies on) until the curve ends,
+    /// instead of stopping at the edge. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub past_edge: Option<bool>,
 }
 
 /// `sketch.project_to_surface`'s `direction`: `sketch` or `curve`, any case.
@@ -769,6 +774,13 @@ pub struct ProjectResult {
     /// What was left out because the sketch shows it already (`sketch.project` only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub already_projected: Vec<String>,
+    /// What was left out because it has no line on the sketch plane: a plane parallel to it, the
+    /// sketch's own plane among them, picked with references that do project (#34442).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects_to_nothing: Vec<String>,
+    /// Set when `refs` lists more references than one call reads: how many were ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -819,6 +831,11 @@ pub struct ProjectToSurfaceResult {
     /// When curves were left out: how many, and which, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// With `past_edge`: the links whose curve still stops short of its end, where the face's
+    /// surface could not be continued further (past a cone's apex, round more of a turn, or a
+    /// spline surface that cannot be continued exactly).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_at_edge: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

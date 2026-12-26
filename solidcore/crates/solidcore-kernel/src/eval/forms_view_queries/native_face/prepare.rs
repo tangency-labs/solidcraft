@@ -490,7 +490,10 @@ fn close_nurbs_native_uv(
     let mut rectangle = original_rectangle;
     for (rect, natural) in rectangle.iter_mut().zip(natural) {
         let slack = 8.0 * f64::EPSILON * natural[0].abs().max(natural[1].abs()).max(1.0);
-        if rect[0] < natural[0] - slack || rect[1] > natural[1] + slack {
+        let domain_valid =
+            natural[0].is_finite() && natural[1].is_finite() && natural[0] <= natural[1];
+        let in_domain = rect[0] >= natural[0] - slack && rect[1] <= natural[1] + slack;
+        if !domain_valid || !in_domain {
             return Err("native Form join leaves its raw tensor domain".into());
         }
         // Match the canonical raw evaluator's endpoint read. The saved trim

@@ -35,7 +35,8 @@
 //! `SmBrep::SubdivideFaceAtDiscontinuities` and `ReplaceCurve`) and, where a corner dips or
 //! peaks, builds the round there as the union of its balls (`BuildLawCorners`, 7babe17
 //! with 62fcc82 and 58d03ef): each side its piece, the zone at a dip, the crossing at a
-//! peak (the live session's `law_corners`).
+//! peak (the live session's `law_corners`). A round past its faces is built there before it is
+//! trimmed at its creases (not the fork's, tangency-labs/solidcraft#29652).
 //!
 //! Not the fork's (#430): where each piece passes a variable round's definition gate, the
 //! pieces are rounds by their definitions, the law trimmed to each piece
@@ -59,6 +60,7 @@ use crate::curve::curve::Curve;
 use crate::error::blend::trace::defect;
 use crate::error::blend::{SolverFailure, TraceFailure};
 use crate::error::{Result, SolidError};
+use crate::eval::vec::VecExt;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
@@ -270,12 +272,30 @@ pub fn find_law_corner_pieces(
     kept: &mut [LawCornerPieces],
     surface: &Surface,
 ) -> Result<Option<usize>> {
+    let found = law_corner_pieces_joined_in(k, kept, surface)?;
+    if let Some(pieces) = found.and_then(|i| kept.get_mut(i)) {
+        pieces.taken = true;
+    }
+    Ok(found)
+}
+
+/// The match of [`find_law_corner_pieces`], the pieces left unmarked (not the fork's,
+/// tangency-labs/solidcraft#29652): which of `kept`, not matched yet, `surface` is joined from.
+///
+/// # Errors
+///
+/// Those of `GetKnots` and `GetDegree`.
+pub fn law_corner_pieces_joined_in(
+    k: &Kernel,
+    kept: &[LawCornerPieces],
+    surface: &Surface,
+) -> Result<Option<usize>> {
     let u_knots = net_joints(k, surface)?;
     // the fork's virtual `GetNaturalUVDomain()`: for a fillet's B-spline surface, its own
     // domain
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tol = 1.0e-9 * (1.0 + domain.min().x.abs() + domain.max().x.abs());
-    for (i, pieces) in kept.iter_mut().enumerate() {
+    for (i, pieces) in kept.iter().enumerate() {
         if pieces.taken || pieces.joined_ends.len() < 2 {
             continue;
         }
@@ -287,7 +307,6 @@ pub fn find_law_corner_pieces(
             .take(corners)
             .all(|&end| u_knots.iter().any(|&knot| (knot - end).abs() <= tol));
         if same {
-            pieces.taken = true;
             return Ok(Some(i));
         }
     }
@@ -340,9 +359,11 @@ pub fn has_built_law_corners(kept: &[LawCornerPieces]) -> bool {
 ///
 /// # Errors
 ///
-/// `SM_ERR` where `one` and `two` coincide, an arc point inverts onto `Q`, the wedge is a
-/// half turn or more, or a weight is not positive; those of `CreateCanonical` and
-/// [`BallPatch::create`] (a centre not finite or a radius not positive).
+/// `SM_ERR` where a point is not finite (an invalid-input cause), `one` and `two` coincide,
+/// an arc point is at either pole (it inverts onto `Q`, or it is `one` and has no image),
+/// the wedge is a half turn or more, or a weight is not positive; those of
+/// `CreateCanonical` and [`BallPatch::create`] (a centre not finite or a radius not
+/// positive).
 pub fn sphere_zone(
     centre: Point3,
     radius: f64,
@@ -352,6 +373,14 @@ pub fn sphere_zone(
     on_second: Point3,
 ) -> Result<BallPatch> {
     let k2 = (two - one).dot(two - one);
+    // A NaN passes every `<=` refusal below and builds a NaN net, so a point that is not
+    // finite is refused here. `k2` finite means `one` and `two` are.
+    if !(k2.is_finite() && on_first.is_finite() && on_second.is_finite()) {
+        return Err(SolidError::blend_trace(
+            OP_ZONE,
+            TraceFailure::ZonePointNotFinite,
+        ));
+    }
     if k2 <= EFF_ZERO {
         return Err(SolidError::blend_trace(
             OP_ZONE,
@@ -360,13 +389,18 @@ pub fn sphere_zone(
             },
         ));
     }
+    // `None` for a point at `one`, the pole of the inversion: `|x - one|` is 0 (or so
+    // small that `k2` over its square overflows) and the point has no image.
     let invert = |x: Point3| {
         let d = x - one;
-        one + d * (k2 / d.dot(d))
+        let image = one + d * (k2 / d.dot(d));
+        image.is_finite().then_some(image)
     };
-    let q = invert(two);
-    let mut first = invert(on_first) - q;
-    let mut second = invert(on_second) - q;
+    let foot_at_pole = || SolidError::blend_trace(OP_ZONE, TraceFailure::ZoneFootAtPole);
+    // `two` is more than the effective zero from `one`, so its image is finite
+    let q = invert(two).ok_or_else(foot_at_pole)?;
+    let mut first = invert(on_first).ok_or_else(foot_at_pole)? - q;
+    let mut second = invert(on_second).ok_or_else(foot_at_pole)? - q;
     if first.length() <= EFF_ZERO || second.length() <= EFF_ZERO {
         return Err(SolidError::blend_trace(
             OP_ZONE,
@@ -470,5 +504,57 @@ mod tests {
         );
         assert_eq!(error.sm_status(), Some(crate::error::SM_ERR));
         assert_eq!(error.upstream_status(), Some(crate::error::SM_ERR));
+    }
+
+    /// #35660: a foot at either pole of the zone is refused with `ZoneFootAtPole`. A foot
+    /// at `one`, the pole of the inversion, has no image: its inversion divided by zero and
+    /// the NaN passed every `<=` refusal, failing later as a bad net. A point that is not
+    /// finite is refused with `ZonePointNotFinite`, of the invalid-input class, before any
+    /// refusal it would slip past.
+    #[test]
+    fn a_zone_refuses_a_foot_at_either_pole_and_points_not_finite() {
+        // the dip corner of `solidcore/tests/wr685_law_corners.rs`, whose zone builds: the
+        // ball's centre, its two rail points and the middles of the two touch arcs
+        let centre = Point3::new(10.0, 18.0, 18.0);
+        let (one, two) = (Point3::new(10.0, 18.0, 20.0), Point3::new(10.0, 20.0, 18.0));
+        let first = Point3::new(
+            9.836_214_625_857_186,
+            19.409_463_435_357_033,
+            19.409_463_435_357_033,
+        );
+        let second = Point3::new(
+            10.163_785_374_142_813,
+            19.409_463_435_357_033,
+            19.409_463_435_357_033,
+        );
+        let zone = |on_first, on_second| sphere_zone(centre, 2.0, one, two, on_first, on_second);
+        assert!(zone(first, second).is_ok());
+
+        let foot_at_pole = SolidError::blend_trace(OP_ZONE, TraceFailure::ZoneFootAtPole);
+        for (on_first, on_second) in [(one, second), (first, one), (two, second), (first, two)] {
+            assert_eq!(
+                zone(on_first, on_second).unwrap_err(),
+                foot_at_pole,
+                "{on_first:?} {on_second:?}"
+            );
+        }
+
+        let nan = Point3::new(f64::NAN, 0.0, 0.0);
+        let not_finite = SolidError::blend_trace(OP_ZONE, TraceFailure::ZonePointNotFinite);
+        assert_eq!(not_finite.kind(), crate::error::ErrorKind::InvalidInput);
+        for points in [
+            [nan, two, first, second],
+            [one, nan, first, second],
+            [one, two, nan, second],
+            [one, two, first, nan],
+            [Point3::new(f64::INFINITY, 0.0, 0.0), two, first, second],
+        ] {
+            let [one, two, on_first, on_second] = points;
+            assert_eq!(
+                sphere_zone(centre, 2.0, one, two, on_first, on_second).unwrap_err(),
+                not_finite,
+                "{points:?}"
+            );
+        }
     }
 }

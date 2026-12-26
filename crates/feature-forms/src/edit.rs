@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// "points 0, 4 and 7", for a message; a long list is cut after eight.
-fn named(points: &[usize]) -> String {
+pub(super) fn named(points: &[usize]) -> String {
     let mut names: Vec<_> = points.iter().take(8).map(ToString::to_string).collect();
     if points.len() > 8 {
         names.push(format!("{} more", points.len() - 8));
@@ -199,8 +199,9 @@ impl Cage {
         let b = *ring.get(1).ok_or_else(|| bad("incomplete boundary"))?;
         self.fill_boundaries(&[[a, b]], super::topology_tools::FillMode::Automatic)
     }
+    /// [`Cage::bridge_with`] with one row of faces and the nearest pairing.
     pub fn bridge(&self, vertices: [usize; 2]) -> Result<Self> {
-        self.bridge_transition(vertices, false)
+        self.bridge_with(vertices, super::topology_tools::BridgeOptions::default())
     }
     pub fn dissolve_edge(&self, edge: [usize; 2]) -> Result<Self> {
         let t = self.topology()?;
@@ -1332,6 +1333,126 @@ mod tests {
         let edge = [cage.faces[0][0], cage.faces[0][1]];
         let error = cage.weld_openings(&opposite, edge, edge).unwrap_err();
         assert!(error.to_string().contains("identical controls"));
+        // Same-winding duplicate plane is also refused instead of folding crosswise.
+        let same_error = cage.weld_openings(&cage, edge, edge).unwrap_err();
+        assert!(same_error.to_string().contains("identical controls"));
+    }
+
+    /// #40506: welding two equal openings that run the same way round (e.g. a 40 × 40 mm Form Face
+    /// under an open 40 × 40 × 20 mm Box) pairs each corner with its matching partner and flips
+    /// the welded component of `other`, instead of crossing corners onto x = 0.
+    #[test]
+    fn boundary_weld_pairs_same_winding_openings_without_crossing_corners() {
+        use cad_values::Vec3;
+        let face = Parameters { kind: "plane".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let full_box = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bottom = full_box.faces.iter().position(|f| f.iter().all(|&v| full_box.points[v].z < 0.0)).expect("bottom face of box");
+        let mut open_box = full_box.delete_faces(&[bottom]).unwrap();
+        for p in &mut open_box.points {
+            p.z += 13.0;
+        }
+        let edge_of = |c: &super::super::Cage| {
+            let r = c.boundary_loops().unwrap().remove(0);
+            [r[0], r[1]]
+        };
+        // Both orders: box welding face, and face welding box.
+        for (first, second) in [(&open_box, &face), (&face, &open_box)] {
+            let welded = first.weld_openings(second, edge_of(first), edge_of(second)).unwrap();
+            assert_eq!((welded.points.len(), welded.faces.len()), (8, 6));
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            // Seam corners sit at (±20, ±20, 1.5), never collapsed onto x = 0 or y = 0.
+            let seam_pts: Vec<Vec3> = welded.points.iter().copied().filter(|p| (p.z - 1.5).abs() < 1e-9).collect();
+            assert_eq!(seam_pts.len(), 4, "{seam_pts:?}");
+            for p in &seam_pts {
+                assert!((p.x.abs() - 20.0).abs() < 1e-9, "seam x collapsed: {p:?}");
+                assert!((p.y.abs() - 20.0).abs() < 1e-9, "seam y collapsed: {p:?}");
+            }
+        }
+        // An unrelated disconnected component in `other` keeps its own original winding.
+        let mut detached = face.clone();
+        for p in &mut detached.points {
+            p.x += 100.0;
+        }
+        let other = face.disjoint_union(&detached).unwrap();
+        let seed = edge_of(&face);
+        let welded = open_box.weld_openings(&other, edge_of(&open_box), seed).unwrap();
+        assert_eq!(welded.faces.len(), 7);
+        let kept_face = welded.faces.iter().find(|f| f.iter().all(|&v| welded.points[v].x > 50.0)).expect("detached face");
+        let orig_pts: Vec<Vec3> = detached.faces[0].iter().map(|&v| detached.points[v]).collect();
+        let kept_pts: Vec<Vec3> = kept_face.iter().map(|&v| welded.points[v]).collect();
+        assert_eq!(kept_pts, orig_pts, "disconnected component must not be flipped");
+    }
+    /// Two open boxes set as an elbow both face outwards, so neither is turned over, although their
+    /// corners are nearer unreversed below 90 degrees. The boxes mirror each other in x = 0, so the
+    /// seam corners lie on it, at 20 sin(angle / 2) to each side of the middle.
+    #[test]
+    fn boundary_weld_of_a_sharp_elbow_keeps_both_boxes_the_right_way_round() {
+        use cad_values::Vec3;
+        for degrees in [80.0_f64, 60.0] {
+            let (s, c) = cad_geom::det::sin_cos((degrees / 2.0).to_radians());
+            let open_box = |side: f64| {
+                let whole =
+                    Parameters { kind: "box".into(), dimensions: [40.0, 30.0, 60.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+                let end = whole.faces.iter().position(|f| f.iter().all(|&v| whole.points[v].z < 0.0)).unwrap();
+                let mut cage = whole.delete_faces(&[end]).unwrap();
+                for p in &mut cage.points {
+                    // The open end's middle at (side, 0, 0), the box running away along (side s, 0, c).
+                    let (x, z) = (p.x, p.z + 30.0);
+                    *p = Vec3::new(side + c * x + side * s * z, p.y, c * z - side * s * x);
+                }
+                cage
+            };
+            let (first, second) = (open_box(1.0), open_box(-1.0));
+            let edge_of = |cage: &super::super::Cage| {
+                let ring = cage.boundary_loops().unwrap().remove(0);
+                [ring[0], ring[1]]
+            };
+            let welded = first.weld_openings(&second, edge_of(&first), edge_of(&second)).unwrap();
+            assert_eq!((welded.points.len(), welded.faces.len()), (12, 10));
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            for (y, z) in [(-15.0, -20.0 * s), (-15.0, 20.0 * s), (15.0, -20.0 * s), (15.0, 20.0 * s)] {
+                assert!(welded.points.iter().any(|&p| (p - Vec3::new(0.0, y, z)).len() < 1e-9), "{degrees}: no seam corner at {y}, {z}");
+            }
+            // Each half is 30 thick over the quad of its two seam corners and its two far corners,
+            // whose area is half the cross product of its diagonals.
+            let (d1, d2) = ((1.0 + 60.0 * s + 20.0 * c, 60.0 * c - 40.0 * s), (1.0 + 60.0 * s - 20.0 * c, 60.0 * c + 40.0 * s));
+            let want = 2.0 * 30.0 * (d1.0 * d2.1 - d1.1 * d2.0).abs() / 2.0;
+            let got: f64 = welded
+                .faces
+                .iter()
+                .map(|f| {
+                    let p = |i: usize| welded.points[f[i]];
+                    (p(0).dot(p(1).cross(p(2))) + p(0).dot(p(2).cross(p(3)))) / 6.0
+                })
+                .sum();
+            assert!((got - want).abs() < 1e-6 * want, "{degrees}: cage volume {got}, want {want}");
+        }
+    }
+    /// A flat Face has no inside: wound like the box above it and tilted 20 degrees, it is still
+    /// turned over and closes the box without crossing the seam.
+    #[test]
+    fn boundary_weld_turns_a_tilted_flat_face_over() {
+        use cad_values::Vec3;
+        let whole = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bottom = whole.faces.iter().position(|f| f.iter().all(|&v| whole.points[v].z < 0.0)).unwrap();
+        let open_box = whole.delete_faces(&[bottom]).unwrap();
+        let mut face = Parameters { kind: "plane".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let (s, c) = cad_geom::det::sin_cos(20.0_f64.to_radians());
+        for p in &mut face.points {
+            *p = Vec3::new(c * p.x, p.y, s * p.x - 20.0);
+        }
+        let edge_of = |cage: &super::super::Cage| {
+            let ring = cage.boundary_loops().unwrap().remove(0);
+            [ring[0], ring[1]]
+        };
+        for (first, second) in [(&open_box, &face), (&face, &open_box)] {
+            let welded = first.weld_openings(second, edge_of(first), edge_of(second)).unwrap();
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            for (x, y) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                let corner = Vec3::new(x * (10.0 + 10.0 * c), y * 20.0, x * 10.0 * s - 15.0);
+                assert!(welded.points.iter().any(|&p| (p - corner).len() < 1e-9), "no seam corner at {corner:?}: {:?}", welded.points);
+            }
+        }
     }
     #[test]
     fn ring_insertion_keeps_quads_and_transfers_sharpness_to_split_edges() {
@@ -1473,12 +1594,322 @@ mod tests {
         cage.points.extend(b.points.iter().map(|p| *p + cad_values::Vec3::Z * 4.0));
         cage.faces.extend(b.faces.iter().map(|f| f.iter().map(|v| v + offset).collect()));
         assert_eq!(cage.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 8]);
-        assert!(cage.bridge([0, offset]).is_err());
-        let bridged = cage.bridge_transition([0, offset], true).unwrap();
+        let bridged = cage.bridge([0, offset]).unwrap();
         assert_eq!(bridged.faces.len(), 11);
         assert!(bridged.faces.iter().all(|f| f.len() == 4));
         assert!(bridged.boundary_loops().unwrap().is_empty());
         assert!(!bridged.surface(2).unwrap().mesh.triangles.is_empty());
+    }
+
+    /// Two open tubes on the Z axis: one from z = -10 up to its opening at z = 0 with the outline
+    /// `low`, one from its opening at z = `gap` up to z = `gap` + 10 with the outline `high`. Both
+    /// outlines run counter-clockwise seen from above. Points, each row in outline order: the far
+    /// end of the lower tube, its opening, the upper tube's opening, its far end.
+    fn tubes(low: &[[f64; 2]], high: &[[f64; 2]], gap: f64) -> Cage {
+        let mut cage = Cage::default();
+        for (outline, levels) in [(low, [-10.0, 0.0]), (high, [gap, gap + 10.0])] {
+            let (first, n) = (cage.points.len(), outline.len());
+            for z in levels {
+                cage.points.extend(outline.iter().map(|&[x, y]| Vec3::new(x, y, z)));
+            }
+            cage.faces.extend((0..n).map(|i| vec![first + i, first + (i + 1) % n, first + n + (i + 1) % n, first + n + i]));
+        }
+        cage.validate().unwrap();
+        cage
+    }
+    fn bridged(cage: &Cage, low: usize, segments: usize, offset: i64) -> Cage {
+        cage.bridge_with([low, 2 * low], super::super::topology_tools::BridgeOptions { segments, offset, blend: 1.0 }).unwrap()
+    }
+    fn near(a: Vec3, b: Vec3) -> bool {
+        a.dist(b) < 1e-12
+    }
+    const SQUARE: [[f64; 2]; 4] = [[5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0], [5.0, -5.0]];
+    /// 10 / sqrt(2) and 10 * sqrt(3) / 2: the points of an octagon, a hexagon and a dodecagon of radius 10.
+    const H: f64 = 7.071_067_811_865_475_5;
+    const S: f64 = 8.660_254_037_844_386;
+    const DIAMOND: [[f64; 2]; 4] = [[10.0, 0.0], [0.0, 10.0], [-10.0, 0.0], [0.0, -10.0]];
+    const HEXAGON: [[f64; 2]; 6] = [[10.0, 0.0], [5.0, S], [-5.0, S], [-10.0, 0.0], [-5.0, -S], [5.0, -S]];
+    const OCTAGON: [[f64; 2]; 8] = [[10.0, 0.0], [H, H], [0.0, 10.0], [-H, H], [-10.0, 0.0], [-H, -H], [0.0, -10.0], [H, -H]];
+    const DODECAGON: [[f64; 2]; 12] = [
+        [10.0, 0.0],
+        [S, 5.0],
+        [5.0, S],
+        [0.0, 10.0],
+        [-5.0, S],
+        [-S, 5.0],
+        [-10.0, 0.0],
+        [-S, -5.0],
+        [-5.0, -S],
+        [0.0, -10.0],
+        [5.0, -S],
+        [S, -5.0],
+    ];
+
+    /// One row of faces between equal openings, as Bridge was before it had options: the points
+    /// stay, and each new quad joins two neighbours of one opening to the two above them.
+    #[test]
+    fn bridge_by_default_joins_equal_openings_point_to_point_with_one_row() {
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        // The lower opening is points 4..8 and runs 4, 7, 6, 5 (its faces' winding); the upper
+        // is 8..12, each point above the one four lower. So 4 pairs with 8, 7 with 11, and so on.
+        assert_eq!(cage.boundary_loops().unwrap()[1..3], [vec![4, 7, 6, 5], vec![8, 9, 10, 11]]);
+        let joined = cage.bridge([4, 8]).unwrap();
+        assert_eq!(joined, bridged(&cage, 4, 1, 0));
+        assert_eq!(joined.points, cage.points);
+        assert_eq!(joined.faces[..8], cage.faces[..]);
+        assert_eq!(joined.faces[8..], [vec![7, 4, 8, 11], vec![6, 7, 11, 10], vec![5, 6, 10, 9], vec![4, 5, 9, 8]]);
+        // The two far ends stay open.
+        assert_eq!(joined.boundary_loops().unwrap(), [vec![0, 1, 2, 3], vec![12, 15, 14, 13]]);
+        // Either opening may be named first, by any of its points: the same faces, each starting
+        // at another corner ([9, 8, 4, 5] for [4, 5, 9, 8]).
+        let other = cage.bridge([10, 6]).unwrap();
+        assert_eq!(other.faces[8..], [vec![9, 8, 4, 5], vec![10, 9, 5, 6], vec![11, 10, 6, 7], vec![8, 11, 7, 4]]);
+        assert_eq!(face_cycles(&other), face_cycles(&joined));
+    }
+
+    #[test]
+    fn bridge_segments_add_rings_on_curves_that_leave_along_the_walls() {
+        // Equal tubes in line: the walls reach both openings along Z, so the strands are straight
+        // and three rows of faces put rings at a third and two thirds of the 6 mm gap.
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        let joined = bridged(&cage, 4, 3, 0);
+        assert_eq!((joined.points.len(), joined.faces.len()), (24, 20));
+        assert_eq!(joined.points[..16], cage.points[..]);
+        // A ring has its points in the order of the lower opening, 4, 7, 6, 5: corners 0, 3, 2, 1.
+        for (ring, z) in [(16, 2.0), (20, 4.0)] {
+            for (place, corner) in [0, 3, 2, 1].into_iter().enumerate() {
+                let [x, y] = SQUARE[corner];
+                assert!(near(joined.points[ring + place], Vec3::new(x, y, z)), "{ring} {place}");
+            }
+        }
+        let rows = [
+            [vec![7, 4, 16, 17], vec![6, 7, 17, 18], vec![5, 6, 18, 19], vec![4, 5, 19, 16]],
+            [vec![17, 16, 20, 21], vec![18, 17, 21, 22], vec![19, 18, 22, 23], vec![16, 19, 23, 20]],
+            [vec![21, 20, 8, 11], vec![22, 21, 11, 10], vec![23, 22, 10, 9], vec![20, 23, 9, 8]],
+        ];
+        assert_eq!(joined.faces[8..], rows.concat());
+        assert_eq!(joined.boundary_loops().unwrap().len(), 2);
+        // A wider upper tube (16 mm): the strand from (5, 5, 0) to (8, 8, 6) is sqrt(54) long and
+        // leaves and arrives along +Z with tangents of that length. At t = 1/3 the curve is
+        // start + 7/27 * (3, 3, 6) + 2/27 * (0, 0, sqrt(54)), at t = 2/3 it is
+        // start + 20/27 * (3, 3, 6) - 2/27 * (0, 0, sqrt(54)): the rings lie further along the
+        // walls' direction than the straight line's (5.78, 5.78, 1.56) and (7.22, 7.22, 4.44).
+        let wide = [[8.0, 8.0], [-8.0, 8.0], [-8.0, -8.0], [8.0, -8.0]];
+        let flared = bridged(&tubes(&SQUARE, &wide, 6.0), 4, 3, 0);
+        assert_eq!(flared.faces, joined.faces);
+        let lift = 2.0 / 27.0 * 54.0_f64.sqrt();
+        for (ring, out, z) in [(16, 5.0 + 7.0 / 9.0, 14.0 / 9.0 + lift), (20, 5.0 + 20.0 / 9.0, 40.0 / 9.0 - lift)] {
+            for (place, corner) in [0, 3, 2, 1].into_iter().enumerate() {
+                let [x, y] = SQUARE[corner];
+                let want = Vec3::new(x.signum() * out, y.signum() * out, z);
+                assert!(near(flared.points[ring + place], want), "{ring} {place} {:?}", flared.points[ring + place]);
+            }
+        }
+        assert!((flared.points[16].z - 2.099_886_609_507_373).abs() < 1e-12 && (flared.points[20].z - 3.900_113_390_492_627).abs() < 1e-12);
+        // Blend 0 puts the rings on the straight lines, a third and two thirds of (3, 3, 6) on.
+        // Blend 1/2 takes each tangent half from the line and half from the wall:
+        // t = 1/3 is start + 8/27 * (3, 3, 6) + 1/27 * (0, 0, sqrt(54)),
+        // t = 2/3 is start + 19/27 * (3, 3, 6) - 1/27 * (0, 0, sqrt(54)).
+        let lift = 54.0_f64.sqrt() / 27.0;
+        for (blend, rings) in [(0.0, [(6.0, 2.0), (7.0, 4.0)]), (0.5, [(5.0 + 8.0 / 9.0, 16.0 / 9.0 + lift), (5.0 + 19.0 / 9.0, 38.0 / 9.0 - lift)])]
+        {
+            let options = super::super::topology_tools::BridgeOptions { segments: 3, offset: 0, blend };
+            let flared = tubes(&SQUARE, &wide, 6.0).bridge_with([4, 8], options).unwrap();
+            assert_eq!(flared.faces, joined.faces);
+            for (ring, (out, z)) in rings.into_iter().enumerate() {
+                let got = flared.points[16 + 4 * ring];
+                assert!(near(got, Vec3::new(out, out, z)), "{blend} {ring} {got:?}");
+            }
+        }
+        // With one row there is no ring, so the blend changes nothing.
+        let straight = super::super::topology_tools::BridgeOptions { blend: 0.0, ..Default::default() };
+        assert_eq!(cage.bridge_with([4, 8], straight).unwrap(), cage.bridge([4, 8]).unwrap());
+    }
+
+    #[test]
+    fn bridge_offset_turns_the_pairing_by_whole_points() {
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        let new_faces = |offset: i64| bridged(&cage, 4, 1, offset).faces[8..].to_vec();
+        // One point on along the lower opening's direction 4, 7, 6, 5: point 4 pairs with 11.
+        assert_eq!(new_faces(1), [vec![7, 4, 11, 10], vec![6, 7, 10, 9], vec![5, 6, 9, 8], vec![4, 5, 8, 11]]);
+        // One point back: point 4 pairs with 9.
+        assert_eq!(new_faces(-1), [vec![7, 4, 9, 8], vec![6, 7, 8, 11], vec![5, 6, 11, 10], vec![4, 5, 10, 9]]);
+        // A whole turn is no turn, and any whole number is taken.
+        assert_eq!(new_faces(4), new_faces(0));
+        assert_eq!(new_faces(-7), new_faces(1));
+        assert_eq!(new_faces(i64::MIN), new_faces(0));
+        assert_eq!(new_faces(i64::MAX), new_faces(3));
+        // Twisted by one point, each strand runs from a corner to the next corner 6 mm higher and
+        // leaves and arrives along +Z with equal tangents, so its middle is the middle of that
+        // line: the ring of two rows of faces is the midpoints of the square's sides at z = 3.
+        let twisted = bridged(&cage, 4, 2, 1);
+        assert_eq!((twisted.points.len(), twisted.faces.len()), (20, 16));
+        for (id, want) in [(16, [5.0, 0.0]), (17, [0.0, -5.0]), (18, [-5.0, 0.0]), (19, [0.0, 5.0])] {
+            assert!(near(twisted.points[id], Vec3::new(want[0], want[1], 3.0)), "{id} {:?}", twisted.points[id]);
+        }
+        let rows = [
+            [vec![7, 4, 16, 17], vec![6, 7, 17, 18], vec![5, 6, 18, 19], vec![4, 5, 19, 16]],
+            [vec![17, 16, 11, 10], vec![18, 17, 10, 9], vec![19, 18, 9, 8], vec![16, 19, 8, 11]],
+        ];
+        assert_eq!(twisted.faces[8..], rows.concat());
+    }
+
+    #[test]
+    fn bridge_joins_eight_and_twelve_points_with_two_quads_of_three_corners_on_the_twelve() {
+        // An octagon below (opening: points 8..16, running 8, 15, 14, ..., at 0, -45, -90, ...
+        // degrees) and a dodecagon above (16..28; paired it runs 16, 27, 26, ..., at 0, -30,
+        // -60, ... degrees). Ten quads: eight join an edge of each, and at -90 and -270 degrees
+        // (points 14 and 10) one quad takes two edges of the dodecagon.
+        let cage = tubes(&OCTAGON, &DODECAGON, 6.0);
+        assert_eq!(cage.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [8, 8, 12, 12]);
+        let joined = bridged(&cage, 8, 1, 0);
+        assert_eq!(joined.points, cage.points);
+        let row = [
+            vec![15, 8, 16, 27],
+            vec![14, 15, 27, 26],
+            vec![14, 26, 25, 24],
+            vec![13, 14, 24, 23],
+            vec![12, 13, 23, 22],
+            vec![11, 12, 22, 21],
+            vec![10, 11, 21, 20],
+            vec![10, 20, 19, 18],
+            vec![9, 10, 18, 17],
+            vec![8, 9, 17, 16],
+        ];
+        assert_eq!(joined.faces[20..], row);
+        assert_eq!(joined.boundary_loops().unwrap().len(), 2);
+        // Two rows of faces: the ring has the octagon's eight points, eight ordinary quads join it
+        // to the octagon and the same ten join it to the dodecagon.
+        let two = bridged(&cage, 8, 2, 0);
+        assert_eq!((two.points.len(), two.faces.len()), (48, 38));
+        assert!(two.faces.iter().all(|f| f.len() == 4));
+        let first: Vec<Vec<usize>> = (0..8).map(|i| vec![8 + (7 - i), 8 + (8 - i) % 8, 40 + i, 40 + (i + 1) % 8]).collect();
+        assert_eq!(two.faces[20..28], first);
+        let ring = |id: usize| if (8..16).contains(&id) { 40 + (16 - id) % 8 } else { id };
+        let second: Vec<Vec<usize>> = row.iter().map(|face| face.iter().map(|&id| ring(id)).collect()).collect();
+        assert_eq!(two.faces[28..], second);
+        // Each ring point is the middle of its strand (both tangents along +Z): from the octagon's
+        // point to the dodecagon's point it shares an edge with, or at -90 and -270 degrees to the
+        // middle one of the three its two quads reach.
+        let (x, y) = ((H + S) / 2.0, (H + 5.0) / 2.0);
+        let want = [[10.0, 0.0], [x, -y], [0.0, -10.0], [-x, -y], [-10.0, 0.0], [-x, y], [0.0, 10.0], [x, y]];
+        for (place, [x, y]) in want.into_iter().enumerate() {
+            assert!(near(two.points[40 + place], Vec3::new(x, y, 3.0)), "{place} {:?}", two.points[40 + place]);
+        }
+    }
+
+    #[test]
+    fn bridge_joins_four_and_six_points_whichever_opening_has_more() {
+        // A square on its corner below (opening 4..8, running 4, 7, 6, 5 at 0, -90, -180, -270
+        // degrees), a hexagon above (8..14; paired 8, 13, 12, 11, 10, 9 at 0, -60, ... degrees).
+        // Five quads; the one at -180 degrees (point 6) takes two edges of the hexagon.
+        let cage = tubes(&DIAMOND, &HEXAGON, 6.0);
+        let joined = bridged(&cage, 4, 1, 0);
+        assert_eq!(joined.faces[10..], [vec![7, 4, 8, 13], vec![6, 7, 13, 12], vec![6, 12, 11, 10], vec![5, 6, 10, 9], vec![4, 5, 9, 8]]);
+        assert_eq!(joined.boundary_loops().unwrap().len(), 2);
+        // The hexagon below (opening 6..12, running 6, 11, 10, 9, 8, 7) and the square above
+        // (12..16; paired 12, 15, 14, 13): the second quad takes two edges of the hexagon.
+        let cage = tubes(&HEXAGON, &DIAMOND, 6.0);
+        let joined = bridged(&cage, 6, 1, 0);
+        let row = [vec![11, 6, 12, 15], vec![9, 10, 11, 15], vec![8, 9, 15, 14], vec![7, 8, 14, 13], vec![6, 7, 13, 12]];
+        assert_eq!(joined.faces[10..], row);
+        // Two rows: the ring has the square's four points (20..24) and takes the hexagon's row.
+        let two = bridged(&cage, 6, 2, 0);
+        assert_eq!((two.points.len(), two.faces.len()), (24, 19));
+        let ring = |id: usize| if (12..16).contains(&id) { 20 + (16 - id) % 4 } else { id };
+        let first: Vec<Vec<usize>> = row.iter().map(|face| face.iter().map(|&id| ring(id)).collect()).collect();
+        assert_eq!(two.faces[10..15], first);
+        assert_eq!(two.faces[15..], [vec![21, 20, 12, 15], vec![22, 21, 15, 14], vec![23, 22, 14, 13], vec![20, 23, 13, 12]]);
+        // The strands end at the square's points 12, 15, 14, 13 and start at the hexagon's points
+        // 6, 10, 8 and 7: the point each shares an edge with, and for 15 the middle one of 11, 10, 9.
+        let want = [[10.0, 0.0], [-2.5, -(S + 10.0) / 2.0], [-7.5, S / 2.0], [2.5, (S + 10.0) / 2.0]];
+        for (place, [x, y]) in want.into_iter().enumerate() {
+            assert!(near(two.points[20 + place], Vec3::new(x, y, 3.0)), "{place} {:?}", two.points[20 + place]);
+        }
+    }
+
+    /// Every pair of counts Bridge takes gives one row of quads that uses each edge of both rings
+    /// once, and a strand for every point of the smaller ring.
+    #[test]
+    fn bridge_rows_are_quads_for_every_pair_of_counts() {
+        use super::super::topology_tools::{bridge_cells, bridge_strands};
+        for first in 3..=48_usize {
+            for second in (3..=48_usize).filter(|second| (first + second) % 2 == 0) {
+                let cells = bridge_cells(first, second);
+                assert_eq!(cells.len(), (first + second) / 2, "{first} {second}");
+                assert_eq!((cells[0][0], cells[cells.len() - 1][1]), ([0, 0], [first, second]));
+                let (mut wide, mut most) = (0, std::collections::BTreeMap::new());
+                for pair in cells.windows(2) {
+                    assert_eq!(pair[0][1], pair[1][0], "{first} {second}");
+                }
+                for [[i, j], [next_i, next_j]] in cells {
+                    // Two steps: one along each ring, or both along the longer one.
+                    match (next_i - i, next_j - j) {
+                        (1, 1) => {}
+                        (2, 0) if first > second => *most.entry(j).or_insert(0) += 1,
+                        (0, 2) if second > first => *most.entry(i).or_insert(0) += 1,
+                        steps => panic!("{first} {second}: {steps:?}"),
+                    }
+                    wide += usize::from(next_i - i != 1);
+                }
+                assert_eq!(wide, first.abs_diff(second) / 2, "{first} {second}");
+                // Up to three times the points, no point of the smaller ring has two such quads.
+                if first.max(second) <= 3 * first.min(second) {
+                    assert!(most.values().all(|&count| count == 1), "{first} {second}");
+                }
+                let strands = bridge_strands(first, second).unwrap();
+                assert_eq!(strands.len(), first.min(second));
+                let (own, other): (Vec<usize>, Vec<usize>) = strands.iter().map(|&[i, j]| if first <= second { (i, j) } else { (j, i) }).unzip();
+                assert_eq!(own, (0..first.min(second)).collect::<Vec<_>>(), "{first} {second}");
+                assert!(other.windows(2).all(|pair| pair[0] < pair[1]) && other.iter().all(|&id| id < first.max(second)), "{first} {second}");
+            }
+        }
+        assert_eq!(bridge_strands(4, 4).unwrap(), [[0, 0], [1, 1], [2, 2], [3, 3]]);
+        assert_eq!(bridge_strands(4, 6).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5]]);
+        assert_eq!(bridge_strands(6, 4).unwrap(), [[0, 0], [2, 1], [4, 2], [5, 3]]);
+        assert_eq!(bridge_strands(8, 12).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5], [4, 6], [5, 7], [6, 9], [7, 11]]);
+    }
+
+    #[test]
+    fn bridge_keeps_creases_and_refuses_odd_counts_and_bad_segments() {
+        use super::super::topology_tools::{BridgeOptions, MAX_BRIDGE_SEGMENTS};
+        // Creases on both openings and beside them stay where they are, with their sharpness;
+        // the rings and the new edges get none.
+        let cage = tubes(&OCTAGON, &DODECAGON, 6.0)
+            .with_creases(&[[8, 9], [9, 10], [16, 17], [0, 8]], &[12, 20], 2.5)
+            .unwrap()
+            .with_creases(&[[26, 27]], &[], 7.0)
+            .unwrap();
+        let joined = bridged(&cage, 8, 3, 1);
+        assert_eq!(sorted_creases(&joined), sorted_creases(&cage));
+        assert_eq!(joined.edge_creases.len(), 5);
+        assert_eq!(joined.vertex_creases, cage.vertex_creases);
+        assert_eq!(joined.points[..40], cage.points[..]);
+        // Four and five points: one face could not have four sides.
+        let pentagon = [[10.0, 0.0], [3.0, 9.5], [-8.0, 6.0], [-8.0, -6.0], [3.0, -9.5]];
+        let odd = tubes(&DIAMOND, &pentagon, 6.0);
+        assert_eq!(
+            refusal(odd.bridge([4, 8])),
+            "these openings have 4 and 5 points; Bridge needs both counts even or both odd, so that every new face has four sides. Add a point to one of them or delete one first"
+        );
+        // Five and five are fine.
+        assert_eq!(tubes(&pentagon, &pentagon, 6.0).bridge([5, 10]).unwrap().faces.len(), 15);
+        let cage = tubes(&SQUARE, &SQUARE, 6.0);
+        for segments in [0, MAX_BRIDGE_SEGMENTS + 1, usize::MAX] {
+            let options = BridgeOptions { segments, ..Default::default() };
+            assert_eq!(refusal(cage.bridge_with([4, 8], options)), format!("Bridge takes 1 to 64 segments, not {segments}"));
+        }
+        for (blend, named) in [(-0.5, "-0.5"), (1.25, "1.25"), (f64::NAN, "NaN"), (f64::INFINITY, "inf")] {
+            let options = BridgeOptions { segments: 2, blend, ..Default::default() };
+            assert_eq!(refusal(cage.bridge_with([4, 8], options)), format!("Bridge takes a blend from 0 to 1, not {named}"));
+        }
+        // 64 rows of faces: 63 rings of four points.
+        let most = bridged(&cage, 4, MAX_BRIDGE_SEGMENTS, 0);
+        assert_eq!((most.points.len(), most.faces.len()), (16 + 63 * 4, 8 + 64 * 4));
+        assert!(near(most.points[16 + 31 * 4], Vec3::new(5.0, 5.0, 3.0)));
+        // Two points of one opening, and a point that is on none.
+        assert!(cage.bridge([4, 5]).is_err());
+        assert!(cage.bridge([4, 99]).is_err());
     }
     use super::*;
     #[test]
@@ -1785,5 +2216,173 @@ mod tests {
             "points 0 and 2 would be joined by two separate edges; keep at least one more loop between them"
         );
         assert_eq!(sheet.delete_edges(&seams[..1], &[]).unwrap().boundary_loops().unwrap().len(), 2);
+    }
+
+    /// A flat sheet of `segments` faces of 10 mm about the origin. Its faces run anticlockwise seen from
+    /// +Z: (s, t), (s + 1, t), (s + 1, t + 1), (s, t + 1), numbered row by row from -X -Y.
+    fn sheet(segments: [usize; 2]) -> Cage {
+        let [nx, ny] = segments;
+        Parameters { kind: "face".into(), segments: [nx, ny, 1], dimensions: [10.0 * nx as f64, 10.0 * ny as f64, 1.0], ..Default::default() }
+            .build()
+            .unwrap()
+    }
+    /// The id of the point of `cage` at `(x, y)`.
+    fn at(cage: &Cage, x: f64, y: f64) -> usize {
+        // A third of 30 mm is not exact in binary, so the points are found to within a nanometre.
+        cage.points.iter().position(|p| (p.x - x).abs() < 1e-9 && (p.y - y).abs() < 1e-9).unwrap()
+    }
+
+    #[test]
+    fn a_face_by_points_closes_a_missing_quad_whichever_way_round_it_is_picked() {
+        // A sheet of 3 × 3 without its middle face: picking the four corners of the gap gives the full sheet.
+        let full = sheet([3, 3]);
+        let holed = full.delete_faces(&[4]).unwrap();
+        assert_eq!(holed.points, full.points, "the gap's corners are kept by the faces around it");
+        let corners = [at(&holed, -5.0, -5.0), at(&holed, 5.0, -5.0), at(&holed, 5.0, 5.0), at(&holed, -5.0, 5.0)];
+        let mut clockwise = corners;
+        clockwise.reverse();
+        let mut turned = corners;
+        turned.rotate_left(2);
+        for picks in [corners, clockwise, turned] {
+            let closed = holed.add_face(&picks).unwrap();
+            assert_eq!(closed.points, full.points, "{picks:?}");
+            assert_eq!(face_cycles(&closed), face_cycles(&full), "{picks:?}: the new face runs like its neighbours");
+            assert_eq!(closed.boundary_loops().unwrap().len(), 1);
+        }
+        // A strip of three faces without the middle one is two sheets: one face joins them again.
+        let strip = sheet([3, 1]);
+        let apart = strip.delete_faces(&[1]).unwrap();
+        assert_eq!(apart.boundary_loops().unwrap().len(), 2);
+        let gap = [at(&apart, -5.0, -5.0), at(&apart, 5.0, -5.0), at(&apart, 5.0, 5.0), at(&apart, -5.0, 5.0)];
+        for picks in [gap, [gap[3], gap[2], gap[1], gap[0]]] {
+            let joined = apart.add_face(&picks).unwrap();
+            assert_eq!(face_cycles(&joined), face_cycles(&strip), "{picks:?}");
+            assert_eq!(joined.boundary_loops().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_face_by_three_points_fills_a_notch_at_the_rim_with_a_triangle() {
+        // A sheet of 2 × 2 without its face at x, y in 0..10: the corner (10, 10) goes with it, and the
+        // notch has three points left. The triangle runs (0, 0), (10, 0), (0, 10) like the sheet.
+        let notched = sheet([2, 2]).delete_faces(&[3]).unwrap();
+        assert_eq!(notched.points.len(), 8);
+        let (middle, right, top) = (at(&notched, 0.0, 0.0), at(&notched, 10.0, 0.0), at(&notched, 0.0, 10.0));
+        let mut expected = notched.clone();
+        expected.faces.push(vec![middle, right, top]);
+        for picks in [[middle, right, top], [top, right, middle], [right, middle, top]] {
+            let filled = notched.add_face(&picks).unwrap();
+            assert_eq!(face_cycles(&filled), face_cycles(&expected), "{picks:?}");
+            assert_eq!(filled.boundary_loops().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), [7]);
+        }
+    }
+
+    #[test]
+    fn a_face_by_points_is_refused_in_words_where_the_form_would_break() {
+        let full = sheet([3, 3]);
+        let p = |x: f64, y: f64| at(&full, x, y);
+        let (a, b, c, d) = (p(-5.0, -5.0), p(5.0, -5.0), p(5.0, 5.0), p(-5.0, 5.0));
+        assert_eq!(refusal(full.add_face(&[a, b])), "a new face takes 3 or 4 points, not 2");
+        assert_eq!(refusal(full.add_face(&[a, b, c, d, p(15.0, 15.0)])), "a new face takes 3 or 4 points, not 5");
+        assert_eq!(refusal(full.add_face(&[a, a, b])), "pick distinct existing points of the cage");
+        assert_eq!(refusal(full.add_face(&[a, b, full.points.len()])), "pick distinct existing points of the cage");
+        assert_eq!(refusal(full.add_face(&[c, b, a, d])), format!("points {c}, {b}, {a} and {d} are already the corners of face 4"));
+        assert_eq!(refusal(full.add_face(&[a, b, c])), format!("points {a}, {b} and {c} are corners of face 4, so the new face would lie on it"));
+        // a-b lies between faces 1 and 4.
+        assert_eq!(
+            refusal(full.add_face(&[a, b, p(15.0, 15.0)])),
+            format!("edge {a}-{b} already has a face on both sides; a third face there would make the Form non-manifold")
+        );
+        // Three rim points of the sheet without its middle face, none of them neighbours.
+        let holed = full.delete_faces(&[4]).unwrap();
+        assert_eq!(
+            refusal(holed.add_face(&[p(-15.0, -15.0), p(15.0, -15.0), p(15.0, 15.0)])),
+            "the new face shares no edge with the Form, so it would touch it only at points; pick neighbouring points along an open edge"
+        );
+        // Two sheets apart: a triangle on the left sheet's edge whose third point is a rim point of the right one.
+        let apart = sheet([3, 1]).delete_faces(&[1]).unwrap();
+        let q = |x: f64, y: f64| at(&apart, x, y);
+        assert_eq!(
+            refusal(apart.add_face(&[q(-5.0, -5.0), q(5.0, -5.0), q(-5.0, 5.0)])),
+            format!(
+                "the new face would touch the Form at point {} without sharing an edge there, which would leave that point non-manifold",
+                q(5.0, -5.0)
+            )
+        );
+        // Two squares side by side, the right one turned over: a face between them cannot run against both.
+        let square = |x: f64| [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 0.0), Vec3::new(x, 10.0, 0.0)];
+        let turned = Cage { points: [square(0.0), square(20.0)].concat(), faces: vec![vec![0, 1, 2, 3], vec![7, 6, 5, 4]], ..Default::default() };
+        let against = |c: usize, d: usize, a: usize, b: usize| {
+            format!(
+                "the new face cannot run along both edges {c}-{d} and {a}-{b}: either its points are not picked in order around it, or the faces beside those edges face opposite ways"
+            )
+        };
+        assert_eq!(refusal(turned.add_face(&[1, 4, 7, 2])), against(4, 7, 2, 1));
+        // Picked crosswise between the same squares, the face fits both neighbours (its sides 7-4 and 2-1 run
+        // the other way in faces 1 and 0, as shared edges do), so it is built as picked: a crossed face, whose
+        // sides 1-7 and 4-2 are the diagonals of the gap between the squares.
+        assert_eq!(turned.add_face(&[1, 7, 4, 2]).unwrap().faces.last(), Some(&vec![1, 7, 4, 2]));
+        // The gap's corners picked crosswise: its side c-b runs with face 5, but d-a against face 3.
+        assert_eq!(refusal(holed.add_face(&[a, c, b, d])), against(c, b, d, a));
+        // On a sheet of 2 × 2, (-10, 0), (-10, -10), (0, -10) and (10, -10) take two rim edges of face 0
+        // as sides, so the face would lie folded back over face 0.
+        let small = sheet([2, 2]);
+        let s = |x: f64, y: f64| at(&small, x, y);
+        assert_eq!(
+            refusal(small.add_face(&[s(-10.0, 0.0), s(-10.0, -10.0), s(0.0, -10.0), s(10.0, -10.0)])),
+            "the new face would fold back over face 0: it shares two of its edges"
+        );
+        // Three and four rim points in a row give a face without area.
+        let strip = sheet([3, 1]);
+        let r = |x: f64| at(&strip, x, -5.0);
+        let row = [r(-15.0), r(-5.0), r(5.0), r(15.0)];
+        assert_eq!(
+            refusal(strip.add_face(&row[..3])),
+            format!("points {}, {} and {} lie on one line, so the new face would have no area", row[0], row[1], row[2])
+        );
+        assert_eq!(
+            refusal(strip.add_face(&[row[1], row[3], row[0], row[2]])),
+            format!("points {}, {}, {} and {} lie on one line, so the new face would have no area", row[1], row[3], row[0], row[2])
+        );
+        // The right square the same way round as the left one: the face fits.
+        let alike = Cage { faces: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], ..turned };
+        assert_eq!(alike.add_face(&[1, 4, 7, 2]).unwrap().faces.last(), Some(&vec![1, 4, 7, 2]));
+        assert_eq!(alike.add_face(&[2, 7, 4, 1]).unwrap().faces.last(), Some(&vec![1, 4, 7, 2]));
+    }
+
+    #[test]
+    fn a_face_by_points_on_a_mirrored_cage_adds_its_mirror_image_too() {
+        use super::super::symmetry::Symmetry;
+        // A sheet of 4 × 3 about x = 0 without the middle face of each side's rim: the face on the left adds
+        // the one on the right, and the sheet is whole again.
+        let full = sheet([4, 3]);
+        let notched = full.delete_faces(&[4, 7]).unwrap();
+        let symmetry = Symmetry::new(&notched, 0).unwrap();
+        let left = [at(&notched, -20.0, -5.0), at(&notched, -10.0, -5.0), at(&notched, -10.0, 5.0), at(&notched, -20.0, 5.0)];
+        for picks in [left, [left[2], left[1], left[0], left[3]]] {
+            let whole = notched.add_mirrored_face(&picks, &symmetry).unwrap();
+            assert_eq!(face_cycles(&whole), face_cycles(&full), "{picks:?}");
+        }
+        // The middle face of a sheet of 3 × 3 is its own mirror image: it is added once.
+        let full = sheet([3, 3]);
+        let holed = full.delete_faces(&[4]).unwrap();
+        let symmetry = Symmetry::new(&holed, 0).unwrap();
+        let middle = [at(&holed, -5.0, -5.0), at(&holed, 5.0, -5.0), at(&holed, 5.0, 5.0), at(&holed, -5.0, 5.0)];
+        assert_eq!(face_cycles(&holed.add_mirrored_face(&middle, &symmetry).unwrap()), face_cycles(&full));
+        // A sheet of 4 × 2 without its two upper middle faces. The quad from (-10, 10) down to (0, 0) and on
+        // to (10, 0) fits alone, but its mirror image would give the edge (0, 0)-(10, 0) a third face.
+        let notched = sheet([4, 2]).delete_faces(&[5, 6]).unwrap();
+        let symmetry = Symmetry::new(&notched, 0).unwrap();
+        let r = |x: f64, y: f64| at(&notched, x, y);
+        let picks = [r(-10.0, 10.0), r(-10.0, 0.0), r(0.0, 0.0), r(10.0, 0.0)];
+        assert!(notched.add_face(&picks).is_ok());
+        assert_eq!(
+            refusal(notched.add_mirrored_face(&picks, &symmetry)),
+            format!(
+                "the mirror image of the new face: edge {}-{} already has a face on both sides; a third face there would make the Form non-manifold",
+                r(10.0, 0.0),
+                r(0.0, 0.0)
+            )
+        );
     }
 }

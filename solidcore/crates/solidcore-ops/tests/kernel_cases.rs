@@ -88,10 +88,10 @@ use solidcore_ops::blend::{
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
-use solidcore_ops::stitch::{merge_faces, stitch};
+use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
 use solidcore_ops::sweep::{
-    extrude, loft, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve, DraftCorner,
-    Ends, SweepFrame,
+    extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
+    DraftCorner, Ends, LoftOptions, SweepFrame,
 };
 use solidcore_ops::untrim::{untrim_face, Holes};
 use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
@@ -1009,7 +1009,12 @@ fn call_with_copy(
                 .and_then(|d| u32::try_from(d).ok())
                 .ok_or_else(|| bad("degree"))?;
             let cap = p["cap"].as_bool().ok_or_else(|| bad("cap"))?;
-            made(loft(&sections, degree, cap))
+            // As recorded: a loft of an older design is spaced as it was then.
+            let options = LoftOptions {
+                homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
+                ..LoftOptions::default()
+            };
+            made(loft_with(&sections, degree, cap, options))
         }
         "extrude" => {
             let curves = profile(&p["profile"]).ok_or_else(|| bad("profile"))?;
@@ -1221,8 +1226,18 @@ fn call_with_copy(
             let t = p["tolerance"].as_f64().ok_or_else(|| bad("tolerance"))?;
             let body = Arc::try_unwrap(s.body)
                 .map_err(|_| Stop::Fail("copy before stitch: the copy is shared".to_owned()))?;
+            // a file import's sewing, whose very long edges are held to their trims another way
+            let imported = match &p["imported"] {
+                Value::Null => false,
+                given => given.as_bool().ok_or_else(|| bad("imported"))?,
+            };
+            let sewn = if imported {
+                stitch_imported(body, t)
+            } else {
+                stitch(body, t)
+            };
             // whether the result closed into a solid is not traced: the body is the output
-            made(stitch(body, t).map(|(b, _closed)| b))
+            made(sewn.map(|(b, _closed)| b))
         }
         other => {
             return Err(Stop::Fail(format!(
@@ -4188,6 +4203,22 @@ fn a_stitch_sews_a_copy_at_the_traced_tolerance() {
     assert_eq!(out.body.counts().unwrap(), [2, 7, 6]);
     assert_eq!(input.body.counts().unwrap(), [2, 8, 8]);
     run_case(&entry, &e).unwrap();
+}
+
+/// A file import's sewing says so in its trace. It replays, and an `imported` that is neither true
+/// nor false is bad replay data.
+#[test]
+fn an_import_s_stitch_is_replayed_as_one() {
+    let (_, _, input) = two_squares();
+    let step = |imported: Value| serde_json::json!({"op": "stitch", "params": {"tolerance": 1e-5, "imported": imported}});
+    for imported in [true, false] {
+        let out = call(&step(imported.into()), &mut [input.clone()]);
+        assert_eq!(out.unwrap().unwrap().body.counts().unwrap(), [2, 7, 6]);
+    }
+    assert!(matches!(
+        call(&step("yes".into()), &mut [input]),
+        Err(Stop::Fail(why)) if why.contains("imported")
+    ));
 }
 
 /// A tolerance the operation refuses is its refusal; a call without one is bad replay data.

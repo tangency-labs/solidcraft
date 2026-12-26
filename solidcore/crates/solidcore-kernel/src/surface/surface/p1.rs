@@ -4018,6 +4018,12 @@ pub fn base_is_degenerate_curve(
 /// two crossings of the boundary of `trim_domain` (`FindUVCurveIvlInDomain`): the
 /// curve is split at its intersections with the four domain sides (2D lines).
 ///
+/// Not upstream (#36577): a curve that runs along a side, a hair outside it, passes the
+/// domain's corner just past the end of the next side, and no split is found there. The
+/// piece it is on then runs far out of the domain, and the edge was cut short at the last
+/// split before it. Such a piece is split again by the sides run on past the corners by the
+/// UV point tolerance ([`splits_past_corners`]).
+///
 /// # Errors
 ///
 /// Those of the intersections; `SM_ERR` when no piece contains `param_inside`.
@@ -4093,18 +4099,50 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
                 Ok(true)
             };
             let (mut first, mut last) = (lo, hi);
-            if inside(lo, hi)? {
-                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
-                    if !inside(before, first)? {
-                        break;
+            if !inside(lo, hi)? {
+                // the asked piece may itself run out past a corner: its part between the
+                // crossings there, where that lies inside
+                let cuts = splits_past_corners::<O>(k, uv_curve, lo, hi, trim_domain)?;
+                for c in cuts.windows(2) {
+                    let &[a, b] = c else { continue };
+                    if a <= param_inside && param_inside < b && inside(a, b)? {
+                        (first, last) = (a, b);
                     }
-                    first = before;
+                }
+            }
+            if inside(first, last)? {
+                for &before in segments.get(..at).unwrap_or_default().iter().rev() {
+                    if inside(before, first)? {
+                        first = before;
+                        continue;
+                    }
+                    if !leaves_side(k, uv_curve, first, true, trim_domain)? {
+                        let cuts =
+                            splits_past_corners::<O>(k, uv_curve, before, first, trim_domain)?;
+                        for &cut in cuts.iter().rev().skip(1) {
+                            if !inside(cut, first)? {
+                                break;
+                            }
+                            first = cut;
+                        }
+                    }
+                    break;
                 }
                 for &after in segments.get(at + 2..).unwrap_or_default() {
-                    if !inside(last, after)? {
-                        break;
+                    if inside(last, after)? {
+                        last = after;
+                        continue;
                     }
-                    last = after;
+                    if !leaves_side(k, uv_curve, last, false, trim_domain)? {
+                        let cuts = splits_past_corners::<O>(k, uv_curve, last, after, trim_domain)?;
+                        for &cut in cuts.iter().skip(1) {
+                            if !inside(last, cut)? {
+                                break;
+                            }
+                            last = cut;
+                        }
+                    }
+                    break;
                 }
             }
             let mut ivl = Extent1d::new();
@@ -4120,6 +4158,75 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
             param: param_inside,
         },
     ))
+}
+
+/// The least slope, against its own length, at which a UV curve leaves a domain's side for
+/// good ([`leaves_side`]): a trim's fitting noise along a side (1e-9 over 1e-2) is far below.
+const LEAVES_SIDE_SLOPE: f64 = 1.0e-3;
+
+/// Whether `uv_curve` at `t`, on a side of `domain`, heads out through it, in the direction of
+/// falling parameters where `back`; `false` where it runs along the side. Not upstream.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn leaves_side(
+    k: &Kernel,
+    uv_curve: &Curve,
+    t: f64,
+    back: bool,
+    domain: &Extent2d,
+) -> Result<bool> {
+    let at = uv_curve.evaluate(k, t, 1, !back, true)?;
+    let (Some(&q), Some(&d)) = (at.first(), at.get(1)) else {
+        return Ok(false);
+    };
+    let d = if back { -d } else { d };
+    let least = LEAVES_SIDE_SLOPE * d.length();
+    let near = EFF_ZERO_SQRT * (1.0 + q.max_dimension());
+    let (min, max) = (domain.min(), domain.max());
+    Ok((q.x - min.x <= near && -d.x > least)
+        || (max.x - q.x <= near && d.x > least)
+        || (q.y - min.y <= near && -d.y > least)
+        || (max.y - q.y <= near && d.y > least))
+}
+
+/// `a`, `b` and the parameters between them where `uv_curve` crosses the sides of `domain`,
+/// each side run on past its corners by the UV point tolerance, in order. Not upstream.
+///
+/// # Errors
+///
+/// Those of the intersections.
+fn splits_past_corners<O: SolutionObject>(
+    k: &Kernel,
+    uv_curve: &Curve,
+    a: f64,
+    b: f64,
+    domain: &Extent2d,
+) -> Result<Vec<f64>> {
+    let mut splits = vec![a, b];
+    let (min, max) = (domain.min(), domain.max());
+    let reach = |p: f64, q: f64| EFF_ZERO_SQRT * (1.0 + p.abs().max(q.abs()));
+    let (ru, rv) = (reach(min.x, max.x), reach(min.y, max.y));
+    let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+    let sides = [
+        (p(min.x, min.y - rv), p(min.x, max.y + rv)),
+        (p(min.x - ru, min.y), p(max.x + ru, min.y)),
+        (p(max.x, max.y + rv), p(max.x, min.y - rv)),
+        (p(max.x + ru, max.y), p(min.x - ru, max.y)),
+    ];
+    for (start, end) in sides {
+        intersect_curve_and_split::<O>(
+            k,
+            uv_curve,
+            &Extent1d::from_min_max(a, b),
+            &Line::from_points(start, end, 3),
+            &Extent1d::from_min_max(0.0, 1.0),
+            domain.scaled_zero(),
+            &mut splits,
+        )?;
+    }
+    Ok(splits)
 }
 
 /// The normal section of a surface evaluation in `direction`

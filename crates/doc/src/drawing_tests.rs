@@ -93,6 +93,7 @@ pub(crate) fn plate() -> Drawing {
             centre: false,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };

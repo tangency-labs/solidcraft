@@ -22,7 +22,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, ModelState};
@@ -80,6 +80,8 @@ pub(crate) struct Placed {
     at: Vec3,
     /// Where its leader ends on the model, when it has one.
     end: Option<Vec3>,
+    /// It controls a face, so a frame's leader ends there with a dot.
+    on_face: bool,
     /// Its reference is lost (or its plane is).
     pub(crate) lost: bool,
     /// The component its plane belongs to: the component's Annotations folder eye hides it.
@@ -138,7 +140,12 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let mut all = Vec::new();
     let mut planes = Vec::new();
     for plane in &doc.annotations.planes {
-        let found = doc.annotation_plane_frame(&vals, &state, plane).ok();
+        // A face's plane is kept as found on the model; a plane on a construction plane or a view
+        // is in its component's frame.
+        let found = doc.annotation_plane_frame(&vals, &state, plane).ok().map(|f| match plane.on {
+            PlaneSource::Face { .. } => f,
+            PlaneSource::Plane { .. } => placed_frame(app, plane.component, f),
+        });
         if let Some(frame) = &found {
             LAST_PLANE.with(|c| c.borrow_mut().insert((app.session.uid, plane.id), *frame));
         }
@@ -170,7 +177,8 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             let shown = !plane.hidden && frame.is_some();
             let at = to_world(Vec2::new(at[0], at[1]));
             let plane = frame.unwrap_or(cad_values::Plane::XY);
-            all.push(Placed { id, kind, layout, at, end, lost, component: plane_component, shown, plane });
+            let on_face = matches!(controls, ModelControls::Face { .. });
+            all.push(Placed { id, kind, layout, at, end, on_face, lost, component: plane_component, shown, plane });
         };
         for datum in &plane.datums {
             let identifier = gdt::DatumIdentifier { standard, letters: datum.letters.clone() };
@@ -185,6 +193,17 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
     worked
+}
+
+/// Plane `f` of an annotation plane of `component` on a construction plane or a view, which is in
+/// that component's own frame (its dimensions are projected there, as a sketch of the component's
+/// is), placed where the component stands in the design (#33815): the frame the projection reads
+/// ([`crate::dialogs::feature_frame`]), as [`crate::canvas::profile_plane`] places a sketch.
+pub(crate) fn placed_frame(app: &SolveApp, component: u64, f: cad_values::Plane) -> cad_values::Plane {
+    if component == 0 {
+        return f;
+    }
+    solidcraft_engine::doc::map_plane(&crate::dialogs::feature_frame(&app.session, component), &f).unwrap_or(f)
 }
 
 /// Every shown annotation, worked out again only when the design or the model changed.
@@ -231,7 +250,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
         DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(pad(scale)).intersect(tile))));
         crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
-        paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.kind, &p.layout, ink, fade, scale);
+        paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.on_face, p.kind, &p.layout, ink, fade, scale);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
             let c = rect.right_top() + vec2(8.0, -2.0) * grow;
@@ -251,6 +270,7 @@ pub(crate) fn paint_box(
     painter: &egui::Painter,
     rect: Rect,
     end: Option<Pos2>,
+    on_face: bool,
     kind: Kind,
     layout: &gdt::Layout,
     ink: egui::Color32,
@@ -258,7 +278,7 @@ pub(crate) fn paint_box(
     scale: f32,
 ) {
     if let Some(end) = end {
-        leader(painter, rect, end, kind, ink, scale / BASE_PIXELS_PER_MM);
+        leader(painter, rect, end, kind, on_face, ink, scale / BASE_PIXELS_PER_MM);
     }
     painter.rect_filled(rect.expand(pad(scale)), 2.0, Tokens::get().panel.gamma_multiply(fade));
     crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink);
@@ -302,6 +322,11 @@ pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<Vec3> {
     worked(app).all.iter().find(|p| p.id == id).and_then(|p| p.end)
 }
 
+/// Whether placed frame or datum `id` controls a face.
+pub(crate) fn on_face_of(app: &SolveApp, id: u64) -> bool {
+    worked(app).all.iter().any(|p| p.id == id && p.on_face)
+}
+
 /// The frame or datum whose box was drawn last under `at` (screen), the top one where boxes
 /// overlap: what a right-click there is about.
 pub(crate) fn drawn_at(at: Pos2) -> Option<u64> {
@@ -342,9 +367,9 @@ const FADE_GONE_DEG: f64 = 10.0;
 /// From this angle off edge-on, they show fully.
 const FADE_FULL_DEG: f64 = 25.0;
 
-/// A leader from the box's nearest side to `end`, finished as the standards finish one: a frame's
-/// arrowhead, a datum's filled triangle. `grow`: how many times its smallest size the box is drawn.
-fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, ink: egui::Color32, grow: f32) {
+/// A leader from the box's nearest side to `end`, finished as the standards finish one
+/// ([`leader_tip`]). `grow`: how many times its smallest size the box is drawn.
+fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, on_face: bool, ink: egui::Color32, grow: f32) {
     if rect.expand(4.0 * grow).contains(end) {
         return;
     }
@@ -366,14 +391,23 @@ fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, ink: egui:
     if len < 1.0 {
         return;
     }
-    let dir = along / len;
+    painter.add(leader_tip(end, along / len, kind, on_face, ink, grow));
+}
+
+/// What finishes a leader arriving at `end` along `dir`: a datum's filled triangle standing on
+/// its base there, as on a drawing sheet; a frame's dot on a face, or its arrowhead on anything
+/// else (RFC 0025, §5.3).
+fn leader_tip(end: Pos2, dir: egui::Vec2, kind: Kind, on_face: bool, ink: egui::Color32, grow: f32) -> egui::Shape {
     let side = vec2(-dir.y, dir.x);
-    let (length, half) = match kind {
-        Kind::Frame => (10.0 * grow, 3.0 * grow),
-        Kind::Datum => (7.0 * grow, 6.0 * grow),
+    let points = match kind {
+        Kind::Datum => vec![end - dir * (7.0 * grow), end + side * (6.0 * grow), end - side * (6.0 * grow)],
+        Kind::Frame if on_face => return egui::Shape::circle_filled(end, 2.5 * grow, ink),
+        Kind::Frame => {
+            let base = end - dir * (10.0 * grow);
+            vec![end, base + side * (3.0 * grow), base - side * (3.0 * grow)]
+        }
     };
-    let base = end - dir * length;
-    painter.add(egui::Shape::convex_polygon(vec![end, base + side * half, base - side * half], ink, Stroke::NONE));
+    egui::Shape::convex_polygon(points, ink, Stroke::NONE)
 }
 
 /// The Browser key of component `component`'s Annotations folder.
@@ -799,5 +833,22 @@ pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, dr
         // the colour a failing dimension has.
         let (sketch, lost) = view.now.as_ref().map_or((&p.sketch, &[][..]), |n| (&n.sketch, &n.lost[..]));
         crate::browser::sketch_dims(app, painter, proj, view.id, sketch, plane, lost, true, drawn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_datum_stands_on_its_base_and_a_frame_dots_a_face() {
+        let (end, down) = (egui::pos2(50.0, 50.0), egui::vec2(0.0, 1.0));
+        let points = |kind, on_face| match super::leader_tip(end, down, kind, on_face, egui::Color32::WHITE, 1.0) {
+            egui::Shape::Path(path) => path.points,
+            egui::Shape::Circle(dot) => vec![dot.center],
+            other => panic!("{other:?}"),
+        };
+        let datum = points(super::Kind::Datum, true);
+        assert_eq!(datum, [egui::pos2(50.0, 43.0), egui::pos2(44.0, 50.0), egui::pos2(56.0, 50.0)]);
+        assert_eq!(points(super::Kind::Frame, true), [end]);
+        assert_eq!(points(super::Kind::Frame, false)[0], end);
     }
 }

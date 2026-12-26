@@ -3816,6 +3816,8 @@ fn render_only_revisions_preserve_model_source_bindings() {
     setups::persist_editor(&mut h.app, &before).unwrap();
     assert_ne!(h.app.session.design_token(), token, "saved Render settings are a committed edit");
     assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "history tracking does not change derived geometry");
+    h.app.run("appearance.identification_color", json!({"body":"Target","color":"#ff0000"})).unwrap();
+    assert!(setups::same_model_source(&h.app, &Arc::downgrade(&source)), "identification colours leave the rendered finish unchanged");
     h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
     assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&source)), "material changes still invalidate the source");
 }
@@ -12353,6 +12355,11 @@ fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         assert!(h.app.render_workspace.view.job.is_none());
+        // A section's cut face is no surface of the gray canvas either.
+        h.app.run("inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}})).unwrap();
+        h.frames(2);
+        let proj = crate::viewport::projection(&h.app, outer);
+        assert_eq!(crate::prefs::model_point_under(&h.app, &proj, from), None, "{preset}: no cut face beyond the image");
     }
 }
 

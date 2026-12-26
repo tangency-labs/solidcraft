@@ -1,1 +1,0 @@
-blend: the fillet run-out fill moves faces with Offset Face, whose join after its rounds come off now takes the cone over its B-spline extension, so a fill that was refused there can build (tangency-labs/solidcore#3752)
