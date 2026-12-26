@@ -3852,6 +3852,45 @@ fn record_of(read: &Value) -> Value {
     record
 }
 
+#[test]
+fn dimension_finish_waits_for_a_preview_then_places_it_once() {
+    use crate::drawing_workspace::{dimension, finish_tool, placing_dimension};
+    let (mut h, _) = holed_plate_dimensioning();
+    let count = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before = (count(&h), h.app.session.undo.len());
+    click_paper(&mut h, 125.0, 175.0);
+    // Changing the option invalidates the preview until the pointer returns to the sheet.
+    assert!(dimension::set_overall(&mut h.app, true));
+    h.app.status = None;
+    assert!(!finish_tool(&mut h.app));
+    assert!(placing_dimension(&h.app) && dimension::has_picks(&h.app));
+    assert_eq!(status(&h), Some(tr!("ui.drawing_dimension_tool.place")));
+    assert_eq!((count(&h), h.app.session.undo.len()), before);
+
+    h.step(&json!({"move": on_screen(140.0, 160.0)})).unwrap();
+    h.frames(2);
+    finish_leaves(&mut h, placing_dimension);
+    assert_eq!((count(&h), h.app.session.undo.len()), (before.0 + 1, before.1 + 1));
+}
+
+#[test]
+fn dimension_finish_keeps_both_picks_and_reports_a_refused_preview() {
+    use crate::drawing_workspace::{dimension, placing_dimension};
+    let mut h = rod_dimensioning();
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
+    h.step(&json!({"move": on_screen(140.0, 190.0)})).unwrap();
+    h.frames(2);
+    let why = dimension::refusal(&h.app).unwrap().to_owned();
+    h.app.status = None;
+    crate::test_support::click(&mut h, "dialog:cancel"); // The placing card's Finish.
+    assert!(placing_dimension(&h.app) && in_a_card(&h));
+    assert_eq!(dimension::picked_shapes(&h.app).len(), 2);
+    assert_eq!(status(&h), Some(why.as_str()));
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before);
+}
+
 /// Enter places the dimension the picks make where its preview is, as a click there does (#22661):
 /// the plate's bottom edge, then Enter with the pointer above the view, off every edge. It is the
 /// same dimension a click at that place adds, the picks are gone and the tool is still in hand.

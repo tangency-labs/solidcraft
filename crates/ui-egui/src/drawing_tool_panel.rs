@@ -43,6 +43,34 @@ pub(crate) fn placing(
     show(app, ctx, Card { key, command, title, actions }, body)
 }
 
+/// The optional rows follow the geometry of the picks in the current draft.
+pub(crate) fn dimension_fields(
+    body: &mut DesktopToolBody<'_>,
+    (key, hint): (&'static str, &str),
+    hidden: &mut bool,
+    overall: Option<&mut bool>,
+    slots: Option<&mut bool>,
+    round_end: Option<&mut usize>,
+) {
+    let labels = [
+        tr!("ui.drawing_dimension_tool.round_end.centre"),
+        tr!("ui.drawing_dimension_tool.round_end.near"),
+        tr!("ui.drawing_dimension_tool.round_end.far"),
+    ];
+    let id = "drawing:dimension:prefer_hidden";
+    let mut fields = vec![Field::hint(key, hint), Field::toggle(id, tr!("ui.drawing_dimension_tool.prefer_hidden"), hidden).target(id)];
+    if let Some(value) = overall {
+        fields.push(Field::toggle("drawing:dimension:overall", tr!("ui.drawing_dimension_tool.overall"), value));
+    }
+    if let Some(value) = slots {
+        fields.push(Field::toggle("drawing:dimension:slot_centre", tr!("ui.drawing_dimension_tool.slot_centre"), value));
+    }
+    if let Some(value) = round_end {
+        fields.push(Field::choice("drawing:dimension:round-end", tr!("ui.drawing_dimension_tool.round_end"), value, &labels));
+    }
+    body.fields(fields);
+}
+
 /// A placing tool's card that says only what the next click does (`step`, a message id), then
 /// Finish: Center Mark's and Insert Image's.
 pub(crate) fn hint(

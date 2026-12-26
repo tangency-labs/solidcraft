@@ -602,6 +602,20 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
 /// hand for the next one ([`centre_line::finish_set`]). Only Cancel (Escape, the card's close
 /// button) drops picks. Whether a panel closed.
 pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
+    if placing_dimension(app) && dimension::has_picks(app) {
+        if let Some(reason) = dimension::refusal(app) {
+            app.set_status(reason.to_owned(), true);
+            return false;
+        }
+        if !dimension::place_preview(app) {
+            app.set_status(tr!("ui.drawing_dimension_tool.place"), true);
+            return false;
+        }
+        // Enter also consumes a refused placement, leaving its picks and error in place.
+        if dimension::has_picks(app) {
+            return false;
+        }
+    }
     if placing_centre_line(app) && centre_line::finish_set(app) {
         return false;
     }
@@ -1630,6 +1644,7 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
 pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
     match app.drawing_workspace.options.filter(|_| active(app)) {
         Some(Tool::Detail(view)) => detail::card(app, ctx, view),
+        Some(Tool::Dimension(None)) => dimension::card(app, ctx),
         Some(Tool::CentreMark) => centre_mark::card(app, ctx),
         Some(Tool::CentreLine) => centre_line::card(app, ctx),
         Some(Tool::Image) => insert_image::card(app, ctx),
@@ -1915,8 +1930,6 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         if export::panel(app, ui) {
             close_panel(app);
         }
-    } else if placing_dimension(app) {
-        dimension::panel(app, ui);
     } else if let Some(Tool::Dimension(Some(placed))) = app.drawing_workspace.options {
         if panels::dimension_editor(app, ui, placed) {
             close_panel(app);
@@ -4214,6 +4227,29 @@ mod tests {
         h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
         h.frames(4);
         id
+    }
+
+    #[test]
+    fn dimension_card_finishes_without_changing_the_selected_dimension() {
+        let mut h = Harness::new();
+        let object = toleranced_dimension_open(&mut h, "mm", serde_json::json!({"plus": 0.1, "minus": 0.2}));
+        assert!(docked(&h.app));
+        let drawing = h.app.session.open_drawing.unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Drawing { drawing, object }];
+        let doc = h.app.session.doc.clone();
+        assert!(start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        assert!(!docked(&h.app));
+        crate::test_support::click(&mut h, "drawing:dimension:prefer_hidden");
+        assert!(h.app.drawing_workspace.prefer_hidden_dimension);
+        let card = crate::scenario::rect_of("dialog:card").unwrap();
+        let finish = crate::scenario::handle_at("dialog:cancel").unwrap();
+        assert!(card.contains(finish) && finish.x > card.center().x);
+        crate::test_support::click(&mut h, "dialog:cancel");
+        assert!(!placing_dimension(&h.app));
+        assert!(!h.app.drawing_workspace.prefer_hidden_dimension);
+        assert_eq!(selected_objects(&h.app), [object]);
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
     }
 
     /// Picking Basic on a dimension that has a tolerance clears the tolerance with it, in one undo
