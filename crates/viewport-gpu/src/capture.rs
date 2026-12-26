@@ -1332,6 +1332,68 @@ mod tests {
         }
     }
 
+    /// A flat face lit by the studio and seen square on, from the top or from below, shows a smooth
+    /// gradient: on circles round the middle of the view, where its reflection points at a pole of
+    /// the studio's maps, the light evens out as they shrink. It used to differ as much right beside
+    /// the middle as far from it, a point with rays (#40301). The finishes read every specular mip.
+    #[test]
+    fn a_flat_face_seen_square_on_has_no_rays_in_the_middle_of_the_view() {
+        let Ok(capturer) = Capturer::headless_single_sample(crate::test_env::policy()) else {
+            assert!(crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter"));
+            return;
+        };
+        let size = [800u32, 600u32];
+        // The largest difference of a channel on the circle of `radius` pixels round the middle.
+        let ring = |rgba: &[u8], radius: f64| {
+            let pixels = (0..720).map(|i| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::PI / 360.0).sin_cos();
+                let (x, y) = ((399.5 + radius * cos).round() as usize, (299.5 + radius * sin).round() as usize);
+                let at = 4 * (y * size[0] as usize + x);
+                [rgba[at], rgba[at + 1], rgba[at + 2]]
+            });
+            let (mut lo, mut hi) = ([u8::MAX; 3], [0u8; 3]);
+            for p in pixels {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+            (0..3).map(|c| hi[c] - lo[c]).max().unwrap_or(0)
+        };
+        // Half metal takes no brushing; roughness 0.1 to 0.9 reads halfway between each two mips.
+        let finish = |roughness| OpaqueSurface::new(Vec3::new(0.35, 0.37, 0.4), 0.5, roughness, 1.5).unwrap();
+        let finishes = std::iter::once(None).chain([0.1, 0.3, 0.5, 0.7, 0.9].map(|r| Some(finish(r))));
+        let Ok(mut state) = capturer.state.lock() else { panic!("capturer state") };
+        let mut key = 0;
+        for finish in finishes {
+            for side in [1.0, -1.0] {
+                let corner = |x: f64, y: f64| Vec3::new(100.0 * x, 100.0 * y * side, 0.0);
+                let face = Mesh {
+                    positions: vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)],
+                    normals: vec![Vec3::new(0.0, 0.0, side); 4],
+                    triangles: vec![[0, 1, 2], [0, 2, 3]],
+                    tri_face: vec![0, 0],
+                    ..Default::default()
+                };
+                let scene =
+                    Scene { meshes: vec![SceneMesh { finish, ..SceneMesh::solid(Arc::new(face), Rgb(160, 165, 172)) }], ..Default::default() };
+                for fov in [0.0, 0.6] {
+                    let cam = Camera { yaw: 0.0, pitch: side * std::f64::consts::FRAC_PI_2, distance: 80.0, fov, ..Camera::default() };
+                    key += 1;
+                    let mut f = frame(&scene, &cam, size, key, None);
+                    f.sky[3] = 2.0;
+                    let rgba = capturer.picture(&mut state, &f, BACKGROUND, None, false, size).unwrap().0;
+                    let rings = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0].map(|r| (r, ring(&rgba, r)));
+                    let far = f64::from(rings[6].1);
+                    for (r, got) in rings {
+                        // In step with the radius, and one level of rounding.
+                        assert!(f64::from(got) <= 1.5 * far * r / 64.0 + 1.0, "{finish:?} from side {side}, fov {fov}, {r} px: {got}, 64 px: {far}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A closed capturer has dropped its device and everything it drew with, and a picture asked
     /// of it afterwards fails and says so. A host closes the shared capturer before it exits
     /// ([`close_shared_before_exit`]).

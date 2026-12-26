@@ -1120,6 +1120,26 @@ fn studio_uv(d: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(0.5 + atan2(d.x, -d.z) / 6.283185307179586, acos(clamp(d.y, -1.0, 1.0)) / 3.141592653589793);
 }
 
+/// The light a studio map holds along `d`. Its first and last rows lie half a texel from the poles,
+/// and nearer than that the sampler holds them, so the light would depend on the longitude alone and
+/// fan out from the pole (#40301). There it goes on across the pole, into the same row at the
+/// opposite longitude: half of each at the pole, none of it from half a texel on. The classic look
+/// keeps its light as it was.
+fn studio_light(map: texture_2d<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
+    let at = studio_uv(d);
+    // The two mips the sampler mixes have texels of their own size, so each has a blend of its own:
+    // how far the nearer pole is in half texels of each, and what each takes from across it.
+    let mip = floor(lod);
+    let share = vec2<f32>(1.0 - (lod - mip), lod - mip);
+    let off = min(at.y, 1.0 - at.y) * 2.0 * f32(textureDimensions(map).y) * exp2(-mip) * vec2<f32>(1.0, 0.5);
+    let far = share * 0.5 * max(1.0 - off, vec2<f32>(0.0));
+    let across = far.x + far.y;
+    if (across <= 0.0 || classic()) { return textureSampleLevel(map, studio_s, at, lod).rgb; }
+    let here = textureSampleLevel(map, studio_s, at, mip + (share.y - far.y) / (1.0 - across)).rgb;
+    let opposite = textureSampleLevel(map, studio_s, at + vec2<f32>(0.5, 0.0), mip + far.y / across).rgb;
+    return mix(here, opposite, across);
+}
+
 /// Khronos PBR Neutral tone mapping (KhronosGroup/ToneMapping, PBR_Neutral): base colours come
 /// out as assigned under unit white light, highlights roll off toward white.
 fn pbr_neutral(light: vec3<f32>) -> vec3<f32> {
@@ -1345,9 +1365,9 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let lod = roughness * (STUDIO_MIPS - 1.0);
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
-    let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
+    let specular = studio_light(studio_specular, rl, lod) * specular_ao;
     let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
-    let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
+    let diffuse = studio_light(studio_diffuse, nl, 0.0) * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
     let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr || old))));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);

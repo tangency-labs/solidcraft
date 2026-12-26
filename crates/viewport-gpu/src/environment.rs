@@ -57,16 +57,48 @@ impl Equirect {
         Equirect { width, rgb }
     }
 
-    /// Bilinear radiance along the unit direction `d`.
+    /// The texel at column `x` (counted round the map) of row `y`, where the row past a pole (-1 or
+    /// `height`) is the one beside it at the opposite longitude.
+    fn across(&self, x: i64, y: i64) -> [f32; 3] {
+        let (w, h) = (self.width as i64, self.height() as i64);
+        let (x, y) = if y < 0 {
+            (x + w / 2, -1 - y)
+        } else if y >= h {
+            (x + w / 2, 2 * h - 1 - y)
+        } else {
+            (x, y)
+        };
+        self.at(x.rem_euclid(w.max(1)) as usize, y.max(0) as usize)
+    }
+
+    /// Make the rows beside the poles agree on the light at the pole. A pole is one direction, and
+    /// what is read there is the mean of two opposite texels ([`Equirect::sample`], the shader's
+    /// `studio_light`): each pair is shifted to the mean of its row, which keeps the slope across the
+    /// pole. Without it the pairs differ by up to 5 % of the light, a faint fan of its own (#40301).
+    fn level_poles(&mut self) {
+        let (w, h) = (self.width, self.height());
+        for y in [0, h.saturating_sub(1)] {
+            let Some(row) = self.rgb.get_mut(y * w..(y + 1) * w) else { continue };
+            let mean: [f32; 3] = std::array::from_fn(|c| row.iter().map(|t| t[c]).sum::<f32>() / w as f32);
+            let (near, far) = row.split_at_mut(w / 2);
+            for (a, b) in near.iter_mut().zip(far) {
+                for c in 0..3 {
+                    let shift = mean[c] - (a[c] + b[c]) / 2.0;
+                    a[c] += shift;
+                    b[c] += shift;
+                }
+            }
+        }
+    }
+
+    /// Bilinear radiance along the unit direction `d`, across the poles as the shader's `studio_light`.
     fn sample(&self, d: [f32; 3]) -> [f32; 3] {
         let (u, v) = uv(d);
-        let (w, h) = (self.width as f32, self.height() as f32);
-        let (fx, fy) = (u * w - 0.5, (v * h - 0.5).clamp(0.0, h - 1.0));
+        let (fx, fy) = (u * self.width as f32 - 0.5, v * self.height() as f32 - 0.5);
         let (x0, y0) = (fx.floor(), fy.floor());
         let (tx, ty) = (fx - x0, fy - y0);
-        let x0 = (x0 as i64).rem_euclid(self.width as i64) as usize;
-        let y0 = y0 as usize;
-        let (a, b, c, e) = (self.at(x0, y0), self.at(x0 + 1, y0), self.at(x0, y0 + 1), self.at(x0 + 1, y0 + 1));
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let (a, b, c, e) = (self.across(x0, y0), self.across(x0 + 1, y0), self.across(x0, y0 + 1), self.across(x0 + 1, y0 + 1));
         std::array::from_fn(|i| (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + e[i] * tx) * ty)
     }
 }
@@ -342,6 +374,16 @@ pub(crate) fn prefilter(studio: Equirect) -> (Vec<Equirect>, Equirect) {
     (levels, diffuse)
 }
 
+/// The maps the shader reads in `light`: [`prefilter`]'s, their poles levelled
+/// ([`Equirect::level_poles`]) except in the classic look, which keeps its light as it was.
+fn maps(light: Light) -> (Vec<Equirect>, Equirect) {
+    let (mut levels, mut diffuse) = prefilter(studio(light));
+    if light != Light::Classic {
+        levels.iter_mut().chain([&mut diffuse]).for_each(Equirect::level_poles);
+    }
+    (levels, diffuse)
+}
+
 /// The split-sum environment BRDF at (`nv`, perceptual `roughness`): the scale A and bias B on
 /// F0 (Khronos glTF-IBL-Sampler `LUT`, GGX with height-correlated Smith visibility), `samples`
 /// Hammersley GGX half vectors.
@@ -407,7 +449,7 @@ pub(crate) struct Tables {
 /// release), so the renderer builds them beside its pipelines ([`Environment::set`]).
 pub(crate) fn tables() -> Tables {
     let light = if CLASSIC_FIRST.load(std::sync::atomic::Ordering::Relaxed) { Light::Classic } else { Light::Studio };
-    let (levels, diffuse) = prefilter(studio(light));
+    let (levels, diffuse) = maps(light);
     Tables { light, levels, diffuse, dfg: dfg() }
 }
 
@@ -490,11 +532,11 @@ impl Environment {
         if before == light as u8 {
             return;
         }
-        let (maps, table) = match self.ready.lock().ok().and_then(|mut r| r.take()) {
+        let (built, table) = match self.ready.lock().ok().and_then(|mut r| r.take()) {
             Some(t) => ((light == t.light).then_some((t.levels, t.diffuse)), Some(t.dfg)),
             None => (None, None),
         };
-        let (levels, diffuse) = maps.unwrap_or_else(|| prefilter(studio(light)));
+        let (levels, diffuse) = built.unwrap_or_else(|| maps(light));
         let write = |t: &wgpu::Texture, mip: u32, width: usize, height: usize, rgb: &[[f32; 3]]| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -606,6 +648,86 @@ mod tests {
     fn half_floats_round_trip_typical_radiance() {
         for (f, bits) in [(0.0f32, 0u16), (1.0, 0x3c00), (0.5, 0x3800), (2.0, 0x4000), (1e9, 0x7bff)] {
             assert_eq!(half(f), bits, "{f}");
+        }
+    }
+
+    /// Every map of the studio as the shader reads it: the specular mips, then the irradiance.
+    fn every_map(light: Light) -> Vec<Equirect> {
+        let (mut levels, diffuse) = maps(light);
+        levels.push(diffuse);
+        levels
+    }
+
+    /// The direction `theta` from the pole `up` (1 or -1) at the longitude `phi`.
+    fn beside_pole(up: f32, theta: f32, phi: f32) -> [f32; 3] {
+        [theta.sin() * phi.sin(), up * theta.cos(), -theta.sin() * phi.cos()]
+    }
+
+    /// The largest difference among `texels`, over their channels.
+    fn spread(texels: impl IntoIterator<Item = [f32; 3]>) -> f32 {
+        let ends = texels
+            .into_iter()
+            .fold([[f32::MAX; 3], [f32::MIN; 3]], |[lo, hi], t| [std::array::from_fn(|c| lo[c].min(t[c])), std::array::from_fn(|c| hi[c].max(t[c]))]);
+        (0..3).map(|c| ends[1][c] - ends[0][c]).fold(0.0, f32::max)
+    }
+
+    /// The light meets at the poles from every longitude (#40301: held at the first row, it fanned
+    /// out from the middle of the view on a flat face seen from the top). A tenth of the way from
+    /// the pole to the first row's centres it differs by a tenth of what that row does, on every map.
+    #[test]
+    fn the_light_meets_at_the_poles_from_every_longitude() {
+        for (k, map) in every_map(Light::Studio).iter().enumerate() {
+            let (w, h) = (map.width, map.height());
+            let half_texel = PI / (2 * h) as f32;
+            for (up, y) in [(1.0, 0), (-1.0, h - 1)] {
+                let row = spread((0..w).map(|x| map.at(x, y)));
+                let ring = |theta: f32| spread((0..2 * w).map(|i| map.sample(beside_pole(up, theta, i as f32 * PI / w as f32))));
+                for part in [0.1, 0.5] {
+                    let got = ring(part * half_texel);
+                    assert!(got <= 1.05 * part * row + 1e-4, "map {k}, pole {up}, {part} of the way: {got}, the row {row}");
+                }
+            }
+        }
+    }
+
+    /// Where the blend across the pole ends, half a texel from it, the light is the row's own and
+    /// goes on without a step, on every map.
+    #[test]
+    fn the_light_has_no_step_where_the_blend_across_a_pole_ends() {
+        for (k, map) in every_map(Light::Studio).iter().enumerate() {
+            let (w, h) = (map.width, map.height());
+            let half_texel = PI / (2 * h) as f32;
+            for (up, rows) in [(1.0, [0, 1]), (-1.0, [h - 1, h - 2])] {
+                let near = spread(rows.into_iter().flat_map(|y| (0..w).map(move |x| map.at(x, y))));
+                for x in 0..w {
+                    let phi = ((x as f32 + 0.5) / w as f32 - 0.5) * 2.0 * PI;
+                    let at = |part: f32| map.sample(beside_pole(up, part * half_texel, phi));
+                    let (inside, edge, outside) = (at(0.99), at(1.0), at(1.01));
+                    assert!(spread([inside, edge, outside]) <= 0.02 * near + 1e-4, "map {k}, pole {up}, column {x}: {inside:?} {edge:?} {outside:?}");
+                    assert!(spread([edge, map.at(x, rows[0])]) <= 2e-3 * near + 1e-4, "map {k}, pole {up}, column {x}: {edge:?}");
+                }
+            }
+        }
+    }
+
+    /// Levelling the poles moves the rows beside them by a few hundredths of the light and no other
+    /// texel, and the classic look keeps its maps as they were.
+    #[test]
+    fn levelling_the_poles_leaves_the_rest_of_the_light_alone() {
+        let plain = |light| {
+            let (mut levels, diffuse) = prefilter(studio(light));
+            levels.push(diffuse);
+            levels
+        };
+        for (k, (map, was)) in every_map(Light::Studio).iter().zip(plain(Light::Studio)).enumerate() {
+            for (i, (a, b)) in map.rgb.iter().zip(&was.rgb).enumerate() {
+                let moved = spread([*a, *b]);
+                let y = i / map.width;
+                assert!(if y == 0 || y == map.height() - 1 { moved < 0.03 } else { moved == 0.0 }, "map {k}, texel {i}: {b:?} to {a:?}");
+            }
+        }
+        for (map, was) in every_map(Light::Classic).iter().zip(plain(Light::Classic)) {
+            assert_eq!(map.rgb, was.rgb);
         }
     }
 
