@@ -26,7 +26,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gizmo::{self, Change, Drag};
-use crate::selection::{AXIS_PICKS, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
+use crate::selection::{BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
 
 pub const TYPES: [&str; 5] = ["Free Move", "Translate", "Rotate", "Point to Point", "Point to Position"];
 pub const FREE: usize = 0;
@@ -61,7 +61,7 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
     match mode {
         FREE => v.push(SelInput::new("Pivot", POINTS, false)),
         ROTATE => {
-            v.push(SelInput::new("Axis", AXIS_PICKS, false));
+            v.push(SelInput::axis("Axis"));
             // Optional: the axis then runs through this point, as the axis of a circle runs
             // through its centre. Without it the axis stays where it was picked.
             v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false));
@@ -363,6 +363,9 @@ fn chain(d: &Dialog) -> Option<Mat> {
 /// current type's as far as it is made), while a Move dialog moves any: the picker finds them,
 /// and their highlights and centres show, where the preview draws them, also mid-drag.
 pub(crate) fn chained(app: &SolveApp) -> Option<(Vec<String>, Mat)> {
+    if let Some(d) = app.dialog.as_ref().filter(|d| d.align_matches.is_some()) {
+        return crate::dialogs_align::cumulative::shown(app, d);
+    }
     let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }))?;
     let m = match (made(app, d), chain(d)) {
         (Some(s), Some(c)) => mat_mul(&s, &c),
@@ -398,10 +401,19 @@ fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
 /// Where a point a pick keeps on moved body `body` (see [`from_shown`]) shows: moved on by the
 /// current type's own move.
 pub(crate) fn shown_point(app: &SolveApp, body: &str, p: Vec3) -> Vec3 {
-    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }) && bodies_of(app, d).iter().any(|n| n == body)) else {
-        return p;
-    };
-    made(app, d).map_or(p, |m| apply_point(&m, p))
+    current_move(app, body).map_or(p, |m| apply_point(&m, p))
+}
+
+fn current_move(app: &SolveApp, body: &str) -> Option<Mat> {
+    let d = app.dialog.as_ref()?;
+    if d.align_matches.is_some() {
+        let (moved, pose) = crate::dialogs_align::cumulative::shown(app, d)?;
+        return moved.iter().any(|n| n == body).then_some(pose);
+    }
+    if !matches!(d.kind, Kind::Move { .. }) || !bodies_of(app, d).iter().any(|n| n == body) {
+        return None;
+    }
+    made(app, d)
 }
 
 /// A pick on a moved body is made where the move so far shows it; the current type measures
@@ -409,8 +421,8 @@ pub(crate) fn shown_point(app: &SolveApp, body: &str, p: Vec3) -> Vec3 {
 /// own move. Kept there, a pivot or From point picked mid-move doesn't move with the move it
 /// sets.
 pub(crate) fn from_shown(app: &SolveApp, sel: Sel) -> Sel {
-    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }) && on_moved(&bodies_of(app, d), &sel)) else { return sel };
-    let Some(back) = made(app, d).and_then(|m| mat_inverse(&m)) else { return sel };
+    let (Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Vertex { body, .. }) = &sel else { return sel };
+    let Some(back) = current_move(app, body).and_then(|m| mat_inverse(&m)) else { return sel };
     match sel {
         Sel::Edge { body, index, point } => Sel::Edge { body, index, point: apply_point(&back, point) },
         Sel::Face { body, index, point } => Sel::Face { body, index, point: apply_point(&back, point) },
@@ -1301,7 +1313,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &Mov
 /// Where a point pick is: a round edge stands for its centre, where the model is before this
 /// move, in the world (a body of a placed component where its occurrence puts it, as it was
 /// picked); any other pick is where it was picked.
-fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
+pub(crate) fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
     let s = s?;
     match s {
         Sel::Edge { body, index, point } => {
@@ -2152,7 +2164,7 @@ fn modelled_axis(app: &SolveApp, s: &Sel) -> Option<(Vec3, Vec3)> {
 /// The axis an edited Rotate keeps while no other is picked (#17560): its direction and its
 /// pivot as stored, the pivot's expressions included.
 fn kept_axis<'a>(inputs: &[SelInput], extra: &'a serde_json::Map<String, Value>) -> Option<(&'a Value, &'a Value)> {
-    if !crate::selection::items(inputs, 1).is_empty() || inputs.get(1).is_none_or(|i| i.accept != AXIS_PICKS) {
+    if !crate::selection::items(inputs, 1).is_empty() || inputs.get(1).is_none_or(|i| !i.is_axis()) {
         return None;
     }
     Some((extra.get("axis")?, extra.get("origin")?))

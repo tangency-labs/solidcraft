@@ -1,1 +1,0 @@
-offset: Shell keeps the walls round a closed hollow that touches another cut at a point or along an edge, where the part came out without them (#38713)
