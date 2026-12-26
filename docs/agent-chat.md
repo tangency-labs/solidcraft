@@ -410,9 +410,9 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
 - **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1` first, then A to Z:
-  AI/ML API `https://api.aimlapi.com/v1`, Atlara `https://api.atlara.ai/v1`, Atlas Cloud
-  `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`, Cheaper Inference
-  `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
+  AI/ML API `https://api.aimlapi.com/v1`, AIGROW `https://aigrow.gg/v1`, Atlara
+  `https://api.atlara.ai/v1`, Atlas Cloud `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`,
+  Cheaper Inference `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
   `https://generativelanguage.googleapis.com/v1beta/openai`, Hopscotch `https://api.hopscotchlabs.ai/v1`,
   LLMTR `https://llmtr.com/v1`, LM Studio `http://localhost:1234/v1`, Mammouth AI
   `https://api.mammouth.ai/v1`, Mistral AI `https://api.mistral.ai/v1`, Morse
@@ -619,7 +619,7 @@ plane vectors"). Every chat starts with it, after SolidCraft's own note about wh
 is, by the same route that note takes: the system prompt of an endpoint's requests, or the
 session an ACP agent opens. An agent that reads neither doesn't get it. A change applies from
 the next chat (**Connect** or **New chat**), not to the one running. Blank text adds nothing;
-at most 8000 characters are kept.
+at most 24000 characters are kept.
 
 They are for this chat only: an MCP client you run yourself keeps its own instruction files,
 and one text applies to every design.
