@@ -2111,6 +2111,48 @@ mod tests {
         assert!((area(&s, "Sheet") - 700.0).abs() < 1e-6, "the original: {}", area(&s, "Sheet"));
     }
 
+    /// An extension up to a vertex of a body the paste leaves behind keeps that vertex's name,
+    /// also where the paste copies a feature the name holds (#36282's review). The box 27 to 35
+    /// is cut by the kept tool from x = 31 on, so its corner (31, -5, -3) is named after the
+    /// tool's wall too. The sheet, the tool and the extension are copied 100 along y without the
+    /// box: the copy is named after the original tool, as the original is, and goes up to the
+    /// same x = 31: 31 x 20 = 620. The box's cut moved back to x = 29 takes both to 580.
+    #[test]
+    fn a_pasted_extension_keeps_the_name_of_a_vertex_left_behind() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "name": "Flat", "body_name": "Sheet"}));
+        run(&mut s, "solid.box", json!({"corner": [27, -5, -3], "length": 8, "width": 10, "height": 6, "name": "Base", "body_name": "Block"}));
+        let tool = |x: f64| json!({"corner": [x, -10, -10], "length": 20, "width": 20, "height": 20, "operation": "new_body"});
+        let mut made = tool(31.0);
+        made["name"] = json!("Slab");
+        made["body_name"] = json!("Tool");
+        run(&mut s, "solid.box", made);
+        run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "keep_tools": true}));
+        let up_to = json!({"body": "Block", "vertex": [31, -5, -3]});
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": up_to, "name": "Out"}));
+        run(&mut s, "timeline.copy", json!({"features": ["S", "Flat", "Slab", "Out"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let vertex = |s: &Session, name: &str| match &s.doc.find_feature(name).unwrap().kind {
+            solidcraft_doc::FeatureKind::SurfaceExtend { up_to: Some(solidcraft_doc::ExtendTo::Vertex(v)), .. } => {
+                (v.body.0.clone(), v.name.clone().unwrap())
+            }
+            other => panic!("expected an extension up to a vertex: {other:?}"),
+        };
+        let slab = s.doc.find_feature("Slab").unwrap().id;
+        let original = vertex(&s, "Out");
+        assert!(original.1.contains(&format!("F{slab}:")), "the corner is named after the tool: {original:?}");
+        assert_eq!(vertex(&s, "Out (2)"), original);
+        let area = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().area;
+        run(&mut s, "timeline.redefine", json!({"feature": slab, "command": "solid.box", "params": tool(29.0)}));
+        for name in ["Sheet", "Sheet (2)"] {
+            assert!((area(&s, name) - 580.0).abs() < 1e-6, "{name}: {}", area(&s, name));
+        }
+    }
+
     /// A copied body transfer is left out of a paste: the copies go into the component they are
     /// pasted into. A pasted transfer belonged to that component and not to its destination, and
     /// the saved design no longer loaded.

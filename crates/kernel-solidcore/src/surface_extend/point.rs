@@ -69,18 +69,23 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
     let tool = SplitTool::Plane(plane);
     let (out, mut notes) = extend_surface_noted(body, at, &ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle })?;
     if !matches!(nearest.leaving.surface.form(), Form::Plane { .. }) {
-        notes.extend(passes_point_by(body, &out, &nearest, point)?);
+        // A tangent extension runs off flat and an Angle strip along its rulings, but for a
+        // tangent one that had to grow along the surface.
+        let follows = matches!(mode, ExtendMode::Natural | ExtendMode::Curvature) || notes.contains(&ExtendNote::TangentFollowsSurface);
+        notes.extend(passes_point_by(body, &out, &nearest, point, follows)?);
     }
     Ok((out, notes))
 }
 
 /// What is to be said of `out`, `body` extended off a curved face from the edge `nearest`, where
 /// the extension passes `point` by more than the bodies' tolerance; `None` where it reaches it.
+/// Only one that `follows` the surface can turn back with it before the point: a straight one can
+/// lie within the tolerance of where the surface would (just past the edge) and still go on.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] where it stops short of a point on its surface, and
 /// [`KernelError::Failed`] where the point's distance from it could not be measured.
-fn passes_point_by(body: &Body, out: &Body, nearest: &Nearest, point: Vec3) -> Result<Option<ExtendNote>> {
+fn passes_point_by(body: &Body, out: &Body, nearest: &Nearest, point: Vec3, follows: bool) -> Result<Option<ExtendNote>> {
     let on = body.tolerance().max(out.tolerance());
     let extended = extended_faces(out, &nearest.faces)?;
     let from_extended = |p: Vec3, reach: f64| -> Result<Option<f64>> {
@@ -98,10 +103,11 @@ fn passes_point_by(body: &Body, out: &Body, nearest: &Nearest, point: Vec3) -> R
     if distance <= on && !held()? {
         return Ok(None);
     }
-    // Where the extension follows the surface (it holds the surface's points up to the plane, as
-    // a natural one does and a flat one does not), which turns back before the point.
+    // Where the extension follows the surface (it holds the surface's points up to the plane),
+    // which turns back before the point.
     let leaving = &nearest.leaving;
-    if let Some(before) = leaving.surface.meets_plane_before(leaving.at, point, leaving.direction, on)
+    if follows
+        && let Some(before) = leaving.surface.meets_plane_before(leaving.at, point, leaving.direction, on)
         && from_extended(before, on)?.is_some()
     {
         return Err(KernelError::Invalid(
@@ -398,7 +404,7 @@ mod tests {
         let (quarter, turn) = (strip(90.0), 180.25f64.to_radians());
         let p = Vec3::new(10.0 * turn.det_cos(), 10.0 * turn.det_sin(), 10.0);
         let (_, nearest) = up_to_point_plane(&quarter, &[Vec3::new(0.0, 10.0, 10.0)], p, ExtendMode::Natural, 0.0).unwrap();
-        let e = passes_point_by(&quarter, &strip(179.75), &nearest, p).unwrap_err().to_string();
+        let e = passes_point_by(&quarter, &strip(179.75), &nearest, p, true).unwrap_err().to_string();
         assert!(e.contains("stop short of the point"), "{e}");
     }
 
@@ -433,6 +439,34 @@ mod tests {
         assert!(e.contains("stop short of the point"), "{e}");
     }
 
+    /// So near the edge that the flat strip lies within the body's tolerance of the cylinder
+    /// where the plane meets it, a straight strip is still not taken for one that turns back.
+    /// The strip of the last test with a tolerance of 1e-5, up to the cylinder's point below
+    /// x = −0.01, y = −√(100 − 1e-4): the cylinder is met at x = −0.01 only 10 − √(100 − 1e-4) =
+    /// 5e-6 under the strip's y = 10. Tangent and an Angle strip at 0° are built and say how far
+    /// they pass the point by: the first as in the last test, hypot(10 + 0.01, √(100 − 1e-4)) from
+    /// the edge (10, 0); the second from the strip alone, straight over the point, 10 + √(100 − 1e-4).
+    /// Natural follows the cylinder: refused.
+    #[test]
+    fn a_straight_strip_within_tolerance_of_the_turning_surface_is_built() {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
+        let mut record = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap().record().clone();
+        record.tolerance = 1e-5;
+        let c = Body::from_record(record).unwrap();
+        let side = [Vec3::new(0.0, 10.0, 10.0)];
+        let below = (100.0f64 - 1e-4).sqrt();
+        let p = Vec3::new(-0.01, -below, 10.0);
+        for (mode, far) in [(ExtendMode::Tangent, 10.01f64.det_hypot(below)), (ExtendMode::Law, 10.0 + below)] {
+            let (_, notes) = extend_up_to_point(&c, &side, p, mode, true, 0.0).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            assert!(
+                matches!(notes.as_slice(), [ExtendNote::PassesPointBy { distance }] if (distance - far).abs() < 1e-4),
+                "{mode:?}: {notes:?} vs {far}"
+            );
+        }
+        let e = up_to(&c, &side, p, ExtendMode::Natural, 0.0).unwrap_err().to_string();
+        assert!(e.contains("stop short of the point"), "{e}");
+    }
+
     /// A tube of radius 5 about z, 10 high, its seam at x = 5: a pick where the seam meets the top
     /// rim, (5, 0, 10), extends the rim up to a point as it does up to a plane. Up to (0, 5, 15), on
     /// the tube continued, it is 15 high, 2π · 5 · 15, and passes through the point.
@@ -459,7 +493,7 @@ mod tests {
             outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
             holes: vec![],
         };
-        let e = passes_point_by(&c, &patch_region(&far, &square).unwrap(), &nearest, p).unwrap_err();
+        let e = passes_point_by(&c, &patch_region(&far, &square).unwrap(), &nearest, p, true).unwrap_err();
         assert!(matches!(&e, KernelError::Failed(why) if why.contains("could not be measured")), "{e}");
     }
 

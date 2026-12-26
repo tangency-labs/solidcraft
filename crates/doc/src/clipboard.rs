@@ -1126,7 +1126,11 @@ impl crate::FeatureKind {
     pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
         use crate::feature_geometry::Geo;
         use crate::walk::Walk;
-        if let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(crate::VertexAt { name: Some(n), .. })), .. } = self {
+        // `body` is already the copy's name where the paste copied it. A vertex of a body left behind
+        // keeps its name, though the paste copied a feature its faces are named after (a cut's tool).
+        if let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(crate::VertexAt { body, name: Some(n), .. })), .. } = self
+            && bodies.values().any(|copy| *copy == body.0)
+        {
             *n = remap_topology_faces(n, ids, bodies, &BTreeMap::new())?;
         }
         let mut result = Ok(());
