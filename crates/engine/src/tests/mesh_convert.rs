@@ -556,16 +556,22 @@ fn box_facets(lo: [f64; 3], hi: [f64; 3]) -> Vec<[[f64; 3]; 3]> {
 /// The box the repair notches with an 8 x 8 mm post through it, 5 mm out of both sides: 6000 mm3
 /// and 1280 mm3, which share 640 mm3. The step says that the repair was not used, and with it what
 /// became of the overlap: united, 6640 mm3, there is nothing more to say; a design from before
-/// parts were united keeps 7280 mm3 and says so; and 256 loose cubes of 1 mm3 are more parts than
-/// are united, so 7536 mm3 may be too high.
+/// parts were united keeps 7280 mm3 as it is read, and says so; once its names are found on the
+/// united solid it has 6640 mm3 and says that this is less than it was; and 256 loose cubes of
+/// 1 mm3 are more parts than are united, so 7536 mm3 may be too high.
 #[test]
 fn a_conversion_without_the_repair_also_says_what_became_of_overlapping_parts() {
     let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
     let kept = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
     let left = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
-    for (older, cubes, volume, said) in
-        [(false, 0, 6640., without.to_string()), (true, 0, 7280., format!("{without} {kept}")), (false, 256, 7536., format!("{without} {left}"))]
-    {
+    let since = "Overlapping parts of the mesh are united into one solid. An older version kept them apart and counted the volume they share more than once, so the body's volume is lower than it was.";
+    let read = json!({"united_faces": "facets", "parts_unsettled": true});
+    for (older, cubes, volume, said) in [
+        (json!({}), 0, 6640., without.to_string()),
+        (read, 0, 7280., format!("{without} {kept}")),
+        (json!({"united_faces": "facets"}), 0, 6640., format!("{without} {since}")),
+        (json!({}), 256, 7536., format!("{without} {left}")),
+    ] {
         let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
         facets.extend(box_facets([3., 4., -5.], [11., 12., 15.]));
         for i in 0..cubes {
@@ -573,7 +579,8 @@ fn a_conversion_without_the_repair_also_says_what_became_of_overlapping_parts() 
             facets.extend(box_facets([x, y, 0.], [x + 1., y + 1., 1.]));
         }
         let mut doc = (*mesh_of_facets(&facets).doc).clone();
-        let convert = json!({"type": "mesh_convert", "body": "Mesh", "tolerance": "0.05 mm", "repair": true, "parts_apart": older});
+        let mut convert = json!({"type": "mesh_convert", "body": "Mesh", "tolerance": "0.05 mm", "repair": true});
+        convert.as_object_mut().unwrap().extend(older.as_object().unwrap().clone());
         doc.add_feature(serde_json::from_value(convert).unwrap(), None).unwrap();
         let s = Session::new(doc);
         let result = s.model.results.last().unwrap();
