@@ -400,7 +400,7 @@ and explain the limitation instead of drawing an imitation. Keep answers short."
 /// The most of the user's custom instructions (#8220, raised in #28300) a session gets, in
 /// characters: the Preferences field takes no more, and a longer text from an edited settings
 /// file is cut here.
-pub const INSTRUCTIONS_LIMIT: usize = 8_000;
+pub const INSTRUCTIONS_LIMIT: usize = 24_000;
 
 /// Trimmed custom instructions capped at [`INSTRUCTIONS_LIMIT`].
 pub fn normalized_instructions(instructions: &str) -> String {
@@ -1479,8 +1479,8 @@ mod tests {
         let note = system_note("\n  Use M3 screws.\nPrint flat side down.  \n");
         assert!(note.starts_with(SYSTEM_NOTE), "{note}");
         assert!(note.ends_with("preferences:\nUse M3 screws.\nPrint flat side down."), "{note}");
-        let over_old_limit = system_note(&"ż".repeat(6_000));
-        assert_eq!(over_old_limit.chars().filter(|c| *c == 'ż').count(), 6_000);
+        let over_old_limit = system_note(&"ż".repeat(20_000));
+        assert_eq!(over_old_limit.chars().filter(|c| *c == 'ż').count(), 20_000);
         let note = system_note(&"ż".repeat(INSTRUCTIONS_LIMIT + 10));
         assert_eq!(note.chars().filter(|c| *c == 'ż').count(), INSTRUCTIONS_LIMIT);
     }

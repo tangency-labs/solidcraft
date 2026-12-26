@@ -408,3 +408,35 @@ fn a_prismatic_body_names_no_unjudged_faces() {
     assert_eq!(r["warnings"], json!([]), "{r}");
     assert_eq!(r["summary"]["unjudged_faces"], 0, "{r}");
 }
+
+/// With no body named, a shown mesh or surface body is not checked, and the reply says so: a clean
+/// report of the plate is not one of the whole design. A hidden one is not mentioned.
+#[test]
+fn a_shown_body_that_is_no_solid_is_named_as_not_checked() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-machinability-{}-mesh", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Scan.stl");
+    let facet = |v: [[i32; 3]; 3]| {
+        let v: String = v.iter().map(|p| format!("vertex {} {} {}\n", p[0] + 100, p[1], p[2])).collect();
+        format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+    };
+    let (o, x, y, z) = ([0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]);
+    let body: String = [[o, y, x], [o, x, z], [o, z, y], [x, y, z]].into_iter().map(facet).collect();
+    std::fs::write(&path, format!("solid scan\n{body}endsolid scan\n")).unwrap();
+
+    let mut s = crate::session();
+    plate(&mut s, 40.0, 30.0, 10.0);
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    run(&mut s, "file.insert_mesh", json!({"path": path}));
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(r["bodies_checked"], json!(["Plate"]), "{r}");
+    assert_eq!(r["warnings"], json!(["not checked, as only solid bodies are: `Scan` (mesh)"]), "{r}");
+    // Naming the solid asks for it alone.
+    let r = run(&mut s, "inspect.machinability", json!({"bodies": ["Plate"]}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    run(&mut s, "browser.visibility", json!({"items": ["Scan"], "visible": false}));
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
