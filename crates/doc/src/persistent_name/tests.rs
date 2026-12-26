@@ -281,6 +281,17 @@ fn each_side_of_an_edge_nests_as_deep_as_a_name() {
             }
         }
     }
+    // And each is as long as a name may be: the two halves of a name are 1 MiB each at most.
+    let sized = |face: &str, len: usize| format!("{face}{}", "x".repeat(len - face.len()));
+    for (one, two) in [("F2:side:", "F3:side:"), ("F45:blend:F2:side:", "F3:side:"), ("F2:side:", "F45:blend:F3:side:")] {
+        for (first, second) in [(0, 0), (1, 0), (0, 1), (MAX_NAME_LEN - 100, 0), (0, MAX_NAME_LEN - 100)] {
+            // The one side is that much longer than a name may be, or the other shorter by as much.
+            let long = |more: usize| if more == 1 { MAX_NAME_LEN + 1 } else { MAX_NAME_LEN - more };
+            let name = format!("{}|{}", sized(one, long(first)), sized(two, long(second)));
+            let wanted = if first == 1 || second == 1 { Vec::new() } else { vec![long(first)] };
+            assert_eq!(EdgeName::splits(&name), wanted, "{one} of {} bytes and {two} of {}", long(first), long(second));
+        }
+    }
     // Blends that each hold the next one as their second face, `most` of them in a name: each takes two
     // levels, and a piece one more.
     let piece = format!("F1:+z#[{}]", vec!["F1:+x"; 40].join(","));
