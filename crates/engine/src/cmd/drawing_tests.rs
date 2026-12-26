@@ -899,7 +899,7 @@ fn a_drawing_chooses_decimal_or_fractional_inches() {
 #[test]
 fn model_and_drawing_commands_each_run_on_their_own_part() {
     let mut s = design();
-    for id in ["drawing.inspect", "drawing.set", "drawing.properties", "drawing.properties.set", "drawing.properties.remove"] {
+    for id in ["drawing.set", "drawing.properties", "drawing.properties.set", "drawing.properties.remove"] {
         assert!(refused(&mut s, id, json!({"name": "X", "key": "author", "value": "X"})).contains("open a drawing first"), "{id}");
     }
     run(&mut s, "drawing.create", json!({}));
@@ -6041,4 +6041,20 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+}
+
+#[test]
+fn drawing_inspection_without_an_open_drawing_succeeds() {
+    let mut s = design();
+    let before = s.doc.clone();
+    let history = (s.undo.len(), s.redo.len(), s.evaluations);
+    assert_eq!(run(&mut s, "drawing.inspect", json!({})), json!({"open": false}));
+    assert!(Arc::ptr_eq(&s.doc, &before));
+    assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
+    let made = run(&mut s, "drawing.create", json!({}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({})), made);
+    assert!(made.get("open").is_none(), "the open reply keeps its shape");
+    run(&mut s, "drawing.close", json!({}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({})), json!({"open": false}));
+    assert_eq!(run(&mut s, "drawing.list", json!({}))["drawings"][0]["id"], made["id"]);
 }

@@ -3353,6 +3353,16 @@ mod native {
         assert!(session.undo.is_empty() && session.redo.is_empty());
     }
 
+    /// Any read entry, not only a listener, is refused the pairs `inspect.interference` would record.
+    #[test]
+    fn a_read_entry_may_not_declare_overlaps() {
+        let f = workspace_fixture("inspect.interference", r#"{"exclude_pairs":[["A","B","meant"]]}"#);
+        let mut session = Session::default();
+        let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
+        assert!(error.to_string().contains("exclude_pairs records declared overlaps and needs an edit entry"), "{error}");
+        assert!(session.declared_overlaps.is_empty());
+    }
+
     #[test]
     fn nested_plugin_failure_restores_the_callers_session_token_and_authored_bytes() {
         let f = Fixture::new("call $box unreachable");
@@ -4376,6 +4386,46 @@ mod native {
         // An explicit user invocation retains the existing read-only command contract.
         host.session.plugin_state.listener_design = None;
         assert!(matches!(host.run_command("pointcloud.deviation", &params), Err(HostError::CommandFailed { .. })));
+        host.rollback_transaction().unwrap();
+    }
+
+    /// An interference check runs on its own threads for up to minutes, past the short deadline of
+    /// an entry that runs unasked: neither a listener nor a workspace hook starts one. An entry
+    /// the user runs still does.
+    #[test]
+    fn listeners_and_workspace_hooks_may_not_start_an_interference_check() {
+        let mut session = Session::default();
+        session.execute("solid.box", &json!({"length":1,"width":1,"height":1})).unwrap();
+        let mut host = SolidCraftHost {
+            forms: Vec::new(),
+            form_source: None,
+            input_folders: Vec::new(),
+            session,
+            transaction: None,
+            sketch_exits: Vec::new(),
+            view: None,
+            groups: BTreeSet::new(),
+            file_folders: Vec::new(),
+            file_read_folders: Vec::new(),
+            evaluation: None,
+            messages: Vec::new(),
+            usage: None,
+            user_data: None,
+        };
+        let refused = |result: craft_plugin::Result<Value>| {
+            matches!(result, Err(HostError::PermissionDenied { permission })
+                if permission.contains("inspect.interference") && permission.contains("read entry"))
+        };
+        host.begin_transaction().unwrap();
+        for params in [json!({}), json!({"budget_s":0.01}), json!({"exclude_pairs":[]})] {
+            host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+            assert!(refused(host.run_command("inspect.interference", &params)), "listener, {params}");
+            host.session.plugin_state.listener_design = None;
+            host.session.plugin_state.workspace_hook = true;
+            assert!(refused(host.run_command("inspect.interference", &params)), "workspace hook, {params}");
+            host.session.plugin_state.workspace_hook = false;
+        }
+        host.run_command("inspect.interference", &json!({})).unwrap();
         host.rollback_transaction().unwrap();
     }
 
@@ -5875,10 +5925,13 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "model.faces",
         "model.edges",
         "document.inspect",
+        "drawing.list",
+        "drawing.inspect",
         "timeline.inspect",
         "inspect.classify_points",
         "inspect.distance_to_body",
         "inspect.measure",
+        "inspect.interference",
         "sketch.inspect",
         "sketch.solve",
         "doc.info",
@@ -5905,6 +5958,22 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
     let before = host.session.doc.clone();
     host.begin_transaction().unwrap();
+    assert_eq!(host.run_command("drawing.list", &json!({})).unwrap(), json!({"drawings": []}));
+    assert_eq!(host.run_command("drawing.inspect", &json!({})).unwrap(), json!({"open": false}));
+    let history = (host.session.undo.len(), host.session.redo.len());
+    // Any other read entry may check interference; a listener may not start that work.
+    let listener = host.session.plugin_state.listener_design.take();
+    for params in [json!({}), json!({"exclude_pairs": []})] {
+        host.run_command("inspect.interference", &params).unwrap();
+    }
+    host.session.plugin_state.listener_design = listener;
+    assert_eq!(host.transaction.as_ref().unwrap().doc, before);
+    assert!(host.transaction.as_ref().unwrap().declared_overlaps.is_empty());
+    assert!(host.transaction.as_ref().unwrap().undo.is_empty());
+    assert_eq!((host.session.undo.len(), host.session.redo.len()), history);
+    let exclusions = json!({"exclude_pairs": [["Block", "Block", "intentional"]]});
+    assert_eq!(host.read_refusal("inspect.interference", &exclusions).unwrap(), "exclude_pairs records declared overlaps and needs an edit entry");
+    assert_eq!(host.read_refusal("inspect.interference", &json!({"exclude_pairs": []})), None);
     let queried = host.run_command("inspect.classify_points", &json!({"body":"Block", "points":[[1,1,1], [0,1,1]]})).unwrap();
     assert_eq!(queried["results"][0]["class"], "inside");
     assert_eq!(queried["results"][1]["class"], "on");
@@ -5913,6 +5982,13 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     assert_eq!(distances["results"][0]["distance_mm"], -0.5);
     host.commit_transaction().unwrap();
     assert_eq!(host.session.doc, before);
+    assert_eq!((host.session.undo.len(), host.session.redo.len()), history);
+    host.session.plugin_state.listener_design = None;
+    host.session.execute("solid.box", &json!({"length":1, "width":1, "height":1, "body_name":"Other"})).unwrap();
+    host.begin_transaction().unwrap();
+    host.run_command("inspect.interference", &json!({"exclude_pairs": [["Block", "Other", "intentional"]]})).unwrap();
+    assert_eq!(host.transaction.as_ref().unwrap().declared_overlaps.len(), 1);
+    host.commit_transaction().unwrap();
     // A test-only command: its id goes through a variable so the icon audit, which reads command ids
     // registered under crates/engine/src, doesn't take this fixture for a real command without an icon.
     let id = "sample.new";
@@ -7323,6 +7399,27 @@ mod exporters {
             std::fs::read_dir(root.join("files")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn exporter_drawing_reads_are_confined_to_design_metadata() {
+        let list = exporter_manifest(json!(["drawing.list"]));
+        assert!(parse_manifest(list.to_string().as_bytes(), "smp").is_ok());
+        let inspect = exporter_manifest(json!(["drawing.inspect"]));
+        let error = parse_manifest(inspect.to_string().as_bytes(), "smp").unwrap_err().to_string();
+        assert!(error.contains("drawing.inspect") && error.contains("reaches past it"), "{error}");
+        let overlaps = exporter_manifest(json!(["inspect.interference"]));
+        assert!(parse_manifest(overlaps.to_string().as_bytes(), "smp").is_err());
+    }
+
+    /// An exporter may use every other read outside the sensitive groups that needs no capability,
+    /// as before: a list of the allowed ones shut out these.
+    #[test]
+    fn exporters_keep_the_reads_they_had() {
+        for command in ["generator.code", "plugin.preview", "sketch.glyphs", "tab.window.list", "view.pick"] {
+            let parsed = parse_manifest(exporter_manifest(json!([command])).to_string().as_bytes(), "smp");
+            assert!(parsed.is_ok(), "{command}: {:?}", parsed.err().map(|e| e.to_string()));
+        }
     }
 
     #[test]

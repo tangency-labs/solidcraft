@@ -2408,3 +2408,24 @@ Command discovery exposes each built-in command's default `ribbon` placements th
 placements to describe where a command lives; its legacy `panel` category and
 command label can differ from the ribbon's group and button caption. This is
 catalogue metadata and requires no new plugin capability or manifest field.
+
+### Reading drawings from a plugin
+
+`drawing.list` and `drawing.inspect` are read commands and need no edit grant.
+When no drawing is open, `drawing.inspect` succeeds with `{"open": false}`, so a
+plugin can continue with the model. When a drawing is open, it returns the existing
+full drawing inspection, without an `open` field.
+
+`inspect.interference` is available to read entries the user runs when `exclude_pairs`
+is absent or an empty list. Other values are refused: “exclude_pairs records declared
+overlaps and needs an edit entry”. Edit entries keep every parameter. The pairs they
+exclude count for the rest of that run and are not kept after it.
+Design listeners and workspace hooks may not call it, whatever its `budget_s`: they run
+unasked, within 100 ms, and the check can take minutes on threads of its own. Listeners
+may not call `pointcloud.deviation` for the same reason.
+The interference cache is derived session memo state, not saved design state.
+
+An exporter may use any read command that is in no command group, with two exceptions.
+`drawing.inspect` is refused because resolving fonts can read installed font files and
+reveal font availability and fallback names. `inspect.interference` stays closed to
+exporters, as before.

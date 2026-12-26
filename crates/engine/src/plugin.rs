@@ -1374,10 +1374,17 @@ impl PluginHost for SolidCraftHost {
             })
             .collect()
     }
+    fn read_refusal(&self, name: &str, params: &Value) -> Option<String> {
+        catalog_command(name)?.read_refusal.and_then(|rule| rule(params)).map(String::from)
+    }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
-        if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {
+        // So does an interference check, for up to its own budget of minutes. A workspace hook
+        // runs unasked under the same short deadline, so it doesn't start one either.
+        let listens = self.session.plugin_state.listener_design.is_some();
+        let hooks = self.session.plugin_state.workspace_hook && self.read_refusal(name, params).is_none();
+        if (listens && name == "pointcloud.deviation") || ((listens || hooks) && name == "inspect.interference") {
             return Err(HostError::PermissionDenied { permission: format!("work command {name} from read entry") });
         }
         let group = command_group_for(name, params);
