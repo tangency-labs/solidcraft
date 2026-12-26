@@ -89,41 +89,35 @@ pub(crate) fn torus_of_net(k: &Kernel, surface: &Surface) -> Result<Option<Impli
     if !matches!(surface.kind(), SurfaceKind::BSpline(_)) || !is_bare(surface) {
         return Ok(None);
     }
-    Ok(recognised(k, surface)?.map(|(torus, _)| torus))
+    recognised(k, surface)
 }
 
-/// The torus `surface`'s NURBS form is proved to be to the rounding of its points, with its support
-/// where the form gives one: the torus [`analytic_of`] finds, or the one the form's own arcs give.
+/// The torus `surface`'s NURBS form is proved to be to the rounding of its points: the torus
+/// [`analytic_of`] finds, or the one the form's own arcs give.
 /// The first fits distances from the axis, so it does not find a tube seen past the axis from its
 /// centre (a barrel's wall, its arc's centre beyond the axis). `None` where the recognition fails.
 ///
 /// # Errors
 ///
 /// Only a cancellation.
-pub(crate) fn recognised(
-    k: &Kernel,
-    surface: &Surface,
-) -> Result<Option<(Implicit, Option<AnalyticSupport>)>> {
+fn recognised(k: &Kernel, surface: &Surface) -> Result<Option<Implicit>> {
     match read_torus(k, surface) {
         Err(e) if !e.is_cancelled() => Ok(None),
         found => found,
     }
 }
 
-fn read_torus(
-    k: &Kernel,
-    surface: &Surface,
-) -> Result<Option<(Implicit, Option<AnalyticSupport>)>> {
+fn read_torus(k: &Kernel, surface: &Surface) -> Result<Option<Implicit>> {
     if let Some(found) = analytic_of(k, surface, 0.0)? {
         let torus = found.exact && matches!(found.implicit, Implicit::Torus { .. });
-        return Ok(torus.then_some((found.implicit, found.support)));
+        return Ok(torus.then_some(found.implicit));
     }
     let Some(form) = as_b_spline(k, surface)? else {
         return Ok(None);
     };
     let support = AnalyticSupport::derive(k, SupportKind::Torus, &form)?;
     let torus = support.implicit();
-    Ok(implicit::lies_on(&form, &torus)?.then_some((torus, Some(support))))
+    Ok(implicit::lies_on(&form, &torus)?.then_some(torus))
 }
 
 /// How far `p` is from the whole of `torus`, on whichever side of the axis from the tube's centre:
@@ -182,7 +176,7 @@ fn offset_net(
             AnalyticSupport::of(surface).map(|support| support.implicit()),
             true,
         ),
-        SurfaceKind::SurfOfRevolution(_) => (recognised(k, surface)?.map(|(torus, _)| torus), true),
+        SurfaceKind::SurfOfRevolution(_) => (recognised(k, surface)?, true),
         _ => (torus_of_net(k, surface)?, false),
     };
     let Some(tube) = torus.as_ref().and_then(Tube::of) else {
