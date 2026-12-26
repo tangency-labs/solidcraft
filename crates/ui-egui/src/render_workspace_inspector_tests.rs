@@ -132,6 +132,27 @@ fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
 }
 
 #[test]
+fn render_settings_has_an_inset_and_a_foldable_resolution_section() {
+    let mut h = fixture();
+    select_editor(&mut h.app, Editor::Scene);
+    h.frames(3);
+    let (title, _) = super::super::inspector_panel::shared_title(&h.app);
+    assert_eq!(title, h.app.tr_by_id("render.page_settings"));
+    assert_ne!(title, h.app.tr_by_id("render.page_scene"));
+
+    let section = format!("dialog:section:{}", h.app.tr_by_id("render.quick_resolution"));
+    let heading = reveal_inspector_target(&mut h, &section);
+    let stages = crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id("render.scene_stages"))).unwrap();
+    let editor = crate::scenario::rect_of("render:editor:scene").unwrap();
+    assert!(heading.left() > editor.left() && heading.right() < editor.right());
+    assert!((heading.left() - stages.left()).abs() < 0.5);
+    assert!(crate::scenario::rect_of("render:quick:resolution").is_some());
+    h.step(&json!({"click":{"handle":section}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("render:quick:resolution").is_none());
+}
+
+#[test]
 fn render_workspace_scene_overview_selection_order_links_and_readiness_are_read_only() {
     let mut h = fixture();
     h.call("ui.resize", json!({"width":1440,"height":1600}));

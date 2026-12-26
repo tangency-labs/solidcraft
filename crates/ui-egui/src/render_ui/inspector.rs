@@ -71,7 +71,9 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
             let before = setups::draft(app).ok();
             let rollback = app.render_workspace.view.clone();
             let response = ui.scope(|ui| match selection {
-                RenderSelection::Nothing => inspector::scene_controls(app, ui),
+                RenderSelection::Nothing => {
+                    egui::Frame::NONE.inner_margin(ui_kit::Panel::environment_inset()).show(ui, |ui| inspector::scene_controls(app, ui));
+                }
                 RenderSelection::Object(_) => {
                     selection_appearance::controls(app, ui);
                 }
@@ -142,7 +144,7 @@ fn kind(selection: &RenderSelection) -> &'static str {
 
 fn title(app: &SolveApp, selection: &RenderSelection) -> (String, &'static str) {
     let (key, icon) = match selection {
-        RenderSelection::Nothing => ("render.page_scene", "render_scene"),
+        RenderSelection::Nothing => ("render.page_settings", "render_scene"),
         RenderSelection::Object(items) => {
             let name = items
                 .last()
