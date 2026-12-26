@@ -637,7 +637,7 @@ mod tests {
             [-4.0, -2.0],
         ];
         let sides = section(&at);
-        let across = 2.449 / (2.449_f64.powi(2) + 1.118_f64.powi(2)).sqrt();
+        let across = 2.449 / (2.449_f64 * 2.449 + 1.118 * 1.118).sqrt();
         let want = 4.0 / (1.0 + 1.0 / across);
         let closed = closings(&sides, 1.9896, 0.01).unwrap();
         let [(2, roof), (1, wall)] = closed.as_slice() else {
