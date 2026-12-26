@@ -258,6 +258,7 @@ fn run_importer<R>(
     } else {
         craft_plugin::prepare_input(&schema, &with_schema_defaults(&schema, options))?
     };
+    let prepared = super::run_options(&prepared);
     let options = &prepared;
     let input_folders = folders::for_entry(session, &package, &importer.entry, options, consent)?;
     // The caller's file scope covers the file, and with input_folder, the folder it is in. The
@@ -531,7 +532,7 @@ pub fn import_dialog(
             user_data: None,
         };
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder: false };
-        let context = json!({"values":values,"file":file});
+        let context = super::dialog_context(values, Some(&file));
         let stack = runtime.limits.stack_kib.map_or(512 * 1024, |kib| kib as usize * 1024).saturating_add(8 << 20);
         let update = std::thread::scope(|scope| {
             std::thread::Builder::new()

@@ -3545,6 +3545,60 @@ mod native {
         f
     }
 
+    // Catalog installation is process-wide: every independently runnable locale test must
+    // install the same list, including the regional tag exercised below.
+    pub(super) fn install_dialog_hook_catalogs() {
+        static EN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", "{}");
+        static DE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", "{}");
+        static EN_GB: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en-GB", "English (UK)", "{}");
+        static CATALOGS: &[&solidcraft_ui_text::Catalog] = &[&EN, &DE, &EN_GB];
+        solidcraft_ui_text::install(CATALOGS);
+    }
+
+    #[test]
+    fn dialog_hook_import_context_preserves_values_and_file_facts() {
+        install_dialog_hook_catalogs();
+        let file = dialog::FileFacts { name: "part.smp".into(), extension: "smp".into(), size: 6, format: "sample.convert".into(), generation: 1 };
+        for language in ["de", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            let context = super::dialog_context(&json!({"mode":"parts"}), Some(&file));
+            assert_eq!(context["locale"], language);
+            assert_eq!(context["values"], json!({"mode":"parts"}));
+            assert_eq!(context["file"], serde_json::to_value(&file).unwrap());
+        }
+    }
+
+    #[test]
+    fn dialog_hook_general_context_preserves_locale_input() {
+        install_dialog_hook_catalogs();
+        let values = json!({"mode":"parts", "count":3, "locale":"caller-value"});
+        for language in ["de", "en-GB", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            let context = super::dialog_context(&values, None);
+            assert_eq!(context, json!({"mode":"parts", "count":3, "locale":"caller-value", "$ui_locale":language}));
+            assert_eq!(values["locale"], "caller-value", "hook context must not mutate command arguments");
+        }
+    }
+
+    #[test]
+    fn dialog_hook_context_contains_ui_locale() {
+        install_dialog_hook_catalogs();
+        for language in ["de", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            // The guest checks the actual JSON string delivered across the WIT boundary.
+            let expected = json!({"$ui_locale": language, "locale":"fr"}).to_string();
+            let mut code = format!("local.get 3 i32.const {} i32.ne if unreachable end\n", expected.len());
+            for (offset, byte) in expected.bytes().enumerate() {
+                code.push_str(&format!("local.get 2 i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"));
+            }
+            let f = dialog_fixture(&code);
+            let s = Session::default();
+            let mut package = read_package(&f.path()).unwrap();
+            package.manifest.runtime.as_mut().unwrap().entries[0].input_schema["properties"]["locale"] = json!({"type":"string"});
+            super::update_dialog(&s, &package, "make", &json!({"locale":"fr"}), &BTreeSet::new(), true).unwrap();
+        }
+    }
+
     #[test]
     fn plugin_run_dialog_hook_fills_omissions_preserves_callers_and_rejects_narrowed_choices() {
         let f = dialog_fixture("");
@@ -6712,11 +6766,13 @@ mod importers {
 
     #[test]
     fn importer_user_settings_are_read_on_the_next_successful_import_and_private_to_the_plugin() {
-        // Empty options require an absent key. A later run with options requires the saved 42.
+        // Only host locale metadata requires an absent key; adding `again` requires the saved 42.
+        // Derive the first payload length from its JSON encoding, including the host language.
+        let first_options_len = json!({"$ui_locale":solidcraft_ui_text::language()}).to_string().len();
         let code = format!(
             "i32.const 512 i32.const 5 i32.const 128 call $get
              i32.const 128 i32.load if unreachable end
-             local.get 6 i32.const 2 i32.eq
+             local.get 6 i32.const {first_options_len} i32.eq
              if
                i32.const 132 i32.load if unreachable end
              else
@@ -6936,16 +6992,48 @@ mod importers {
     }
 
     #[test]
+    fn importer_run_receives_ui_locale_after_validation() {
+        super::native::install_dialog_hook_catalogs();
+        for language in [Some("de"), None] {
+            let _language = language.map(solidcraft_ui_text::scope);
+            let expected_language = language.unwrap_or("en");
+            let (mut s, root) = installed(expected_language, &[("smp", &["smp"], false)]);
+            let expected = json!({"$ui_locale":expected_language}).to_string();
+            let (package, version) = API.split_once('@').unwrap();
+            let fixture = include_str!("importer_fixture.wat").replace("\r\n", "\n").replace("__PACKAGE__", package).replace("__VERSION__", version);
+            let signature = "(func $import (;3;) (type 3) (param i32 i32 i32 i32 i64 i32 i32) (result i32)\n";
+            assert!(fixture.contains(signature));
+            let mut checks = format!("local.get 6 i32.const {} i32.ne if unreachable end\n", expected.len());
+            for (offset, byte) in expected.bytes().enumerate() {
+                checks.push_str(&format!("local.get 5 i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"));
+            }
+            let fixture = fixture.replacen(signature, &format!("{signature}{checks}"), 1);
+            std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(fixture).unwrap()).unwrap();
+            let file = put(&root, "bracket.smp", &design());
+            let importer = importer_for(&s, &file, None).unwrap().unwrap();
+            let options = json!({});
+            import_file(&mut s, &importer, &file, &options).unwrap();
+            assert_eq!(options, json!({}));
+            let error = import_file(&mut s, &importer, &file, &json!({"$ui_locale":"fr"})).unwrap_err();
+            assert!(matches!(error.host_error(), Some(HostError::InvalidInput { .. })), "{error}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn importer_options_omit_hidden_fields_before_entering_wasm() {
         let (mut s, root) = conditional_importer("conditional-hidden");
-        // The guest traps unless the serialized options contain only {"mode":false}.
+        // The guest traps unless the serialized options contain only the visible field and host locale.
         let (package, version) = API.split_once('@').unwrap();
         let fixture = include_str!("importer_fixture.wat").replace("\r\n", "\n").replace("__PACKAGE__", package).replace("__VERSION__", version);
         let signature = "(func $import (;3;) (type 3) (param i32 i32 i32 i32 i64 i32 i32) (result i32)\n";
         assert!(fixture.contains(signature));
         let fixture = fixture.replacen(
             signature,
-            &format!("{signature}      local.get 6\n      i32.const 14\n      i32.ne\n      if\n        unreachable\n      end\n"),
+            &format!(
+                "{signature}      local.get 6\n      i32.const {}\n      i32.ne\n      if\n        unreachable\n      end\n",
+                json!({"mode":false,"$ui_locale":solidcraft_ui_text::language()}).to_string().len()
+            ),
             1,
         );
         std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(fixture).unwrap()).unwrap();

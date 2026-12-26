@@ -805,6 +805,28 @@ fn storage_caller(manifest: &Manifest, rt: &RuntimeManifest) -> Option<storage::
     })
 }
 
+// Add host metadata only after schema validation; never alter the caller's options.
+fn run_options(values: &Value) -> Value {
+    let mut options = values.clone();
+    if let Some(object) = options.as_object_mut() {
+        object.insert("$ui_locale".into(), json!(solidcraft_ui_text::language()));
+    }
+    options
+}
+
+// Keep both hook protocols additive: general hooks take flat values, importers take file facts.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn dialog_context(values: &Value, file: Option<&dialog::FileFacts>) -> Value {
+    let mut context = match file {
+        Some(file) => json!({"values": values, "file": file}),
+        None => run_options(values),
+    };
+    if let Some(object) = context.as_object_mut() {
+        object.insert(if file.is_some() { "locale" } else { "$ui_locale" }.into(), json!(solidcraft_ui_text::language()));
+    }
+    context
+}
+
 /// The shared hook path for a dialog worker and plugin.run. Hook code receives a scratch host
 /// with no file or edit grants. Complete calls propagate execution failures; a form retains its
 /// declarative state and shows a quiet note instead.
@@ -873,7 +895,7 @@ fn update_dialog_with_schema(
             &package.manifest,
             &package.component,
             entry,
-            &baseline,
+            &dialog_context(&baseline, None),
             host_limits_for(session, &package.manifest.id, &package.approval),
         );
         (host.messages, result)

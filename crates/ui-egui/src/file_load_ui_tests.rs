@@ -2284,7 +2284,7 @@ fn importer_refusal_renders_the_plugins_message_as_plain_text() {
 /// The existing original importer fixture copies the input file into a design. Check the exact
 /// options bytes at the guest boundary so accidental memory injection fails the open.
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn importer_with_expected_options(h: &mut crate::scenario::Harness, expected: serde_json::Value) -> String {
+fn importer_with_expected_options(h: &mut crate::scenario::Harness, mut expected: serde_json::Value) -> String {
     let folder = h.dir.join("plugins/sample");
     std::fs::create_dir_all(&folder).unwrap();
     let (package, version) = solidcraft_engine::plugin::API.split_once('@').unwrap();
@@ -2294,6 +2294,8 @@ fn importer_with_expected_options(h: &mut crate::scenario::Harness, expected: se
         .replace("__VERSION__", version);
     let signature = "(func $import (;3;) (type 3) (param i32 i32 i32 i32 i64 i32 i32) (result i32)\n";
     assert!(fixture.contains(signature));
+    // The guest receives validated caller options plus the host-owned interface language.
+    expected.as_object_mut().unwrap().insert("$ui_locale".into(), json!(solidcraft_ui_text::language()));
     let bytes = expected.to_string().into_bytes();
     let mut check = format!("      local.get 6\n      i32.const {}\n      i32.ne\n      if\n        unreachable\n      end\n", bytes.len());
     for (offset, byte) in bytes.iter().enumerate() {

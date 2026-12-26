@@ -7001,6 +7001,30 @@ fn every_plugin_dialog_message_has_text() {
     assert!(missing.is_empty(), "no text for {missing:?}");
 }
 
+#[test]
+fn dialog_hook_language_change_discards_cached_and_pending_replies() {
+    let mut h = hook_dialog_harness();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let reply = computed_hook_reply(dialog);
+    assert!(apply_hook_reply(dialog, 0, reply.clone()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    dialog.hook.as_mut().unwrap().pending = Some((0, rx));
+    dialog.hook_language = "de".into();
+    dialog.file_generation = 4;
+    dialog.hook_values = Some(json!({"width":24}));
+    refresh_hook_language(dialog, "en");
+    assert_eq!(dialog.file_generation, 5);
+    assert_eq!(dialog.hook.as_ref().unwrap().generation, 1);
+    assert_eq!(dialog.hook.as_ref().unwrap().submitted, None);
+    assert!(dialog.hook_values.is_none());
+    assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap()["width"], 1.0);
+    tx.send(Ok(reply)).unwrap();
+    let (generation, pending) = dialog.hook.as_mut().unwrap().pending.take().unwrap();
+    assert!(!apply_hook_reply(dialog, generation, pending.recv().unwrap().unwrap()));
+    refresh_hook_language(dialog, "en");
+    assert_eq!(dialog.hook.as_ref().unwrap().generation, 1);
+}
+
 /// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not
 /// the wall clock (#34316): a scripted run settles in the same frames however loaded the machine
 /// is, and an open plugin dialog at rest stops redrawing. On the wall clock the wait outlived the

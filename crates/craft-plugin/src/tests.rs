@@ -2799,6 +2799,17 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
 }
 
 #[test]
+fn dialog_hook_metadata_key_is_reserved() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{
+        "type":"object","properties":{"$ui_locale":{"type":"string"}}
+    }}]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(".properties.$ui_locale")));
+    value["runtime"]["entries"][0]["input_schema"]["properties"] = json!({"locale":{"type":"string"}});
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn panel_toolbar_enabled_flags_validate_and_round_trip() {
     for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
         let mut value = panel_manifest();

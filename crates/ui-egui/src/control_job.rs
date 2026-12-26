@@ -1917,8 +1917,10 @@ impl SolveApp {
             let progress = progress_of(&req.ticket);
             let warm_progress = progress.clone();
             let reported = progress.clone();
+            let language = self.preferences.language.clone();
             let names = plugin_names(self, &params);
             let Some(done) = spawn(scope, progress, move || {
+                let _language = solidcraft_ui_text::scope(&language);
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     let _ = gate.lock().ok()?.recv();

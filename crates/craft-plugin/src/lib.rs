@@ -1509,6 +1509,9 @@ pub fn directory_read_fields(schema: &Value) -> Result<BTreeSet<String>> {
         for &key in SCHEMA_MAPS {
             if let Some(properties) = schema.get(key).and_then(Value::as_object) {
                 for (name, property) in properties {
+                    if key == "properties" && name == "$ui_locale" {
+                        return Err(invalid(format!("{field}.{key}.{name}"), "reserved for host UI language metadata"));
+                    }
                     visit(property, &format!("{field}.{key}.{name}"), depth == 0 && key == "properties", depth + 1, steps)?;
                 }
             }
@@ -1546,6 +1549,9 @@ fn validate_list_inputs(schema: &Value, field: &str) -> Result<()> {
         let properties = properties.as_object().ok_or_else(|| invalid(format!("{field}.properties"), "must be an object"))?;
         for (name, property) in properties {
             let field = format!("{field}.properties.{name}");
+            if name == "$ui_locale" {
+                return Err(invalid(&field, "reserved for host UI language metadata"));
+            }
             if matches!(name.as_str(), "selection" | "target" | "targets" | "bodies" | "body_ids")
                 && property.get("type").and_then(Value::as_str) != Some("array")
             {

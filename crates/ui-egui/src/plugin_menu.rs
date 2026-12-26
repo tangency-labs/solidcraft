@@ -1596,6 +1596,7 @@ pub(crate) struct EntryDialog {
     file_failed: bool,
     has_hook: bool,
     hook_values: Option<Value>,
+    hook_language: String,
     /// An export slot's extensions: its button chooses where to save, then exports the design
     /// with these options.
     pub(crate) writes: Option<Vec<String>>,
@@ -1811,7 +1812,9 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
         let generation = hook.generation;
         let schema = hook.schema.clone();
         hook.submitted = Some(generation);
+        let language = app.preferences.language.clone();
         hook.pending = crate::control_job::spawn(None, Default::default(), move || {
+            let _language = solidcraft_ui_text::scope(&language);
             let result = (|| {
                 let mut package =
                     solidcraft_engine::plugin::with_installed(&session, &plugin.path, || solidcraft_engine::plugin::read_package(&plugin.path))?;
@@ -2028,6 +2031,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         file_failed: false,
         has_hook: false,
         hook_values: None,
+        hook_language: solidcraft_ui_text::Locale::for_language(&app.preferences.language).catalog().id.to_owned(),
         writes,
         files_output,
         zip_target: false,
@@ -2446,7 +2450,9 @@ fn start_file_job(app: &mut SolveApp, id: u64) {
     session.plugin_limits = app.session.plugin_limits;
     let scope = dialog.source_scope.clone();
     let (tx, rx) = std::sync::mpsc::channel();
+    let language = app.preferences.language.clone();
     let started = std::thread::Builder::new().name("import-dialog".into()).spawn(move || {
+        let _language = solidcraft_ui_text::scope(&language);
         let result = solidcraft_engine::io::vfs::scoped(scope, || {
             session.plugin_state.refresh_stored();
             solidcraft_engine::plugin::import_dialog(&session, &folder, &approval, &entry, &source, generation, &values)
@@ -2484,6 +2490,31 @@ fn retain_edits(fields: &mut [(Field, Input)], previous: &[(Field, Input)]) {
             field.edited = old.edited;
             field.folder_chosen = old.folder_chosen;
         }
+    }
+}
+
+/// Invalidate before polling either channel, so an old-language reply cannot be applied.
+fn refresh_hook_language(dialog: &mut EntryDialog, language: &str) {
+    let language = solidcraft_ui_text::Locale::for_language(language).catalog().id;
+    if dialog.hook_language == language {
+        return;
+    }
+    dialog.hook_language = language.to_owned();
+    dialog.file_generation = dialog.file_generation.saturating_add(1);
+    dialog.file = None;
+    dialog.file_failed = false;
+    dialog.hook_values = None;
+    if let Some(hook) = &mut dialog.hook {
+        hook.generation = hook.generation.wrapping_add(1);
+        hook.submitted = None;
+        hook.note = false;
+    }
+    if let Some(entry) = dialog.plugin.entries.iter().find(|e| e.name == dialog.entry) {
+        let mut fields = form(&entry.input_schema);
+        if let Some(fields) = &mut fields {
+            retain_edits(fields, dialog.fields.as_deref().unwrap_or_default());
+        }
+        dialog.fields = fields;
     }
 }
 
@@ -3359,6 +3390,7 @@ pub(crate) fn poll(app: &mut SolveApp) {
     let ids: Vec<u64> = app.plugin_menu.dialogs.iter().map(|d| d.id).collect();
     for id in ids {
         if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
+            refresh_hook_language(dialog, &app.preferences.language);
             poll_file(dialog);
         }
         let refresh_hook = app.plugin_menu.dialogs.iter().find(|d| d.id == id).is_some_and(|d| {

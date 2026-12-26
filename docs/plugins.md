@@ -646,8 +646,13 @@ general field patches described below.
 `context` is JSON:
 
 ```json
-{"values":{"mode":"parts"},"file":{"name":"parts.asm","extension":"asm","size":2048,"format":"reader.convert","generation":3}}
+{"values":{"mode":"parts"},"file":{"name":"parts.asm","extension":"asm","size":2048,"format":"reader.convert","generation":3},"locale":"de"}
 ```
+
+`locale` is the window’s UI message-catalog language as a BCP 47 tag (for example `de` or
+`en-GB`). Without a window or language scope, CLI/MCP hooks receive `en`. This additive
+JSON field changes no WIT signature; older plugins can ignore it. Use it to return translated
+field titles, descriptions and `oneOf` titles from this importer hook.
 
 `values` contains the current visible scalar inputs, including incomplete forms. The host does
 not accept file facts from option values. The hook returns JSON updates to already declared
@@ -1178,6 +1183,14 @@ is available alongside both supported `craft:plugin` WIT versions (0.1 and 0.2);
 Importer entries can use the same general patches. When the file-first form has a selected file,
 the host binds its file conditions before validating patches. Changing the file invalidates older
 patch replies, and the file reader and field hook share one worker slot per dialog.
+
+The general hook still receives the current values directly, with an additive host-supplied
+`$ui_locale` key: for example `{"size":"metric","locale":"fr","$ui_locale":"de"}`.
+The schema validator reserves `$ui_locale`; plugins cannot declare a property with that name.
+The user's `locale` input stays unchanged. The metadata uses the same UI catalog language
+and windowless English fallback as the importer context above. General
+patches can translate `hint`; translated titles, descriptions and `oneOf` titles are supported
+by the file-aware importer reply described above.
 
 A reply maps existing property names to patches, for example:
 
@@ -2003,6 +2016,10 @@ plugin and importer.
 
 ## Importers
 
+The importer run's options carry the host-supplied `$ui_locale` for translating report text,
+for example `{"units":"mm","$ui_locale":"de"}`. It is the window's interface language,
+or `en` without a window. The host adds it after validation; callers cannot supply it.
+
 An importer turns a file of another format into a SolidCraft design. Its manifest says
 `"capabilities": ["formats@0.2"]`, and each of its entries has `"kind": "importer"` and the
 extensions it claims, lowercase without the dot. An importer's effect is `open`: it opens a file
@@ -2137,6 +2154,10 @@ values always take precedence. Automated imports therefore do not depend on earl
   `wasm-tools component new`: the host links no WASI, so a component that imports any is refused.
 
 ## Exporters
+
+The exporter run's options carry the host-supplied `$ui_locale` for translating report text,
+for example `{"units":"mm","$ui_locale":"de"}`. It is the window's interface language,
+or `en` without a window. The host adds it after validation; callers cannot supply it.
 
 An exporter writes the open design as a file of another format. It is an export slot in the sense
 of RFC 0015 §4: its manifest says `"capabilities": ["formats@0.2"]`, and each of its entries has
