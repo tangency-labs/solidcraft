@@ -67,6 +67,7 @@ impl MeshFit for Solidcore {
 
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError> {
         let mesh_fit::MeshRepair { positions, triangles, report: r } = mesh_fit::repair_mesh(positions, triangles, stop).map_err(failed)?;
+        let placed = |ends: [[f64; 3]; 2]| ends.map(|[x, y, z]| Vec3::new(x, y, z));
         let report = MeshRepairReport {
             triangles_before: r.triangles_before,
             triangles_after: r.triangles_after,
@@ -85,7 +86,9 @@ impl MeshFit for Solidcore {
             sheets_left_open: r.sheets_left_open,
             shells_sharing_edges: r.shells_sharing_edges,
             pinched_edges: r.pinched_edges,
-            first_pinched_edge: r.first_pinched_edge.map(|ends| ends.map(|[x, y, z]| Vec3::new(x, y, z))),
+            first_pinched_edge: r.first_pinched_edge.map(placed),
+            first_open_edges: r.first_open_edges.into_iter().map(placed).collect(),
+            first_crowded_edges: r.first_crowded_edges.into_iter().map(placed).collect(),
         };
         Ok(MeshRepair { positions, triangles, report })
     }

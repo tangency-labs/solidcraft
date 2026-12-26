@@ -894,10 +894,11 @@ impl FeatureResult {
     /// Whether a saved model keeps this failing feature's outcome (its error, code, warning and
     /// the state it left, and a sketch's lost projections), so opening the design takes the
     /// failure as it was instead of running the feature again. A kernel panic is no outcome to
-    /// keep (the kernel was replaced after it), and neither a repair's report nor a refusal's list
-    /// of faces is recorded: opening runs those features again, so the list is back.
+    /// keep (the kernel was replaced after it), and neither a repair's report, a refusal's list
+    /// of faces nor where a refused mesh stood is recorded: opening runs those features again, so
+    /// they are back.
     pub fn failure_saved(&self) -> bool {
-        self.error.is_some() && !self.internal && self.repair.is_none() && self.refused_faces.is_none()
+        self.error.is_some() && !self.internal && self.repair.is_none() && self.refused_faces.is_none() && self.refused_at.is_none()
     }
 }
 
@@ -2120,6 +2121,7 @@ impl Model {
                 state: state.clone(),
                 unchecked: None,
                 unretried: false,
+                refused_at: None,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -2409,6 +2411,7 @@ impl Model {
                 state: state.unwrap_or_else(|| before.clone()),
                 unchecked: None,
                 unretried: false,
+                refused_at: None,
             };
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones

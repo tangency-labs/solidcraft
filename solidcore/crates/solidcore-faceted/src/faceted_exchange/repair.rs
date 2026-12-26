@@ -85,6 +85,8 @@ pub const DEBRIS_SHARE: f64 = 0.01;
 /// mill resolves, and above the rounding of single-precision coordinates (what STL holds) a
 /// metre from the origin.
 pub const SAME_CORNER: f64 = 1e-3;
+/// Most edges of each kind a report gives the places of.
+pub const MOST_PLACES: usize = 3;
 /// Largest coordinate (mm) a mesh may have.
 const FARTHEST: f64 = 1e9;
 
@@ -158,12 +160,25 @@ pub struct RepairReport {
     /// The ends of the first edge the surface touches itself along ([`Self::pinched_edges`]),
     /// the lower corner (by x, then y, then z) first, of the edge whose lower corner is lowest.
     pub first_pinched_edge: Option<[V3; 2]>,
+    /// The ends (mm) of the first [`MOST_PLACES`] of the edges that still have one triangle
+    /// ([`Self::open_edges`]), each edge's lower corner (by x, then y, then z) first, the edges
+    /// by their lower corner and then the other: the same whatever order the facets are in.
+    pub first_open_edges: Vec<[V3; 2]>,
+    /// The same of the edges that still have more than two triangles ([`Self::crowded_edges`]).
+    pub first_crowded_edges: Vec<[V3; 2]>,
 }
 
 impl RepairReport {
     /// Whether the repaired mesh is closed: every edge has two triangles.
     pub fn closed(&self) -> bool {
         self.open_edges == 0 && self.crowded_edges == 0
+    }
+
+    /// Counts the open and the crowded edges of a mesh over `points` from how many triangles use
+    /// each edge ([`edge_uses`]), and notes where the first of them are.
+    fn note_edges_left(&mut self, points: &[V3], uses: &HashMap<(u32, u32), u32>) {
+        (self.open_edges, self.first_open_edges) = edges_left(points, uses, |n| n == 1);
+        (self.crowded_edges, self.first_crowded_edges) = edges_left(points, uses, |n| n > 2);
     }
 }
 
@@ -364,8 +379,7 @@ fn keep_whole(
         by_nesting(&mesh.positions, held, &held_given, &[], cancelled)?;
     }
     // The report of the mesh as it comes back.
-    report.open_edges = uses.values().filter(|n| **n == 1).count();
-    report.crowded_edges = uses.values().filter(|n| **n > 2).count();
+    report.note_edges_left(&mesh.positions, &uses);
     report.triangles_after = mesh.triangles.len();
     Ok(Repaired { mesh, report })
 }
@@ -589,8 +603,7 @@ fn attempt(
     // 7. Every shell facing out.
     stop()?;
     let uses = edge_uses(&tris);
-    report.open_edges = uses.values().filter(|n| **n == 1).count();
-    report.crowded_edges = uses.values().filter(|n| **n > 2).count();
+    report.note_edges_left(&points, &uses);
     // The facets as given are followed through the splits and moves as they were made (a facet
     // the passes folded away may have a piece left).
     let given = Given {
@@ -863,6 +876,31 @@ fn edge_uses(triangles: &[Tri]) -> HashMap<(u32, u32), u32> {
         }
     }
     uses
+}
+
+/// How many edges have a number of triangles that `wrong` picks, and the ends of the first
+/// [`MOST_PLACES`] of them, in the order [`RepairReport::first_open_edges`] says.
+fn edges_left(
+    points: &[V3],
+    uses: &HashMap<(u32, u32), u32>,
+    wrong: impl Fn(u32) -> bool,
+) -> (usize, Vec<[V3; 2]>) {
+    let mut count = 0;
+    let mut first: Vec<[V3; 2]> = Vec::new();
+    for (&(a, b), _) in uses.iter().filter(|(_, n)| wrong(**n)) {
+        count += 1;
+        let (Some(&p), Some(&q)) = (points.get(a as usize), points.get(b as usize)) else {
+            continue;
+        };
+        first.push(if cmp_point(&p, &q).is_le() {
+            [p, q]
+        } else {
+            [q, p]
+        });
+        first.sort_by(|[a, b], [c, d]| cmp_point(a, c).then_with(|| cmp_point(b, d)));
+        first.truncate(MOST_PLACES);
+    }
+    (count, first)
 }
 
 /// A triangle's doubled-area vector over corners `a`, `b`, `c` of `points`, zero when one is

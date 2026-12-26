@@ -1923,6 +1923,69 @@ fn inserted_mesh_converts_in_its_owner_from_an_active_ancestor() {
     }
 }
 
+/// A 10 mm square sheet, which the repair cannot close, inserted from an STL as the component
+/// "Scan" and moved by (100, 20, 5), with its mesh body's name.
+fn moved_sheet(tag: &str) -> (Session, String) {
+    let mut stl = String::from("solid sheet\n");
+    for corners in ["vertex 0 0 0\nvertex 10 0 0\nvertex 10 10 0\n", "vertex 0 0 0\nvertex 10 10 0\nvertex 0 10 0\n"] {
+        stl += &format!("facet normal 0 0 1\nouter loop\n{corners}endloop\nendfacet\n");
+    }
+    stl += "endsolid sheet\n";
+    let path = std::env::temp_dir().join(format!("solidcraft-moved-sheet-{tag}-{}.stl", std::process::id()));
+    std::fs::write(&path, stl).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}));
+    std::fs::remove_file(path).unwrap();
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Scan:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Scan:1", "translate": [100, 20, 5], "capture": true}));
+    let body = s.model.state().bodies[0].name.clone();
+    (s, body)
+}
+
+/// Where the first three open edges of [`moved_sheet`] are when it lies at height `z`.
+fn sheet_places(z: u32) -> String {
+    format!("from (100, 20, {z}) to (100, 30, {z}) mm, from (100, 20, {z}) to (110, 20, {z}) mm, from (100, 30, {z}) to (110, 30, {z}) mm and 1 more")
+}
+
+/// #29487: the refusal of a mesh the repair cannot close places the edges left where the view
+/// shows the part, not where its file has it. Moved on by (0, 0, 10), the same command is refused
+/// with the new places, not with the ones it was refused with before.
+#[test]
+fn a_refused_repair_places_the_open_edges_of_a_moved_part() {
+    let (mut s, body) = moved_sheet("command");
+    let before = s.doc.to_json();
+    let refused = |s: &mut Session| s.execute("mesh.convert", &json!({"body": body, "repair": true})).unwrap_err().to_string();
+    let error = refused(&mut s);
+    assert!(error.contains("4 open edges and 0 edges of more than two triangles are left"), "{error}");
+    assert!(error.contains(&sheet_places(5)), "{error}");
+    assert_eq!(refused(&mut s), error);
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Scan:1", "translate": [0, 0, 10], "capture": true}));
+    let error = refused(&mut s);
+    assert!(error.contains(&sheet_places(15)), "{error}");
+}
+
+/// The same for a refused step the timeline already holds: it says the new places once its part
+/// moved, and is not evaluated again while the part stays.
+#[test]
+fn a_refused_repair_in_the_timeline_follows_its_moved_part() {
+    let (mut s, body) = moved_sheet("timeline");
+    let owner = s.doc.model_body_component(s.model.state().body(&body).unwrap());
+    let kind = FeatureKind::MeshConvert { body: body.into(), tolerance: "0.05 mm".into(), method: Default::default(), repair: true };
+    let step = s.doc_mut().add_feature_in(kind, None, owner).unwrap();
+    s.refresh();
+    let error = |s: &Session| s.model.result(step).unwrap().error.clone().unwrap();
+    assert!(error(&s).contains(&sheet_places(5)), "{}", error(&s));
+    let recomputed = s.model.recomputed;
+    s.doc_mut();
+    s.refresh();
+    assert_eq!(s.model.recomputed, recomputed, "nothing moved");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Scan:1", "translate": [0, 0, 10], "capture": true}));
+    assert!(error(&s).contains(&sheet_places(15)), "{}", error(&s));
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(error(&reopened), error(&s));
+}
+
 #[test]
 fn conversion_from_another_branch_names_the_component_to_activate() {
     let mut s = Session::default();
