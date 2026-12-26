@@ -7811,3 +7811,48 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     assert_eq!(reply["thread"]["designation"], "M20");
     assert_eq!(s.model.state().threads.len(), 1);
 }
+
+/// The exact volume and the face count of every body, each closed.
+fn exact_size(s: &mut Session) -> (f64, u64) {
+    let measured = run(s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert!(bodies.iter().all(|b| b["closed"] == json!(true)), "{measured}");
+    (bodies.iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum(), bodies.iter().map(|b| b["faces"].as_u64().unwrap()).sum())
+}
+
+/// A block with `cuts` made in it in their order.
+fn block_cut(size: [f64; 3], cuts: &[&Value]) -> (f64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, 0], "body_name": "A"}));
+    for cut in cuts {
+        let made = run(&mut s, "solid.hole", (*cut).clone());
+        assert!(made["warning"].is_null(), "{made}");
+    }
+    exact_size(&mut s)
+}
+
+/// #40892: a modelled thread that breaks into a counterbore or a countersink made before it has
+/// all its turns, from the top face down, as when the thread is made first.
+///
+/// The counterbore's part by calculation: the block with the thread alone, 14304.4460 mm³, and with
+/// the counterbored hole alone, 14154.9558 mm³, less the block's 14400 mm³, and the volume both
+/// cuts take away, 15.640 mm³ (integrated over the thread alone in the block), is 14075.042 mm³,
+/// within 0.02 mm³. Without the turns above the counterbore's floor it is 3.78 mm³ more.
+#[test]
+fn a_modelled_thread_that_breaks_into_a_counterbore_or_countersink_keeps_every_turn() {
+    let counterbore = json!({"position": [51.3, 22.8, 8], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2});
+    let thread = json!({"position": [48.9, 19, 8], "direction": [0, 0, -1], "thread": "M5x0.8", "modeled": true, "depth": 6});
+    let block = [60.0, 30.0, 8.0];
+    let (volume, faces) = block_cut(block, &[&counterbore, &thread]);
+    assert!((volume - 14075.042).abs() < 0.02, "{volume}");
+    assert_eq!(faces, 42);
+
+    let countersink = json!({"position": [40, 25, 16], "diameter": 5, "type": "countersink", "cs_diameter": 9});
+    let thread =
+        json!({"position": [37.81855717713672, 20.924041681938064, 16], "direction": [0, 0, -1], "thread": "M6x1", "modeled": true, "depth": 5});
+    let block = [80.0, 50.0, 16.0];
+    let (volume, faces) = block_cut(block, &[&countersink, &thread]);
+    let (other_order, _) = block_cut(block, &[&thread, &countersink]);
+    assert!((volume - other_order).abs() < 2e-3, "{volume} with the countersink first, {other_order} with the thread first");
+    assert_eq!(faces, 30);
+}
