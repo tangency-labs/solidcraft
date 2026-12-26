@@ -1756,6 +1756,198 @@ fn emboss_and_deboss_on_a_face() {
     assert!(s.execute("solid.emboss", &json!({"sketch": "Logo", "depth": 1, "mode": "sideways"})).is_err());
 }
 
+/// Ribs drawn up to a round boss: on a radius 90 plate 8 thick stands a radius 40 boss, 60 high, and
+/// each 6 mm rib's curves run from the boss's wall at z = 50 out to x = 60 and down to the plate at
+/// x = 80. An end on the wall used to touch it along one line, with a sliver face to each side of it,
+/// and copies of such a rib could fail to join (#29931).
+///
+/// One rib adds its outline, 42 x 60 + 42 x 20 / 2, times 6, less the part the boss takes: 42 times the
+/// integral of sqrt(1600 - y^2) over y from -3 to 3, which is 3 sqrt(1591) + 1600 asin(3 / 40). The boss
+/// and the plate have 5 faces, and each rib adds its two sides, its top and its slope.
+fn assert_ribs_on_a_boss(s: &mut Session, ribs: u32) {
+    let pi = std::f64::consts::PI;
+    let one = 6.0 * (42.0 * 60.0 + 420.0) - 42.0 * (3.0 * 1591.0_f64.sqrt() + 1600.0 * 0.075_f64.det_asin());
+    let want = pi * (90.0 * 90.0 * 8.0 + 40.0 * 40.0 * 52.0) + f64::from(ribs) * one;
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-6, "{ribs} ribs: {got} vs {want}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.bodies[0].body.face_count(), 5 + 4 * ribs as usize, "{ribs} ribs: no slivers");
+}
+
+#[test]
+fn a_rib_whose_end_is_drawn_on_a_round_wall_meets_it_across_the_whole_thickness() {
+    for extend in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 90, "height": 8, "base": [0, 0, 0], "operation": "new", "body_name": "Body1"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 60, "base": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 50], [60, 50], [80, 8]], "ids": ["top", "slope"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top", "slope"], "extend": extend, "name": "Rib1"}));
+        assert_ribs_on_a_boss(&mut s, 1);
+        run(
+            &mut s,
+            "solid.pattern.circular",
+            json!({"features": ["Rib1"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "count": 8}),
+        );
+        assert_ribs_on_a_boss(&mut s, 8);
+    }
+}
+
+/// The same rib drawn flush with the boss's top, from its upper edge at z = 60: the end meets the wall
+/// across the whole thickness there too. Its outline is 52 high: 52 x 60 + 52 x 20 / 2.
+#[test]
+fn a_rib_drawn_flush_with_the_top_of_a_round_wall_meets_it_across_the_whole_thickness() {
+    for (extend, symmetric) in [(false, false), (true, false), (false, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 90, "height": 8, "base": [0, 0, 0], "operation": "new", "body_name": "Body1"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 60, "base": [0, 0, 0], "operation": "join"}));
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 60], [60, 60], [80, 8]], "ids": ["top", "slope"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top", "slope"], "extend": extend, "symmetric": symmetric}));
+        let want = 6.0 * (52.0 * 60.0 + 520.0) - 52.0 * (3.0 * 1591.0_f64.sqrt() + 1600.0 * 0.075_f64.det_asin());
+        let got = volume(&mut s) - before;
+        let faces = s.model.state().bodies[0].body.face_count();
+        assert!((got - want).abs() < 1e-6 && faces == 9, "extend {extend}, symmetric {symmetric}: {got} vs {want}, {faces} faces");
+    }
+}
+
+/// An end in a post thinner than the rib has no material at the rib's faces to run on to, so it is not
+/// run out of the post's far side, at x = 10.
+#[test]
+fn a_rib_ending_in_a_post_thinner_than_itself_stays_on_its_side() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [0, -10, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 20, "corner": [10, -1, 4], "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": true}));
+    assert!(in_body(&s, "Body1", [20.0, 2.5, 9.0]), "the rib");
+    assert!(!in_body(&s, "Body1", [9.5, 2.5, 9.0]) && !in_body(&s, "Body1", [9.5, 0.0, 9.0]), "past the post");
+}
+
+/// The same post with a thick wall 0.05 mm behind it, both standing on one plate: the wall is wide
+/// enough for the rib, but it is across a gap, so the rib doesn't fill the gap to reach it.
+#[test]
+fn a_rib_ending_in_a_thin_post_does_not_cross_a_narrow_gap_to_the_wall_behind_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [0, -10, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 20, "corner": [10, -1, 4], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 3.95, "width": 8, "height": 20, "corner": [6, -4, 4], "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false}));
+    assert!(in_body(&s, "Body1", [20.0, 2.5, 9.0]), "the rib");
+    assert!(!in_body(&s, "Body1", [9.975, 0.0, 9.0]) && !in_body(&s, "Body1", [9.975, 2.5, 9.0]), "the gap");
+}
+
+/// The rib's end drawn 0.002 mm inside the post, with a wide wall 0.002 mm past the post's face:
+/// a gap that close to the end is still a gap, so the rib doesn't run on into the wall.
+#[test]
+fn a_rib_ending_a_hair_inside_a_post_does_not_cross_a_gap_just_past_its_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [0, -10, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 2, "height": 20, "corner": [10, -1, 4], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 3.998, "width": 8, "height": 20, "corner": [6, -4, 4], "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[10.002, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false}));
+    assert!(in_body(&s, "Body1", [20.0, 2.5, 9.0]), "the rib");
+    assert!(!in_body(&s, "Body1", [9.999, 0.0, 9.0]) && !in_body(&s, "Body1", [9.999, 2.5, 9.0]), "the gap");
+}
+
+/// A round post barely thicker than the rib, r 3.005 against 6: at the rib's faces it is only
+/// 2 sqrt(3.005^2 - 9) = 0.35 deep, so the end stops inside it and not past its far side. The rib adds
+/// 40 x 6 x 10 less the half of the post it runs into: 10 times 3 sqrt(r^2 - 9) + r^2 asin(3 / r).
+#[test]
+fn a_rib_ending_on_a_round_post_barely_thicker_than_itself_stays_inside_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 4, "corner": [-10, -10, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3.005, "height": 20, "base": [0, 0, 4], "operation": "join"}));
+    let before = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[3.005, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false}));
+    let r: f64 = 3.005;
+    let want = 10.0 * (240.0 - 3.0 * (r * r - 9.0).sqrt() - r * r * (3.0 / r).det_asin());
+    let got = volume(&mut s) - before;
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+}
+
+/// A symmetric rib's end drawn on a round wall goes on into it too. Without a slab above the line the
+/// rib runs down to the plate alone, 10; with one it fills the 20 between the two. It is that high
+/// times 40 x 6 from the post's axis, less the half of the post it runs into:
+/// 3 sqrt(r^2 - 9) + r^2 asin(3 / r) for r = 10.
+#[test]
+fn a_symmetric_rib_ending_on_a_round_wall_meets_it_across_the_whole_thickness() {
+    for (slab, high) in [(false, 10.0), (true, 20.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "corner": [-15, -15, 0], "operation": "new", "body_name": "Body1"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 4], "operation": "join"}));
+        if slab {
+            run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "corner": [-15, -15, 24], "operation": "join"}));
+        }
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 14], [40, 14]], "ids": ["top"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false, "symmetric": true}));
+        let want = high * (240.0 - 3.0 * 91.0_f64.sqrt() - 100.0 * 0.3_f64.det_asin());
+        let got = volume(&mut s) - before;
+        assert!((got - want).abs() < 1e-4, "slab {slab}: {got} vs {want}");
+    }
+}
+
+/// A symmetric rib's end drawn on a round flange, r 10 from z = 12 to 16, held on a stem of r 2 above
+/// the plate, with a slab over it all, so that the rib runs both ways. Below and above the flange
+/// nothing is at x = 10, so the end's edge can't go on as a whole: the rib stays where it was drawn,
+/// not run into the open there.
+#[test]
+fn a_symmetric_rib_end_does_not_run_into_the_gap_below_a_round_flange() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "corner": [-15, -15, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 8, "base": [0, 0, 4], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 4, "base": [0, 0, 12], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 30, "height": 20, "corner": [42, -15, 4], "operation": "join"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "corner": [-15, -15, 24], "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false, "symmetric": true}));
+    for (z, what) in [(8.0, "below"), (20.0, "above")] {
+        assert!(in_body(&s, "Body1", [20.0, 2.5, z]), "the rib {what} the line");
+        assert!(!in_body(&s, "Body1", [9.8, 0.0, z]) && !in_body(&s, "Body1", [9.8, 2.5, z]), "{what} the flange");
+    }
+}
+
+/// `rib-ends-on-round-wall-0.69.0.sc` was saved by the 0.69.0 release: the eight ribs of
+/// [`assert_ribs_on_a_boss`], with two slivers at each. It rebuilds without them; where the rebuild
+/// says it came out differently it keeps the saved shape, and Undo shows the new one.
+#[test]
+fn ribs_ending_on_a_round_wall_saved_by_0_69_0_rebuild_without_slivers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-ends-on-round-wall-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.model.state().bodies[0].body.face_count(), 53, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    if said.contains("came out differently") {
+        assert_eq!(opened.model.state().bodies[0].body.face_count(), 53, "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    assert_ribs_on_a_boss(&mut opened, 8);
+}
+
 /// `rib-slanted-wall-0.63.0.sc` was saved by SolidCraft 0.63.0 from the design above, when the
 /// rib left a wedge of air against the short boss. Opened now, the rebuild says it came out
 /// differently, keeps it as saved, and Undo shows it filled.
@@ -7630,6 +7822,79 @@ fn an_emboss_that_works_has_no_warning() {
         let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 2, "mode": mode}));
         assert!(reply["warning"].is_null(), "{mode}: {reply}");
         run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+/// A Deboss run to the plate's thickness or past it leaves nothing under its profile: a hole, not a
+/// recess. It still builds, with the exact volume of the hole, and says so by the body's name; one
+/// that stops short says nothing. A raised Emboss never does. Picking the face takes the same road.
+#[test]
+fn a_deboss_that_goes_right_through_the_body_says_so() {
+    for face in [false, true] {
+        for (depth, through) in [(0.5, false), (1.99, false), (2.0, true), (5.0, true), (1000.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "body_name": "Plate"}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 2]}, "name": "Logo"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Logo", "depth": depth, "mode": "deboss"});
+            if face {
+                params["face"] = json!([20, 20, 2]);
+            }
+            let reply = run(&mut s, "solid.emboss", params);
+            let warning = reply["warning"].as_str().unwrap_or_default();
+            let what = format!("face={face} depth={depth}: {reply}");
+            if through {
+                assert!(warning.contains("the deboss cuts through `Plate`"), "{what}");
+            } else {
+                assert!(reply["warning"].is_null(), "{what}");
+            }
+            assert!(rel(volume(&mut s), 3200.0 - 100.0 * f64::min(depth, 2.0)) < 1e-9, "{what}");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(rel(volume(&mut s), 3200.0) < 1e-12, "{what}");
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 2]}, "name": "Logo"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 5}));
+    assert!(reply["warning"].is_null(), "{reply}");
+
+    // Two profiles, two tools: the floors are looked for on both.
+    for face in [false, true] {
+        for (depth, through) in [(0.5, false), (5.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 2, "body_name": "Plate"}));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 2]}, "name": "Logo"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [25, 25], "p1": [35, 35]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Logo", "depth": depth, "mode": "deboss"});
+            if face {
+                params["face"] = json!([20, 20, 2]);
+            }
+            let reply = run(&mut s, "solid.emboss", params);
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("cuts through `Plate`")), through, "face={face} depth={depth}: {reply}");
+            assert!(rel(volume(&mut s), 3200.0 - 200.0 * f64::min(depth, 2.0)) < 1e-9, "face={face} depth={depth}");
+        }
+    }
+
+    // Round a tube's 2 mm wall the floor follows the face, and is found there too. A depth that
+    // reaches the inner wall is refused, so no case here goes through.
+    for depth in [1.0, 1.9] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 30, "body_name": "Tube"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Logo"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-4, 10], "p1": [4, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": [0, -20, 15]}));
+        assert!(reply["warning"].is_null(), "depth={depth}: {reply}");
     }
 }
 
