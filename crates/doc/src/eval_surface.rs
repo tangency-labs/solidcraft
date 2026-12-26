@@ -3786,6 +3786,61 @@ mod tests {
         assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the edge at")), "{warning:?}");
     }
 
+    /// Two picks of one body in different frames are told apart by the face they are on, not by its
+    /// number in each frame. A 40 × 20 × 10 box in a part shown 100 along x, its shown body
+    /// numbered otherwise (the box turned by 180° about its middle, which is the same box with the
+    /// numbers of its ends swapped, as a move that makes a body anew may leave it). The end at
+    /// x = 0, picked where it is modelled, and the other one, picked where it is shown at x = 140,
+    /// have one number and are two copies, 20 · 10 = 200 each, at x = 0 and x = 140. The end at
+    /// x = 0 picked in both frames has two numbers and is copied once, said so.
+    #[test]
+    fn untrim_tells_picks_of_one_body_in_two_frames_apart_by_their_face() {
+        let at = |x: f64, y: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+        let mut doc = Document::new("frames");
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        doc.occurrences.last_mut().unwrap().transform = at(100.0, 0.0);
+        let face = |x: f64, shown_pick: bool| UntrimFace { body: "Box".into(), point: crate::Position(Vec3::new(x, 10.0, 5.0)), shown_pick };
+        let mut own = ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap(), 0);
+        (own.component, own.transferred) = (part, true);
+        let turned = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [140.0, 20.0, 0.0, 1.0]];
+        let shown = ModelBody::new("Box".into(), kernel::transform_matrix(&own.body, turned).unwrap(), 0);
+        let number = |body: &ModelBody, x: f64| crate::appearance::face_index_at(body, Vec3::new(x, 10.0, 5.0)).unwrap();
+        assert_eq!(number(&own, 0.0), number(&shown, 140.0));
+        assert_ne!(number(&own, 0.0), number(&shown, 100.0));
+        let moved = std::sync::Arc::new(std::sync::Mutex::new(crate::eval::FrameBodies::default()));
+        moved.lock().unwrap().keep(&own, &at(100.0, 0.0), &shown);
+        let ask = UntrimAsk { holes: Some(Vec::new()), outer: kernel::UntrimOuter::Span, in_place: false };
+        for (picks, copies) in [
+            ([face(0.0, false), face(140.0, true)], vec![0.0, 140.0]),
+            ([face(140.0, true), face(0.0, false)], vec![140.0, 0.0]),
+            ([face(0.0, false), face(100.0, true)], vec![0.0]),
+            ([face(100.0, true), face(0.0, false)], vec![100.0]),
+        ] {
+            let mut design = doc.clone();
+            let [first, second] = picks.clone();
+            let kind = FeatureKind::SurfaceUntrim {
+                face: FaceAt { body: first.body, point: first.point },
+                holes: Some(Vec::new()),
+                additional_faces: vec![second],
+                outer: true,
+                full: false,
+                in_place: false,
+                shown_pick: first.shown_pick,
+            };
+            design.add_feature(kind, None).unwrap();
+            let f = design.features.last().unwrap().clone();
+            let mut st = ModelState { bodies: vec![own.clone()], frame_bodies: std::sync::Arc::downgrade(&moved), ..ModelState::default() };
+            let mut warning = None;
+            untrim_faces(&design, &mut st, &f, &picks, &ask, &mut warning).unwrap();
+            let made: Vec<(f64, f64)> = st.bodies[1..].iter().map(|b| kernel::measure(&b.body).unwrap()).map(|m| (m.bbox.min.x, m.area)).collect();
+            assert_eq!(made.len(), copies.len(), "{picks:?}: {made:?}");
+            for ((x, area), want) in made.iter().zip(&copies) {
+                assert!((x - want).abs() < 1e-6 && (area - 200.0).abs() < 1e-6, "{picks:?}: {made:?}");
+            }
+            assert_eq!(warning.is_some_and(|w: String| w.contains("already picked")), copies.len() == 1, "{picks:?}");
+        }
+    }
+
     fn too_large(why: &str) -> DocError {
         DocError::Kernel(kernel::KernelError::TooLarge(why.into()))
     }
