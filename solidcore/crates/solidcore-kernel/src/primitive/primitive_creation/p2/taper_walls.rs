@@ -3032,7 +3032,7 @@ fn walls_closing_at_apexes(
         // cap, as where the walls close lower; a section left open would pinch the far cap,
         // and is refused there
         let far_end = round.is_none() && (1.0 - f_event) * input.height.abs() <= tol;
-        let f = if round.is_some() {
+        let mut f = if round.is_some() {
             top
         } else if far_end {
             1.0
@@ -3097,12 +3097,51 @@ fn walls_closing_at_apexes(
                 ) else {
                     return sections.refuse(TaperCornerRefusal::Apart, at(&sections.ins, wa)?);
                 };
-                if ea.distance(eb) > tol {
-                    // they close where the rest of the section is open: refused where they
-                    // meet, at its height (as `walls_meet`)
-                    return Ok(refuse_closing_at(apex + f * h, f, ClosingPart::Strip));
+                // where one ends before the other (`Some(true)`: `wa`), it alone closes there, and
+                // the other goes on (solidcraft#39691)
+                let early = (ea.distance(eb) > tol).then(|| ea.distance(apex) < eb.distance(apex));
+                let c = if early == Some(false) {
+                    wa
+                } else {
+                    at(&prev, wa)?
+                };
+                let d = if early == Some(true) {
+                    wb
+                } else {
+                    at(&next, wb)?
+                };
+                if let Some(first) = early {
+                    let (joint, on, other) = if first {
+                        (at(&sections.ins, wa)?, c, d)
+                    } else {
+                        (at(&sections.outs, wb)?, d, c)
+                    };
+                    let smooth = at_ref(&sections.pieces, joint)?.kind == PieceKind::Ruling;
+                    if !(smooth && sections.grows(on)?) {
+                        // they close where the rest of the section is open: refused where they
+                        // meet, at its height (as `walls_meet`)
+                        return Ok(refuse_closing_at(apex + f * h, f, ClosingPart::Strip));
+                    }
+                    // it goes on smoothly into a round (a slot's side into its end), which
+                    // touches the other wall at that height but for rounding, and crosses it from
+                    // there on
+                    let (round, wall) = (sections.wall(on)?, sections.wall(other)?);
+                    let left = |f: f64| round_contact(round, wall, moves, f, n).map(|(g, _)| g);
+                    if let (Some(g0), Some(g1)) = (left(f_cur), left(f)) {
+                        if g1 > 0.0 {
+                            let touch = f + (f - f_cur) * (g1 / (g0 - g1));
+                            if !(g0 > g1 && touch <= 1.0 && within(f, touch)) {
+                                return Ok(refuse_closing_at(apex + f * h, f, ClosingPart::Strip));
+                            }
+                            f = touch;
+                        }
+                    }
                 }
-                let end = 0.5 * (ea + eb);
+                let end = match early {
+                    Some(true) => ea,
+                    Some(false) => eb,
+                    None => 0.5 * (ea + eb),
+                };
                 sections.pieces.push(Piece {
                     a: at(&sections.wall_of, wa)?,
                     b: at(&sections.wall_of, wb)?,
@@ -3116,12 +3155,14 @@ fn walls_closing_at_apexes(
                     toward: None,
                 });
                 sections.end(sections.pieces.len() - 1, f, end)?;
-                sections.end(at(&sections.ins, wa)?, f, end)?;
-                sections.end(at(&sections.outs, wb)?, f, end)?;
-                let c = at(&prev, wa)?;
-                let d = at(&next, wb)?;
-                *live.get_mut(wa).ok_or_else(|| defect(WALL_INDEX))? = false;
-                *live.get_mut(wb).ok_or_else(|| defect(WALL_INDEX))? = false;
+                if d != wb {
+                    sections.end(at(&sections.outs, wb)?, f, end)?;
+                    *live.get_mut(wb).ok_or_else(|| defect(WALL_INDEX))? = false;
+                }
+                if c != wa {
+                    sections.end(at(&sections.ins, wa)?, f, end)?;
+                    *live.get_mut(wa).ok_or_else(|| defect(WALL_INDEX))? = false;
+                }
                 set(&mut next, c, d)?;
                 set(&mut prev, d, c)?;
                 // the walls left close at its far end with them: the section shrinks
