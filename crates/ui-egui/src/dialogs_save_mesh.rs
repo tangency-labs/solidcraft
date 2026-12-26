@@ -1022,8 +1022,7 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     }
     let (format, ext) = FORMATS.get(k.format).map_or(("stl", "stl"), |f| (f.1, f.2));
     let bodies = crate::selection::items(inputs, 0).body_names();
-    let default_name = crate::export_name::default_for_bodies(app, &bodies);
-    let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
+    let name = crate::export_name::offered_for_mesh(app, &bodies);
     if !app.policy.locks("save_mesh_format") {
         app.preferences.save_mesh_format = format.into();
     }
@@ -2521,6 +2520,34 @@ mod tests {
         h.app.preferences.export_name = "{body}".into();
         let default_name = crate::export_name::default_for_bodies(&h.app, &both);
         assert_eq!(crate::export_name::offered(&h.app, Some("Base"), &default_name), "Base");
+    }
+
+    /// #35733: a component picked in the browser, then File › Export › STL, offered its first body's name.
+    #[test]
+    fn a_picked_component_is_saved_as_mesh_under_its_name() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"corner":[20,0,0],"body_name":"Bed"})).unwrap();
+        let hinge = h.app.run("component.create", json!({"name":"Hinge","activate":true})).unwrap()["component"].as_u64().unwrap();
+        for (name, x) in [("Leaf", 0), ("Pin", 10)] {
+            h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let names = seen.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, _| {
+            names.borrow_mut().push(name.to_string());
+            Box::pin(std::future::ready(None))
+        }));
+        for (template, offered) in [("", "Hinge.stl"), ("{component}", "Hinge.stl"), ("{body}", "Leaf.stl")] {
+            h.app.preferences.export_name = template.into();
+            h.app.tree.picked_components = vec![hinge];
+            h.app.start("file.save_mesh");
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 2, "both bodies of the component");
+            crate::dialogs::confirm(&mut h.app);
+            h.frames(3);
+            h.settle();
+            assert_eq!(seen.borrow_mut().drain(..).collect::<Vec<_>>(), [offered], "{template:?}");
+        }
     }
 
     #[test]
