@@ -1,0 +1,1 @@
+blend: rounds or chamfers over a narrow strip keep what stands on the strip joined to the part (#36570)
