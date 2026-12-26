@@ -4,5 +4,5 @@
 //! coordinates) and which placement of its component. The measured number is not saved: it is
 //! measured again when it is asked for. Older designs have none and are written as before. The last
 //! release warns about the newer format number, opens what it can read and keeps the list when it
-//! saves; it does not follow a body it renames there, so such a measurement is found by the feature
-//! that made the body.
+//! saves; it does not follow a body it renames there, so such a measurement is lost until it is
+//! picked again.

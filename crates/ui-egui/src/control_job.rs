@@ -228,6 +228,9 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Every kept measurement, 1,000 at most, each a measure of two faces, edges or bodies. The
+    // copy shares what the design measured before.
+    "measurement.list",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -444,6 +447,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.minimum_radius"
             | "inspect.silhouette"
             | "inspect.section.measure"
+            | "measurement.list"
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
@@ -3849,7 +3853,15 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in [
+            "model.edges",
+            "model.faces",
+            "model.select",
+            "inspect.machinability",
+            "inspect.center_of_mass",
+            "assembly.mass_properties",
+            "measurement.list",
+        ] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }

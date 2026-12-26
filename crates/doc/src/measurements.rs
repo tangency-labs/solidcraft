@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::ObjectId;
+use crate::{Document, FeatureKind};
 
 /// Most measurements a design keeps.
 pub const MAX_MEASUREMENTS: usize = 1000;
@@ -73,4 +74,44 @@ impl KeptMeasurement {
     pub fn name_is_valid(name: &str) -> bool {
         !name.trim().is_empty() && name.chars().count() <= MAX_MEASUREMENT_NAME_CHARS && !name.chars().any(char::is_control)
     }
+}
+
+impl Document {
+    /// Whether a measurement of a body `maker` made is on the one `other` makes under its name: the
+    /// same feature, a maker that was not recorded, or the sheet Convert to Sheet Metal remade it as.
+    fn makes_the_same_body(&self, maker: u64, other: u64) -> bool {
+        maker == other
+            || maker == 0
+            || self.feature(maker).is_some()
+                && self.feature(other).is_some_and(|f| matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. }))
+    }
+
+    /// Kept measurements follow their body through `renames`, made at once: the feature that made
+    /// each body, its old name and its new one. A body of the same old name that another feature
+    /// made (suppressed now, say) keeps its measurements under that name. One of a body that is
+    /// gone stays gone when another body its feature made takes the name: found by that name it
+    /// would give that body's value.
+    pub fn rename_measured_bodies(&mut self, renames: &[(u64, String, String)]) {
+        if self.measurements.is_empty() || renames.is_empty() {
+            return;
+        }
+        let mut measurements = std::mem::take(&mut self.measurements);
+        for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+            let its = |maker: &u64| self.makes_the_same_body(item.maker, *maker);
+            if let Some((.., new)) = renames.iter().find(|(maker, old, _)| *old == item.body && its(maker)) {
+                item.body.clone_from(new);
+            } else if renames.iter().any(|(maker, _, new)| *new == item.body && its(maker)) {
+                item.gone = true;
+            }
+        }
+        self.measurements = measurements;
+    }
+}
+
+/// The bodies of feature `maker` whose names, stored in `before` place by place, are others in
+/// `after`: its bodies built again found theirs taken. As [`Document::rename_measured_bodies`]
+/// takes them. A name that only moved to another place is no rename.
+pub fn renamed_in_place(maker: u64, before: &[String], after: &[String]) -> Vec<(u64, String, String)> {
+    let moved = |(old, new): &(&String, &String)| old != new && !old.is_empty() && !new.is_empty() && !after.contains(old) && !before.contains(new);
+    before.iter().zip(after).filter(moved).map(|(old, new)| (maker, old.clone(), new.clone())).collect()
 }

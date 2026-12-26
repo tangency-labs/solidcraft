@@ -94,7 +94,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("library.places.list", "lists the library places"),
     ("markup.list", "lists records"),
     ("material.list", "lists a catalog"),
-    ("measurement.list", "lists records"),
     ("motion.list", "lists records"),
     ("named_selection.list", "lists records"),
     ("note.list", "lists records"),

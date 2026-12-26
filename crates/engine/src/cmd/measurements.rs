@@ -63,8 +63,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("measurement: id → deleted: id"),
 ];
 
-/// How a reason speaks of what a measurement measures.
-const MEASURED: Words = Words { on_it: "", done: "measured", gone: "no longer exists" };
+/// How what a measurement measures is looked for, and how a reason speaks of it.
+const MEASURED: Words = Words { renamed: false, on_it: "", done: "measured", gone: "no longer exists" };
 
 /// The model as every measurement of one call reads it.
 struct Scene {
@@ -108,21 +108,20 @@ impl Scene {
     /// The placement of `body` that `item` was picked in, or where that stands now.
     fn placement(&self, s: &Session, item: &MeasuredItem, body: &str) -> std::result::Result<&Placed, (State, String)> {
         let all = || self.of_body.get(body).into_iter().flatten().filter_map(|i| self.placed.get(*i));
-        let only = |fits: &dyn Fn(&&Placed) -> bool| {
-            let mut found = all().filter(fits);
-            found.next().filter(|_| found.next().is_none())
-        };
-        // The component was put into another one, or taken out of it: the same occurrence, by
-        // another path.
-        let same_occurrence = || only(&|p| !p.path.is_empty() && p.path.last() == item.path.last());
-        // The body is in another component now, or back in the one it came from: the placement
-        // that shares most of the way from the top, when only one does.
+        if let Some(found) = all().find(|p| p.path == item.path) {
+            return Ok(found);
+        }
+        // The body is in another component now, or back in the one it came from (a step that moves
+        // it, suppressed or not): the placement that shares most of the way from the top, when only
+        // one does and the rest of the way there was the only one. A component put into another
+        // one takes its measurements along when that is done (`occurrence.reparent`).
         let moved = |p: &&Placed| p.component != item.component;
         let shared = |p: &Placed| p.path.iter().zip(&item.path).take_while(|(a, b)| a == b).count();
         let most = all().filter(moved).map(shared).max();
-        let elsewhere = || only(&|p| moved(p) && Some(shared(p)) == most);
-        let found = all().find(|p| p.path == item.path).or_else(same_occurrence).or_else(elsewhere);
-        if let Some(found) = found {
+        let mut there = all().filter(|p| moved(p) && Some(shared(p)) == most);
+        if let (Some(found), None) = (there.next(), there.next())
+            && item.path.get(shared(found)..).is_some_and(|rest| the_only_way(s, rest))
+        {
             return Ok(found);
         }
         // Never another placement than the one picked: that would be another number.
@@ -138,10 +137,23 @@ impl Scene {
             return Err((State::Lost, format!("{what} was replaced by another one")));
         }
         if all().any(|p| moved(&p)) {
-            return Err((State::Lost, format!("the body `{body}` was moved to a component that is placed more than once")));
+            return Err((
+                State::Lost,
+                format!("the body `{body}` was moved to another component, and which placement of it was measured can't be told"),
+            ));
         }
         Err((State::NotNow, format!("{what} is not placed now: the feature that places it, or the active configuration, leaves it out")))
     }
+}
+
+/// Whether each of the occurrences `ids` is there and is the only placement of its component in
+/// its parent: what was in it was in no other one.
+fn the_only_way(s: &Session, ids: &[u64]) -> bool {
+    let placed: Vec<_> = if ids.is_empty() { Vec::new() } else { s.doc.active_occurrences().map(|o| (o.id, (o.parent, o.component))).collect() };
+    ids.iter().all(|id| {
+        let of = placed.iter().find(|(o, _)| o == id).map(|(_, of)| of);
+        of.is_some_and(|of| placed.iter().filter(|(_, other)| other == of).count() == 1)
+    })
 }
 
 /// What an item measures, found in the model as it is now.
@@ -209,8 +221,10 @@ pub(super) struct Stood {
     /// The face or edge, as the body calls it (empty for a body), and the point picked on it.
     pub(super) name: String,
     pub(super) at: Option<Vec3>,
-    pub(super) component: u64,
     pub(super) path: Vec<u64>,
+    /// The body as the design showed it there, and its own coordinates to the world's.
+    pub(super) shown: ModelBody,
+    pub(super) frame: Mat,
 }
 
 /// Where each item of the kept measurements stands, in their order (`None`: it does not now).
@@ -230,8 +244,9 @@ pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
             body: spot.body.name.clone(),
             name: spot.index.and_then(|i| names.get(i).cloned()).unwrap_or_default(),
             at: spot.at.map(Vec3::from),
-            component: spot.placed.component,
             path: spot.placed.path.clone(),
+            shown: scene.world.body(&spot.placed.world)?.clone(),
+            frame: spot.placed.frame,
         })
     };
     s.doc.measurements.iter().flat_map(|m| &m.items).map(stood).collect()

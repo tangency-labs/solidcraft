@@ -9239,7 +9239,8 @@ impl Document {
     /// Update all document maps, tables, and browser lists simultaneously for a batch of accepted
     /// `(old, new)` body renames (safe for both chains and cycles), running one pass over list
     /// collections (`appearances.faces`, `configs.columns`, `browser_groups`, `named_selections`,
-    /// `browser_order`, `measurements`).
+    /// `browser_order`). Kept measurements need the feature that made each body too
+    /// ([`Document::rename_measured_bodies`]).
     pub fn rename_body_keys_batch(&mut self, pairs: &[(String, String)]) {
         if pairs.is_empty() {
             return;
@@ -9397,21 +9398,6 @@ impl Document {
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {
             v.iter_mut().for_each(rename);
         }
-        // Kept measurements follow their body as saved selections do. One of a body that is gone
-        // stays gone when another body its feature made takes the name: found by that name it would
-        // give that body's value. A body another feature made is told apart by its maker.
-        let features = &self.features;
-        let made_with = |maker: u64, new: &str| {
-            let old = pairs.iter().filter(|(_, n)| *n == new).map(|(old, _)| *old);
-            features.iter().any(|f| f.id == maker && old.clone().chain([new]).any(|name| f.body_names.iter().any(|b| b == name)))
-        };
-        for item in self.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
-            if let Some(&new) = renames.get(item.body.as_str()) {
-                item.body = new.to_string();
-            } else if targets.contains(item.body.as_str()) && made_with(item.maker, &item.body) {
-                item.gone = true;
-            }
-        }
     }
 
     /// Record one simultaneous body rename step (`pairs`) on this design, assigning a unique
@@ -9529,6 +9515,7 @@ impl Document {
             return None;
         }
         let mut rename: Option<(String, String)> = None;
+        let mut maker = 0;
         for (a, b) in previous.features.iter().zip(&self.features) {
             if a.id != b.id {
                 return None;
@@ -9549,7 +9536,7 @@ impl Document {
                 let pair = (current?.clone(), name.clone());
                 match &rename {
                     Some(r) if *r != pair => return None,
-                    _ => rename = Some(pair),
+                    _ => (rename, maker) = (Some(pair), a.id),
                 }
             }
         }
@@ -9576,6 +9563,7 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        expected.rename_measured_bodies(&[(maker, old.clone(), new.clone())]);
         // The first edit after an undo raises the id counter past every id given out: not a change to a body.
         expected.next_id = self.next_id;
         // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).

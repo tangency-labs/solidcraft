@@ -519,10 +519,12 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     d.named_selections = selections;
 }
 
-/// Kept measurements of a component's bodies (those of `old` that `names` picks), each `stood`
-/// where it was before, measure the bodies `new` picks, which took their places: the one of the
-/// same name, else the same solid. They call its faces and edges what it calls them, in the same
-/// one of the placements `own`.
+/// Kept measurements of the bodies of `old` that `names` picks, in one of the placements `own` of
+/// their component and each `stood` where it was before, measure the bodies `new` picks, which
+/// took their places there: the same solid where the design shows it, the one of the same name
+/// first. A body in separate pieces has a body for each piece now: a face or an edge of it is on
+/// the one that has it where it was, and the body as a whole is no one body any more, so what
+/// measured it is lost. So is one whose face or edge none of them has there.
 fn rename_measured_bodies(
     s: &mut Session,
     old: &ModelState,
@@ -535,42 +537,54 @@ fn rename_measured_bodies(
         return;
     }
     let state = s.model.state();
-    let old_bodies: Vec<&ModelBody> = old.bodies.iter().filter(|b| names(b)).collect();
-    let now: Vec<&ModelBody> = state.bodies.iter().filter(|b| new(b)).collect();
+    let makers: BTreeMap<&str, u64> = state.bodies.iter().filter(|b| new(b)).map(|b| (b.definition_name(), b.feature)).collect();
+    let world = s.world_state().ok();
     let placed = s.placed_document().body_frames_with_source(&state);
-    let components: BTreeMap<u64, u64> = s.doc.occurrences.iter().map(|o| (o.id, o.component)).collect();
-    let mut taken: BTreeMap<&str, Option<&ModelBody>> = BTreeMap::new();
+    // Each placement of each of the new bodies: as it is shown, the feature that made it, its own
+    // name, component, path and frame.
+    let now: Vec<_> = placed
+        .iter()
+        .filter_map(|(shown, name, component, path, frame)| {
+            Some((world.as_ref()?.body(shown)?, *makers.get(name.as_str())?, name, *component, path, frame))
+        })
+        .collect();
+    // Each body measured is compared once in each placement: that takes the measure of both.
+    let mut same: BTreeMap<(String, Vec<u64>), Option<usize>> = BTreeMap::new();
     measurements::follow(s, stood, |item, was| {
-        let Some(before) = old_bodies.iter().find(|b| b.name == was.body) else { return };
-        let same = || now.iter().find(|b| b.body.is_mesh() == before.body.is_mesh() && same_solid(&before.body, &b.body).unwrap_or(false));
-        let found = *taken.entry(&before.name).or_insert_with(|| now.iter().find(|b| b.name == before.name).or_else(same).copied());
-        let Some(body) = found else { return };
-        item.body = body.name.clone();
-        item.maker = body.feature;
-        if !was.name.is_empty() {
-            let near = was.at.unwrap_or(Vec3::ZERO);
-            item.name = linked_rename(old, &old_bodies, &[body], &was.name, near).unwrap_or_else(|| was.name.clone());
-            item.at = item.at.and(was.at).map(|at| [at.x, at.y, at.z]);
+        if !old.body(&was.body).is_some_and(names) {
+            return;
         }
-        item.component = was.component;
-        item.path = was.path.clone();
-        let Some(i) = was.path.iter().position(|o| own.contains(o)) else { return };
-        let inside = was.path.get(..=i).unwrap_or_default();
-        let mut here = placed.iter().filter(|(_, name, _, path, _)| *name == body.definition_name() && path.starts_with(inside));
-        match (here.next(), here.next()) {
-            (Some((_, _, component, path, _)), None) => {
-                item.component = *component;
-                item.path = path.clone();
-            }
-            // Not placed now: the placement comes back as it is.
-            (None, _) => {
-                item.component = inside.last().and_then(|o| components.get(o)).copied().unwrap_or(was.component);
-                item.path = inside.to_vec();
-            }
-            // Which of them it was can't be told: it keeps the one that went, and is lost.
-            _ => {}
+        let Some(inside) = was.path.iter().position(|o| own.contains(o)).and_then(|i| was.path.get(..=i)) else { return };
+        let mut here: Vec<usize> = (0..now.len()).filter(|i| now.get(*i).is_some_and(|(.., path, _)| path.starts_with(inside))).collect();
+        here.sort_by_key(|i| now.get(*i).is_none_or(|(_, _, name, ..)| **name != was.body));
+        let is_it = |i: &usize| now.get(*i).is_some_and(|(b, ..)| same_where_shown(&was.shown, b));
+        let whole = *same.entry((was.body.clone(), was.path.clone())).or_insert_with(|| here.iter().copied().find(is_it));
+        let found = if was.name.is_empty() {
+            whole.map(|i| (i, None))
+        } else {
+            let near = solidcraft_doc::apply_point(&was.frame, was.at.unwrap_or(Vec3::ZERO));
+            let mut alone = ModelState::default();
+            alone.bodies.push(was.shown.clone());
+            let named = |i: usize| renamed_with(&alone, &[now.get(i)?.0], &was.name, near, true).map(|name| (i, Some((name, near))));
+            whole.into_iter().chain(here.into_iter().filter(|i| Some(*i) != whole)).find_map(named)
+        };
+        let Some(((_, maker, name, component, path, frame), picked)) = found.and_then(|(i, picked)| Some((now.get(i)?, picked))) else {
+            item.gone = true;
+            return;
+        };
+        (item.body, item.maker, item.component, item.path, item.gone) = ((*name).clone(), *maker, *component, (*path).clone(), false);
+        if let Some((name, near)) = picked {
+            item.name = name;
+            let own =
+                if **frame == was.frame { was.at } else { solidcraft_doc::mat_inverse(frame).map(|back| solidcraft_doc::apply_point(&back, near)) };
+            item.at = own.map(|at| [at.x, at.y, at.z]);
         }
     });
+}
+
+/// Whether two bodies are the same solid where the design shows them.
+fn same_where_shown(a: &ModelBody, b: &ModelBody) -> bool {
+    a.body.is_mesh() == b.body.is_mesh() && (a.body.same(&b.body) || same_record(&a.body, &b.body) || same_solid(&a.body, &b.body).unwrap_or(false))
 }
 
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
@@ -699,6 +713,13 @@ struct Scope {
     /// Linked parts defined inside the component and placed outside it too: they stay here,
     /// moved up to the component's parent.
     stay: BTreeSet<u64>,
+}
+
+impl Scope {
+    /// Whether body `name` goes with the component: its own, or one of a linked part placed in it.
+    fn has(&self, name: &str) -> bool {
+        self.bodies.contains(name) || self.along_bodies.contains(name)
+    }
 }
 
 /// Whether component `c` is a linked part that can be placed in two designs at once: a link to a
@@ -1706,7 +1727,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
-    rename_measured_bodies(s, &state, &measured, &|b| sc.bodies.contains(&b.name), &|b| b.feature == id, &sc.own);
+    rename_measured_bodies(s, &state, &measured, &|b| sc.has(&b.name), &|b| b.feature == id, &sc.own);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
@@ -1830,7 +1851,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
-        rename_measured_bodies(s, &state, &measured, &|b| sc.bodies.contains(&b.name), &|b| b.feature == link.feature, &sc.own);
+        rename_measured_bodies(s, &state, &measured, &|b| sc.has(&b.name), &|b| b.feature == link.feature, &sc.own);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
         replaced.push(sc.name);
     }
@@ -4918,6 +4939,103 @@ mod tests {
             run(&mut s, "edit.undo", json!({}));
             assert_same(&mut s);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The number of each kept measurement, in the order they were kept (`None`: it is lost).
+    fn kept_numbers(s: &mut Session) -> Vec<Option<f64>> {
+        let list = run(s, "measurement.list", json!({}));
+        let rows = list["measurements"].as_array().unwrap().iter().map(|m| {
+            let n = ["mm", "mm2", "mm3"].iter().find_map(|k| m[*k].as_f64());
+            assert_eq!(m["state"], if n.is_some() { "ok" } else { "lost" }, "{m}");
+            n.map(|n| (n * 1e6).round() / 1e6)
+        });
+        rows.collect()
+    }
+
+    /// A body in two pieces is two bodies in the link, and neither is the one measured: its volume
+    /// is lost and never that of the first piece. Its faces and edges are each on the piece that
+    /// has them.
+    #[test]
+    fn a_kept_measurement_of_a_body_in_pieces_never_takes_one_piece_for_it() {
+        let dir = folder("kept-pieces");
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.create", json!({"name": "Part"}))["component"].clone();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pair"}));
+        run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 40, "width": 10, "height": 10, "operation": "join", "targets": ["Pair"]}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let state = s.model.state();
+        assert_eq!((state.bodies.len(), state.bodies[0].body.lumps().unwrap().len()), (1, 2), "one body in two pieces");
+        let pick = |kind: &str, p: [f64; 3]| json!({"type": kind, "body": "Pair", "at": p});
+        for (value, item) in [
+            ("volume", json!({"type": "body", "body": "Pair"})),
+            ("area", pick("face", [0.0, 5.0, 5.0])),
+            ("area", pick("face", [50.0, 5.0, 10.0])),
+            ("length", pick("edge", [50.0, 0.0, 10.0])),
+        ] {
+            run(&mut s, "measurement.add", json!({"value": value, "items": [item]}));
+        }
+        let all = [Some(5000.0), Some(100.0), Some(400.0), Some(40.0)];
+        assert_eq!(kept_numbers(&mut s), all);
+        run(&mut s, "component.extract", json!({"component": comp, "path": dir.join("part.sc")}));
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+        assert_eq!(kept_numbers(&mut s), [None, Some(100.0), Some(400.0), Some(40.0)]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(kept_numbers(&mut s), all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What goes into the file with a component keeps its measurements too: a linked part placed in
+    /// it and elsewhere, whose body has another name in the link, and a part of a component inside
+    /// it, which has a frame of its own. The linked part's other placement keeps its own.
+    #[test]
+    fn kept_measurements_follow_the_parts_inside_an_extracted_component() {
+        let dir = folder("kept-inside");
+        let mut s = Session::default();
+        let block = run(&mut s, "component.create", json!({"name": "Block"}))["component"].clone();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BlockBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let holder = run(&mut s, "component.create", json!({"name": "Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, -2], "length": 60, "width": 5, "height": 2, "body_name": "Base"}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin", "parent": holder, "grounded": false}))["occurrence"].clone();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 7, "body_name": "PinBody"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": pin, "translate": [50, 20, 0], "capture": true}));
+        let copy = run(&mut s, "occurrence.copy", json!({"component": "Block", "translate": [30, 0, 5]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "occurrence.reparent", json!({"occurrence": copy, "parent": holder}));
+        run(&mut s, "component.extract", json!({"component": block, "path": dir.join("block.sc")}));
+
+        let world = s.world_state().unwrap();
+        let at = |min: [f64; 3]| {
+            let here = |b: &&ModelBody| b.body.exact_bounds().unwrap().min.dist(Vec3::from(min)) < 1e-6;
+            world.bodies.iter().find(here).unwrap_or_else(|| panic!("no body at {min:?}")).name.clone()
+        };
+        let (base, first, second, pin) = (at([0.0, 0.0, -2.0]), at([0.0; 3]), at([30.0, 0.0, 5.0]), at([50.0, 20.0, 0.0]));
+        let face = |body: &str, p: [f64; 3]| json!({"type": "face", "body": body, "at": p});
+        let end = face(&base, [0.0, 2.5, -1.0]);
+        for (value, items) in [
+            ("distance", json!([end, face(&second, [40.0, 5.0, 8.0])])),
+            ("distance", json!([end, face(&first, [10.0, 5.0, 8.0])])),
+            ("distance", json!([end, face(&pin, [52.0, 21.0, 3.0])])),
+            ("volume", json!([{"type": "body", "body": second}])),
+            ("volume", json!([{"type": "body", "body": pin}])),
+        ] {
+            run(&mut s, "measurement.add", json!({"value": value, "items": items}));
+        }
+        let all = kept_numbers(&mut s);
+        assert_eq!((all[3], all[4]), (Some(1000.0), Some(28.0)), "{all:?}");
+        assert!(all.iter().all(Option::is_some), "{all:?}");
+        run(&mut s, "component.extract", json!({"component": holder, "path": dir.join("holder.sc")}));
+        assert_eq!(kept_numbers(&mut s), all);
+        // Its own placement of the holder is what each is in: the holder gone, so are they, and
+        // the block at the root is not taken for the one that was inside.
+        let inside = s.doc.occurrence_of(holder).unwrap().id;
+        run(&mut s, "selection.delete", json!({"occurrences": [inside]}));
+        assert_eq!(kept_numbers(&mut s), [None; 5]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(kept_numbers(&mut s), all);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(kept_numbers(&mut s), all);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
