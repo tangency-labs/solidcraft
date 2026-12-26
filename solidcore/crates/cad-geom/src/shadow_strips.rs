@@ -360,9 +360,7 @@ impl<'a> Alone<'a> {
         tol: &Tolerances,
         poll: &mut Poll<'_>,
     ) -> Result<Alone<'a>, Halt> {
-        let corners: usize = patch.rings.iter().map(Vec::len).sum();
-        // One for the part, and one for each corner read.
-        poll.tick(u32::try_from(corners).map_or(u32::MAX, |n| n.saturating_add(1)))?;
+        poll.tick(steps_to_read(patch))?;
         if matches!(patch.shape, Shape::Box) {
             return Ok(Alone::Unread);
         }
@@ -694,15 +692,21 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
 }
 
 /// A plane's or cylinder's own area inside its outline, whatever the direction it is seen
-/// from; holes count off. `None` when the patch can't be used or holds no area.
-#[must_use]
-pub fn outline_area(patch: &Patch) -> Option<f64> {
+/// from; holes count off. `Ok(None)` when the patch can't be used or holds no area.
+///
+/// # Errors
+///
+/// [`Halt`] when the poll says so.
+pub fn outline_area(patch: &Patch, poll: &mut Poll<'_>) -> Result<Option<f64>, Halt> {
+    poll.tick(steps_to_read(patch))?;
     let along = match patch.shape {
         Shape::Plane { normal } => normal,
         Shape::Cylinder { axis, .. } => axis,
-        Shape::Box => return None,
+        Shape::Box => return Ok(None),
     };
-    let view = View::along(along)?;
+    let Some(view) = View::along(along) else {
+        return Ok(None);
+    };
     // Nothing is over it, so only the angle of a cylinder's axis to itself matters.
     let tol = Tolerances {
         angle: EPS,
@@ -710,15 +714,21 @@ pub fn outline_area(patch: &Patch) -> Option<f64> {
         overlap: 0.0,
         steps: 1,
     };
-    let stopped = || false;
-    let mut poll = Poll::new(&stopped, None);
     let found = if matches!(patch.shape, Shape::Plane { .. }) {
-        let region = Seen::new(patch, &view, 1.0).ok()??;
-        covered(&region, &[], &view, &tol, &mut poll).ok()?
+        let Ok(Some(region)) = Seen::new(patch, &view, 1.0) else {
+            return Ok(None);
+        };
+        covered(&region, &[], &view, &tol, poll)?
     } else {
-        stuck(patch, &view, &[], &[], &tol, &mut poll).ok()?
+        stuck(patch, &view, &[], &[], &tol, poll)?
     };
-    (readable(&found) && found.total > 0.0).then_some(found.total)
+    Ok((readable(&found) && found.total > 0.0).then_some(found.total))
+}
+
+/// One step for a patch, and one for each corner read.
+fn steps_to_read(patch: &Patch) -> u32 {
+    let corners: usize = patch.rings.iter().map(Vec::len).sum();
+    u32::try_from(corners).map_or(u32::MAX, |n| n.saturating_add(1))
 }
 
 /// How far the corners of a plane's or cylinder's outline lie off its surface: the least and
@@ -1054,6 +1064,12 @@ mod tests {
         assert_eq!((0..12).filter(|&i| measured(&got, i).whole).count(), 2);
     }
 
+    /// The area inside an outline, with nothing to stop it.
+    fn area(patch: &Patch) -> Option<f64> {
+        let stopped = || false;
+        outline_area(patch, &mut Poll::new(&stopped, None)).unwrap()
+    }
+
     #[test]
     fn outline_area_knows_planes_and_cylinders() {
         // 10 × 10 on a plane 60° from level.
@@ -1067,36 +1083,49 @@ mod tests {
                 v(0.0, 10.0 * cos, 10.0 * sin),
             ],
         ));
-        near(outline_area(&slope).unwrap(), 100.0, 1e-9);
+        near(area(&slope).unwrap(), 100.0, 1e-9);
 
         // One loop: round the floor, up the seam, back round the top and down again.
         let mut ring = circle(12.0, 0.0, SAG);
         ring.extend(circle(12.0, 30.0, SAG).into_iter().rev());
         let hole = cylinder(v(0.0, 0.0, 0.0), z(), 12.0, -1.0, vec![ring]);
         // 2π × 12 × 30.
-        near(outline_area(&hole).unwrap(), 2261.947, 0.01);
+        near(area(&hole).unwrap(), 2261.947, 0.01);
         // A lying one, seen along its own axis: 2π × 10 × 30.
-        near(outline_area(&lying(-1.0)).unwrap(), 1884.956, 0.01);
+        near(area(&lying(-1.0)).unwrap(), 1884.956, 0.01);
 
         // A window counts off: 10 × 10 - 2 × 2.
         let mut windowed = read(rect(0.0, 0.0, 10.0, 0.0, 10.0, true));
         windowed
             .rings
             .push(rect(0.0, 4.0, 6.0, 4.0, 6.0, true).rings[0].clone());
-        near(outline_area(&windowed).unwrap(), 96.0, 1e-9);
+        near(area(&windowed).unwrap(), 96.0, 1e-9);
 
         let boxed = Patch {
             shape: Shape::Box,
             ..windowed.clone()
         };
-        assert_eq!(outline_area(&boxed), None);
+        assert_eq!(area(&boxed), None);
         let bare = Patch {
             rings: Vec::new(),
             ..windowed.clone()
         };
-        assert_eq!(outline_area(&bare), None);
+        assert_eq!(area(&bare), None);
         let line = wall(&[(0.0, 1.0), (30.0, 1.0)]);
-        assert_eq!(outline_area(&line), None);
+        assert_eq!(area(&line), None);
+    }
+
+    #[test]
+    fn an_outline_area_counts_its_steps_and_can_be_stopped() {
+        // One for the patch and one for each of its 4 corners.
+        let square = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        let (running, stopped) = (|| false, || true);
+        let mut poll = Poll::new(&running, Some(5));
+        assert!(outline_area(&square, &mut poll).unwrap().is_some());
+        assert_eq!(poll.used(), 5);
+        let halted = |poll: &mut Poll<'_>| outline_area(&square, poll).unwrap_err();
+        assert_eq!(halted(&mut Poll::new(&running, Some(4))), Halt::Spent);
+        assert_eq!(halted(&mut Poll::new(&stopped, None)), Halt::Stopped);
     }
 
     #[test]
