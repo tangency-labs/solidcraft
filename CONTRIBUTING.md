@@ -15,10 +15,12 @@ needed most.
 Before choosing a task, check the [command inventory](docs/features.md) and
 [roadmap](docs/roadmap-detail.md) for implemented capabilities and current priorities.
 
-Sheet metal work follows [the sheet metal plan](docs/design/sheet-kinds.md), which delivers #6748. The
-masters are surfaces in 3D. The solid is built from them, and so is the flat pattern, and neither is ever
-built from the other. Main doesn't do that yet, so don't take its code as the pattern. Read the top of the
-plan first, and name the step your pull request takes.
+[The sheet metal contract](docs/design/sheet-metal/contract.md) says what a sheet metal part is and how to
+check one. It's how #6748 gets delivered: the surfaces in 3D are the part, the solid is made from them, and
+so is the flat pattern. Neither is made from the other. Main's engine still folds the flat to make the solid,
+and it's being replaced, so don't take its code as the pattern. Bug fixes to it are welcome. Please don't
+start new sheet metal features on it. If it gets a part wrong, post the part and the size or volume you
+expect.
 
 Questions, ideas or want to say what you're working on? Join the [Discord](https://discord.gg/FtU4NQNVDH).
 

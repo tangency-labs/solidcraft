@@ -1,0 +1,112 @@
+# The named parts
+
+These parts go with the [contract](contract.md). The words have the same meanings as there.
+
+If a line does not say something else:
+- The thickness is 2, the inside radius is 3, and the gap is 1.
+- There are no reliefs.
+- The metal is on the inside of the surface.
+- Sizes are in mm. Volumes are in mm³. A volume is correct if it agrees to 0.001 %.
+
+"By hand" is calculated from the contract alone. "Main" is what version 0.70.0 gave on 2026-12-25.
+
+## Parts main's engine has to fail
+
+If main's engine passes one of these, the test is wrong.
+
+| Part | Rule | By hand | Main |
+|---|---|---|---|
+| Closed tube, radius 30, 100 long | Rule 7 | 36,442.47 | 36,249.14: it slits the tube, and nobody asked for that |
+| Same tube, stored from its inside face | 4.6 | 36,442.47 | 36,235.33 |
+| Same tube, a 16 x 16 window at every 15° around it | 4.1 | 35,904.70 each | 35,711.36 at 90, 180 and 270°, refused at 0°, the others not run |
+| Same tube, a slanted slit 2 wide through one side. Its middle line goes from 20 left and 30 below the tube to 20 right and 110 up. Tool at any angle (`tubediagonalslice.sc`) | 4.1 | 35,891.13 | refused |
+| Same tube and slit, then a 16 x 16 window straight through that side, centered 50 up. Then the same in the other order | 4.3 | 35,426.84 | refused with a smaller window. This one was not run |
+| Cube corner: three 100 x 100 panels, all three edges are bends | Rules 3, 7 | 57,746.58 | refused: it cannot unroll |
+| Cone, radius 30 to 20, 100 high | Rule 1 | 30,315.98 | 30,123.31 |
+| Cone, radius 30 to 29.999 | 4.8 | 36,441.85 | refused |
+| Ball, radius 30 | Rule 1 | 21,145.01 | refused |
+| Ring like a doughnut: 40 from its center to the middle of the tube, tube radius 12 | Rule 1 | 34,741.01 | refused |
+| Angle 100 x 50, 60 wide, a hole of radius 2 square through its bend | Rule 5 | 17,518.20 | refused |
+| Tray 100 x 60 x 30, corners ripped | Rule 3 | 27,555.68 | 27,435.74: it cuts a square from each corner, and nobody asked for that |
+
+## Parts that any engine must get right
+
+| Part | Rule | By hand | Main |
+|---|---|---|---|
+| Plate 100 x 60 | Rule 1 | 12,000.00 | right |
+| Same plate, a 20 x 20 hole | Rule 5 | 11,200.00 | right |
+| Plate 100 x 60 with a 20 mm flange on a 100 edge, with three different bend curves | 4.7 | 15,256.64 each | right, with K 0.25, 0.44 and 0.5 |
+| Angle 100 x 50, 60 wide | Rule 2 | 17,553.98 | right |
+
+## Parts that nobody has run yet
+
+| Part | Rule | By hand |
+|---|---|---|
+| Cube corner, a rod of radius 2 square through the middle of each bend | Rule 5 | each hole is 6.667 wide on the outside, measured straight across, and removes 35.78 |
+| Angle whose panels are drawn with a 45° side across the bend, its end marked "follows" | Rules 2, 4 | 1 mm from the sharp edge, the side is 38.66° around the bend |
+| Same side on the flat | Rules 7, 8 | that point is 2.522 from the start line, into the bend |
+| Square angle, then a 45° tool straight down through the bend. The plate gets narrower away from the edge | Rule 5 | 38.66° around the bend, the side is 3.13 along the bend from where the tool crosses the sharp edge |
+| Square angle, panels 100 and 50 long, 60 wide. A level tool takes everything below 2.5, and with it the edge of the bend | Rule 5 | the bend is gone. The other panel is straight from 2.5 to 50: 5,700 |
+| Same, the tool takes everything below 0.5 | Rule 5 | the edge stays, so the bend stays: 64.16° of its round. 5,937.49 |
+| Same, everything below 2.5, but only for 31 of the 60 along the bend | Rule 5 | the bend stays. Above the cut, there is still 30° of its round: 11,404.28 |
+| Same, both panels divided by a seam at 30 | 4.5 | the same part: 11,404.28 |
+| Tube 100 long, surface on its inside face, radius 50 at one end and 50 + 0, 0.02, 0.1, 0.5 and 2 at the other | 4.8 | 64,088.49, 64,101.06, 64,151.35, 64,403.44, 65,357.94 |
+| Closed tube, radius 30, 100 long, a rod of radius 8 square through one side, at every 15° around it | 4.1 | 36,021.60 each |
+| Same tube, a 16 x 16 window, then a slit 1 wide along its whole length | 7.4 | no flat until the slit. Then 181.177 x 100, with a window of 16.806 x 16 in it |
+| Plate 100 x 60 with a 20 x 20 hole and a separate block beside it, then a 20 mm flange | 7.4, 4.9, Rule 8 | 14,456.64. The flat is 100 x 75.872 with the hole in it, 7,187.17 mm² |
+| Panel along y = x²/100, x from 0 to 50, 40 high, metal on the hollow side | Rule 1 | 4,528.34, flat 56.604 long |
+| Same, two rods of radius 5 straight through along y, at x = 15 and at x = 36, 20 up. One cut after the other | Rule 5 | 4,127.58 |
+| Rip between two panels at 90°, gap 0.5 | Rule 3 | each panel stops 2.354 from the sharp edge |
+| Two flanges at a corner, no shared edge, each set back 1 | Rules 3, 6 | refused: metal in the same place, 1 x 1 along the corner |
+| Same, set back 1 and 2.5 | Rule 3 | both flanges stay as drawn, 0.5 apart. A tear 1 wide separates their bends |
+| Two flanges in line, 0.3 apart | Rule 3 | both stay as drawn, 0.3 apart |
+| Floor 60 x 50, two walls 40 high bent up from one 50 edge by 90° and by 60°, each 25 long. They share only a corner | Rule 3 | 9,724.45. The walls stay as drawn. A tear 1 wide between their bends goes straight to the start lines |
+| Same, one wall 90° up and the other 90° down | Rule 3 | 9,815.75, with the same tear |
+| Same, both up, by 90° and by 80° | Rule 6 | refused: the walls touch at the corner that they share |
+| Plate 100 x 60, two 20 mm flanges in line on a 100 edge, each 50 long, a rip between them | Rule 3 | 15,214.07. The slit is 1 wide and goes to the start line |
+| Channel, inside radius 4, with an end plate that stops inside it, whole lap to the floor and to the wall | Rule 3 | the corner of the end plate has a radius of 3, one gap from the round |
+| A flange 30 long in the middle of a 100 mm edge, no relief in the sheet rule | Rule 4 | nothing is cut: the bend and the plate stay connected at both ends |
+| Same, a relief 1.5 wide and 0.5 deep | 3.3 | a slot 1.5 wide beside each end. It goes 0.5 past the start line |
+| Strip of a tube, radius 30 outside, 20 high. It goes around three times and climbs 25 for each turn. The same going down | 7.8, Rule 7 | 21,865.48. Each side is one cylinder. The flat covers 10,932.74. Its long sides are 551.76 |
+| Closed tube, radius 30, 100 long, cut 1 wide along a line that climbs 40 for each turn, from one end to the other. The same going down | 7.8, Rule 5 | 35,531.41. One strip is left. Each side is one cylinder |
+| Rip between a tube of radius 20 and a lid at 45° | Rule 3 | 6.13 back on one side, 1.37 on the other |
+| Rip between a tube of radius 6 and a lid at 45° | Rule 3 | no metal is nearer than 1.00. The widest gap is 1.10 |
+| Tray corner, one bend of radius 3 and one of radius 8 | Rule 3 | between the two bends, no metal is nearer than 1.00. The widest gap is 1.04 |
+| Tray with six sides, corners ripped, inside radius 0.98, then 1.02 | 4.8, Rule 2 | no loose metal in a corner, both times |
+| Lap with a shelf of 50 %, at turns of 20°, 44° and 120°, with gaps of 0.5, 1 and 2 | 3.1 | the shelf is 0.176, 0.404 and 1.155, for each gap |
+| Lap with a shelf of 1 and 50 %, at turns of 60°, 90° and 120° | 3.1 | the shelf is 0.577, 1 and 1 |
+| Rip that starts at a turn of 90° and ends where the panels do not turn, with a whole lap, then with a shelf of 1 and 50 % | Rule 3, 3.1 | both are made. At that end, each is a slit 1 wide, on the side of the panel that stops |
+| Rip 60 long, a shelf of 1 and 50 %, the lap changes sides at 20 and at 40, at turns of 45°, 90° and 135° | 3.1 | straight lines and square corners. At each change, the two panels that continue are 1 apart |
+| Same at 90°, with a space of 0.2 typed for each change | 3.1 | the two panels that continue are 0.2 apart there. The rest does not change |
+| Same at 90°, the lap ends at 20, and the rip has no lap after that | 3.1 | the panel that continues ends at 19.5, and the other one stops as far back as at the lap until 20.5 |
+| The same changes on the rip that ends where the panels do not turn | 3.1 | the two panels are 1.00 apart along each part of the rip |
+| Tray corner, both bends of radius 3, then one of 3 and one of 8, with a whole lap, then with a shelf of 1 and 50 % | Rule 3, 3.1 | the lap goes down to the plate, and the nearest metal is 1.00 along it. The shelf becomes nothing where the start lines cross |
+| Same, the lap changes sides on the wall | Rule 3, 3.1 | one panel continues above the change. The other one continues below it, through the bends |
+| Flat panel with a rolled panel after it. Change the seam between them to a rip | Rule 3 | a slit 1 wide. Each panel stops 0.5 from the seam |
+| Tray with round reliefs, fixed diameter 6, with two different bend curves | 4.7, 3.4 | nothing moves outside the reliefs |
+| Same, round reliefs at scale 1 | 3.4 | the diameter is 8.304 on the blank |
+| Plate 40 x 30, then a seam and a panel rolled up from it, radius 5 on the drawn side, metal on the inside, turned 270° | Rule 6, 4.5 | 3,530.97. Its end is 3 above the plate |
+| Same, turned 350° | Rule 6 | refused: the end of the rolled panel is in the plate. The message names both |
+| Panel rolled as a spiral that opens 1.5 for each turn | Rule 6 | refused: metal in the same place. Both places are on the one panel |
+| Whole lap at 90°. A cut takes a hole out of the lap, between the sharp edge and the inside face of the other panel | 9.6 | stored from its outside, the cut is made. Stored from its inside, it is refused |
+| Same, the cut goes on through the end of the lap | 9.6, 4.6 | made in both |
+| Tray with square reliefs, fixed side 6, then at scale 1 | 3.4 | the sides of the square are along the bends |
+| Two flanges in line with a square relief between them, fixed side 6, then at scale 1 | 3.4 | the square stands on a corner. At scale 1, it goes from one start line of the bends to the other |
+| Tray 100 x 26 x 30 with round reliefs, fixed diameter 28 | 9.7 | refused: the reliefs take the full edge of the bends at the short sides |
+| Saddle z = k · x · y, with k = tan 5° / 50, x from -90 to 90, y from -50 to 50, metal on either side. The slot is in the surface: x from -5 to 5, y from -10 to 50 | Rule 7 | 34,992.50. On the flat, the slot is 9.350 wide at its open end and 9.996 at its closed end. The long edge with the slot is 179.876, and the other one is 180.549. The average stretch is 0.050 % (two separate programs) |
+| A ball's shell of 58 to 60, a rod of radius 10 through both sides | Rule 5 | 86,185.17 left |
+| The pumpkin, one slice, 1.2192 thick. Its drawn face is in `contract/pumpkin` | Rules 1, 7 | 11,100.83. The flat covers 9,105.02. The average stretch is 0.030 % and the largest is 0.19 % (two separate programs) |
+| Half of a ball, radius 30 | Rule 7 | no flat: it must stretch much more than 2 % |
+| Closed hoop, radius 1000, 30 wide | Rule 7 | no flat until somebody cuts it. A flat ring is wrong, also if it stretches only 1.5 % |
+| Belt around the middle of a ball of radius 200, 6 wide, then the same belt 1° higher | Rule 7, 4.8 | no flat until somebody cuts it, both times. The rims turn 0° and 6.3° |
+| Belt that is narrower in its middle: radius 200 there, curved out with radius 200, 6 wide | Rule 7 | no flat until somebody cuts it |
+| Band around the same ball at 45°, 6 wide | Rule 7 | the rims turn 255°, so the flat is a ring, with radii 143.698 and 137.728. The average stretch is 0.359 %. The largest is 0.623 % (two separate programs) |
+
+Each part is also tested in these ways. The part must stay the same each time:
+- Turn it. Move it. List its panels in another order. Store it from its other side, with each vertex at the same place
+  along its edge (4.6).
+- Divide a panel with a seam, with the same surface on both sides. Write a panel as a free-form surface.
+- Build it with another part beside it.
+- Add a later step in another place on the part. Only the metal of that step can change.
+
+After each step, the flat is compared with the solid. h0witzer keeps other parts back.
