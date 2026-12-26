@@ -94,7 +94,7 @@ use solidcore_ops::sweep::{
     extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
     DraftCorner, Ends, LoftOptions, SweepFrame,
 };
-use solidcore_ops::untrim::{untrim_face, Holes};
+use solidcore_ops::untrim::{untrim_face_noted, Holes};
 use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
 use solidcore_record::brep::{Brep as Record, Frame, Surface as RecordSurface};
 
@@ -883,14 +883,20 @@ fn call_with_copy(
                 ));
             }
             // The public untrim operation copies its operand and maps the recorded IDs itself.
-            made(untrim_face(
-                &s.body,
-                &order,
-                *face,
-                Holes::All,
-                outer,
-                in_place,
-            ))
+            // (a record that doesn't say merges, as `untrim_face` does)
+            let merge_sewn = p["merge_sewn"].as_bool().unwrap_or(true);
+            made(
+                untrim_face_noted(
+                    &s.body,
+                    &order,
+                    *face,
+                    Holes::All,
+                    outer,
+                    in_place,
+                    merge_sewn,
+                )
+                .map(|u| u.body),
+            )
         }
         // `boolean_tagged` is SolidCraft's boolean of its operands tagged 0 and 1: the same
         // result as `tagged` on each and then `boolean` (smlib's `Brep::boolean_tagged`), and

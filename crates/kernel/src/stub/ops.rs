@@ -1945,6 +1945,7 @@ pub fn untrim_noted(
     _holes: solidcraft_kernel_api::op_values::UntrimHoles,
     _outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
     _in_place: bool,
+    _merge_sewn: bool,
 ) -> Result<(Body, Vec<usize>)> {
     refused("untrim")
 }

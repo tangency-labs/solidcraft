@@ -287,7 +287,7 @@ pub fn untrim_face(
     outer: impl Into<Outer>,
     in_place: bool,
 ) -> Result<Body> {
-    untrim_face_noted(body, order, face, holes, outer, in_place).map(|u| u.body)
+    untrim_face_noted(body, order, face, holes, outer, in_place, true).map(|u| u.body)
 }
 
 /// What [`untrim_face_noted`] made: the body, and the faces it left with free edges.
@@ -303,9 +303,11 @@ pub struct Untrimmed {
     pub freed: Vec<usize>,
 }
 
-/// [`untrim_face`], with the faces it leaves with free edges ([`Untrimmed::freed`]).
+/// [`untrim_face`], with the faces it leaves with free edges ([`Untrimmed::freed`]), and with
+/// `merge_sewn` saying what becomes of the faces sewn into a hole taken away in place.
 ///
-/// In place, a hole taken away may have other faces sewn into it (tangency-labs/solidcraft#34054):
+/// In place, a hole taken away may have other faces sewn into it (tangency-labs/solidcraft#34054).
+/// Without `merge_sewn` each of them stays a face of its own. With it (as [`untrim_face`] asks)
 /// each that lies on the face's surface, so that the edge between them is a redundant join
 /// (the kernel's `remove_topological_joins`, which never grows a tolerance), is merged into the
 /// face first, the face keeping its own record, and the hole with it; asked for every hole, the
@@ -322,6 +324,7 @@ pub fn untrim_face_noted(
     holes: Holes<'_>,
     outer: impl Into<Outer>,
     in_place: bool,
+    merge_sewn: bool,
 ) -> Result<Untrimmed> {
     let outer = outer.into();
     let src = *order.faces.get(face).ok_or(Error::Argument)?;
@@ -458,7 +461,7 @@ pub fn untrim_face_noted(
         } else {
             Vec::new()
         };
-        if in_place {
+        if in_place && merge_sewn {
             removed = merge_sewn_holes(k, &mut w, f, &removed, along.is_none())?;
             // and the faces sewn to what the merged faces brought (their holes' edges)
             for (g, edges) in sharing_faces(&w, f)? {

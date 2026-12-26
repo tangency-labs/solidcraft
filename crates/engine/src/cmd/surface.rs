@@ -147,7 +147,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_untrim")
         .contract(&UNTRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("face: {body, point}, or faces: [{body, point}, ...] (1–1000 faces, of one body or several, untrimmed alike in one feature: each its own new surface body, or each where it is with in_place; one that can't be untrimmed refuses the whole feature, naming it; two picks on one face untrim it once, with a warning); holes?: all|[[x,y,z]] (points on the inner loops to remove, with one face only; default: all); outer?: bool|\"full\" (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face; \"full\": a cylinder, cone, sphere or torus goes on past the face's span to its full turn, and a sphere to its poles, a cylinder or cone keeping its height); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out). A surface body; the face keeps its name", feature_common_doc!())),
+        .params(concat!("face: {body, point}, or faces: [{body, point}, ...] (1–1000 faces, of one body or several, untrimmed alike in one feature: each its own new surface body, or each where it is with in_place; one that can't be untrimmed refuses the whole feature, naming it; two picks on one face untrim it once, with a warning); holes?: all|[[x,y,z]] (points on the inner loops to remove, with one face only; default: all); outer?: bool|\"full\" (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face; \"full\": a cylinder, cone, sphere or torus goes on past the face's span to its full turn, and a sphere to its poles, a cylinder or cone keeping its height); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out); merge_sewn?: bool (default true: in place, with the outer boundary restored, a face sewn into a hole taken away is merged into the untrimmed face where it lies on its surface; false: it is left lying free over it, as features saved before this keep; with the outer boundary kept it is always merged). In place, a face left with free edges is named in the warning. A surface body; the face keeps its name", feature_common_doc!())),
     CommandSpec::new("surface.unstitch", "Unstitch", crate::checked!("surface.unstitch", unstitch)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_unstitch")
@@ -581,6 +581,8 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "nothing to untrim: pick holes to remove or restore the outer boundary"));
     }
     let in_place = bool_(p, "in_place").unwrap_or(false);
+    // Saved only where it says something: in place, with the outer boundary restored.
+    let merge_sewn = merge_sewn(p, cmd)? && in_place && outer;
     // Only a surface's face is untrimmed where it is; a copy is made where the sheet is shown.
     let mut faces = Vec::with_capacity(picks.len());
     let mut holes = holes;
@@ -606,9 +608,20 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         outer,
         full,
         in_place,
+        merge_sewn,
         shown_pick: false,
     };
     add_feature(s, p, pick_frame(s, kind))
+}
+
+/// Untrim's `merge_sewn` (default true): in place, with the outer boundary restored, a face sewn into
+/// a hole taken away is merged into the untrimmed face where it lies on its surface; false leaves it
+/// free, as features saved before it have.
+fn merge_sewn(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("merge_sewn") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`merge_sewn` must be true or false")),
+    }
 }
 
 /// The profiles and curves a surface builder takes: `curves`, and `profiles` (all of them when
@@ -10481,11 +10494,12 @@ mod tests {
     /// either order, the outer boundary kept. The square's untrim merges the disc into it (one face
     /// of 20 · 20 = 400 mm²), so the disc's pick is untrimmed with it, once, said so. (On its own
     /// the disc has no hole to take away: done first, it would have failed the feature.) With the
-    /// outer boundary restored and the square first, the same.
+    /// outer boundary restored, the same in either order. (Done first there, the disc would have gone
+    /// back to its own 10 × 10 square, apart from the hole: 500 mm² in two faces.)
     #[test]
     fn untrim_in_place_of_a_square_and_the_disc_merged_into_it_untrims_once() {
         let (square, disc) = (json!({"body": "A", "point": [2, 2, 0]}), json!({"body": "A", "point": [10, 10, 0]}));
-        for (faces, outer) in [([&square, &disc], false), ([&disc, &square], false), ([&square, &disc], true)] {
+        for (faces, outer) in [([&square, &disc], false), ([&disc, &square], false), ([&square, &disc], true), ([&disc, &square], true)] {
             let mut s = Session::default();
             sewn_into_the_hole(&mut s, "A", 0.0, "surface.patch", json!({}));
             let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": outer}));
@@ -10524,8 +10538,8 @@ mod tests {
     /// A closed surface body is not a solid: Untrim in place merges the disc into the square of its
     /// top as on an open sheet, 2 · 400 + 4 · 20 · 10 = 1600 mm² in six faces. With the outer
     /// boundary kept nothing is said; restored, the square is on its own and the four walls it was
-    /// sewn to are named. 0.73.0 refused the first and left the disc free over the second (1600 +
-    /// 25π = 1678.540).
+    /// sewn to are named. 0.73.0 refused the first and left the disc free over the second, as
+    /// `merge_sewn: false` does ([`an_untrim_saved_before_the_merge_leaves_the_sewn_disc_free`]).
     #[test]
     fn untrim_in_place_merges_a_disc_in_a_closed_surface() {
         for (outer, named) in [(false, 0), (true, 4)] {
@@ -10542,22 +10556,132 @@ mod tests {
         }
     }
 
-    /// `untrim-closed-sheet-outer-0.73.0.sc`, written by the 0.73.0 release CLI: the design of
-    /// [`untrim_in_place_merges_a_disc_in_a_closed_surface`] with the outer boundary restored, the
-    /// disc left free over the square: 1600 + 25π. It opens showing that, is said to come out
-    /// differently, not to fail, and undo shows it rebuilt: 1600 in six faces.
-    #[test]
-    fn an_untrim_in_place_of_a_closed_surface_saved_by_0_73_0_says_it_came_out_differently() {
-        let saved = 1600.0 + 25.0 * std::f64::consts::PI;
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/untrim-closed-sheet-outer-0.73.0.sc");
-        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    /// The Untrim of `s`: its name and what it saves.
+    fn untrim_in(s: &Session) -> (String, Value) {
+        let f = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::SurfaceUntrim { .. })).unwrap();
+        (f.name.to_string(), serde_json::to_value(&f.kind).unwrap())
+    }
+
+    /// A release's design `file`, whose Untrim saved no `merge_sewn`, comes out as it was saved:
+    /// `body` with `faces` faces and the area `want`, and no feature fails. So it does as opened, once
+    /// the recheck has built it again (which says nothing came out differently), built from nothing,
+    /// after an edit of the Untrim (`face` and `outer: true`, in place, as the dialog sends it), which
+    /// saves no `merge_sewn` either, and after that edit is undone.
+    fn untrim_comes_out_as_saved(file: &str, body: &str, face: [f64; 3], faces: usize, want: f64) -> Session {
+        let check = |s: &Session, when: &str| {
+            let failed: Vec<_> = s.doc.features.iter().filter_map(|f| s.model.result(f.id)?.error.as_deref()).collect();
+            assert!(failed.is_empty(), "{file}, {when}: {failed:?}");
+            assert!((area(s, body) - want).abs() < 1e-6, "{file}, {when}: {} vs {want}", area(s, body));
+            assert_eq!(s.world_state().unwrap().body(body).unwrap().body.face_count(), faces, "{file}, {when}");
+            assert!(untrim_in(s).1.get("merge_sewn").is_none(), "{file}, {when}: {:?}", untrim_in(s));
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": path}));
-        assert!((area(&opened, "S") - saved).abs() < 1e-6, "shown as 0.73.0 saved it at first: {}", area(&opened, "S"));
+        check(&opened, "as opened");
         let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{said}");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        check(&opened, "checked again");
+        check(&untrim_reopened(&opened), "built from nothing");
+        let params = json!({"face": {"body": body, "point": face}, "in_place": true, "outer": true});
+        run(&mut opened, "timeline.redefine", json!({"feature": untrim_in(&opened).0, "command": "surface.untrim", "params": params}));
+        check(&opened, "edited");
         run(&mut opened, "edit.undo", json!({}));
-        assert!((area(&opened, "S") - 1600.0).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "S"));
-        assert_eq!(opened.world_state().unwrap().body("S").unwrap().body.face_count(), 6);
+        check(&opened, "edit undone");
+        opened
+    }
+
+    /// #34054: up to 0.73.0 an Untrim in place that restored the outer boundary left the disc sewn
+    /// into the hole lying free over the restored square, and such a design keeps it: `A` as
+    /// 0.69.0 saved it, 400 + 25π = 478.540 in two faces, and the closed surface body `S` of
+    /// [`untrim_in_place_merges_a_disc_in_a_closed_surface`] as 0.73.0 did, 1600 + 25π = 1678.540 in
+    /// seven. An edit that asks for `merge_sewn` merges the disc, 400 in one face and 1600 in six,
+    /// and undo leaves it free again.
+    #[test]
+    fn an_untrim_saved_before_the_merge_leaves_the_sewn_disc_free() {
+        let disc = 25.0 * std::f64::consts::PI;
+        for (file, body, face, faces, whole) in [
+            ("untrim-sewn-disc-outer-0.69.0.sc", "A", [2.0, 2.0, 0.0], 2, 400.0),
+            ("untrim-closed-sheet-outer-0.73.0.sc", "S", [2.0, 2.0, 10.0], 7, 1600.0),
+        ] {
+            let mut s = untrim_comes_out_as_saved(file, body, face, faces, whole + disc);
+            let params = json!({"face": {"body": body, "point": face}, "in_place": true, "outer": true, "merge_sewn": true});
+            run(&mut s, "timeline.redefine", json!({"feature": untrim_in(&s).0, "command": "surface.untrim", "params": params}));
+            assert!((area(&s, body) - whole).abs() < 1e-6, "{file}, merged: {}", area(&s, body));
+            assert_eq!(s.world_state().unwrap().body(body).unwrap().body.face_count(), faces - 1, "{file}, merged");
+            assert_eq!(untrim_in(&s).1["merge_sewn"], json!(true), "{file}, merged");
+            run(&mut s, "edit.undo", json!({}));
+            assert!((area(&s, body) - whole - disc).abs() < 1e-6, "{file}, undone: {}", area(&s, body));
+        }
+    }
+
+    /// The same two sheets of 0.73.0, where the design goes on to take the free disc away itself:
+    /// Unstitch at a point on it, (10, 10, 10), then Remove. The point lies on the restored square
+    /// too, so with the disc merged the Unstitch would take the square: the closed body would lose
+    /// its top (1200 in five faces), and the open sheet, then of one face, would have nothing to
+    /// unstitch. Each keeps what 0.73.0 made: the closed body 2 · 400 + 4 · 200 = 1600 in six faces,
+    /// the open sheet its square, 400 in one.
+    #[test]
+    fn a_design_that_takes_the_free_disc_away_itself_saved_by_0_73_0_comes_out_the_same() {
+        for (file, faces, want) in [("untrim-closed-sheet-disc-removed-0.73.0.sc", 6, 1600.0), ("untrim-open-sheet-disc-removed-0.73.0.sc", 1, 400.0)]
+        {
+            let s = untrim_comes_out_as_saved(file, "S", [2.0, 2.0, 10.0], faces, want);
+            assert!(s.world_state().unwrap().body("Disc").is_none(), "{file}");
+        }
+    }
+
+    /// `merge_sewn` on the issue's sheet (#34054). A new Untrim in place with the outer boundary
+    /// restored merges the disc (400, one face) and saves it. Asked not to, it leaves the disc free
+    /// over the square, says so, saves nothing, and an edit that doesn't name it keeps that:
+    /// 400 + 25π, two faces. With the outer boundary kept, or for a copy, there is nothing to
+    /// choose and nothing is saved; an edit that restores the outer boundary then merges as a new
+    /// Untrim does.
+    #[test]
+    fn an_untrim_saves_that_it_merges_and_an_edit_keeps_what_it_has() {
+        let loose = 400.0 + 25.0 * std::f64::consts::PI;
+        let make = |params: Value| {
+            let mut s = Session::default();
+            sewn_into_the_hole(&mut s, "A", 0.0, "surface.patch", json!({}));
+            let mut p = json!({"face": {"body": "A", "point": [2, 2, 0]}});
+            p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+            let reply = run(&mut s, "surface.untrim", p);
+            (s, reply)
+        };
+        let edit = |s: &mut Session, params: Value| {
+            let mut p = json!({"face": {"body": "A", "point": [2, 2, 0]}, "in_place": true, "outer": true});
+            p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+            run(s, "timeline.redefine", json!({"feature": untrim_in(s).0, "command": "surface.untrim", "params": p}));
+        };
+        let check = |s: &Session, what: &str, saved: Option<bool>, faces: usize, want: f64| {
+            assert_eq!(untrim_in(s).1.get("merge_sewn").and_then(Value::as_bool), saved, "{what}");
+            assert!((area(s, "A") - want).abs() < 1e-6, "{what}: {} vs {want}", area(s, "A"));
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), faces, "{what}");
+        };
+        let (mut s, reply) = make(json!({"in_place": true, "outer": true}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        check(&s, "new", Some(true), 1, 400.0);
+        check(&untrim_reopened(&s), "new, reopened", Some(true), 1, 400.0);
+        edit(&mut s, json!({}));
+        check(&s, "new, edited", Some(true), 1, 400.0);
+
+        let (mut s, reply) = make(json!({"in_place": true, "outer": true, "merge_sewn": false}));
+        let said = reply["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("of `A` is left with free edges where it was sewn to the untrimmed face"), "{reply}");
+        check(&s, "left free", None, 2, loose);
+        edit(&mut s, json!({}));
+        check(&s, "left free, edited", None, 2, loose);
+        edit(&mut s, json!({"merge_sewn": true}));
+        check(&s, "left free, asked to merge", Some(true), 1, 400.0);
+
+        let (mut s, _) = make(json!({"in_place": true}));
+        check(&s, "outer kept", None, 1, 400.0);
+        edit(&mut s, json!({}));
+        check(&s, "outer kept, then restored", Some(true), 1, 400.0);
+        let (s, _) = make(json!({"outer": true, "body_name": "Copy"}));
+        assert!(untrim_in(&s).1.get("merge_sewn").is_none(), "a copy");
+
+        let refused = s.scratch().execute("surface.untrim", &json!({"face": {"body": "A", "point": [2, 2, 0]}, "merge_sewn": "yes"}));
+        assert!(refused.unwrap_err().to_string().contains("merge_sewn"));
     }
 
     /// A surface body may hold a solid beside a sheet: the square with the disc sewn into its hole
@@ -10603,25 +10727,6 @@ mod tests {
         let want = 400.0 + 50.0 * std::f64::consts::PI;
         assert!((area(&s, "A") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "A")); // (measured on meshes)
         assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 2);
-    }
-
-    /// #34054: 0.69.0 untrimmed the issue's sheet in place with its outer boundary restored by
-    /// leaving the disc sewn into the hole free over the restored square: two faces, 400 + 25π
-    /// (478.540). Opened here, the design shows what 0.69.0 saved, the recheck says it came out
-    /// differently, and undo shows it rebuilt: the disc merged in, one face of 400 mm² (derived in
-    /// [`untrim_in_place_merges_a_disc_sewn_into_the_hole`]).
-    #[test]
-    fn an_untrim_in_place_over_a_sewn_disc_saved_by_0_69_0_says_it_came_out_differently() {
-        let saved = 400.0 + 25.0 * std::f64::consts::PI;
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/untrim-sewn-disc-outer-0.69.0.sc");
-        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        run(&mut opened, "doc.open", json!({"path": path}));
-        assert!((area(&opened, "A") - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first: {}", area(&opened, "A"));
-        let said = opened.settle_recheck(true).join(" ");
-        assert!(said.contains("came out differently"), "{said}");
-        run(&mut opened, "edit.undo", json!({}));
-        assert!((area(&opened, "A") - 400.0).abs() < 1e-9, "rebuilt as built here: {}", area(&opened, "A"));
-        assert_eq!(opened.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
     }
 
     /// #34052, the issue's design: sheets A (z = 0) and B (z = 30), each 400 − 25π with its hole,

@@ -4296,6 +4296,13 @@ pub enum FeatureKind {
         full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
+        /// With `in_place` and `outer`: a face sewn into a hole taken away is merged into the
+        /// untrimmed face where it lies on its surface (#34054). New features that ask for both save
+        /// it. Designs saved before have none, and still leave such a face lying free over the
+        /// restored one, so that a later feature that picks it there (an Unstitch, to take it away)
+        /// still finds it. With the outer boundary kept every one merges: that was refused before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merge_sewn: bool,
         /// `face` and its holes are picked where the source sheet, in another, moved component, is
         /// shown from this feature's component; each of `additional_faces` says so for itself.
         /// Features saved before pick it where it is modelled.

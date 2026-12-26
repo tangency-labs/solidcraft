@@ -5958,6 +5958,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
         parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
+    // An Untrim in place that restored the outer boundary before it merged the faces sewn into the
+    // holes (#34054) keeps them free. One that did not do both had none to leave, and merges as a
+    // new one does.
+    if let FeatureKind::SurfaceUntrim { outer: true, in_place: true, merge_sewn, .. } = &old.kind
+        && cid == "surface.untrim"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("merge_sewn").or_insert_with(|| json!(merge_sewn));
+    }
     if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
         && cid == "solid.split_body"
         && params.get("trim_planes").is_none_or(Value::is_null)

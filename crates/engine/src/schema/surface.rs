@@ -519,6 +519,12 @@ pub struct UntrimParams {
     /// copied out. Default: false.
     #[serde(default)]
     pub in_place: Option<bool>,
+    /// With `in_place` and `outer`: a face sewn into a hole that is taken away is merged into the
+    /// untrimmed face where it lies on its surface. Default: true. False leaves it lying free over
+    /// the restored face, as untrims saved before it keep. With the outer boundary kept it is always
+    /// merged.
+    #[serde(default)]
+    pub merge_sewn: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

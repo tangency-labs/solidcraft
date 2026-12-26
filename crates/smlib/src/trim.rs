@@ -103,13 +103,13 @@ impl Brep {
     /// where it closes. The face alone, or
     /// with `in_place` the whole body with it replaced. Tags follow the face and its edges.
     pub fn untrim_face(&self, face: usize, tolerance: f64, holes: Holes, outer: impl Into<Outer>, in_place: bool) -> Result<Brep> {
-        self.untrim_face_noted(face, tolerance, holes, outer, in_place).map(|(b, _)| b)
+        self.untrim_face_noted(face, tolerance, holes, outer, in_place, true).map(|(b, _)| b)
     }
 
     /// [`Brep::untrim_face`], with the faces of `self` (indices in its face order) the untrim
     /// left with free edges: in place, a face sewn into a hole taken away that does not lie on
-    /// the face's surface (one that does is merged into it), or one along a boundary that is
-    /// rebuilt.
+    /// the face's surface, or one along a boundary that is rebuilt. One that does lie on it is
+    /// merged into the face with `merge_sewn`, and left free too without.
     pub fn untrim_face_noted(
         &self,
         face: usize,
@@ -117,19 +117,21 @@ impl Brep {
         holes: Holes,
         outer: impl Into<Outer>,
         in_place: bool,
+        merge_sewn: bool,
     ) -> Result<(Brep, Vec<usize>)> {
         let outer = outer.into();
         let holes = match holes {
             Holes::All => None,
             Holes::At(at) => Some(at),
         };
-        let r = core::trim::untrim_face(self.core(), face, tolerance, holes, outer, in_place).map(|(b, freed)| (Brep::made_core(b), freed));
+        let r =
+            core::trim::untrim_face(self.core(), face, tolerance, holes, outer, in_place, merge_sewn).map(|(b, freed)| (Brep::made_core(b), freed));
         trace::call(
             "untrim_face",
             &[self],
             &r,
             |(b, _)| vec![b.id],
-            || json!({"face": trace::face(face, tolerance), "holes": holes, "outer": trace_outer(outer), "in_place": in_place}),
+            || json!({"face": trace::face(face, tolerance), "holes": holes, "outer": trace_outer(outer), "in_place": in_place, "merge_sewn": merge_sewn}),
         );
         r
     }

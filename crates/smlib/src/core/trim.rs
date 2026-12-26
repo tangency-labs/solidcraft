@@ -41,7 +41,8 @@ pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, t
 /// as `outer` says (kept, back on the surface's parameter box, or full: grown where it closes).
 /// The face alone, or with `in_place` the
 /// whole body with it replaced ([`solidcore_ops::untrim::untrim_face_noted`]), with the record
-/// faces (indices into the body's own order) it left with free edges.
+/// faces (indices into the body's own order) it left with free edges. `merge_sewn`: in place, a
+/// face sewn into a hole taken away is merged into the face where it lies on its surface.
 ///
 /// The hole picks are the capi's: per point the inner loop of that face whose nearest edge is
 /// nearest it ([`solidcore_ops::Body::face_loops`], [`solidcore_ops::Body::edge_closest_point`]),
@@ -53,6 +54,7 @@ pub(crate) fn untrim_face(
     holes: Option<&[[f64; 3]]>,
     outer: impl Into<solidcore_ops::untrim::Outer>,
     in_place: bool,
+    merge_sewn: bool,
 ) -> Result<(Body, Vec<usize>)> {
     let outer = outer.into();
     let n_holes = holes.map(<[_]>::len);
@@ -105,8 +107,8 @@ pub(crate) fn untrim_face(
         }
     }
     let which = if holes.is_some() { solidcore_ops::untrim::Holes::Along(&along) } else { solidcore_ops::untrim::Holes::All };
-    ops_as(CALL, &[("brep", body)], untrim_error, || solidcore_ops::untrim::untrim_face_noted(body, &order, face, which, outer, in_place))
-        .map(|u| (u.body, u.freed))
+    let untrimmed = || solidcore_ops::untrim::untrim_face_noted(body, &order, face, which, outer, in_place, merge_sewn);
+    ops_as(CALL, &[("brep", body)], untrim_error, untrimmed).map(|u| (u.body, u.freed))
 }
 
 /// solidcore-ops' refusal of an Untrim as this crate words it: a face it cannot untrim so is

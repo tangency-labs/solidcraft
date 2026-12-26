@@ -1784,12 +1784,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { holes, outer, full, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { holes, outer, full, in_place, merge_sewn, .. } => {
+            // With the outer boundary kept there is no other way (it was refused before the merge).
+            let merge_sewn = *merge_sewn || !*outer;
             let outer = match (*outer, *full) {
                 (true, true) => kernel::UntrimOuter::Full,
                 (o, _) => o.into(),
             };
-            let ask = UntrimAsk { holes: holes.as_ref().map(|points| crate::plain(points)), outer, in_place: *in_place };
+            let ask = UntrimAsk { holes: holes.as_ref().map(|points| crate::plain(points)), outer, in_place: *in_place, merge_sewn };
             untrim_faces(doc, st, f, &f.kind.untrim_faces(), &ask, warning)
         }
         _ => Err(DocError::Invalid("not a surface feature".into())),
@@ -1802,6 +1804,9 @@ struct UntrimAsk {
     holes: Option<Vec<Vec3>>,
     outer: kernel::UntrimOuter,
     in_place: bool,
+    /// In place, a face sewn into a hole taken away is merged into the untrimmed face where it lies
+    /// on its surface; else it is left free.
+    merge_sewn: bool,
 }
 
 /// An Untrim face's failure `e` with the face named first (`at`), keeping its kind: a refusal
@@ -1867,7 +1872,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[Untri
             None => kernel::UntrimHoles::All,
             Some(points) => kernel::UntrimHoles::At(points),
         };
-        Ok(kernel::untrim_noted(&mb.body, fi, which, ask.outer, replace)?)
+        Ok(kernel::untrim_noted(&mb.body, fi, which, ask.outer, replace, ask.merge_sewn)?)
     };
     // The surface bodies untrimmed where they are, in the order first picked, each with its
     // picks; every other pick is copied out.
@@ -1898,10 +1903,11 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[Untri
                 kept.push((pick, fi));
             }
         }
-        // With the outer boundary kept, a face without holes can only be done by being merged into
-        // another picked one (the disc sewn into the hole of a square): those with holes go first,
-        // so that the picks' order doesn't matter.
-        if ask.outer == kernel::UntrimOuter::Kept {
+        // A face without holes may be merged into another picked one (the disc sewn into the hole of a
+        // square): with the outer boundary kept it can only be done so, and restored it would be put
+        // back on its own span first, no longer sewn to the hole. Those with holes go first, so that
+        // the picks' order doesn't matter.
+        if ask.merge_sewn {
             let topology = mb.body.topology();
             kept.sort_by_key(|(_, fi)| topology.face_loops(*fi).is_some_and(|loops| loops.len() < 2));
         }
@@ -4200,7 +4206,7 @@ mod tests {
         assert_ne!(number(&own, 0.0), number(&shown, 100.0));
         let moved = std::sync::Arc::new(std::sync::Mutex::new(crate::eval::FrameBodies::default()));
         moved.lock().unwrap().keep(&own, &at(100.0, 0.0), &shown);
-        let ask = UntrimAsk { holes: Some(Vec::new()), outer: kernel::UntrimOuter::Span, in_place: false };
+        let ask = UntrimAsk { holes: Some(Vec::new()), outer: kernel::UntrimOuter::Span, in_place: false, merge_sewn: false };
         for (picks, copies) in [
             ([face(0.0, false), face(140.0, true)], vec![0.0, 140.0]),
             ([face(140.0, true), face(0.0, false)], vec![140.0, 0.0]),
@@ -4216,6 +4222,7 @@ mod tests {
                 outer: true,
                 full: false,
                 in_place: false,
+                merge_sewn: false,
                 shown_pick: first.shown_pick,
             };
             design.add_feature(kind, None).unwrap();

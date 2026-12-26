@@ -77,7 +77,7 @@ fn a_solids_face_comes_out() {
 fn a_lamina_hole_frees_no_face() {
     let (b, o) = sheet();
     for (outer, in_place) in [(false, true), (true, true), (false, false)] {
-        let u = untrim_face_noted(&b, &o, 0, Holes::All, outer, in_place).unwrap();
+        let u = untrim_face_noted(&b, &o, 0, Holes::All, outer, in_place, true).unwrap();
         one_face("every hole", &u.body, SQUARE);
         assert!(u.freed.is_empty(), "{outer} {in_place}: {:?}", u.freed);
     }
@@ -131,17 +131,23 @@ fn a_hole_the_bore_is_sewn_into_is_refused_as_what_the_body_is() {
 /// The same two with the outer boundary restored: the top is a square of its own, 20 x 20 = 400,
 /// and its old edges are its neighbours' alone: the four sides (4 x 20 x 10 = 800), the bottom
 /// (400 - 16 pi) and the bore (2 pi x 4 x 10 = 80 pi) stay, 1600 + 64 pi in all, and the four
-/// sides and the bore are named. The body is open then, whatever it was.
+/// sides and the bore are named. The body is open then, whatever it was. The bore is not on the
+/// top's plane, so asking for sewn faces to be merged or not makes no difference.
 #[test]
 fn a_solids_and_a_closed_sheets_outer_boundary_go_back_in_place() {
     for (what, (b, o)) in [("solid", block()), ("closed sheet", closed_sheet())] {
         rig_fixes();
-        let u = untrim_face_noted(&b, &o, 0, Holes::All, true, true).unwrap();
-        assert_eq!(u.body.counts().unwrap()[0], 7, "{what}: faces");
-        let a = area(&u.body);
-        assert!(rel(a, 1600.0 + 64.0 * PI) < 1e-9, "{what}: area {a}");
-        assert_eq!(u.freed.len(), 5, "{what}: {:?}", u.freed);
-        assert!(!u.freed.contains(&0), "{what}: {:?}", u.freed);
+        for merge in [true, false] {
+            let u = untrim_face_noted(&b, &o, 0, Holes::All, true, true, merge).unwrap();
+            assert_eq!(u.body.counts().unwrap()[0], 7, "{what} {merge}: faces");
+            let a = area(&u.body);
+            assert!(
+                rel(a, 1600.0 + 64.0 * PI) < 1e-9,
+                "{what} {merge}: area {a}"
+            );
+            assert_eq!(u.freed.len(), 5, "{what} {merge}: {:?}", u.freed);
+            assert!(!u.freed.contains(&0), "{what} {merge}: {:?}", u.freed);
+        }
     }
 }
 

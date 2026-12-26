@@ -140,7 +140,7 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
 fn solidcore_case(name: &str) -> Got {
     let (c, _) = case(name);
     let body = c.input.core();
-    let got = untrim_face(&body, face_at(&body, c.point), TOL, c.holes, c.outer, c.in_place).map(|(b, _)| {
+    let got = untrim_face(&body, face_at(&body, c.point), TOL, c.holes, c.outer, c.in_place, true).map(|(b, _)| {
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
         solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         Measured { area: area(&b, 1e-8).unwrap(), counts: counts(&b).unwrap() }
@@ -181,15 +181,15 @@ fn hostile_arguments_are_refused() {
     let p = [5.0, 5.0, 10.0];
     let f = face_at(&b, p);
     for past in [6, usize::MAX] {
-        assert_eq!(untrim_face(&b, past, TOL, None, true, false).err(), Some(Error::Argument), "a box has six faces, not face {past}");
+        assert_eq!(untrim_face(&b, past, TOL, None, true, false, true).err(), Some(Error::Argument), "a box has six faces, not face {past}");
     }
     for t in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert_eq!(untrim_face(&b, f, t, None, true, false).err(), Some(Error::Argument), "tolerance {t}");
+        assert_eq!(untrim_face(&b, f, t, None, true, false, true).err(), Some(Error::Argument), "tolerance {t}");
     }
-    assert_eq!(untrim_face(&b, f, TOL, Some(&[]), false, false).err(), Some(Error::Argument), "nothing to do");
-    assert_eq!(untrim_face(&b, f, TOL, Some(&[[f64::INFINITY; 3]]), false, false).err(), Some(Error::Argument));
+    assert_eq!(untrim_face(&b, f, TOL, Some(&[]), false, false, true).err(), Some(Error::Argument), "nothing to do");
+    assert_eq!(untrim_face(&b, f, TOL, Some(&[[f64::INFINITY; 3]]), false, false, true).err(), Some(Error::Argument));
     let many = vec![p; 10_001];
-    assert_eq!(untrim_face(&b, f, TOL, Some(&many), false, false).err(), Some(Error::Argument));
+    assert_eq!(untrim_face(&b, f, TOL, Some(&many), false, false, true).err(), Some(Error::Argument));
 }
 
 /// The body untrimmed is never changed.
@@ -198,8 +198,8 @@ fn the_body_stays_as_it_was() {
     let b = plate();
     let was = counts(&b).unwrap();
     let top = face_at(&b, TOP);
-    let _ = untrim_face(&b, top, TOL, None, true, false);
-    let _ = untrim_face(&b, top, TOL, None, false, true);
+    let _ = untrim_face(&b, top, TOL, None, true, false, true);
+    let _ = untrim_face(&b, top, TOL, None, false, true, true);
     assert_eq!(counts(&b).unwrap(), was);
 }
 
