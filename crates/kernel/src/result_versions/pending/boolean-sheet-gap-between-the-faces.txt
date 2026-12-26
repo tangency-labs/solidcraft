@@ -1,0 +1,1 @@
+boolean: a cut that leaves a gap inside a sheet's thickness, with material on both sides of it, is refused, where the sheet was cut right through (#40801)
