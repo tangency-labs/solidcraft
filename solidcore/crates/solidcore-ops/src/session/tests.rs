@@ -1587,7 +1587,8 @@ fn a_further_try_of_a_choice_starts_no_try_for_a_pole() {
     assert_eq!(settling_poles(reading, |_| false), ByDistance);
 }
 
-/// A further try of a choice does the operation once, with its spheres read the usual way.
+/// A further try of a choice does the operation once, with its spheres read the usual way, also where
+/// a face was kept short of a pole and the first try reads them every way there is.
 #[test]
 fn a_further_try_of_a_choice_does_the_operation_once() {
     let mut tries = Vec::new();
@@ -1596,6 +1597,7 @@ fn a_further_try_of_a_choice_does_the_operation_once() {
             CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
             settling_latitudes(
                 || {
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
                     tries.push((further_try(), ball_reading() == BallReading::USUAL));
                     tries.len()
                 },
@@ -1667,5 +1669,39 @@ fn dip_at(x: f64, tolerances: f64) -> Dip {
         at: [x, 0.0, 0.0],
         middle: [x, 0.0, 1.0],
         tolerances,
+    }
+}
+
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
     }
 }
