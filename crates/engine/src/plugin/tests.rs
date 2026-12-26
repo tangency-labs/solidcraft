@@ -1383,6 +1383,7 @@ fn file_scopes_require_separate_read_and_write_approvals() {
         "component.relink",
         "component.replace_with_link",
         "component.update_links",
+        "drawing.compare",
         "inspect.where_used",
         "file.insert_step",
         "file.insert_mesh",
@@ -1440,6 +1441,59 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(!output.exists());
     assert!(source_path.exists(), "the imported STEP is unchanged");
     host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A plugin compares its sheet with an older design in a folder granted for reading only, by the
+/// grant's name too. One outside the folders, and any without the `file` permission, is refused.
+#[test]
+fn drawing_compare_reads_the_older_design_from_a_read_only_folder() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-compare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (read, other) = (root.join("read"), root.join("other"));
+    std::fs::create_dir_all(&read).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let mut session = Session::default();
+    session.execute("solid.box", &json!({"length":60,"width":40,"height":8})).unwrap();
+    session.execute("drawing.create", &json!({"standard_views":true})).unwrap();
+    for folder in [&other, &read] {
+        session.execute("file.save_as", &json!({"path":folder.join("older.sc")})).unwrap();
+    }
+    session.plugin_state.file_grants = vec![FileGrant { name: "designs".into(), folder: read.clone(), read: true, write: false }];
+    let before = std::fs::read(read.join("older.sc")).unwrap();
+    let mut host = SolidCraftHost {
+        input_folders: Vec::new(),
+        session,
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: Vec::new(),
+        file_read_folders: vec![read.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.begin_transaction().unwrap();
+    let with = |path: Value| json!({"with":{"path":path}});
+    for params in [with(json!(read.join("older.sc"))), with(json!("grant:designs/older.sc"))] {
+        let compared = host.run_command("drawing.compare", &params);
+        assert!(matches!(&compared, Ok(reply) if reply["identical"] == true), "{params}: {compared:?}");
+    }
+    let outside = host.run_command("drawing.compare", &with(json!(other.join("older.sc"))));
+    assert!(outside.is_err(), "a design outside the granted folder: {outside:?}");
+    let write = host.run_command("file.save_as", &json!({"path":read.join("newer.sc")}));
+    assert!(matches!(&write, Err(HostError::PermissionDenied { .. })), "{write:?}");
+    host.groups.clear();
+    let ungranted = host.run_command("drawing.compare", &with(json!("grant:designs/older.sc")));
+    assert!(matches!(&ungranted, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{ungranted:?}");
+    host.rollback_transaction().unwrap();
+    let mut left: Vec<_> = std::fs::read_dir(&read).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!((left, std::fs::read(read.join("older.sc")).unwrap()), (vec![std::ffi::OsString::from("older.sc")], before));
     std::fs::remove_dir_all(root).unwrap();
 }
 
