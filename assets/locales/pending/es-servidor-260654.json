@@ -1,5 +1,8 @@
 {
   "es": {
+    "forms.cage.cage": "Jaula",
+    "forms.cage.edit": "Editar",
+    "forms.cage.surface": "Superficie",
     "forms.prototype.cage_only": "Solo jaula",
     "forms.prototype.cage_only_help": "Dibuja las caras de la jaula de control, planas, en lugar de la superficie suave, a medida que se seleccionan.",
     "forms.prototype.cage_only_needs_cage": "Requiere que Editar esté en Jaula.",
@@ -20,6 +23,6 @@
     "ui.reach_enable_drag": "En la barra de navegación, cambia Arrastrar de Nada a mover piezas.",
     "ui.reach_finish_edit": "Termina o cancela la edición actual antes de arrastrar una pieza.",
     "ui.surface_chamfer_reference": "Superficie de referencia",
-    "ui.surface_chamfer_reference_up": "La más elevada"
+    "ui.surface_chamfer_reference_up": "La más orientada hacia arriba"
   }
 }
