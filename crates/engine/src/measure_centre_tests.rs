@@ -291,7 +291,8 @@ fn two_holes_measure_centre_to_centre_with_min_and_max() {
 /// nearest points (1.8, 2.4) and (27, 36), 42 apart, the farthest (-1.8, -2.4) and (33, 44), 58.
 /// Radii 4 and 6, centres (20, 21), 29, apart: 19 and 39 along the same line. Radius 20 round
 /// radius 5, centres (3, 4), 5, apart: 10 and 30. A point (7, 24), 25 from the centre of radius 3:
-/// 22 and 28.
+/// 22 and 28. A line 9 above the centre of radius 5, 40 to the left and 30 to the right: 4, and 5
+/// more than √(40² + 9²) = 41; one 3 above it crosses it at (4, 3).
 #[test]
 fn circles_measure_from_the_points_their_distances_are_between() {
     let mut s = Session::default();
@@ -303,10 +304,17 @@ fn circles_measure_from_the_points_their_distances_are_between() {
     let (origin, away) = (circle([0.0, 0.0], 3.0), circle([30.0, 40.0], 5.0));
     let (left, right) = (circle([100.0, 0.0], 4.0), circle([120.0, 21.0], 6.0));
     let (round, inside) = (circle([0.0, 200.0], 20.0), circle([3.0, 204.0], 5.0));
+    let under = circle([0.0, 400.0], 5.0);
     let made = run(&mut s, "sketch.point", json!({"point": [7, 24]}));
     let point = json!({"type": "sketch_point", "id": made["created"]["points"][0]});
+    let mut line = |y: f64| {
+        let made = run(&mut s, "sketch.line", json!({"points": [[-40.0, 400.0 + y], [30.0, 400.0 + y]]}));
+        json!({"type": "sketch_curve", "id": made["curves"][0]})
+    };
+    let (above, across) = (line(9.0), line(3.0));
     let along = |start: [f64; 2], way: [f64; 2], by: f64| [start[0] + way[0] * by, start[1] + way[1] * by];
     let (steep, flat, up) = ([0.6, 0.8], [20.0 / 29.0, 21.0 / 29.0], [0.28, 0.96]);
+    let slant = [40.0 / 1609f64.sqrt(), -3.0 / 1609f64.sqrt()];
     let cases = [
         // (the two, near: from, to, length; far: from, to, length)
         (&origin, &away, ([1.8, 2.4], [27.0, 36.0], 42.0), ([-1.8, -2.4], [33.0, 44.0], 58.0)),
@@ -322,6 +330,8 @@ fn circles_measure_from_the_points_their_distances_are_between() {
             (along([0.0, 200.0], steep, 20.0), along([3.0, 204.0], steep, 5.0), 10.0),
             (along([0.0, 200.0], steep, -20.0), along([3.0, 204.0], steep, 5.0), 30.0),
         ),
+        (&under, &above, ([0.0, 405.0], [0.0, 409.0], 4.0), (along([0.0, 400.0], [40.0 / 41.0, -9.0 / 41.0], 5.0), [-40.0, 409.0], 46.0)),
+        (&under, &across, ([4.0, 403.0], [4.0, 403.0], 0.0), (along([0.0, 400.0], slant, 5.0), [-40.0, 403.0], 5.0 + 1609f64.sqrt())),
         (&origin, &point, (along([0.0, 0.0], up, 3.0), [7.0, 24.0], 22.0), (along([0.0, 0.0], up, -3.0), [7.0, 24.0], 28.0)),
     ];
     for (a, b, near, far) in cases {

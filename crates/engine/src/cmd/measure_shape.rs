@@ -227,11 +227,13 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                 // A circle/arc has a fixed centre. Project that point onto the picked
                 // finite edge, retaining the height difference and clamping to its ends.
                 let to = la + dir * (ca - la).dot(dir).clamp(0.0, (lb - la).len());
-                let offset = to - ca;
-                let height = offset.dot(na);
-                let radial = (offset - na * height).len();
-                let min = (full_a && across && radial >= ra).then(|| round_a.towards(ca, to));
-                Centre { distance: ca.dist(to), from: ca, to, min, max: None }
+                let (min, max) = if full_a && across {
+                    let [near, far] = round_a.to_segment(la, lb);
+                    (Some(near), Some(far))
+                } else {
+                    (None, None)
+                };
+                Centre { distance: ca.dist(to), from: ca, to, min, max }
             } else {
                 let (p, q) = line_line(ca, na, la, dir);
                 let d = p.dist(q);

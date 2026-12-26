@@ -1,6 +1,6 @@
 //! Where two round things come nearest to each other and where they lie farthest apart: a whole
 //! circle or a whole cylinder's wall ([`Round`]) against another about a parallel axis, against a
-//! point, a straight line's nearest point or a plane.
+//! point, a straight line or a plane.
 //!
 //! Each answer is a pair of points ([`Reach`]), one on either thing, and the distance is the
 //! distance between them, so a measured length, its two ends and its components along the axes
@@ -46,6 +46,20 @@ impl Reach {
             from,
             to,
             run: None,
+        }
+    }
+
+    /// This, with one point for both where they are no more than rounding apart: two things that
+    /// touch or cross meet in one point.
+    fn met(self) -> Reach {
+        let rounding = 8.0 * f64::EPSILON * (1.0 + self.from.len() + self.to.len());
+        if self.distance() <= rounding {
+            Reach {
+                to: self.from,
+                ..self
+            }
+        } else {
+            self
         }
     }
 
@@ -105,7 +119,7 @@ impl Round {
     #[must_use]
     pub fn to_point(&self, p: Vec3) -> [Reach; 2] {
         let way = p - self.center;
-        [way, way * -1.0].map(|way| Reach::new(self.point(way, 0.0), p))
+        [way, way * -1.0].map(|way| Reach::new(self.point(way, 0.0), p).met())
     }
 
     /// The point of this round thing nearest `to`, a point outside it, level with `on_axis` on its
@@ -114,6 +128,49 @@ impl Round {
     pub fn towards(&self, on_axis: Vec3, to: Vec3) -> Reach {
         let level = (on_axis - self.center).dot(self.axis);
         Reach::new(self.point(to - on_axis, level), to)
+    }
+
+    /// The nearest and the farthest points of a circle from the straight line from `start` to `end`,
+    /// which runs along the circle's plane or beside it. A line that crosses the circle, or passes
+    /// straight above it, is nearest there: of two such places the one further along the line is
+    /// taken, going the way its first component other than 0 grows.
+    #[must_use]
+    pub fn to_segment(&self, start: Vec3, end: Vec3) -> [Reach; 2] {
+        let off = |p: Vec3| {
+            let from = p - self.center;
+            from - self.axis * from.dot(self.axis)
+        };
+        let far_end = if off(start).len() >= off(end).len() {
+            start
+        } else {
+            end
+        };
+        let far = Reach::new(self.point(off(far_end) * -1.0, 0.0), far_end);
+        let Some(way) = (end - start).normalized().map(one_way) else {
+            return [Reach::new(self.point(off(start), 0.0), start), far];
+        };
+        let (mut levels, middle) = (
+            [start.dot(way), end.dot(way)],
+            start - way * start.dot(way) + way * self.center.dot(way),
+        );
+        levels.sort_by(f64::total_cmp);
+        let [lo, hi] = levels.map(|level| level - self.center.dot(way));
+        // The line is `beside` the centre at its nearest, and inside the circle for `half` on
+        // either side of that.
+        let beside = off(middle).len();
+        let half = det::sqrt(((self.radius - beside) * (self.radius + beside)).max(0.0));
+        let crossing = [half, -half]
+            .into_iter()
+            .find(|t| beside < self.radius && *t >= lo && *t <= hi);
+        let near = match crossing {
+            Some(t) => middle + way * t,
+            // Outside the circle all along, or within it all along.
+            None if beside >= self.radius || lo > half || hi < -half => {
+                middle + way * 0.0_f64.max(lo).min(hi)
+            }
+            None => far_end,
+        };
+        [Reach::new(self.point(off(near), 0.0), near).met(), far]
     }
 
     /// The nearest and the farthest points of this round thing from the plane through `on_plane`
@@ -209,14 +266,7 @@ pub fn between_rounds(a: Round, b: Round) -> [Reach; 2] {
         let side = one_way(a.axis.cross(way)) * y;
         pair(way * x + side, way * (x - d) + side, near)
     };
-    // Where the two meet it is one point, not two a rounding apart.
-    let rounding = 8.0 * f64::EPSILON * (a.center.len() + b.center.len() + ra + rb);
-    let nearest = if nearest.distance() <= rounding {
-        Reach::new(nearest.from, nearest.from)
-    } else {
-        nearest
-    };
-    [nearest, pair(back, way, far)]
+    [nearest.met(), pair(back, way, far)]
 }
 
 #[cfg(test)]
@@ -292,7 +342,7 @@ mod tests {
                 "{near:?}"
             );
             assert!(at(far.from, [-10.0, 0.0, 0.0]) && at(far.to, [38.0, 0.0, height]));
-            assert!(height > 0.0 || near.from == near.to, "{near:?}");
+            assert!(height > 0.0 || near.from == near.to, "one point: {near:?}");
         }
     }
 
@@ -350,6 +400,41 @@ mod tests {
         }
         for reach in c.to_point(Vec3::ZERO) {
             assert!(on(&c, reach.from) && (reach.distance() - 3.0).abs() < 1e-12);
+        }
+    }
+
+    /// Lines along x beside, across, within and past the end of a circle of radius 5 about the
+    /// origin, in its plane and 12 above it (across, how far, then with the 12 beside it):
+    /// - 9 to the side, from -40 to 30: 4 at (0, 5), and 5 + √(40² + 9²) = 46 from the end;
+    /// - 3 to the side, the same run: 0 where it crosses at (4, 3);
+    /// - 3 to the side, from -40 to 0: it crosses at (-4, 3) only;
+    /// - 3 to the side, from 0 to 1: within, 5 - √10 from its end;
+    /// - 3 to the side, from 27.25 on: past it, √(27.25² + 3²) - 5 from its start.
+    #[test]
+    fn a_circle_reaches_to_a_line_along_its_plane() {
+        let c = circle([0.0; 3], 5.0);
+        let past = det::hypot(27.25, 3.0);
+        for (side, x0, x1, near_to, near_by, far_to) in [
+            (9.0, -40.0, 30.0, 0.0, 4.0, -40.0),
+            (3.0, -40.0, 30.0, 4.0, 0.0, -40.0),
+            (3.0, -40.0, 0.0, -4.0, 0.0, -40.0),
+            (3.0, 0.0, 1.0, 1.0, 5.0 - det::sqrt(10.0), 1.0),
+            (3.0, 27.25, 40.0, 27.25, past - 5.0, 40.0),
+        ] {
+            for height in [0.0, 12.0] {
+                let (a, b) = (Vec3::new(x0, side, height), Vec3::new(x1, side, height));
+                for (a, b) in [(a, b), (b, a)] {
+                    let [near, far] = c.to_segment(a, b);
+                    let label = format!("{side} {x0} {x1} {height}: {near:?} {far:?}");
+                    assert!(at(near.to, [near_to, side, height]), "{label}");
+                    assert!(at(far.to, [far_to, side, height]), "{label}");
+                    assert!(on(&c, near.from) && on(&c, far.from), "{label}");
+                    let want = det::hypot(near_by, height);
+                    assert!((near.distance() - want).abs() < 1e-9, "{label}");
+                    let want = det::hypot(5.0 + det::hypot(far_to, side), height);
+                    assert!((far.distance() - want).abs() < 1e-9, "{label}");
+                }
+            }
         }
     }
 
