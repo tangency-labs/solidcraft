@@ -2604,9 +2604,9 @@ mod tests {
                 for l in &lb {
                     let read = find_radial_sector_at_edge(
                         &k,
-                        &mut a,
+                        crate::topology::BrepEdit::new(&mut a),
                         ea,
-                        Some(&mut b),
+                        Some(crate::topology::BrepEdit::new(&mut b)),
                         l.edgeuse,
                         OrientType::Same,
                     )
@@ -2622,9 +2622,9 @@ mod tests {
                 for l in &la {
                     let read = find_radial_sector_at_edge(
                         &k,
-                        &mut b,
+                        crate::topology::BrepEdit::new(&mut b),
                         eb,
-                        Some(&mut a),
+                        Some(crate::topology::BrepEdit::new(&mut a)),
                         l.edgeuse,
                         OrientType::Same,
                     )
