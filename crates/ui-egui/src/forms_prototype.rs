@@ -6077,9 +6077,12 @@ mod tests {
         assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Face(0)]));
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), source);
 
+        // Off its middle, clear of the points a click takes first, the design's face gives the plane.
         h.app.start("inspect.section");
         h.frames(3);
-        view_click(&mut h, reference);
+        view_click(&mut h, proj.to_screen(Vec3::new(45.0, -10.0, 5.0)).unwrap());
+        let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Reference"), "{items:?}");
         h.step(&json!({"widget":"Save"})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_none() && open(&h.app));
