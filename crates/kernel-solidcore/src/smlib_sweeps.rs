@@ -130,6 +130,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 
 mod imp {
     use cad_geom::det::DetMath;
+    use cad_geom::path_corner::{CornerSide, PathCorner, SectionReach};
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
@@ -1600,6 +1601,33 @@ mod imp {
         Brep::extrude(&rect, p(n), depth, 0.0, DraftCorner::default(), true).map_err(|e| failed("mitre", e))
     }
 
+    /// What the mitre of the corner between `runs` (the smooth run into it and the one out of it)
+    /// takes from the sweep along the run on `side`, where that mitre is no plane: beside an arc
+    /// the two runs' walls meet inside the corner on a parabola, an ellipse or a hyperbola, and
+    /// the plane that halves the corner left out what lies between the two (#40574). `section` is
+    /// the profile's plane at the corner on that side, `lead` how far the run is carried on past
+    /// it. `None` where the plane is the mitre, and also where the curved one is not known: beside a
+    /// free curve (an ellipse or a spline), for a profile not square to the path or one reaching an
+    /// arc's centre. The caller cuts on the plane then ([`mitre_cutter`]), which beside a free curve
+    /// still leaves out what lies between the two runs.
+    fn curved_mitre_cutter(
+        runs: Option<(&[crate::PathSeg], &[crate::PathSeg])>,
+        side: CornerSide,
+        section: &Plane,
+        pieces: &[Piece],
+        lead: f64,
+    ) -> Result<Option<Brep>> {
+        let Some(corner) = runs.and_then(|(before, after)| PathCorner::new(before, after)).filter(|c| c.is_square(section, side)) else {
+            return Ok(None);
+        };
+        let reach = |d: Vec3| reach_along(section.origin, section.x, section.y, pieces, corner.at(), d);
+        let (inward, axis) = (corner.inward(side), corner.axis());
+        let reach = SectionReach { inner: reach(inward), outer: reach(-inward), up: reach(axis), down: reach(-axis) };
+        let Some(cut) = corner.cut(side, &reach, lead) else { return Ok(None) };
+        let outline = cut.outline.segs.iter().map(|s| curve(&cut.plane, s)).collect::<Result<Vec<_>>>()?;
+        Brep::extrude(&outline, p(cut.direction), cut.height, 0.0, DraftCorner::default(), true).map(Some).map_err(|e| failed("mitre", e))
+    }
+
     /// Center, axis, and sweep angle of `s` when it is a circular arc, else `None`.
     fn arc_spec(s: &crate::PathSeg) -> Option<(Vec3, Vec3, f64)> {
         match *s {
@@ -1897,7 +1925,9 @@ mod imp {
     /// joined at each corner. Turning with the path, the profile turns at a corner about the
     /// line square to both directions, and the runs meet in a mitre: each run is swept on
     /// straight past the corner (along its direction there) and cut back to the plane that halves
-    /// the corner, where the next run, cut back the same way, meets it face to face. Only moving
+    /// the corner, where the next run, cut back the same way, meets it face to face. Inside a
+    /// corner beside an arc that plane is no mitre: there both runs are cut back to where they are
+    /// equally far from the path's two sides ([`curved_mitre_cutter`]). Only moving
     /// along the path, the profile is the same at the corner in both runs, which meet there.
     ///
     /// History: the start cap is the face in the profile's plane, the end cap the face in its
@@ -1942,6 +1972,9 @@ mod imp {
                 Some(s) => Some(tangent(Some(s))?.0),
                 None => closing,
             };
+            // The runs beside this one, round a closed path the last beside the first.
+            let run_before = ri.checked_sub(1).and_then(|i| runs.get(i)).or(runs.last()).and_then(|r| path.get(r.clone()));
+            let run_after = runs.get(ri + 1).or(runs.first()).and_then(|r| path.get(r.clone()));
             // The plane halving the corner at the run's end, its corner axis, and the turn there.
             let exit = next.map(|t2| mitre_of(b1, t1, t2)).transpose()?;
             // Each piece's sweep says where it left the profile: half-way along it each wall lies
@@ -1989,11 +2022,17 @@ mod imp {
                 let lead = usize::from(pre > 0.0);
                 inside.extend(segment_seeds(&from, pieces, &route, lead..lead + segs.len(), false));
                 if let Some(m) = entry {
-                    let cut = mitre_cutter(pose.origin, pose.x, pose.y, pieces, m.at, -t0, -m.normal, m.axis, pre, arc_spec(first))?;
+                    let cut = match curved_mitre_cutter(run_before.map(|b| (b, segs)), CornerSide::After, &pose, pieces, pre)? {
+                        Some(cut) => cut,
+                        None => mitre_cutter(pose.origin, pose.x, pose.y, pieces, m.at, -t0, -m.normal, m.axis, pre, arc_spec(first))?,
+                    };
                     piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
                 }
                 if let Some(m) = exit {
-                    let cut = mitre_cutter(exit_pose.origin, exit_pose.x, exit_pose.y, pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last))?;
+                    let cut = match curved_mitre_cutter(run_after.map(|a| (segs, a)), CornerSide::Before, &exit_pose, pieces, post)? {
+                        Some(cut) => cut,
+                        None => mitre_cutter(exit_pose.origin, exit_pose.x, exit_pose.y, pieces, m.at, t1, m.normal, m.axis, post, arc_spec(last))?,
+                    };
                     piece = combined(&piece, &cut, solidcraft_smlib::BooleanOp::Subtract, "sweep mitre")?;
                 }
                 (piece, exit_pose)
