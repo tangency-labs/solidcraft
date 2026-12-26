@@ -2646,14 +2646,20 @@ mod tests {
             }
         }
         // A cell is judged by its own row's `n` of 1 or 2, not by the 0 of the row in use: with 0 a
-        // unit after the plain numbers would seem right, or the cell would not read at all.
+        // unit after the plain numbers would seem right, or the cell would not read at all. In a row
+        // where `n` is 0 the text still stays, as `n` can be 1 later. `k` is a length: the 1 added
+        // to it can't be left without a unit inside brackets that get one.
         for units in ["in", "cm"] {
-            for (typed, n, kept, long) in
-                [("w * (n + 1) / (n + 2)", "1", "w * (n + 1) / (n + 2)", 40.0 / 3.0), ("w / n + 5", "2", "w / n + 5 mm", 15.0)]
-            {
+            for (typed, n, kept, long) in [
+                ("w * (n + 1) / (n + 2)", "1", "w * (n + 1) / (n + 2)", 40.0 / 3.0),
+                ("w * (n + 1) / (n + 2)", "0", "w * (n + 1) / (n + 2)", 10.0),
+                ("w / n + 5", "2", "w / n + 5 mm", 15.0),
+                ("w / (k + 1)", "1", "w / (k + 1)", 20.0),
+            ] {
                 let mut s = Session::default();
                 run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
                 run(&mut s, "parameters.add", json!({"name":"n","expression":"0","unit":"none"}));
+                run(&mut s, "parameters.add", json!({"name":"k","expression":"0 mm"}));
                 run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
                 let length = s.doc.features[0].param_names[0].clone();
                 run(&mut s, "config.configure", json!({"params":[length, "n"]}));

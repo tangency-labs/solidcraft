@@ -381,13 +381,19 @@ impl Document {
             for (r, c) in sums {
                 let Some(row) = before.configs.rows.get(r) else { continue };
                 let Some(cell) = row.cells.get(c) else { continue };
-                if values.as_ref().is_none_or(|(of, _)| *of != r) {
-                    let mut applied = before.clone();
-                    let read = applied.apply_configuration(row.name.as_str()).map(|()| applied.param_values().0);
-                    values = Some((r, read.unwrap_or_default()));
-                }
-                if let Some((_, values)) = &values
-                    && let Some(written) = with_unit(cell, values)
+                // A cell that names no parameter (`100/2`) needs no values.
+                let none = BTreeMap::new();
+                let read = if crate::expr::references(cell).is_empty() {
+                    &none
+                } else {
+                    if values.as_ref().is_none_or(|(of, _)| *of != r) {
+                        let mut applied = before.clone();
+                        let read = applied.apply_configuration(row.id).map(|()| applied.param_values().0);
+                        values = Some((r, read.unwrap_or_default()));
+                    }
+                    values.as_ref().map_or(&none, |(_, values)| values)
+                };
+                if let Some(written) = with_unit(cell, read)
                     && let Some(target) = self.configs.rows.get_mut(r).and_then(|row| std::sync::Arc::make_mut(row).cells.get_mut(c))
                 {
                     *target = written;
