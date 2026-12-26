@@ -43,7 +43,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          faces); moves: [{at: [i, j] the point's u and v index in the face's net (inspect.control_net) | row: i every point of a u index | \
          column: j every point of a v index | region: [[i, j], [i, j]] every point between two corners, by: [x,y,z] its \
          displacement in the body's frame, each a number in mm or a length expression (kept, so the edit follows the \
-         design's parameters)}] (1…4096, a point in two of them takes both); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
+         design's parameters), falloff?: {radius: steps on the net (0…4096), shape?: smooth (default) | linear} the points around \
+         move too, less at each step, none that a lock holds}] (1…4096, a point in two of them takes both); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
          (the side's edge stays) | g1 (and the tangent across it) | g2 (and the curvature)}, u_min being net row 0",
             feature_common_doc!(),
             ". Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
@@ -101,51 +102,69 @@ pub(super) fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
     let moves = point_moves(p.get("moves")).ok_or_else(|| bad(cmd, MOVES))?;
     let locks = field_locks(p.get("locks")).ok_or_else(|| bad(cmd, LOCKS))?;
     let (picked, _) = picked_face(s, cmd, body, &face)?;
-    let moves = moved_points(cmd, &picked.2, picked.3, moves)?;
+    let moves = moved_points(cmd, &picked.2, picked.3, moves, locks)?;
     let (fixed, driven) = split_moves(s, cmd, moves)?;
     edit_picked(s, p, picked, &fixed, driven, locks)
 }
 
-/// `moves` of face `fi` of `mb`, each with the points its row, column or region has on the net.
-fn moved_points(cmd: &str, mb: &solidcraft_doc::ModelBody, fi: usize, moves: Vec<EditMove>) -> Result<Vec<(Vec<[usize; 2]>, MoveBy)>> {
-    let single = |pick: NetPick| match pick {
-        NetPick::Point(at) => Some(at),
+/// Points of a net, each with how much of a displacement it takes.
+type WeightedPoints = Vec<([usize; 2], f64)>;
+
+/// `moves` of face `fi` of `mb`, each with the points it takes on the net: a point, a whole row or
+/// column or a region, and those its falloff reaches (none that `locks` hold).
+fn moved_points(
+    cmd: &str,
+    mb: &solidcraft_doc::ModelBody,
+    fi: usize,
+    moves: Vec<EditMove>,
+    locks: FieldLocks,
+) -> Result<Vec<(WeightedPoints, MoveBy)>> {
+    let single = |m: &EditMove| match m.pick {
+        NetPick::Point(at) if m.falloff.is_none() => Some(at),
         _ => None,
     };
     // Single points need no net here: the edit reads it and checks them.
-    if let Some(points) = moves.iter().map(|m| single(m.pick)).collect::<Option<Vec<_>>>() {
-        return Ok(points.into_iter().zip(moves).map(|(at, m)| (vec![at], m.by)).collect());
+    if let Some(points) = moves.iter().map(single).collect::<Option<Vec<_>>>() {
+        return Ok(points.into_iter().zip(moves).map(|(at, m)| (vec![(at, 1.0)], m.by)).collect());
     }
     let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| bad(cmd, format!("{why} ({})", why.code())))?;
     let [rows, cols] = net.count;
     let mut total = 0usize;
     moves
         .into_iter()
-        .map(|EditMove { pick, by }| {
+        .map(|EditMove { pick, by, falloff }| {
             let points = pick.points(net.count, &net.ties).ok_or_else(|| {
-                bad(cmd, format!("`moves` names a row, column or region outside the face's net, which has {rows} rows and {cols} columns"))
+                bad(cmd, format!("`moves` names a point, row, column or region outside the face's net, which has {rows} rows and {cols} columns"))
             })?;
+            let points: WeightedPoints = match falloff {
+                None => points.into_iter().map(|at| (at, 1.0)).collect(),
+                Some(falloff) => {
+                    let picks: Vec<[usize; 2]> = points.into_iter().collect();
+                    crate::kernel::nets::soft_points(net.count, &net.ties, &picks, falloff, locks)
+                        .map_err(|why| bad(cmd, format!("{why} ({})", why.code())))?
+                }
+            };
             total = total.saturating_add(points.len());
             if total > MAX_MOVED_POINTS {
                 return Err(bad(cmd, format!("`moves` names more than {MAX_MOVED_POINTS} points in all")));
             }
-            Ok((points.into_iter().collect(), by))
+            Ok((points, by))
         })
         .collect()
 }
 
 /// The moves given as numbers, and those given as expressions, points that move by the same
 /// expressions together.
-fn split_moves(s: &Session, cmd: &str, moves: Vec<(Vec<[usize; 2]>, MoveBy)>) -> Result<(Vec<PointMove>, Vec<DrivenMove>)> {
+fn split_moves(s: &Session, cmd: &str, moves: Vec<(WeightedPoints, MoveBy)>) -> Result<(Vec<PointMove>, Vec<DrivenMove>)> {
     let mut fixed = Vec::new();
     let mut driven: Vec<DrivenMove> = Vec::new();
     let mut places: std::collections::HashMap<[String; 3], usize> = std::collections::HashMap::new();
     for (points, by) in moves {
         match by {
-            MoveBy::Fixed(by) => fixed.extend(points.into_iter().map(|at| PointMove { at, by })),
+            MoveBy::Fixed(by) => fixed.extend(points.into_iter().map(|(at, weight)| PointMove { at, by: by.map(|c| c * weight) })),
             driven_by @ MoveBy::Driven(_) => {
                 let by = driven_by.exprs(&s.doc);
-                let points: Option<Vec<DrivenPoint>> = points.into_iter().map(|at| driven_point(at, 1.0)).collect();
+                let points: Option<Vec<DrivenPoint>> = points.into_iter().map(|(at, weight)| driven_point(at, weight)).collect();
                 let points = points.ok_or_else(|| bad(cmd, "a moved point is outside the net"))?;
                 let place = *places.entry(by.each_ref().map(|e| e.to_string())).or_insert(driven.len());
                 match driven.get_mut(place) {

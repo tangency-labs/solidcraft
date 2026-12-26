@@ -5808,6 +5808,30 @@ fn a_save_as_taken_up_from_a_copy_forgets_the_drawing_file() {
     assert_eq!(solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap().drawings[0].name, "Second");
 }
 
+/// File › Package writes a new file and leaves the design and its drawing file as they are: the
+/// drawing file is not rewritten to draw the package, and the package holds the drawing itself.
+#[test]
+fn package_leaves_the_drawing_file_drawing_the_design() {
+    let folder = Folder::new("drawing-file-package");
+    let (part, file, package) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sent.sc"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+    for keep_history in [true, false] {
+        run(&mut s, "file.package", json!({"path": package, "keep_history": keep_history, "overwrite": true}));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "keep_history {keep_history}: the drawing file still draws the design");
+        let packed = solidcraft_io::read_design(&std::fs::read(&package).unwrap()).unwrap();
+        // Without history there are no views to keep, so no drawings.
+        assert_eq!(packed.drawings.len(), usize::from(keep_history), "keep_history {keep_history}");
+    }
+    run(&mut s, "drawing.set", json!({"name": "After the package"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "After the package", "saves still go to the drawing file");
+}
+
 /// The web app renames a stored drawing file: the design that keeps its drawing there saves to
 /// the new file from then on, not to the old name again.
 #[test]

@@ -759,8 +759,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    let sweep =
-        Sweep { motion, positions, step, threshold, contact_tolerance, unfollowed, cache: Arc::default(), scene, whole, moving, candidates, ignore };
+    // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
+    let cache = Arc::new(Mutex::new(PairCache::keeping_sets()));
+    let sweep = Sweep { motion, positions, step, threshold, contact_tolerance, unfollowed, cache, scene, whole, moving, candidates, ignore };
     let tried = match gap_tolerance {
         Some(tolerance) => between::tried(s, &sweep, tolerance)?,
         None => sampled(s, &sweep)?,

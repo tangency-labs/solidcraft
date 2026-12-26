@@ -859,10 +859,20 @@ pub fn available(app: &mut SolveApp) -> bool {
         && (app.updater.feed.is_some() || (app.services.http_get.is_some() && app.updater.kind().checks()))
 }
 
+/// Quitting to restart or install was cancelled (a "save changes?" answered Cancel): the next quit
+/// starts nothing. A store build restarts for a graphics setting too, though it installs nothing.
+fn forget_cancelled_restart(app: &mut SolveApp) {
+    if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
+        app.updater.launch = None;
+        app.updater.graphics_restart = false;
+    }
+}
+
 /// Per frame: the first frame of each launch starts an automatic check, the open app checks
 /// again once a day (an hour after a failure), and a finished check is collected.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if STORE_BUILD {
+        forget_cancelled_restart(app);
         return;
     }
     poll_install(app);
@@ -871,11 +881,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if app.updater.closing.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
-    // Quitting to restart or install was cancelled (a "save changes?" answered Cancel).
-    if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
-        app.updater.launch = None;
-        app.updater.graphics_restart = false;
-    }
+    forget_cancelled_restart(app);
     if !app.updater.started {
         app.updater.started = true;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1132,7 +1138,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
-        let staging = std::env::temp_dir().join("solidcraft-update");
+        let staging = install::staging_dir();
         let net = install::Net { get, download, feed, feed_url, cap };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
@@ -1332,9 +1338,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.open {
         return;
     }
-    // Two app instances may share a staging directory. A different instance's
-    // cleanup can remove our verified DMG; offer a fresh download instead of
-    // promising a Quit and update action that cannot open anything (#18844).
+    // The verified DMG can be gone: another instance's update clears downloads
+    // older than a day, and the user can empty the cache. Then offer a fresh download
+    // instead of promising a Quit and update action that cannot open anything (#18844).
     if matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(path))) if !path.is_file()) {
         app.updater.installed = None;
     }
