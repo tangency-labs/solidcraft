@@ -2,16 +2,18 @@
 //! (#41261). The field then holds both, `bore = 10 mm`, as a value typed into any field defines a
 //! parameter: Esc, Undo and Cancel leave the design alone, and what is typed over it is the
 //! hole's own number again. OK and the preview change the parameter first and then make the hole
-//! with its name, as one step of Undo. A formula is never replaced: it has no handle.
+//! with its name, as one step of Undo. The parameter can size the part as well: the hole's picks
+//! then go by the names of what they lie on. A formula is never replaced: it has no handle.
 
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition, is_literal};
-use solidcraft_engine::{Snapshot, StepId};
+use solidcraft_engine::doc::naming;
+use solidcraft_engine::{Sel, Session, Snapshot, StepId};
 
-use crate::dialogs::{Dialog, Kind};
+use crate::dialogs::{Dialog, HoleOpts, Kind};
 use crate::place_gizmo::hole::sizes::{CS_ANGLE, KEYS, text, text_mut};
 
 /// The names of the parameters pulls have changed in the window.
@@ -115,7 +117,64 @@ pub(crate) fn split(doc: &Document, d: &Dialog) -> Option<(Vec<(String, Value)>,
     let commands = changes.into_iter().map(|(name, value)| ("parameters.change".to_owned(), json!({"name": name, "expression": value}))).collect();
     let mut hole = d.clone();
     settle(&mut hole.kind);
+    if let Kind::Hole { opts, .. } = &mut hole.kind {
+        opts.picks_by_name = true;
+    }
     Some((commands, hole))
+}
+
+/// The place `at` of the window's `pick` for the hole's command: with the name of the face, edge
+/// or vertex it lies on when the command runs after a parameter has changed, which can move it. A
+/// pick whose name does not lead back to it stays the place alone.
+pub(crate) fn picked(s: &Session, opts: &HoleOpts, pick: &Sel, at: Value) -> Value {
+    match name_of(s, pick).filter(|_| opts.picks_by_name) {
+        Some((on, name, body)) => json!({"point": at, on: name, "body": body}),
+        None => at,
+    }
+}
+
+/// The hole's reference edges `given`, each as [`picked`].
+pub(crate) fn references(s: &Session, opts: &HoleOpts, d: &Dialog, mut given: Vec<Value>) -> Vec<Value> {
+    if !opts.picks_by_name {
+        return given;
+    }
+    let picks = crate::hole_refs::REFERENCES.iter().filter_map(|label| d.inputs.iter().find(|i| i.label == *label)?.items.first());
+    let picks: Vec<(&Sel, Value)> =
+        picks.filter_map(|pick| if let Sel::Edge { point, .. } = pick { Some((pick, json!([point.x, point.y, point.z]))) } else { None }).collect();
+    for at in given.iter_mut().filter_map(Value::as_object_mut).flat_map(|r| r.iter_mut()).map(|(_, at)| at) {
+        if let Some((pick, _)) = picks.iter().find(|(_, point)| point == at) {
+            *at = picked(s, opts, pick, at.take());
+        }
+    }
+    given
+}
+
+/// What `pick` lies on, as the command calls it, its name and its body's, when the name finds it
+/// again.
+fn name_of(s: &Session, pick: &Sel) -> Option<(&'static str, String, String)> {
+    let st = crate::open_meshing::session_world(s);
+    let (on, name, body) = match pick {
+        Sel::Face { body, index, point } => {
+            let name = naming::face_names(st.body(body)?).get(*index)?.clone();
+            let found = naming::locate_level_face_on_body(&st, Some(body), &name, *point)?;
+            ("face", (found.face == *index).then_some(name)?, body)
+        }
+        Sel::Edge { body, index, point } => {
+            let b = st.body(body)?;
+            let name = naming::edge_names(b).into_iter().nth(*index)?;
+            let found = naming::locate_edge(b, &name, *point).ok()?;
+            ("edge", (found.edge == *index).then_some(name)?, body)
+        }
+        Sel::Vertex { body, point } => {
+            let b = st.body(body)?;
+            let index = naming::vertex_index_at(b, *point)?;
+            let name = naming::vertex_names(b).into_iter().nth(index)?;
+            let found = naming::locate_vertex(b, &name, *point).ok()?;
+            ("vertex", (found.vertex == index).then_some(name)?, body)
+        }
+        _ => return None,
+    };
+    Some((on, name, body.clone())).filter(|(_, name, _)| !name.is_empty())
 }
 
 /// The parameters are changed: the fields name them again.

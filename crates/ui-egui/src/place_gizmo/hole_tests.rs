@@ -1267,3 +1267,103 @@ fn the_seats_of_a_hole_with_a_depth_leave_the_bore_the_command_asks_for() {
     assert_eq!(size(&mut h, "cb_depth"), "6 mm");
     ok(&mut h);
 }
+
+/// The parameter a pull changes can also size the part: the hole stays on the face it was picked
+/// on, which the parameter moves, in a new hole and in Edit Feature, on a turned part too.
+#[test]
+fn a_hole_stays_on_the_face_the_pulled_parameter_moves() {
+    let expected = |bore: f64, depth: Option<f64>| {
+        let height = bore + 4.0;
+        1600.0 * height - std::f64::consts::PI * bore * bore / 4.0 * depth.unwrap_or(height)
+    };
+    for (placed, depth) in [(false, None), (false, Some(5.0)), (true, None), (true, Some(5.0))] {
+        let what = format!("placed: {placed}, depth: {depth:?}");
+        let mut h = Harness::new();
+        h.app.set_origin_shown(false);
+        h.app.run("parameters.add", json!({"name": "bore", "expression": "6 mm"})).unwrap();
+        if placed {
+            h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
+            // (x, y, z) to (x, -z, y + 10).
+            h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 10]})).unwrap();
+        }
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": "bore + 4 mm"})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+        h.settle();
+        h.step(&json!({"start": "solid.hole"})).unwrap();
+        let middle = if placed { Vec3::new(MIDDLE.x, -MIDDLE.z, MIDDLE.y + 10.0) } else { MIDDLE };
+        let at = screen(&mut h, middle);
+        h.step(&json!({"click": at})).unwrap();
+        let Some(Kind::Hole { diameter, depth: deep, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a hole's window") };
+        (*diameter, opts.all) = ("bore".into(), depth.is_none());
+        if let Some(depth) = depth {
+            *deep = format!("{depth} mm");
+        }
+        h.settle();
+        let bore = |h: &Harness| h.app.session.doc.param("bore").map(|p| short(&p.expr)).unwrap_or_default();
+        let out = right(&h) * 2.0;
+        for (by, to) in [(out, 10.0), (out * -1.0, 6.0)] {
+            let undo = h.app.session.undo.len();
+            pull(&mut h, "diameter", by);
+            assert_eq!(size(&mut h, "diameter"), format!("bore = {to} mm"), "{what}");
+            assert_eq!(h.app.preview.error, None, "{what}");
+            ok(&mut h);
+            assert_eq!(bore(&h), format!("{to} mm"), "{what}");
+            assert!((volume(&mut h) - expected(to, depth)).abs() < 0.05, "{what}: {} for {}", volume(&mut h), expected(to, depth));
+            // One Undo takes back both.
+            assert_eq!(h.app.session.undo.len(), undo + 1, "{what}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_ne!(bore(&h), format!("{to} mm"), "{what}");
+            h.app.run("edit.redo", json!({})).unwrap();
+            h.settle();
+            edit(&mut h);
+        }
+    }
+}
+
+/// So do the face the hole is drilled to and the edges its place is measured from.
+#[test]
+fn a_holes_object_and_reference_edges_follow_the_pulled_parameter() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("parameters.add", json!({"name": "bore", "expression": "6 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "bore + 34 mm", "width": 40, "height": "bore + 4 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": "bore - 2 mm", "corner": [60, 0, 0], "body_name": "Shelf"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.settle();
+    let world = h.app.session.world_state().unwrap();
+    let plate = world.bodies[0].name.clone();
+    // The shelf's top, 6 mm under the plate's, and the plate's right edge, 20 mm from the hole.
+    let shelf = Vec3::new(70.0, 10.0, 4.0);
+    let top = world.body("Shelf").unwrap().body.face_at_point(shelf).unwrap().expect("the shelf's top");
+    let edge = Vec3::new(40.0, 20.0, 10.0);
+    let (right_edge, _) = world.body(&plate).unwrap().body.nearest_edge(edge, 1e-6).unwrap().expect("the plate's right edge");
+    again(&mut h, |k| {
+        let Kind::Hole { diameter, opts, .. } = k else { return };
+        (*diameter, opts.all) = ("bore".into(), false);
+    });
+    let d = h.app.dialog.as_mut().expect("the Hole window");
+    crate::dialogs::set_to_object(&mut d.inputs, &mut d.active, true);
+    for (label, pick) in [
+        (crate::dialogs::TO_OBJECT, Sel::Face { body: "Shelf".into(), index: top, point: shelf }),
+        (crate::hole_refs::REFERENCES[0], Sel::Edge { body: plate, index: right_edge, point: edge }),
+    ] {
+        d.inputs.iter_mut().find(|i| i.label == label).unwrap_or_else(|| panic!("{label}")).items = vec![pick];
+    }
+    h.settle();
+    let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a hole's window") };
+    opts.refs.distance[0] = "20 mm".into();
+    h.settle();
+    assert_eq!(h.app.preview.error, None, "before the pull");
+    let out = right(&h);
+    pull(&mut h, "diameter", out);
+    assert_eq!(size(&mut h, "diameter"), "bore = 8 mm");
+    assert_eq!(h.app.preview.error, None);
+    ok(&mut h);
+    let Some(solidcraft_engine::doc::FeatureKind::Hole { position, .. }) = h.app.session.doc.features.last().map(|f| &f.kind) else {
+        panic!("a hole")
+    };
+    assert!(position.0.dist(Vec3::new(22.0, 20.0, 12.0)) < 0.3, "20 mm from the edge at 42 mm: {position:?}");
+    // The plate of 42 × 40 × 12 mm with a bore of ⌀8 × 6 mm, and the shelf of 6 mm.
+    let expected = 42.0 * 40.0 * 12.0 - std::f64::consts::PI * 16.0 * 6.0 + 2400.0;
+    assert!((volume(&mut h) - expected).abs() < 0.05, "{} for {expected}", volume(&mut h));
+}

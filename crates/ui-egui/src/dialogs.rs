@@ -932,6 +932,9 @@ pub struct HoleOpts {
     pub far_angle: String,
     /// The parameters whose value a pull in the model has changed (`hole_params`, #41261).
     pub(crate) pulled: std::collections::BTreeSet<String>,
+    /// The commands made from the window run after those parameters have changed: its picks go by
+    /// name, as the parameters can move what they lie on.
+    pub(crate) picks_by_name: bool,
 }
 
 /// The Hole window's choices for the seat on the far side (#17908).
@@ -13381,16 +13384,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     let kept = d.extra.get("position_exprs").filter(|k| face_point(x).is_some_and(|p| p == k["point"])).map(|k| k["at"].clone());
                     // A place snapped to a sketch point keeps the point, so the hole follows it (#2110).
                     let snapped = if kept.is_none() && !keep_position { single_hole_point(app, d, x) } else { None };
+                    let picked = |p| crate::hole_params::picked(s, opts, x, curved_face_point(s, x).unwrap_or(p));
                     places.extend(face_point(x).map(|p| match snapped {
                         Some((sk, id)) => json!({"sketch": sk, "points": [id], "single": true}),
-                        None => json!({ "position": kept.or_else(|| curved_face_point(s, x)).unwrap_or(p) }),
+                        None => json!({ "position": kept.unwrap_or_else(|| picked(p)) }),
                     }));
                 }
                 // Reference edges (#37) place the one hole by its distances from them, from where
                 // it was picked.
-                let references = crate::hole_refs::params(d);
+                let references = crate::hole_params::references(s, opts, d, crate::hole_refs::params(d));
                 if !references.is_empty() {
-                    let at = sels(d, 0).iter().find_map(face_point);
+                    let at = sels(d, 0).iter().find_map(|x| Some(crate::hole_params::picked(s, opts, x, face_point(x)?)));
                     match (places.as_mut_slice(), at) {
                         ([place], Some(at)) => *place = json!({"position": at, "references": references}),
                         _ => return Err("reference edges place one hole: pick one place on the face".into()),
@@ -13423,7 +13427,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     params["direction"] = direction.clone();
                 }
                 if to_object_on(&d.inputs) {
-                    params["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
+                    let object = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
+                    let pick = d.inputs.iter().find(|i| i.label == TO_OBJECT).and_then(|i| i.items.first());
+                    params["to"] = pick.map_or(object.clone(), |pick| crate::hole_params::picked(s, opts, pick, object));
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }
