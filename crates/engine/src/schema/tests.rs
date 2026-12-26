@@ -857,6 +857,35 @@ fn long_values_in_handler_messages_are_capped() {
     assert!(w.starts_with("unknown side `xxx") && w.len() <= 4096 + "…".len(), "{} bytes", w.len());
 }
 
+/// A refusal that lists what a command takes gives the whole list, at every checking level; only
+/// the caller's own word or key is cut.
+#[test]
+fn a_refusal_keeps_its_whole_list_of_accepted_names() {
+    let long = "x".repeat(100_000);
+    let calls = [
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "A3"}}}), "`a3`", "`a4x9`"),
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": long}}}), "xxx…", "`a4x9`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {"scal": 2}}), "`scale`", "`name`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {long.as_str(): 2}}), "xxx…", "`name`"),
+    ];
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        for (command, params, has, last) in &calls {
+            let mut s = Session { param_check: level, ..Session::default() };
+            // A view is edited only with a drawing open.
+            sketch_rectangle(&mut s);
+            s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
+            s.execute("drawing.create", &json!({})).unwrap();
+            let e = s.execute(command, params).map(|v| v.to_string()).unwrap_err().to_string();
+            assert!(e.contains(has) && e.ends_with(last), "{level:?} {command}: {e}");
+            assert!(e.len() < 2000, "{level:?} {command}: {} bytes", e.len());
+        }
+    }
+    // A refusal that lists no names of the parser's is cut as one, whatever the caller wrote in it.
+    let issues = super::issues("pointcloud.insert", &json!({"path": "a.xyz", "units": format!("m, expected {long}")}));
+    let e = issues.first().map(|i| i.message.as_str()).unwrap_or_default();
+    assert!(e.starts_with("`units` must be one of") && e.ends_with('…') && e.len() < 400, "{} bytes", e.len());
+}
+
 /// The pick types accept what the pick readers accept. (Comparing a type with the helper it
 /// calls only guards against the two drifting apart; the schema comparisons and the handler
 /// tests below are the real checks.)
@@ -2062,4 +2091,24 @@ fn units_recipes_name_listed_fields() {
     }
     assert!(bad.is_empty(), "tests/units/recipes:\n{}", bad.join("\n"));
     assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
+}
+
+/// A handler's raw serde refusal is put in the contract's words about the key it names: the
+/// missing key the handler stops at, though the contract lists a stray key first; and from a key
+/// name cut at 64 bytes (two keys can share the cut text) no value is read.
+#[test]
+fn a_raw_serde_refusal_names_the_missing_key_and_reads_no_value_from_a_cut_key_name() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Tolerant {
+        #[allow(dead_code)]
+        mode: String,
+    }
+    let contract = check::TypedContract::<Tolerant>::new();
+    let said = check::reword_raw_serde(Some(&contract), &json!({"zzz": 1}), "missing field `mode`".to_string());
+    assert_eq!(said, "`mode` is required");
+    let mut p = serde_json::Map::new();
+    p.insert("a".repeat(70), json!(1));
+    p.insert(format!("{}…", "a".repeat(64)), json!(2));
+    let said = check::reword_raw_serde(Some(&contract), &Value::Object(p), "invalid type: integer `-1`, expected usize".to_string());
+    assert!(!said.contains("(got 2)") && !said.contains("(got 1)"), "a value was read from a cut key name: {said}");
 }
