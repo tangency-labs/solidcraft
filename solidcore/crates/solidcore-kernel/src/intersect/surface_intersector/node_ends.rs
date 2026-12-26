@@ -1197,7 +1197,9 @@ fn replace_end(
 /// (one of `moved`) now ends on the node. It runs from the node to a free end, where no other
 /// curve ends and neither surface has a side, and all along it the surfaces lie within `tol_3d`
 /// of each other from it across to the nearest point of the moved curves: within the trace's
-/// tolerance it is that branch. A curve of which any of this cannot be measured is none.
+/// tolerance it is that branch. That point must have left the node with it: where it is the node
+/// itself, the curve runs away from every moved one and is a branch of its own. A curve of which
+/// any of this cannot be measured is none.
 ///
 /// # Errors
 ///
@@ -1254,6 +1256,11 @@ fn is_spur(
     if !(off_the_sides(f1, dom1) && off_the_sides(f2, dom2)) {
         return Ok(false);
     }
+    let nearest = soft(nearest_on(k, curves_3d, moved, free, tol_3d, caches))?.flatten();
+    let along = nearest.is_some_and(|n| n.point.distance(at) > tol_3d);
+    if !along {
+        return Ok(false);
+    }
     let gap = gap_across(
         k,
         srfs,
@@ -1265,6 +1272,62 @@ fn is_spur(
         caches,
     );
     Ok(soft(gap)?.flatten().is_some_and(|g| g <= tol_3d))
+}
+
+/// A point on curve `curve` at `parameter`.
+struct Nearest {
+    curve: usize,
+    parameter: f64,
+    point: Point3,
+}
+
+/// The point of the curves `to` nearest `p`; `None` where one of them cannot be measured.
+///
+/// # Errors
+///
+/// Those of the curves' drops and evaluations.
+fn nearest_on(
+    k: &Kernel,
+    curves_3d: &[Curve],
+    to: &[usize],
+    p: Point3,
+    tol_3d: f64,
+    caches: &mut DropPointCaches,
+) -> Result<Option<Nearest>> {
+    let mut nearest: Option<(f64, usize, f64)> = None;
+    for &j in to {
+        let Some(o) = curves_3d.get(j) else {
+            return Ok(None);
+        };
+        let drop = o.drop_point_in(
+            k,
+            &o.natural_interval(),
+            p,
+            None,
+            tol_3d,
+            None,
+            SolverOperation::Minimize,
+            caches,
+            j,
+        )?;
+        if !drop.success {
+            return Ok(None);
+        }
+        if nearest.is_none_or(|(d, _, _)| drop.distance < d) {
+            nearest = Some((drop.distance, j, drop.parameter));
+        }
+    }
+    let Some((_, curve, parameter)) = nearest else {
+        return Ok(None);
+    };
+    let Some(o) = curves_3d.get(curve) else {
+        return Ok(None);
+    };
+    Ok(Some(Nearest {
+        curve,
+        parameter,
+        point: o.evaluate_point(k, parameter)?,
+    }))
 }
 
 /// The farthest the two surfaces lie apart on the way from curve `i` across to the nearest point
@@ -1298,38 +1361,14 @@ fn gap_across(
     for s in 0..=SAMPLES {
         let t = ivl.min() + (ivl.max() - ivl.min()) * step(s);
         let p = c.evaluate_point(k, t)?;
-        let mut nearest: Option<(f64, Point3, Point3)> = None;
-        for &j in to {
-            let (Some(o), Some(o1), Some(o2)) =
-                (curves_3d.get(j), uv1_curves.get(j), uv2_curves.get(j))
-            else {
-                return Ok(None);
-            };
-            let drop = o.drop_point_in(
-                k,
-                &o.natural_interval(),
-                p,
-                None,
-                tol_3d,
-                None,
-                SolverOperation::Minimize,
-                caches,
-                j,
-            )?;
-            if !drop.success {
-                return Ok(None);
-            }
-            if nearest.is_none_or(|(d, _, _)| drop.distance < d) {
-                nearest = Some((
-                    drop.distance,
-                    o1.evaluate_point(k, drop.parameter)?,
-                    o2.evaluate_point(k, drop.parameter)?,
-                ));
-            }
-        }
-        let Some((_, n1, n2)) = nearest else {
+        let Some(near) = nearest_on(k, curves_3d, to, p, tol_3d, caches)? else {
             return Ok(None);
         };
+        let (Some(o1), Some(o2)) = (uv1_curves.get(near.curve), uv2_curves.get(near.curve)) else {
+            return Ok(None);
+        };
+        let n1 = o1.evaluate_point(k, near.parameter)?;
+        let n2 = o2.evaluate_point(k, near.parameter)?;
         let (p1, p2) = (u1.evaluate_point(k, t)?, u2.evaluate_point(k, t)?);
         let (n1, n2) = (image_near(n1, p1, per1), image_near(n2, p2, per2));
         for x in 0..=SAMPLES {
@@ -1831,7 +1870,7 @@ mod tests {
     /// #39948 review: a short trace from a node to a free end, all along which the surfaces lie
     /// within the tolerance of each other across to the branch that ends on the node, is a spur
     /// of it. One that meets another curve or a side of a domain there, one the surfaces part
-    /// beside, and one that does not start at the node are none.
+    /// beside, one that does not start at the node, and one that leaves it the other way are none.
     #[test]
     fn a_short_second_trace_of_a_branch_is_a_spur() {
         let k = Kernel::default();
@@ -1863,6 +1902,7 @@ mod tests {
         assert!(!spur(branch, node, &[], 1.5), "it ends on a side");
         assert!(!spur([1.0, 3.0], node, &[], 3.0), "the surfaces part");
         assert!(!spur(branch, [0.001, 1.1], &[], 3.0), "not from the node");
+        assert!(!spur([0.002, 0.1], node, &[], 3.0), "the other way");
     }
 
     /// A curve dropped from the arrays leaves the others in their order.
