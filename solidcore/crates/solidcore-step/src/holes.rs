@@ -307,6 +307,7 @@ pub fn read(ex: &Exchange, contexts: &mut dyn FnMut(u64) -> Vec<u64>) -> FileHol
         units: HashMap::new(),
         part_mm: HashMap::new(),
         lengths: None,
+        placements: HashMap::new(),
         face_work: 0,
         faces_cut: false,
     };
@@ -417,6 +418,9 @@ struct Book<'a> {
     part_mm: HashMap<u64, Option<f64>>,
     /// What [`Book::lengths_of_solids`] found, once it was asked for.
     lengths: Option<Lengths>,
+    /// Representation → what [`Book::placement_in`] found there: many holes can be of one
+    /// definition, whose representation can hold anything.
+    placements: HashMap<u64, Option<(u64, Option<u64>)>>,
     face_work: usize,
     faces_cut: bool,
 }
@@ -694,7 +698,8 @@ impl Book<'_> {
     /// Where the hole is: the placement of its own shape (`aspects`' first that has one), else its
     /// definition's.
     fn place(&mut self, on: &OnPart, aspects: &[u64], shared: usize, hole: &mut StatedHole) {
-        let own = aspects.iter().flat_map(|a| self.index.shapes(*a)).find_map(|r| self.placement_in(r));
+        let index = self.index;
+        let own = aspects.iter().flat_map(|a| index.shapes(*a)).find_map(|r| self.placement_in(r));
         let definitions = match on.kind {
             Definition::Profile | Definition::Compound => None,
             _ => self.ex.get(on.definition).and_then(|e| definition_placement(e, on.kind)).and_then(|r| self.placement_in(r)),
@@ -827,11 +832,15 @@ impl Book<'_> {
     }
 
     /// The one `AXIS2_PLACEMENT_3D` of representation `#id`, and the representation's context.
-    fn placement_in(&self, id: u64) -> Option<(u64, Option<u64>)> {
-        let (items, context) = representation(self.ex.get(id)?)?;
-        let mut placements = items.iter().filter_map(Param::as_ref_id).filter(|i| self.ex.get(*i).is_some_and(|e| e.name() == "AXIS2_PLACEMENT_3D"));
-        let at = placements.next()?;
-        placements.next().is_none().then_some((at, context))
+    fn placement_in(&mut self, id: u64) -> Option<(u64, Option<u64>)> {
+        let ex = self.ex;
+        let look = || {
+            let (items, context) = representation(ex.get(id)?)?;
+            let mut placements = items.iter().filter_map(Param::as_ref_id).filter(|i| ex.get(*i).is_some_and(|e| e.name() == "AXIS2_PLACEMENT_3D"));
+            let at = placements.next()?;
+            placements.next().is_none().then_some((at, context))
+        };
+        *self.placements.entry(id).or_insert_with(look)
     }
 
     /// The faces the file ties to the hole: those of `aspects` and of the parts they are made of.

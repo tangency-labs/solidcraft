@@ -531,6 +531,27 @@ fn many_occurrences_without_a_definition_are_read_at_once() {
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
+/// The position of a definition many holes share is looked for once, whether or not its
+/// representation has one: these files took minutes when each hole went through all the items of
+/// that representation.
+#[test]
+fn a_position_many_holes_share_is_looked_for_once() {
+    let n = 30_000u64;
+    let holes: String = (0..n).map(|i| format!("#{}=BASIC_ROUND_HOLE_OCCURRENCE('','',#13,.T.,#100);\n", 1000 + i)).collect();
+    let many = "#34,".repeat(n as usize);
+    for (last, position) in [("#33", "30001 holes share its definition"), ("#34", "does not say where it is")] {
+        let shape = placed(120, [10.0, 5.0, 8.0]).replace("(#121)", &format!("({many}{last})"));
+        let ex = file(&(blind("").replace(&placed(120, [10.0, 5.0, 8.0]), &shape) + &holes));
+        let start = std::time::Instant::now();
+        let read = read(&ex, &mut |_| vec![5]);
+        assert_eq!(read.holes.len(), n as usize + 1);
+        for (_, hole) in &read.holes {
+            assert!(hole.findings.iter().any(|f| f.kind == HoleFindingKind::NoPosition && f.detail.contains(position)), "{hole:?}");
+        }
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+}
+
 #[test]
 fn a_file_without_hole_records_has_none() {
     assert_eq!(all("#100=SHAPE_ASPECT('hole','',#13,.T.);\n#101=SOLID_WITH_HOLE('',#999);\n"), FileHoles::default());
