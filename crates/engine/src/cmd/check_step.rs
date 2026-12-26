@@ -56,7 +56,10 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         Err(_) if s.stop_token().is_stopped() || solidcraft_doc::progress::cancelled() => return Err(EngineError::Cancelled(CHECK.into())),
         // Not the file's fault: the read stopped, the kernel failed, or this build has none.
         Err(IoError::Kernel(e @ (KernelError::Internal(_) | KernelError::Stopped(_)))) => return Err(e.into()),
-        Err(IoError::Kernel(e)) if cfg!(feature = "solidcore") => Err(e.to_string()),
+        Err(IoError::Kernel(e)) if cfg!(feature = "solidcore") => Err(match e {
+            KernelError::Invalid(why) | KernelError::Failed(why) => why.trim_start_matches("STEP import: ").to_owned(),
+            e => e.to_string(),
+        }),
         Err(e) => return Err(failed(&e)),
     };
     let mut reply = report(read.as_ref().map_err(String::as_str));
