@@ -1224,6 +1224,7 @@ impl Error {
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
             | Error::SeamMismatch { .. }
+            | Error::FilledTwice { .. }
             | Error::EdgeLeftBehind { .. }
             | Error::Datum(..)
             | Error::Develop(..) => None,
