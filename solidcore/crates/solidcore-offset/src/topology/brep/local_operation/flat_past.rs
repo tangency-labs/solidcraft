@@ -938,7 +938,9 @@ fn closed_from<'a>(b: &Brep, m: &Moved<'_>, sides: &[&'a RimEdge]) -> Result<Opt
         };
         let mut closed = None;
         for len in 1..=rest.len() {
-            let (chain, onward) = rest.split_at(len);
+            let Some((chain, onward)) = rest.split_at_checked(len) else {
+                break;
+            };
             let Some(q) = onward.first().or(sides.first()).filter(|q| q.straight) else {
                 continue;
             };
