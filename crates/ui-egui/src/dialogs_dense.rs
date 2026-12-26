@@ -3975,6 +3975,21 @@ mod tests {
         assert!(matches!(&f.kind, FeatureKind::Fillet { edges, faces, .. } if edges.len() == 1 && faces.is_empty()));
     }
 
+    #[test]
+    fn between_faces_edit_shows_only_the_two_support_faces_of_a_chamfer() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        sample(&mut h);
+        h.app.run("solid.chamfer", json!({"edges":[[5,0,5]],"distance":1})).unwrap();
+        h.app.run("solid.fillet", json!({"between_faces":[[5,5,5],[5,0,2]],"radius":2})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        let params = redefined(&h);
+        assert_eq!(params["between_faces"].as_array().unwrap().len(), 2);
+        assert!(params.get("faces").is_none());
+        assert!(params.get("edges").is_none());
+    }
+
     /// #10863: a round's joins are smooth and Fillet refuses them, so picking the top face of a
     /// plate whose outer top edges are rounded rounds the hole's rim alone.
     #[test]

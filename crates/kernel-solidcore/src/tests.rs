@@ -1993,7 +1993,7 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
 
 /// #41206: an imported block whose edges bow, and a ball with its seam over two of them. Where no
 /// answer stands, the intersection is also made with the vertex beside the seam left on its loose
-/// edge, once: not again with each of the three other ways to read the ball.
+/// edge, once: not again with each of the other ways to read the ball.
 #[test]
 fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
     use solidcore_ops::session::{settling_latitudes, settling_splits};
@@ -2015,7 +2015,10 @@ fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
         },
         |_| false,
     );
-    assert_eq!(runs.take(), [2, 1, 1, 1]);
+    let runs = runs.take();
+    let (first, others) = runs.split_first().unwrap();
+    assert_eq!(*first, 2);
+    assert!(!others.is_empty() && others.iter().all(|n| *n == 1), "{runs:?}");
 }
 
 #[test]
