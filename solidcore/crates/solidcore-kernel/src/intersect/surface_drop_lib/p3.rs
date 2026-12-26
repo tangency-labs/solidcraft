@@ -45,9 +45,9 @@
 //!   errors propagate (UB-129).
 //! - **`bDegenSurfV`** tests the domain's `YLength`; upstream tests its `XLength`
 //!   again, so a domain degenerate only in V is not caught (WR-100).
-//! - **Exact UV curve on a cylinder.** A curve lying on a cylinder (a plane section)
-//!   gets its exact rational UV curve in its own parameter
-//!   (`surface_drop_lib::cylinder_section`, WR-680) once the domain checks pass, before
+//! - **Exact UV curve on a cylinder or cone.** A curve lying on a cylinder or a cone (a
+//!   plane section) gets its exact rational UV curve in its own parameter
+//!   (`surface_drop_lib::cylinder_section`, WR-680, #34987) once the domain checks pass, before
 //!   the start point is dropped, where upstream traces and fits a cubic to it; the
 //!   outputs and the record are those of a successful drop of that one curve. A curve
 //!   it does not apply to is traced as upstream.
@@ -2417,12 +2417,17 @@ impl Surface {
         fs.singularities = u64::from(singularities);
         fs.approx_singularities = u64::from(sings.approx_singular);
 
-        // WR-680: a curve lying on a cylinder (a plane section) gets its exact rational
-        // UV curve in its own parameter instead of the traced fit; one that does not
-        // check out is traced below as upstream.
-        if let Some(uv_curve) =
-            super::cylinder_section::exact_uv_curve(k, this, &s_uv_domain, curve, &s_interval)?
-        {
+        // WR-680, #34987: a curve lying on a cylinder or a cone (a plane section) gets its
+        // exact rational UV curve in its own parameter instead of the traced fit; one that
+        // does not check out is traced below as upstream.
+        if let Some(uv_curve) = super::cylinder_section::exact_uv_curve(
+            k,
+            this,
+            &s_uv_domain,
+            curve,
+            &s_interval,
+            approx_tol_3d,
+        )? {
             let (drop_to_surf, approx_dev) =
                 uv_curve_gap(k, this, &uv_curve, curve, approx_tol_3d)?;
             out.max_drop_to_surf = drop_to_surf;
