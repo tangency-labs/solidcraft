@@ -31,10 +31,11 @@ use crate::vec::Vec3Geom as _;
 use std::collections::{HashMap, HashSet};
 
 use crate::kernel::{self, CurveEval};
+use solidcore::nurbs::math::gamma;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Surface as BSurface;
 
-use super::{Assembly, Bound, R, index};
+use super::{Assembly, Bound, EdgePosition, EdgePositions, R, index};
 
 /// The most pieces a certified length bound may halve an edge into, asked whether it is no
 /// longer than the tolerance ([`Assembly::edge_length_within`]): a sliver's short edge is at most
@@ -87,6 +88,14 @@ struct Collapse {
     wide: bool,
     /// The long edges made one, by pairs (none for a dot).
     pairs: Vec<Pair>,
+}
+
+/// A pair of walls folded together, attached along one doubled edge.
+struct Flap {
+    neighbours: [usize; 4],
+    excursions: [u32; 4],
+    ends: [[u32; 2]; 2],
+    base: Pair,
 }
 
 impl Assembly<'_> {
@@ -160,6 +169,156 @@ impl Assembly<'_> {
             });
         }
         Ok(())
+    }
+
+    /// An outline can double back on itself at both ends of a wall (#40244). Each wall
+    /// face has area, but the two together enclose nothing. Folding just the hairpins
+    /// leaves coincident faces and overlapping edges for the next boolean to join.
+    ///
+    /// Look across the fold edge of a pair of planar walls. From one end of the fold
+    /// to the other, both rims must trace the same three segments: out on one cap,
+    /// along the attachment, back on the other cap. Remove the two excursions and
+    /// sew the neighbours at the attachment. Only disjoint edits are made together.
+    pub(super) fn drop_folded_walls(&mut self, shells: &mut [Vec<(u32, bool)>], uses: &EdgePositions, notes: &mut Vec<String>) -> R<bool> {
+        let mut sides = HashMap::new();
+        for (si, shell) in shells.iter().enumerate() {
+            for &(fi, forward) in shell {
+                sides.insert(fi as usize, (si, forward));
+            }
+        }
+        let mut gone = HashSet::new();
+        let mut neighbours = HashSet::new();
+        let mut joined = HashSet::new();
+        let mut merged = HashMap::new();
+        let mut excursions = Vec::new();
+        let mut pairs = Vec::new();
+        for e in 0..self.edges.len() {
+            let fold = index(e)?;
+            let Some(&[a, b]) = uses.get(&fold).map(Vec::as_slice) else { continue };
+            if a.0 == b.0 || [a.0, b.0].iter().any(|f| gone.contains(f) || neighbours.contains(f)) {
+                continue;
+            }
+            let Some(flap) = self.folded_wall(fold, a, b, uses, &sides) else { continue };
+            if flap.neighbours.iter().any(|f| gone.contains(f)) || flap.ends.iter().flatten().any(|v| joined.contains(v)) {
+                continue;
+            }
+            neighbours.extend(flap.neighbours);
+            joined.extend(flap.ends.into_iter().flatten());
+            gone.extend([a.0, b.0]);
+            for [keep, drop] in flap.ends {
+                if keep != drop {
+                    merged.insert(drop, keep);
+                }
+            }
+            excursions.extend(flap.excursions);
+            pairs.push(flap.base);
+            for fi in [a.0, b.0] {
+                let face = self.faces.get(fi).ok_or("face reference")?;
+                notes.push(format!("face #{} not imported: one side of a zero-thickness flap", face.origin));
+            }
+        }
+        if gone.is_empty() {
+            return Ok(false);
+        }
+        let before = self.faces.len();
+        self.join_edges(&merged, &excursions, &pairs);
+        self.drop_faces(&gone, shells)?;
+        Ok(self.faces.len() < before)
+    }
+
+    fn folded_wall(&self, fold: u32, a: EdgePosition, b: EdgePosition, uses: &EdgePositions, sides: &HashMap<usize, (usize, bool)>) -> Option<Flap> {
+        let &(shell, forward) = sides.get(&a.0)?;
+        let &(other_shell, other_forward) = sides.get(&b.0)?;
+        if shell != other_shell {
+            return None;
+        }
+        let wall = |(fi, _, pos): EdgePosition, forward| {
+            let face = self.faces.get(fi)?;
+            let [Bound::Edges(es)] = face.loops.as_slice() else { return None };
+            if es.len() != 4 {
+                return None;
+            }
+            let (origin, normal) = super::plane_frame(&face.surface)?;
+            let mut walk = es.iter().copied().cycle().skip(pos);
+            let fold = walk.next()?;
+            let mut rim = [walk.next()?, walk.next()?, walk.next()?];
+            // Both walks start from the fold's end and return to its start.
+            if !fold.1 {
+                super::reverse(&mut rim);
+            }
+            Some((origin, if forward { normal } else { -normal }, fold.1 == forward, rim))
+        };
+        let (p, n, along, x) = wall(a, forward)?;
+        let (q, m, other_along, y) = wall(b, other_forward)?;
+        // Unit normals come from a cross product and normalisation on each
+        // side. Allow their rounding and that of the point difference and
+        // three-term dot product. Check both planes at the shared corners.
+        let round = gamma(16);
+        let on_plane = |point: Vec3, origin: Vec3, normal: Vec3| {
+            let bound = round * (point.len() + origin.len());
+            bound.is_finite() && (point - origin).dot(normal).abs() <= bound.min(self.tol)
+        };
+        if along == other_along || !((n + m).len() <= round && on_plane(q, p, n)) {
+            return None;
+        }
+        // Require identical stored corners below. Only the evaluation of
+        // each straight trim against its own vertices gets a rounding budget.
+        let segment = |(e, along): (u32, bool)| {
+            let edge = self.edges.get(e as usize)?;
+            let super::BCurve::Line { start, end } = edge.curve else { return None };
+            let curve = CurveEval::new(&edge.curve).ok()?;
+            let (start, end) = (Vec3::from(start).len(), Vec3::from(end).len());
+            let mut ends = edge.vertices;
+            for (v, t) in ends.into_iter().zip(edge.interval) {
+                let vertex = self.vertices.get(v as usize)?;
+                let point = Vec3::from(vertex.point);
+                // map_line projects onto a unit direction, then evaluates
+                // start + t (end - start). Storing end = start + direction
+                // contributes its own rounding |t| times. add_edge has already
+                // covered the actual gap, so never go past that vertex's ball.
+                let bound = round * (start + point.len()) + gamma(1) * t.abs() * end;
+                if !(bound.is_finite()
+                    && curve.point(t)?.dist(point) <= bound.min(vertex.tolerance)
+                    && on_plane(point, p, n)
+                    && on_plane(point, q, m))
+                {
+                    return None;
+                }
+            }
+            if !along {
+                ends.reverse();
+            }
+            Some(ends)
+        };
+        segment((fold, true))?;
+        for (u, v) in x.into_iter().zip(y) {
+            for (i, j) in segment(u)?.into_iter().zip(segment(v)?) {
+                if self.vertex_point(i)? != self.vertex_point(j)? {
+                    return None;
+                }
+            }
+        }
+        let [(lo, _), (kept, dx), (hi, _)] = x;
+        let [(lo2, _), (gone, dy), (hi2, _)] = y;
+        let other = |fi, e| {
+            let &[u, v] = uses.get(&e)?.as_slice() else { return None };
+            let at = if u.0 == fi { v } else { u };
+            (at.0 != a.0 && at.0 != b.0 && sides.get(&at.0)?.0 == shell).then_some(at)
+        };
+        let cap = |e, f| {
+            let (i, l, s) = other(a.0, e)?;
+            let (j, k, t) = other(b.0, f)?;
+            let Bound::Edges(es) = self.faces.get(i)?.loops.get(l)? else { return None };
+            let d = s.abs_diff(t);
+            (i == j && l == k && es.len() >= 5 && (d == 1 || d + 1 == es.len())).then_some(i)
+        };
+        let neighbours = [cap(lo, lo2)?, cap(hi, hi2)?, other(a.0, kept)?.0, other(b.0, gone)?.0];
+        if neighbours.into_iter().collect::<HashSet<_>>().len() != 4 {
+            return None;
+        }
+        let [s, t] = segment((kept, dx))?;
+        let [u, v] = segment((gone, dy))?;
+        Some(Flap { neighbours, excursions: [lo, lo2, hi, hi2], ends: [[s, u], [t, v]], base: Pair { kept, gone, against: dx != dy, apart: 0.0 } })
     }
 
     /// Leaves out each face that is two coincident edges (module docs), whether or not the read
@@ -560,8 +719,16 @@ impl Assembly<'_> {
     /// every loop, its long edges made one, and its loop left empty (the face is taken out by
     /// the caller).
     fn apply(&mut self, c: &Collapse) {
+        self.join_edges(&c.merged, &c.short, &c.pairs);
+        if let Some(face) = self.faces.get_mut(c.face) {
+            face.loops.clear();
+        }
+    }
+
+    /// Remove excursions and identify paired edges and vertices throughout the assembly.
+    fn join_edges(&mut self, merged: &HashMap<u32, u32>, short: &[u32], pairs: &[Pair]) {
         // Each merged vertex's tolerance covers its representative's, and how far apart they lie.
-        for (&v, &r) in &c.merged {
+        for (&v, &r) in merged {
             let (Some(x), Some(y)) = (self.vertices.get(v as usize), self.vertices.get(r as usize)) else { continue };
             let apart = Vec3::from(x.point).dist(Vec3::from(y.point));
             // The room over the gap stops at the largest tolerance a vertex may have.
@@ -570,13 +737,13 @@ impl Assembly<'_> {
                 y.tolerance = y.tolerance.max(reach);
             }
         }
-        let class = |v: u32| c.merged.get(&v).copied().unwrap_or(v);
+        let class = |v: u32| merged.get(&v).copied().unwrap_or(v);
         for edge in &mut self.edges {
             edge.vertices = [class(edge.vertices[0]), class(edge.vertices[1])];
         }
-        let short: HashSet<u32> = c.short.iter().copied().collect();
+        let short: HashSet<u32> = short.iter().copied().collect();
         // Each edge made one: the edge it becomes, and whether it runs against it.
-        let made_one: HashMap<u32, (u32, bool)> = c.pairs.iter().map(|p| (p.gone, (p.kept, p.against))).collect();
+        let made_one: HashMap<u32, (u32, bool)> = pairs.iter().map(|p| (p.gone, (p.kept, p.against))).collect();
         for face in &mut self.faces {
             for l in &mut face.loops {
                 match l {
@@ -592,10 +759,7 @@ impl Assembly<'_> {
                 }
             }
         }
-        if let Some(face) = self.faces.get_mut(c.face) {
-            face.loops.clear();
-        }
-        for p in &c.pairs {
+        for p in pairs {
             let gone_tolerance = self.edges.get(p.gone as usize).map_or(0.0, |e| e.tolerance);
             if let Some(kept) = self.edges.get_mut(p.kept as usize) {
                 kept.tolerance = kept.tolerance.max(gone_tolerance).max(p.apart);

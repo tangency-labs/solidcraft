@@ -1,0 +1,1 @@
+exchange: remove back-to-back planar walls of zero-thickness flaps when importing a solid (#40244)
