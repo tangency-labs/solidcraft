@@ -1384,11 +1384,9 @@ mod imp {
     fn smooth_to_its_one_corner(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Result<bool> {
         let (Some(first), Some(last)) = (path.first(), path.last()) else { return Ok(false) };
         let (Some((leaving, _)), Some((_, arriving))) = (first.tangents(), last.tangents()) else { return Ok(false) };
-        if last.end().dist(first.start()) > 1e-6 || arriving.dot(leaving) >= (1e-3f64).det_cos() || smooth_runs(path)?.len() > 1 {
-            return Ok(false);
-        }
-        // (a cusp, where the path turns back on itself, has no mitre)
-        if mitre_of(first.start(), arriving, leaving).is_err() {
+        // (no mitre where the ends meet smoothly, nor at a cusp, where the path turns back on itself)
+        let cornered = mitre_of(first.start(), arriving, leaving).is_ok_and(|m| m.turn > 1e-3);
+        if last.end().dist(first.start()) > 1e-6 || !cornered || smooth_runs(path)?.len() > 1 {
             return Ok(false);
         }
         let segs: Vec<Seg2> = segs_of(pieces).copied().collect();
