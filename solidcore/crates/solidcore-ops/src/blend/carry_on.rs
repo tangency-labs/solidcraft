@@ -72,8 +72,9 @@ pub trait CarryOnOps {
         b: &Self::Body,
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
-    /// The sheet of the asked body's face `c`, whole over the feet of the pins and bosses that
-    /// stand on it, as a round that covers one fills the space above it, and what stands there
+    /// The sheet of the asked body's face `c` and the faces it runs on into in its own plane
+    /// ([`Raised::faces`]), whole over the feet of the pins and bosses that stand on them, as a
+    /// round that covers one fills the space above it, and what stands there
     /// ([`super::raised_ordered`]).
     ///
     /// # Errors
@@ -113,6 +114,13 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn closed(&self, b: Self::Body) -> Result<Self::Body, Self::Error>;
+    /// Whether `joined` (`body` with its blend) keeps the holes in the bosses beside the edge
+    /// ([`super::lost_beside`]): the round on the carried-on body is not asked, since the slab
+    /// closes holes that are open again in `joined`.
+    ///
+    /// # Errors
+    /// The application's.
+    fn keeps_features(&self, joined: &Self::Body) -> Result<bool, Self::Error>;
     /// Whether `rounded` (the blend of `carried`, the asked body with `face` carried on) rolled
     /// off the edge's other face onto a sharp edge of it.
     ///
@@ -485,6 +493,12 @@ pub fn carry_on<O: CarryOnOps>(
                 (joined, added, false)
             }
         };
+        if !ops
+            .keeps_features(&joined)
+            .map_err(failed("checking the holes in the bosses beside the edge"))?
+        {
+            return Err(None);
+        }
         if let Some(added) = added.filter(|added| fills_behind_other(ops, c, added, room.room)) {
             filled.borrow_mut().get_or_insert(FilledBehind {
                 face: *c,
