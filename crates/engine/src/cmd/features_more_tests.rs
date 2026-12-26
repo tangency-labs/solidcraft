@@ -666,6 +666,228 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// #36491: a 20 mm line is 18 mm above the floor, with a removable insert 8 mm below
+/// the line. The selected stopping bodies and the bodies the wall joins are independent.
+#[test]
+fn rib_limits_choose_the_floor_past_an_insert_and_follow_its_changes() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = Session::default();
+        for (z, name) in [(0, "Floor"), (10, "Insert")] {
+            run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,z],"body_name":name,"name":name}));
+        }
+        let (plane, y) = if direction == "normal" {
+            (json!({"origin":[0,10,20],"x_dir":[1,0,0],"y_dir":[0,1,0]}), 0)
+        } else {
+            (json!({"origin":[0,10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}), 20)
+        };
+        run(&mut s, "sketch.create", json!({"plane":plane,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,y],[25,y]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch":"R","curves":["l1"],"direction":direction,"thickness":2,"name":"Divider"});
+        let mut both = s.scratch();
+        run(&mut both, command, p.clone());
+        assert!(rel(body_volume(&both, "Insert"), 1800.0 + 20.0 * 8.0 * 2.0) < 1e-6);
+        p["limit_bodies"] = json!(["Floor", "Gone"]);
+        let err = s.execute(command, &p).unwrap_err().to_string();
+        assert!(err.contains("Gone"), "{err}");
+        p["limit_bodies"] = json!(["Floor"]);
+        // With no participant restriction, the insert still joins and overlaps 2 mm of wall.
+        let mut joined = s.scratch();
+        run(&mut joined, command, p.clone());
+        assert_eq!(joined.model.state().bodies.len(), 1);
+        assert!(rel(volume(&mut joined), 2.0 * 1800.0 + 20.0 * (18.0 - 2.0) * 2.0) < 1e-6);
+        run(&mut joined, "timeline.suppress", json!({"feature":"Floor","suppressed":true}));
+        let err = joined.model.results.last().and_then(|r| r.error.as_deref()).unwrap_or_default();
+        assert!(err.contains("Floor"), "{err}");
+        assert!(rel(body_volume(&joined, "Insert"), 1800.0) < 1e-6);
+        p["participants"] = json!(["Floor"]);
+        run(&mut s, command, p);
+        assert!(rel(body_volume(&s, "Floor"), 1800.0 + 20.0 * 18.0 * 2.0) < 1e-6);
+        assert!(rel(body_volume(&s, "Insert"), 1800.0) < 1e-6);
+        run(&mut s, "body.rename", json!({"body":"Floor","name":"Base"}));
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut s, "timeline.edit", json!({"feature":"Floor","set":{"height":"4"}}));
+        assert!(rel(body_volume(&s, "Base"), 3600.0 + 20.0 * 16.0 * 2.0) < 1e-6);
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"spacing1":10}));
+        assert!(rel(body_volume(&s, "Base"), 3600.0 + 2.0 * 20.0 * 16.0 * 2.0) < 1e-6);
+        assert!(rel(body_volume(&s, "Insert"), 1800.0) < 1e-6);
+    }
+}
+
+#[test]
+fn rib_limits_identify_the_original_body_without_substituting_it_for_a_copy() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"body_name":"Floor"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[0,0,10]}));
+    let world = s.world_state().unwrap();
+    let copy = &world.bodies.iter().find(|b| b.definition_name() == "Floor" && b.name != "Floor").unwrap().name;
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,10,20],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,0],[25,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let count = s.doc.features.len();
+    let p = json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":2,"limit_bodies":[copy]});
+    for cmd in ["solid.rib", "solid.web"] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains(copy) && err.contains("select `Floor`"), "{err}");
+        assert_eq!(s.doc.features.len(), count);
+    }
+}
+
+/// The floor is 118 mm from the sketch, farther than twice its 43 mm diagonal. The join
+/// absorbs the floor or leaves its name on the merged solid, depending on creation order.
+/// Either way the copy must run past the insert just as the first wall did.
+#[test]
+fn rib_limits_reach_a_distant_floor_and_replay_before_the_join() {
+    for (command, direction, floor_first) in [("solid.rib", "in_plane", false), ("solid.web", "normal", true)] {
+        let mut s = Session::default();
+        let mut boxes = [("Floor", 0), ("Insert", 100)];
+        if !floor_first {
+            boxes.reverse();
+        }
+        for (name, z) in boxes {
+            run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,z],"body_name":name}));
+        }
+        let (plane, y) = if direction == "normal" {
+            (json!({"origin":[0,10,120],"x_dir":[1,0,0],"y_dir":[0,1,0]}), 0)
+        } else {
+            (json!({"origin":[0,10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}), 120)
+        };
+        run(&mut s, "sketch.create", json!({"plane":plane,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,y],[25,y]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, command, json!({"sketch":"R","curves":["l1"],"direction":direction,"thickness":2,"limit_bodies":["Floor"],"name":"Divider"}));
+        let wall = 20.0 * 2.0 * (118.0 - 2.0);
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert!(rel(volume(&mut s), 3600.0 + wall) < 1e-6);
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        if floor_first {
+            run(&mut s, "solid.mirror", json!({"features":["Divider"],"plane":{"origin":[0,15,0],"normal":[0,1,0]}}));
+        } else {
+            // The marker preview and reference spacing need the original wall even after a
+            // saved model is adopted. The face at y=30 minus 10 places the copy at y=20.
+            let saved = s.model.saved(&s.doc).unwrap();
+            s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+            let p = json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"reference1":{"face":[2,30,1]},"offset1":10});
+            let info = s.pattern_marker_info("solid.pattern.rectangular", &p).unwrap();
+            assert_eq!(info.groups.len(), 1);
+            assert_eq!(info.unavailable_members, 1);
+            run(&mut s, "solid.pattern.rectangular", p);
+        }
+        assert!(rel(volume(&mut s), 3600.0 + 2.0 * wall) < 1e-6);
+    }
+}
+
+/// The seed stands on the 10 mm floor. At the copy the top has been cut
+/// down to 5 mm. Only the floor is a stop, even where an insert crosses it.
+#[test]
+fn rib_limits_refit_copies_after_a_step_is_cut_in_the_floor() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":10,"body_name":"Floor"}));
+        run(&mut s, "solid.box", json!({"corner":[0,0,15],"length":30,"width":30,"height":2,"body_name":"Insert"}));
+        // Two selected halves can also become one floor in the seed join.
+        let mut split = Session::default();
+        for (x, name) in [(0, "Floor"), (15, "Other")] {
+            run(&mut split, "solid.box", json!({"corner":[x,0,0],"length":15,"width":30,"height":10,"body_name":name}));
+        }
+        for design in [&mut s, &mut split] {
+            run(design, "sketch.create", json!({"plane":{"origin":[0,10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"R"}));
+            run(design, "sketch.line", json!({"points":[[5,30],[25,30]]}));
+            run(design, "sketch.finish", json!({}));
+        }
+        let mut wall = json!({"sketch":"R","curves":["l1"],"direction":"in_plane","thickness":2,"limit_bodies":["Floor"],"name":"Divider"});
+        let step = json!({"corner":[0,15,5],"length":30,"width":15,"height":5,"operation":"cut","targets":["Floor"]});
+        let mut mixed = s.scratch();
+        run(&mut mixed, command, wall.clone());
+        assert_eq!(mixed.model.state().bodies.len(), 1);
+        run(&mut mixed, "solid.box", step.clone());
+
+        let mut halves = wall.clone();
+        halves["limit_bodies"] = json!(["Floor", "Other"]);
+        run(&mut split, command, halves);
+        assert_eq!(split.model.state().bodies.len(), 1);
+        run(&mut split, "solid.box", step.clone());
+
+        wall["participants"] = json!(["Floor"]);
+        run(&mut s, command, wall);
+        run(&mut s, "solid.box", step);
+        for (copy, p) in [
+            ("solid.pattern.rectangular", json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"spacing1":10})),
+            ("solid.mirror", json!({"features":["Divider"],"plane":{"origin":[0,15,0],"normal":[0,1,0]}})),
+        ] {
+            let mut placed = s.scratch();
+            run(&mut placed, copy, p.clone());
+            // Floor 6750, seed 800, copy 1000. The independent insert is unchanged.
+            let v = body_volume(&placed, "Floor");
+            assert!(rel(v, 8550.) < 1e-6, "{command} {copy}: {v}");
+            assert!(rel(body_volume(&placed, "Insert"), 1800.) < 1e-6);
+            let mut merged = split.scratch();
+            run(&mut merged, copy, p.clone());
+            assert!(rel(body_volume(&merged, "Floor"), 8550.) < 1e-6, "{command} {copy} on joined stops");
+            let err = mixed.execute(copy, &p).unwrap_err().to_string();
+            assert!(err.contains("limiting body") && err.contains("changed"), "{err}");
+        }
+    }
+}
+
+/// Simulate a reader that renames the bodies but saves the unknown selection unchanged.
+#[test]
+fn rib_limits_follow_a_rename_even_when_a_sibling_takes_the_old_name() {
+    for siblings in [false, true] {
+        let mut s = Session::default();
+        if siblings {
+            run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,-10],"body_name":"Seed"}));
+            run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Seed"],"dir1":[0,0,1],"count1":3,"spacing1":10}));
+            let copies = s.doc.features.last().unwrap().body_names.clone();
+            assert_eq!(copies.len(), 2);
+            run(&mut s, "body.rename", json!({"body":copies[0],"name":"Floor"}));
+            run(&mut s, "body.rename", json!({"body":copies[1],"name":"Insert"}));
+        } else {
+            for (name, z) in [("Floor", 0), ("Insert", 10)] {
+                run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,z],"body_name":name}));
+            }
+        }
+        run(&mut s, "sketch.create", json!({"plane":"YZ","offset":15,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,20],[25,20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"limit_bodies":["Floor"],"participants":["Floor"]}));
+        let old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        run(&mut s, "body.rename", json!({"body":"Floor","name":"Base"}));
+        run(&mut s, "body.rename", json!({"body":"Insert","name":"Floor"}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let original = &old["features"].as_array().unwrap().last().unwrap()["limit_bodies"];
+        saved["features"].as_array_mut().unwrap().last_mut().unwrap()["limit_bodies"] = original.clone();
+        let reopen = |v: &Value| Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap());
+        let reopened = reopen(&saved);
+        assert!(rel(body_volume(&reopened, "Base"), 1800.0 + 20.0 * 18.0 * 2.0) < 1e-6);
+        assert!(rel(body_volume(&reopened, "Floor"), 1800.0) < 1e-6);
+        // A missing slot must not fall back to a different body under the old name.
+        saved["features"].as_array_mut().unwrap().last_mut().unwrap()["limit_bodies"][0]["slot"] = json!(99);
+        let reopened = reopen(&saved);
+        let err = reopened.model.results.last().and_then(|r| r.error.as_deref()).unwrap_or_default();
+        assert!(err.contains("Floor"), "{err}");
+        assert!(rel(body_volume(&reopened, "Base"), 1800.0) < 1e-6);
+    }
+}
+
+/// A 20 mm rib ending at y = 25 runs on to the tray at y = 28, past a separate stop at y = 26.
+#[test]
+fn rib_limits_also_choose_where_extended_ends_stop() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":12,"corner":[0,0,0],"body_name":"Tray"}));
+    run(&mut s, "solid.box", json!({"length":36,"width":26,"height":12,"corner":[2,2,2],"operation":"cut"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":1,"height":8,"corner":[15,26,3],"body_name":"Stop"}));
+    run(&mut s, "sketch.create", json!({"plane":"YZ","offset":20,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,8],[25,8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = body_volume(&s, "Tray");
+    run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"extend":true,"limit_bodies":" Tray ","participants":["Tray"]}));
+    assert!(rel(body_volume(&s, "Tray") - before, 26.0 * 6.0 * 2.0) < 1e-6);
+    assert!(rel(body_volume(&s, "Stop"), 80.0) < 1e-6);
+}
+
 /// A straight wall 20 long, from z = 15 down to a plate at z = 5. Each side inclines
 /// independently, with 2 mm at the sketch and 2 + 20 tan(a) at the root for a +Z pull.
 /// The ends stay square. A crossing web's overlap is the integral of the squared width.
@@ -1663,6 +1885,20 @@ fn a_mirrored_wall_along_the_normal_goes_to_the_side_the_wall_took() {
         let mut s = normal_wall_between_plates(command, &json!({}));
         run(&mut s, "solid.mirror", json!({"plane": "XY", "features": ["Wall"]}));
         assert!(rel(volume(&mut s), 40800.0) < 1e-7, "{command}: {}", volume(&mut s));
+    }
+}
+
+/// Each 20 × 2 × 10 wall adds 400 mm³ to its plate. When both plates are limits the mirror
+/// keeps the original side. With only Low selected, neither wall may stop at High.
+#[test]
+fn mirrored_normal_walls_keep_their_side_among_the_selected_limits() {
+    for command in ["solid.rib", "solid.web"] {
+        for (limits, low, high) in [(json!(["Low", "High"]), 20000.0, 20800.0), (json!(["Low"]), 20800.0, 20000.0)] {
+            let mut s = normal_wall_between_plates(command, &json!({"limit_bodies": limits}));
+            run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+            assert!(rel(body_volume(&s, "Low"), low) < 1e-7, "{command} {limits}");
+            assert!(rel(body_volume(&s, "High"), high) < 1e-7, "{command} {limits}");
+        }
     }
 }
 

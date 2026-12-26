@@ -50,6 +50,18 @@ pub trait PlaneGeom {
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3>;
 }
 
+/// Maximum search distance from the given sketch points to a selected
+/// target. The target can be much smaller than its distance from the sketch.
+/// An empty box means there is no additional search span.
+#[must_use]
+pub fn span_to_bounds(plane: &Plane, points: &[Vec2], mut bounds: crate::Aabb3) -> f64 {
+    if bounds.is_empty() {
+        return 0.0;
+    }
+    bounds.extend(points.iter().map(|&p| plane.to_world(p)));
+    bounds.diagonal()
+}
+
 impl PlaneGeom for Plane {
     fn new(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
         crate::sketch::plane_new(origin, x, y)
@@ -839,6 +851,18 @@ mod face_onto_plane_tests {
 #[cfg(test)]
 mod flush_tests {
     use super::*;
+
+    #[test]
+    fn search_span_reaches_a_distant_selected_box() {
+        let box_at_floor = crate::Aabb3 {
+            min: Vec3::ZERO,
+            max: Vec3::new(3.0, 4.0, 1.0),
+        };
+        let plane = Plane::XY.offset(12.0);
+        let start = [Vec2::new(0.0, 0.0)];
+        assert_eq!(span_to_bounds(&plane, &start, box_at_floor), 13.0);
+        assert_eq!(span_to_bounds(&plane, &start, crate::Aabb3::EMPTY), 0.0);
+    }
 
     #[test]
     fn oriented_face_matching_preserves_alignment_and_height_boundaries() {

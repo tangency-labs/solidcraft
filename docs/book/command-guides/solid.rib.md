@@ -11,6 +11,7 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Curves | The open sketch line or lines for the rib's edge. | A diagonal line across the inside corner of an L-bracket. |
+| Limiting bodies | Only the selected bodies stop the wall and its extended ends. Leave empty to use all bodies. This choice does not change which bodies join. | Pick a tray so a removable insert cannot stop the wall above the floor. |
 | Direction | In plane: the rib fills from the line within the sketch plane, Thickness across the plane. Normal: the rib grows along the sketch's normal instead, Thickness across the line. | In plane for a gusset. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick the rib is. It starts at 2 in the design's unit. | 0.25 in for a gusset on a 0.25 in bracket. |
