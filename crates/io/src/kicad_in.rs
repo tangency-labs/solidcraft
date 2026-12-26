@@ -3617,7 +3617,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     let mut root: Vec<usize> = (0..faces.len()).collect();
     for (&(a, b), &index) in &owner {
         let Some(&other) = owner.get(&(b, a)) else { continue };
-        let (x, y) = (find_root(&root, index), find_root(&root, other));
+        let (x, y) = (find_root(&mut root, index), find_root(&mut root, other));
         if x != y
             && let Some(slot) = root.get_mut(x)
         {
@@ -3627,7 +3627,7 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     let mut pieces: Vec<(usize, Vec<[u32; 3]>)> = Vec::new();
     let mut by_root: HashMap<usize, Vec<[u32; 3]>> = HashMap::new();
     for (index, face) in faces.iter().enumerate() {
-        by_root.entry(find_root(&root, index)).or_default().push(*face);
+        by_root.entry(find_root(&mut root, index)).or_default().push(*face);
     }
     for (root, group) in by_root {
         pieces.push((root, group));
@@ -3701,13 +3701,20 @@ fn extrude_regions(regions: &[Region2], z0: f64, z1: f64) -> Result<Vec<solidcra
     Ok(out)
 }
 
-/// The representative of a set in a union-find whose parents are `root`.
-fn find_root(root: &[usize], mut index: usize) -> usize {
+/// The representative of a set in a union-find whose parents are `root`. Each entry on the way is
+/// pointed at the one after its next, so a chain of joins stays short however the joins are ordered.
+fn find_root(root: &mut [usize], mut index: usize) -> usize {
     while let Some(&up) = root.get(index) {
         if up == index {
             break;
         }
-        index = up;
+        #[cfg(test)]
+        ROOT_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let next = root.get(up).copied().unwrap_or(up);
+        if let Some(slot) = root.get_mut(index) {
+            *slot = next;
+        }
+        index = next;
     }
     index
 }
@@ -3746,7 +3753,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
         }
         for (next, &slot) in &outgoing {
             let Some(&other) = incoming.get(next) else { continue };
-            let (x, y) = (find_root(&parent, slot), find_root(&parent, other));
+            let (x, y) = (find_root(&mut parent, slot), find_root(&mut parent, other));
             if x != y
                 && let Some(slot) = parent.get_mut(x)
             {
@@ -3755,7 +3762,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
         }
         let mut fans: HashMap<usize, Vec<usize>> = HashMap::new();
         for slot in 0..at.len() {
-            fans.entry(find_root(&parent, slot)).or_default().push(slot);
+            fans.entry(find_root(&mut parent, slot)).or_default().push(slot);
         }
         if fans.len() < 2 {
             continue;
@@ -6539,6 +6546,8 @@ pub(crate) mod tests;
 thread_local! {
     /// Regions whose outline was tested for a drill (test counter).
     static REGION_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Steps [`find_root`] took from one entry to the next (test counter).
+    static ROOT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -2024,6 +2024,27 @@ fn a_prism_stays_one_surface_where_its_hole_crosses_the_outline() {
     }
 }
 
+/// #40714: a pour's triangles are sorted into pieces in steps in line with their number. The joins
+/// come in a hash map's order; with paths never shortened a pour this size took hundreds of steps
+/// for each triangle, and more the larger it was.
+#[test]
+fn a_pour_with_many_clearances_is_sorted_into_pieces_in_few_steps() {
+    const SIDE: usize = 60;
+    let square = |x: f64, y: f64, size: f64| [Vec2::new(x, y), Vec2::new(x + size, y), Vec2::new(x + size, y + size), Vec2::new(x, y + size)];
+    let holes = (0..SIDE * SIDE).map(|i| Loop2::polygon(&square(1.0 + 2.5 * (i % SIDE) as f64, 1.0 + 2.5 * (i / SIDE) as f64, 1.0)).reversed());
+    let pour = Region2 { outer: Loop2::polygon(&square(0.0, 0.0, 2.5 * SIDE as f64 + 1.0)), holes: holes.collect() };
+    let apart = Region2 { outer: Loop2::polygon(&square(-20.0, 0.0, 10.0)), holes: Vec::new() };
+    ROOT_STEPS.with(|steps| steps.set(0));
+    let meshes = extrude_regions(&[pour, apart], 0.0, 0.035).unwrap();
+    let steps = ROOT_STEPS.with(std::cell::Cell::get);
+    // Each hole's edges and the outlines' have a wall of two triangles; the rest are the two caps.
+    assert_eq!(meshes.len(), 1, "pieces that share no point are one body");
+    let caps = meshes[0].triangles.len() - 2 * 4 * (SIDE * SIDE + 2);
+    let faces = caps / 2;
+    assert!(faces > 5 * SIDE * SIDE, "{faces} triangles");
+    assert!(steps < 30 * faces, "{steps} steps for {faces} triangles");
+}
+
 #[test]
 fn a_fill_outline_that_touches_itself_keeps_its_area() {
     // A pour's outline runs up a clearance gap and back down it, so it passes the same place twice.
