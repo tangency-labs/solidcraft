@@ -3539,3 +3539,62 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
 }
+
+/// #39520: a box that takes a whole bend and ends exactly where the bend does, `radius + t` from
+/// the corner, takes no more than the bend. The bend came back whole, without a message. What is
+/// left is the flat of the plate and of the flange, 100 long and `t` thick: 60 and 30 less where
+/// the bend ends, and less what a box goes past it on one side.
+#[test]
+fn a_cut_that_ends_where_a_bend_does_takes_the_bend() {
+    // (The last bend ends at no round number: there its end is read a rounding inside it or out.)
+    for (t, k, radius) in [(3.0, 0.44, 1.0), (1.0, 0.44, 10.0), (2.057254237, 0.33, 3.189016338)] {
+        let end = radius + t;
+        let left = 100.0 * t * (60.0 - end + 30.0 - end);
+        let cut = |s: &mut Session, x: f64, length: f64, y: f64, z: f64| {
+            run(s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": y + 5.0, "height": z + 5.0, "operation": "cut"}));
+        };
+        let near = |s: &Session, want: f64, what: &str| {
+            let v = exact_volume(s);
+            assert!((v - want).abs() < 1e-6 * want, "{what}, {t} thick, radius {radius}: {v} vs {want}");
+        };
+
+        let mut s = bend_of(t, k, radius);
+        cut(&mut s, -5.0, 110.0, end, end);
+        near(&s, left, "ending with the bend");
+        run(&mut s, "sheet.unfold", json!({}));
+        near(&s, left, "unfolded");
+        run(&mut s, "sheet.refold", json!({}));
+        near(&s, left, "refolded");
+
+        // 1 mm into the plate, or into the flange, and ending with the bend on the other side.
+        for (y, z) in [(end + 1.0, end), (end, end + 1.0)] {
+            let mut s = bend_of(t, k, radius);
+            cut(&mut s, -5.0, 110.0, y, z);
+            near(&s, left - 100.0 * t, "past the bend on one side");
+        }
+    }
+
+    // One half of the bend, whose end is a wall across it, and then the other half.
+    let mut s = bend_of(1.0, 0.44, 10.0);
+    for (x, want) in [(-5.0, 6800.0 + 50.0 * PI / 4.0 * 21.0), (50.0, 6800.0)] {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": 55, "width": 16, "height": 16, "operation": "cut"}));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "from x = {x}: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-cut-flush-with-a-bend-0.71.0.sc` is the part of #39520 as the 0.71.0 release saved it,
+/// its bend still there after the cut that took it (100 mm of the quarter ring between radius 1 and
+/// 4): it opens as saved, says that it came out differently, and Undo shows it without the bend.
+#[test]
+fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-flush-with-a-bend-0.71.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 24600.0 + 100.0 * PI / 4.0 * 15.0;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
+}

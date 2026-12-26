@@ -440,6 +440,44 @@ fn flares_from(b: &Body, group: &[usize], cone: &[usize], frame: &Rigid3, t: f64
         })
 }
 
+/// Whether the walls `group` of `q`'s body lie where bends end: they `reach` only zones of bends
+/// among the flat's `pieces`, and each of their edges runs along a tangent line of one, within
+/// `near`, at its points and its middle.
+fn ends_bends(
+    q: &Query,
+    folded: &Folded,
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    (group, reach): (&[usize], &BTreeSet<usize>),
+    sag: f64,
+    near: f64,
+) -> bool {
+    let mut lines: Vec<[Vec2; 2]> = Vec::new();
+    for k in reach {
+        let Some((Piece::Zone(z), _)) = pieces.get(*k) else { return false };
+        let Some(zone) = dev.zones.get(*z) else { return false };
+        lines.extend([zone.near, zone.far]);
+    }
+    // Walls that reach no piece (a ball's, with no edges to read) end nothing.
+    if lines.is_empty() {
+        return false;
+    }
+    let on_line = |p: Vec3| folded.read(p).is_some_and(|(_, d)| lines.iter().any(|&[a, b]| to_segment(d.at, a, b) <= near));
+    let runs_on = |e: usize| {
+        let (Some(points), Some([t0, t1])) = (q.edge_points(e, sag), q.edge_interval(e)) else { return false };
+        let Some((middle, _)) = q.edge_at(e, 0.5 * (t0 + t1)) else { return false };
+        on_line(middle) && points.iter().all(|(_, p)| on_line(*p))
+    };
+    group.iter().all(|f| {
+        q.face_loops(*f).is_some_and(|loops| {
+            loops.iter().all(|l| match l {
+                TopoLoop::Edges(edges) => edges.iter().all(|&(e, _)| runs_on(e as usize)),
+                TopoLoop::Vertex(_) => false,
+            })
+        })
+    })
+}
+
 /// A round that gives a flat panel material back can grow both broad faces. The face comparison
 /// includes these grown faces in `walls`, even though they are the rims of the round. Their
 /// outlines can reach the bend. The other faces must run square through the panel, meeting one
@@ -2670,6 +2708,13 @@ fn onto_panels(
         for group in components(&qb, walls).map_err(|e| e.to_string())?.into_iter().filter(|_| flat.is_none()) {
             let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
             let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
+            // Walls that lie where bends end are the ends of the panels beside them, whichever of
+            // the two a rounding reads them in: the panels' own reading takes them, and whether
+            // the cut took the bend is read below.
+            if !sk.unfolded && ends_bends(&qb, &folded, &dev, &pieces, (group.as_slice(), &reach), sag, tol * 10.0) {
+                taken.shadowed = true;
+                continue;
+            }
             let mut panels = reach.iter().map(|k| match piece(k) {
                 Some(Piece::Panel(i)) => Some(i),
                 _ => None,
@@ -3058,24 +3103,37 @@ fn onto_panels(
     // Folded, a stretch of a bend beside which the cut took both panels' material, with no wall
     // of its own (the cut went through it whole), would come back with the sheet. A stretch that
     // a wall of the cut reaches was read with its walls (above). Whether a panel still holds one
-    // that no wall reaches is read by region (see [`held`]); where neither does, whether the body
-    // still has it is read at one point of it; where it has not, the stretch is a cut of the
-    // sheet's.
+    // that no wall reaches is read by region (see [`held`]), and whether the body still has it at
+    // one point of it; where it has not, the stretch is a cut of the sheet's. A cut that ends
+    // where the bend does takes the stretch and nothing of the panel beside it, which by region
+    // holds it still (#39520): there it went if the body had it before the cut.
     if let Some((fold, pieces)) = &whole {
         for (k, (piece, region)) in pieces.iter().enumerate() {
             let (Piece::Zone(z), false, false) = (*piece, region.outer.segs.is_empty(), touched.contains(&k)) else { continue };
             let Some(zone) = dev.zones.get(z) else { continue };
-            if held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)? {
-                continue;
-            }
+            let holds = held(&dev, zone, region, pieces, &gone_from, 0, tol)? || held(&dev, zone, region, pieces, &gone_from, 1, tol)?;
             let Some(bent) = fold.bends.get(zone.joint).copied().flatten() else { continue };
             // One point answers for the whole stretch, exactly: no wall of the cut reaches it, so
             // no face of the body runs through its material, which the cut took all of or none of.
             // The point is inside it by construction, not by a chosen offset: halfway through the
             // thickness, at the region's inner point (its centroid, or the middle of a span across
             // it), so no face of the body lies at it.
-            let middle = bent.point(region.interior_point(), t / 2.0);
-            if now.classify_point(middle).map_err(|e| e.to_string())? != solidcraft_kernel::PointClass::Outside {
+            let inner = region.interior_point();
+            let middle = bent.point(inner, t / 2.0);
+            if holds {
+                // Read already with a cut across it, or not there to take (or not to be told).
+                let is = |b: &Body, class: solidcraft_kernel::PointClass| match shadow_step(b.classify_point(middle)) {
+                    Ok(c) => Ok(c == class),
+                    Err(ShadowStep::Cancel(why)) => Err(why),
+                    Err(ShadowStep::Keep) => Ok(false),
+                };
+                if across.iter().any(|r| region_holds(r, inner))
+                    || !is(now, solidcraft_kernel::PointClass::Outside)?
+                    || !is(was, solidcraft_kernel::PointClass::Inside)?
+                {
+                    continue;
+                }
+            } else if now.classify_point(middle).map_err(|e| e.to_string())? != solidcraft_kernel::PointClass::Outside {
                 continue;
             }
             let anchor = holder(pieces, region).ok_or("leaves no panel of the sheet any material: not supported yet")?;
