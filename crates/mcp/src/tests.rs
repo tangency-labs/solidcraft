@@ -7999,13 +7999,16 @@ fn workflow_prompts_name_only_listed_tools_and_real_commands() {
 /// Every command call `check-parameters` shows runs as written. The sweep names the feature a value breaks
 /// and gives the volume at one that works. The open design is never touched: not with a sketch
 /// open, and not with every checkpoint slot in use.
+///
+/// Test change (scx port, behaviour decisions, "rule B"): two rounds of 25 on a face 40 wide were
+/// the broken value. scx builds them, meeting in a ridge, so the radius now comes to 0 there.
 #[test]
 fn check_parameters_prompt_calls_find_a_broken_value_and_leave_the_design_alone() {
     let mut s = server();
     tool(&mut s, "set_parameter", json!({"name": "width", "value": "80 mm"}));
     let steps = json!([
         {"command": "solid.box", "params": {"length": "width", "width": 60, "height": 20, "corner": [0, 0, 0]}},
-        {"command": "solid.fillet", "params": {"edges": [[0, 0, 10], [80, 0, 10]], "radius": 25, "name": "Corners"}},
+        {"command": "solid.fillet", "params": {"edges": [[0, 0, 10], [80, 0, 10]], "radius": "width / 2 - 20 mm", "name": "Corners"}},
     ]);
     tool(&mut s, "batch", json!({"commands": steps}));
     let oldest = tool(&mut s, "call_command", json!({"id": "edit.checkpoint", "params": {}}))["checkpoint"].clone();
@@ -8030,9 +8033,11 @@ fn check_parameters_prompt_calls_find_a_broken_value_and_leave_the_design_alone(
     let (low, high) = (&sweep["results"][0], &sweep["results"][1]);
     assert_eq!((&low["name"], &low["ok"], &low["diagnostics"]["failed"][0]["name"]), (&json!("low"), &json!(false), &json!("Corners")), "{sweep}");
     assert_eq!((&high["name"], &high["ok"], &high["diagnostics"]["failed"]), (&json!("high"), &json!(true), &json!([])), "{sweep}");
-    // 40 mm wider, on a 60 x 20 mm section.
+    // 40 mm wider, on a 60 x 20 mm section, and its two corners rounded by 40 mm where they had 20:
+    // a round of r takes (1 - pi / 4) r^2 off a corner, over a height of 20.
+    let corners = 2.0 * 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * (40.0 * 40.0 - 20.0 * 20.0);
     let volume = |of: &Value| of["volume_mm3"].as_f64().unwrap();
-    assert!((volume(&high["metrics"]) - volume(&sweep["baseline"]) - 48_000.0).abs() < 0.1, "{sweep}");
+    assert!((volume(&high["metrics"]) - volume(&sweep["baseline"]) - (48_000.0 - corners)).abs() < 1e-6, "{sweep}");
 
     assert_eq!(state(&mut s), before);
     tool(&mut s, "call_command", json!({"id": "edit.restore_checkpoint", "params": {"checkpoint": oldest}}));

@@ -304,7 +304,7 @@ crates/doc/src/eval.rs:path_station normalized=1
 crates/doc/src/eval.rs:pattern_reference_row vector_fn=4
 crates/doc/src/eval.rs:pattern_total_extent vector_fn=3
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot=1,normalized=1
-crates/doc/src/eval.rs:replay_planned normalized=2
+crates/doc/src/eval.rs:replay_planned normalized=2,vector_fn=5
 crates/doc/src/eval.rs:resolve_edges cross=1
 crates/doc/src/eval.rs:revolve_axis dot=3
 crates/doc/src/eval.rs:revolve_extent_for_handle cross=2,dot=10,normalized=2
@@ -1530,13 +1530,14 @@ crates/feature-mesh-fit/src/untessellator/brep.rs:Curve::project dot=2,normalize
 crates/feature-mesh-fit/src/untessellator/brep.rs:Curve::revolved dot=3,normalize=1
 crates/feature-mesh-fit/src/untessellator/brep.rs:Curve::through dot=3
 crates/feature-mesh-fit/src/untessellator/brep.rs:Frame::new dot=1,normalize=1
-crates/feature-mesh-fit/src/untessellator/brep.rs:assemble cross=2,dot=1,normalize=1
+crates/feature-mesh-fit/src/untessellator/brep.rs:area_vector cross=1
+crates/feature-mesh-fit/src/untessellator/brep.rs:assemble cross=1,dot=1
 crates/feature-mesh-fit/src/untessellator/brep.rs:bspline components=1,distance=1
 crates/feature-mesh-fit/src/untessellator/brep.rs:build_watched cross=1
 crates/feature-mesh-fit/src/untessellator/brep.rs:circle cross=3,dot=5
 crates/feature-mesh-fit/src/untessellator/brep.rs:curve_through cross=2,dot=2
 crates/feature-mesh-fit/src/untessellator/brep.rs:known_curve cross=1,dot=3
-crates/feature-mesh-fit/src/untessellator/brep.rs:lay_out cross=3,normalize=1
+crates/feature-mesh-fit/src/untessellator/brep.rs:lay_out cross=2
 crates/feature-mesh-fit/src/untessellator/brep.rs:meet components=27
 crates/feature-mesh-fit/src/untessellator/brep.rs:normal_of cross=1,normalize=1
 crates/feature-mesh-fit/src/untessellator/brep.rs:placed dot=1
@@ -2336,6 +2337,7 @@ crates/geom/src/measure.rs:length dot=1
 crates/geom/src/measure.rs:rigid_pose_delta dot=9,length=2
 crates/geom/src/measure.rs:sub components=3
 crates/geom/src/measure.rs:unit dot=1
+crates/geom/src/mesh.rs:Aabb3::scaled_corner_lengths length=2
 crates/geom/src/mesh.rs:Mesh::append triangles=2
 crates/geom/src/mesh.rs:Mesh::circular_rim components=1,cross=3,dot=1,normalized=1,tangent_chain=1
 crates/geom/src/mesh.rs:Mesh::crease_corner_normals acos=1,cross=1,dot=3,normalized=5,triangles=10
@@ -2882,9 +2884,10 @@ crates/kernel/src/scx/ops/profile.rs:extrude_region cross=1
 crates/kernel/src/scx/ops/profile.rs:extrude_tapered cross=1
 crates/kernel/src/scx/ops/profile.rs:frame_ok dot=1
 crates/kernel/src/scx/ops/profile.rs:revolve normalized=1
-crates/kernel/src/scx/ops/profile.rs:revolve_region components=6,cross=5,dot=8,normalized=1
+crates/kernel/src/scx/ops/profile.rs:revolve_region components=6,cross=6,dot=4,normalized=1
 crates/kernel/src/scx/ops/profile/convert.rs:Map2::at components=8
 crates/kernel/src/scx/ops/profile/convert.rs:Map2::flips components=3
+crates/kernel/src/scx/ops/profile/convert.rs:Map2::point components=2
 crates/kernel/src/scx/ops/profile/convert.rs:segment normalized=1
 crates/kernel/src/scx/ops/split.rs:curve_surface cross=1,dot=1,normalized=2
 crates/kernel/src/scx/ops/split.rs:sweep_of dot=2,normalized=2
@@ -3613,6 +3616,7 @@ crates/sketch/src/wire.rs:arc_sweep cross=1,dot=2
 crates/sketch/src/wire.rs:over_plane_arc_point cross=2,dot=2
 crates/sketch/src/wire.rs:over_plane_point dot=1
 crates/sketch/src/wire_blend.rs:Wire::end_leaving cross=1,normalized=1
+crates/sketch/src/wire_blend.rs:Wire::end_piece cross=1,normalized=2,unit=3
 crates/sketch/src/wire_blend.rs:exact_leaving normalized=1
 crates/sketch/src/wire_blend.rs:towards normalized=1
 crates/sketch/src/wire_dual.rs:arc_end_tangent cross=2,unit=1
@@ -4188,6 +4192,7 @@ crates/ui-egui/src/tools.rs:rounded_outline components=2
 crates/ui-egui/src/tools.rs:run_pick vector_fn=1
 crates/ui-egui/src/tools.rs:run_shape components=3,cross=1,dot=1,normalized=2
 crates/ui-egui/src/tools.rs:squared vector_fn=2
+crates/ui-egui/src/tspline_edit.rs:flip_arrow normalized=1
 crates/ui-egui/src/view_angles.rs:show components=1
 crates/ui-egui/src/view_gizmo.rs:Shape::face_normal components=4,cross=2,dot=1,normalized=3,triangles=2
 crates/ui-egui/src/view_gizmo.rs:Shape::from_json components=4,cross=2,normalized=2,triangles=1
@@ -4385,6 +4390,7 @@ crates/values/src/mesh.rs:Mesh::triangle_sides triangles=3
 crates/viewport-egui/src/lib.rs:nearest_glyph distance=3
 crates/viewport-gpu/src/capture.rs:scene_geometry cross=1,normalized=1,triangles=1
 crates/viewport-gpu/src/environment.rs:SoftBox::seen components=1,cross=2,dot=2,normalized=2
+crates/viewport-gpu/src/environment.rs:classic_radiance components=2
 crates/viewport-gpu/src/environment.rs:cross components=9
 crates/viewport-gpu/src/environment.rs:dfg_at components=1,dot=1
 crates/viewport-gpu/src/environment.rs:dot components=5

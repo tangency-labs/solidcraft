@@ -127,6 +127,8 @@ crates/feature-fabrication/src/overhang.rs:PLATE_TOLERANCE_MM tolerance
 crates/feature-fabrication/src/overhang.rs:report_face sampling
 crates/feature-forms/src/fitting.rs:Cage::fit_tiled_patches sampling
 crates/feature-forms/src/fitting.rs:RootBasis::fit_checked sampling
+# main's bound on a Form fit's tolerance setting (503215dbd0, #37130): a limit of the setting, not a modelling step's.
+crates/feature-forms/src/fitting/root_grid.rs:LOOSEST_TOLERANCE tolerance
 crates/feature-forms/src/fitting/root_grid.rs:fit sampling
 crates/feature-forms/src/symmetry.rs:PARTNER_TOLERANCE tolerance
 crates/feature-frames/src/frames_route.rs:FRAME_VERTICAL_TOLERANCE tolerance
@@ -146,6 +148,10 @@ crates/feature-mesh-fit/src/untessellator/fit.rs:MAX_TOL tolerance
 crates/feature-mesh-fit/src/untessellator/fit.rs:TOL tolerance
 crates/feature-mesh-fit/src/untessellator/freeform.rs:BSpline2::samples sampling
 crates/feature-plastic/src/emboss.rs:Wrap::fitted sampling
+# main's plane_is_orthonormal (cad-geom plate_layout, #38287's merge): a unit-length check of an input plane; row to ask.
+crates/feature-route/src/lean_wall.rs:orthonormal::TOL tolerance
+# main's cable solver (141ea6571c): how much more length the clearance cap may take; a rule value of the solver.
+crates/feature-route/src/shape.rs:ARC_TOL tolerance
 crates/feature-sheet-metal/src/blank.rs:AREA_REL_TOL tolerance
 crates/feature-sheet-metal/src/blank.rs:BEND_AXIS_TOL tolerance
 crates/feature-sheet-metal/src/blank.rs:DIR_DEDUP_TOL tolerance
@@ -177,6 +183,8 @@ crates/geom/src/arcfit.rs:Seg2::dist_on_span sampling
 crates/geom/src/arcfit.rs:Seg2::span_extent sampling
 crates/geom/src/arcfit.rs:Seg2::within sampling
 # main #34409's direction roundoff for a break beside an angle dimension goes when scx gives it (scx PF6012, c19).
+# main's widest gap of two surfaces along a seam (cad-geom, c29 to c72e97cac7): a measure, nothing is drawn; row to ask.
+crates/geom/src/bspline.rs:NurbsSurface::widest_gap_along sampling
 crates/geom/src/drawing_break/geometry.rs:DIRECTION_TOLERANCE tolerance
 crates/geom/src/fill_general.rs:CORNER_ANGLE_TOL tolerance
 crates/geom/src/fill_iso.rs:BREAK_TOL tolerance
@@ -188,6 +196,8 @@ crates/geom/src/lib.rs:LINEAR_TOL tolerance
 crates/geom/src/ring.rs:length_tables sampling
 crates/geom/src/section.rs:FRAME_TOLERANCE tolerance
 crates/gpu/src/wavefront/caustic_receiver.rs:TOLERANCE tolerance
+# main's OSD reader (b68e6e8aff): how far a file's rounded placement matrix may be off a rigid one.
+crates/io/src/formats/osd.rs:placement::TOLERANCE tolerance
 crates/io/src/kicad_in.rs:CURVE_TOLERANCE tolerance
 crates/io/src/kicad_in.rs:TRACK_JOIN_TOLERANCE tolerance
 crates/io/src/paper/flatten.rs:flatten sampling
