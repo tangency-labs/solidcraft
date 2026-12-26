@@ -1901,7 +1901,8 @@ pub fn combine_disjoint_breps(k: &mut Kernel, breps: Vec<Brep>) -> Result<Brep> 
 }
 
 /// Unites `breps` into a single B-rep using certified AABB connected-component decomposition
-/// ([`crate::boolean::apart`]), linear-time disjoint merges ([`combine_disjoint_breps`]),
+/// ([`crate::boolean::apart`]), solids whose boxes overlap but that are proved apart by their
+/// faces' pieces counted as apart too ([`crate::query::contact::proved_clear`]), linear-time disjoint merges ([`combine_disjoint_breps`]),
 /// hub-and-spoke spoke batching, and 3D Morton spatial ordering for overlapping pairs.
 ///
 /// Each pairwise or batched result gets
@@ -2003,18 +2004,132 @@ fn dsu_union(parent: &mut [usize], u: usize, v: usize) {
     }
 }
 
+/// The pairs of pieces of faces [`ApartPairs`] may look at for each body of a union: enough for a
+/// body beside a few others whose boxes overlap its own, and far less work than a boolean of it.
+const APART_WORK_PER_BODY: usize = 1 << 14;
+
+/// Which bodies of one union are proved apart though their boxes overlap
+/// ([`crate::query::contact::proved_clear`]), each pair asked about once (solidcraft#39018). A pair
+/// not proved apart is united as before.
+struct ApartPairs {
+    /// The point the bodies are compared about; `None` where nothing is compared: a union of two
+    /// bodies has nothing to group.
+    origin: Option<crate::math::Point3>,
+    /// Each body asked about, by its index, `None` where it cannot be made ready.
+    ready: std::collections::BTreeMap<usize, Option<crate::query::contact::Clearance>>,
+    known: std::collections::BTreeMap<(usize, usize), bool>,
+    work: usize,
+}
+
+impl ApartPairs {
+    fn of(items: &[UnionItem]) -> Self {
+        let mut overall = crate::geom::extent3d::Extent3d::new();
+        for b in items.iter().filter_map(|it| it.bbox) {
+            overall = overall.union(&b);
+        }
+        Self {
+            origin: (items.len() > 2 && !overall.has_negative_volume()).then(|| overall.mid()),
+            ready: std::collections::BTreeMap::new(),
+            known: std::collections::BTreeMap::new(),
+            work: items.len().saturating_mul(APART_WORK_PER_BODY),
+        }
+    }
+
+    /// Whether `a` and `b`, two of the union's own bodies whose boxes overlap, are proved apart by
+    /// the margin [`crate::boolean::apart`] takes, at one B-rep tolerance.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation. Any other failure gives `false`.
+    fn proved(&mut self, k: &Kernel, a: &UnionItem, b: &UnionItem) -> Result<bool> {
+        let (Some(origin), Some(ba), Some(bb)) = (self.origin, a.bbox, b.bbox) else {
+            return Ok(false);
+        };
+        let key = (a.index.min(b.index), a.index.max(b.index));
+        if let Some(&known) = self.known.get(&key) {
+            return Ok(known);
+        }
+        let proved = self.work > 0
+            && a.index != b.index
+            && a.brep.tolerance().partial_cmp(&b.brep.tolerance())
+                == Some(core::cmp::Ordering::Equal)
+            && self.compared(k, origin, (a, ba), (b, bb))?;
+        self.known.insert(key, proved);
+        Ok(proved)
+    }
+
+    fn compared(
+        &mut self,
+        k: &Kernel,
+        origin: crate::math::Point3,
+        (a, ba): (&UnionItem, crate::geom::extent3d::Extent3d),
+        (b, bb): (&UnionItem, crate::geom::extent3d::Extent3d),
+    ) -> Result<bool> {
+        use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
+        use crate::query::contact::{proved_clear, Clearance};
+        use crate::query::face::p1::probe;
+        for it in [a, b] {
+            if let std::collections::btree_map::Entry::Vacant(place) = self.ready.entry(it.index) {
+                place.insert(probe(Clearance::of(k, &it.brep, origin))?.flatten());
+            }
+        }
+        if [a, b]
+            .iter()
+            .any(|it| !matches!(self.ready.get(&it.index), Some(Some(_))))
+        {
+            return Ok(false);
+        }
+        // (taken out for the comparison, which cuts both further, and put back)
+        let (Some(Some(mut ra)), Some(Some(mut rb))) =
+            (self.ready.remove(&a.index), self.ready.remove(&b.index))
+        else {
+            return Ok(false);
+        };
+        let margin = brep_xsect_tol_3d(k, &a.brep, SmallTopoType::NormalSize)
+            .max(brep_xsect_tol_3d(k, &b.brep, SmallTopoType::NormalSize));
+        // a vertex outside the other's box is a point outside the other. (Not one box against the
+        // other: a box may be larger than its body, and that of a body inside another can stick out.)
+        let outside = |it: &UnionItem, other: &crate::geom::extent3d::Extent3d| {
+            it.brep.vertex_list().iter().any(|&v| {
+                crate::topology::vertex::point(&it.brep, v)
+                    .is_ok_and(|p| !other.contains_point(p, 0.0))
+            })
+        };
+        let neither = outside(a, &bb) && outside(b, &ba);
+        let proved = probe(proved_clear(
+            k,
+            &mut ra,
+            &mut rb,
+            margin,
+            neither,
+            &mut self.work,
+        ))?;
+        self.ready.insert(a.index, Some(ra));
+        self.ready.insert(b.index, Some(rb));
+        Ok(proved == Some(true))
+    }
+}
+
 /// Partition `items` into connected components under AABB overlap without materializing an edge
-/// list. Items with unknown (`None`) bounding boxes are conservatively connected to all other
-/// items in O(n) unions.
-fn partition_overlap_components(items: Vec<UnionItem>) -> Vec<Vec<UnionItem>> {
+/// list; two whose boxes overlap are not connected where `pairs` proves them apart. Items with
+/// unknown (`None`) bounding boxes are conservatively connected to all other items in O(n) unions.
+///
+/// # Errors
+///
+/// A cancellation.
+fn partition_overlap_components(
+    k: &Kernel,
+    items: Vec<UnionItem>,
+    pairs: &mut ApartPairs,
+) -> Result<Vec<Vec<UnionItem>>> {
     let n = items.len();
     if n <= 1 {
-        return if n == 0 { Vec::new() } else { vec![items] };
+        return Ok(if n == 0 { Vec::new() } else { vec![items] });
     }
     if items.iter().any(|it| it.bbox.is_none()) {
         // Any unboxed item conservatively overlaps every other item, collapsing all items into
         // one component without scanning boxed pairs.
-        return vec![items];
+        return Ok(vec![items]);
     }
     let mut boxed: Vec<(usize, crate::geom::extent3d::Extent3d)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
@@ -2029,9 +2144,15 @@ fn partition_overlap_components(items: Vec<UnionItem>) -> Vec<Vec<UnionItem>> {
             if bb.min().x > ba.max().x {
                 break;
             }
-            if dsu_find(&mut parent, i) != dsu_find(&mut parent, j) && !ba.are_disjoint(&bb, 0.0) {
-                dsu_union(&mut parent, i, j);
+            if dsu_find(&mut parent, i) == dsu_find(&mut parent, j) || ba.are_disjoint(&bb, 0.0) {
+                continue;
             }
+            if let (Some(a), Some(b)) = (items.get(i), items.get(j)) {
+                if pairs.proved(k, a, b)? {
+                    continue;
+                }
+            }
+            dsu_union(&mut parent, i, j);
         }
     }
     let mut groups: std::collections::BTreeMap<usize, Vec<UnionItem>> =
@@ -2042,12 +2163,21 @@ fn partition_overlap_components(items: Vec<UnionItem>) -> Vec<Vec<UnionItem>> {
     }
     let mut components: Vec<Vec<UnionItem>> = groups.into_values().collect();
     components.sort_by_key(|c| c.iter().map(|it| it.index).min().unwrap_or(usize::MAX));
-    components
+    Ok(components)
 }
 
 /// Compute each item's AABB-overlap degree saturated at `cap`, using a streaming x-sweep without
-/// retaining an edge list.
-fn saturated_overlap_degrees(items: &[UnionItem], cap: usize) -> Vec<usize> {
+/// retaining an edge list; an item `pairs` proves apart does not count.
+///
+/// # Errors
+///
+/// A cancellation.
+fn saturated_overlap_degrees(
+    k: &Kernel,
+    items: &[UnionItem],
+    cap: usize,
+    pairs: &mut ApartPairs,
+) -> Result<Vec<usize>> {
     let n = items.len();
     let mut boxed: Vec<(usize, crate::geom::extent3d::Extent3d)> = Vec::new();
     let mut unboxed_count = 0_usize;
@@ -2079,17 +2209,23 @@ fn saturated_overlap_degrees(items: &[UnionItem], cap: usize) -> Vec<usize> {
             if di >= cap && dj >= cap {
                 continue;
             }
-            if !ba.are_disjoint(&bb, 0.0) {
-                if let Some(slot) = degree.get_mut(i) {
-                    *slot = slot.saturating_add(1).min(cap);
+            if ba.are_disjoint(&bb, 0.0) {
+                continue;
+            }
+            if let (Some(a), Some(b)) = (items.get(i), items.get(j)) {
+                if pairs.proved(k, a, b)? {
+                    continue;
                 }
-                if let Some(slot) = degree.get_mut(j) {
-                    *slot = slot.saturating_add(1).min(cap);
-                }
+            }
+            if let Some(slot) = degree.get_mut(i) {
+                *slot = slot.saturating_add(1).min(cap);
+            }
+            if let Some(slot) = degree.get_mut(j) {
+                *slot = slot.saturating_add(1).min(cap);
             }
         }
     }
-    degree
+    Ok(degree)
 }
 
 #[allow(
@@ -2181,18 +2317,32 @@ where
     if items.len() <= 1 {
         return Ok(items.into_iter().next());
     }
-    let components = partition_overlap_components(items);
+    let mut pairs = ApartPairs::of(&items);
+    let components = partition_overlap_components(k, items, &mut pairs)?;
     if components.len() == 1 {
         let Some(comp) = components.into_iter().next() else {
             return Ok(None);
         };
-        return Ok(Some(reduce_union_component(k, comp, 0, run_pairs)?));
+        return Ok(Some(reduce_union_component(
+            k, comp, 0, &mut pairs, run_pairs,
+        )?));
     }
     let mut disjoint: Vec<UnionItem> = Vec::new();
     for comp in components {
-        disjoint.push(reduce_union_component(k, comp, 0, run_pairs)?);
+        disjoint.push(reduce_union_component(k, comp, 0, &mut pairs, run_pairs)?);
     }
     combine_disjoint_union_items(k, disjoint, run_pairs).map(Some)
+}
+
+/// Whether `b` may have a cavity: a solid region that is not one shell, or one that cannot be read.
+fn may_hold_a_cavity(b: &Brep) -> bool {
+    let infinite = b.infinite_region();
+    b.regions().iter().any(|(id, region)| {
+        Some(id) != infinite
+            && !region
+                .get_shells(None, |_, _| Ok(false))
+                .is_ok_and(|shells| shells.len() == 1)
+    })
 }
 
 fn combine_disjoint_union_items<F>(
@@ -2206,9 +2356,19 @@ where
     let mut by_tol: std::collections::BTreeMap<u64, Vec<UnionItem>> =
         std::collections::BTreeMap::new();
     let mut fallback = Vec::new();
+    // Bodies united can close a hollow round another body that lies apart from each of them: the
+    // boolean finds that body's place among the regions, which one put beside them would not get.
+    let hollow: Vec<_> = items
+        .iter()
+        .filter(|it| may_hold_a_cavity(&it.brep))
+        .filter_map(|it| it.bbox.map(|b| (it.index, b)))
+        .collect();
     for item in items {
         let tol = item.brep.tolerance();
-        if item.bbox.is_some() && tol.is_finite() && tol > 0.0 {
+        let in_a_hollow = hollow.iter().any(|(of, held)| {
+            *of != item.index && item.bbox.is_some_and(|b| !b.are_disjoint(held, 0.0))
+        });
+        if item.bbox.is_some() && tol.is_finite() && tol > 0.0 && !in_a_hollow {
             by_tol.entry(tol.to_bits()).or_default().push(item);
         } else {
             fallback.push(item);
@@ -2248,6 +2408,7 @@ fn reduce_union_component<F>(
     k: &mut Kernel,
     mut comp: Vec<UnionItem>,
     depth: usize,
+    pairs: &mut ApartPairs,
     run_pairs: &mut F,
 ) -> Result<UnionItem>
 where
@@ -2260,7 +2421,7 @@ where
     }
     if depth < MAX_HUB_SPLIT_DEPTH && comp.len() >= 5 {
         let hub_threshold = (comp.len() >> 1).max(4);
-        let degree = saturated_overlap_degrees(&comp, hub_threshold);
+        let degree = saturated_overlap_degrees(k, &comp, hub_threshold, pairs)?;
         let has_hub = degree.iter().any(|&d| d >= hub_threshold);
         let has_spoke = degree.iter().any(|&d| d < hub_threshold);
         if has_hub && has_spoke {
@@ -2273,11 +2434,17 @@ where
                     spokes.push(item);
                 }
             }
-            let spoke_components = partition_overlap_components(spokes);
+            let spoke_components = partition_overlap_components(k, spokes, pairs)?;
             if spoke_components.len() > 1 {
                 let mut reduced_spokes = Vec::new();
                 for sc in spoke_components {
-                    reduced_spokes.push(reduce_union_component(k, sc, depth + 1, run_pairs)?);
+                    reduced_spokes.push(reduce_union_component(
+                        k,
+                        sc,
+                        depth + 1,
+                        pairs,
+                        run_pairs,
+                    )?);
                 }
                 let combined_spokes = combine_disjoint_union_items(k, reduced_spokes, run_pairs)?;
                 let mut all = hubs;

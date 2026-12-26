@@ -1788,6 +1788,19 @@ mod tests {
         v
     }
 
+    /// [`same_as_paired_unions`], the union being `pieces` solids: parts meant to be joined are, and
+    /// parts meant to stand apart do.
+    fn paired_unions_of(
+        bodies: impl Fn() -> Vec<Body>,
+        booleans: u64,
+        apart: u64,
+        pieces: usize,
+    ) -> f64 {
+        let u = union_all(bodies()).unwrap();
+        assert_eq!(u.solid_count().unwrap(), pieces, "pieces");
+        same_as_paired_unions(bodies, booleans, apart)
+    }
+
     fn cube(at: [f64; 3]) -> Body {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
     }
@@ -1876,6 +1889,284 @@ mod tests {
         let v = same_as_paired_unions(bodies, 0, 9);
         let want = 10.0 * std::f64::consts::PI * 4.0 * 5.0;
         assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
+    }
+
+    /// An angle 10 by 10 with arms `1` thick, 10 high, its corner at `(at, at)`.
+    fn angle(at: f64) -> Body {
+        let arm = |size| make_box([at, at, 0.0], size).unwrap();
+        boolean(
+            arm([10.0, 1.0, 10.0]),
+            arm([1.0, 10.0, 10.0]),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    /// A plate `[-1, 29]` square under all the angles, which reach 0.5 into it.
+    fn plate_under() -> Body {
+        make_box([-1.0, -1.0, -2.0], [30.0, 30.0, 2.5]).unwrap()
+    }
+
+    /// solidcraft#39018: six angles, each lying in the crook of the one before with 1 between them, so
+    /// every one's box overlaps its neighbours' though none touches another. They are proved apart by
+    /// their faces and joined side by side, and take one boolean against the plate they stand in,
+    /// where every pair was a boolean. Each adds 19 x 9.5 above the plate. The same angles without
+    /// the plate take none.
+    #[test]
+    fn solids_apart_whose_boxes_overlap_are_joined_side_by_side() {
+        all_fixes();
+        let angles = || (0..6).map(|i| angle(2.0 * f64::from(i)));
+        let with_plate = || std::iter::once(plate_under()).chain(angles()).collect();
+        let v = paired_unions_of(with_plate, 1, 5, 1);
+        let want = 2250.0 + 6.0 * 19.0 * 9.5;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
+        let v = paired_unions_of(|| angles().collect(), 0, 5, 6);
+        assert!((v - 1140.0).abs() <= 1140e-9, "{v}");
+    }
+
+    /// solidcraft#39018: two of the angles pushed together until they touch, or stand 0.01 apart,
+    /// nearer than the proof looks, are united by a boolean as before; a cube far from both goes
+    /// beside them.
+    #[test]
+    fn solids_that_touch_or_nearly_touch_are_united_by_a_boolean_as_before() {
+        all_fixes();
+        for (step, pieces) in [(1.0, 2), (1.01, 3)] {
+            let bodies = || vec![angle(0.0), angle(step), cube([40.0, 0.0, 0.0])];
+            let v = paired_unions_of(bodies, 1, 1, pieces);
+            assert!((v - 381.0).abs() <= 381e-9, "{step}: {v}");
+        }
+    }
+
+    /// solidcraft#39018: a pin through a ring, inside a larger ring in the same plane: every box
+    /// overlaps or holds another, and nothing touches. Curved faces, and one body inside another's box.
+    #[test]
+    fn a_pin_and_two_rings_round_it_are_joined_without_a_boolean() {
+        all_fixes();
+        let bodies = || {
+            vec![
+                crate::make_torus([0.0; 3], 10.0, 2.0).unwrap(),
+                make_cylinder([0.0, 0.0, -10.0], 4.0, 20.0).unwrap(),
+                crate::make_torus([0.0; 3], 20.0, 2.0).unwrap(),
+            ]
+        };
+        let v = paired_unions_of(bodies, 0, 2, 3);
+        let pi = std::f64::consts::PI;
+        let want = 2.0 * pi * pi * 4.0 * 30.0 + pi * 16.0 * 20.0;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
+    }
+
+    /// solidcraft#39018: a cube in a hollow lies apart from the walls but not outside the body: its
+    /// place among the regions is the boolean's to find, as before. Volume 6^3 - 4^3 + 1 + 1.
+    #[test]
+    fn a_solid_in_a_hollow_is_united_by_a_boolean_as_before() {
+        all_fixes();
+        let bodies = || {
+            let block = make_box([0.0; 3], [6.0; 3]).unwrap();
+            let hollow = make_box([1.0; 3], [4.0; 3]).unwrap();
+            let shell = boolean(block, hollow, BooleanOp::Subtract).unwrap();
+            vec![shell.unwrap(), cube([2.5; 3]), cube([20.0, 0.0, 0.0])]
+        };
+        let v = paired_unions_of(bodies, 1, 1, 3);
+        assert!((v - 154.0).abs() <= 154e-9, "{v}");
+    }
+
+    /// solidcraft#39018: two bowls set rim to rim close a hollow 4 wide round a unit cube that lies
+    /// apart from both. The bowls take a boolean, and so does the cube, whose place among the regions
+    /// a body put beside them would not get. 6^3 - 4^3 + 1.
+    #[test]
+    fn a_solid_in_a_hollow_that_two_bowls_close_is_united_by_a_boolean() {
+        all_fixes();
+        let bowl = |from: f64, open_from: f64| {
+            let block = make_box([0.0, 0.0, from], [6.0, 6.0, 3.0]).unwrap();
+            let room = make_box([1.0, 1.0, open_from], [4.0, 4.0, 2.5]).unwrap();
+            boolean(block, room, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let bodies = || vec![bowl(0.0, 1.0), bowl(3.0, 2.5), cube([2.5; 3])];
+        let v = paired_unions_of(bodies, 2, 0, 2);
+        assert!((v - 153.0).abs() <= 153e-9, "{v}");
+    }
+
+    /// Six plates close a hollow 4 wide round a unit cube whose box meets none of theirs, all united in
+    /// one call, the cube first or last: a peg from the cube through the wall over it then joins the
+    /// two. Put beside the plates, the cube's shell lay in the outer region, not in the hollow's, and
+    /// the join of the peg failed ("the start vertex given has no shell in the region given").
+    /// 6^3 - 4^3 + 1, and the peg's 0.6^2 over the 1.5 between them.
+    #[test]
+    fn a_solid_in_a_hollow_of_six_plates_can_be_joined_to_its_walls() {
+        all_fixes();
+        let plates = || {
+            [
+                ([0.0, 0.0, 0.0], [6.0, 6.0, 1.0]),
+                ([0.0, 0.0, 5.0], [6.0, 6.0, 1.0]),
+                ([0.0, 0.0, 0.0], [1.0, 6.0, 6.0]),
+                ([5.0, 0.0, 0.0], [1.0, 6.0, 6.0]),
+                ([0.0, 0.0, 0.0], [6.0, 1.0, 6.0]),
+                ([0.0, 5.0, 0.0], [6.0, 1.0, 6.0]),
+            ]
+            .map(|(at, size)| make_box(at, size).unwrap())
+            .into_iter()
+        };
+        let free = || std::iter::once(cube([2.5; 3]));
+        let orders: [Vec<Body>; 2] = [
+            plates().chain(free()).collect(),
+            free().chain(plates()).collect(),
+        ];
+        for bodies in orders {
+            let u = union_all(bodies).unwrap();
+            let v = u.volume(1e-10).unwrap();
+            assert!((v - 153.0).abs() <= 153e-9, "{v}");
+            assert_eq!(
+                u.solid_count().unwrap(),
+                2,
+                "the six plates as one, and the cube"
+            );
+            let peg = make_box([2.7, 2.7, 3.0], [0.6, 0.6, 2.5]).unwrap();
+            let one = boolean(u, peg, BooleanOp::Union).unwrap().unwrap();
+            let v = one.volume(1e-10).unwrap();
+            assert!((v - 153.54).abs() <= 153e-9, "{v}");
+            assert_eq!(one.solid_count().unwrap(), 1);
+            assert_eq!(one.check(CheckLevel::All).unwrap().failures, 0);
+        }
+    }
+
+    /// solidcraft#39018: a torus wholly inside a ball, 4 from its surface, and a cube far from both: the
+    /// boundaries are apart, the solids are not, so a boolean unites them and leaves the ball alone.
+    #[test]
+    fn a_curved_solid_inside_another_is_united_by_a_boolean() {
+        all_fixes();
+        let bodies = || {
+            vec![
+                crate::make_sphere([0.0; 3], 10.0).unwrap(),
+                crate::make_torus([0.0; 3], 5.0, 1.0).unwrap(),
+                cube([20.0, 0.0, 0.0]),
+            ]
+        };
+        let v = paired_unions_of(bodies, 1, 1, 2);
+        let want = 4000.0 / 3.0 * std::f64::consts::PI + 1.0;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
+    }
+
+    /// Rib `i` of eleven round the z axis, 60 high and turned half round on the way: from radius 22
+    /// to a spline of 40 spans at 24, 0.14 to either side of its middle.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test places its input, within rounding"
+    )]
+    fn twisted_rib(i: u32) -> Body {
+        use crate::sweep::controlled::{sweep_controlled, ControlledSweep, Piece};
+        use crate::sweep::Curve;
+        use std::f64::consts::{PI, TAU};
+        let middle = TAU * f64::from(i) / 11.0;
+        let at = |radius: f64, off: f64| {
+            let (sin, cos) = (middle + off).sin_cos();
+            [radius * cos, radius * sin, 0.0]
+        };
+        let outer = (0..=42_u32).map(|j| {
+            let [x, y, z] = at(24.0, 0.14 * (f64::from(j) / 21.0 - 1.0));
+            [x, y, z, 1.0]
+        });
+        let knots = [0.0; 3]
+            .into_iter()
+            .chain((0..=40_u32).map(|j| f64::from(j) / 40.0))
+            .chain([1.0; 3]);
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points: outer.collect(),
+                knots: knots.collect(),
+            },
+            Curve::Line {
+                start: at(24.0, 0.14),
+                end: at(22.0, 0.14),
+            },
+            // about the axis turned over, so back from +0.14 to -0.14
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 22.0,
+                start: -(middle + 0.14),
+                end: 0.14 - middle,
+            },
+            Curve::Line {
+                start: at(22.0, -0.14),
+                end: at(24.0, -0.14),
+            },
+        ];
+        let path = [Piece::Line {
+            a: [0.0; 3],
+            b: [0.0, 0.0, 60.0],
+        }];
+        let laws = ControlledSweep {
+            twist: PI,
+            ..ControlledSweep::default()
+        };
+        sweep_controlled(&profile, [0.0, 0.0, 1.0], &path, &laws)
+            .unwrap()
+            .0
+    }
+
+    /// solidcraft#39018: eleven twisted ribs with a spline side, about 6 apart, every one's box
+    /// overlapping all the others'. Alone they are joined side by side; with a core of radius 23
+    /// that reaches 1 into each, the core takes one boolean with all of them together.
+    ///
+    /// The counts also say that the comparisons stay within the work a union may spend on them
+    /// (2^14 pairs of pieces for each body): a pair of ribs compared after it is used up would be
+    /// united by a boolean. Comparing every patch of one spline side with every patch of the other
+    /// used it up on the first pair of ribs: with 425 patches or more, as 425^2 is over 11 x 2^14.
+    /// (Expected from a model of the boxes, not measured in the kernel yet: 800 patches, 40 spans by
+    /// some 20 along the path; about 5000 pairs of pieces for two ribs beside each other, 550 or
+    /// fewer for any others, some 70000 for all 55 pairs of ribs, where the ribs alone may take
+    /// 11 x 2^14, or 180224.)
+    #[test]
+    fn twisted_ribs_with_spline_sides_take_one_boolean_with_their_core() {
+        use solidcore::kernel::WorkCounters;
+        use solidcore_record::brep::Surface;
+        all_fixes();
+        let ribs = || (0..11).map(twisted_rib);
+        let rib = twisted_rib(0);
+        let (record, _) = rib.to_record().unwrap();
+        let patches = record.faces.iter().map(|f| match &f.surface {
+            Surface::Spline {
+                u_knots, v_knots, ..
+            } => {
+                let spans = |knots: &[f64]| knots.windows(2).filter(|w| w[0] < w[1]).count();
+                spans(u_knots) * spans(v_knots)
+            }
+            _ => 0,
+        });
+        let patches = patches.max().unwrap();
+        assert!(patches >= 450, "a spline side of {patches} patches");
+        let one = rib.volume(1e-9).unwrap();
+        // the ring's sector from 22 to 24, 0.28 wide, less a spline side's sag of under 0.001
+        let sector = 0.14 * (24.0 * 24.0 - 22.0 * 22.0) * 60.0;
+        assert!((one - sector).abs() < 0.5, "a rib of {one}, not {sector}");
+        assert_eq!(rib.solid_count().unwrap(), 1);
+
+        let counted = |bodies: &dyn Fn() -> Vec<Body>| {
+            let (operands, again) = (bodies(), bodies());
+            let (u, ran) = session::counted(WorkCounters::booleans, || union_all(operands));
+            let (_, beside) = session::counted(WorkCounters::apart_unions, || union_all(again));
+            (u.unwrap(), (ran, beside))
+        };
+        let (alone, counts) = counted(&|| ribs().collect());
+        assert_eq!(counts, (0, 10), "booleans, unions side by side");
+        assert_eq!(alone.solid_count().unwrap(), 11);
+        let v = alone.volume(1e-9).unwrap();
+        assert!((v - 11.0 * one).abs() <= 1e-8 * v, "{v}, 11 times {one}");
+
+        let core = || make_cylinder([0.0, 0.0, -1.0], 23.0, 62.0).unwrap();
+        let (whole, counts) = counted(&|| std::iter::once(core()).chain(ribs()).collect());
+        assert_eq!(counts, (1, 10), "booleans, unions side by side");
+        assert_eq!(whole.solid_count().unwrap(), 1);
+        assert_eq!(whole.check(CheckLevel::All).unwrap().failures, 0);
+        // every section of a rib is its profile turned, and the core holds the sector from 22 to 23
+        // of it, 0.28 wide
+        let inside = 0.14 * (23.0 * 23.0 - 22.0 * 22.0) * 60.0;
+        let want = std::f64::consts::PI * 529.0 * 62.0 + 11.0 * (one - inside);
+        let v = whole.volume(1e-9).unwrap();
+        assert!((v - want).abs() <= 1e-5 * want, "{v} {want}");
     }
 
     /// Four fins whose inner ends overlap each other inside a hub (#15913's shape): no pair is
