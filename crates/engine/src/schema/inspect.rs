@@ -316,6 +316,15 @@ pub struct KernelEdgeCurves {
     pub count: usize,
 }
 
+/// What an offset face is the offset of: its base's net and the distance along its normal.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KernelOffsetOf {
+    /// The signed distance along the base's normal (mm).
+    pub distance: f64,
+    /// The base surface's net.
+    pub base: KernelSplineNet,
+}
+
 /// The spline net a face's (u, v) are on.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct KernelSplineNet {
@@ -350,7 +359,8 @@ pub struct FaceKernelInfo {
     pub face: usize,
     /// Its persistent name; `null` when it has none.
     pub name: Option<String>,
-    /// Whether the name follows the face's exact history.
+    /// Whether the name follows the face's exact history. It says nothing about the face's
+    /// geometry: `offset`, `bound` and `proved` do.
     pub exact: bool,
     /// The surface label the kernel stores it on.
     pub kind: KernelFaceKind,
@@ -365,6 +375,20 @@ pub struct FaceKernelInfo {
     /// The spline net its (u, v) are on, when that is a spline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net: Option<KernelSplineNet>,
+    /// For a face kept as an offset (`blend: offset`): what it is the offset of. Absent for any
+    /// other face, a fitted one included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<KernelOffsetOf>,
+    /// How far its net may be from the surface it stands for (mm): an offset face's bound off
+    /// its definition, or how far a fitted face's net may be from it (its fit's tolerance and its
+    /// knot removal's; an offset with no certified sheet: a crease inside its base, or a knot where
+    /// it is only C0; or one of an Offset saved before offsets kept their definition). Absent where the net is the face's own surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound: Option<f64>,
+    /// Whether `bound` is proved at every parameter (true), or only checked at samples (false:
+    /// built with Certify geometry off and not proved yet, or fitted). Absent with `bound`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proved: Option<bool>,
     /// Whether its normal in its shell runs with the surface's natural normal; `null` when no
     /// shell uses it or the kernel does not say.
     pub forward: Option<bool>,

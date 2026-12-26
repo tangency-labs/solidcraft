@@ -80,6 +80,15 @@ impl Brep {
         r
     }
 
+    /// [`Brep::offset_sheet`], each spline face's offset kept as its definition (its base, the
+    /// distance and its net's bound) where it has a certified net it can keep
+    /// (tangency-labs/solidcraft#32919).
+    pub fn offset_sheet_defined(&self, distance: f64) -> Result<Brep> {
+        let r = core::offset::offset_sheet_defined(self.core(), distance).map(Brep::made_core);
+        trace::made("offset_sheet_defined", &[self], &r, || json!({"distance": distance}));
+        r
+    }
+
     /// This sheet's faces moved by `distance` along their normals as one sheet
     /// (tangency-labs/solidcraft#32027): across a sharp edge the faces are extended until their
     /// offsets meet, or trimmed where they cross; faces that close give the offset solid. A tagged

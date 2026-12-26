@@ -140,6 +140,16 @@ pub struct SplineNet {
     pub rational: bool,
 }
 
+/// What an offset face is an offset of: its definition `S + d n`, the base S's net and the
+/// signed distance d along S's normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffsetOf {
+    /// The signed distance along the base's normal (mm).
+    pub distance: f64,
+    /// The base's net.
+    pub base: SplineNet,
+}
+
 /// What a kernel keeps about one face. Counts are of the face's own loops: an edge used twice
 /// by the face (a seam) counts once in `edges` and once in `seam_edges`.
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +182,18 @@ pub struct FaceDebug {
     pub domain: Option<[[f64; 2]; 2]>,
     /// The largest tolerance of its edges and vertices (mm).
     pub tolerance: Option<f64>,
+    /// For a face kept as an offset ([`BlendKind::Offset`]): what it is the offset of. `None`
+    /// for any other face, a fitted one included.
+    pub offset: Option<OffsetOf>,
+    /// How far the face's net may be from the surface it stands for (mm): an offset face's
+    /// bound off its definition, or a fitted face's fit tolerance (an offset with no certified
+    /// sheet it can keep: a crease inside its base, or a knot where it is only C0; or one not asked
+    /// to keep its definition, [`crate::OffsetRecord::Net`]). `None` where the net is the face's
+    /// own surface.
+    pub bound: Option<f64>,
+    /// Whether `bound` is proved at every parameter (`Some(true)`), or only checked at samples
+    /// (`Some(false)`: built with "Certify geometry" off and not proved yet, or fitted).
+    pub proved: Option<bool>,
 }
 
 impl FaceDebug {
@@ -192,6 +214,9 @@ impl FaceDebug {
             edge_curves: Vec::new(),
             domain: None,
             tolerance: None,
+            offset: None,
+            bound: None,
+            proved: None,
         }
     }
 }

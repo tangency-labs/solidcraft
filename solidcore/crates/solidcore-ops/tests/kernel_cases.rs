@@ -89,6 +89,7 @@ use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
+use solidcore_ops::surface_cvs::keeps_offset;
 use solidcore_ops::sweep::{
     extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
     DraftCorner, Ends, LoftOptions, SweepFrame,
@@ -112,6 +113,7 @@ const PORTED: &[&str] = &[
     "shell",
     "offset_faces",
     "offset_sheet",
+    "offset_sheet_defined",
     "offset_sheet_joined",
     "transform_face",
     "split_faces",
@@ -747,16 +749,17 @@ fn call_with_copy(
             in_place(Slot { order: None, ..s }, r)
         }
         // A sheet's faces moved together, under the contract SolidCraft's adapter gives them
-        // (`crates/smlib/src/core/offset.rs`): each face on its own, or (#32027) joined across
-        // the sharp edges they share.
-        "offset_sheet" | "offset_sheet_joined" => {
+        // (`crates/smlib/src/core/offset.rs`): each face on its own, its spline faces' offsets kept
+        // as their definitions or not (solidcraft#32919), or (#32027) joined across the sharp
+        // edges they share.
+        "offset_sheet" | "offset_sheet_defined" | "offset_sheet_joined" => {
             let s = copy_for_edit(&first()?)?;
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             let closed = solidcore_ops::Contract::Closed;
-            let r = if op == "offset_sheet" {
-                offset::offset_sheet_with(&s.body, d, closed)
-            } else {
-                offset::offset_sheet_joined(&s.body, d, closed)
+            let r = match op {
+                "offset_sheet" => offset::offset_sheet_with(&s.body, d, closed),
+                "offset_sheet_defined" => offset::offset_sheet_defined(&s.body, d, closed),
+                _ => offset::offset_sheet_joined(&s.body, d, closed),
             };
             in_place(Slot { order: None, ..s }, r)
         }
@@ -5520,6 +5523,40 @@ fn a_single_entry_replays_to_its_failure_code() {
     let fits = replay_entry(&path, &entry(0.5, code_json(&code)));
     assert_eq!(fits["outcome"], "builds now", "{fits}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An exported `offset_sheet_defined` call replays (solidcraft#32919): it is one the runner knows,
+/// and the lofted sheet it moves is one face that keeps its offset as its definition.
+#[test]
+fn a_defined_offset_replays_and_keeps_its_definition() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    assert!(PORTED.contains(&"offset_sheet_defined"));
+    let arch = |y: f64| {
+        vec![Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, y, 0.0, 1.0],
+                [10.0, y, 6.0, 1.0],
+                [20.0, y, 6.0, 1.0],
+                [30.0, y, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        }]
+    };
+    let sheet = solidcore_ops::sweep::loft_sheet(&[arch(0.0), arch(30.0)], 1)
+        .unwrap()
+        .0;
+    let mut ins = [Slot {
+        body: Arc::new(sheet),
+        order: None,
+    }];
+    let c = serde_json::json!({"op": "offset_sheet_defined", "inputs": ["b1"], "params": {"distance": 2.0}});
+    let Ok(made) = call(&c, &mut ins) else {
+        panic!("the call is not replayed")
+    };
+    let record = made.unwrap().body.to_record().unwrap().0;
+    assert_eq!(record.faces.len(), 1);
+    assert!(keeps_offset(&record.faces[0]));
 }
 
 /// Set, a run of this binary is a case process: the case's path under the corpus.

@@ -1,7 +1,8 @@
 //! solidcore's control nets ([`ControlNets`]): `solidcore_ops::surface_cvs::face_surface_net` on
 //! the body's record, its answer copied into the interface's types; and the net edits
 //! (`surface_cvs::edit_faces`), the record they make taken back as a body whose faces and edges
-//! are the input's, each in its place.
+//! are the input's, each in its place. A face kept as an offset is read and edited on its certified
+//! net (`surface_cvs::on_offset_nets`), and keeps its definition while the edit leaves that net.
 
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::net_sheet::{NetSheet as OpsNetSheet, NetSheetRefusal as OpsSheetRefusal, Side as OpsSide};
@@ -9,8 +10,8 @@ use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild,
     Falloff as OpsFalloff, FieldLock as OpsLock, FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip,
     NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, OffsetField, RemovedKnot as OpsRemoved, Shape as OpsFalloffShape, edit_faces,
-    face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, field_plus as ops_field_plus, offset_field,
-    soft_points,
+    face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, field_plus as ops_field_plus, keeps_offset,
+    offset_field, on_offset_nets, soft_points,
 };
 use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, Falloff, FalloffShape, FieldLock, FieldLocks,
@@ -19,8 +20,19 @@ use solidcraft_kernel_api::nets::{
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
+use std::borrow::Cow;
+
+use solidcore_record::brep::Brep;
+
 use super::Solidcore;
 use crate::body::Body;
+
+/// `body`'s record for a read of face `face`, with whether that face is kept as an offset: then on
+/// its certified net, as every offset face of the body is ([`on_offset_nets`]).
+fn read_record(body: &Body, face: usize) -> (Cow<'_, Brep>, bool) {
+    let record = body.record();
+    if record.faces.get(face).is_some_and(keeps_offset) { (on_offset_nets(record), true) } else { (Cow::Borrowed(record), false) }
+}
 
 /// The interface's words for solidcore's refusal.
 fn refused(r: NetRefusal) -> NetRefused {
@@ -35,12 +47,13 @@ fn refused(r: NetRefusal) -> NetRefused {
     }
 }
 
-/// solidcore's net as the interface's.
-fn face_net(read: OpsNet) -> FaceNet {
+/// solidcore's net as the interface's, `offset` where it stands for the offset its face keeps.
+fn face_net(read: OpsNet, offset: bool) -> FaceNet {
     let editable = read.edit_refusal().map_or(Ok(()), |r| Err(refused(r)));
     let net = read.net;
     FaceNet {
         rational: read.rational,
+        offset,
         trimmed: read.trimmed,
         same_sense: read.same_sense,
         degree: net.degree,
@@ -111,11 +124,11 @@ fn knots(k: OpsKnots) -> KnotCheck {
     }
 }
 
-/// solidcore's net check as the interface's.
-fn net_check(c: OpsCheck) -> NetCheck {
+/// solidcore's net check as the interface's, `offset` as [`face_net`] takes it.
+fn net_check(c: OpsCheck, offset: bool) -> NetCheck {
     let f = c.findings;
     NetCheck {
-        net: face_net(c.net),
+        net: face_net(c.net, offset),
         spacing: f.spacing,
         near_limit: f.near_limit,
         crease_limit: f.crease_limit,
@@ -218,15 +231,16 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     }
     let ops_limits = limits(l);
     // under the job's stop token, so a cancelled build stops the edit at the kernel's next check
-    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces(body.record(), &asked, &ops_limits))))
+    let input = on_offset_nets(body.record());
+    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces(&input, &asked, &ops_limits))))
         .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
-    let (record, report) = made.map_err(edit_refused)?;
+    let (mut record, report) = made.map_err(edit_refused)?;
     let failed = |e: crate::KernelError| match e {
         crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
         e => NetEditRefused::Failed(e.to_string()),
     };
-    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("net edit: SMLib", e)))?;
-    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+    let picked: Vec<usize> = asked.iter().map(|e| e.face).collect();
+    let (result, order) = crate::native::body_from_edited_record(body, &mut record, &picked, "net edit: SMLib").map_err(failed)?;
     // The topology is the body's own, so the order is the body's: anything else is a failure,
     // not a result with no history.
     let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
@@ -321,11 +335,11 @@ fn field_body(body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEd
         crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
         e => NetEditRefused::Failed(e.to_string()),
     };
-    let made = crate::guard("edit face", || Ok(crate::watch::under_stop(|| ops_field_face(body.record(), face, &kept))))
+    let input = on_offset_nets(body.record());
+    let made = crate::guard("edit face", || Ok(crate::watch::under_stop(|| ops_field_face(&input, face, &kept))))
         .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
-    let record = made.map_err(field_refused(body, face))?;
-    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("edit face: SMLib", e)))?;
-    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+    let mut record = made.map_err(field_refused(&input, face))?;
+    let (result, order) = crate::native::body_from_edited_record(body, &mut record, &[face], "edit face: SMLib").map_err(failed)?;
     let same = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
     if !same || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
         return Err(NetEditRefused::Failed("the edited body's faces or edges are not the input's".into()));
@@ -343,12 +357,13 @@ fn field_body(body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEd
 }
 
 /// solidcore's refusal of a field edit as the interface's: the face's own kind for a face with no
-/// net to edit, a trimmed face by name, a field carried onto another net as a changed net.
-fn field_refused(body: &Body, face: usize) -> impl Fn(solidcore_ops::Error) -> NetEditRefused + '_ {
+/// net to edit (`record`, the body's on its offset faces' nets), a trimmed face by name, a
+/// field carried onto another net as a changed net.
+fn field_refused(record: &Brep, face: usize) -> impl Fn(solidcore_ops::Error) -> NetEditRefused + '_ {
     move |e| match e {
         // a rational net (an analytic face's exact form) takes a field only on its own net
         e if e.to_string().contains("net it was made on") => NetEditRefused::NetChanged { face },
-        solidcore_ops::Error::Argument => match face_edit_net(body.record(), face, usize::MAX) {
+        solidcore_ops::Error::Argument => match face_edit_net(record, face, usize::MAX) {
             Err(why) => NetEditRefused::Net { face, why: refused(why) },
             Ok(_) => NetEditRefused::Argument("the field does not fit the face's net"),
         },
@@ -382,11 +397,12 @@ fn moves_field(body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks)
     }
     let locks = ops_locks(locks);
     let asked: Vec<((usize, usize), [f64; 3])> = moves.iter().map(|m| ((m.at[0], m.at[1]), m.by)).collect();
-    let made = crate::guard("edit face field", || Ok(field_of_moves(body.record(), face, &asked, locks)))
-        .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+    let (record, _) = read_record(body, face);
+    let made =
+        crate::guard("edit face field", || Ok(field_of_moves(&record, face, &asked, locks))).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
     // the kernel's own refusal of a move (outside the net, not finite, held by a lock) is passed
     // on in its words
-    made.map(face_field_of).map_err(field_refused(body, face))
+    made.map(face_field_of).map_err(field_refused(&record, face))
 }
 
 /// solidcore's field as the interface's.
@@ -464,25 +480,28 @@ impl ControlNets for Solidcore {
         }
         // A panic in the kernel's reading is its internal error, logged by the guard: the face
         // reads as unreadable.
-        let read = crate::guard("control net", || Ok(face_surface_net(body.record(), face, max_points))).map_err(|_| NetRefused::Unreadable)?;
-        read.map(face_net).map_err(refused)
+        let (record, offset) = read_record(body, face);
+        let read = crate::guard("control net", || Ok(face_surface_net(&record, face, max_points))).map_err(|_| NetRefused::Unreadable)?;
+        read.map(|net| face_net(net, offset)).map_err(refused)
     }
 
     fn edit_net(&self, body: &Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
         if body.is_mesh() {
             return Err(NetRefused::NoRecord);
         }
-        let read = crate::guard("edit net", || Ok(face_edit_net(body.record(), face, max_points))).map_err(|_| NetRefused::Unreadable)?;
-        read.map(face_net).map_err(refused)
+        let (record, offset) = read_record(body, face);
+        let read = crate::guard("edit net", || Ok(face_edit_net(&record, face, max_points))).map_err(|_| NetRefused::Unreadable)?;
+        read.map(|net| face_net(net, offset)).map_err(refused)
     }
 
     fn check_net(&self, body: &Body, face: usize, max_points: usize, tolerance: f64) -> Result<NetCheck, NetRefused> {
         if body.is_mesh() {
             return Err(NetRefused::NoRecord);
         }
-        let read = crate::guard("control net check", || Ok(face_net_check(body.record(), face, max_points, tolerance)))
-            .map_err(|_| NetRefused::Unreadable)?;
-        read.map(net_check).map_err(refused)
+        let (record, offset) = read_record(body, face);
+        let read =
+            crate::guard("control net check", || Ok(face_net_check(&record, face, max_points, tolerance))).map_err(|_| NetRefused::Unreadable)?;
+        read.map(|check| net_check(check, offset)).map_err(refused)
     }
 }
 

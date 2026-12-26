@@ -1575,7 +1575,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners, keeps_definition } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
@@ -1583,6 +1583,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // a design saved before `corners` moves each face on its own, as it always did (#32027)
             let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            // one saved before `keeps_definition` has the fitted net it always had (#32919)
+            let record = if *keeps_definition { kernel::OffsetRecord::Definition } else { kernel::OffsetRecord::Net };
             let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &crate::plain(faces))?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
@@ -1595,7 +1597,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         picked.push(fi);
                     }
                 }
-                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners, record)?;
                 Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
             })?;
             // faces extended corners could not join move apart: never silently (#32027)

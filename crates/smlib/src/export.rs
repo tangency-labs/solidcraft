@@ -114,6 +114,18 @@ impl Brep {
         self.to_native_ordered_report().map(|(brep, order, _)| (brep, order))
     }
 
+    /// The faces, in the record order `order` gives (empty: SMLib's own order is the record's),
+    /// that the record holds as a net fitted to a surface with no B-spline form, not that surface
+    /// (an implicit offset with no certified sheet: a crease inside its base), each with the
+    /// bound off it (its fit's tolerance and its knot removal's), checked at samples, not proved. Sorted by face.
+    pub fn fitted_faces(&self, order: &Order) -> crate::Result<Vec<(usize, f64)>> {
+        let own = crate::core::fitted_faces(self.core())?;
+        let mut out: Vec<(usize, f64)> =
+            if order.faces.is_empty() { own } else { own.iter().filter_map(|&(i, tol)| order.faces.get(i).map(|&f| (f, tol))).collect() };
+        out.sort_unstable_by_key(|&(f, _)| f);
+        Ok(out)
+    }
+
     /// [`Brep::to_native_ordered`], with what the mapping kept as SMLib wrote it and repaired.
     pub fn to_native_ordered_report(&self) -> std::result::Result<(b::Brep, Order, Report), ExportError> {
         let arrays = self.arrays().map_err(ExportError::Smlib)?;

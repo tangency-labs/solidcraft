@@ -56,7 +56,7 @@ const RECOGNITION: f64 = 1.0e3 * EFF_ZERO;
 
 /// A base's structure as a surface of revolution, its circles along the first parameter of
 /// the net as held (`swapped` when they run along the base's v).
-struct Revolution {
+pub(super) struct Revolution {
     /// A point of the axis, and its unit direction.
     origin: Vec3,
     axis: Vec3,
@@ -77,7 +77,7 @@ struct Revolution {
 /// direction whose every control row (column) is one circle chain turned about one axis, the
 /// weights the circle's times the profile's, each circle arc's control points
 /// `O + x_j Z + r_j E_i`. `None` where it is not.
-fn recognise(s: &Nurb) -> Option<Revolution> {
+pub(super) fn recognise(s: &Nurb) -> Option<Revolution> {
     if !s.is_rational() {
         return None;
     }

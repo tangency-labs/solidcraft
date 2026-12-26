@@ -1,13 +1,14 @@
 //! How solidcore holds each face of a body, for the Surface Types view ([`face_kinds`],
 //! [`face_debug`]). Read from the body's record as it is stored: its surface labels, NURBS forms,
-//! loops and tolerances. Nothing is measured on the face's shape.
+//! loops and tolerances. Nothing is measured on the face's shape; whether a definition's bound is
+//! proved may take the record's import into the kernel, which proves it (#32919).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::brep::blend::{BlendDefinition, ExactNetKindRecord};
 use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 use solidcraft_kernel_api::HeldSurface;
-pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
+pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, OffsetOf, SplineNet};
 
 use crate::Body;
 
@@ -36,7 +37,20 @@ pub fn face_debug(b: &Body, face: usize) -> Option<FaceDebug> {
     if let Some(held) = b.held_face_surface(face) {
         return Some(FaceDebug::of_kind(held_kind(held)));
     }
-    record_face_debug(b.record(), face)
+    let mut out = record_face_debug(b.record(), face)?;
+    // How far its net may be from what it stands for, and whether that is proved: an offset's
+    // bound (sampled while the face is unchecked), or a fitted face's fit tolerance (#32919).
+    if let Some(&(_, tol)) = b.fitted_faces().iter().find(|(f, _)| *f == face) {
+        out.bound = Some(tol);
+        out.proved = Some(false);
+    } else if out.bound.is_some() {
+        // proved only once the record's import into the kernel has proved it: a face marked
+        // unchecked is not, and an unmarked one is proved by that import (done here if it hasn't
+        // been, as for a body made from a record alone, whose import proves every definition or
+        // refuses the record), never taken as proved for want of a mark
+        out.proved = Some(!b.unchecked_faces().contains(&face) && b.reads_back().is_ok());
+    }
+    Some(out)
 }
 
 /// [`face_debug`] of face `face` of `record`.
@@ -52,6 +66,16 @@ fn record_face_debug(record: &Brep, face: usize) -> Option<FaceDebug> {
         }),
         _ => None,
     };
+    if let Surface::Blend { definition } = &f.surface
+        && let BlendDefinition::Offset(offset) = definition.as_ref()
+    {
+        let base = &offset.base;
+        let count = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        let (degree, points) = ([count(base.u_degree), count(base.v_degree)], [count(base.u_count), count(base.v_count)]);
+        let knots = [base.u_knots.len(), base.v_knots.len()];
+        out.offset = Some(OffsetOf { distance: offset.distance, base: SplineNet { degree, points, knots, rational: base.weights.is_some() } });
+        out.bound = Some(offset.bound);
+    }
     out.profile = match &f.surface {
         Surface::PlacedRevolution { profile, .. } => Some(curve_kind(profile)),
         _ => None,

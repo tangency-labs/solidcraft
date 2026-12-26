@@ -2231,6 +2231,11 @@ impl Recheck {
                 wake();
             }
         };
+        // The rebuild reads the design's "Certify geometry" as the thread that shows it does, also
+        // where that follows designs on this thread alone (`rigor::following_designs`): built the
+        // other way, a net of an offset or a blend has other knots, and what was edited on it is lost.
+        let follows = solidcraft_kernel::rigor::for_design(false) == solidcraft_kernel::rigor::Rigor::Fast;
+        let rebuild = move || if follows { solidcraft_kernel::rigor::following_designs(rebuild) } else { rebuild() };
         let failed = (done.clone(), display.clone());
         let spawn = move || {
             if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {

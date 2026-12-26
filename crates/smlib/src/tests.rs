@@ -260,6 +260,7 @@ const ANSWERING: &[&str] = &[
     "stitch_imported",
     "sheet_from_net",
     "offset_sheet",
+    "offset_sheet_defined",
     "offset_sheet_joined",
     "turns_sharply",
     "classify_point",
@@ -288,6 +289,7 @@ const ANSWERING: &[&str] = &[
     "arrays",
     "to_native",
     "to_native_prepared",
+    "fitted_faces",
     "planar_faces",
     "extrude",
     "revolve",
@@ -477,6 +479,7 @@ fn every_entry_point_answers() {
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
     says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
+    says("offset_sheet_defined", sheet.offset_sheet_defined(1.0));
     says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
     assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
     says("turns_sharply", sheet.turns_sharply(1.0));
@@ -510,6 +513,9 @@ fn every_entry_point_answers() {
     says("arrays", a.arrays());
     says("to_native", a.to_native().map_err(|_| Error::Argument));
     says("to_native_prepared", a.to_native_prepared().map_err(|_| Error::Argument));
+    if let Ok((_, order)) = a.to_native_ordered() {
+        says("fitted_faces", a.fitted_faces(&order));
+    }
     says("extrude", Brep::extrude(&lines, p(0.0, 0.0, 1.0), 1.0, 0.0, DraftCorner::Curvature, true));
     says("revolve", Brep::revolve(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));
     says("revolve_joining_arcs", Brep::revolve_joining_arcs(&lines, p(20.0, 0.0, 0.0), p(0.0, 1.0, 0.0), 1.0, true));

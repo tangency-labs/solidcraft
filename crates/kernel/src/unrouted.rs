@@ -397,9 +397,10 @@ pub fn offset_surface_with(
     distance: f64,
     tolerance: f64,
     corners: OffsetCorners,
+    record: OffsetRecord,
 ) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let _ = which(OpKind::OffsetFaces);
-    solidcraft_kernel_solidcore::offset_surface_with(body, faces, distance, tolerance, corners)
+    solidcraft_kernel_solidcore::offset_surface_with(body, faces, distance, tolerance, corners, record)
 }
 
 /// [`solidcraft_kernel_solidcore::offset_tool`], marking the OffsetFaces operation's family used.
@@ -512,7 +513,7 @@ mod tests {
         let _ = take_used();
         let moved = offset_surface(&cube, &all, 1.0, 0.01).expect("offset");
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
-        let (with, kept_apart) = offset_surface_with(&cube, &all, 1.0, 0.01, OffsetCorners::Apart).expect("offset");
+        let (with, kept_apart) = offset_surface_with(&cube, &all, 1.0, 0.01, OffsetCorners::Apart, OffsetRecord::Net).expect("offset");
         assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
         let direct = solidcraft_kernel_solidcore::offset_surface(&cube, &all, 1.0, 0.01).expect("offset");
         assert!(take_used().is_empty(), "solidcore's own marks nothing");

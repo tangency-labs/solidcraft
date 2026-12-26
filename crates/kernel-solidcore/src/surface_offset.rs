@@ -7,16 +7,21 @@
 //! they cross (tangency-labs/solidcraft#32027, [`crate::surfaces::offset_faces_joined`]); with
 //! [`OffsetCorners::Apart`] ([`offset_surface`]) they come apart. Faces that
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
-//! error, never a fitted surface.
+//! error. With [`OffsetRecord::Definition`] a spline face's offset is a certified net that keeps the
+//! offset as its definition (base, distance, bound). With [`OffsetRecord::Net`] ([`offset_surface`]),
+//! or with no certified sheet it can keep (a crease inside the face, or a knot where it is only C0,
+//! unless it is a face of revolution, whose net is its circles turned), it is a net fitted to the offset, as every offset face was before #32919, and the body names it
+//! ([`Body::fitted_faces`]).
 
 use crate::body::Body;
-use crate::{KernelError, OffsetCorners, OffsetKeptApart, Result};
+use crate::{KernelError, OffsetCorners, OffsetKeptApart, OffsetRecord, Result};
 
 /// The picked faces of `body` (indices in its face order) offset by `distance` along their
 /// outward normals (negative: against them) into one surface body, each on its own: across a
 /// sharp edge they come apart ([`OffsetCorners::Apart`]). `tolerance`: how far apart two
 /// offsets' edges may be and still be one edge. A distance of zero copies the faces. The
-/// history is over `[body]`: each face is the offset of the one it came from.
+/// history is over `[body]`: each face is the offset of the one it came from. A spline face's
+/// offset is a net fitted to it ([`OffsetRecord::Net`]).
 ///
 /// Where the stitch of the moved faces fails, that is the answer
 /// (`surfaces::offset_faces_as_stitched`): the callers (Frame Trim's cope) have their own
@@ -29,22 +34,24 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 
 /// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
 /// extended or trimmed to meet its neighbour ([`OffsetCorners::Extended`]), or opened, each face
-/// on its own ([`OffsetCorners::Apart`], as [`offset_surface`] moves them). In both, faces whose
-/// sources share no edge and whose offsets the stitch refuses together (a block's top and bottom
-/// moved onto one plane, #34218) come out side by side unsewn ([`crate::surfaces::offset_faces`]).
-/// With the body, the faces extended corners could not join and moved apart instead, each said
-/// by an [`OffsetKeptApart`] (none for [`OffsetCorners::Apart`]).
+/// on its own ([`OffsetCorners::Apart`], as [`offset_surface`] moves them), and a spline face's
+/// offset kept as `record` says. In both, faces whose sources share no edge and whose offsets the
+/// stitch refuses together (a block's top and bottom moved onto one plane, #34218) come out side
+/// by side unsewn ([`crate::surfaces::offset_faces`]). With the body, the faces extended corners
+/// could not join and moved apart instead, each said by an [`OffsetKeptApart`] (none for
+/// [`OffsetCorners::Apart`]).
 pub fn offset_surface_with(
     body: &Body,
     faces: &[usize],
     distance: f64,
     tolerance: f64,
     corners: OffsetCorners,
+    record: OffsetRecord,
 ) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let picked = picked(body, faces, distance, tolerance)?;
     match corners {
-        OffsetCorners::Apart => Ok((crate::surfaces::offset_faces(body, &picked, distance, tolerance)?, Vec::new())),
-        OffsetCorners::Extended => crate::surfaces::offset_faces_joined(body, &picked, distance, tolerance),
+        OffsetCorners::Apart => Ok((crate::surfaces::offset_faces_kept(body, &picked, distance, tolerance, record)?, Vec::new())),
+        OffsetCorners::Extended => crate::surfaces::offset_faces_joined(body, &picked, distance, tolerance, record),
     }
 }
 
@@ -296,17 +303,17 @@ mod tests {
     fn extended_corners_join_an_l_across_its_sharp_edge() {
         let l = l_sheet(90.0);
         for (d, want) in [(5.0, 5600.0), (-5.0, 4800.0), (2.0, 5360.0), (-2.0, 5040.0)] {
-            let (out, kept_apart) = offset_surface_with(&l, &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap();
+            let (out, kept_apart) = offset_surface_with(&l, &[0, 1], d, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
             assert!(kept_apart.is_empty(), "d {d}: {kept_apart:?}");
             let m = measure(&out).unwrap();
             assert!(out.is_surface() && rel(m.area, want) < 1e-9, "d {d}: {m:?}");
             assert_eq!((out.face_count(), edges(&out)), (2, 7), "d {d}");
             offsets_of(&out, &[0, 1]);
         }
-        let out = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap().0;
+        let out = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap().0;
         let m = measure(&out).unwrap();
         assert!((m.bbox.min.x + 5.0).abs() < 1e-9 && (m.bbox.min.y + 5.0).abs() < 1e-9, "{m:?}");
-        let apart = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        let apart = offset_surface_with(&l, &[0, 1], 5.0, 0.01, OffsetCorners::Apart, OffsetRecord::Net).unwrap().0;
         assert!(rel(measure(&apart).unwrap().area, 5200.0) < 1e-9 && edges(&apart) == 8);
     }
 
@@ -322,7 +329,7 @@ mod tests {
             let d45 = 12.0 / 2f64.sqrt();
             let faces = [face_at(&c, Vec3::new(x + d45, y + d45, 12.0)), face_at(&c, Vec3::new(x, y, 25.0))];
             for d in [3.0, -7.0] {
-                let (out, kept_apart) = offset_surface_with(&c, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+                let (out, kept_apart) = offset_surface_with(&c, &faces, d, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
                 assert!(kept_apart.is_empty(), "({x}, {y}) by {d}: {kept_apart:?}");
                 let (r, h) = (12.0 + d, 25.0 + d);
                 let want = std::f64::consts::PI * r * (2.0 * h + r);
@@ -341,15 +348,15 @@ mod tests {
     fn extended_corners_extend_and_trim_at_other_angles_and_keep_a_vanishing_face_apart() {
         let cot = |deg: f64| 1.0 / (deg.to_radians() / 2.0).det_tan();
         for (theta, d) in [(45.0, 5.0), (45.0, -5.0), (135.0, 5.0), (135.0, -5.0), (45.0, -20.0)] {
-            let out = offset_surface_with(&l_sheet(theta), &[0, 1], d, 0.01, OffsetCorners::Extended).unwrap().0;
+            let out = offset_surface_with(&l_sheet(theta), &[0, 1], d, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap().0;
             let want = 40.0 * (130.0 + 2.0 * d * cot(theta));
             assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{theta}° by {d}");
             assert_eq!((out.face_count(), edges(&out)), (2, 7));
         }
         let l = l_sheet(45.0);
         let leg_a = face_at(&l, Vec3::new(10.0, 10.0, 20.0));
-        let (out, notes) = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Extended).unwrap();
-        let apart = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        let (out, notes) = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
+        let apart = offset_surface_with(&l, &[0, 1], -21.0, 0.01, OffsetCorners::Apart, OffsetRecord::Net).unwrap().0;
         assert!(rel(measure(&out).unwrap().area, 5200.0) < 1e-9 && edges(&out) == 8, "each face moved on its own keeps its 40 × 50 and 40 × 80");
         assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -365,7 +372,7 @@ mod tests {
     /// rail met an open one.
     #[test]
     fn extended_corners_a_hair_past_a_legs_limit_say_it_closes_to_nothing() {
-        let (_, notes) = offset_surface_with(&l_sheet(45.0), &[0, 1], -20.7107, 0.01, OffsetCorners::Extended).unwrap();
+        let (_, notes) = offset_surface_with(&l_sheet(45.0), &[0, 1], -20.7107, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
         let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
         assert!(note.defect.contains("collapsed"), "{note}");
         assert!(note.to_string().contains("a face closes to nothing there"), "{note}");
@@ -383,7 +390,7 @@ mod tests {
             let part = crate::boolean(&cylinder(o, axis, outer, h).unwrap(), &tool, crate::BoolOp::Cut).unwrap().unwrap();
             let faces = [face_at(&part, o + Vec3::Z * hole + axis * (h / 2.0)), face_at(&part, o + Vec3::Z * 13.0 + axis * h)];
             for d in [2.0, -2.0] {
-                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended).unwrap();
+                let (out, kept_apart) = offset_surface_with(&part, &faces, d, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
                 assert!(kept_apart.is_empty(), "{o:?} by {d}: {kept_apart:?}");
                 let r = hole - d;
                 let want = std::f64::consts::PI * (2.0 * r * (h + d) + outer * outer - r * r);
@@ -427,7 +434,7 @@ mod tests {
             (&b, vec![top, bottom], 5.0),
             (&apart, vec![0, 1, 2], 2.0),
         ] {
-            let joined = offset_surface_with(body, &faces, d, 0.01, OffsetCorners::Extended).unwrap().0;
+            let joined = offset_surface_with(body, &faces, d, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap().0;
             let apart = offset_surface(body, &faces, d, 0.01).unwrap();
             assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()), "{faces:?} by {d}");
         }
@@ -441,13 +448,13 @@ mod tests {
         let (s, c) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
         let m = [[1.0, 0.0, 0.0, 10.0], [0.0, c, -s, 20.0], [0.0, s, c, 30.0], [0.0, 0.0, 0.0, 1.0]];
         let moved = crate::transform_matrix(&l_sheet(90.0), m).unwrap();
-        let out = offset_surface_with(&moved, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap().0;
+        let out = offset_surface_with(&moved, &[0, 1], 5.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap().0;
         assert!(rel(measure(&out).unwrap().area, 5600.0) < 1e-9);
         assert_eq!((out.face_count(), edges(&out)), (2, 7));
 
         let two = extruded(&[vec![(0.0, 50.0), (0.0, 0.0), (80.0, 0.0)], vec![(200.0, 0.0), (300.0, 0.0)]]);
         let all: Vec<usize> = (0..two.face_count()).collect();
-        let out = offset_surface_with(&two, &all, 5.0, 0.01, OffsetCorners::Extended).unwrap().0;
+        let out = offset_surface_with(&two, &all, 5.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap().0;
         assert!(rel(measure(&out).unwrap().area, 9600.0) < 1e-9);
         assert_eq!(out.face_count(), 3);
         assert_eq!(out.shell_count(), 2);
@@ -462,7 +469,7 @@ mod tests {
     fn extended_corners_that_cannot_close_move_the_faces_apart_saying_so() {
         let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
         let all: Vec<usize> = (0..b.face_count()).collect();
-        let (joined, kept_apart) = offset_surface_with(&b, &all, -10.0, 0.01, OffsetCorners::Extended).unwrap();
+        let (joined, kept_apart) = offset_surface_with(&b, &all, -10.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
         let apart = offset_surface(&b, &all, -10.0, 0.01).unwrap();
         assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()));
         let [note] = kept_apart.as_slice() else { panic!("one note: {kept_apart:?}") };
@@ -490,8 +497,8 @@ mod tests {
     fn extended_corners_keep_faces_facing_different_ways_apart_saying_so() {
         let l = l_sheet(90.0);
         let turned = crate::surfaces::reverse_faces(&l, &[Vec3::new(0.0, 25.0, 20.0)]).unwrap();
-        let (out, notes) = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Extended).unwrap();
-        let apart = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        let (out, notes) = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
+        let apart = offset_surface_with(&turned, &[0, 1], 5.0, 0.01, OffsetCorners::Apart, OffsetRecord::Net).unwrap().0;
         assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
         assert!(rel(measure(&out).unwrap().area, 5200.0) < 1e-9 && edges(&out) == 8);
         let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
@@ -598,8 +605,8 @@ mod tests {
         let spine = (0..y.record().edges.len()).find(|&e| y.record().edges[e].uses.len() == 3).expect("the Y's spine");
         let all: Vec<usize> = (0..y.face_count()).collect();
         assert_eq!(all.len(), 3);
-        let (out, notes) = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Extended).unwrap();
-        let apart = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Apart).unwrap().0;
+        let (out, notes) = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
+        let apart = offset_surface_with(&y, &all, 2.0, 0.01, OffsetCorners::Apart, OffsetRecord::Net).unwrap().0;
         assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()));
         assert!(rel(measure(&out).unwrap().area, 1200.0) < 1e-9, "{:?}", measure(&out));
         let [note] = notes.as_slice() else { panic!("one note: {notes:?}") };
@@ -657,7 +664,7 @@ mod tests {
             assert_eq!(sewn_soundly(&out), (true, 8), "d {d}");
             offsets_of(&out, &[0, 1]);
         }
-        let (joined, notes) = offset_surface_with(&l, &[0, 1], -20.7107, 0.01, OffsetCorners::Extended).unwrap();
+        let (joined, notes) = offset_surface_with(&l, &[0, 1], -20.7107, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
         let apart = offset_surface(&l, &[0, 1], -20.7107, 0.01).unwrap();
         assert_eq!(format!("{:?}", joined.record()), format!("{:?}", apart.record()));
         assert_eq!(notes.len(), 1, "{notes:?}");
@@ -967,7 +974,7 @@ mod tests {
         let mut want_from = vec![top, bottom];
         want_from.sort_unstable();
         for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
-            let (made, _) = validating(Validation::EachFeature, || offset_surface_with(&b, &[top, bottom], -10.0, 0.01, corners));
+            let (made, _) = validating(Validation::EachFeature, || offset_surface_with(&b, &[top, bottom], -10.0, 0.01, corners, OffsetRecord::Net));
             let (out, notes) = made.unwrap_or_else(|e| panic!("{corners:?}: {e}"));
             assert!(notes.is_empty(), "{corners:?}: {notes:?}");
             assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8), "{corners:?}");
@@ -979,10 +986,14 @@ mod tests {
             validating(Validation::EachFeature, || check_kept(&out)).0.unwrap_or_else(|e| panic!("{corners:?}, the kept offset: {e}"));
         }
         let ends = [face_at(&b, Vec3::new(0.0, 30.0, 10.0)), face_at(&b, Vec3::new(100.0, 30.0, 10.0))];
-        let (out, _) = offset_surface_with(&b, &ends, -50.0, 0.01, OffsetCorners::Apart).unwrap();
+        let (out, _) = offset_surface_with(&b, &ends, -50.0, 0.01, OffsetCorners::Apart, OffsetRecord::Net).unwrap();
         let m = measure(&out).unwrap();
         assert_eq!((out.face_count(), out.shell_count()), (2, 2));
         assert!(rel(m.area, 2400.0) < 1e-9 && (m.bbox.min.x - 50.0).abs() < 1e-9 && (m.bbox.max.x - 50.0).abs() < 1e-9, "{m:?}");
         assert!(offset_surface(&b, &[top, bottom], -10.0, 0.01).is_err(), "the cope's offset keeps its refusal");
     }
 }
+
+#[cfg(test)]
+#[path = "surface_offset_definition_tests.rs"]
+mod definition_tests;

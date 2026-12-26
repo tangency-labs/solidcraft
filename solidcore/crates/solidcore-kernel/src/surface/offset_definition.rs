@@ -320,6 +320,14 @@ impl OffsetDefinition {
         self.bound
     }
 
+    /// Whether the net's parameters are the base's own (no reparametrisation, reversal or swap
+    /// since it was certified), so a point of the net at `uv` stands for the base's offset at the
+    /// same `uv`.
+    #[must_use]
+    pub fn has_identity_map(&self) -> bool {
+        self.map == OffsetMap::default()
+    }
+
     /// The definition's point at the net's `uv`: `S + d n` at the base's parameters the map
     /// gives ([`OffsetDefinition::evaluate_definition_partials`]).
     ///

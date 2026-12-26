@@ -511,7 +511,7 @@ pub fn join_pieces(pieces: Vec<Body>) -> Result<Option<Body>> {
 }
 
 /// The records of `bodies` side by side, as one body, and its history over them. A face built fast
-/// stays unchecked: a join copies its stated bound and proves nothing.
+/// stays unchecked, and a fitted one fitted: a join copies its stated bound and proves nothing.
 fn joined(bodies: &[Body]) -> Result<(Body, History)> {
     let records: Vec<&solidcore_record::brep::Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let part = part::compound(&records).map_err(|e| KernelError::Failed(format!("pieces: {e}")))?;
@@ -524,8 +524,10 @@ fn joined(bodies: &[Body]) -> Result<(Body, History)> {
         .then(|| std::sync::Arc::new(part.faces.iter().map(|&f| sources.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
     let counts: Vec<(usize, usize)> = bodies.iter().map(|b| (b.face_count(), b.edge_count())).collect();
     let history = crate::history::of_part(&part, &counts);
-    let unchecked = crate::rigor::unchecked_from(&history, &bodies.iter().collect::<Vec<_>>());
-    let mut body = Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(mapped);
+    let operands: Vec<&Body> = bodies.iter().collect();
+    let unchecked = crate::rigor::unchecked_from(&history, &operands);
+    let fitted = crate::rigor::fitted_from(&history, &operands);
+    let mut body = Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_fitted_faces(fitted).with_face_sources(mapped);
     body.regularization_protected = bodies.iter().any(|b| b.regularization_protected);
     Ok((body, history))
 }
@@ -617,7 +619,25 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
             (placed, sources, paint)
         }
     };
+    let fitted = moved_fitted(&placed, body, &m);
+    let placed = placed.with_fitted_faces(fitted);
     Ok(placed.with_color(body.color()).with_paint(paint).with_face_sources(sources).with_split_lines(splits).inherit_regularization_protection(body))
+}
+
+/// The fitted faces of `placed`, `body` moved by `m`: each face `body` has fitted
+/// ([`Body::fitted_faces`]), where the move's history puts it, its fit's bound a length that grows
+/// by the most `m` stretches any (#32919). A face SMLib fitted again on the way has that fit's
+/// bound; one whose origin is not known is not named, as it keeps no source.
+fn moved_fitted(placed: &Body, body: &Body, m: &[[f64; 4]; 4]) -> Vec<(usize, f64)> {
+    let mut fitted = placed.fitted_faces();
+    let carried = placed.history().map(|h| crate::rigor::fitted_from(h, &[body])).unwrap_or_default();
+    if carried.is_empty() {
+        return fitted;
+    }
+    let stretch = crate::placement::most_stretch(m);
+    let again: Vec<usize> = fitted.iter().map(|&(f, _)| f).collect();
+    fitted.extend(carried.into_iter().filter(|(f, _)| !again.contains(f)).map(|(f, tol)| (f, tol * stretch)));
+    fitted
 }
 
 /// The face of the operand that face `f` of a moved body is, by the move's history.

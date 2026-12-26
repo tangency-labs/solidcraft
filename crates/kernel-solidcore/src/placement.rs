@@ -731,6 +731,28 @@ fn unit(v: [f64; 3]) -> Option<(f64, [f64; 3])> {
     (length > 0.0 && length.is_finite()).then(|| (length, v.map(|x| x / length)))
 }
 
+/// The most the linear part of the column-major affine matrix `m` lengthens any distance, rounded
+/// up and never down, for a bound that is a length (a fitted face's, #32919). A rigid motion or a
+/// mirror, as [`Rigid::of_matrix`] and [`Reflection::of_matrix`] take them, keeps lengths: 1.
+///
+/// The square of the largest singular value of L is the largest eigenvalue of LᵀL, whose entries
+/// are the dot products of the images of the axes; no eigenvalue is past the largest absolute row
+/// sum. For a uniform scale with any turn or mirror, and for scales along the axes, that sum is
+/// the eigenvalue itself; for a shear it is above it.
+///
+/// Rounding: a dot product of three terms is out by at most about 3 u of the sum of its terms'
+/// magnitudes (u = ε/2), and a row's sum of those by 2 u more; such a row is at most
+/// ‖L‖₁ ‖L‖∞ ≤ 3 σ². So σ² is out by 15 u, σ by 7.5 u, under 4 ε; `8 ε` also takes in the root and
+/// the products after it.
+pub(crate) fn most_stretch(m: &[[f64; 4]; 4]) -> f64 {
+    if Rigid::of_matrix(m).is_some() || Reflection::of_matrix(m).is_some() {
+        return 1.0;
+    }
+    let images: [[f64; 3]; 3] = std::array::from_fn(|i| [m[i][0], m[i][1], m[i][2]]);
+    let largest = images.iter().map(|a| images.iter().map(|b| dot(*a, *b).abs()).sum::<f64>()).fold(0.0, f64::max);
+    largest.sqrt() * (1.0 + 8.0 * f64::EPSILON)
+}
+
 /// This record mapped by a column-major affine matrix that keeps handedness (a scaling or shear,
 /// rigid or not), topology, parameters and pcurves unchanged, its tolerances grown with it; or
 /// `None` when the matrix reflects or is degenerate, or a face or edge is of a kind whose image

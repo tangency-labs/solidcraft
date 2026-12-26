@@ -667,6 +667,12 @@ impl Writer {
         if !fast.is_empty() {
             r["unchecked_faces"] = json!(fast);
         }
+        // The faces held as a net fitted to an offset the kernel did not keep, each with its
+        // fit's tolerance: the application's to keep, as the unchecked faces are (#32919).
+        let fitted = b.body.fitted_faces();
+        if !fitted.is_empty() {
+            r["fitted_faces"] = json!(fitted);
+        }
         if let Some(look) = &b.imported {
             let faces: Vec<Json> = look.faces.iter().map(|(name, (color, opacity))| json!([name, color, opacity])).collect();
             r["imported"] = json!({"color": look.color, "opacity": look.opacity, "faces": faces});
@@ -1343,6 +1349,15 @@ impl SavedModel {
                     return Err(bad("saved model: unchecked faces"));
                 }
                 b.body = b.body.clone().with_unchecked_faces(faces);
+            }
+            // Older saved models keep none: their fitted faces say nothing of it until the design
+            // is evaluated again.
+            if let Some(faces) = r.get("fitted_faces") {
+                let faces: Vec<(usize, f64)> = decode(faces).map_err(|_| bad("saved model: fitted faces"))?;
+                if faces.iter().any(|&(f, tol)| f >= b.body.face_count() || !(tol.is_finite() && tol > 0.0)) {
+                    return Err(bad("saved model: fitted faces"));
+                }
+                b.body = b.body.clone().with_fitted_faces(faces);
             }
             // Measured once here, so every state holding it adds it up for the cache's budget.
             b.bytes = b.body.retained_bytes();

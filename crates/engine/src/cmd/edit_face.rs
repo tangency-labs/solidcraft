@@ -52,7 +52,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          split, merged, reversed, trimmed, or its net changed under a moved side another face shares: net_changed). An analytic face \
          (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
          refused not_spline) and is then edited on its exact NURBS form (model.control_net with edit: true reads its \
-         points), which the face keeps. A neighbour follows a moved \
+         points), which the face keeps. A face that keeps its offset (surface: offset) is edited on the net model.control_net \
+         reads and is a plain spline of its own after, no longer that offset; the reply says so in param_warnings unless \
+         freeform: true asked for it. A neighbour follows a moved \
          edge where it can (a spline on the edge's row, a plane the edge stays in); else refused naming it. Refuses a \
          face with no net (not_spline: a blend by its definition), a trimmed spline face (trimmed), a move outside the \
          net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
@@ -239,6 +241,7 @@ fn edit_picked(
         o.insert("degree".into(), json(serde_json::to_value(Uv::from(field.degree)))?);
         o.insert("count".into(), json(serde_json::to_value(Uv::from(field.count)))?);
         o.insert("largest_move_mm".into(), json(serde_json::to_value(largest_move_mm))?);
+        super::net_edits::add_warnings(o, &edit_notices(&net, freeform));
     }
     Ok(out)
 }
@@ -512,6 +515,17 @@ fn needs_freeform(cmd: &str, mb: &solidcraft_doc::ModelBody, face: usize, freefo
         )),
         _ => Ok(()),
     }
+}
+
+/// What an edit of the face whose net is `net` says it does to it, where Convert to freeform was
+/// not picked: a face kept as an offset is a spline already, so its edit is taken without that
+/// choice, as it was when an offset was saved as its net alone (#32919), but it gives the
+/// definition up.
+fn edit_notices(net: &crate::kernel::nets::FaceNet, freeform: bool) -> Vec<String> {
+    if !net.offset || freeform {
+        return Vec::new();
+    }
+    vec!["the face was kept as an offset: it is now a spline of its own, and no longer follows the face it was offset from".to_owned()]
 }
 
 #[cfg(test)]

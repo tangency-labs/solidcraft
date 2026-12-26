@@ -91,12 +91,20 @@ pub(crate) struct Placing {
     /// faces. Handed to the kernel whenever the record goes in again, so the kernel takes those
     /// faces as built and never refuses them for want of a proof.
     pub(crate) fast: Vec<usize>,
+    /// The faces (indices in the record's face order, sorted) the record holds as a net fitted
+    /// to a surface it did not keep, each with how far the net may be from it (its fit's tolerance
+    /// and its knot removal's), checked at samples, not proved ([`Body::fitted_faces`]): an offset
+    /// face whose offset has no certified sheet it can keep (a crease inside its base, or a knot
+    /// where it is only C0; #32919), or that was not asked to keep it. Kept here for the reason
+    /// `fast` is.
+    pub(crate) fitted: Vec<(usize, f64)>,
 }
 
 impl Placing {
-    /// A record's placing, nothing worked out yet, its faces `fast` unchecked.
-    pub(crate) fn unchecked(fast: Vec<usize>) -> Placing {
-        Placing { fast, ..Placing::default() }
+    /// A record's placing, nothing worked out yet, its faces `fast` unchecked and `fitted`
+    /// fitted.
+    pub(crate) fn marked(fast: Vec<usize>, fitted: Vec<(usize, f64)>) -> Placing {
+        Placing { fast, fitted, ..Placing::default() }
     }
 }
 
@@ -6664,10 +6672,12 @@ impl Body {
                     .map(|all| std::sync::Arc::new(part.faces.iter().map(|&f| all.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
                 let history = crate::history::of_part(&part, &counts);
                 // A cut copies each face with the bound it states and proves none: a face built fast
-                // stays unchecked in its piece (#38045).
+                // stays unchecked in its piece (#38045), and a fitted one fitted (#32919).
                 let unchecked = crate::rigor::unchecked_from(&history, &[self]);
-                let piece =
-                    Body::from_smlib_record_unchecked(part.brep, unchecked)?.with_face_sources(sources).inherit_regularization_protection(self);
+                let piece = Body::from_smlib_record_unchecked(part.brep, unchecked)?
+                    .with_fitted_faces(crate::rigor::fitted_from(&history, &[self]))
+                    .with_face_sources(sources)
+                    .inherit_regularization_protection(self);
                 Ok(piece.with_checked_history(Some(history), &counts))
             })
             .collect()
@@ -6676,8 +6686,8 @@ impl Body {
     /// [`Body::parts`] as the kernel holding this body cuts it
     /// ([`solidcraft_kernel_api::HeldBody::parts`]): each part adopted with its history over
     /// `[self]` ([`crate::adopt::made_from`]), and with what solidcore's parts keep beside the
-    /// shape: each face's construction source and whether it is unchecked, from the face of this
-    /// body it is (by the history), and this body's regularization protection. `Ok(None)` when no
+    /// shape: each face's construction source and whether it is unchecked or fitted, from the face of
+    /// this body it is (by the history), and this body's regularization protection. `Ok(None)` when no
     /// other kernel holds the body or its kernel gives no answer, or one with another number of
     /// parts than groups (logged): the record answers then. A position that is not a lump is
     /// refused as the record path refuses it; the kernel's own refusal (or panic) is returned.
@@ -6693,11 +6703,12 @@ impl Body {
             log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
             return Ok(None);
         }
-        let still_unchecked = |part: Body| match part.history().map(|h| crate::rigor::unchecked_from(h, &[self])) {
-            Some(unchecked) => part.with_unchecked_faces(unchecked),
-            None => part,
-        };
-        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_unchecked)).collect::<Result<Vec<_>>>()?;
+        let still_marked =
+            |part: Body| match part.history().map(|h| (crate::rigor::unchecked_from(h, &[self]), crate::rigor::fitted_from(h, &[self]))) {
+                Some((unchecked, fitted)) => part.with_unchecked_faces(unchecked).with_fitted_faces(fitted),
+                None => part,
+            };
+        let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_marked)).collect::<Result<Vec<_>>>()?;
         let Some(all) = self.face_sources.as_ref() else {
             return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
         };

@@ -105,7 +105,7 @@ pub use solidcore_kernel::offset::draft::definition;
 
 /// The knots of `from` past those of `to`, interior values only, each as many times as
 /// `from` has it more than `to` (to make `to`'s knot vector hold `from`'s).
-fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
+pub(crate) fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
     let (Some(&lo), Some(&hi)) = (from.first(), from.last()) else {
         return Vec::new();
     };

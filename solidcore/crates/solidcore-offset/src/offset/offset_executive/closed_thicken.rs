@@ -28,7 +28,8 @@ use crate::topology::shell::{region_post_insert_shell, region_remove_shell};
 use crate::topology::{Brep, BrepId, RegionId, ShellId};
 
 use super::attributes;
-use super::p1::OffsetExecutive;
+use super::certified_sheets::replace_implicit_offsets_simple;
+use super::p1::Uncertifiable;
 use super::p2::{offset_brep_simple, OffsetOptions};
 
 const OP: &str = "offset::closed_thicken";
@@ -96,31 +97,6 @@ pub fn orient_closed_sheet_outward(k: &mut Kernel, b: &Brep) -> Result<Option<(B
     }
 }
 
-/// Replaces any implicit offset surfaces on `brep` with certified B-spline nets, preserving
-/// `brep`'s own attributes.
-fn replace_implicit_offsets_simple(k: &mut Kernel, brep: &mut Brep, tolerance: f64) -> Result<()> {
-    let saved_key = brep.key();
-    brep.set_key(attributes::result_key(EntityRef::Brep(BrepId::from_index(0))).key);
-    let mut records = attributes::simple_records(brep);
-    let mut store = AttributeStore::default();
-    attributes::seed_attributes(brep, &attributes::result_key, &mut store)?;
-    let result = {
-        let mut stores = NotificationStores {
-            records: &mut records,
-            attributes: &mut store,
-            key_of: &attributes::result_key,
-        };
-        OffsetExecutive::replace_implicit_offsets(k, brep, tolerance, &mut stores)
-    };
-    if result.is_ok() {
-        attributes::write_back_attributes(brep, &attributes::result_key, &store)?;
-        attributes::record_result_owners(brep, &attributes::result_key)?;
-        brep.refresh_cached_topology();
-    }
-    brep.set_key(saved_key);
-    result
-}
-
 /// Makes edges lying on analytic surfaces exact on `brep`, preserving its attributes.
 fn make_edges_exact_simple(k: &mut Kernel, brep: &mut Brep) -> Result<()> {
     let saved_key = brep.key();
@@ -177,7 +153,7 @@ pub fn thicken_closed_symmetric(k: &mut Kernel, work: &Brep, half: f64) -> Resul
         )
         .into_error());
     }
-    replace_implicit_offsets_simple(k, &mut outer, tolerance)?;
+    replace_implicit_offsets_simple(k, &mut outer, tolerance, Uncertifiable::Refuse)?;
 
     let mut work_in = work.clone_standing_for_self_keeping_definitions()?;
     let mut inner = offset_brep_simple(k, &mut work_in, inner_opts)?;
@@ -195,7 +171,7 @@ pub fn thicken_closed_symmetric(k: &mut Kernel, work: &Brep, half: f64) -> Resul
         )
         .into_error());
     }
-    replace_implicit_offsets_simple(k, &mut inner, tolerance)?;
+    replace_implicit_offsets_simple(k, &mut inner, tolerance, Uncertifiable::Refuse)?;
 
     let mut hollow = boolean(k, outer, inner, BooleanOperation::Difference)?.result;
     if bp1::num_faces(&hollow) == 0 || !brep_is_closed_manifold(&hollow)? {

@@ -77,7 +77,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          tangent or curvature continuous stays so) | g0 (position only)",
         feature_common_doc!(),
         ". Refits each picked untrimmed B-spline \
-         face to the degree and spans asked for, keeping the body's faces and edges, and refuses where the kernel \
+         face (one that keeps its offset, from the net stored beside the offset's definition, its bound certified only where \
+         inspect.face_kernel_info says proved: true) to the degree and spans asked for, keeping the body's \
+         faces and edges, and refuses where the kernel \
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed or no spline (trimmed, not_spline). A face on \
          a rational surface (a revolve, an imported NURBS) is refitted to a non-rational net. → the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, \
@@ -327,14 +329,19 @@ fn from_net(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("area_mm2".into(), json(serde_json::to_value(area))?);
         o.insert("frame".into(), json(serde_json::to_value(net.frame))?);
         // What the net's description of its face says to tell the user, after the call's own.
-        if !net.warnings.is_empty() {
-            let list = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new()));
-            if let Value::Array(list) = list {
-                list.extend(net.warnings.iter().cloned().map(Value::String));
-            }
-        }
+        add_warnings(o, &net.warnings);
     }
     Ok(out)
+}
+
+/// `warnings` after the reply `o`'s own `param_warnings`.
+pub(super) fn add_warnings(o: &mut serde_json::Map<String, Value>, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    if let Value::Array(list) = o.entry("param_warnings").or_insert_with(|| Value::Array(Vec::new())) {
+        list.extend(warnings.iter().cloned().map(Value::String));
+    }
 }
 
 #[cfg(test)]

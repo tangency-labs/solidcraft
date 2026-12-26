@@ -125,6 +125,24 @@ pub(crate) fn unchecked_from(history: &crate::history::History, operands: &[&cra
     history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(unchecked)).map(|(i, _)| i).collect()
 }
 
+/// The faces of a result that are its operands' fitted faces ([`crate::Body::fitted_faces`]), or
+/// pieces of them, by the result's history over `operands`, each with its fit's bound: what an
+/// operation that copies faces hands to [`crate::Body::with_fitted_faces`], as [`unchecked_from`]
+/// gives the unchecked ones (#32919). A face of several fitted ones has the largest bound.
+pub(crate) fn fitted_from(history: &crate::history::History, operands: &[&crate::Body]) -> Vec<(usize, f64)> {
+    use crate::history::FaceOrigin;
+    let fitted: Vec<Vec<(usize, f64)>> = operands.iter().map(|b| b.fitted_faces()).collect();
+    if fitted.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    let bound = |o: &FaceOrigin| match o {
+        FaceOrigin::Face { operand, face } => fitted.get(*operand)?.iter().find(|(f, _)| f == face).map(|&(_, tol)| tol),
+        _ => None,
+    };
+    let of = |origins: &[FaceOrigin]| origins.iter().filter_map(bound).reduce(f64::max);
+    history.faces.iter().enumerate().filter_map(|(i, f)| of(&f.origins).map(|tol| (i, tol))).collect()
+}
+
 impl crate::Body {
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`Rigor::Fast`] and has not proved ([`Certainty::Unchecked`]); empty for a body proved
@@ -143,7 +161,48 @@ impl crate::Body {
         if faces == self.placing.fast {
             return self;
         }
-        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::unchecked(faces)), ..self }
+        // A kernel form is made with its body's unchecked faces taken as built, so a body marked
+        // otherwise keeps forms of its own rather than share its clones': else a form one of them
+        // made would answer for the other, and a face this body leaves unmarked would read as
+        // proved by an import that never proved it. A form made already goes with it where every
+        // face that form took as built is marked here too (#32919).
+        let keeps = self.placing.fast.iter().all(|f| faces.binary_search(f).is_ok());
+        let (smlib, ops) = if keeps { (self.smlib.get(), self.ops.get()) } else { (None, None) };
+        let fitted = self.placing.fitted.clone();
+        crate::Body {
+            placing: std::sync::Arc::new(crate::body::Placing::marked(faces, fitted)),
+            smlib: std::sync::Arc::new(crate::form_cell::FormCell::seeded(smlib)),
+            ops: std::sync::Arc::new(crate::form_cell::FormCell::seeded(ops)),
+            ..self
+        }
+    }
+
+    /// The faces (indices in the body's face order, sorted) its record holds as a net fitted to a
+    /// surface the kernel did not keep, each with how far the net may be from it (its fit's
+    /// tolerance and its knot removal's), checked at samples, not proved (proved only where the fit
+    /// failed and the certified net was written in its place): an offset face whose offset has no
+    /// certified sheet it can keep (a crease inside its base, #32919), or that was not asked to
+    /// keep it ([`crate::OffsetRecord::Net`]). Every other face of an offset keeps its offset as
+    /// its definition. Empty for a body no offset made so.
+    #[must_use]
+    pub fn fitted_faces(&self) -> Vec<(usize, f64)> {
+        self.placing.fitted.clone()
+    }
+
+    /// This body with `faces` (record face indices, each with its fit's tolerance) fitted, as the
+    /// kernel reported them when it made the body: what a saved model gives back with the body's
+    /// record. A face past the body's or a tolerance not positive and finite is left out.
+    #[must_use]
+    pub fn with_fitted_faces(self, mut faces: Vec<(usize, f64)>) -> crate::Body {
+        let count = self.face_count();
+        faces.retain(|&(f, tol)| f < count && tol.is_finite() && tol > 0.0);
+        faces.sort_unstable_by_key(|&(f, _)| f);
+        faces.dedup_by_key(|&mut (f, _)| f);
+        if faces == self.placing.fitted {
+            return self;
+        }
+        let fast = self.placing.fast.clone();
+        crate::Body { placing: std::sync::Arc::new(crate::body::Placing::marked(fast, faces)), ..self }
     }
 
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
@@ -395,8 +454,8 @@ mod tests {
     /// certified, nothing is unchecked.
     #[test]
     fn a_joined_offset_built_fast_names_its_unchecked_faces() {
-        use crate::OffsetCorners;
         use crate::surface_offset::offset_surface_with;
+        use crate::{OffsetCorners, OffsetRecord};
         use solidcore_record::{Plane, Seg2, Vec2, Vec3};
         let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
         let v = Vec2::new;
@@ -408,7 +467,7 @@ mod tests {
         let spline = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
         let sheet = crate::surfaces::extrude_sheet_whole_curves(&plane, &[chain], 0.0, 100.0, &spline).unwrap();
         assert_eq!(sheet.face_count(), 2, "the floor and the wall");
-        let offset = || offset_surface_with(&sheet, &[0, 1], 3.0, 0.01, OffsetCorners::Extended).unwrap();
+        let offset = || offset_surface_with(&sheet, &[0, 1], 3.0, 0.01, OffsetCorners::Extended, OffsetRecord::Net).unwrap();
         let (fast, kept_apart) = with_rigor(Rigor::Fast, offset);
         assert!(kept_apart.is_empty(), "joined: {kept_apart:?}");
         let unchecked = fast.unchecked_faces();

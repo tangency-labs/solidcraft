@@ -22,10 +22,10 @@ use crate::schema::inspect::{
     ColoredComponentsParams, ColoredComponentsResult, CommandEntry, CommandsParams, CurveShape, DiskStamp, DocInfoParams, DocInfoResult,
     DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
     FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
-    KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
-    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
-    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
+    KernelFaceKind, KernelFeatureTime, KernelOffsetOf, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult,
+    MaterialListParams, MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures,
+    ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint,
+    SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
     SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
@@ -2165,6 +2165,12 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
         profile: d.profile.map(kernel_curve_kind),
         nurbs_form: d.nurbs_form,
         net: d.net.map(|n| KernelSplineNet { degree: n.degree, points: n.points, knots: n.knots, rational: n.rational }),
+        offset: d.offset.map(|o| KernelOffsetOf {
+            distance: o.distance,
+            base: KernelSplineNet { degree: o.base.degree, points: o.base.points, knots: o.base.knots, rational: o.base.rational },
+        }),
+        bound: d.bound,
+        proved: d.proved,
         forward: d.forward,
         loops: d.loops,
         edges: d.edges,

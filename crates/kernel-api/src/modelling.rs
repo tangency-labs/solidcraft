@@ -270,6 +270,19 @@ pub enum OffsetCorners {
     Apart,
 }
 
+/// What Surface Offset keeps of a spline face it offsets (tangency-labs/solidcraft#32919). Faces joined
+/// across a sharp edge ([`OffsetCorners::Extended`]) keep their definition whatever this says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OffsetRecord {
+    /// A spline net fitted to the offset, and nothing of what it is the offset of. Designs saved
+    /// before #32919 build this way, and what they do later to the face counts on that net.
+    Net,
+    /// The offset as its definition (the face it came from, the distance and its net's bound),
+    /// where it has a net it can keep so (certified, or sampled with "Certify geometry"
+    /// off); else the fitted net.
+    Definition,
+}
+
 /// A wall Shell left thicker than asked: a feature of the body whose faces cannot be offset by
 /// the wall stays solid, and is wider than two walls (tangency-labs/solidcraft#36479). Said with
 /// the result, never silently.

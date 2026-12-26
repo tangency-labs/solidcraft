@@ -170,7 +170,8 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let fi = followed_face(body, &mb, face.0)?;
-    // An analytic face is taken on its exact form only where Convert to freeform was picked.
+    // An analytic face is taken on its exact form only where Convert to freeform was picked. A face
+    // kept as an offset is taken on its net either way.
     if !freeform && let Err(NetRefused::NotSpline { kind }) = kernel::nets::face_net(&mb.body, fi, usize::MAX) {
         return Err(DocError::Invalid(format!(
             "Edit Face can't follow its face: it is now a {kind} surface; edit it again with Convert to freeform (not_spline)"

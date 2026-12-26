@@ -10,8 +10,9 @@ use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
-    offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
-    shell_with, thicken, thicken_closed, transform_face, transform_face_with, Motion,
+    offset_faces, offset_faces_with, offset_sheet, offset_sheet_defined, offset_sheet_with,
+    offset_solid, shell, shell_with, thicken, thicken_closed, transform_face, transform_face_with,
+    Motion,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -24959,6 +24960,120 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
             "seam {seam}: {} {want}",
             volume(&b)
         );
+    }
+}
+
+/// Runs `f` with this thread's offsets finished as `how` says ([`super::certified_sheets`]).
+fn sheets<T>(how: super::SheetsTest, f: impl FnOnce() -> T) -> T {
+    super::SHEETS_TEST.with(|t| t.set(how));
+    let r = f();
+    super::SHEETS_TEST.with(|t| t.set(super::SheetsTest::AsItIs));
+    r
+}
+
+/// How many faces of `b` are on an implicit offset surface, read from the body itself: its record
+/// does not tell, since the record's writer stands a certified sheet, with its definition, in for
+/// an implicit offset.
+fn implicit_offsets(b: &Body) -> usize {
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+    let brep = b.lock();
+    let implicit = |s: &Surface| matches!(s.kind(), SurfaceKind::OffsetSurface(_));
+    let faces = brep.face_list().iter();
+    faces
+        .filter(|&&f| brep.face(f).unwrap().surface.as_ref().is_some_and(implicit))
+        .count()
+}
+
+/// A sheet skinned between two cubic arches 30 apart along y, over x from 0 to 30, their inner
+/// control points 6 and 5 up: one B-spline face that is no cylinder, plane or cone.
+fn arched_sheet() -> Body {
+    use crate::sweep::{loft_sheet, Curve};
+    let arch = |y: f64, z: f64| {
+        vec![Curve::Nurbs {
+            degree: 3,
+            points: vec![
+                [0.0, y, 0.0, 1.0],
+                [10.0, y, z, 1.0],
+                [20.0, y, z, 1.0],
+                [30.0, y, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        }]
+    };
+    loft_sheet(&[arch(0.0, 6.0), arch(30.0, 5.0)], 1).unwrap().0
+}
+
+/// #32919 (review of solidcraft#32957): giving a finished offset's faces their certified sheets
+/// never refuses the offset. An error in that step, forced here once the faces are on their
+/// sheets, gives back the offset as it was before the step: the same record and the same bytes as
+/// the offset the step never ran on (the one built before #32919, which a plain
+/// [`offset_sheet_with`] still gives), under either contract. That holds for a plain status and for
+/// a curve drop that gave up,
+/// which the kernel's own fallbacks pass on. A cancel, an empty fuel tank and an unported step
+/// still end the call, the body as it came in.
+#[test]
+fn a_failed_certified_sheet_step_gives_back_the_offset_it_was_given() {
+    use super::SheetsTest;
+    use solidcore::error::OP_DROP_SHORT_SPANS;
+    use solidcore::SolidError;
+    type Offset = fn(&Body) -> crate::Result<()>;
+    type Fails = fn() -> SolidError;
+    all_fixes();
+    let cases: [(&str, Offset, Offset); 2] = [
+        (
+            "sheet, proved",
+            |b| offset_sheet_defined(b, 2.0, Contract::Proved),
+            |b| offset_sheet(b, 2.0),
+        ),
+        (
+            "sheet, closed",
+            |b| offset_sheet_defined(b, 2.0, Contract::Closed),
+            |b| offset_sheet_with(b, 2.0, Contract::Closed),
+        ),
+    ];
+    let recovered: [Fails; 2] = [
+        || SolidError::sm_err("test: seams_onto_iso_curves"),
+        || SolidError::NotConverged {
+            operation: OP_DROP_SHORT_SPANS,
+            iterations: 0,
+        },
+    ];
+    let stops: [Fails; 3] = [
+        || SolidError::cancelled("test"),
+        || SolidError::OutOfFuel {
+            operation: "test",
+            spent: 2,
+            limit: 1,
+        },
+        || SolidError::unported("test", "test"),
+    ];
+    for (name, offset, plain) in cases {
+        let input = arched_sheet;
+        let certified = input();
+        offset(&certified).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let before = input();
+        sheets(SheetsTest::NotTried, || offset(&before))
+            .unwrap_or_else(|e| panic!("{name}, before #32919: {e:?}"));
+        let asked_plain = input();
+        plain(&asked_plain).unwrap_or_else(|e| panic!("{name}, plain: {e:?}"));
+        same_body(&asked_plain, &before);
+        // the step has something to undo: it takes faces off their implicit offsets
+        let implicit = implicit_offsets(&before);
+        assert!(implicit_offsets(&certified) < implicit, "{name}");
+        for error in recovered {
+            let failed = input();
+            sheets(SheetsTest::Fails(error), || offset(&failed))
+                .unwrap_or_else(|e| panic!("{name}, {}: {e:?}", error()));
+            // no face left on its sheet, which the records would not show
+            assert_eq!(implicit_offsets(&failed), implicit, "{name}, {}", error());
+            same_body(&failed, &before);
+        }
+        for error in stops {
+            let stopped = input();
+            let r = sheets(SheetsTest::Fails(error), || offset(&stopped));
+            assert!(r.is_err(), "{name}, {}", error());
+            same_body(&stopped, &input());
+        }
     }
 }
 

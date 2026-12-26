@@ -336,6 +336,7 @@ pub use measure::EDGE_POINTS_MAX;
 pub use offset::draft;
 pub use offset::offset_faces;
 pub use offset::offset_sheet;
+pub use offset::offset_sheet_defined;
 pub use offset::offset_surface;
 pub use offset::shell;
 pub use offset::thicken;

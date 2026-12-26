@@ -51,7 +51,7 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{MAX_VALUE, from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{MAX_VALUE, fitted_faces, from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
     area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, clearly_encloses_volume, curve_face_gap_bound,
     curve_face_side_gap_bound, edge_face_distance, face_flat_corners, has_trim_pole_at_middle, is_manifold_solid, mass_properties, solid_count,

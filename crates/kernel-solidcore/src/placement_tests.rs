@@ -846,3 +846,33 @@ fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
     assert!((got.bbox.min.y - 9e-5).abs() < 1e-9 && (got.bbox.max.y - 20.00009).abs() < 1e-9, "{got:?}");
     assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
 }
+
+/// [`crate::placement::most_stretch`] is the largest singular value rounded up, by hand: 1 for a turn and for a mirror;
+/// 2 for a scale of 2, turned or mirrored too; the largest of three scales along the axes. A shear by
+/// 1 stretches its long diagonal by (1 + √5)/2 = 1.618; its LᵀL is [[1, 1], [1, 2]], whose row sum
+/// gives √3 = 1.732, above it.
+#[test]
+fn the_most_a_map_stretches_is_never_below_what_it_does() {
+    let scaled = |by: [f64; 3], turn: f64| {
+        let (s, c) = turn.det_sin_cos();
+        [[by[0] * c, by[0] * s, 0.0, 0.0], [-by[1] * s, by[1] * c, 0.0, 0.0], [0.0, 0.0, by[2], 0.0], [7.0, -3.0, 5.0, 1.0]]
+    };
+    for turn in [0.0, 0.7, 2.0] {
+        for (by, want) in [
+            ([1.0; 3], 1.0),
+            ([-1.0, 1.0, 1.0], 1.0),
+            ([2.0; 3], 2.0),
+            ([-2.0, 2.0, 2.0], 2.0),
+            ([0.1; 3], 0.1),
+            ([1.0, 3.0, 0.5], 3.0),
+            ([0.5, 0.25, 0.125], 0.5),
+        ] {
+            let got = crate::placement::most_stretch(&scaled(by, turn));
+            let above = if by.iter().all(|b| b.abs() == 1.0) { got == 1.0 } else { got > want };
+            assert!(above && got <= want * (1.0 + 1e-14), "{by:?} turned {turn}: {got}");
+        }
+    }
+    let shear = [[1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let got = crate::placement::most_stretch(&shear);
+    assert!(got >= (1.0 + 5f64.sqrt()) / 2.0 && (got - 3f64.sqrt()).abs() < 1e-14, "{got}");
+}

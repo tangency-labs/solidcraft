@@ -40,10 +40,16 @@ use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
+use solidcore::offset::offset_executive::certified_sheets::{
+    has_implicit_offset, replace_implicit_offsets_simple,
+};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
 };
-use solidcore::offset::offset_executive::p1::certified_offset_surface_with_joints;
+use solidcore::offset::offset_executive::p1::{
+    certified_offset_surface_with_joints, has_interior_c0_knot as net_has_interior_c0_knot,
+    Uncertifiable,
+};
 use solidcore::offset::offset_executive::p2::{
     cone_tip_on_rim, inset_cutting_necks, local_operation_simple, offset_brep_simple,
     shell_brep_simple, OffsetOptions, ShellOptions,
@@ -150,6 +156,18 @@ impl Body {
             curved_wall_at_four_face_corner(b)
         })
     }
+}
+
+/// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
+/// direction, where it is only `C0` in its parameter; a surface with no NURB has none. A
+/// certified offset net with such a knot is not written as the face, unless it is its base's
+/// circles turned ([`certified_offset_net`]'s flag): the writer fits the offset instead
+/// ([`solidcore::offset::offset_executive::p1::has_interior_c0_knot`]).
+///
+/// # Errors
+/// The kernel's, making the surface's NURB.
+pub fn has_interior_c0_knot(k: &Kernel, net: &Surface) -> solidcore::Result<bool> {
+    net_has_interior_c0_knot(k, net)
 }
 
 /// The B-spline that stands in for the implicit offset surface `surface` where it cannot be kept
@@ -1951,12 +1969,35 @@ pub fn offset_sheet(body: &Body, distance: f64) -> Result<()> {
 /// # Errors
 /// Those of [`offset_sheet`], the result's under `contract`.
 pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Result<()> {
+    offset_sheet_finished(body, distance, contract, |_, made, _| Ok(made))
+}
+
+/// [`offset_sheet_with`], each spline face's offset on its certified sheet, keeping its
+/// definition: its base, distance and bound (solidcraft#32919). A face with no certified sheet it
+/// can keep is as [`offset_sheet_with`] leaves it.
+///
+/// # Errors
+/// Those of [`offset_sheet_with`].
+pub fn offset_sheet_defined(body: &Body, distance: f64, contract: Contract) -> Result<()> {
+    offset_sheet_finished(body, distance, contract, certified_sheets)
+}
+
+/// [`offset_sheet_with`], its result finished by `finish` under the input's tolerance.
+fn offset_sheet_finished(
+    body: &Body,
+    distance: f64,
+    contract: Contract,
+    finish: impl Fn(&mut Kernel, Brep, f64) -> solidcore::Result<Brep>,
+) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
     }
     with_body_proof("SmApiOffsetBrepFull", body, |k, b, proof, kept| {
         let expect = Expect::under(k, b, proof, contract)?;
-        match offset_brep_simple(k, b, offset_options(distance)) {
+        let tolerance = b.tolerance();
+        match offset_brep_simple(k, b, offset_options(distance))
+            .and_then(|made| finish(k, made, tolerance))
+        {
             Ok(made) => match contract {
                 Contract::Proved => replace_keeping(k, b, made, expect, kept),
                 Contract::Closed => replace_closed(k, b, made, expect),
@@ -2127,6 +2168,66 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// `made`, an offset's result, with each face the executive left on an implicit offset surface
+/// given its certified sheet within `tolerance` (the input body's), which keeps the face's
+/// definition: its base, distance and bound (solidcraft#32919, as the shell's and the closed
+/// thicken's faces are; `replace_implicit_offsets_simple`). A face with no certified sheet it can
+/// keep (a crease inside it, or a knot where it is only C0) stays the exact implicit offset it is,
+/// which the body's writer fits as it always has.
+///
+/// The offset itself has succeeded by now, so an error in this step (swapping a face's surface,
+/// making its new UV trims, raising the tolerances, moving its seams) never refuses it: `made` is
+/// given back as it came in, every face on its implicit offset, the kernel's snapshot of it taken
+/// first ([`Brep::with_rollback`]; none for an offset with no implicit surface, which this step
+/// leaves as it is).
+///
+/// # Errors
+/// A cancel, an empty fuel tank and an unported step, and no other.
+fn certified_sheets(k: &mut Kernel, mut made: Brep, tolerance: f64) -> solidcore::Result<Brep> {
+    if matches!(has_implicit_offset(&made), Ok(false)) {
+        return Ok(made);
+    }
+    #[cfg(test)]
+    let test = SHEETS_TEST.with(std::cell::Cell::get);
+    #[cfg(test)]
+    if matches!(test, SheetsTest::NotTried) {
+        return Ok(made);
+    }
+    let certified = made.with_rollback(
+        |b| {
+            replace_implicit_offsets_simple(k, b, tolerance, Uncertifiable::KeepImplicit)?;
+            #[cfg(test)]
+            if let SheetsTest::Fails(error) = test {
+                return Err(error());
+            }
+            Ok(())
+        },
+        solidcore::Result::is_ok,
+    );
+    match certified {
+        // (`is_cancelled` is true of an empty tank too)
+        Err(e) if e.is_cancelled() || e.is_unported() => Err(e),
+        Ok(()) | Err(_) => Ok(made),
+    }
+}
+
+/// How this crate's unit tests run [`certified_sheets`]: as it is, not at all (the offset as it
+/// was before #32919), or failing with an error once every face is on its sheet.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum SheetsTest {
+    AsItIs,
+    NotTried,
+    Fails(fn() -> SolidError),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`SheetsTest`] on this thread.
+    static SHEETS_TEST: std::cell::Cell<SheetsTest> =
+        const { std::cell::Cell::new(SheetsTest::AsItIs) };
 }
 
 /// Where each vertex of `b` lies.
