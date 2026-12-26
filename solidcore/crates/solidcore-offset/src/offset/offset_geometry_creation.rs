@@ -7642,16 +7642,15 @@ impl OffsetGeometryCreation {
             // geometry, get a candidate TrimPoint by dropping the Vertex->Point onto the 3DCurve
             if solutions.is_empty() {
                 let tol_3d = brep.brep_tolerance(base_edge)?;
-                let point = match touch {
+                let point = if let Some(touch) = touch {
                     // (#40370) a neighbour bounds this end, so it is no dropped one
-                    Some(touch) => touch,
-                    None => {
-                        if let Some(d) = dropped.get_mut(i) {
-                            *d = true;
-                        }
-                        dropped_vertices.push(base_vertex);
-                        brep.vertex_point(base_vertex)?
+                    touch
+                } else {
+                    if let Some(d) = dropped.get_mut(i) {
+                        *d = true;
                     }
+                    dropped_vertices.push(base_vertex);
+                    brep.vertex_point(base_vertex)?
                 };
                 solutions = Self::point_solve(
                     k,
