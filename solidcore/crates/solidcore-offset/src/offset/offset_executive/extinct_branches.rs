@@ -1,4 +1,10 @@
-//! Extinction of convex planar branches in a mitred inward offset.
+//! Extinction of convex planar branches and their attachments in a mitred inward offset.
+//!
+//! An attachment can disappear while both branches survive. Where an edge enters
+//! and leaves a curved wall, its two faces cut a lens out of that wall. Once their
+//! inset line misses the inset wall, the merge closes those faces against each
+//! other. The wall must lose just its inner loop. Keeping the obsolete cuts leaves
+//! an open sheet that manifold extraction discards, losing the entire cavity.
 //!
 //! Upstream: none. A branch is a connected component of faces cut off by one inner
 //! loop of a planar support. Its straight-edged faces and the attachment polygon
@@ -33,7 +39,8 @@ use std::collections::BTreeSet;
 use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
 use crate::curve::curve::CurveKind;
-use crate::error::{Result, SolidError};
+use crate::error::offset::OffsetFailure;
+use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO_DEG};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -45,7 +52,7 @@ use crate::topology::brep::p3::{delete_face_with_body_identity, DeleteFaceOption
 use crate::topology::edge::{self, NotificationStores, NotifyState};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::{p1 as face1, p2 as face, p4 as face4};
-use crate::topology::{loopuse, Brep, FaceId, LoopId};
+use crate::topology::{loopuse, Brep, EdgeuseId, FaceId, LoopId};
 
 const OP: &str = "offset::offset_executive::extinct_branches";
 
@@ -194,6 +201,8 @@ struct Extinction {
     support: FaceId,
     attachment: LoopId,
     faces: BTreeSet<FaceId>,
+    /// The offset edges to squeeze on neighbouring faces that survive.
+    cuts: Vec<EdgeuseId>,
 }
 
 impl OffsetExecutive {
@@ -234,20 +243,161 @@ impl OffsetExecutive {
                         support,
                         attachment,
                         faces,
+                        cuts: Vec::new(),
                     });
                 }
             }
         }
+        self.remove_attachments(kernel, original, &events, notifications)?;
+        Ok(events.into_iter().flat_map(|e| e.faces).collect())
+    }
+
+    /// After mating, remove an attachment whose two sides no longer meet.
+    /// A split trim can reach the image of an artificial seam vertex even
+    /// when neither real corner survives. Decide separation on the surfaces
+    /// and use the trims only to detect a rim that cannot be left in place.
+    pub(super) fn remove_empty_attachments(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        if !self.inset() || !self.shell_cavity || !self.merge_results() {
+            return Ok(());
+        }
+        let mut events = Vec::new();
+        for support in bp1::faces(original, None)? {
+            if self.shell_faces().contains(&support) || self.is_collapsed_face(support) {
+                continue;
+            }
+            if crate::offset::thin_features::boss_cylinder(kernel, original, support)?.is_none() {
+                continue;
+            }
+            for attachment in face::loops(original, support, false, None)? {
+                kernel.check_cancelled(OP)?;
+                if let Some(cuts) =
+                    self.empty_attachment_cuts(kernel, original, support, attachment)?
+                {
+                    events.push(Extinction {
+                        support,
+                        attachment,
+                        faces: BTreeSet::new(),
+                        cuts,
+                    });
+                }
+            }
+        }
+        self.remove_attachments(kernel, original, &events, notifications)
+    }
+
+    fn empty_attachment_cuts(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        support: FaceId,
+        attachment: LoopId,
+    ) -> Result<Option<Vec<EdgeuseId>>> {
+        let outer = loopuse::is_outer_loop(original, attachment)?;
+        let mut rim = Vec::new();
+        let mut unreached = true;
+        let mut seam = false;
+        for u in loopuse::loop_edgeuses(original, attachment)? {
+            let Some((e, n)) = super::eliminated_strip::neighbour(original, support, u)? else {
+                if outer {
+                    // Two uses of each seam, and one closed edge per cap,
+                    // accompany the interrupted rim on the outer loop.
+                    seam = true;
+                    continue;
+                }
+                return Ok(None);
+            };
+            if outer && edge::start_vertex(original, e)? == edge::end_vertex(original, e)? {
+                continue;
+            }
+            if self.is_collapsed_face(n) {
+                return Ok(None);
+            }
+            unreached &= self.unreached(original, e)?;
+            rim.push((e, n));
+        }
+        if outer && !seam {
+            return Ok(None);
+        }
+        let Some([a, b]) =
+            crate::offset::shell_seams::rim_planes(original, support, rim.iter().map(|&(e, _)| e))?
+        else {
+            return Ok(None);
+        };
+        // An unreached rim leaves an open sheet. Extraction can discard
+        // that entire cavity and still return a manifold solid. Only an
+        // isolated inner loop with a proved separation can be removed.
+        let uncertified = || {
+            Failure::new(
+                OP,
+                OffsetFailure::LoopGapUncertified {
+                    face: Some(support),
+                },
+            )
+            .into_error()
+        };
+        let unresolved = || {
+            if unreached {
+                Err(uncertified())
+            } else {
+                Ok(None)
+            }
+        };
+        let (Some(pa), Some(pb)) = (plane_of(original, a)?, plane_of(original, b)?) else {
+            return unresolved();
+        };
+        let outward = [pa.outward, pb.outward];
+        if !super::reach::convex_ridge(original, attachment, a, b, outward)? {
+            return unresolved();
+        }
+        let result = self
+            .offset_brep()
+            .ok_or_else(|| missing("no offset body"))?;
+        let inset = |f| {
+            if self.shell_faces().contains(&f) {
+                face::surface(original, f)
+            } else {
+                face::surface(result, self.single_offset_face(original, f)?)
+            }
+        };
+        let (Some(wall), Some(a), Some(b)) = (inset(support)?, inset(a)?, inset(b)?) else {
+            return unresolved();
+        };
+        if !super::reach::ridge_misses_wall(kernel, wall, a, b, outward, original.tolerance())? {
+            return unresolved();
+        }
+        if outer {
+            return Err(uncertified());
+        }
+        let mut cuts = Vec::new();
+        for (e, n) in rim {
+            let (_, cut) = self.offset_side(original, e, n)?.ok_or_else(uncertified)?;
+            cuts.push(cut);
+        }
+        Ok(Some(cuts))
+    }
+
+    /// Remove the offset of each attachment loop and any faces that vanish with it.
+    fn remove_attachments(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        events: &[Extinction],
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
         if events.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(());
         }
         let mut result = self
             .take_offset_brep()
             .ok_or_else(|| missing("no offset body"))?;
-        let status = self.remove_branches_in(kernel, original, &mut result, &events, notifications);
+        let status = self.remove_branches_in(kernel, original, &mut result, events, notifications);
         self.set_offset_brep(result);
-        status?;
-        Ok(events.into_iter().flat_map(|e| e.faces).collect())
+        status
     }
 
     fn branch_is_empty(
@@ -508,9 +658,42 @@ impl OffsetExecutive {
                 .with_kernel_env(kernel, |kernel, env| {
                     face1::delete_inner_loop(kernel, result, env, support, attachment)
                 })?;
+            for &cut in &event.cuts {
+                squeeze_cut(kernel, result, cut, &mut stores)?;
+            }
         }
         self.forget_faces(&gone)?;
         let live = result.edgeuses().ids().collect();
         forget_seconds(&mut self.edgeuse_to_edgeuses, &BTreeSet::new(), Some(&live))
     }
+}
+
+/// The intersection with the curved wall has gone. Remove its trim on the
+/// plane too, keeping the preceding curve's endpoint at the shared vertex.
+/// For a split trim this leaves the same endpoint after the whole run goes.
+/// The ordinary loop gap pass then joins the two ends along the planes'
+/// common line. Left in, the trims cut zero-area loops back into the wall.
+fn squeeze_cut(
+    kernel: &mut Kernel,
+    result: &mut Brep,
+    cut: EdgeuseId,
+    stores: &mut NotificationStores<'_>,
+) -> Result<()> {
+    let e = eu::edge(result, cut)?.ok_or_else(|| missing("attachment without edge"))?;
+    let keep = if eu::orientation(result, cut)? == OrientType::Same {
+        edge::start_vertex(result, e)?
+    } else {
+        edge::end_vertex(result, e)?
+    }
+    .ok_or_else(|| missing("attachment without vertex"))?;
+    let prev =
+        eu::cw_edgeuse(result, cut)?.ok_or_else(|| missing("attachment without preceding edge"))?;
+    let end = crate::topology::edgeuse::p3::normalized_evaluate(
+        kernel, result, prev, 1.0, false, false, true,
+    )?
+    .point;
+    result.vertex_mut(keep)?.point = end;
+    NotifyState::from_kernel_stores(stores).with_kernel_env(kernel, |kernel, env| {
+        crate::topology::brep::p3::squeeze_edge(kernel, result, env, e, keep)
+    })
 }

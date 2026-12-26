@@ -16445,6 +16445,218 @@ fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
     c
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BarOpening {
+    Closed,
+    Top,
+    End,
+    X,
+    Z,
+    Both,
+}
+
+/// A bar crosses the edge x = z = 0 at right angles. At distance u from its axis
+/// towards the block, the block cuts out a length 2(u - d) where d is the distance
+/// to the edge. Integrating that length over the circular segment gives the overlap.
+/// The same calculation on the inset solids also covers a still-connected hollow.
+#[allow(clippy::disallowed_methods)] // closed-form volume and test placement
+fn check_bar_shell(
+    gap: f64,
+    r: f64,
+    t: f64,
+    bars: usize,
+    opening: BarOpening,
+    angle: f64,
+) -> Result<(), Error> {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::FRAC_1_SQRT_2 as C;
+    use BarOpening::{Both, Closed, End, Top, X, Z};
+
+    all_fixes();
+    let overlap = |r: f64, d: f64| {
+        let h = (r * r - d * d).max(0.0).sqrt();
+        4.0 * h * h * h / 3.0 - 2.0 * d * disc_segment(r, d)
+    };
+    // Use the application's extrusions and cylinder seam. The union splits
+    // one side of the attachment into two edges.
+    let p = [
+        [0.0; 3],
+        [40.0, 0.0, 0.0],
+        [40.0, 40.0, 0.0],
+        [0.0, 40.0, 0.0],
+    ];
+    let profile = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| Curve::Line {
+        start: p[a],
+        end: p[b],
+    });
+    let mut b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        40.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    for i in 0..bars {
+        let a = if i == 0 { -gap } else { 40.0 + gap };
+        let axis = [C, 0.0, -C];
+        let rim = Curve::Arc {
+            center: [a - 21.0, 20.0, a + 21.0],
+            axis,
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start: angle,
+            end: angle + 2.0 * PI,
+        };
+        let bar = extrude(&[rim], axis, 60.0, 0.0, DraftCorner::default(), true).unwrap();
+        b = crate::boolean::boolean(b, bar, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    }
+    let (b, o) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+
+    let x = || face(&b, &o, |bx| bx.min().x.abs().max(bx.max().x.abs()) < 0.01);
+    let z = || face(&b, &o, |bx| bx.min().z.abs().max(bx.max().z.abs()) < 0.01);
+    let open = match opening {
+        Closed => vec![],
+        X => vec![x()],
+        Z => vec![z()],
+        Both => vec![x(), z()],
+        Top => vec![face(&b, &o, |bx| bx.min().z > 39.9)],
+        End => vec![face(&b, &o, |bx| bx.max().x < -10.0)],
+    };
+    let d = 2.0 * gap * C;
+    let outside = 64000.0 + bars as f64 * (PI * r * r * 60.0 - overlap(r, d));
+    let side = 40.0 - 2.0 * t;
+    // Each open coordinate plane stays put, adding one wall to that
+    // dimension of the void and leaving the ridge nearer the bar.
+    let dx = if matches!(opening, X | Both) { 0.0 } else { t };
+    let dz = if matches!(opening, Z | Both) { 0.0 } else { t };
+    let height = if matches!(opening, Top) {
+        40.0 - t
+    } else {
+        40.0 - t - dz
+    };
+    let cube = (40.0 - t - dx) * side * height;
+    let inner = (r - t).max(0.0);
+    let inset_d = d + (dx + dz) * C;
+    let common = overlap(inner, inset_d);
+    let bar = PI
+        * inner
+        * inner
+        * if matches!(opening, End) {
+            60.0 - t
+        } else {
+            60.0 - 2.0 * t
+        };
+    let want = outside - cube - bars as f64 * (bar - common);
+    let what = format!("gap {gap}, r {r}, wall {t}, bars {bars}, {opening:?}, seam {angle}");
+    assert!(rel(volume(&b), outside) < 1e-9, "{what}");
+    shell(&b, &o, &open, -t)?;
+    let v = volume(&b);
+    assert!(rel(v, want) < 1e-9, "{what}: {v} vs {want}");
+    assert!(b.is_manifold_solid().unwrap(), "{what}");
+    assert!(
+        b.check(crate::CheckLevel::All).unwrap().is_valid(),
+        "{what}"
+    );
+    let record = b.to_record().unwrap().0;
+    let (read, _) = Body::from_record(&record, true).unwrap();
+    let report = read.check(crate::CheckLevel::All).unwrap();
+    assert!(rel(volume(&read), want) < 1e-9, "{what} after readback");
+    assert!(report.is_valid(), "{what}: {}", report.text);
+    let separate = if inner <= inset_d && inner > 0.0 {
+        bars
+    } else {
+        0
+    };
+    // Opening both planes cuts away the entire overlap. The bar then
+    // has its own exterior as well as its own inner shell.
+    let joined = !matches!(opening, Closed | Both);
+    assert_eq!(
+        record.shells.len(),
+        2 + separate - usize::from(joined),
+        "{what}"
+    );
+    Ok(())
+}
+
+#[test]
+fn shell_keeps_the_hollow_of_a_bar_across_an_edge() {
+    use BarOpening::{Closed, End, Top};
+    let check = |gap, r, t, bars, opening| {
+        check_bar_shell(gap, r, t, bars, opening, 0.6131).unwrap();
+    };
+    // At gap 4 the seam crosses the attachment. At 3 the hollows meet.
+    for gap in [4.0, 3.0, 7.0] {
+        check(gap, 10.0, 2.0, 1, Closed);
+    }
+    for wall in [2.0, 1.0, 1.5, 3.0, 4.0] {
+        check(6.0, 10.0, wall, 1, Closed);
+    }
+    check(6.0, 10.0, 2.0, 1, Top);
+    check(6.0, 10.0, 2.0, 1, End);
+    check(6.0, 10.0, 2.0, 2, Closed);
+    check(1.0, 1.5, 2.0, 1, Closed);
+}
+
+#[test]
+fn shell_bar_across_edge_near_grazing() {
+    use std::f64::consts::SQRT_2;
+    for gap in [6.0, 3.0] {
+        let critical = (10.0 - gap * SQRT_2) / (1.0 + SQRT_2);
+        // Immediately outside the contact band the joined and separate
+        // cavities must both build. Inside it a typed refusal is allowed.
+        for dt in [-1e-5, 1e-5] {
+            check_bar_shell(gap, 10.0, critical + dt, 1, BarOpening::Closed, 0.6131).unwrap();
+        }
+        for dt in [-1e-6, -1e-7, 0.0, 1e-7, 1e-6] {
+            let result = check_bar_shell(gap, 10.0, critical + dt, 1, BarOpening::Closed, 0.6131);
+            assert!(
+                matches!(result, Ok(()) | Err(Error::OffsetRefused { .. })),
+                "gap {gap}, dt {dt}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shell_bar_across_edge_open_on_either_or_both_planes() {
+    use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
+    for opening in [BarOpening::X, BarOpening::Z, BarOpening::Both] {
+        check_bar_shell(6.0, 10.0, 2.0, 1, opening, 0.6131).unwrap();
+        let speed = if matches!(opening, BarOpening::Both) {
+            0.0
+        } else {
+            FRAC_1_SQRT_2
+        };
+        let contact = (10.0 - 6.0 * SQRT_2) / (1.0 + speed);
+        let result = check_bar_shell(6.0, 10.0, contact, 1, opening, 0.6131);
+        assert!(
+            matches!(result, Err(Error::OffsetRefused { .. })),
+            "{opening:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn shell_bar_across_edge_beyond_half_a_turn() {
+    for angle in (0..8)
+        .map(|i| f64::from(i) * PI / 4.0)
+        .chain([0.79, 1.57, 2.36])
+    {
+        check_bar_shell(-0.5, 10.0, 5.0, 1, BarOpening::Closed, angle).unwrap();
+    }
+}
+
+#[test]
+fn shell_bar_across_edge_thinner_than_two_walls() {
+    for i in 0..12 {
+        check_bar_shell(1.0, 1.5, 2.0, 1, BarOpening::Closed, f64::from(i) * 0.5).unwrap();
+    }
+}
+
 /// A 20 x 40 x 20 block joined with a post of radius 4 from `z0` to `z1` whose axis is at
 /// (4 - `out`, `y`): it stands `out` proud of the side x = 0. The block is an extrusion and the
 /// body goes through its record, as in SolidCraft.

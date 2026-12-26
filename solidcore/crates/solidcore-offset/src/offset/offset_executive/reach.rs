@@ -1662,6 +1662,107 @@ fn past_extent(old: Tangent, new: Tangent, q: &Implicit, tolerance: f64) -> Opti
     }
 }
 
+/// At each end of a planar ridge interrupted by the rim, its oriented
+/// chord on the outside of A must run along nA × nB. A reflex ridge runs
+/// the other way. The two planes fix the direction along the whole edge.
+pub(super) fn convex_ridge(
+    body: &Brep,
+    rim: crate::topology::LoopId,
+    a: FaceId,
+    b: FaceId,
+    outward: [Vec3; 2],
+) -> Result<bool> {
+    let Some(outer) = crate::topology::face::p2::outer_faceuse(body, a)? else {
+        return Ok(false);
+    };
+    let [na, nb] = outward.map(Dv::constant);
+    let direction = na.cross(nb);
+    let mut ends = 0;
+    for v in loopuse::loop_vertices(body, rim)?.into_iter().flatten() {
+        for e in vertex_edges_between(body, v, a, b)? {
+            if !convex_on_plane(body, e, outer, direction)? {
+                return Ok(false);
+            }
+            ends += 1;
+        }
+    }
+    Ok(ends == 2)
+}
+
+fn convex_on_plane(
+    body: &Brep,
+    e: crate::topology::EdgeId,
+    outer: FaceuseId,
+    direction: Dv,
+) -> Result<bool> {
+    let (Some(s), Some(t)) = edge::start_end_vertices(body, e)? else {
+        return Ok(false);
+    };
+    let chord = Dv::constant(body.vertex(t)?.point).sub(Dv::constant(body.vertex(s)?.point));
+    let dot = direction.dot(chord).v;
+    for u in edge::edgeuses(body, e, None, None)? {
+        if eu::faceuse(body, u)? == Some(outer) {
+            return Ok(match eu::orientation(body, u)? {
+                OrientType::Same => dot.lo > 0.0,
+                OrientType::Opposite => dot.hi < 0.0,
+                OrientType::Unknown => false,
+            });
+        }
+    }
+    Ok(false)
+}
+
+/// The inset ridge must miss the wall on the exterior side of the wedge.
+/// A line missing the cylinder on the far side of its axis proves nothing
+/// about the two halfspaces. Check the common normal pointing to the axis
+/// lies strictly between the outward normals, so it separates both solids.
+pub(super) fn ridge_misses_wall(
+    k: &Kernel,
+    wall: &Surface,
+    a: &Surface,
+    b: &Surface,
+    outward: [Vec3; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(Exact::Quadric(q)), Some(Exact::Plane(a)), Some(Exact::Plane(b))) = (
+        exact_class(k, wall, tolerance)?,
+        exact_class(k, a, tolerance)?,
+        exact_class(k, b, tolerance)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(line) = planes_line(a.point, a, b, 0.0) else {
+        return Ok(false);
+    };
+    Ok(outside_wedge(line, &q, outward, tolerance))
+}
+
+fn outside_wedge(line: Trace, q: &Implicit, outward: [Vec3; 2], tolerance: f64) -> bool {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle: 0.0,
+    } = *q
+    else {
+        return false;
+    };
+    if line_with_quadric(Some(line), q, tolerance) != CornerMeeting::Nowhere {
+        return false;
+    }
+    let [a, b] = outward.map(Dv::constant);
+    let n = line.u.cross(Dv::constant(axis));
+    let side = n.dot(Dv::constant(origin).sub(line.x0));
+    // The axis projects beyond the whole disc, with tolerance. Check
+    // the signed side separately from the absence of a corner.
+    let clearance = Di::constant(radius) + Di::constant(tolerance);
+    let outside = side * side - clearance * clearance * n.dot(n);
+    let ridge = a.cross(b);
+    let alpha = n.cross(b).dot(ridge);
+    let beta = a.cross(n).dot(ridge);
+    outside.v.lo > 0.0 && (side * alpha).v.lo > 0.0 && (side * beta).v.lo > 0.0
+}
+
 /// Whether the offset plane and cylinder cannot meet in a ball that contains the
 /// entire original edge, its tolerance, the offset distance and the extension
 /// margin. The separation and the edge's reach from the ball centre are both
@@ -8775,6 +8876,73 @@ mod tests {
             assert!(bounds(&b, found.reach, 0.1), "{f:?}: {found:?}");
             assert!(bounds(&b, found.shift, 0.1), "{f:?}: {found:?}");
         }
+    }
+
+    /// The same two planes bound a convex block and the reflex edge of
+    /// a notch. Their outward normals are +X and +Z in both solids.
+    #[test]
+    fn a_bar_attachment_requires_a_convex_exterior_ridge() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::face::p2::outer_faceuse;
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Vec3::ZERO, 2.0, 4.0, 2.0).unwrap();
+        let blank = create_box(&mut k, Vec3::ZERO, 4.0, 4.0, 4.0).unwrap();
+        let cut = create_box(&mut k, Vec3::new(2.0, -1.0, 2.0), 3.0, 6.0, 3.0).unwrap();
+        let notch = boolean_difference(&mut k, blank, cut).unwrap();
+        for (body, convex) in [(&block, true), (&notch, false)] {
+            let on_ridge = |v| {
+                let p = body.vertex(v).unwrap().point;
+                (p.x - 2.0).abs() < 1e-9 && (p.z - 2.0).abs() < 1e-9
+            };
+            let edge = body
+                .edge_list()
+                .iter()
+                .copied()
+                .find(|&e| {
+                    let (s, t) = edge::start_end_vertices(body, e).unwrap();
+                    on_ridge(s.unwrap()) && on_ridge(t.unwrap())
+                })
+                .unwrap();
+            let faces = edge::faces(body, edge, None).unwrap();
+            let a = faces.into_iter().find(|&f| {
+                let s = body.face(f).unwrap().surface.as_ref().unwrap();
+                matches!(s.kind(), SurfaceKind::Plane(p) if p.position().z_axis().x.abs() > 0.99)
+            }).unwrap();
+            let outer = outer_faceuse(body, a).unwrap().unwrap();
+            let direction = Dv::constant(Vec3::X).cross(Dv::constant(Vec3::Z));
+            assert_eq!(
+                convex_on_plane(body, edge, outer, direction).unwrap(),
+                convex
+            );
+        }
+    }
+
+    #[test]
+    fn a_missed_ridge_only_separates_the_bar_on_the_exterior_side() {
+        let plane = |n| Tangent {
+            point: Vec3::ZERO,
+            normal: n,
+            raw: n,
+        };
+        let line = planes_line(Vec3::ZERO, plane(Vec3::X), plane(Vec3::Z), 0.0).unwrap();
+        let cylinder = |d| Implicit::Cone {
+            origin: Vec3::new(d, 0.0, d),
+            axis: (Vec3::X - Vec3::Z).unitize().unwrap(),
+            radius: 1.0,
+            tan_angle: 0.0,
+        };
+        let outward = [Vec3::X, Vec3::Z];
+        // Both axes miss the ridge by sqrt(2), but only the first is outside.
+        assert!(outside_wedge(line, &cylinder(1.0), outward, 1e-6));
+        assert!(!outside_wedge(line, &cylinder(-1.0), outward, 1e-6));
+        assert!(!outside_wedge(
+            line,
+            &cylinder(1.0),
+            [Vec3::X, -Vec3::Z],
+            1e-6
+        ));
     }
 
     /// The corner of the planes z = 0 and x = 0.2 with the unit sphere about the origin,
