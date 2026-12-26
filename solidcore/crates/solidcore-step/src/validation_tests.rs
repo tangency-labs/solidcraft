@@ -151,7 +151,7 @@ fn a_value_that_cannot_be_read_is_a_row_with_the_reason() {
         "#199=PROPERTY_DEFINITION_REPRESENTATION(#100,#101);\n",
         "#101=REPRESENTATION('',(),#5);\n#199=PROPERTY_DEFINITION_REPRESENTATION(#100,#101);\n",
     ] {
-        assert_eq!(read(&part(MM, &format!("{bare}{link}"))).unchecked, [empty.clone()], "{link}");
+        assert_eq!(read(&part(MM, &format!("{bare}{link}"))).unchecked, std::slice::from_ref(&empty), "{link}");
     }
     let missing = read(&part(MM, &property(13, &[999], "")));
     assert_eq!(missing.unchecked, [unchecked(part_12, Kind::Other(String::new()), Reason::Value, 1)]);
