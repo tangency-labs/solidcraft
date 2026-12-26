@@ -2500,6 +2500,7 @@ mod rings_ends_apart_saved;
 mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
+mod ball_seam_on_loose_edge;
 mod balls_off_their_seam_saved;
 mod barrel_join;
 mod bent_rod_saved;

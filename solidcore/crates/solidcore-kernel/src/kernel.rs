@@ -262,6 +262,20 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    loose_edges: LooseEdges,
+}
+
+/// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
+/// edge's own tolerance covers the seam's point (not upstream, tangency-labs/solidcraft#36678): an
+/// edge read from a file can lie 0.04 beside its face. The vertex goes to the seam, off the edge;
+/// a boolean may build only so, or only with the vertex on the edge. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+struct LooseEdges {
+    /// The vertex stays on the edge ([`ContactReadings::on_loose_edges`]).
+    kept: bool,
+    /// Whether some vertex was put on the seam that the edge's tolerance would have kept.
+    left: Arc<AtomicBool>,
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -525,6 +539,34 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.has(Note::SplitAtTolerance)
+    }
+}
+
+impl ContactReadings {
+    /// These readings with the vertex that splits an edge beside a seam of the other body left on
+    /// the edge where the edge's own tolerance covers the seam's point, not moved to the seam.
+    /// They note into the same record.
+    #[must_use]
+    pub fn on_loose_edges(&self) -> Self {
+        let mut readings = self.clone();
+        readings.loose_edges.kept = true;
+        readings
+    }
+
+    /// Whether such a vertex stays on its edge ([`Self::on_loose_edges`]); where it does not, that
+    /// is noted ([`Self::left_a_loose_edge`]).
+    pub(crate) fn keeps_on_loose_edge(&self) -> bool {
+        if !self.loose_edges.kept {
+            self.loose_edges.left.store(true, Ordering::Relaxed);
+        }
+        self.loose_edges.kept
+    }
+
+    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] leaves on its edge, so
+    /// an operation that failed with these may succeed with those.
+    #[must_use]
+    pub fn left_a_loose_edge(&self) -> bool {
+        self.loose_edges.left.load(Ordering::Relaxed)
     }
 }
 
