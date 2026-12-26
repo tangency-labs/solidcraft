@@ -346,6 +346,59 @@ pub fn read_around<D, E: std::fmt::Display>(
     }
 }
 
+impl NewerFile {
+    /// Whether anything of the top-level section `key` is kept: the section whole, or fields of it.
+    pub fn holds(&self, key: &str) -> bool {
+        fn says(kept: &Kept) -> bool {
+            match kept {
+                Kept::Field(v) => !only_defaults(v),
+                Kept::Fields(m) => m.values().any(says),
+                Kept::Items(l) => l.iter().any(|(_, k)| says(k)),
+            }
+        }
+        matches!(&self.kept, Some(Kept::Fields(m)) if m.get(key).is_some_and(says))
+            || self.sections.iter().any(|s| s.key == key)
+            || self.elements.iter().any(|(k, _)| k == key)
+    }
+
+    /// Forget the top-level section `key` for good: the next save doesn't write it back, nor the
+    /// parts of a container that only it named (`used`: whether the app uses a part of that name
+    /// elsewhere), and it is named no more.
+    pub fn forget(&mut self, key: &str, used: impl Fn(&str) -> bool) {
+        let mut gone = NewerFile::default();
+        if let Some(Kept::Fields(fields)) = &mut self.kept {
+            gone.kept = fields.remove(key);
+            if fields.is_empty() {
+                self.kept = None;
+            }
+        }
+        gone.sections = self.sections.extract_if(.., |s| s.key == key).collect();
+        gone.elements = self.elements.extract_if(.., |(k, _)| k == key).collect();
+        let strings = |file: &NewerFile| {
+            let mut found = HashSet::new();
+            file.strings(&mut |s| {
+                found.insert(s.to_owned());
+            });
+            found
+        };
+        let (named, elsewhere) = (strings(&gone), strings(self));
+        self.parts.retain(|(name, _)| !named.contains(name) || elsewhere.contains(name) || used(name));
+        self.not_understood.retain(|line| {
+            let at = line.strip_prefix("section `").or_else(|| line.strip_prefix("field `")).and_then(|rest| rest.strip_prefix(key));
+            !at.is_some_and(|rest| rest.starts_with(['`', '.', '[']))
+        });
+    }
+}
+
+/// Whether nothing in `v`, at any depth, is worth telling anyone about ([`looks_default`]).
+fn only_defaults(v: &Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter().all(only_defaults),
+        Value::Object(o) => o.values().all(only_defaults),
+        _ => looks_default(v),
+    }
+}
+
 /// A value a writer leaves out without losing anything: not worth telling anyone about.
 pub fn looks_default(v: &Value) -> bool {
     match v {

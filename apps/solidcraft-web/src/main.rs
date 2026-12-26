@@ -1398,22 +1398,8 @@ mod web {
                     Ok(b) => disk::save_copy(&self.files, &name, b),
                     Err(e) => self.app.set_status(e.to_string(), true),
                 },
-                "download_open" => {
-                    if self.app.session.forms_prototype.is_some() {
-                        self.app.set_status(solidcraft_ui_egui::tr!(self.app, "forms.prototype.finish_before_save").to_owned(), true);
-                        return;
-                    }
-                    let d = &self.app.session.doc;
-                    let result = self
-                        .app
-                        .session
-                        .design_container(solidcraft_engine::io::DesignCompression::Fast, false, false)
-                        .map_err(|e| e.to_string())
-                        .and_then(|bytes| files::download(&format!("{}.{}", d.name, solidcraft_engine::io::DESIGN_EXT), &bytes));
-                    if let Err(e) = result {
-                        self.app.set_status(e, true);
-                    }
-                }
+                // As File › Download design, which asks whether a design's saved notes go along.
+                "download_open" => solidcraft_ui_egui::toolbar::download_design(&mut self.app),
                 "delete" => {
                     files::delete(&self.files, &name);
                     self.app.home.recent.retain(|r| *r != path);

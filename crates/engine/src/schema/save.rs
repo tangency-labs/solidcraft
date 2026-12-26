@@ -185,6 +185,13 @@ pub struct SaveAsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "also_export_schema")]
     pub also_export: Option<Vec<String>>,
+    /// Keep the design's saved notes (`design_notes.list`), which hold the requests typed to the
+    /// Assistant. false: the new file is written without them, and once it is written they leave
+    /// the open design too, which is then that file, with its undo and redo steps and checkpoints;
+    /// the file it had before keeps those saved in it. A save that fails leaves them. Refused when
+    /// `path` is the design's own file. Default: true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_notes: Option<bool>,
 }
 
 /// What a signed save put in the file.
@@ -290,6 +297,11 @@ pub struct PackageParams {
     /// mesh for the bodies `as_mesh` names.
     #[serde(default)]
     pub keep_history: Option<bool>,
+    /// Keep the design's saved notes (`design_notes.list`): true (the default) sends them along;
+    /// false leaves them out and names them in `left_out`. A package without history never holds
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design_notes: Option<bool>,
     /// With `keep_history: false`: the bodies, by name, to package as meshes; the others stay
     /// exact B-rep. A name the design has no body for is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -325,8 +337,9 @@ pub struct PackageResult {
     /// With `keep_history: false`: the bodies packaged as meshes, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub meshes: Vec<String>,
-    /// With `keep_history: false`: what a package without history leaves out (joints, drawings
-    /// and the like), one sentence each.
+    /// What the package leaves out, one sentence each: the design's notes with `design_notes: false`,
+    /// and with `keep_history: false` what has no place without history (joints, drawings and the
+    /// like).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
     /// Anything else to know: joints the history now places, and the save's own warnings.

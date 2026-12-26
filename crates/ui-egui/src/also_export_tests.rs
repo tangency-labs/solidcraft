@@ -185,3 +185,26 @@ fn design_properties_sets_the_designs_choice() {
     h.step(&json!({"widget": "OK"})).unwrap();
     assert_eq!(h.app.session.doc.metadata.get("also_export"), None);
 }
+
+/// #33142: a copy saved without the design's saved notes, with Also save as files beside it, as the app
+/// closes: everything is written before it ends, and nothing beside the original holds the notes.
+#[test]
+fn a_copy_without_the_notes_and_the_files_beside_it_are_written_before_the_app_ends() {
+    const WORDS: &str = "zebra-quilt-4711";
+    let mut h = harness();
+    let note = solidcraft_engine::doc::design_notes::DesignNote { request: WORDS.into(), text: WORDS.into(), ..Default::default() };
+    h.app.session.doc_mut().design_notes.push(note);
+    let original = save_as(&mut h, "Part.json");
+    assert!(std::fs::read_to_string(&original).unwrap().contains(WORDS));
+    choose(&mut h, &["stl", "step"]);
+    let copy = h.dir.join("Sent.json");
+    assert!(crate::copy_notes::save_as(&mut h.app, json!({"path": copy.to_string_lossy()})) && !copy.exists(), "asked first");
+    crate::copy_notes::answer(&mut h.app, crate::copy_notes::Answer::LeaveOut);
+    crate::save_job::tick(&mut h.app, true);
+    for file in [copy.clone(), beside(&copy, "stl"), beside(&copy, "step")] {
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        assert!(!bytes.windows(WORDS.len()).any(|w| w == WORDS.as_bytes()), "{}", file.display());
+    }
+    assert!(!h.app.session.doc.has_saved_notes() && !h.app.session.is_dirty());
+    assert!(std::fs::read_to_string(&original).unwrap().contains(WORDS), "the original keeps them");
+}

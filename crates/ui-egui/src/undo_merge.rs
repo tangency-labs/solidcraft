@@ -95,7 +95,7 @@ pub(crate) fn merge_undo(undo: &mut Vec<Snapshot>, start_doc: &Arc<Document>, st
         None => Some(0),
         Some(top) => undo.iter().rposition(|step| step.id == top).map(|at| at + 1),
     }
-    .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| Arc::ptr_eq(&s.doc, start_doc))));
+    .or_else(|| below.rev().find(|&i| trimmed && undo.get(i).is_some_and(|s| s.holds(start_doc))));
     let Some(first) = first.filter(|&f| f < undo.len()) else {
         return 0;
     };
@@ -140,6 +140,44 @@ mod tests {
         assert_eq!(ids(&undo), ids(&steps[2..3]), "joined to the step before it");
         start.fold(&mut undo);
         assert_eq!(ids(&undo), ids(&steps[2..3]), "a gesture that made no step folds nothing");
+    }
+
+    /// #33142: a turn whose start a full history dropped is still merged whole when a save during it
+    /// renames the design and takes the saved notes out of every step, though the turn came back to the
+    /// content it started from again and again.
+    #[test]
+    fn a_turns_start_is_found_after_a_save_rewrote_the_history() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("solidcraft-turn-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for notes in [false, true] {
+            let mut s = solidcraft_engine::Session::default();
+            let set = |s: &mut solidcraft_engine::Session, value: usize| {
+                s.execute("parameters.change", &json!({"name": "a", "expression": value.to_string()})).unwrap()
+            };
+            s.execute("parameters.add", &json!({"name": "a", "expression": "0", "unit": ""})).unwrap();
+            s.doc_mut().design_notes.push(Default::default());
+            s.execute("file.save_as", &json!({"path": dir.join("Part.sc"), "cache": false})).unwrap();
+            for i in 1..=200 {
+                set(&mut s, 2 + i % 2);
+            }
+            let full = s.undo.len();
+            // The turn: it leaves its starting value and comes back to it, until none of the steps from
+            // before it is left.
+            let (start_doc, start) = (s.doc.clone(), UndoMark::of(&s.undo));
+            for i in 1..=full {
+                set(&mut s, 2 + i % 2);
+            }
+            assert_eq!(s.undo.len(), full, "a full history");
+            assert!(!s.undo.iter().any(|step| Some(step.id) == start.top));
+            let first = s.undo[0].id;
+            s.execute("file.save_as", &json!({"path": dir.join("Copy.sc"), "cache": false, "design_notes": notes})).unwrap();
+            assert!(!s.undo.iter().any(|step| Arc::ptr_eq(&step.doc, &start_doc)), "every step has a new design");
+            assert_eq!(merge_undo(&mut s.undo, &start_doc, &start, "Agent"), full, "notes kept: {notes}");
+            assert_eq!(ids(&s.undo), [first]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An open card whose starting step was undone folds the steps it makes after that.

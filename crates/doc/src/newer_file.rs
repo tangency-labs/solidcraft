@@ -240,7 +240,9 @@ fn salvage(
     let piece = |key: &str, value: &Value| {
         let mut stub = json!({"name": "", "params": [], "features": []});
         stub[key] = value.clone();
-        format::check_piece(stub, version, applied)
+        let read = format::check_piece(stub, version, applied);
+        // An error can quote what it stopped at, and the notes are the person's own words.
+        if key == crate::design_notes::SECTION { read.map_err(|_| DocError::Invalid("this version can't read it".into())) } else { read }
     };
     let Some(top) = raw.as_object_mut() else { return Err("expected a JSON object".into()) };
     // A feature it can't read keeps its place; a parameter it can't read stays out.

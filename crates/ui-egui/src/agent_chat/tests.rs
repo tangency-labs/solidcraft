@@ -1096,6 +1096,122 @@ fn each_turn_that_changes_the_design_records_one_design_note() {
     assert_eq!(app.session.doc.design_notes.entries.len(), 1);
 }
 
+/// #33142: with the notes on, the agent is asked for its reason with each message; what it writes
+/// (`design_notes.add`) and what the turn changed are one entry. With them off nothing is asked, and a
+/// note the user asked for is kept without the request and the changes.
+#[test]
+fn the_reason_an_agent_writes_joins_its_turns_design_note() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.agent_chat.agent = "Test agent".into();
+    let turn = |app: &mut SolveApp, words: &str, cad: Option<f64>, why: Option<&str>| {
+        send(app, &ctx, words.into());
+        let mut replies = Vec::new();
+        replies.extend(cad.map(|x| ask(&tx, "engine.execute", boxed(x))));
+        replies.extend(why.map(|text| ask(&tx, "engine.execute", json!({"command": "design_notes.add", "params": {"text": text}}))));
+        frame(app);
+        for r in replies {
+            let reply = r.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+        end_turn(app);
+    };
+    turn(&mut app, "note that it is oak", None, Some("Oak, to match the table."));
+    assert!(!text_of(&script.prompts()[0]).contains("design_notes.add"), "nothing is asked while the notes are off");
+    let entries = app.session.doc.design_notes.entries.clone();
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].text.as_str(), entries[0].agent.as_str()), ("Oak, to match the table.", "Test agent"));
+    assert!(entries[0].request.is_empty() && !entries[0].has_changes(), "only the switch records those: {entries:?}");
+
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    turn(&mut app, "a block for the rail", Some(0.0), Some("10 mm fits the rail's groove."));
+    assert!(text_of(&script.prompts()[1]).contains("design_notes.add"), "the agent is asked for its reason");
+    let entries = app.session.doc.design_notes.entries.clone();
+    assert_eq!(entries.len(), 2, "one entry for the turn: {entries:?}");
+    assert_eq!(entries[1].text, "10 mm fits the rail's groove.");
+    assert_eq!(entries[1].request, "a block for the rail", "the words asked, without the line to the agent");
+    assert_eq!(entries[1].added.len(), 1);
+    let n = app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Changes { .. })).unwrap();
+    undo_changes(&mut app, n);
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1, "undoing the turn takes the whole entry");
+
+    turn(&mut app, "another block", Some(30.0), None);
+    let last = app.session.doc.design_notes.entries.last().cloned().unwrap();
+    assert!(last.text.is_empty() && last.has_changes(), "an agent that writes no reason leaves the rest: {last:?}");
+
+    // A note of the user's that the agent deletes and brings back with Undo is not one it wrote.
+    // (Undoing a step from before its turn asks the user first.)
+    let mut old = app.session.doc.design_notes.clone();
+    let id = old.push(solidcraft_engine::doc::design_notes::DesignNote { at: 1, text: "by hand".into(), ..Default::default() });
+    app.session.doc_mut().design_notes = old;
+    let count = app.session.doc.design_notes.entries.len();
+    send(&mut app, &ctx, "is my note right?".into());
+    for step in [json!({"command": "design_notes.delete", "params": {"ids": [id]}}), json!({"command": "edit.undo", "params": {}})] {
+        let reply = ask(&tx, "engine.execute", step);
+        frame(&mut app);
+        let reply = reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let entries = &app.session.doc.design_notes.entries;
+    assert_eq!(entries.len(), count, "{entries:?}");
+    let back = entries.iter().find(|e| e.id == id).unwrap();
+    assert_eq!((back.text.as_str(), back.agent.as_str(), back.at), ("by hand", "", 1), "still the user's own");
+}
+
+/// #33142 (review): a note the user writes while the agent works stays the user's, with its author and
+/// request, when the agent deletes it and brings it back with Undo, and when the user had deleted
+/// it. An id is given out again: the agent's own note with the id of the user's deleted one is the
+/// agent's.
+#[test]
+fn a_note_the_user_writes_during_a_turn_stays_the_users() {
+    use solidcraft_engine::doc::design_notes::DesignNote;
+    let delete = |id: u64| json!({"command": "design_notes.delete", "params": {"ids": [id]}});
+    let undo = || json!({"command": "edit.undo", "params": {}});
+    for case in ["deleted by the agent", "as old as the turn", "deleted by the user", "its id given out again"] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.agent_chat.agent = "Test agent".into();
+        app.run("design_notes.record", json!({"on": true})).unwrap();
+        send(&mut app, &ctx, "look at my notes".into());
+        assert_eq!(script.prompts().len(), 1);
+        // The user's own, in the turn's first millisecond or a while into it.
+        let began = app.agent_chat.turn.as_ref().unwrap().began as u64;
+        let at = if case == "as old as the turn" { began } else { began + 5000 };
+        let mine = DesignNote { at, request: "asked by me".into(), text: "by hand".into(), ..DesignNote::default() };
+        let id = app.run("design_notes.add", json!({"text": "by hand"})).unwrap()["entry"]["id"].as_u64().unwrap();
+        app.session.doc_mut().design_notes.amend(id, |note| *note = mine.clone());
+        if case == "deleted by the user" {
+            app.run("design_notes.delete", json!({"ids": [id]})).unwrap();
+        }
+        let steps = match case {
+            "deleted by the user" => vec![undo()],
+            "its id given out again" => vec![delete(id), json!({"command": "design_notes.add", "params": {"text": "The agent's reason."}})],
+            _ => vec![delete(id), undo()],
+        };
+        for step in steps {
+            let reply = ask(&tx, "engine.execute", step);
+            frame(&mut app);
+            let reply = reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert_eq!(reply["ok"], true, "{case}: {reply}");
+        }
+        app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+        end_turn(&mut app);
+        let entries = &app.session.doc.design_notes.entries;
+        assert_eq!(entries.len(), 1, "{case}: {entries:?}");
+        if case == "its id given out again" {
+            assert_eq!((entries[0].id, entries[0].text.as_str()), (id, "The agent's reason."), "{case}");
+            assert_eq!((entries[0].agent.as_str(), entries[0].request.as_str()), ("Test agent", "look at my notes"), "{case}");
+        } else {
+            assert_eq!(entries[0], DesignNote { id, ..mine }, "{case}");
+        }
+    }
+}
+
 /// #33142 (review): the request a design note keeps is what the user typed, not the prompt: a long
 /// quote before the words is written out for the agent but left out of the request, for a message
 /// sent at once and for one queued until the agent is ready.
@@ -1226,6 +1342,7 @@ fn the_assistant_menu_deletes_the_saved_notes() {
     let (mut h, script) = shared_assistant_harness();
     let instance = InstanceId::new("assistant").unwrap();
     let action = ControlId::new("delete-notes").unwrap();
+    let show = ControlId::new("show-notes").unwrap();
     let find = |h: &crate::scenario::Harness, target: HostControlTarget| {
         let control = h.app.universal_panel_frame()?.controls.iter().find(|control| control.target == target)?.clone();
         let at = control.bounds.origin;
@@ -1240,6 +1357,10 @@ fn the_assistant_menu_deletes_the_saved_notes() {
         h.frames(3);
     };
 
+    // The notes open from the menu, with or without any; neither row is a header button.
+    let show_header = HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: instance.clone(), action: show.clone() });
+    h.frames(3);
+    assert!(find(&h, show_header).is_none(), "not a header button");
     // Recording alone is nothing to delete.
     h.app.run("design_notes.record", json!({"on": true})).unwrap();
     h.frames(3);
@@ -1247,6 +1368,7 @@ fn the_assistant_menu_deletes_the_saved_notes() {
     let close = HostControlTarget::Shared { instance: instance.clone(), action: crate::panel_runtime::HostSharedAction::Close };
     assert!(find(&h, close).is_some(), "the menu is open");
     assert!(find(&h, row.clone()).is_none(), "no row without notes");
+    assert!(find(&h, HostControlTarget::Content { instance: instance.clone(), action: show }).is_some(), "the notes can be opened");
     toggle_menu(&mut h);
 
     save_notes(&mut h.app, 3);
@@ -1269,7 +1391,7 @@ fn the_assistant_menu_deletes_the_saved_notes() {
     assert!(script.calls().is_empty(), "the agent hears nothing of it");
 }
 
-/// The Assistant's own window has the same row, in a menu that is there only while there are notes.
+/// The Assistant's own window has the same rows: Design Notes always, the other with notes.
 #[test]
 fn the_popped_out_assistant_deletes_the_saved_notes() {
     use solidcraft_ui_registry::{handle_at, rect_of};
@@ -1277,7 +1399,13 @@ fn the_popped_out_assistant_deletes_the_saved_notes() {
     h.call("ui.agent_chat", json!({"popped": true}));
     h.frames(4);
     let window = rect_of("agent_chat:window").expect("the popped-out Assistant");
-    assert!(handle_at("agent_chat:more").is_none(), "no menu without notes");
+    let more = handle_at("agent_chat:more").expect("the header's menu");
+    click_at(&mut h, more, egui::PointerButton::Primary);
+    h.frames(3);
+    assert!(handle_at("agent_chat:delete_notes").is_none(), "nothing to delete");
+    click_handle(&mut h, "agent_chat:show_notes");
+    assert!(h.app.design_notes_window.is_some());
+    h.app.design_notes_window = None;
     save_notes(&mut h.app, 1);
     h.frames(3);
     let more = handle_at("agent_chat:more").expect("the header's menu");
@@ -1287,7 +1415,6 @@ fn the_popped_out_assistant_deletes_the_saved_notes() {
     assert!(any_drawn_contains(&h, "Delete saved notes (1)"));
     click_handle(&mut h, "agent_chat:delete_notes");
     assert!(h.app.session.doc.design_notes.entries.is_empty());
-    assert!(handle_at("agent_chat:more").is_none());
 }
 
 /// #33142 (review): the notes deleted while the agent works stay deleted: the turn's own note is

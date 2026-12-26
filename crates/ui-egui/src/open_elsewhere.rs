@@ -202,7 +202,7 @@ pub(crate) fn check_open(app: &mut SolveApp, request: Request) -> Option<Request
 }
 
 /// The file name a prompt names.
-fn file_name(path: &str) -> String {
+pub(crate) fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
 }
 

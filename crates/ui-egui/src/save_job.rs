@@ -1881,6 +1881,273 @@ mod tests {
         assert!(!h.app.file_picker_busy(), "the save has ended");
     }
 
+    const REQUEST: &str = "zebra-quilt-4711";
+
+    /// A design with one saved note, saved at `name` in the harness's folder.
+    fn with_a_note(h: &mut crate::scenario::Harness, name: &str) -> std::path::PathBuf {
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let note = solidcraft_engine::doc::design_notes::DesignNote { request: REQUEST.into(), ..Default::default() };
+        h.app.session.doc_mut().design_notes.push(note);
+        let path = h.dir.join(name);
+        h.app.run("file.save_as", json!({"path": path})).unwrap();
+        path
+    }
+
+    fn notes(app: &crate::SolveApp) -> usize {
+        app.session.doc.design_notes.entries.len()
+    }
+
+    /// The notes in the design file at `path`.
+    fn notes_in(path: &std::path::Path) -> usize {
+        solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap().design_notes.entries.len()
+    }
+
+    /// Save a Copy with the dialog answering `path`, up to the question or the save it starts.
+    fn copy_to(h: &mut crate::scenario::Harness, path: &std::path::Path) {
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        crate::toolbar::save_copy(&mut h.app);
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+    }
+
+    /// #33142: a design with saved notes asks whether they go along when it is saved under a new name:
+    /// not at its first save, nor onto its own file, nor without notes.
+    #[test]
+    fn only_a_copy_of_a_design_with_notes_asks_whether_they_go_along() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let (first, second) = (h.dir.join("First.sc"), h.dir.join("Second.sc"));
+        save_as_to(&mut h, &first);
+        save_as_to(&mut h, &second);
+        assert_eq!(h.app.session.path.as_deref(), second.to_str(), "no notes, nothing asked");
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session.doc_mut().design_notes.push(Default::default());
+        let own = h.dir.join("Own.sc");
+        save_as_to(&mut h, &own);
+        assert_eq!(notes_in(&own), 1, "a first save asks nothing and keeps them");
+        save_as_to(&mut h, &own);
+        assert!(h.app.copy_notes.is_none(), "nor does a save onto its own file");
+        let copy = h.dir.join("Copy.sc");
+        copy_to(&mut h, &copy);
+        assert!(h.app.copy_notes.is_some() && h.app.saving.is_none() && h.app.file_picker_busy(), "a copy waits for the answer");
+        assert!(!copy.exists());
+        assert_eq!(crate::documents::control(&mut h.app, &json!({}))["saved_notes"], true);
+    }
+
+    /// #33142: Include writes them, Cancel writes nothing, and Leave out takes them out of the open
+    /// design, now the copy, for good; the original keeps them each time. Answered on the question's
+    /// own buttons.
+    #[test]
+    fn include_leave_out_and_cancel_answer_what_a_copy_does_with_the_notes() {
+        for (button, copied, open) in [("dialog:ok", Some(1), 1), ("dialog:apply", Some(0), 0), ("dialog:cancel", None, 1), ("Escape", None, 1)] {
+            let mut h = crate::scenario::Harness::new();
+            let original = with_a_note(&mut h, "Part.sc");
+            let copy = h.dir.join("Part copy.sc");
+            copy_to(&mut h, &copy);
+            h.frames(3);
+            assert!(h.app.copy_notes.is_some(), "{button}: it stays until it is answered");
+            let step = if button == "Escape" { json!({"key": "Escape"}) } else { json!({"click": {"handle": button}}) };
+            h.step(&step).unwrap();
+            h.frames(2);
+            h.settle();
+            assert!(h.app.copy_notes.is_none() && !h.app.file_picker_busy(), "{button}");
+            assert_eq!(copy.exists().then(|| notes_in(&copy)), copied, "{button}");
+            assert_eq!((notes(&h.app), notes_in(&original)), (open, 1), "{button}");
+            let own = if copied.is_some() { &copy } else { &original };
+            assert_eq!(h.app.session.path.as_deref(), own.to_str(), "{button}");
+            assert!(!h.app.session.is_dirty(), "{button}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            if open == 0 {
+                assert_eq!(notes(&h.app), 0, "Undo does not bring them back");
+            }
+        }
+    }
+
+    /// #33142: clean view shows only the model, but its Save As key works: the question shows there, and
+    /// its buttons and Escape answer it, Escape without leaving clean view.
+    #[test]
+    fn the_notes_question_is_answered_in_clean_view() {
+        for (step, copied) in [(json!({"click": {"handle": "dialog:apply"}}), Some(0)), (json!({"key": "Escape"}), None)] {
+            let mut h = crate::scenario::Harness::new();
+            with_a_note(&mut h, "Part.sc");
+            h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+            h.frames(2);
+            let copy = h.dir.join("Copy.sc");
+            let chosen = copy.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+            h.step(&json!({"key": "S", "cmd": true, "shift": true})).unwrap();
+            h.frames(4);
+            assert!(h.app.copy_notes.is_some() && crate::view_windows::is_clean(&h.app), "{step}: asked");
+            h.step(&step).unwrap();
+            h.frames(2);
+            h.settle();
+            assert!(h.app.copy_notes.is_none() && !h.app.file_picker_busy(), "{step}");
+            assert_eq!(copy.exists().then(|| notes_in(&copy)), copied, "{step}");
+            assert!(crate::view_windows::is_clean(&h.app), "{step}: the view stays as it was");
+        }
+    }
+
+    /// #33142: a copy that can't be written leaves the notes in the open design, on a worker and
+    /// through a browser's storage, where they leave only once the storage has the file.
+    #[test]
+    fn a_copy_without_the_notes_that_fails_leaves_them_in_the_design() {
+        use crate::copy_notes::{Answer, answer};
+        let mut h = crate::scenario::Harness::new();
+        let original = with_a_note(&mut h, "Part.sc");
+        let not_a_folder = h.dir.join("notes.txt");
+        std::fs::write(&not_a_folder, "a file").unwrap();
+        copy_to(&mut h, &not_a_folder.join("Copy.sc"));
+        answer(&mut h.app, Answer::LeaveOut);
+        super::tick(&mut h.app, true);
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        assert_eq!((notes(&h.app), h.app.session.path.as_deref()), (1, original.to_str()));
+
+        let hosted = h.dir.join("Host.sc");
+        let writes = browser_writes(&mut h.app);
+        for written in [false, true] {
+            copy_to(&mut h, &hosted);
+            answer(&mut h.app, Answer::LeaveOut);
+            let (_, bytes, done) = writes.borrow_mut().pop().unwrap();
+            assert!(solidcraft_engine::io::read_design(&bytes).unwrap().design_notes.entries.is_empty());
+            assert_eq!(notes(&h.app), 1, "still there while it is written");
+            done.send(if written { Ok(()) } else { Err("quota exceeded".into()) }).unwrap();
+            super::tick(&mut h.app, false);
+            assert_eq!(notes(&h.app), usize::from(!written), "written: {written}");
+        }
+        assert!(!h.app.session.is_dirty());
+        assert_eq!(notes_in(&original), 1);
+    }
+
+    /// #33142: Split into Part Files offers to save the design as the assembly file: a new name for
+    /// it, so its notes are asked about as Save As asks.
+    #[test]
+    fn splitting_into_part_files_asks_whether_the_notes_go_along_with_the_assembly() {
+        let mut h = crate::scenario::Harness::new();
+        let original = with_a_note(&mut h, "Machine.sc");
+        h.app.run("component.create", json!({"name": "Arm"})).unwrap();
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "operation": "new"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("file.save", json!({})).unwrap();
+        let assembly = h.dir.join("Machine.scasm");
+        let chosen = assembly.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        crate::linked_source::split_all(&mut h.app);
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert!(h.app.copy_notes.is_some() && !assembly.exists(), "{:?}", h.app.status);
+        crate::copy_notes::answer(&mut h.app, crate::copy_notes::Answer::LeaveOut);
+        super::tick(&mut h.app, true);
+        assert_eq!((notes_in(&assembly), notes(&h.app), notes_in(&original)), (0, 0, 1));
+        assert_eq!(h.app.session.path.as_deref(), assembly.to_str());
+    }
+
+    /// #33142: Duplicate copies the notes into a second design, so its first save asks as a copy's
+    /// does, and leaves the original's alone. Once it has its own file, its saves ask nothing.
+    #[test]
+    fn the_first_save_of_a_duplicate_asks_whether_the_notes_go_along() {
+        let mut h = crate::scenario::Harness::new();
+        let original = with_a_note(&mut h, "Part.sc");
+        crate::documents::duplicate(&mut h.app, 0);
+        assert!(h.app.session.path.is_none() && notes(&h.app) == 1);
+        let path = h.dir.join("Second.sc");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        crate::toolbar::save(&mut h.app);
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert!(h.app.copy_notes.is_some() && !path.exists());
+        h.frames(2);
+        crate::copy_notes::answer(&mut h.app, crate::copy_notes::Answer::LeaveOut);
+        super::tick(&mut h.app, true);
+        assert_eq!((notes_in(&path), notes(&h.app), notes_in(&original)), (0, 0, 1));
+        h.app.session.doc_mut().design_notes.push(Default::default());
+        crate::toolbar::save(&mut h.app);
+        assert!(h.app.copy_notes.is_none());
+        super::tick(&mut h.app, true);
+        assert_eq!(notes_in(&path), 1);
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(notes(&h.app), 1, "the original design keeps them");
+    }
+
+    /// #33142: while the question waits, commands from outside wait as for a file dialog, so the
+    /// design asked about stays; were another design in the window anyway, nothing of it is written to
+    /// the file chosen for the first one.
+    #[test]
+    fn the_notes_question_holds_its_design_and_is_dropped_with_it() {
+        let mut h = crate::scenario::Harness::new();
+        let original = with_a_note(&mut h, "Part.sc");
+        let copy = h.dir.join("Copy.sc");
+        copy_to(&mut h, &copy);
+        assert!(h.app.run("file.new", json!({})).is_err(), "refused as while a save is written");
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "file.new"}));
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(reply.try_recv().is_err(), "held until the answer");
+        assert_eq!((h.app.session.path.as_deref(), notes(&h.app)), (original.to_str(), 1));
+        crate::copy_notes::answer(&mut h.app, crate::copy_notes::Answer::Cancel);
+        h.frames(2);
+        assert_eq!(reply.try_recv().unwrap()["ok"], true, "and run then");
+
+        // A new design past the window's guards: every answer, and the next frame, drops the question.
+        for answered in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            with_a_note(&mut h, "Part.sc");
+            let copy = h.dir.join("Copy.sc");
+            copy_to(&mut h, &copy);
+            h.app.session.execute("file.new", &json!({})).unwrap();
+            if answered {
+                crate::copy_notes::answer(&mut h.app, crate::copy_notes::Answer::Include);
+            } else {
+                h.frames(1);
+            }
+            super::tick(&mut h.app, true);
+            assert!(h.app.copy_notes.is_none() && !copy.exists(), "answered: {answered}");
+            assert!(h.app.session.path.is_none(), "answered: {answered}");
+        }
+    }
+
+    /// #33142: the question on the way of a close that saves first: the tab closes once the copy is
+    /// written, and Cancel, or a save that fails, keeps it open with its changes.
+    #[test]
+    fn closing_with_a_save_waits_for_whether_the_notes_go_along() {
+        use crate::copy_notes::{Answer, answer};
+        for (given, name, closes) in [
+            (Answer::Include, "Copy.sc", true),
+            (Answer::LeaveOut, "Copy.sc", true),
+            (Answer::Cancel, "Copy.sc", false),
+            (Answer::LeaveOut, "none/Copy.sc", false),
+        ] {
+            let mut h = crate::scenario::Harness::new();
+            let original = with_a_note(&mut h, "Part.sc");
+            h.app.run("solid.sphere", json!({"diameter": 4, "operation": "new"})).unwrap();
+            // Its own file can't take the save, so Save asks for another.
+            h.app.session.read_only = true;
+            let copy = h.dir.join(name);
+            let chosen = copy.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+            crate::documents::close(&mut h.app, 0, false);
+            crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            assert!(h.app.copy_notes.is_some() && crate::documents::saving_to_close(&h.app), "{given:?}");
+            h.frames(2);
+            assert!(h.app.copy_notes.is_some() && h.app.session.is_dirty(), "{given:?}: the tab waits");
+            answer(&mut h.app, given);
+            super::tick(&mut h.app, true);
+            assert!(!crate::documents::saving_to_close(&h.app), "{given:?} {name}");
+            assert_eq!(h.app.session.path.is_none(), closes, "{given:?} {name}");
+            assert_eq!(copy.exists(), closes, "{given:?} {name}");
+            if closes {
+                assert_eq!(notes_in(&copy), usize::from(given == Answer::Include));
+            } else {
+                assert!(h.app.session.is_dirty() && notes(&h.app) == 1, "{given:?} {name}: nothing is lost");
+            }
+            assert_eq!(notes_in(&original), 1);
+        }
+    }
+
     /// #36253: a Save As its folder can't take names a folder to try, writes nothing there itself
     /// and leaves the design unsaved. The chosen "folder" is a file, which no system saves into.
     #[test]

@@ -1014,7 +1014,7 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
         if !k.app.on && k.slicer == EASYPRINT {
             crate::easyprint_ui::request(app, params);
         } else if k.app.on {
-            send_to_app(app, params);
+            crate::copy_notes::send_to_app(app, params);
         } else {
             send_to_slicer(app, params);
         }
@@ -1297,7 +1297,7 @@ fn remove_app(app: &mut SolveApp, k: &mut SaveMesh, id: &str) {
 
 /// Run `file.send_to_app` and report what happened. The program is not waited for here, so the
 /// window keeps drawing: an exit that comes within a few seconds is read by [`tick_app_exit`].
-fn send_to_app(app: &mut SolveApp, params: Value) {
+pub(crate) fn send_to_app(app: &mut SolveApp, params: Value) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let Ok(result) = app.run("file.send_to_app", params) else { return };
     report_app(app, &result);
@@ -2814,6 +2814,47 @@ mod tests {
         let sent = (0..200).find_map(|_| app.run("file.send_to_app", params.clone()).ok()).expect("the added app is started");
         assert_eq!((sent["app"].as_str(), sent["exit_code"].as_i64()), (Some("Viewer"), Some(0)), "{sent}");
         assert_eq!(sent["command"].as_array().and_then(|c| c.last()), Some(&sent["path"]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #33142: the design file sent to an app asks whether its saved notes go along; the open design
+    /// keeps them. Bodies sent as a mesh or STEP hold none, so nothing is asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_design_sent_to_an_app_asks_whether_the_saved_notes_go_along() {
+        use crate::copy_notes::{Answer, answer};
+        let (dir, program) = script("notes");
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Part"})).unwrap();
+        app.session.doc_mut().design_notes.push(Default::default());
+        app.preferences.app_targets = vec![solidcraft_engine::apps::AppTarget {
+            id: "viewer".into(),
+            name: "Viewer".into(),
+            program,
+            formats: vec!["step".into(), "sc".into()],
+            default_format: "step".into(),
+            ..Default::default()
+        }];
+        for (given, kept) in [(Answer::Include, Some(1)), (Answer::LeaveOut, Some(0)), (Answer::Cancel, None)] {
+            let sent = dir.join(format!("{given:?}"));
+            let designs = || {
+                std::fs::read_dir(&sent).into_iter().flatten().filter_map(|e| Some(e.ok()?.path())).find(|p| p.extension().is_some_and(|x| x == "sc"))
+            };
+            // The list of apps is process-wide and every command sets it: another test may reset it first.
+            for _ in 0..if kept.is_some() { 200 } else { 1 } {
+                crate::copy_notes::send_to_app(&mut app, json!({"target": "viewer", "format": "sc", "copy_to": sent, "copy_overwrite": true}));
+                assert!(app.copy_notes.is_some() && designs().is_none(), "{given:?}: asked first");
+                answer(&mut app, given);
+                if designs().is_some() {
+                    break;
+                }
+            }
+            let notes = designs().map(|p| solidcraft_engine::io::read_design(&std::fs::read(p).unwrap()).unwrap().design_notes.entries.len());
+            assert_eq!(notes, kept, "{given:?}: {:?}", app.status);
+            assert_eq!(app.session.doc.design_notes.entries.len(), 1, "{given:?}");
+        }
+        crate::copy_notes::send_to_app(&mut app, json!({"target": "viewer", "format": "step", "bodies": ["Part"]}));
+        assert!(app.copy_notes.is_none(), "a STEP file holds no notes");
         let _ = std::fs::remove_dir_all(dir);
     }
 

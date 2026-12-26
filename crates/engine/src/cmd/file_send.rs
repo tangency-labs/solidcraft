@@ -81,6 +81,8 @@ pub(super) struct Send<'a> {
     pub wait: Wait,
     /// An app only: send a copy of the design file (`sc`) instead of a mesh; `format` is then not read.
     pub design: bool,
+    /// With `design`: the copy keeps the design's saved notes.
+    pub design_notes: bool,
     /// An app only: how long to wait, in milliseconds, for the program to end and report its exit code.
     pub wait_ms: u64,
 }
@@ -175,7 +177,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
             None => slicer_files::dir().ok_or_else(|| bad(r.cmd, "no per-user folder on this system"))?,
         };
         let at = dir.join("design.sc");
-        let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
+        let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy(), r.design_notes)?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
     export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate)
@@ -429,6 +431,7 @@ mod tests {
             separate: false,
             wait: Wait::No,
             design: true,
+            design_notes: true,
             wait_ms: 0,
         }
     }

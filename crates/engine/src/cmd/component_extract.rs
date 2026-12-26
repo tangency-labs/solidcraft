@@ -1005,6 +1005,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.name = stem.to_string();
     part.marker = None;
     // What was asked of the Assistant about this design is not the part file's (#33142).
+    part.clear_saved_notes();
     part.design_notes = Default::default();
     take_part_properties(source, comp, &mut part.metadata);
     part.features.retain(|f| sc.inside.contains(&f.id) || sc.carried.contains(&f.id));

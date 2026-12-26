@@ -2155,7 +2155,7 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     // As Undo does: the session evaluates the design it is given.
     // Undo of Cancel reopens this edit, so retain its return position for a later Finish.
     s.sketch_entry = entry.restore_marker.map(|_| entry.clone());
-    s.doc = entry.doc;
+    super::design_notes::restore_design(s, entry.doc);
     let marker = marker.filter(|m| *m < s.doc.features.len());
     if s.doc.marker != marker {
         s.doc_mut().marker = marker;
@@ -2325,6 +2325,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
             part: None,
+            held: Vec::new(),
             numbers: Vec::new(),
             section,
             active_switch: None,

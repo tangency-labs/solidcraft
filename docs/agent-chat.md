@@ -602,14 +602,39 @@ load servers you configured for them:
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
 - **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
-  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
-  features and parameters the agent changed. The notes are saved in the design file, so whoever
-  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
-  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
-  has some, with their number), and save the design. It undoes as one step. The version before a
-  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
-  component saved to its own part file, and a package without history, take no notes along; a
-  package with history takes the design's own.
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and
+  the features and parameters the agent changed. The agent is also asked for its reason: one or
+  two sentences on what it decided and why, which it writes into the same note. The notes are
+  saved in the design file, so whoever gets the file gets them too. Unticking stops the
+  automatic notes and keeps the old ones; a note you ask the agent for is still written. To take
+  them out, open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while
+  the design has some, with their number), and save the design. It undoes as one step. The
+  version before a save stays beside the design as its `.bak` file, which holds the notes until
+  you save again. Agents and scripts can also write, change and delete single notes:
+  `design_notes.add`, `design_notes.update`, `design_notes.delete`. A text over 4000 characters or
+  a request over 500 given to them is refused, not shortened.
+- **Notes in copies:** a component saved to its own part file, and a package without history, take
+  no notes along; a package with history takes the design's own, unless you untick **Include saved
+  notes** in the Package window (`file.package` with `design_notes: false`). **Save As** and
+  **Save a Copy** of a saved design with notes, and the first save of a duplicate of one, ask first: **Include**,
+  **Leave out** or **Cancel**. The copy becomes the open design, so **Leave out** takes the notes
+  out of it too, once the copy is written, and Undo does not bring them back. The file you copied
+  from keeps the notes saved in it; notes added since its last save are then in neither file. If the
+  copy replaces a file that was there, that file stays beside it as `.bak`, with any notes it had. A
+  save that fails or is cancelled changes nothing. Save notes stays on or off as it was. **Download
+  design** in the browser, **Export › JSON** and **Send to App** with the design file ask too; there,
+  as with a package, the open design keeps its notes. A script gives `design_notes: false` to
+  `file.save_as`, `file.export` (JSON) or `file.send_to_app`. A design attached to a bug report never
+  holds them. Copying or downloading a stored file in the browser copies it as it is, notes included.
+- **Design Notes:** the window that lists the notes, newest first. Open it from the menu (⋯) in the
+  panel's header. Each note shows when it was made and by whom, the request, the reason, and what
+  changed; a click on a feature's name selects the feature and brings it into view. **Show Notes**
+  in a feature's menu lists only the notes that name it. **Add Note** writes one about the features
+  selected in the History, or about that feature while **Show Notes** lists its notes, and each
+  note can be edited or deleted. Each is one undo step. A note you are writing waits when you
+  close the window or go to another design, until you keep or cancel it or close the design. If
+  the note you are editing is changed or deleted meanwhile, your text can be kept as a new note.
+  Cancelling a sketch, or the Assemble or Annotate mode, keeps the notes written in it.
 
 ## Custom instructions
 

@@ -1132,6 +1132,9 @@ pub struct Snapshot {
     /// The part of the design the step changed: a drawing (by id), or the model and the list of
     /// drawings (`None`). Undo and redo go through one part's steps (`edit.undo`).
     pub part: Option<u64>,
+    /// The designs this step held before a save renamed it or left its saved notes out, while
+    /// anything still holds them ([`Snapshot::holds`]).
+    pub(crate) held: Vec<std::sync::Weak<Document>>,
     /// A drawing's step: the bill of materials views whose saved item numbers it changed
     /// ([`solidcraft_doc::bom::renumbered_views`]). Item numbers are the design's, not the
     /// drawing's, so undo and redo put these views back with the drawing (#3874).
@@ -1149,6 +1152,20 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Whether this step's design is `doc`, the very same, or was before a save gave every step a
+    /// new one (a new name, the saved notes left out): what was done from `doc` on starts here.
+    pub fn holds(&self, doc: &Arc<Document>) -> bool {
+        Arc::ptr_eq(&self.doc, doc) || self.held.iter().any(|held| std::ptr::eq(held.as_ptr(), Arc::as_ptr(doc)))
+    }
+
+    /// A save put another design in place of `held`. One nothing else holds is not looked for again.
+    pub(crate) fn rewritten_from(&mut self, held: std::sync::Weak<Document>) {
+        self.held.retain(|old| old.strong_count() > 0);
+        if held.strong_count() > 0 && !std::ptr::eq(held.as_ptr(), Arc::as_ptr(&self.doc)) {
+            self.held.push(held);
+        }
+    }
+
     /// The session as it is now, as a step of the model, under `label`: the one place a step is
     /// taken.
     pub fn of(s: &Session, label: &str) -> Snapshot {
@@ -1170,6 +1187,7 @@ impl Snapshot {
             last_capture_state: s.last_capture_state.clone(),
             visibility: s.visibility.clone(),
             part: None,
+            held: Vec::new(),
             numbers: Vec::new(),
             section: None,
             active_switch: None,
@@ -1197,6 +1215,7 @@ impl Snapshot {
             last_capture_state: None,
             visibility: Default::default(),
             part: None,
+            held: Vec::new(),
             numbers: Vec::new(),
             section: None,
             active_switch: None,
@@ -1225,6 +1244,7 @@ impl Snapshot {
             last_capture_state: self.last_capture_state.clone(),
             visibility: self.visibility.clone(),
             part: self.part,
+            held: self.held.clone(),
             numbers: self.numbers.clone(),
             section: self.section.clone(),
             active_switch: self.active_switch.clone(),
@@ -2034,6 +2054,13 @@ pub struct Session {
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
     pub(crate) is_copy: bool,
+    /// The save under way leaves the design's saved notes out of the file (`file.save_as` with
+    /// `design_notes: false`); kept on a copy that saved so, for [`Session::adopt_save`] (#33142).
+    pub(crate) leaves_out_notes: bool,
+    /// The design this one was duplicated from (Duplicate), by its file's name or its own: its first
+    /// save writes a second file with what that design holds, its saved notes too (#33142). The
+    /// window's to set and read; not saved.
+    pub duplicate_of: Option<String>,
     /// When a copy was made: every undo step with a larger id was taken since. A copy of an
     /// untouched copy keeps it. The design's own session doesn't use it.
     copied_at: StepId,
@@ -3122,6 +3149,8 @@ impl Session {
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
+            leaves_out_notes: false,
+            duplicate_of: None,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),
             stamp_as: None,
@@ -7406,6 +7435,8 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            leaves_out_notes: false,
+            duplicate_of: None,
             copied_at: if self.is_copy && self.undo.is_empty() && self.redo.is_empty() { self.copied_at } else { StepId::next() },
             parameter_edits: self.parameter_edits.clone(),
             stamp_as: None,
@@ -7705,6 +7736,8 @@ impl Session {
             stop: self.stop.clone(),
             weld_beads: Default::default(),
             is_copy: true,
+            leaves_out_notes: false,
+            duplicate_of: None,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),
             stamp_as: None,

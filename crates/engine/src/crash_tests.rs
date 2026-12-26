@@ -265,6 +265,14 @@ fn child() {
             s.execute("drawing.create", &json!({"name": "Broken"})).unwrap();
             let mut doc = (*s.doc).clone();
             std::sync::Arc::make_mut(&mut doc.drawings[0]).language = "?".into();
+            doc.design_notes.push(solidcraft_doc::design_notes::DesignNote { request: "private".into(), ..Default::default() });
+            // And notes of a newer build's, kept because this build can't read them.
+            let newer = json!({
+                "format": solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1), "name": "Newer", "params": [], "features": [],
+                "design_notes": {"entries": [{"id": "later", "request": "private"}]},
+            });
+            doc.newer_file = Document::from_json(&newer.to_string()).unwrap().newer_file;
+            assert!(doc.newer_file.is_some());
             s.doc = std::sync::Arc::new(doc);
             assert!(s.execute("diagnostics.crash_test", &json!({"mode": "panic"})).is_err());
         }
@@ -510,6 +518,8 @@ fn a_crash_reports_design_leaves_out_a_drawing_that_breaks_a_rule() {
     let design = solidcraft_io::read_design(&fs::read(v["design_path"].as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(design.features.len(), 1);
     assert!(design.drawings.is_empty());
+    assert!(!design.has_saved_notes(), "nor does it hold the design's saved notes (#33142)");
+    assert!(!solidcraft_io::design_text(&fs::read(v["design_path"].as_str().unwrap()).unwrap()).contains("private"));
     let notes = v["notes"].to_string();
     assert!(notes.contains(r#"drawing \"Broken\" ("#) && notes.contains(") left out: the language is not"), "{notes}");
     let _ = fs::remove_dir_all(&d);

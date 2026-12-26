@@ -671,7 +671,7 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let field = |o: Option<&serde_json::Value>, k: &str| o.and_then(|o| o.get(k)).and_then(serde_json::Value::as_str).unwrap_or("?").to_string();
     let system = report.get("system");
     let mut body = format!(
-        "## What happened\n{what}{}.{detection}\n\nMessage: {}\nLocation: {}\nThread: {}\nRecorded {} time(s), first recorded {}\n\n## Backtrace\n{}\n## Command\n{}\n## Recent commands\n{}\n\n## Reproduction\nCrash report `{}` on the reporter's computer holds {}. Replay it with `solidcraft-cli crashes replay {}`.\nOnly attach the design if it can be shared publicly.\n\n## Environment\n{}\n",
+        "## What happened\n{what}{}.{detection}\n\nMessage: {}\nLocation: {}\nThread: {}\nRecorded {} time(s), first recorded {}\n\n## Backtrace\n{}\n## Command\n{}\n## Recent commands\n{}\n\n## Reproduction\nCrash report `{}` on the reporter's computer holds {}. Replay it with `solidcraft-cli crashes replay {}`.\nOnly attach the design if it can be shared publicly.{}\n\n## Environment\n{}\n",
         command.map(|c| format!(" while running `{c}`")).unwrap_or_default(),
         if shared.message.is_empty() { "(see the local crash report)".to_string() } else { limited(&shared.message, 2000) },
         shared.location,
@@ -688,6 +688,12 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
             _ => "no replay (see its notes)",
         },
         s("id"),
+        // A session that ended leaves a copy of its design's file, as it was.
+        if kind == Some("unclean_exit") && report.get("design_path").is_some() {
+            " It can hold the Assistant's saved notes, which repeat what was asked: delete them first (Delete saved notes in the Assistant's menu)."
+        } else {
+            ""
+        },
         block(&format!(
             "SolidCraft {} ({}, built {})\nOS: {} {}\n{}",
             field(app, "version"),
@@ -2100,6 +2106,99 @@ mod tests {
         assert!(h.widget("Report text copied. Paste it into GitHub and submit your report there.").is_some());
     }
 
+    const NOTE_WORDS: &str = "zebra-quilt-4711";
+
+    fn private_note() -> solidcraft_engine::doc::design_notes::DesignNote {
+        solidcraft_engine::doc::design_notes::DesignNote { request: NOTE_WORDS.into(), text: NOTE_WORDS.into(), ..Default::default() }
+    }
+
+    /// #33142: whatever design a report attaches, the open one, one left for recovery or a crashed
+    /// session's file, none of its saved notes go with it, and the open design keeps its own. A crashed
+    /// session's file that can't be read is attached only when its text shows it has none.
+    #[test]
+    fn no_attached_design_holds_the_saved_notes() {
+        let words = |bytes: &[u8]| solidcraft_engine::io::design_text(bytes).contains(NOTE_WORDS);
+        let ctx = crate::fonts::test_context();
+        let dir = temp_dir("report-notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut noted = solidcraft_engine_app::session();
+        noted.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        noted.doc_mut().design_notes.push(private_note());
+        let container = solidcraft_engine::io::write_design_container(&noted.doc).unwrap();
+        let text = String::from_utf8(solidcraft_engine::io::write_design(&noted.doc).unwrap()).unwrap();
+        assert!(words(&container) && words(text.as_bytes()), "the search finds them where they are");
+
+        // The open design, and one left for recovery while an empty one is open.
+        let (mut app, _, _, _) = ticket_app(true, None);
+        app.session.doc = noted.doc.clone();
+        let draft = draft_for(&app, None, None);
+        let (_, bytes) = ticket::new_ticket(&mut app, &draft, None).evidence.design.unwrap();
+        assert!(!words(&bytes) && solidcraft_engine::io::read_design(&bytes).unwrap().features.len() == 1);
+        assert_eq!(app.session.doc.design_notes.entries.len(), 1);
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let recovery = dir.join("recovery");
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::from_secs(1)).unwrap();
+        assert!(saver.save(&noted).unwrap());
+        drop(saver);
+        crate::recovery_ui::start(&mut app, &recovery, std::time::Duration::from_secs(600));
+        let draft = draft_for(&app, None, None);
+        let t = ticket::new_ticket(&mut app, &draft, None);
+        assert_eq!(t.evidence.design_from, Some("report.design_from_recovery"));
+        let (_, bytes) = t.evidence.design.unwrap();
+        assert!(!words(&bytes) && solidcraft_engine::io::read_design(&bytes).unwrap().features.len() == 1);
+        drop(app.autosave.take());
+
+        // A crashed session's file: rewritten without them; damaged, withheld when it has some or when
+        // nothing of it can be read, and attached as it is when it has none.
+        let mut plain = noted.doc.as_ref().clone();
+        plain.design_notes.clear();
+        let plain = String::from_utf8(solidcraft_engine::io::write_design(&plain).unwrap()).unwrap();
+        let damaged = |text: &str| text.replacen("\"features\": [", "\"features\": [7,", 1).into_bytes();
+        assert!(solidcraft_engine::io::read_design(&damaged(&plain)).is_err(), "it does not open");
+        // A design container holding only the design's own part, as `document` has it.
+        let damaged_container = |document: &[u8]| {
+            use std::io::Write as _;
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, part) in [("container.json", &br#"{"format":"solidcraft-container/1"}"#[..]), ("document.json", document)] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(part).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let mut newer: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        newer["format"] = json!(solidcraft_engine::doc::format::format_string(solidcraft_engine::doc::format::FORMAT + 1));
+        newer["design_notes"] = json!({"entries": [{"id": "later", "request": NOTE_WORDS}]});
+        let newer = newer.to_string();
+        let twice = format!(r#"{{"features":[7],"extra":{{"design_notes":{{"entries":[{{"request":"{NOTE_WORDS}"}}]}}}},"extra":{{}}}}"#);
+        let kept = solidcraft_engine::io::read_design(newer.as_bytes()).unwrap();
+        assert!(kept.design_notes.entries.is_empty() && kept.to_json().contains(NOTE_WORDS), "kept unread, for the next save");
+        for (what, file, sent) in [
+            ("container", container, true),
+            ("json", text.clone().into_bytes(), true),
+            ("damaged, with notes", damaged(&text), false),
+            // The same key to every JSON reader, but not to a search of the text.
+            ("damaged, with notes under an escaped key", damaged(&text.replace("\"design_notes\"", "\"design\\u005fnotes\"")), false),
+            ("damaged, with notes a later property of the same name replaces", twice.into_bytes(), false),
+            ("damaged container, with notes", damaged_container(&damaged(&text)), false),
+            ("damaged, without", damaged(&plain), true),
+            ("damaged container, without", damaged_container(&damaged(&plain)), true),
+            ("of a newer version, its notes not readable here", newer.into_bytes(), true),
+            ("not a design", b"not a design".to_vec(), false),
+        ] {
+            let design = dir.join("design.sc");
+            std::fs::write(&design, &file).unwrap();
+            let report = json!({"id": "c1", "kind": "unclean_exit", "message": "ended", "design_path": design.to_string_lossy()});
+            begin_crash(&mut app, &ctx, &report);
+            let draft = app.issue_report.draft.take().unwrap();
+            assert!(draft.body.contains("saved notes"), "a design attached by hand: the draft says so");
+            let evidence = ticket::new_ticket(&mut app, &draft, None).evidence;
+            assert_eq!(evidence.design.is_some(), sent, "{what}");
+            assert!(evidence.design.is_none_or(|(_, bytes)| !words(&bytes)), "{what}");
+            assert_eq!(evidence.design_from, Some(if sent { "report.design_from_crash" } else { "report.design_unreadable" }), "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #6878: Save design… writes the whole design as one `.json` file for the report, a copy:
     /// the open design keeps its own file and nothing goes on the undo stack.
     #[test]
@@ -2109,6 +2208,7 @@ mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":10,"width":20,"height":30,"body_name":"Stock"})).unwrap();
         h.app.session.doc_mut().name = "Bracket: v2".into();
+        h.app.session.doc_mut().design_notes.push(private_note());
         let path = h.dir.join("bracket-report.json");
         let chosen = path.to_string_lossy().into_owned();
         h.app.services.pick_save = Some(Box::new(move |name, extensions| {
@@ -2123,6 +2223,8 @@ mod tests {
         click_commands(&mut h, "Save design…");
         assert!(h.widget("Design saved. Drag the .json file into the GitHub draft to attach it.").is_some());
         assert_eq!((h.app.session.path.clone(), h.app.session.undo.len()), before, "a copy: the design keeps its file");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(NOTE_WORDS), "the saved notes stay out of it");
+        assert_eq!(h.app.session.doc.design_notes.entries.len(), 1, "and in the open design");
         let mut reopened = solidcraft_engine_app::session();
         reopened.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert!(reopened.model.state().body("Stock").is_some(), "the saved design holds the body");

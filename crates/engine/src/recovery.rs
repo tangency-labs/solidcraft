@@ -101,12 +101,15 @@ pub struct Entry {
 
 /// How the design may be saved over its file, kept beside the entry in `<id>.json`: the file as
 /// the app last read or wrote it, and whether it opened it read-only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saving {
     #[serde(default)]
     pub(crate) disk: Option<FileStamp>,
     #[serde(default)]
     pub(crate) read_only: bool,
+    /// [`Session::duplicate_of`], so the first save of a recovered duplicate asks as it would have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) duplicate_of: Option<String>,
 }
 
 /// `<id>.json` as written.
@@ -609,7 +612,7 @@ impl SavedSource {
 
 impl Saving {
     fn of(s: &Session) -> Saving {
-        Saving { disk: s.disk, read_only: s.read_only }
+        Saving { disk: s.disk, read_only: s.read_only, duplicate_of: s.duplicate_of.clone() }
     }
 }
 
@@ -1490,6 +1493,26 @@ mod tests {
         let found = orphans(&d);
         assert_eq!(found.len(), 1, "the crashed app's entry is offered");
         assert_ne!(found[0].id, b.id);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #33142: a duplicate recovered after a crash is still one, so its first save asks whether the
+    /// saved notes go along; the design it was made from is named, and other designs name none.
+    #[test]
+    fn a_recovered_duplicate_is_still_one() {
+        let d = dir("duplicate");
+        for of in [Some("Part.sc".to_owned()), None] {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            s.duplicate_of.clone_from(&of);
+            let mut a = Autosaver::new(&d, Duration::from_secs(3600)).unwrap();
+            assert!(a.save(&s).unwrap());
+            let id = a.id.clone();
+            drop(a);
+            let mut back = Session::default();
+            back.execute("doc.recover", &json!({"id": id, "dir": d.to_string_lossy(), "discard": true})).unwrap();
+            assert_eq!(back.duplicate_of, of);
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

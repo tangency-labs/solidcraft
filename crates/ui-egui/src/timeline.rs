@@ -944,6 +944,10 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.extend(transfer_items(&feature.kind, id));
         v.extend(kept_items(&app.session, id));
     }
+    // The design notes that name it, when there are any (#33142).
+    if !rule.many && crate::design_notes_window::notes_about(doc, id) > 0 {
+        v.push(Item::action("ui.showNotes", tr!("ui.design_notes_show"), "drawing_note").with(json!({ "feature": id })));
+    }
     v.extend([
         Item::sep(),
         Item::action("timeline.copy", "Copy", "copy").with(json!({ "features": targets })),

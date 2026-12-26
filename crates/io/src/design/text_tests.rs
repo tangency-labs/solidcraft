@@ -250,3 +250,58 @@ fn unreadable_input_gives_one_line() {
         assert!(text.starts_with("# ") && text.contains(&format!("({} bytes, SHA-256 {})", bytes.len(), digest(&bytes))), "{text}");
     }
 }
+
+/// Whether a file names a property is told by every property in it, not by what a reader keeps of
+/// them (#33142): the earlier of two of one name, an escaped name, one in another part of a container
+/// or in JSON kept as a string all count, and what can't be looked into is not said to be free of it.
+#[test]
+fn every_property_name_in_a_design_file_counts() {
+    use super::design_names_property;
+    let told = |text: &str| design_names_property(text.as_bytes(), "design_notes");
+    for (text, answer) in [
+        (r#"{"features":[7],"extra":{"a":"{ not JSON"}}"#, Some(false)),
+        ("\u{feff}{\"features\":[]}", Some(false)),
+        (r#"{"features":[7],"note":"design_notes"}"#, Some(false)),
+        (r#"{"features":[7],"design_notes":{}}"#, Some(true)),
+        (r#"{"features":[7],"design\u005fnotes":{}}"#, Some(true)),
+        (r#"{"features":[7],"extra":{"design_notes":{"entries":[{"request":"PRIVATE"}]}},"extra":{}}"#, Some(true)),
+        (r#"{"features":[{"design_notes":1}],"features":[]}"#, Some(true)),
+        (r#"{"features":[7],"kept":"{\"design_notes\":1}"}"#, Some(true)),
+        (r#"{"features":[7],"kept":" [{\"design\\u005fnotes\":1}]"}"#, Some(true)),
+        (r#"{"features":[7],"kept":"{\"design_notes\":"}"#, None),
+        (r#"{"features":[7],"kept":"{\"design\\u005fnotes\":"}"#, None),
+        (r#"{"name":"no features"}"#, None),
+        (r#"{"x":{"features":[]}}"#, None),
+        (r#"{"features":[7]} more"#, None),
+        ("not JSON", None),
+    ] {
+        assert_eq!(told(text), answer, "{text}");
+    }
+    let container = |parts: &[(&str, &str)]| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in parts {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zip, text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let (free, noted) = (r#"{"features":[7]}"#, r#"{"design_notes":1}"#);
+    for (parts, answer) in [
+        (&[("document.json", free), ("plugins/a/data", "not JSON")][..], Some(false)),
+        (&[("document.json", free), ("drawings/1.json", noted)][..], Some(true)),
+        (&[("document.json", free), ("later/part", noted)][..], Some(true)),
+        (&[("document.json", free), ("drawings/1.json", "damaged")][..], None),
+        (&[("document.json", "damaged")][..], None),
+        (&[("container.json", "{}")][..], None),
+    ] {
+        assert_eq!(design_names_property(&container(parts), "design_notes"), answer, "{parts:?}");
+    }
+    // The start of an entry the directory doesn't list: something nobody reads is in the file.
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, part) in [("document.json", free.as_bytes()), ("later/part", &b"PK\x03\x04"[..])] {
+        zip.start_file(name, stored).unwrap();
+        std::io::Write::write_all(&mut zip, part).unwrap();
+    }
+    assert_eq!(design_names_property(&zip.finish().unwrap().into_inner(), "design_notes"), None);
+}

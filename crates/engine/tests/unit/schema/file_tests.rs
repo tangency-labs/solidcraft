@@ -70,6 +70,7 @@ fn schemas_and_the_key_check_agree() {
             "chord",
             "couplings",
             "curved_faces",
+            "design_notes",
             "effort",
             "exact_brep",
             "expand_linked",
