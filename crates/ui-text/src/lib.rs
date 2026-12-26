@@ -67,6 +67,7 @@ pub const SHARED: &[(&str, &str)] = &[
     ("pt-PT", include_str!("../locales/pt-PT.json")),
     ("ro", include_str!("../locales/ro.json")),
     ("ru", include_str!("../locales/ru.json")),
+    ("sk", include_str!("../locales/sk.json")),
     ("sr", include_str!("../locales/sr.json")),
     ("sv", include_str!("../locales/sv.json")),
     ("tr", include_str!("../locales/tr.json")),

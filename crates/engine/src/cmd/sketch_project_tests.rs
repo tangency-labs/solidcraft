@@ -3105,6 +3105,50 @@ fn intersection_curve_of_a_solids_spline_wall_and_a_sketch_curve() {
     assert!(lo < 0.5 && hi > 51.5, "curve against the solid's spline wall: x {lo}..{hi}");
 }
 
+/// #37151: a web trimmed so that it ends on a base sheet meets it along its foot, from (-40, 0, 0) to
+/// (40, 0, 0), whichever is picked first; the web first was refused ("projects to nothing"). When the
+/// web's sketch is edited to end at x = 30 the link is solved again: the same curve, by its id, now
+/// ends there.
+#[test]
+fn intersection_curve_of_a_web_that_ends_on_a_base_in_either_order() {
+    use cad_values::Vec3;
+
+    for (a, b) in [("Web", "Base"), ("Base", "Web")] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "B"}));
+        let foot = ids(&run(&mut s, "sketch.line", json!({"points": [[-50, 0], [50, 0]]}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "B", "curves": [foot], "distance": 100, "body_name": "Base", "direction": "symmetric"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[-40, 0], [40, 0]]}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": [line], "distance": 60, "body_name": "Web", "direction": "symmetric"}));
+        run(&mut s, "surface.trim", json!({"body": "Web", "tool": {"body": "Base"}, "keep": [0, 0, 25]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let id = s.active_sketch.unwrap();
+        let made = ids(&run(&mut s, "sketch.intersection_curve", json!({"a": {"body": a}, "b": {"body": b}}))["wires"]);
+        assert_eq!(made.len(), 1, "{a} then {b}: {made:?}");
+        run(&mut s, "sketch.finish", json!({}));
+
+        let check = |s: &Session, x_to: f64| {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            assert!(sk.links.iter().all(|l| !l.lost), "{a} then {b}: the link is kept");
+            assert_eq!(sk.wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>(), made, "{a} then {b}: the curve's id");
+            let pts = &sk.wires[0].pts;
+            let (p, q) = (pts[0], pts[pts.len() - 1]);
+            let (from, to) = (Vec3::new(-40.0, 0.0, 0.0), Vec3::new(x_to, 0.0, 0.0));
+            let off = p.dist(from).max(q.dist(to)).min(p.dist(to).max(q.dist(from)));
+            assert!(off < 1e-5, "{a} then {b}: {p:?} to {q:?}");
+        };
+        check(&s, 40.0);
+        run(&mut s, "sketch.edit", json!({"sketch": "W"}));
+        run(&mut s, "sketch.move_point", json!({"point": format!("{line}.end"), "to": [30, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        check(&s, 30.0);
+    }
+}
+
 #[test]
 fn intersection_curve_of_two_sketch_curves() {
     use cad_values::{Vec2, Vec3};

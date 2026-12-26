@@ -67,6 +67,7 @@ static PORTUGUESE_PT: Catalog =
     Catalog::numbered("pt-PT", "Português (Portugal)", json!("pt-PT"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/pt-PT.tbl.z")));
 static ROMANIAN: Catalog = Catalog::numbered("ro", "Română", json!("ro"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ro.tbl.z")));
 static RUSSIAN: Catalog = Catalog::numbered("ru", "Русский", json!("ru"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ru.tbl.z")));
+static SLOVAK: Catalog = Catalog::numbered("sk", "Slovenčina", json!("sk"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/sk.tbl.z")));
 static SERBIAN: Catalog = Catalog::numbered("sr", "Српски", json!("sr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/sr.tbl.z")));
 /// Serbian in Latin script: the Cyrillic catalog transliterated at build time (`build.rs`).
 static SERBIAN_LATIN: Catalog =
@@ -116,6 +117,7 @@ pub const LOCALES: &[&Catalog] = &[
     &PORTUGUESE_PT,
     &ROMANIAN,
     &RUSSIAN,
+    &SLOVAK,
     &SERBIAN,
     &SERBIAN_LATIN,
     &SWEDISH,
@@ -1205,6 +1207,7 @@ mod tests {
             assert_eq!(match_system_tags(&tags(&[tag])), want, "{tag}");
         }
         // Other languages keep the exact tag, then the base language.
+        assert_eq!(match_system_tags(&tags(&["sk-SK"])), "sk");
         // Serbian in Latin script is only used when chosen by hand: every Serbian system tag,
         // with or without a script, keeps Cyrillic, as before sr-Latn existed.
         for tag in ["sr-Latn-RS", "sr_Latn", "sr-Latn", "sr-Cyrl-RS", "sr-RS"] {
@@ -3124,6 +3127,7 @@ mod tests {
             ("id", "Bahasa Indonesia", "Preferensi", "Ekstrusi", "Sketsa1", "Simpan perubahan ke My {design}?"),
             ("nl", "Nederlands", "Voorkeuren", "Extruderen", "Schets1", "Wijzigingen in My {design} opslaan?"),
             ("ro", "Română", "Preferințe", "Extrudare", "Schița1", "Salvați modificările în My {design}?"),
+            ("sk", "Slovenčina", "Predvoľby", "Vysunutie", "Náčrt1", "Uložiť zmeny v návrhu My {design}?"),
             ("sv", "Svenska", "Inställningar", "Extrudera", "Skiss1", "Spara ändringar i My {design}?"),
             ("zh-TW", "繁體中文", "偏好設置", "拉伸", "草圖1", "儲存對 My {design} 的更改？"),
         ] {

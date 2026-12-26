@@ -16583,6 +16583,83 @@ fn a_lying_holes_inset_dipping_through_the_open_bottom_never_leaves_the_plate_so
     }
 }
 
+/// solidcraft#38155: a 60 x 44 x 20 plate with a hole of radius 2.72 along x (axis y = 0.79,
+/// z = 4.3294) and an upright hole of radius 3.35 about (2.15, 0.18), shelled 1.68 inward open at
+/// the bottom. The upright hole is the wider one, so the lying hole cuts two windows in its wall,
+/// one at each side. Grown by the wall the lying hole has radius 4.4 and reaches 0.0706 below
+/// the bottom, so both windows' insets cross the foot of the upright hole's inset, at
+/// y = 0.79 -+ sqrt(4.4^2 - 4.3294^2) = 0.005 and 1.575.
+///
+/// `turned_cylinder`'s seam, at 35.1 degrees, runs through the window at +x, which spans -39.0 to
+/// 83.7 degrees: that window is part of the seam's loop, which crosses itself. Only the crossings
+/// of the other window were cut, and the plate came back solid without a message. The seam at
+/// 270 degrees runs between the windows. The part must come out hollow or be refused.
+///
+/// By sections across y, with the plate's box moved in by g and the holes grown by g: the lying
+/// hole's height at y is h + min(h, 4.3294), h = sqrt(r^2 - (y - 0.79)^2), as the box ends at
+/// z = 0; its length is the box's less the upright hole's chord 2 sqrt(R^2 - (y - 0.18)^2). It
+/// lies wholly between the upright hole's sides (-1.93..3.51 in -3.17..3.53, and grown
+/// -3.61..5.19 in -4.85..5.21). The rest is the box less the upright hole. That gives the plate
+/// 50 837.84 and the shell 13 027.69.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and the seam's turn, not ops geometry
+fn a_plate_whose_lying_hole_dips_through_the_open_bottom_beside_a_wider_hole_is_not_left_solid() {
+    all_fixes();
+    let (wall, height) = (1.68, 4.3294_f64);
+    let left = |g: f64| {
+        let (r, upright, top) = (2.72 + g, 3.35 + g, 20.0 - g);
+        let (long, wide) = (60.0 - 2.0 * g, 44.0 - 2.0 * g);
+        let section = |y: f64| {
+            let h = (r * r - (y - 0.79) * (y - 0.79)).max(0.0).sqrt();
+            let chord = 2.0 * (upright * upright - (y - 0.18) * (y - 0.18)).sqrt();
+            (h + h.min(height)) * (long - chord)
+        };
+        let dip = (r * r - height * height).max(0.0).sqrt();
+        let lying = integral(0.79 - r, 0.79 - dip, section)
+            + integral(0.79 - dip, 0.79 + dip, section)
+            + integral(0.79 + dip, 0.79 + r, section);
+        (long * wide - PI * upright * upright) * top - lying
+    };
+    let want = left(0.0) - left(wall);
+    assert!((left(0.0) - 50_837.84).abs() < 0.006, "{}", left(0.0));
+    assert!((want - 13_027.69).abs() < 0.006, "{want}");
+
+    for seam in [0.6131_f64, 1.5 * PI] {
+        let plate = make_box([-30.0, -22.0, 0.0], [60.0, 44.0, 20.0]).unwrap();
+        let lying = make_cylinder([0.0; 3], 2.72, 62.0).unwrap();
+        lying
+            .transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-31.0, 0.79, height, 1.0],
+            ])
+            .unwrap();
+        let upright = make_cylinder([0.0; 3], 3.35, 40.0).unwrap();
+        let (s, k) = det::sin_cos(seam);
+        upright
+            .transform(&[
+                [k, s, 0.0, 0.0],
+                [-s, k, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [2.15, 0.18, -1.0, 1.0],
+            ])
+            .unwrap();
+        let b = [lying, upright].into_iter().fold(plate, |b, hole| {
+            crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        });
+        assert!(rel(volume(&b), left(0.0)) < 1e-7, "seam {seam}: the plate");
+        let bottom = face(&b, &order(&b), |x| x.max.z.abs() < 1e-6);
+        if shell(&b, &order(&b), &[bottom], -wall).is_ok() {
+            let v = volume(&b);
+            assert!(rel(v, want) < 1e-7, "seam {seam}: {v} {want}");
+            assert!(b.is_manifold_solid().unwrap(), "seam {seam}");
+        }
+    }
+}
+
 /// A piece of a section in the plane: a disc (its centre and radius) or a rectangle (its low
 /// and high corners).
 #[derive(Clone, Copy, Debug)]
@@ -25397,6 +25474,114 @@ fn in_line_slots_whose_bridge_is_thinner_than_two_walls_shell_with_the_bridge_so
         let want = 80.0 * 60.0 * 40.0 - 2.0 * 10.0 * 60.0 * 6.0 - cavity;
         let got = volume(&b);
         assert!(rel(got, want) < 1e-9, "w={w}: {got} != {want}");
+    }
+}
+
+/// solidcraft#37981: a flat face moved straight out takes the fillet in its inside corner along, as
+/// [`offset_faces`] does. The fillet stayed where it was, in a pit as deep as the move (the issue's
+/// boss, moved 3: 11736.295 for 11787.566). The volumes are the sharp part's plus the fillet's:
+/// `(1 - pi/4) r^2` along a straight edge, and round a circle of radius `R` that area turned about
+/// the axis at its centroid, `r (10 - 3 pi) / (12 - 3 pi)` from the sharp corner (Pappus), outside
+/// the circle or inside it.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed forms, not ops geometry
+fn a_flat_face_moved_out_takes_the_fillet_in_its_corner_along() {
+    // the part, a point of the rounded edge, one of the moved face, its normal, the volume by
+    // the round's radius and the move, and the faces
+    type Case<'a> = (
+        &'a str,
+        &'a dyn Fn() -> Body,
+        [f64; 3],
+        [f64; 3],
+        [f64; 3],
+        &'a dyn Fn(f64, f64) -> f64,
+        usize,
+    );
+    all_fixes();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let block = || make_box([-15.0, -15.0, -10.0], [30.0, 30.0, 10.0]).unwrap();
+    let boss = || {
+        let pin = make_cylinder([0.0, 0.0, -2.0], 3.0, 8.0).unwrap();
+        op(block(), pin, crate::BooleanOp::Union)
+    };
+    let bore = || {
+        let drill = make_cylinder([0.0, 0.0, -6.0], 4.0, 8.0).unwrap();
+        op(block(), drill, crate::BooleanOp::Subtract)
+    };
+    let step = || {
+        let upper = make_box([0.0, -15.0, -1.0], [15.0, 30.0, 7.0]).unwrap();
+        op(block(), upper, crate::BooleanOp::Union)
+    };
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    // `side` 1.0 outside the circle, -1.0 inside it
+    let ring = |r: f64, at: f64, side: f64| {
+        let off = r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+        corner(r) * 2.0 * PI * (at + side * off)
+    };
+    let up = [0.0, 0.0, 1.0];
+    let cases: [Case<'_>; 4] = [
+        (
+            "a boss's foot",
+            &boss,
+            [0.0, 3.0, 0.0],
+            [10.0, 0.0, 0.0],
+            up,
+            &|r, d| 900.0 * (10.0 + d) + 9.0 * PI * (6.0 - d) + ring(r, 3.0, 1.0),
+            9,
+        ),
+        (
+            "a bore's floor",
+            &bore,
+            [0.0, 4.0, -6.0],
+            [0.0, 0.0, -6.0],
+            up,
+            &|r, d| 9000.0 - 16.0 * PI * (6.0 - d) + ring(r, 4.0, -1.0),
+            9,
+        ),
+        (
+            "a step's floor",
+            &step,
+            [0.0, 0.0, 0.0],
+            [-10.0, 0.0, 0.0],
+            up,
+            &|r, d| 9000.0 + 2700.0 + 450.0 * d + 30.0 * corner(r),
+            9,
+        ),
+        (
+            "a step's wall",
+            &step,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [-1.0, 0.0, 0.0],
+            &|r, d| 9000.0 + 180.0 * (15.0 + d) + 30.0 * corner(r),
+            9,
+        ),
+    ];
+    for (what, part, edge, on, normal, want, faces) in cases {
+        for r in [0.8, 1.5] {
+            for d in [0.3, 1.0, 3.0] {
+                let b = part();
+                let e = edge_at(&b, edge);
+                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+                let o = order(&b);
+                let f = through(&b, &o, on);
+                let by = normal.map(|x: f64| x * d);
+                let moved = transform_face(&b, &o, f, by, [0.0; 3], up, 0.0)
+                    .unwrap_or_else(|e| panic!("{what}, round {r}, moved {d}: {e:?}"));
+                assert!(moved, "{what}, round {r}, moved {d}");
+                b.check_solid().unwrap();
+                let (got, want) = (volume(&b), want(r, d));
+                assert!(
+                    rel(got, want) < 1e-9,
+                    "{what}, round {r}, moved {d}: {got} not {want}"
+                );
+                assert_eq!(
+                    b.counts().unwrap()[0],
+                    faces,
+                    "{what}, round {r}, moved {d}"
+                );
+            }
+        }
     }
 }
 

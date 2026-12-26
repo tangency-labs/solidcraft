@@ -1812,6 +1812,14 @@ pub fn seam_flags(_b: &Body, _mesh: &Mesh) -> Vec<bool> {
 /// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
 /// mesh; each step scans the body's edges once.
 ///
+/// Pairs of distinct faces `(x, y)` that meet along an unsplit seam of one curved surface.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn seam_face_pairs(_b: &Body) -> Vec<(usize, usize)> {
+    unanswered("seam_face_pairs", Vec::new())
+}
+
 /// Unanswered in the stub build (`super::unanswered`).
 #[must_use]
 pub fn whole_edge(_b: &Body, _edge: usize) -> Vec<usize> {

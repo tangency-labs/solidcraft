@@ -2782,6 +2782,13 @@ impl Surface {
             {
                 Ok(None)
             }
+            // Not upstream: a point moves along the surface's normal, which lies in the plane
+            // through the axis and that point. Moving the generator within the frame's x-z
+            // plane is that only for a generator lying in it; any other takes the surface
+            // offset by its own normals
+            SurfaceKind::SurfOfRevolution(s) if !s.planar_generator() => {
+                base_create_offset_surface(k, self, signed_offset_distance).map(Some)
+            }
             SurfaceKind::SurfOfRevolution(s) => Ok(Some(Self::from(s.create_offset_surface(
                 k,
                 signed_offset_distance,
