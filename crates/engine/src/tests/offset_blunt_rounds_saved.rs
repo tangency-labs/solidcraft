@@ -1,5 +1,6 @@
 //! Offset Face on the end of a prism whose upright rounds or arcs meet each other at a very blunt
-//! edge (#36673, #37012).
+//! edge (#36673, #37012), and shells opened beside a face their wall leaves nothing of (#37821,
+//! #40767, #40768).
 
 use super::*;
 use cad_geom::det::DetMath;
@@ -170,6 +171,81 @@ fn a_shell_past_a_short_flat_saved_by_0_70_0_is_kept_and_mends_on_undo() {
     let (volume, _) = prism(&mut s);
     let want = plate - 17.3253 * (both + whole);
     assert!(rel(volume, want) < 1e-8, "rebuilt: {volume} against {want}");
+}
+
+/// The area inside the corners `at`, going round once.
+fn area(at: &[[f64; 2]]) -> f64 {
+    let next = at.iter().cycle().skip(1);
+    0.5 * at.iter().zip(next).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>().abs()
+}
+
+/// The design opens with the wall it was saved with, the rebuild says it came out differently and
+/// keeps it, and Undo shows the wall whole: the block less a cavity `deep` with the corners `whole`,
+/// not `cut`.
+fn mends_on_undo(name: &str, block: f64, deep: f64, cut: &[[f64; 2]], whole: &[[f64; 2]]) {
+    for version in ["0.69.0", "0.70.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/{name}-{version}.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = block - deep * area(cut);
+        let shown = prism(&mut s).0;
+        assert!(rel(shown, saved) < 1e-6, "{version}, shown as saved: {shown} against {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{version}: {said}");
+        let kept = prism(&mut s).0;
+        assert!(rel(kept, shown) < 1e-9, "{version}, kept as saved: {kept} against {shown}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{version}: {:?}", s.model.results);
+        let want = block - deep * area(whole);
+        let mended = prism(&mut s).0;
+        assert!(rel(mended, want) < 1e-6, "{version}, rebuilt: {mended} against {want}");
+    }
+}
+
+/// The corners of a cavity with the sides `round` of the outline `at` (side `i` runs from corner `i`
+/// to the next), each moved in by `t` but the open one.
+#[allow(clippy::disallowed_methods)] // the test's own oracle
+fn cavity(at: &[[f64; 2]], open: usize, t: f64, round: &[usize]) -> Vec<[f64; 2]> {
+    let line = |i: usize| {
+        let (p, q) = (at[i], at[(i + 1) % at.len()]);
+        let (x, y) = (q[0] - p[0], q[1] - p[1]);
+        let n = [-y / x.hypot(y), x / x.hypot(y)];
+        (n, n[0] * p[0] + n[1] * p[1] + if i == open { 0.0 } else { t })
+    };
+    let next = round.iter().cycle().skip(1);
+    round
+        .iter()
+        .zip(next)
+        .map(|(&i, &j)| {
+            let ((n, c), (m, d)) = (line(i), line(j));
+            let across = n[0] * m[1] - n[1] * m[0];
+            [(c * m[1] - n[1] * d) / across, (n[0] * d - c * m[0]) / across]
+        })
+        .collect()
+}
+
+/// #40767: a back wall behind a wall that leans back under a roof, 15.479 high and shelled 1.9896.
+/// Moved in, the leaning wall (side 4) meets the opening's plane past the back wall's inset (side
+/// 6). The cavity ran up along it, a triangle into the back wall.
+#[test]
+fn a_back_wall_cut_beside_a_leaning_wall_is_whole_after_undo() {
+    let at = [[-4.0, -2.0], [0.0, 0.0], [12.755, 0.0], [12.755, 3.923], [0.0, 3.923], [-1.118, 6.372], [-4.0, 9.423]];
+    let (height, t) = (15.479, 1.9896);
+    let cut = cavity(&at, 3, t, &[0, 1, 2, 3, 4, 6]);
+    let whole = cavity(&at, 3, t, &[0, 1, 2, 3, 6]);
+    mends_on_undo("shell-leaning-wall-under-a-roof", area(&at) * height, height - 2.0 * t, &cut, &whole);
+}
+
+/// #40768: an arm with a hook that leans out, 12.94 high and shelled 1.4252. The hook's upright
+/// (side 3) closes first, and the slope on it (side 2) is what bounds the cavity then. The cavity
+/// followed the upright down to the inset of the arm's end (side 1) instead.
+#[test]
+fn an_arms_end_cut_behind_a_leaning_hook_is_whole_after_undo() {
+    let at = [[0.0, 0.0], [13.323904, 0.0], [13.323904, 4.103912], [11.807904, 4.597], [11.496, 3.989], [0.0, 3.989]];
+    let (height, t) = (12.94, 1.4252);
+    let cut = cavity(&at, 4, t, &[0, 1, 3, 4, 5]);
+    let whole = cavity(&at, 4, t, &[0, 1, 2, 4, 5]);
+    mends_on_undo("shell-leaning-hook", area(&at) * height, height - 2.0 * t, &cut, &whole);
 }
 
 /// Three arcs of radius about 9.3 that meet at about 6 degrees, turned `turn` degrees about the

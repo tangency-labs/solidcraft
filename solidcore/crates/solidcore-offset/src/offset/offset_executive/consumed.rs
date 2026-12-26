@@ -821,7 +821,7 @@ fn tolerance_area(b: &Brep) -> f64 {
 
 /// The faces of `b` on each of `planes` (several where a cut split one), or `None` where a
 /// plane holds none.
-fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
+pub(super) fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
     let mut out = Vec::new();
     for &p in planes {
         let mut any = false;
