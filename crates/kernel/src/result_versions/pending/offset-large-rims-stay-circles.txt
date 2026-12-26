@@ -1,1 +1,1 @@
-offset: a shell, an offset or a moved face of a very large part keeps the circle where a round wall meets a flat one, as a small part's does (#27193)
+offset: a shell, an offset or a moved face of a very large part keeps the circle where a round wall meets a flat one, as a small part's does

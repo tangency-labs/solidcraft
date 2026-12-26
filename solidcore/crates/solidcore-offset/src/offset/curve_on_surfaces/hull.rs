@@ -245,8 +245,8 @@ impl Flat {
         let (aa, ab, bb) = (dot(e1, e1), dot(e1, e2), dot(e2, e2));
         let (xa, xb) = (dot(x, e1), dot(x, e2));
         let det = aa * bb - ab * ab;
-        let s = ((xa * bb - xb * ab) / det).max(0.0).min(1.0);
-        let t = ((xb * aa - xa * ab) / det).max(0.0).min(1.0);
+        let s = ((xa * bb - xb * ab) / det).clamp(0.0, 1.0);
+        let t = ((xb * aa - xa * ab) / det).clamp(0.0, 1.0);
         let foot = add(scale(e1, Ivl::from(s)), scale(e2, Ivl::from(t)));
         let d = norm_up(sub(x, foot));
         d.is_finite().then_some(d)
