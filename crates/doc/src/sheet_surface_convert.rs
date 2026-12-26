@@ -3081,7 +3081,14 @@ fn read_surfaces(
         let seams = roles.iter().filter(|(e, _, _, role)| *role == Role::Seam && crossed.contains(e));
         let most: f64 = seams.map(|&(e, x, y, _)| hairs.get(&e).copied().unwrap_or(SMOOTH) * (long + radius(x).max(radius(y)))).sum();
         let hair = hairs.iter().filter(|(e, _)| crossed.contains(*e)).max_by(|a, b| a.1.total_cmp(b.1));
-        let off = places.iter().zip(&onto).any(|(was, is)| place_off(is, was, reach) > fold_tol(reach));
+        // Not past a tight round: the walk stops where such a round misses its other wall, and
+        // [`fold_onto`]'s refusal is all that says so.
+        let tight = |e: usize, x: usize, y: usize| {
+            let (Some(x), Some(y)) = (shaped.get(&x), shaped.get(&y)) else { return true };
+            [x, y].iter().any(|s| matches!(s, Shape::Cylinder { .. })) && wide(e, x, y).is_none()
+        };
+        let off = !roles.iter().any(|&(e, x, y, role)| role == Role::Seam && crossed.contains(&e) && tight(e, x, y))
+            && places.iter().zip(&onto).any(|(was, is)| place_off(is, was, reach) > fold_tol(reach));
         if (hair.is_some() || off) && moved <= most + fold_tol(reach) {
             joined_note = hair.filter(|_| moved > tol * 10.0).and_then(|(e, a)| {
                 let (p, by) = (at(middle_of(*e)?), a.to_degrees());
@@ -6835,6 +6842,33 @@ mod tests {
         assert_eq!(conv.sheet.joints.iter().filter(|j| matches!(j.kind, super::JointKind::Seam)).count(), 3);
         let expected = (120.0 + 2.0 * PI * 19.5 - 0.5) * 50.0;
         assert!((volume - expected).abs() < 5.0, "{volume} vs {expected}");
+    }
+
+    /// #40049: an L 3.93 thick with a tight bend, inside R 9.64, 100 long, drawn through points rounded
+    /// to 4 decimals, its bend smooth with one wall only. The walk stops at the bend; the sheet is
+    /// refused or whole, never given with 37 % of the body as when a tight round was joined like a
+    /// wide one.
+    #[test]
+    fn a_tight_bend_a_hair_off_never_loses_a_wall_in_silence() {
+        use cad_values::Plane;
+        use solidcraft_geom::Region2Geom;
+        use solidcraft_kernel::extrude;
+
+        let l = section_through(&[
+            (0.0, -1.965, None),
+            (21.0819, -1.965, Some((29.3136, -6.5882))),
+            (29.6497, -16.0233, None),
+            (-5.231, -83.6638, None),
+            (-1.7381, -85.465, None),
+            (33.1427, -17.8245, Some((32.6694, -4.5429))),
+            (21.0819, 1.965, None),
+            (0.0, 1.965, None),
+        ]);
+        let whole = l.area() * 100.0;
+        match recognized(extrude(&Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0), 3.93, 9.64) {
+            Ok((_, _, [volume, _])) => assert!((volume - whole).abs() < 5.0, "{volume} vs {whole}"),
+            Err(said) => assert!(said.contains("from where the body has it"), "{said}"),
+        }
     }
 
     /// #40049: a flange with a tight bend on the side of a wall that a wide round, rounded to 3
