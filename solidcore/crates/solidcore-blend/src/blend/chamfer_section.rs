@@ -550,6 +550,9 @@ pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usiz
     let slope = at(0.5 * a.kappa, 0.5 * b.kappa);
     // |fixed + slope u|^2 = u, the root that is |fixed|^2 on straight faces
     let half = 0.5 - dot(fixed, slope);
+    if half.is_nan() || half <= 0.0 {
+        return None;
+    }
     let root = (half * half - dot(fixed, fixed) * dot(slope, slope)).sqrt();
     let u = dot(fixed, fixed) / (half + root);
     u.is_finite()

@@ -190,3 +190,47 @@ fn a_chamfer_at_a_post_seam_saved_by_0_67_1_says_it_came_out_differently() {
     let (rebuilt_vol, rebuilt_faces) = measure(&mut opened);
     assert!((rebuilt_vol - 16230.653924441).abs() < 1e-3 && rebuilt_faces == 11, "rebuilt: {rebuilt_vol} ({rebuilt_faces} faces)");
 }
+
+/// #41071: a large distance-and-angle chamfer on one upright edge of a bar with a round bite
+/// must cut the picked edge and leave the opposite edge intact.
+#[test]
+fn a_distance_angle_chamfer_on_a_bar_with_a_round_bite_cuts_the_picked_edge() {
+    let has_upright_at = |edges: &[Value], ex: f64, ey: f64| {
+        edges.iter().any(|e| {
+            let Some(m) = e["mid"].as_array() else { return false };
+            let (Some(mx), Some(my), Some(mz)) =
+                (m.first().and_then(Value::as_f64), m.get(1).and_then(Value::as_f64), m.get(2).and_then(Value::as_f64))
+            else {
+                return false;
+            };
+            (mx - ex).abs() < 1e-2 && (my - ey).abs() < 1e-2 && (mz - 5.0).abs() < 1e-2
+        })
+    };
+
+    // Main reproducer: bar R=3, bite R=5 at x=5.5, 2.5 mm x 45 deg with flip: true.
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 3, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [5.5, 0, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "cut", "targets": ["A"]}));
+    let before = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}))["bodies"][0]["volume_mm3"].as_f64().expect("volume");
+    let ex = (9.0_f64 - 25.0 + 30.25) / 11.0;
+    let ey = (9.0 - ex * ex).sqrt();
+    run(&mut s, "solid.chamfer", json!({"edges": [[ex, ey, 5.0]], "distance": 2.5, "angle": "45 deg", "flip": true}));
+    let after = run(&mut s, "inspect.measure", json!({"bodies": ["A"]}))["bodies"][0]["volume_mm3"].as_f64().expect("volume");
+    let edges = run(&mut s, "model.edges", json!({"body": "A"}))["edges"].as_array().expect("edges").clone();
+    assert!(!has_upright_at(&edges, ex, ey), "picked edge at ({ex:.4}, +{ey:.4}) must be chamfered");
+    assert!(has_upright_at(&edges, ex, -ey), "opposite edge at ({ex:.4}, -{ey:.4}) must stay sharp");
+    assert!(has_upright_at(&edges, 0.5110, 0.3321), "chamfer rail on bite must lie on +y");
+    assert!(has_upright_at(&edges, -1.4814, 2.6087), "chamfer rail on bar must lie on +y");
+    assert!(((before - after) - 36.314929).abs() < 1e-3, "removed volume {} vs 36.314929", before - after);
+
+    // Without flip: bar R=10, bite R=15 at x=20, 4 mm x 60 deg.
+    let mut s2 = crate::session();
+    run(&mut s2, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut s2, "solid.cylinder", json!({"base": [20, 0, 0], "axis": [0, 0, 1], "radius": 15, "height": 10, "operation": "cut", "targets": ["A"]}));
+    let ex2 = (100.0_f64 - 225.0 + 400.0) / 40.0;
+    let ey2 = (100.0 - ex2 * ex2).sqrt();
+    run(&mut s2, "solid.chamfer", json!({"edges": [[ex2, ey2, 5.0]], "distance": 4, "angle": "60 deg"}));
+    let edges2 = run(&mut s2, "model.edges", json!({"body": "A"}))["edges"].as_array().expect("edges").clone();
+    assert!(!has_upright_at(&edges2, ex2, ey2), "picked edge at ({ex2:.4}, +{ey2:.4}) must be chamfered");
+    assert!(has_upright_at(&edges2, ex2, -ey2), "opposite edge at ({ex2:.4}, -{ey2:.4}) must stay sharp");
+}
