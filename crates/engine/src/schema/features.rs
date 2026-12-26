@@ -955,6 +955,11 @@ pub struct SurfaceSweepParams {
     /// span, as surface sweeps saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not swept as a profile. The path and the rails are
+    /// followed either way. False sweeps a construction profile curve, as surface sweeps saved
+    /// before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

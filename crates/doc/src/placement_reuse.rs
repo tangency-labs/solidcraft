@@ -1084,7 +1084,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 }
         }
         FeatureKind::SheetPath { edge: _, sketch, curves: _, radius: _, body } | FeatureKind::SheetTab { sketch, profiles: _, body } => {
-            no_attachments(f)
+            no_face_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1385,6 +1385,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         massless_bodies: _,
         user_materials,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -1458,6 +1459,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups

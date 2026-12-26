@@ -538,6 +538,14 @@ impl WeakBodyIdentity {
 /// Heap bytes a record curve holds: kernel-api's plain read.
 pub use solidcraft_kernel_api::brep_values::record_curve_heap_bytes;
 
+/// A body's kernel forms as they were kept ([`Body::held_kernel_forms`]): held, so a release of
+/// the body's forms meanwhile frees neither, and [`Body::restore_kernel_forms`] keeps them again.
+#[derive(Clone, Default)]
+pub(crate) struct HeldKernelForms {
+    smlib: Option<std::sync::Arc<solidcraft_smlib::Brep>>,
+    ops: Option<std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>>,
+}
+
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
 #[derive(Clone, Debug)]
@@ -1091,6 +1099,28 @@ impl std::fmt::Debug for OutlinePrep {
 /// Boundary samples per curve piece of the faces' trims when a body is prepared for its outline
 /// ([`Body::outline_prepared`]): kernel-api's, so a build without solidcore names it too.
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
+
+/// Points measured per kernel pass by [`Body::faces_at_points`] and [`Body::faces_and_dists_at`]:
+/// a pass holds a distance per face for each of its points, so this bounds its memory.
+const NEAR_POINTS_PER_PASS: usize = 64;
+
+/// The nearest of the faces answered near a point, as `(distance, face)`; the first in face order
+/// on a tie.
+fn nearest(near: impl IntoIterator<Item = (usize, f64)>) -> Option<(f64, usize)> {
+    near.into_iter().map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0))
+}
+
+/// The face holding a point within `tolerance`, from the faces answered near it
+/// ([`Body::face_at_point`]).
+fn holding(near: Vec<(usize, f64)>, tolerance: f64) -> Option<usize> {
+    nearest(near).filter(|(d, _)| *d <= tolerance).map(|(_, face)| face)
+}
+
+/// The nearest face within `tol` of a point, from the faces answered near it
+/// ([`Body::face_and_dist_at`]).
+fn nearest_within(near: Vec<(usize, f64)>, tol: f64) -> Option<(f64, usize)> {
+    nearest(near.into_iter().filter(|(_, d)| *d <= tol))
+}
 
 /// The relative accuracy [`Body::face_area`] asks solidcore for. Its estimate is cautious: on a
 /// cut sphere 1e-6 already lands within 1e-15 of the exact area; 1e-8 keeps a margin for other
@@ -2017,6 +2047,9 @@ impl Body {
             return own.smlib();
         }
         self.require_brep("an SMLib operation")?;
+        // (also where the form is kept, made on another thread or for an earlier operation: what
+        // this thread makes of it has the same unproved faces, and would be refused unmarked)
+        crate::rigor::carries(&self.placing.fast);
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
@@ -2100,6 +2133,24 @@ impl Body {
         }
         if !before.ops {
             self.ops.release();
+        }
+    }
+
+    /// The body's kernel forms kept now, held whatever lets them go meanwhile, for work that runs
+    /// on the body later and must see the forms it has now ([`Body::restore_kernel_forms`]).
+    pub(crate) fn held_kernel_forms(&self) -> HeldKernelForms {
+        HeldKernelForms { smlib: self.smlib.get(), ops: self.ops.get() }
+    }
+
+    /// Keeps the forms `held` ([`Body::held_kernel_forms`]) again where the body let them go
+    /// since: a form made again from the record is not always the form the body had (an import's
+    /// part keeps the form SMLib made of the file).
+    pub(crate) fn restore_kernel_forms(&self, held: &HeldKernelForms) {
+        if let Some(form) = &held.smlib {
+            self.smlib.restore(form);
+        }
+        if let Some(form) = &held.ops {
+            self.ops.restore(form);
         }
     }
 
@@ -2696,23 +2747,24 @@ impl Body {
         // record of it is made. Its error or panic is logged and the record answers, as for its
         // rays ([`Body::fire_rays`]).
         match self.held_face_distances(p, tol) {
-            Some(Ok(given)) => return given.into_iter().filter(|&(_, d)| d <= tol).map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0)),
+            Some(Ok(given)) => return nearest_within(given, tol),
             Some(Err(e)) => {
                 log::warn!("the body {} holds gives no face distances ({e}); its record answers", self.held_body().map_or("?", |h| h.backend().0))
             }
             None => {}
         }
-        let form = self.ops_body()?;
-        let (ops, order) = &*form;
-        let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], tol).ok()?;
-        dists
-            .into_iter()
-            .enumerate()
-            .filter_map(|(f, row)| {
-                let d = row.first().copied().flatten()?;
-                (d <= tol).then_some((d, f))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
+        nearest_within(self.record_face_distances_near_each(&[p], tol, |near| near).ok()?.pop()?, tol)
+    }
+
+    /// [`Body::face_and_dist_at`] of each of `pts`, in order, from one kernel pass for many points
+    /// instead of one per point. A point that is not finite has no face, as its own call answers,
+    /// and only the finite points are measured. `Err` where the pass fails (a face the kernel
+    /// cannot measure near any of the points, or the kernel holding the body gives an error for
+    /// one): each point's own call still answers then.
+    pub fn faces_and_dists_at(&self, pts: &[Vec3], tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
+        let finite: Vec<Vec3> = pts.iter().copied().filter(|p| p.is_finite()).collect();
+        let mut near = self.face_distances_near_each(&finite, tol, |near| nearest_within(near, tol))?.into_iter();
+        Ok(pts.iter().map(|p| if p.is_finite() { near.next().flatten() } else { None }).collect())
     }
 
     /// [`Body::face_at`] for each point in order, sharing a kernel pass across points.
@@ -2838,7 +2890,15 @@ impl Body {
     /// every face (or a mesh body) holds no B-rep face.
     pub fn face_at_point(&self, p: Vec3) -> Result<Option<usize>> {
         let tolerance = self.tolerance();
-        Ok(self.nearest_face_query(p, tolerance)?.filter(|(d, _)| *d <= tolerance).map(|(_, face)| face))
+        Ok(holding(self.face_distances_near(p, tolerance)?, tolerance))
+    }
+
+    /// [`Body::face_at_point`] of each of `pts`, in order, from one kernel pass for many points
+    /// instead of one per point. `Err` where the pass fails, as [`Body::faces_and_dists_at`], and
+    /// for a point that is not finite, as `face_at_point` fails for it.
+    pub fn faces_at_points(&self, pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
+        let tolerance = self.tolerance();
+        self.face_distances_near_each(pts, tolerance, |near| holding(near, tolerance))
     }
 
     /// The face nearest `p` by exact trimmed-face distance, provided it lies within `reach`.
@@ -2891,15 +2951,61 @@ impl Body {
     /// The faces the kernel answers a distance for from `p` within `reach`, in face order: every
     /// face within the reach, and perhaps others past it (the nearest is always answered).
     pub(crate) fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
-        // A body another kernel holds: its kernel's distances, renumbered into face order, so no
-        // record of it is made.
-        if let Some(given) = self.held_face_distances(p, reach) {
-            return given;
+        Ok(self.face_distances_near_each(&[p], reach, |near| near)?.pop().unwrap_or_default())
+    }
+
+    /// `answer` of [`Body::face_distances_near`] for each of `pts`, in order. A body another
+    /// kernel holds: its kernel's distances, renumbered into face order, asked point by point
+    /// ([`Body::held_face_distances`]), so no record of it is made; the points it gives no
+    /// answer for are measured as solidcore's own body's are. Solidcore's own body: a kernel pass
+    /// per [`NEAR_POINTS_PER_PASS`] points ([`Body::record_face_distances_near_each`]).
+    pub(crate) fn face_distances_near_each<T>(&self, pts: &[Vec3], reach: f64, answer: impl Fn(Vec<(usize, f64)>) -> T) -> Result<Vec<T>> {
+        if !matches!(self.record, RecordCell::Held(_)) {
+            return self.record_face_distances_near_each(pts, reach, answer);
         }
-        let Some(form) = self.ops_body() else { return Ok(Vec::new()) };
+        let mut given = Vec::with_capacity(pts.len());
+        let mut rest = Vec::new();
+        for &p in pts {
+            match self.held_face_distances(p, reach) {
+                Some(near) => given.push(Some(answer(near?))),
+                None => {
+                    given.push(None);
+                    rest.push(p);
+                }
+            }
+        }
+        // One measured answer for each point the kernel gave none for, in order.
+        let mut measured = self.record_face_distances_near_each(&rest, reach, &answer)?.into_iter();
+        Ok(given.into_iter().filter_map(|g| g.or_else(|| measured.next())).collect())
+    }
+
+    /// `answer` of the faces solidcore's form of the body answers a distance for from each of
+    /// `pts` within `reach`, in order, a kernel pass per [`NEAR_POINTS_PER_PASS`] points. The
+    /// kernel measures each point on its own (which faces' boxes it reaches, its distance to
+    /// each), so a point answers as it does alone. Each pass is reduced to its points' answers
+    /// before the next, so its distances are held for one pass only.
+    fn record_face_distances_near_each<T>(&self, pts: &[Vec3], reach: f64, answer: impl Fn(Vec<(usize, f64)>) -> T) -> Result<Vec<T>> {
+        // No point, no form asked for: a held body its kernel answered for makes no record here.
+        if pts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(form) = self.ops_body() else { return Ok(pts.iter().map(|_| answer(Vec::new())).collect()) };
         let (ops, order) = &*form;
-        let dists = ops.face_distances_within(order, &[[p.x, p.y, p.z]], reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
-        Ok(dists.into_iter().enumerate().filter_map(|(f, row)| Some((f, row.first().copied().flatten()?))).collect())
+        let mut out = Vec::new();
+        for chunk in pts.chunks(NEAR_POINTS_PER_PASS) {
+            let xyz: Vec<[f64; 3]> = chunk.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let dists = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
+            let mut near = vec![Vec::new(); chunk.len()];
+            for (f, row) in dists.into_iter().enumerate() {
+                for (faces, d) in near.iter_mut().zip(row) {
+                    if let Some(d) = d {
+                        faces.push((f, d));
+                    }
+                }
+            }
+            out.extend(near.into_iter().map(&answer));
+        }
+        Ok(out)
     }
 
     /// For each of `points`, the nearest of the faces the kernel measures within `reach` and its
@@ -2999,7 +3105,7 @@ impl Body {
     }
 
     fn nearest_face_query(&self, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {
-        Ok(self.face_distances_near(p, reach)?.into_iter().map(|(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0)))
+        Ok(nearest(self.face_distances_near(p, reach)?))
     }
 
     /// Where the rim of `faces` cuts `outline`, a curve over `interval` lying in the plane through
@@ -4839,9 +4945,16 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        let edges = self.edge_polylines(tol)?;
+        Ok(Body::nearest_edge_on_lines(&self.edge_polylines(tol)?, p))
+    }
+
+    /// The edge of `lines` (each edge's polyline, as [`Body::edge_polylines`] gives them) closest
+    /// to `p`, and its distance: what [`Body::nearest_edge`] answers from its polylines, for a
+    /// caller that samples them once for many points. Edges in order, a segment replacing the best
+    /// only when strictly nearer, so the first of equally near edges; `None` with no segment.
+    pub fn nearest_edge_on_lines(lines: &[Vec<Vec3>], p: Vec3) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
-        for (index, points) in edges.iter().enumerate() {
+        for (index, points) in lines.iter().enumerate() {
             for w in points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     let d = p.dist_to_segment(*a, *b);
@@ -4851,7 +4964,7 @@ impl Body {
                 }
             }
         }
-        Ok(best)
+        best
     }
 
     /// Whether an edge of the body may lie within `reach` of `p`, as [`Body::nearest_edge`]
