@@ -1014,7 +1014,7 @@ fn a_toruss_radii_are_pulled_and_its_ring_stays_open() {
     assert_eq!([mm(&h, "major"), mm(&h, "minor")], [25.0, 8.0]);
     ok(&mut h);
     let (volume, low, high) = measured(&mut h);
-    let expected = 2.0 * std::f64::consts::PI.powi(2) * 25.0 * 64.0;
+    let expected = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 25.0 * 64.0;
     assert!((volume - expected).abs() < 1e-3 * expected, "{volume} {expected}");
     assert!(near(low, [-33.0, -33.0, -8.0], 0.1) && near(high, [33.0, 33.0, 8.0], 0.1), "{low:?} {high:?}");
     let (name, _) = last(&h);

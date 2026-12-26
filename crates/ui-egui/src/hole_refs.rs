@@ -679,7 +679,7 @@ pub(crate) fn base_now(s: &Session, f: &solidcraft_engine::doc::Feature, frame: 
         Some(o) => vec![&o.x, &o.y],
         None => references.iter().map(|r| &r.distance).collect(),
     };
-    let distances = texts.into_iter().map(|e| s.doc.eval(&e.to_string(), ValueKind::Length).ok()).collect::<Option<Vec<f64>>>()?;
+    let distances = texts.into_iter().map(|e| s.doc.eval(e.as_ref(), ValueKind::Length).ok()).collect::<Option<Vec<f64>>>()?;
     let st = crate::open_meshing::session_world(s);
     let known = BASE_NOW.with_borrow(|known| {
         let (of, id, from, by, to) = known.as_ref()?;
