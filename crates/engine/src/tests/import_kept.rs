@@ -26,6 +26,12 @@ fn compute_all_keeps_an_import_whose_file_reads_as_nothing() {
             let said = s.model.result(import).unwrap().warning.clone().unwrap_or_default();
             assert_eq!(said.contains("keeps the shape it had"), noted, "{how:?}, {when}: {said}");
             assert!(!said.contains("needs repair"), "{how:?}, {when}: {said}");
+            // The body's own note keeps its warning mark in the Browser.
+            if matches!(how, SpoiledImports::LooseEdge) {
+                let st = s.model.state();
+                let notes = solidcraft_doc::import_defects::body_issues(&s.model, &st.bodies[0]);
+                assert_eq!(notes.iter().any(|i| solidcraft_doc::import_defects::needs_attention(i)), noted, "{when}: {notes:?}");
+            }
         };
         built(&mut s, "inserted", false);
         with_spoiled_imports(how, || {

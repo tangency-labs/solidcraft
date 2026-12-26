@@ -5368,7 +5368,8 @@ struct Entry {
     target: Option<Target>,
     /// Bodies lit when the row is hovered.
     bodies: Vec<String>,
-    /// A body whose import found flaws in its part: the row's warning mark says what they are.
+    /// A body whose import found flaws in its part: the row's tooltip says what they are, and its
+    /// warning mark that some remain.
     defect: Option<crate::ui_kit::StatusTip>,
 }
 
@@ -6107,7 +6108,7 @@ fn entry_row(
             badges,
             mark,
             emphasis,
-            status: e.defect.as_ref().map(|_| Status::Warning),
+            status: e.defect.as_ref().and_then(|tip| tip.warning.as_ref()).map(|_| Status::Warning),
             status_tip: e.defect.as_ref(),
             ..Default::default()
         },

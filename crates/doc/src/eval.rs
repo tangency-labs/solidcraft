@@ -6201,7 +6201,7 @@ fn kept_import_note(name: &str, part: &str, was: &Body, why: &str) -> kernel::Im
         paths: Vec::new(),
         faces: 0,
         times: 1,
-        detail: format!("`{name}` keeps the shape it had: read again, the file gave a body nothing can use ({why})"),
+        detail: format!("`{name}` {}: read again, the file gave a body nothing can use ({why})", crate::import_defects::KEPT_SHAPE),
     }
 }
 
