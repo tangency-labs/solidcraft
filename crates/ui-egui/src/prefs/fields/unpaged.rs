@@ -210,6 +210,9 @@ macro_rules! unpaged_preferences {
             slicer_copy_overwrite: bool = false;
             /// The line about sending again replacing the slicer's file has been shown.
             slicer_resend_hint_seen: bool = false;
+            /// Send to Slicer: each body of a 3MF sent as an object of its own, not a placed component's
+            /// bodies as one (#35939); the Send window's choice, kept for the next send.
+            slicer_separate_objects: bool = false;
             /// The 3D mice read through smed (`smed V:P`) that are done taking over what was saved for them
             /// read directly (`space_mouse::adopt_direct_settings`): they have a calibration or button jobs of
             /// their own, carried over or set before, so a later reset of those stays a reset. Kept when settings

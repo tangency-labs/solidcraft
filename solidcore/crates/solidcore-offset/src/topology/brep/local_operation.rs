@@ -1971,14 +1971,27 @@ pub(crate) fn local_operation_for_thread(
     // (not upstream, tangency-labs/solidcraft#38089) a torus's wall that an earlier move carried on
     // round its tube is held as a net, whose reach on a part turn is not always certified: refused
     // every other way, it is read as the torus it is.
-    if reach_uncertified(&refused) {
+    // (#37284) a revolved arc carried on round its arc can meet the moved face in a body the final
+    // gate refuses where the same wall run on straight does not: so it is tried last.
+    // (#38709) such a net's reach is certified on a long part turn, but to where the moved face
+    // meets the wall across the axis: extended that far, the other faces cut the wall there too.
+    // So the wall is read as its torus after any other refusal as well.
+    let otherwise: &[Attempt<'_>] = match refused.failure().map(|f| &f.reason) {
+        _ if reach_uncertified(&refused) => &[Attempt::NetsReadAsTori],
+        Some(crate::error::Reason::Offset(OffsetFailure::Unsound { .. })) => {
+            &[Attempt::ArcsRunStraight, Attempt::ToriBesideMoved]
+        }
+        Some(crate::error::Reason::Offset(_)) => &[Attempt::ToriBesideMoved],
+        _ => &[],
+    };
+    for &attempt in otherwise {
         match attempted(
             k,
             b,
             faces,
-            last,
+            last.clone(),
             notifications,
-            Attempt::NetsReadAsTori,
+            attempt,
             rounded_seam_joined,
         ) {
             Ok(Some(swallowed)) => return Ok(swallowed),
@@ -2010,6 +2023,12 @@ enum Attempt<'a> {
     /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
     /// on their tori ([`moved_edge_points`]).
     NetsReadAsTori,
+    /// [`Attempt::NetsReadAsTori`], not tried where no torus is beside a moved face.
+    ToriBesideMoved,
+    /// As given, the walls that are revolved arcs but not proved tori run on straight, not round
+    /// their arcs ([`OffsetExecutive::run_arcs_straight`]); its result kept only as
+    /// [`Attempt::NetsReadAsTori`]'s is, and not tried where no such wall is beside a moved face.
+    ArcsRunStraight,
 }
 
 /// What one run of a local operation came to.
@@ -2140,7 +2159,7 @@ fn away_from_axis(
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
-/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried or its
+/// the executive if no seam was turned, the last two attempts where they are not tried or their
 /// result not kept.
 #[allow(clippy::too_many_arguments)]
 fn local_operation_on(
@@ -2399,25 +2418,32 @@ fn local_operation_on(
     }
     // (another wall may still run on straight, which the refusals before kept out)
     let mut meets = Vec::new();
-    if attempt == Attempt::NetsReadAsTori {
+    let read_tori = matches!(attempt, Attempt::NetsReadAsTori | Attempt::ToriBesideMoved);
+    if read_tori || attempt == Attempt::ArcsRunStraight {
         let moves: Vec<(FaceId, &Surface)> = all_faces
             .iter()
             .copied()
             .zip(&new_list)
             .filter(|(face, _)| moved.contains(face))
             .collect();
-        if lengthens_a_net(k, b, &moves)? {
+        if read_tori && lengthens_a_net(k, b, &moves)? {
             return Ok(None);
         }
         let Some(points) = moved_edge_points(k, b, &moves)? else {
             return Ok(None);
         };
+        if attempt != Attempt::NetsReadAsTori && points.is_empty() {
+            return Ok(None);
+        }
         meets = points;
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
-    if attempt == Attempt::NetsReadAsTori {
+    if read_tori {
         executive.read_tori();
+    }
+    if attempt == Attempt::ArcsRunStraight {
+        executive.run_arcs_straight();
     }
     executive.set_eliminated_bands(&bands);
     if matches!(attempt, Attempt::BluntEndsExact(_)) {
@@ -2561,17 +2587,14 @@ fn local_operation_on(
 ///
 /// [`OffsetFailure::Unsound`] naming what the body fails; those of the copy and the
 /// measurement.
-fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result<()> {
+fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
     use crate::error::offset::Unsoundness;
-    let mut copy = b.clone_standing_for_self()?;
-    let found = validation::standing(k, &mut copy)?;
-    // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
-    // input is measured only where the body fails something
-    let added = if found.check.failure_classes().is_empty() {
-        Vec::new()
-    } else {
-        found.check.failures_beyond(&input.standing(k)?.check)
-    };
+    let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
+    // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second
+    // measure only is covered and the body measured again
+    if !added.is_empty() && validation::cover_rounding_gaps(k, b)? {
+        (copy, found, added) = measure_result(k, b, input)?;
+    }
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {
             failures: added.iter().fold(0, |n, &(_, more)| n.saturating_add(more)),
@@ -2602,6 +2625,30 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// (not upstream) What [`measure_result`] finds: the private copy checked, its standing, and the
+/// failure classes it has more of than the input, with how many.
+type MeasuredResult = (Brep, validation::Standing, Vec<(FailureClass, usize)>);
+
+/// (not upstream) The body a local operation built, as its final gate ([`refuse_unsound`])
+/// measures it: the private copy checked, its [`validation::standing`], and the failure
+/// classes it has more of than the input.
+///
+/// # Errors
+///
+/// Those of the copy and the measurements.
+fn measure_result(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result<MeasuredResult> {
+    let mut copy = b.clone_standing_for_self()?;
+    let found = validation::standing(k, &mut copy)?;
+    // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
+    // input is measured only where the body fails something
+    let added = if found.check.failure_classes().is_empty() {
+        Vec::new()
+    } else {
+        found.check.failures_beyond(&input.standing(k)?.check)
+    };
+    Ok((copy, found, added))
 }
 
 /// (not upstream) The input of a local operation as it was before anything changed, for its
@@ -7542,9 +7589,9 @@ mod tests {
     #[test]
     fn a_sound_result_leaves_its_input_unmeasured() {
         let mut k = Kernel::default();
-        let b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+        let mut b = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
         let mut input = InputStanding::of(&b).unwrap();
-        refuse_unsound(&mut k, &b, &mut input).unwrap();
+        refuse_unsound(&mut k, &mut b, &mut input).unwrap();
         assert!(input.measured.is_none() && input.copy.is_some());
     }
 
@@ -7554,7 +7601,7 @@ mod tests {
     #[test]
     fn the_gate_refuses_a_body_whose_sign_it_cannot_prove() {
         let mut k = Kernel::default();
-        let b = crate::primitive::api_primitives::create_cylindrical_box(
+        let mut b = crate::primitive::api_primitives::create_cylindrical_box(
             &mut k,
             Point3::ZERO,
             10.0,
@@ -7565,7 +7612,7 @@ mod tests {
         )
         .unwrap();
         let mut input = InputStanding::of(&b).unwrap();
-        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
+        let e = refuse_unsound(&mut k, &mut b, &mut input).unwrap_err();
         assert!(
             matches!(
                 e.failure().map(|f| &f.reason),
@@ -7587,7 +7634,7 @@ mod tests {
         let e = b.edges().ids().next().unwrap();
         b.edge_mut(e).unwrap().curve = None;
         let mut input = InputStanding::of(&b).unwrap();
-        let e = refuse_unsound(&mut k, &b, &mut input).unwrap_err();
+        let e = refuse_unsound(&mut k, &mut b, &mut input).unwrap_err();
         // a body that fails the check has the input measured, to hold it to what it adds
         let measured = input.measured.as_ref().expect("the input measured");
         assert!(

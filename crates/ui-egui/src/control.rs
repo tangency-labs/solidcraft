@@ -1172,7 +1172,7 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // refuses a feature fails it as it does for a command from the window).
     if agent_background_checks() {
         app.session.settle_feature_checks(false);
-        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+        return in_chat_turn(app, req, run);
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs. A
@@ -1188,12 +1188,24 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
         req.app_only.then(|| request_scope_for_control(&app.session, req).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
-    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+    let out = in_chat_turn(app, req, run);
     if let Some((before, scope)) = brought_in {
         crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
     }
     app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
+    out
+}
+
+/// Run `run` within the chat turn `req` came from, if any.
+fn in_chat_turn(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&mut SolveApp) -> Outcome) -> Outcome {
+    if let Some(why) = crate::agent_chat::refuses_going_back(&mut app.agent_chat, &mut app.session, req) {
+        return err(why);
+    }
+    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+    if let Outcome::Done(reply) = &out {
+        crate::agent_chat::checkpoint_taken(&mut app.agent_chat, &mut app.session, req, reply);
+    }
     out
 }
 
@@ -1769,7 +1781,9 @@ fn ui_triad(app: &SolveApp) -> Outcome {
 
 /// `ui.confirm {accept?}`: the Delete confirmation.
 fn ui_confirm(app: &mut SolveApp, q: params::Confirm) -> Outcome {
-    let Some(a) = q.accept else { return ok(json!({"pending": app.menu.confirm.as_ref().map(|c| c.report.clone())})) };
+    let Some(a) = q.accept else {
+        return ok(json!({"pending": app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone())}));
+    };
     if crate::delete::confirm(app, a) { ok(json!({"accepted": a})) } else { err("nothing is waiting for a confirmation") }
 }
 
@@ -2807,9 +2821,13 @@ pub(crate) fn handle_background_slot(
         req.app_only.then(|| request_scope_for_control(session, req).ok().flatten().map(|scope| (session.doc.links.clone(), scope))).flatten();
     let reply = if req.chat_turn.is_some() {
         let chat = shared_chat.unwrap_or(agent_chat);
-        let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
-            handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
-        });
+        let reply = match crate::agent_chat::refuses_going_back(chat, session, req) {
+            Some(why) => outcome_value(err(why)),
+            None => crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
+                handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
+            }),
+        };
+        crate::agent_chat::checkpoint_taken(chat, session, req, &reply);
         chat.clear_model_changes();
         reply
     } else {

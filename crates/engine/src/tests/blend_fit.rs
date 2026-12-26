@@ -2464,9 +2464,14 @@ fn a_strip_chamfer_beside_a_slot_saved_by_0_70_0_is_kept_and_says_so() {
 }
 
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
-/// rounds of 1.722, which the strip is too narrow for). Taking the strip out takes its end edge
-/// with it, and the corner's round alone (8000 - 20 (1 - pi/4) 1.722^2 = 7987.273) left that pick
-/// out without a word: the round is refused, as in 0.69.0, the part as it was.
+/// strip width `sqrt(2) = 1.4142`). For `r > 2 + sqrt(2) = 3.4142` (e.g. `3.5`), each side round's
+/// reach `r (sqrt(2) - 1)` exceeds the strip width so the chain construction cannot keep its bands
+/// on the strip; taking the strip out takes its end edge with it, and the corner's round alone
+/// (`8000 - 20 (1 - pi/4) 3.5^2 = 7947.420`) would leave that pick out without a word, so the
+/// round is refused, the part as it was. For `r = 1.722` (`1 + sqrt(2)/2 < r <= 2 + sqrt(2)`), the
+/// chain construction builds all three rounds (the two upright cylinders cross `1.105e-5` behind
+/// the chamfer, #37090), matching the exact 3-prism volume `7986.211538` rather than the
+/// single-round `7987.273` that dropped the end edge.
 #[test]
 fn a_strip_s_end_edge_rounded_with_its_sides_is_not_left_out() {
     let mut s = Session::default();
@@ -2474,10 +2479,15 @@ fn a_strip_s_end_edge_rounded_with_its_sides_is_not_left_out() {
     run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
     let before = volume(&mut s);
     assert!((before - 7990.0).abs() < 1e-6, "{before}");
-    let picks = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 1.722});
-    let e = s.execute("solid.fillet", &picks).unwrap_err().to_string();
-    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
+    let too_wide = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 3.5});
+    let e = s.execute("solid.fillet", &too_wide).unwrap_err().to_string();
+    assert!(e.contains("a blend past its faces"), "{e}");
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part stays as it was");
+
+    let fits_chain = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 1.722});
+    run(&mut s, "solid.fillet", fits_chain);
+    let got = volume(&mut s);
+    assert!((got - 7986.211538257752).abs() < 1e-6, "all three rounds built, not 7987.273: {got}");
 }
 
 /// Designs saved by the 0.69.0 release (#36478): a 20 cube's upright edge chamfered 3, the strip's
@@ -3041,6 +3051,145 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     let rebuilt = rounds(&mut opened);
     assert!((rebuilt[0] - rebuilt[1]).abs() < 1e-6 * rebuilt[1], "mirror images: {rebuilt:?}");
     assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
+}
+
+/// The volume a round along the top chain of [`stand_in`]'s plate takes off, by its radius: what
+/// the round removes as its radius grows from nothing, integrated along the path of the rolling
+/// ball's centre. Growing the radius by dr sinks the round's point at the angle a from the
+/// bisector of its two faces by (cos a / cos h - 1) dr, 2h the angle between the faces' normals,
+/// and the path is the plate's outline moved in by the radius at the height of its top moved
+/// down by it. The integral is worked out in solidcore's case
+/// `20018-round-past-a-short-edge-of-its-tangent-chain` and computed by `chain_round_volume` in
+/// solidcore-ops' `tests/tangent_rollover.rs`.
+const CHAIN_ROUND_REMOVES: [(f64, f64); 4] = [(1.0, 17.446_114_520), (1.199, 25.074_343_053), (1.6, 44.628_853_357), (2.0, 69.698_360_575)];
+
+/// [`CHAIN_ROUND_REMOVES`] at `radius`.
+fn chain_round_removes(radius: f64) -> f64 {
+    CHAIN_ROUND_REMOVES.iter().find(|(r, _)| *r == radius).expect("a radius worked out").1
+}
+
+/// #20018: a plate with a 7 x 11 mm chamfered corner, an 8 x 3 mm bevel along its back, a 20 mm
+/// round between the bevel and the top, and 6 and 25 mm rounds at the chamfer's two sides,
+/// rounded along the smooth chain of its top edges. The chamfer face meets the 20 mm round along
+/// a short edge, from y = 65.1419 to 65.3958.
+///
+/// The ball of 2 mm fits there: rolling along that edge it touches the chamfer face from the
+/// face's start, y = 65.1419, to 65.3958 + 2 (0.5369 - 0.3511) = 65.767 (the y of the chamfer's
+/// and of the bevel's normal), and the face runs on to 67.221. In the sections square to the edge
+/// at its own points, though, the ball touches the chamfer's plane 0.21 mm behind for each mm of
+/// radius, so above 1.199 mm before the face starts in every one of them. The round was then taken
+/// to roll on the 25 mm round beside the face and refused as larger than its faces.
+#[test]
+fn a_round_past_a_short_edge_of_its_chain_is_built() {
+    let sharp = volume(&mut stand_in(None));
+    // below and above the 1.199 mm where the refusal began
+    for radius in [1.0, 2.0] {
+        let mut rounded = stand_in(Some(json!({"radius": radius})));
+        assert_one_sound_chain_round(&rounded, "Plate", 18);
+        let (removed, expected) = (sharp - volume(&mut rounded), chain_round_removes(radius));
+        assert!((removed - expected).abs() < 1e-6, "{radius}: {removed} != {expected}");
+    }
+}
+
+/// The 40 x 70 x 25 plate of [`a_round_past_a_short_edge_of_its_chain_is_built`], then, with
+/// `round`, the round along its top chain with those parameters.
+fn stand_in(round: Option<serde_json::Value>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 59], [33, 70], [0, 70]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 25, "operation": "new", "body_name": "Plate"}));
+    let bevel = json!({"body": "Plate", "edges": [[16.5, 70, 25]], "type": "two_distances", "distance": 8, "distance2": 3});
+    run(&mut s, "solid.chamfer", bevel);
+    for (edge, r) in [([5, 62, 25], 20.0), ([33, 70, 5], 6.0), ([40, 59, 5], 25.0)] {
+        run(&mut s, "solid.fillet", json!({"body": "Plate", "edges": [edge], "radius": r}));
+    }
+    if let Some(mut params) = round {
+        params["body"] = json!("Plate");
+        params["edges"] = json!([[40, 10, 25]]);
+        run(&mut s, "solid.fillet", params);
+    }
+    s
+}
+
+/// One closed valid body of `faces` faces: the plate's 11 (top, bottom, four walls, the chamfer's
+/// face, the bevel and three rounds) and the round's along the 7 edges of its top chain, one an
+/// edge at the small radii of [`a_round_past_a_short_edge_of_its_chain_is_built`].
+fn assert_one_sound_chain_round(s: &Session, name: &str, faces: usize) {
+    let state = s.model.state();
+    let body = &state.body(name).unwrap().body;
+    assert_eq!(body.shell_count(), 1, "{name}");
+    assert!(body.validity().is_empty(), "{name}: {:?}", body.validity());
+    assert_eq!(body.face_count(), faces, "{name}");
+}
+
+/// A round of 4.25 on a plate as [`stand_in`]'s that also touches its own face at the joint,
+/// but has to roll onto the next face all the same: kept on its own face it is refused as larger
+/// than the faces beside its edges, so it is then built with that side rolled over (#20018).
+/// It takes off 322.256695 mm3, the integral of [`CHAIN_ROUND_REMOVES`] for this plate's sizes,
+/// computed in solidcore-ops' `a_chain_round_that_has_to_roll_over_at_a_joint_builds`, which also
+/// derives the 20 faces: 9 of the round, on 7 pairs of faces the ball touches, two of the pairs
+/// cut in two at a joint of the chain.
+#[test]
+fn a_round_that_has_to_roll_over_at_a_joint_of_its_chain_is_built() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 58.32], [32.99, 70], [0, 70]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 25, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[16.495, 70, 25]], "distance": 9.36, "distance2": 2.93}));
+    for (edge, r) in [([5.0, 60.64, 25.0], 16.08), ([32.99, 70.0, 5.0], 6.05), ([40.0, 58.32, 5.0], 8.22)] {
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [edge], "radius": r}));
+    }
+    let sharp = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40, 10, 25]], "radius": 4.25}));
+    assert_one_sound_chain_round(&s, "P", 20);
+    let (removed, expected) = (sharp - volume(&mut s), 322.256_694_821);
+    assert!((removed - expected).abs() < 1e-6, "{removed} != {expected}");
+}
+
+/// `chain-round-reduce-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`stand_in`]
+/// with a round of 1.6 along its top chain, `fit: reduce`, which 0.69.0 refused above 1.199 and
+/// saved at that. The whole 1.6 builds now in a new design. The saved one keeps its 1.199, as
+/// every reduced round keeps the size it was saved with, and nothing is said to have changed.
+#[test]
+fn a_reduced_chain_round_saved_by_0_69_0_keeps_its_size() {
+    let sharp = volume(&mut stand_in(None));
+    let saved = sharp - chain_round_removes(1.199);
+    let want = sharp - chain_round_removes(1.6);
+    let mut fresh = stand_in(Some(json!({"radius": 1.6, "fit": "reduce", "name": "F"})));
+    assert!((volume(&mut fresh) - want).abs() < 1e-6, "{} vs {want}", volume(&mut fresh));
+    let round = fresh.model.results.iter().find(|r| r.name == "F").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let (mut opened, said) = opened_as_saved("chain-round-reduce-0.69.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "as saved: {} vs {saved}", volume(&mut opened));
+    let used = radii(&opened, "F").expect("still reduced");
+    assert!(!used.is_empty() && used.iter().all(|r| (r - 1.199).abs() < 1e-12), "{used:?}");
+    assert!(warning(&opened, "F").contains("as it was saved"), "{}", warning(&opened, "F"));
+}
+
+/// `chain-round-refused-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`stand_in`]
+/// with a round along its top chain whose radius is the parameter `r`, built at 1 and then set to
+/// 2, which 0.69.0 refused, so it saved the plate without the round. The 2 mm round builds now.
+/// Opened, the plate is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows it rounded (#20018).
+#[test]
+fn a_chain_round_saved_refused_by_0_69_0_now_builds() {
+    let sharp = volume(&mut stand_in(None));
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chain-round-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - sharp).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {sharp}", volume(&mut opened));
+    assert!(opened.rechecking(), "the saved refusal must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - sharp).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_one_sound_chain_round(&opened, "Plate", 18);
+    let (removed, expected) = (sharp - volume(&mut opened), chain_round_removes(2.0));
+    assert!((removed - expected).abs() < 1e-6, "{removed} != {expected}");
 }
 
 /// `chamfer-into-a-slanted-rounded-end-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36730): a bar 16

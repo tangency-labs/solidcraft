@@ -592,6 +592,7 @@ fn a_switched_feature_serializes_as_the_schema_says() {
         link_warnings: Vec::new(),
         param_warnings: Vec::new(),
         mate_warnings: Vec::new(),
+        lost_with_copies: Vec::new(),
     })
     .unwrap_or_default();
     assert_eq!(

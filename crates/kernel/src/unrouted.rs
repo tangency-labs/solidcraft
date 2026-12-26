@@ -107,6 +107,12 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_sheet_relimited`], marking the Loft operation's family used.
+pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_relimited(body, sections, keep)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_sheet_square_ends(

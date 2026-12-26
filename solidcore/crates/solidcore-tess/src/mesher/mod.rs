@@ -4753,7 +4753,7 @@ fn plan_face_split(
     // An extruded spline side known to need them: its columns, on its edges' nodes alone.
     let columns = match purpose {
         Purpose::Mesh(shape) if shape.sides == Sides::Columns && ranges.len() == 1 && !seamed => {
-            knots::straight_side(s).and_then(|(_, d)| grid::columns(&uvs, d))
+            knots::straight_side(s).and_then(|(_, d)| grid::columns(&uvs, &fixed, d))
         }
         _ => None,
     };
@@ -5120,6 +5120,7 @@ fn plan_face_split(
                 strip.map(|t| (Vec::new(), t)).or_else(|| {
                     grid::structured(
                         &uvs,
+                        &fixed,
                         &q,
                         &grid::interior(lu, bbox[0]),
                         &grid::interior(lv, bbox[1]),
@@ -5127,6 +5128,7 @@ fn plan_face_split(
                     .or_else(|| {
                         grid::structured(
                             &uvs,
+                            &fixed,
                             &q,
                             &grid::interior(division.lines(0).to_vec(), bbox[0]),
                             &grid::interior(division.lines(1).to_vec(), bbox[1]),
