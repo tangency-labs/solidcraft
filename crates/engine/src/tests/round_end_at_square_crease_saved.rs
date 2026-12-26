@@ -48,3 +48,22 @@ fn an_inside_round_0_71_0_ended_on_one_face_rebuilds_as_saved() {
     let rebuilt = measured(&mut s);
     assert!((rebuilt - saved).abs() < 1e-5, "rebuilt: {rebuilt}");
 }
+
+/// #39124: `reduced-inside-round-0.73.0.sc`, saved by SolidCraft 0.73.0, is the part of
+/// `a_reduced_round_on_an_inside_edge_that_builds_as_asked_is_not_reduced`: radius 2 with
+/// `fit: "reduce"`, which 0.73.0 took for a round of 0.008 and left the block as it was, with no
+/// round. It opens as it was saved and says that the fillet comes out differently; built again it
+/// has the radius asked for, which adds 1.081357 mm³.
+#[test]
+fn an_inside_round_0_73_0_reduced_to_nothing_opens_as_saved_and_rebuilds_as_asked() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reduced-inside-round-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let measured = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = measured(&mut s);
+    assert!((saved - 44_140.0).abs() < 1e-6, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let rebuilt = measured(&mut s);
+    assert!((rebuilt - saved - 1.081_357).abs() < 1e-5, "rebuilt: {rebuilt}");
+}

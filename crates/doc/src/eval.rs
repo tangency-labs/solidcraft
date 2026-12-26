@@ -1496,14 +1496,15 @@ fn fillet_fitted(
     // A radius asked exactly may open a cavity into its round. A reduced round stops short of the
     // cavity, and a tapered one is built as it was before a round could open one, so the features
     // after it in a saved design find the cavity they were made on.
+    let fitted = || fillet_as_fitted(body, edges, r, fit, turn);
     match fit {
         // Last of all, a round refused at an inside edge's end is ended on both faces there (#39124).
-        // Only at the radius asked: a reduced round builds smaller there, and stays as it was saved.
         crate::FilletFit::Exact => {
-            kernel::or_ending_on_both_faces(body, edges, r, turn, || fillet_as_fitted(body, edges, r, fit, turn).map(|(b, _, gone)| (b, gone)))
-                .map(|(b, gone)| (b, None, gone))
+            kernel::or_ending_on_both_faces(fitted, || kernel::fillet_removing(body, edges, r, turn).map(|(b, gone)| (b, None, gone)))
         }
-        _ => kernel::with_voids_kept(|| fillet_as_fitted(body, edges, r, fit, turn)),
+        // For a reduced one, only where no smaller radius built either.
+        crate::FilletFit::Reduce => kernel::with_voids_kept(|| kernel::or_ending_on_both_faces(fitted, fitted)),
+        crate::FilletFit::Taper => kernel::with_voids_kept(fitted),
     }
 }
 

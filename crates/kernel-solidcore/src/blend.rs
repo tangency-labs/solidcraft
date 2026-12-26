@@ -432,23 +432,17 @@ pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], ra
     })
 }
 
-/// `made`, the round of `edges` a caller that wants exactly this radius came to by every way it has
-/// ([`fillet_removing`], [`paired_riser_rounds`]). Where it was refused, and on the way there a
-/// round on an inside edge was refused at an end between two faces that one of them cannot close,
-/// the round with such an end on both ([`solidcore_ops::BlendOptions::inside_ends`], #39124). So a
-/// round that builds any other way stays as it is. A caller that would take a smaller radius does
-/// not ask: the smaller round is what it has built so far.
+/// `made`, the round a caller came to by every way it has ([`fillet_removing`],
+/// [`paired_riser_rounds`], a search for a radius that fits). Where it was refused, and on the way
+/// there a round on an inside edge was refused at an end between two faces that one of them cannot
+/// close, what `again` makes, with such an end on both
+/// ([`solidcore_ops::BlendOptions::inside_ends`], #39124). So a round that builds any other way,
+/// a smaller one of a caller that takes one among them, stays as it is.
 ///
 /// # Errors
 /// The refusal in `made`, with the code it had, where that is not built either; or that the work
 /// was stopped.
-pub fn or_ending_on_both_faces(
-    body: &Body,
-    edges: &[Vec3],
-    radius: f64,
-    turn: FilletTurn,
-    made: impl FnOnce() -> Result<(Body, Vec<Vec3>)>,
-) -> Result<(Body, Vec<Vec3>)> {
+pub fn or_ending_on_both_faces<T>(made: impl FnOnce() -> Result<T>, again: impl FnOnce() -> Result<T>) -> Result<T> {
     let counted = solidcore_ops::inside_end_refusals();
     match made() {
         Err(e) if cancelled() => Err(e),
@@ -460,7 +454,7 @@ pub fn or_ending_on_both_faces(
             // setting for it.
             last_try(solidcraft_smlib::trace::scoped(None, || {
                 let _split = solidcraft_smlib::split_inside_ends_scope();
-                fillet_removing(body, edges, radius, turn)
+                again()
             }))
         }),
         made => made,

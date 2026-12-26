@@ -2722,10 +2722,12 @@ fn a_wall_moved_beside_a_round_carried_on_past_it_keeps_its_volume() {
 }
 
 /// #39124: the edge of `a_round_on_an_inside_edge_builds_where_both_end_faces_change_slope` with a
-/// radius that may be reduced. 0.72.0 reduces it to 0.008 there, so a saved design holds that round:
-/// it is not built at the 2 asked, which would add 1.08 mm³.
+/// radius that may be reduced. The 2 asked for builds there, so it is not reduced: it adds one face
+/// and the 1.081357 mm³ worked out there. Up to 0.73.0 it was "reduced" to 0.008, and the body came
+/// back with no round at all: the same 9 faces, 19 edges and volume, where a round of 0.008 would
+/// add 0.27 * 0.008² = 0.000017 mm³. That is refused now.
 #[test]
-fn a_reduced_round_on_an_inside_edge_stays_reduced() {
+fn a_reduced_round_on_an_inside_edge_that_builds_as_asked_is_not_reduced() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY", "offset":0, "name":"Plan"}));
     run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[40,-12],[40,30],[0,30]], "closed":true}));
@@ -2735,11 +2737,13 @@ fn a_reduced_round_on_an_inside_edge_stays_reduced() {
     run(&mut s, "sketch.line", json!({"points":[[0,-70],[20,-50],[40,-40],[40,-73],[20,-90],[0,-90]], "closed":true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"Side", "profiles":"all", "distance":200, "direction":"symmetric", "operation":"intersect"}));
-    let before = volume(&mut s);
+    let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
+    let (before, flat) = (volume(&mut s), faces(&mut s));
     run(&mut s, "solid.fillet", json!({"edges":[[20,0,65]], "radius":2, "fit":"reduce"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
     let added = volume(&mut s) - before;
-    assert!(added.abs() < 0.01, "{added}");
+    assert!((added - 1.081_357).abs() < 1e-5, "{added}");
+    assert_eq!((flat, faces(&mut s)), (9, 10));
 }
 
 /// A disc with two round notches centred on its rim, the notches chamfered 2.045, then a
