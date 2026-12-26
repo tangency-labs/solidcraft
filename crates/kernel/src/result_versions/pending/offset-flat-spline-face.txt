@@ -1,1 +1,0 @@
-offset: a face that is flat within the tolerance but lies on a spline surface is moved as a plane is, where the move was refused as having moved no face (#37916)

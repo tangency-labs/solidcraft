@@ -39,7 +39,7 @@ The reply's `holes` says how many holes were `written` and has a line in `not_wr
 - **Every hole is one of its own.** Four holes of a pattern are four holes, not one with a number: the record holds the hole's place, and each hole has its own faces and may have its own tolerance. A copy made by a pattern, a mirror or a moved body is written where it is, as long as its faces are those of the feature's own hole again.
 - **A tolerance comes from a ⌀ dimension** of the [model annotations](step-pmi.md) on the hole's wall, its counterbore's wall or its countersink's cone. A dimension with a count (`4×`) gives it to all of its holes. Tolerances of R dimensions, depths and angles are not written. When two dimensions give one diameter different tolerances, the hole is written without one and `not_written` says so.
 - **`holes` and `pmi` are independent.** With both, the same ⌀ dimension is written twice: as the hole's tolerance and as the dimension on the face it is on.
-- **In an assembly a part has its holes once**, however often it is placed. As separate products (`structure: "products"`) or in a flat file, each placed body has its own. `bodies` and `visible_only` leave out the holes of the other bodies.
+- **In an assembly a part has its holes once**, however often it is placed. As separate products (`structure: "products"`) or in a flat file, each placed body has its own. `bodies` and `visible_only` leave out the holes of the other bodies; two places of a part that keep different bodies are two parts in the file, each with its holes.
 
 ## Not written
 
