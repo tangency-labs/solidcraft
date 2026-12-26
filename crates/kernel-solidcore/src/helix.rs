@@ -220,7 +220,16 @@ pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Resul
 /// it is wound: the solid is oriented whichever side of it the apex lies on, and its walls are
 /// named after the base's segments. With guide `rails` (polylines through every section on to
 /// the apex), the walls follow them, `fit` as [`loft_to_point_with_rails`] takes it.
-pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
+/// `point_first`: the point was picked first and the sections run last picked first, which only
+/// a refusal of a rail reads, to name a section by its number as picked (#36713).
+pub fn loft_sections_to_point(
+    sections: &[(Plane, Loop2)],
+    joins: &[bool],
+    apex: Vec3,
+    rails: &[Vec<Vec3>],
+    fit: crate::RailFit,
+    point_first: bool,
+) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_sections_to_point");
     let Some((plane, _)) = sections.first() else {
         return Err(KernelError::Invalid("loft to a point: no section".into()));
@@ -242,7 +251,7 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
     if rails.is_empty() {
         crate::smlib_sweeps::loft_sections_to_point(&pieces, apex)
     } else {
-        crate::smlib_sweeps::loft_sections_to_point_with_rails(&pieces, apex, rails, fit, runs)
+        crate::smlib_sweeps::loft_sections_to_point_with_rails(&pieces, apex, rails, fit, runs, point_first)
     }
 }
 
