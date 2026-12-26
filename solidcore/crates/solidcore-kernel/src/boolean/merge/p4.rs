@@ -2781,6 +2781,14 @@ fn open_loop_evidence(
     clear: f64,
 ) -> Result<Vec<Misplaced>> {
     let mut proved = Vec::new();
+    // (solidcraft#38874: the evidence is only against these; a piecewise merge, one boolean per
+    // face, looked through every common edge here for nothing)
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) {
+        return Ok(proved);
+    }
     let mut pairs: Vec<(EdgeId, EdgeId)> = state
         .edges
         .iter()
@@ -2793,6 +2801,7 @@ fn open_loop_evidence(
     if pairs.is_empty() {
         return Ok(proved);
     }
+    kernels.primary.work_counters.add_open_loop_snapshot();
     let found = primary.with_rollback_on_write(
         |primary| {
             other.with_rollback_on_write(
@@ -3039,7 +3048,8 @@ fn agrees_by_formula(
 /// not proved, §4.2, §8), and the refusal rests on a point ([`witness`]): a point of the face
 /// stepped off the edge, clear of every tolerance band, that the other operand puts on the
 /// other side. A sector not found, one through coincident faces, one into a region whose side
-/// is undecided, or one without a witness is no evidence. Union, difference and intersection.
+/// is undecided, or one without a witness is no evidence. Union, difference and intersection
+/// (the caller asks for no other operation).
 /// With the loop closed the same is asked of a point `clear` of the other operand by
 /// [`LOST_PIECE_DEPTH`], as the loop can close round one piece of a cut and miss another. All such
 /// are given then, for [`wrong_in_result`] to ask the result about.
@@ -3057,12 +3067,6 @@ fn sector_conflict(
     clear: f64,
     proved: &mut Vec<Misplaced>,
 ) -> Result<()> {
-    if !matches!(
-        operation,
-        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-    ) {
-        return Ok(());
-    }
     let (primary_classes, other_classes) = (
         recorded_classes(&faces.keep, &faces.delete),
         recorded_classes(&faces.other_keep, &faces.other_delete),
@@ -5488,15 +5492,13 @@ fn manifold_boolean_transformed(
         other,
         &mut environment,
         |(kernels, intersector, attributes, _), primary, other| {
-            let prev_primary = kernels
-                .primary
-                .caches
-                .origin_shift_scale
-                .replace(shift_scale);
-            let prev_other = kernels
-                .other
-                .as_deref()
-                .map(|k| k.caches.origin_shift_scale.replace(shift_scale));
+            // (on top of a shift the caller made for many booleans: `Kernel::with_origin_shift`)
+            let shifted = |k: &Kernel| {
+                let scale = &k.caches.origin_shift_scale;
+                scale.replace(scale.get() + shift_scale)
+            };
+            let prev_primary = shifted(kernels.primary);
+            let prev_other = kernels.other.as_deref().map(shifted);
             let out = manifold_boolean_translated(
                 kernels,
                 primary,
@@ -5544,7 +5546,8 @@ fn manifold_boolean_transformed(
 /// Maps the point of a [`BooleanFailure::OperandSelfIntersects`] error, or of a misplaced piece
 /// ([`BooleanFailure::LoopLeftOpenAcrossCut`]), from the temporary shifted frame back to model
 /// space when `inverse` is present.
-fn untransform_self_intersection_point(
+#[must_use]
+pub fn untransform_self_intersection_point(
     err: SolidError,
     inverse: Option<&Axis2Placement>,
 ) -> SolidError {

@@ -1205,6 +1205,8 @@ pub struct WorkCounters {
     cap_enclosure_collapsed: Cell<u64>,
     cap_enclosure_proved_crossing: Cell<u64>,
     cap_enclosure_undecided: Cell<u64>,
+    moved_vertices: Cell<u64>,
+    open_loop_snapshots: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1914,6 +1916,22 @@ impl WorkCounters {
         self.moved_trims_proved.get()
     }
 
+    /// Vertices moved by the transforms of whole B-reps (`topology::brep::p5::transform`), the
+    /// boolean's temporary moves to the origin and back among them: each one walks the whole
+    /// B-rep (solidcraft#38874). Not the fork's.
+    #[must_use]
+    pub fn moved_vertices(&self) -> u64 {
+        self.moved_vertices.get()
+    }
+
+    /// Booleans that looked through both operands for evidence against an intersection loop
+    /// left open (`boolean::merge::p4`'s `open_loop_evidence`; solidcraft#38874). Not the
+    /// fork's.
+    #[must_use]
+    pub fn open_loop_snapshots(&self) -> u64 {
+        self.open_loop_snapshots.get()
+    }
+
     /// Trims a boolean carried onto an edge its intersection made on a cylinder or a torus
     /// (`boolean::merge::p2`'s `copy_uv_trim_curves_of_other_face`), each after its gap from
     /// the edge at equal parameters was proved within the edge's tolerance, so a test can
@@ -2166,6 +2184,8 @@ impl WorkCounters {
         self.cap_enclosure_collapsed.set(0);
         self.cap_enclosure_proved_crossing.set(0);
         self.cap_enclosure_undecided.set(0);
+        self.moved_vertices.set(0);
+        self.open_loop_snapshots.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -2178,6 +2198,18 @@ impl WorkCounters {
     pub(crate) fn add_moved_trim_proved(&self) {
         self.moved_trims_proved
             .set(self.moved_trims_proved.get().saturating_add(1));
+    }
+
+    /// Counts the `n` vertices of a B-rep a transform moves.
+    pub(crate) fn add_moved_vertices(&self, n: u64) {
+        self.moved_vertices
+            .set(self.moved_vertices.get().saturating_add(n));
+    }
+
+    /// Counts one boolean that looked through its operands for an open loop.
+    pub(crate) fn add_open_loop_snapshot(&self) {
+        self.open_loop_snapshots
+            .set(self.open_loop_snapshots.get().saturating_add(1));
     }
 
     /// Counts one trim carried onto an intersection edge on a cylinder or a torus.
@@ -2730,6 +2762,8 @@ impl WorkCounters {
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
+            moved_vertices,
+            open_loop_snapshots,
         } = self;
         [
             face_pairs,
@@ -2836,6 +2870,8 @@ impl WorkCounters {
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
+            moved_vertices,
+            open_loop_snapshots,
         ]
     }
 
@@ -4195,6 +4231,17 @@ impl Kernel {
     #[must_use]
     pub(crate) fn origin_shift_scale(&self) -> f64 {
         self.caches.origin_shift_scale.get()
+    }
+
+    /// Runs `f` on operands the caller moved by a shift of magnitude `scale` (its largest
+    /// coordinate) to bring them near the origin, once for all the booleans `f` runs
+    /// (solidcraft#38874): they allow for that shift's rounding as for one of their own.
+    pub fn with_origin_shift<T>(&mut self, scale: f64, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.caches.origin_shift_scale.get();
+        self.caches.origin_shift_scale.set(outer + scale);
+        let out = f(self);
+        self.caches.origin_shift_scale.set(outer);
+        out
     }
 
     /// What the profiler recorded since the last call (feature `profile`;

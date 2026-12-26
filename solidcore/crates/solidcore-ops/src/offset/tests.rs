@@ -26680,3 +26680,80 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// solidcraft#38874: a zigzag sheet of `n` flat faces, each 10 long at 30 degrees to x, up and
+/// down in turn, and 20 high, thickened by 2 to one side, centred at x = 0 and at x = 5000. The
+/// merge of its offset runs two booleans for each face, and far from the origin each of them moved
+/// the whole offset and the body merged so far to the origin and back, so the vertices moved
+/// grew with the square of the faces. They now move once for the whole merge: three times the faces
+/// move about three times the vertices (nearly eight times as many, moved in every boolean).
+/// None of those booleans looks through its operands for an open loop either, evidence only a
+/// union, a difference or an intersection reads.
+///
+/// The section is a strip of 10 x 2 along each face, which at each joint gains or loses
+/// 2 * 2 * tan(30 deg) (the two mitre triangles of legs 2 and 2 tan(30 deg)), in turn: one is
+/// left over for an odd number of joints. So the volume is 20 (20 n -+ 4 / sqrt(3)).
+#[test]
+fn a_thickened_zigzag_far_from_the_origin_moves_its_vertices_once_for_the_merge() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let zigzag = |n: u32, at: f64| {
+        let point = |i: u32| {
+            let along = (f64::from(i) - 0.5 * f64::from(n)) * 5.0 * det::sqrt(3.0);
+            [at + along, if i % 2 == 1 { 5.0 } else { 0.0 }, 0.0]
+        };
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| Curve::Line {
+                start: point(i),
+                end: point(i + 1),
+            })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    // (the thickened sheet's volume and faces, and the vertices moved and open loops looked into)
+    let thickened = |n: u32, at: f64| {
+        let sheet = zigzag(n, at);
+        let work = session::with_body("thicken", &sheet, |k, b| {
+            k.work_counters.reset();
+            let made = super::shell_brep_full(k, b, 2.0, &[])?;
+            let w = &k.work_counters;
+            let work = (w.moved_vertices(), w.open_loop_snapshots());
+            Ok(super::replace_closed(k, b, made, super::Expect::SOLID)?.map(|()| work))
+        })
+        .unwrap()
+        .unwrap();
+        sheet.check_solid().unwrap();
+        (volume(&sheet), sheet.counts().unwrap()[0], work)
+    };
+    let mut moved = Vec::new();
+    for n in [12_u32, 36] {
+        let (near, near_faces, (near_moved, near_looked)) = thickened(n, 0.0);
+        let (far, far_faces, (far_moved, far_looked)) = thickened(n, 5000.0);
+        let strips = 400.0 * f64::from(n);
+        let joint = 80.0 / det::sqrt(3.0);
+        assert!(
+            (((near - strips).abs() - joint) / strips).abs() < 1e-7,
+            "{n} faces at the origin: {near}"
+        );
+        assert!(rel(far, near) < 1e-7, "{n} faces: {far} far, {near} near");
+        assert_eq!(near_faces, far_faces, "{n} faces");
+        assert_eq!((near_looked, far_looked), (0, 0), "{n} faces");
+        assert!(
+            far_moved > near_moved,
+            "{n} faces: {far_moved} {near_moved}"
+        );
+        moved.push(far_moved - near_moved);
+    }
+    assert!(
+        moved[1] <= 4 * moved[0],
+        "vertices moved only far from the origin, for 12 and 36 faces: {moved:?}"
+    );
+}
