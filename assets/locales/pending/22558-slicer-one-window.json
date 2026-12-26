@@ -19,5 +19,8 @@
   },
   "zh": {
     "ui.slicer_one_window_off": "{slicer} 的“{setting}”设置已关闭，因此每次发送都会打开一个新的 {slicer} 窗口。请在 {slicer} 的偏好设置中开启它，以便将零件添加到已打开的窗口"
+  },
+  "de": {
+    "ui.slicer_one_window_off": "Die eigene Einstellung „{setting}“ von {slicer} ist deaktiviert, daher wird bei jedem Senden ein neues {slicer}-Fenster geöffnet. Aktiviere sie in den Einstellungen von {slicer}, um Bauteile zum bereits geöffneten Fenster hinzuzufügen."
   }
 }

@@ -250,6 +250,12 @@ impl Aabb3 {
     pub fn diagonal(&self) -> f64 {
         len(self.size())
     }
+    /// What it holds: the product of its extents, zero for an empty box.
+    #[must_use]
+    pub fn volume(&self) -> f64 {
+        let d = self.size();
+        d.x * d.y * d.z
+    }
     /// The sum of the lengths of its two corner vectors, scaled before measuring.
     #[must_use]
     pub fn scaled_corner_lengths(&self, scale: f64) -> f64 {
@@ -535,6 +541,16 @@ mod image_bounds_tests {
         assert_eq!(heights.iter().filter(|h| **h < -1e-5).count(), 4);
         assert!(!b.half_space_leaves_slab(heights, 1e-5));
         assert!(!b.half_space_leaves_slab(heights.map(|h| -h), 1e-5));
+    }
+
+    /// 2 x 3 x 4 away from the origin holds 24; a flat box and an empty one hold nothing.
+    #[test]
+    fn a_box_holds_the_product_of_its_sides() {
+        let min = Vec3::new(-1.0, 5.0, -7.0);
+        let boxed = |d: Vec3| Aabb3 { min, max: min + d };
+        assert_eq!(boxed(Vec3::new(2.0, 3.0, 4.0)).volume(), 24.0);
+        assert_eq!(boxed(Vec3::new(2.0, 3.0, 0.0)).volume(), 0.0);
+        assert_eq!(Aabb3::EMPTY.volume(), 0.0);
     }
 
     /// A unit box turned a quarter turn about z and moved by (10, 0, 0): its image's box is

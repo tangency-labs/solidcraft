@@ -1,0 +1,38 @@
+{
+  "en": {
+    "sketch.error.break_needs_a_place": "Nothing crosses this curve and no point is on it. Draw a curve across it or put a point on it, then use Break.",
+    "sketch.error.break_needs_two_places": "A closed curve breaks between two places where another curve crosses it or a point is on it. Add what is missing, then use Break."
+  },
+  "de": {
+    "sketch.error.break_needs_a_place": "Keine andere Kurve kreuzt diese Kurve, und es liegt kein Punkt darauf. Zeichne eine Kurve darüber oder setze einen Punkt darauf, und trenne sie dann auf.",
+    "sketch.error.break_needs_two_places": "Eine geschlossene Kurve wird zwischen zwei Stellen aufgetrennt, an denen eine andere Kurve sie kreuzt oder ein Punkt auf ihr liegt. Ergänze, was fehlt, und trenne sie dann auf."
+  },
+  "ko": {
+    "sketch.error.break_needs_a_place": "이 곡선과 교차하는 곡선도, 곡선 위의 점도 없습니다. 곡선을 가로지르는 곡선을 그리거나 곡선 위에 점을 놓은 다음 끊기를 사용하세요.",
+    "sketch.error.break_needs_two_places": "닫힌 곡선은 다른 곡선이 교차하거나 점이 놓인 두 위치 사이에서 끊어집니다. 부족한 것을 추가한 다음 끊기를 사용하세요."
+  },
+  "ar": {
+    "sketch.error.break_needs_a_place": "لا يتقاطع أي منحنى مع هذا المنحنى ولا توجد نقطة عليه. ارسم منحنى يقطعه أو ضع نقطة عليه، ثم استخدم الكسر.",
+    "sketch.error.break_needs_two_places": "يُكسر المنحنى المغلق بين موضعين يقطعه فيهما منحنى آخر أو توجد عليهما نقطة. أضف ما ينقص، ثم استخدم الكسر."
+  },
+  "he": {
+    "sketch.error.break_needs_a_place": "אף עקומה לא חוצה את העקומה הזו ואין עליה נקודה. ציירו עקומה שחוצה אותה או הניחו עליה נקודה, ואז השתמשו בפיצול.",
+    "sketch.error.break_needs_two_places": "עקומה סגורה מתפצלת בין שני מקומות שבהם עקומה אחרת חוצה אותה או שיש עליה נקודה. הוסיפו את מה שחסר, ואז השתמשו בפיצול."
+  },
+  "ja": {
+    "sketch.error.break_needs_a_place": "この曲線と交差する曲線も、曲線上の点もありません。交差する曲線を描くか、曲線上に点を置いてから、分割を使用してください。",
+    "sketch.error.break_needs_two_places": "閉じた曲線は、他の曲線が交差する位置または曲線上の点の2か所の間で分割されます。足りないものを追加してから、分割を使用してください。"
+  },
+  "vi": {
+    "sketch.error.break_needs_a_place": "Không có đường cong nào cắt đường cong này và không có điểm nào trên nó. Hãy vẽ một đường cong cắt ngang hoặc đặt một điểm trên nó, rồi dùng lệnh Ngắt.",
+    "sketch.error.break_needs_two_places": "Đường cong kín được ngắt giữa hai vị trí có đường cong khác cắt qua hoặc có điểm nằm trên nó. Hãy thêm phần còn thiếu, rồi dùng lệnh Ngắt."
+  },
+  "zh": {
+    "sketch.error.break_needs_a_place": "没有曲线与此曲线相交，曲线上也没有点。请绘制一条与它相交的曲线或在其上放置一个点，然后使用打断。",
+    "sketch.error.break_needs_two_places": "闭合曲线在两个位置之间打断，这两个位置须有其他曲线与它相交或有点位于其上。请补上缺少的部分，然后使用打断。"
+  },
+  "fr": {
+    "sketch.error.break_needs_a_place": "Aucune courbe ne croise cette courbe et aucun point ne se trouve dessus. Tracez une courbe qui la croise ou placez un point dessus, puis scindez-la.",
+    "sketch.error.break_needs_two_places": "Une courbe fermée se scinde entre deux endroits où une autre courbe la croise ou où un point se trouve dessus. Ajoutez ce qui manque, puis scindez-la."
+  }
+}

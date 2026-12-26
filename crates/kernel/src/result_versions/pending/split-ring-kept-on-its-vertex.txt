@@ -1,0 +1,1 @@
+split: a split whose Boolean merge meets a vertex in a ring keeps that ring as a closed edge there, apart from a scrap of the intersection at the same vertex (#39719)

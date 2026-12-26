@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.joints_none_move": "No joint can move yet. Add one with Joint first.",
+    "ui.reach_by_dragging": "Drag the part in the view to where it should go. Its joints follow, within their limits.",
+    "ui.reach_enable_drag": "On the navigation bar, change Drag from Nothing to move parts.",
+    "ui.reach_finish_edit": "Finish or cancel the current edit before dragging a part."
+  },
+  "ar": {
+    "ui.joints_none_move": "لا يوجد مفصل قابل للحركة بعد. أضف واحدًا أولًا باستخدام «مفصل».",
+    "ui.reach_by_dragging": "اسحب القطعة في العرض إلى الموضع المطلوب. تتبعها مفاصلها ضمن حدودها.",
+    "ui.reach_enable_drag": "لنقل القطع، غيّر خيار السحب في شريط التنقل من «لا شيء» إلى خيار آخر.",
+    "ui.reach_finish_edit": "أنه التعديل الحالي أو ألغِه قبل سحب قطعة."
+  },
+  "de": {
+    "ui.joints_none_move": "Noch kann sich kein Gelenk bewegen. Füge zuerst mit „Gelenk“ eines hinzu.",
+    "ui.reach_by_dragging": "Ziehe das Teil in der Ansicht an die gewünschte Stelle. Seine Gelenke folgen innerhalb ihrer Grenzen.",
+    "ui.reach_enable_drag": "Wähle in der Navigationsleiste unter „Ziehen“ eine andere Option als „Nichts“, um Teile zu bewegen.",
+    "ui.reach_finish_edit": "Beende die Bearbeitung oder brich sie ab, bevor du ein Teil ziehst."
+  },
+  "he": {
+    "ui.joints_none_move": "אין עדיין מפרק שיכול לנוע. הוסיפו אחד תחילה באמצעות מפרק.",
+    "ui.reach_by_dragging": "גררו את החלק בתצוגה אל המקום הרצוי. המפרקים שלו נעים בהתאם, בתוך המגבלות שלהם.",
+    "ui.reach_enable_drag": "כדי להזיז חלקים, יש לשנות את הגדרת הגרירה בסרגל הניווט מ״כלום״ לאפשרות אחרת.",
+    "ui.reach_finish_edit": "יש לסיים או לבטל את העריכה הנוכחית לפני גרירת חלק."
+  },
+  "ja": {
+    "ui.joints_none_move": "動かせるジョイントがまだありません。先に「ジョイント」で追加してください。",
+    "ui.reach_by_dragging": "ビューで部品を目的の位置までドラッグしてください。ジョイントは制限の範囲内で追従します。",
+    "ui.reach_enable_drag": "部品を移動するには、ナビゲーションバーの「ドラッグ」を「なし」以外に変更してください。",
+    "ui.reach_finish_edit": "部品をドラッグする前に、現在の編集を完了するかキャンセルしてください。"
+  },
+  "ko": {
+    "ui.joints_none_move": "아직 움직일 수 있는 관절이 없습니다. 먼저 관절 명령으로 추가하세요.",
+    "ui.reach_by_dragging": "뷰에서 부품을 원하는 위치로 드래그하세요. 관절이 제한 범위 안에서 따라 움직입니다.",
+    "ui.reach_enable_drag": "부품을 이동하려면 탐색 막대에서 '끌기'를 '없음' 이외의 옵션으로 변경하세요.",
+    "ui.reach_finish_edit": "부품을 드래그하기 전에 현재 편집을 완료하거나 취소하세요."
+  },
+  "vi": {
+    "ui.joints_none_move": "Chưa có khớp nối nào chuyển động được. Trước tiên hãy thêm một khớp nối.",
+    "ui.reach_by_dragging": "Kéo chi tiết trong khung nhìn đến vị trí mong muốn. Các khớp nối của nó chuyển động theo, trong giới hạn của chúng.",
+    "ui.reach_enable_drag": "Để di chuyển chi tiết, hãy đổi mục Kéo trên thanh điều hướng từ “Không gì” sang tùy chọn khác.",
+    "ui.reach_finish_edit": "Hoàn tất hoặc hủy chỉnh sửa hiện tại trước khi kéo chi tiết."
+  },
+  "zh": {
+    "ui.joints_none_move": "还没有可以运动的接头。请先用“接头”添加一个。",
+    "ui.reach_by_dragging": "在视图中将零件拖到目标位置。它的接头会在限制范围内随之运动。",
+    "ui.reach_enable_drag": "要移动零件，请将导航栏中的“拖动”从“无”改为其他选项。",
+    "ui.reach_finish_edit": "拖动零件前，请先完成或取消当前编辑。"
+  }
+}

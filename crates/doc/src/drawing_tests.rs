@@ -2606,6 +2606,7 @@ fn sheet_sketch_equations_and_construction_centerlines_are_refused_before_solvin
                 tolerance: 0.01,
                 variable_unit: solidcraft_sketch::VariableUnit::Number,
                 radians_trig: false,
+                units: None,
             });
             "equations"
         };
