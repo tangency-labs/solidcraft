@@ -316,9 +316,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
         // A Scale's point and directions go with the bodies it scales: with their copies, or
         // nowhere when it is pasted without them.
-        let scaled = match &f.kind {
-            FeatureKind::Scale { bodies, body_features, .. } => s.model.state_before(f.id).scaled_body_maker(bodies, body_features),
-            _ => None,
+        let (scaled, with_its_bodies) = match &f.kind {
+            FeatureKind::Scale { bodies: scaled, body_features, .. } => {
+                let before = s.model.state_before(f.id);
+                let of_features = body_features.iter().flat_map(|id| before.feature_body_names(id.0));
+                let copied = scaled.iter().map(|n| n.0.as_str()).chain(of_features).all(|name| bodies.contains_key(name));
+                (before.scaled_body_maker(scaled, body_features), copied)
+            }
+            _ => (None, false),
         };
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
@@ -515,8 +520,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         } else if let Some(made) = scaled {
             kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
             // Bodies of several parts scaled about the design origin (#40872): copies moved from
-            // theirs have the point that goes with them.
+            // theirs have the point that goes with them. A body scaled again where it is has none.
             if translate.is_some()
+                && with_its_bodies
                 && let FeatureKind::Scale { about: Some(solidcraft_doc::ScaleAbout::Pick { at, placed: true }), .. } = &mut kind
                 && *at == GeoRef::Origin
             {

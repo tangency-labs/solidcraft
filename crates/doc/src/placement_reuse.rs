@@ -947,10 +947,14 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, body_features, origin: _, about, placed: _, factor: _, factors: _, turn: _, keeps_thread_records: _ } => {
+        FeatureKind::Scale { bodies, body_features, origin: _, about, placed, factor: _, factors: _, turn: _, keeps_thread_records: _ } => {
+            // Bodies placed apart have the centre of a box along the design's axes, which is
+            // another one when the component turns.
+            let mut offsets = bodies.iter().filter_map(|b| before.body(&b.0)).map(|b| doc.model_body_offset(b));
+            let together = !*placed || offsets.next().is_none_or(|first| offsets.all(|offset| offset == first));
             no_attachments(f)
                 && body_features.is_empty()
-                && matches!(about, None | Some(ScaleAbout::Centre))
+                && (about.is_none() || matches!(about, Some(ScaleAbout::Centre)) && together)
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
         }

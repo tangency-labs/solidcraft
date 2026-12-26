@@ -4180,6 +4180,139 @@ fn a_copy_of_a_scale_of_two_parts_lies_as_the_original_does() {
     }
 }
 
+/// The centre of bodies of parts turned otherwise is the same whichever is named first (#40872): that
+/// of the box along the design's axes. Tilted, a cube of 2 about the origin, is in a part turned 45
+/// degrees about z, so it runs to r = sqrt 2 along x and y; Straight, as large, is about (10, 4, 0).
+/// The box from (-r, -r) to (11, 5) has its centre at ((11 - r) / 2, (5 - r) / 2) = (4.793, 1.793).
+/// Along Tilted's own axes it was at (5.293, 2). Doubled about c, a body from p to q goes from
+/// 2p - c to 2q - c.
+///
+/// Both parts are in a third, which is then turned 45 degrees too: Tilted stands square, from -1 to 1,
+/// and Straight, about (6, 14) / r, runs to r along x and y. Two bodies of that third part itself, one
+/// kept turned in it as a body moved there from a part once was, are where those of the two parts are.
+#[test]
+fn the_centre_of_bodies_of_turned_parts_is_the_same_whichever_is_named_first() {
+    let r = 2f64.sqrt();
+    let doubled = |s: &Session, tilted: ([f64; 2], f64), straight: ([f64; 2], f64), what: &str| {
+        let ends = |([x, y], half): ([f64; 2], f64)| (Vec3::new(x - half, y - half, -1.0), Vec3::new(x + half, y + half, 1.0));
+        let (a, b) = (ends(tilted), ends(straight));
+        let c = (a.0.min(b.0) + a.1.max(b.1)) * 0.5;
+        for (body, (low, high)) in [("Tilted", a), ("Straight", b)] {
+            let got = world_bbox(s, body);
+            let want = (low * 2.0 - c, high * 2.0 - c);
+            assert!(near(got.0, want.0) && near(got.1, want.1), "{what}, {body}: {got:?}, want {want:?}, about {c:?}");
+        }
+    };
+    let orders = [["Tilted", "Straight"], ["Straight", "Tilted"]];
+    for (bodies, two_parts) in orders.into_iter().flat_map(|bodies| [(bodies, true), (bodies, false)]) {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Both", "grounded": false}));
+        for (body, corner) in [("Tilted", [-1, -1, -1]), ("Straight", [9, 3, -1])] {
+            if two_parts {
+                run(&mut s, "component.create", json!({"name": format!("Part{body}"), "parent": "Both", "grounded": false}));
+            }
+            let cube = json!({"length": 2, "width": 2, "height": 2, "corner": corner, "operation": "new", "body_name": body});
+            run(&mut s, "solid.box", cube);
+        }
+        let turn = |s: &mut Session, part: &str| {
+            run(s, "occurrence.move", json!({"occurrence": part, "axis": [0, 0, 1], "angle": "45 deg", "space": "world", "capture": true}));
+        };
+        if two_parts {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            turn(&mut s, "PartTilted:1");
+        } else {
+            let turned = solidcraft_doc::rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_4);
+            s.doc_mut().body_offsets.insert("Tilted".into(), turned);
+            s.refresh();
+        }
+        run(&mut s, "solid.scale", json!({"bodies": bodies, "factor": 2, "about": "centre"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let what = format!("{} first, of two parts: {two_parts}", bodies[0]);
+        doubled(&s, ([0.0, 0.0], r), ([10.0, 4.0], 1.0), &what);
+        doubled(&reopened(&s), ([0.0, 0.0], r), ([10.0, 4.0], 1.0), &what);
+        // Turned together the parts stand to each other as they did, and the box is another one.
+        turn(&mut s, "Both:1");
+        let (tilted, straight) = (([0.0, 0.0], 1.0), ([6.0 / r, 14.0 / r], r));
+        doubled(&s, tilted, straight, &format!("{what}, turned together"));
+        doubled(&reopened(&s), tilted, straight, &format!("{what}, turned together and opened"));
+    }
+}
+
+/// A Scale pasted without all of its bodies keeps the point it is about (#40872): of a Scale of two
+/// parts about the design origin, the copy pasted 500 along y is about that origin still. On its own
+/// it doubles the plate and the post again, from 0 to 160 and from 640 to 680; with the plate it
+/// doubles the plate's copy, which stands at y = 500, to y = 1000, whichever of the two is named first.
+#[test]
+fn a_scale_of_two_parts_pasted_without_its_bodies_stays_about_the_design_origin() {
+    for bodies in [["Plate", "Post"], ["Post", "Plate"]] {
+        for with_plate in [false, true] {
+            let what = format!("{bodies:?}, with the plate: {with_plate}");
+            let mut s = plate_and_moved_post();
+            let plate = s.doc.features.iter().rev().find(|f| f.name.starts_with("Box")).unwrap().id;
+            run(&mut s, "solid.scale", json!({"bodies": bodies, "factor": 2}));
+            let scale = s.doc.find_feature("Scale1").unwrap().id;
+            let copied = if with_plate { json!([plate, scale]) } else { json!([scale]) };
+            run(&mut s, "timeline.copy", json!({"features": copied}));
+            run(&mut s, "timeline.paste", json!({"component": "root", "translate": [0, 500, 0]}));
+            body_fills(&s, "Post", [640.0, 0.0, 0.0], [680.0, 40.0, 80.0], &what);
+            if with_plate {
+                body_fills(&s, "Plate", [0.0; 3], [80.0, 60.0, 20.0], &what);
+                body_fills(&s, "Plate (2)", [0.0, 1000.0, 0.0], [80.0, 1060.0, 20.0], &what);
+            } else {
+                body_fills(&s, "Plate", [0.0; 3], [160.0, 120.0, 40.0], &what);
+            }
+        }
+    }
+}
+
+/// A Scale of the post alone, about no point, given other bodies is as one made of them (#40872): of
+/// two parts it is about the design origin, so the plate runs to 80 and the post from 320, whichever is
+/// named first. It took the origin of the first one's part, x = 100 for the post. A point given with
+/// the bodies counts: (0, 0, 0) of the saved values is that part's origin, and (100, 0, 0) of the
+/// command is there too. The post alone again is about its part's origin, as it was.
+#[test]
+fn a_scale_given_bodies_of_other_parts_is_about_the_origin_a_new_one_is_about() {
+    let about_design = [(0.0, 80.0), (320.0, 340.0)];
+    let about_post_part = [(-100.0, -20.0), (220.0, 240.0)];
+    let post_alone = [(0.0, 40.0), (220.0, 240.0)];
+    let along = |s: &Session, wanted: [(f64, f64); 2], what: &str| {
+        for (body, (low, high)) in ["Plate", "Post"].into_iter().zip(wanted) {
+            let got = world_bbox(s, body);
+            assert!((got.0.x - low).abs() < 1e-6 && (got.1.x - high).abs() < 1e-6, "{what}, {body}: {got:?}, want x {low} to {high}");
+        }
+    };
+    let edit = |s: &mut Session, set: Value| {
+        run(s, "timeline.edit", json!({"feature": "Scale1", "set": set}));
+    };
+    let redefine = |s: &mut Session, mut params: Value| {
+        params["factor"] = json!(2);
+        run(s, "timeline.redefine", json!({"feature": "Scale1", "command": "solid.scale", "params": params}));
+    };
+    let mut made = plate_and_moved_post();
+    run(&mut made, "solid.scale", json!({"bodies": ["Post"], "factor": 2}));
+    along(&made, post_alone, "the post alone");
+    for bodies in [json!(["Plate", "Post"]), json!(["Post", "Plate"])] {
+        let mut s = reopened(&made);
+        edit(&mut s, json!({"bodies": bodies}));
+        along(&s, about_design, &format!("edited to {bodies}"));
+        edit(&mut s, json!({"factor": "2"}));
+        along(&reopened(&s), about_design, &format!("edited to {bodies}, and again"));
+        edit(&mut s, json!({"bodies": ["Post"]}));
+        along(&s, post_alone, &format!("edited to {bodies}, and back"));
+        redefine(&mut s, json!({"bodies": bodies}));
+        along(&s, about_design, &format!("redefined with {bodies}"));
+        redefine(&mut s, json!({"bodies": bodies}));
+        along(&s, about_design, &format!("redefined with {bodies} twice"));
+        redefine(&mut s, json!({"bodies": ["Post"]}));
+        along(&s, post_alone, &format!("redefined with {bodies}, and back"));
+        redefine(&mut s, json!({"bodies": bodies, "origin": [100, 0, 0]}));
+        along(&s, about_post_part, &format!("redefined with {bodies} and a point"));
+    }
+    let mut s = reopened(&made);
+    edit(&mut s, json!({"bodies": ["Post", "Plate"], "origin": [0, 0, 0]}));
+    along(&s, about_post_part, "edited with a point");
+}
+
 /// One body, and bodies of one part, are scaled as they were before bodies of several parts were
 /// scaled as one (#40872). The post alone, shown from 160 to 170, came to these places in 0.72.0:
 /// without a point about its own part's origin, at x = 100. Two bodies of a part moved and turned

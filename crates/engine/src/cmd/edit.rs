@@ -3253,7 +3253,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_scale_thread_records(&f, &mut nf);
     if !sets_path(set, "about.placed") && !sets_path(set, "placed") && !keep_scale_reading(&f, &mut nf) {
-        super::features::scale_as_placed(&s.doc, &s.model.state_before(id), &mut nf.kind);
+        let before = s.model.state_before(id);
+        if !sets_path(set, "origin") {
+            super::features::scale_about_the_origin(&s.doc, &before, &mut nf.kind);
+        }
+        super::features::scale_as_placed(&s.doc, &before, &mut nf.kind);
     }
     keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
@@ -6280,10 +6284,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // A Scale saved about the origin of its bodies' parts, as one was that named no point, stays
-    // about it through an edit that names none either.
-    if let FeatureKind::Scale { origin, about: None, .. } = &old.kind
+    // about it through an edit that names none either and keeps the bodies. Given others, it is as
+    // a new one of them.
+    if let FeatureKind::Scale { bodies, body_features, origin, about: None, .. } = &old.kind
         && cid == "solid.scale"
         && origin.0 == cad_values::Vec3::ZERO
+        && crate::params::string_list(cid, &params, "bodies").is_ok_and(|names| names.iter().eq(bodies.iter().map(|b| &b.0)))
+        && super::features::feature_body_refs(s, &params, "body_features", cid).is_ok_and(|ids| ids == *body_features)
         && let Some(parameters) = params.as_object_mut()
         && ["origin", "about"].iter().all(|k| parameters.get(*k).is_none_or(Value::is_null))
     {

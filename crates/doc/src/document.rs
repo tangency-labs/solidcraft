@@ -1154,6 +1154,8 @@ impl ThinSide {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScaleAbout {
     /// The centre of the bodies' exact bounding box, as the features before the Scale leave them.
+    /// Round bodies of parts placed apart, scaled as one by the same factor every way, the box is
+    /// along the design's axes.
     Centre,
     /// A picked vertex, sketch point, construction point, middle of an edge, circular edge or face
     /// (a flat face's middle, a hole's or shaft's round end), found by its reference.

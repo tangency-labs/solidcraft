@@ -10889,6 +10889,17 @@ pub(super) fn scale_as_placed(doc: &solidcraft_doc::Document, st: &solidcraft_do
     }
 }
 
+/// Has a Scale that names no point about the origin a new one is about: the design's for bodies of
+/// several parts, which have no origin in common of their own. `st` is the model before it.
+pub(super) fn scale_about_the_origin(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, kind: &mut FeatureKind) {
+    if scales_several_parts(doc, st, kind)
+        && let FeatureKind::Scale { origin, about: about @ None, .. } = kind
+        && origin.0 == Vec3::ZERO
+    {
+        *about = Some(solidcraft_doc::ScaleAbout::Pick { at: GeoRef::Origin, placed: true });
+    }
+}
+
 /// Whether the bodies of a Scale are of more than one part, or one was moved into its part from
 /// another and keeps the place it had. `st` is the model before it.
 fn scales_several_parts(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, kind: &FeatureKind) -> bool {
@@ -10972,13 +10983,8 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         keeps_thread_records: false,
     };
     let st = s.model.state();
-    // Without a point it scales about the origin: the design's for bodies of several parts, which
-    // have no origin in common of their own.
-    if p.get("origin").is_none_or(Value::is_null)
-        && scales_several_parts(&s.doc, &st, &kind)
-        && let FeatureKind::Scale { about: about @ None, .. } = &mut kind
-    {
-        *about = Some(solidcraft_doc::ScaleAbout::Pick { at: GeoRef::Origin, placed: true });
+    if p.get("origin").is_none_or(Value::is_null) {
+        scale_about_the_origin(&s.doc, &st, &mut kind);
     }
     scale_as_placed(&s.doc, &st, &mut kind);
     add_feature(s, p, kind)

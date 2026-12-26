@@ -10861,8 +10861,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         reads.paths.push(anchor.author_path.clone());
     }
     // A Scale of its bodies as one where their parts are placed reads where each is from the first:
-    // its fixed point is in the first one's part, and their centre is found there. A point of a part
-    // is taken into that part too: it reads where both are placed.
+    // its fixed point is in the first one's part. The centre of parts placed apart is that of a box
+    // along the design's axes, so there it reads where each of them is in the design. A point of a
+    // part is taken into the first one's too: it reads where both are placed.
     if let FeatureKind::Scale { bodies, body_features, about, .. } = &f.kind
         && f.kind.scales_as_placed()
     {
@@ -10878,8 +10879,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
             }
             _ => {
-                let first = bodies.first().map(|n| n.0.as_str()).or_else(|| of_features.first().copied());
-                frame = first.and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+                let mut names = bodies.iter().map(|n| n.0.as_str()).chain(of_features.iter().copied());
+                let apart = matches!(about, Some(ScaleAbout::Centre)) && st.is_some_and(|st| !stand_together(doc, st, names.clone()));
+                let first = names.next().and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+                frame = if apart { Some(crate::IDENTITY) } else { first };
             }
         }
         // One body alone about a point of its own reads nothing outside its part.
@@ -37722,12 +37725,35 @@ pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&
 }
 
 /// [`bodies_centre`], with the bodies standing where their parts are placed: the centre of the box
-/// `frame` has round them, in that frame.
-fn placed_bodies_centre(doc: &Document, st: &ModelState, bodies: &[crate::BodyName], frame: &crate::Mat, turn: Option<&crate::Mat>) -> Result<Vec3> {
-    centre_seen(st, bodies, turn, |b| {
-        let from = body_world(doc, b);
-        if from == *frame { Ok(None) } else { crate::construct::frame_between(&from, frame).map(Some) }
-    })
+/// round them, in `frame`, the first one's. Factors that differ count from directions of `frame`
+/// (`turn`, else its axes), and the box is along those. A factor that is the same every way
+/// (`even`) has none, so the box round bodies of parts placed apart is along the design's axes:
+/// its centre is the same whichever of them is first.
+fn placed_bodies_centre(
+    doc: &Document,
+    st: &ModelState,
+    bodies: &[crate::BodyName],
+    frame: &crate::Mat,
+    turn: Option<&crate::Mat>,
+    even: bool,
+) -> Result<Vec3> {
+    let together = |along: &crate::Mat| {
+        centre_seen(st, bodies, turn, |b| {
+            let from = body_world(doc, b);
+            if from == *along { Ok(None) } else { crate::construct::frame_between(&from, along).map(Some) }
+        })
+    };
+    if !even || stand_together(doc, st, bodies.iter().map(|n| n.0.as_str())) {
+        return together(frame);
+    }
+    Ok(crate::apply_point(&crate::construct::frame_between(&crate::IDENTITY, frame)?, together(&crate::IDENTITY)?))
+}
+
+/// Whether the bodies `names` of `st` all have one frame where their parts are placed, as those of
+/// one part do.
+fn stand_together<'a>(doc: &Document, st: &ModelState, names: impl Iterator<Item = &'a str>) -> bool {
+    let mut frames = names.filter_map(|n| st.body(n)).map(|b| body_world(doc, b));
+    frames.next().is_none_or(|first| frames.all(|frame| frame == first))
 }
 
 /// The centre of the box round `bodies`, each moved by what `there` says of it.
@@ -40478,7 +40504,7 @@ fn eval_feature_kind(
             let o = match about {
                 None => origin.0,
                 Some(ScaleAbout::Centre) => match &first {
-                    Some(frame) => placed_bodies_centre(doc, st, &resolved_bodies, frame, along)?,
+                    Some(frame) => placed_bodies_centre(doc, st, &resolved_bodies, frame, along, k == [k[0]; 3])?,
                     None => bodies_centre(st, &resolved_bodies, along)?,
                 },
                 Some(ScaleAbout::Pick { at, .. }) => {
