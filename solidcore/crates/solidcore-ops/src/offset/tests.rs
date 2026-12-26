@@ -26148,3 +26148,70 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// #39661: the 40 x 30 x 15 block with the two top edges at its corner (40, 30) rounded by 1,
+/// grown with round edges wherever it stands. It was refused from about 1000 mm off the origin
+/// (nearer for a larger distance): the tube about the edge between the two rounds was not proved
+/// regular there. The block is convex, so by Steiner's formula its parallel body at `d` has the
+/// volume `V + S d + M d^2 + 4/3 pi d^3`, `S` the block's area and `M` the integral of its mean
+/// curvature: `1 / (2 r)` over the rounds, and half the angle between the faces' normals along
+/// each edge. At the height `r sin p` over a round's axis it has cut `r (1 - cos p)` off the
+/// length of the other, the two meet where their normals are `acos(sin^2 p)` apart, and that edge
+/// runs `r sqrt(1 + sin^2 p) dp`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_block_with_two_rounds_meeting_grows_wherever_it_stands() {
+    all_fixes();
+    let r = 1.0;
+    let gap = 1.0 - PI / 4.0;
+    let rounds = r * (35.0 * PI - r * (PI - 2.0));
+    let v = 18_000.0 - 70.0 * gap * r * r + (5.0 / 3.0 - PI / 2.0) * r * r * r;
+    // the top, the bottom, the two sides under the rounds, the two sides the rounds end on
+    let s =
+        (40.0 - r) * (30.0 - r) + 1200.0 + 70.0 * (15.0 - r) + 1050.0 - 2.0 * gap * r * r + rounds;
+    let mitre = integral(0.0, PI / 2.0, |p| {
+        let up = p.sin() * p.sin();
+        up.min(1.0).acos() * (1.0 + up).sqrt()
+    });
+    // the square edges: nine straight ones, 270 - 5 r long in all, and the rounds' two end arcs
+    let square = 270.0 - 5.0 * r + PI * r;
+    let m = rounds / (2.0 * r) + PI / 4.0 * square + 0.5 * r * mitre;
+    let grown = |d: f64| v + s * d + m * d * d + 4.0 / 3.0 * PI * d * d * d;
+    for (at, turn, distances) in [
+        ([0.0; 3], 0.0, &[0.5, 1.0][..]),
+        ([1000.0, 0.0, 0.0], 0.0, &[0.25, 0.5, 1.0, 2.0][..]),
+        ([0.0, 0.0, 800.0], 0.0, &[0.5][..]),
+        ([1000.0, 0.0, 0.0], PI / 6.0, &[0.5][..]),
+        ([-3000.0, 2000.0, 1000.0], 1.0, &[0.1, 0.5][..]),
+        ([10_000.0, 0.0, 0.0], 0.0, &[0.5][..]),
+    ] {
+        for &d in distances {
+            let b = make_box([0.0; 3], [40.0, 30.0, 15.0]).unwrap();
+            let edges = [
+                edge_at(&b, [40.0, 15.0, 15.0]),
+                edge_at(&b, [20.0, 30.0, 15.0]),
+            ];
+            blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+            assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+            b.transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+                .unwrap();
+            b.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ])
+            .unwrap();
+            offset_solid(&b, d, true).unwrap_or_else(|e| panic!("{at:?} {turn} {d}: {e:?}"));
+            b.check_solid().unwrap();
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at:?} {turn} {d}: {}", report.text);
+            assert!(
+                rel(volume(&b), grown(d)) < 1e-9,
+                "{at:?} {turn} {d}: {} against {}",
+                volume(&b),
+                grown(d)
+            );
+        }
+    }
+}

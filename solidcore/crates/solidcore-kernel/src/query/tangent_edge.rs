@@ -157,7 +157,9 @@
 //! regular where `1 - d (u . k) > 0`, `k = (c'' - (c'' . c') c' / |c'|^2) / |c'|^2` the
 //! curvature vector (no Frenet frame: `k` is defined, and small, where the edge is straight),
 //! and folds over itself past it. On a piece of `t`, `c'` and `c''` are enclosed from the
-//! edge's NURBS form (`curve_derivs_over`) and the normals from the uses' `F` (as above), and
+//! edge's NURBS form about its own point at the piece's middle (`curve_derivs_over_centred`: about
+//! the origin, a rational edge's enclosures widen with its distance from it, and the budget below
+//! decided by where the part stands), and the normals from the uses' `F` (as above), and
 //! `max over the arc of u . k` is bounded twice: from below by the arc's two ends (their
 //! enclosures' lower ends), or by `|k_p|` (`k_p` the projection of `k` on the arc's plane)
 //! where `k_p`'s direction is proved inside the arc; from above by `|k|` unless `k_p`'s
@@ -239,7 +241,7 @@
 //! off an end a knot line runs through) and `MAX_SPLITS` (12) times to bound it, on an explicit stack; each piece
 //! between the pcurves' knots evaluates at most `MAX_POINTS` (one million) points of a cross product of degree at most `MAX_DEGREE` (4096).
 
-use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
+use crate::blend::fillet_section::certificate::{curve_derivs_over_centred, NurbsCurve};
 use crate::blend::fillet_section::definition_box::{
     definition_enclosable, definition_partials_over_box, definition_partials_over_box_centred,
     gn_def_face_of, CentredPartials, GnDefFace,
@@ -3530,7 +3532,9 @@ fn tube_bounds(
     margin: Option<f64>,
 ) -> Option<(f64, f64)> {
     let one = Ivl::from(1.0);
-    let ders = curve_derivs_over(cn, s, 2, None).ok()?;
+    // about the piece's own middle: a derivative does not depend on where the edge is, and
+    // neither may the width of its enclosure (#39661)
+    let ders = curve_derivs_over_centred(cn, s, 2, None).ok()?;
     let (d1, d2) = (ders.get(1)?, ders.get(2)?);
     let c1 = [d1.x, d1.y, d1.z];
     let c2 = [d2.x, d2.y, d2.z];
@@ -4737,6 +4741,7 @@ fn crease_keeps_its_side(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::fillet_section::certificate::curve_derivs_over;
 
     /// The circle gate of the tube check: a circle made as a conic (rational quadratic arcs) is
     /// an exact circle about its axis; a polynomial curve near it (as an imported part's fitted
@@ -5004,6 +5009,49 @@ mod tests {
                 } else {
                     assert!(matches!(result, TubeRun::Undecided));
                 }
+            }
+        }
+    }
+
+    /// #39661: a tube is decided alike wherever its edge is. The edge is the mitre of two rounds
+    /// of radius 1 that meet at a block's corner: a quarter of the ellipse of half axes `sqrt 2`
+    /// and 1, whose largest curvature is `sqrt 2 / 1^2` at the end of its long axis. So `|k|`
+    /// alone proves the tube regular below `d = 1 / sqrt 2 = 0.7071` and never past it. About the
+    /// origin the enclosures of this rational curve grew with its distance from it, and at
+    /// 1000 the pieces ran out at `d = 0.5`.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
+    fn a_mitres_tube_is_decided_alike_wherever_it_is() {
+        let k = Kernel::default();
+        let w = 0.5_f64.sqrt();
+        for [x, y, z] in [
+            [0.0, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [0.0, 0.0, 800.0],
+            [-3000.0, 2000.0, 1000.0],
+            [10_000.0, 10_000.0, 10_000.0],
+        ] {
+            let mut pw = Vec::new();
+            for ([a, b, c], w) in [
+                ([39.0, 29.0, 15.0], 1.0),
+                ([40.0, 30.0, 15.0], w),
+                ([40.0, 30.0, 14.0], 1.0),
+            ] {
+                pw.extend([(a + x) * w, (b + y) * w, (c + z) * w, w]);
+            }
+            let cn = NurbsCurve {
+                p: 2,
+                n: 3,
+                u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                pw,
+            };
+            for (d, regular) in [(0.1, true), (0.5, true), (0.7, true), (0.72, false)] {
+                let run = tube_run(&k, &cn, None, Ivl::from(1.0), d, false, &[0.0, 1.0]).unwrap();
+                assert_eq!(
+                    matches!(run, TubeRun::Regular),
+                    regular,
+                    "d {d} at ({x}, {y}, {z})"
+                );
             }
         }
     }
