@@ -715,6 +715,17 @@ not planned either. Tests:
 `a_round_whose_rail_crosses_a_smooth_edge_onto_a_plane_before_its_end_is_built_on_the_plane`
 and its neighbours in `solidcore-ops/tests/tangent_rollover.rs` (module `strip_step`).
 
+A round that rolls right across a flat strip whose end edge is rounded too leaves nothing of that
+edge between the corner and the strip's smooth far edge, and the corner's trace is refused. Rounds of
+one radius are then built with the strip out of the body: the wedge between it and the cylinder
+beyond, carried on to the wall, lies behind the ball, so it is joined on (or cut off, where the
+cylinder curves away) without changing the result, and the end edge and its neighbour become one
+arc. The plan is the kernel's (`blend/strip_under_round.rs`): a strip of four edges between a plane
+wall and a cylinder along it, with plane ends, those the wedge stops flush with square to it. It
+is asked before anything is built, and a round that leaves any of the strip has no plan. Tests:
+`solidcore-ops/tests/tangent_rollover.rs` `a_corner_s_rounds_past_a_flat_strip_build` and its
+neighbours.
+
 An end that is not planned, whose rail passes the far end of its side edge and rolls over a
 smooth edge there, wholly before the end face, ends on the edge between the face reached and
 the end face; the rollover after the trace finds that point. A straight side edge gives the
