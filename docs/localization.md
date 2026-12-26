@@ -79,6 +79,58 @@ mass" row in Design properties. So the same words can appear in both cases, as a
 link or row beside it (New Design in the File menu, New design on the home screen). Two buttons
 on one page never differ only by case; give them different words.
 
+## English UI text by role
+
+Choose the wording for the place where the text appears. The examples below illustrate
+the rule for new text. A command and a field can refer to the same thing.
+
+| Role | Guidance | Example |
+| --- | --- | --- |
+| Command | Use title case and keep CAD acronyms intact. | Export STEP |
+| Field, heading or option | Use sentence case. | In Extrude, label the field “Extent type”. |
+| Action button | Name the outcome in sentence case. | “Apply” keeps the tool open. “Finish” ends placement. |
+| Tooltip | Describe the effect in the present tense. | Line — “Draws a straight segment between two points.” |
+| Tool hint | Give the next step as an imperative. Use “you” only to clarify who makes a choice. | Line — “Pick the start point.” |
+| Menu action | Use an ellipsis (…) when more input is required to complete the action. | Save As… needs a file name. File → Settings opens a submenu. |
+| Progress and result | Distinguish work in progress from a completed action. | “Saving {path}…” then “Saved {path}.” |
+| Error | Name the item, cause and next step. | “Could not save {path}. The folder is read-only. Choose another folder.” |
+| Clipped text | Let the control shorten the label. Keep the full text in the catalog. | “Extent ty…” indicates hidden text. |
+
+Opening a destination such as Preferences is a separate case. Keep the existing
+“Preferences…” label until the project settles a convention for these windows.
+
+### Hover help
+
+Explain what the control means or changes in one short sentence in the present tense.
+Include the unit when unclear. For a disabled action, name the prerequisite when known.
+Keep essential instructions and errors visible without hover.
+
+| Control | Adds no explanation | Explains the effect |
+| --- | --- | --- |
+| Field | Extent type | Determines where the extrusion ends. |
+| Checkbox | Reverse direction | Extends the profile on the opposite side of the sketch plane. |
+| Value | 5° | Sets the angle of the side walls in degrees. |
+| Icon | Eye | Hides this body in the viewport. |
+| Disabled button | OK | Select a cylindrical face to create a thread. |
+
+A clipped name still needs its full text. Show that first, with any explanation on a
+separate line. Keep the accessible name and keyboard shortcut available.
+
+**Review new and changed messages**
+
+- Check each use in context, including entries in `assets/locales/pending/*.json`.
+  Check shared labels by role and report exceptions with examples.
+- Match the [glossary](book/src/reference/glossary.md) across commands, fields and hints.
+  Follow each language’s conventions for capitalization and forms of address.
+- Keep command IDs, search aliases, placeholders and stored expressions intact.
+
+## English spelling
+
+Use US English for the source text in `en.json` and the `en` section of pending files.
+For example, write “color”, “center” and “recognize”. Review the **displayed value**,
+including messages with placeholders. A key such as `Colour` can display “Color”.
+Keep stable keys, command IDs, input syntax and proper names unchanged.
+
 ## English (UK)
 
 `en-GB.json` holds only the English messages whose spelling differs in UK English (Centre,
