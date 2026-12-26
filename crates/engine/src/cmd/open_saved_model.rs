@@ -10,7 +10,8 @@
 //! A body an older version kept as saved, because it could not read the feature that makes it, is
 //! there twice once that feature builds again: one of the two is left out
 //! ([`super::kept_body::settle_built_again`]), as part of the open, so Undo never brings it back.
-//! A body the rebuild has and the saved model has not is shown, and said.
+//! A body the rebuild has and the saved model has not is shown, and said, unless a body kept as it
+//! was saved already contains it: then it goes with the rebuilt one.
 //! A step that built when the design was saved and fails now is named. The bodies it works on that
 //! the saved model no longer has, such as the tool of a Combine, were used up by it: a Remove
 //! feature takes them away again (in the same undo step), unless a body that differs could not be
@@ -1388,7 +1389,8 @@ fn free_name(doc: &Document, name: String) -> String {
 struct Early {
     saved: Arc<SavedModel>,
     opened: Arc<Document>,
-    /// The model as rebuilt before the edit.
+    /// The model as rebuilt before the edit: every step, and what it ends with.
+    model: solidcraft_doc::Model,
     rebuilt: Arc<ModelState>,
     /// The bodies of it that came out differently: name and how.
     bodies: Vec<(String, String)>,
@@ -1561,9 +1563,12 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
     let refused = refused_steps(&s.model.results, &early.refused);
     let used_before = all_used_up(&early.opened, early.refused.iter().copied(), &original, &early.rebuilt);
     let used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), &saved, &now);
+    // An edit of a body that a refused step used up is no edit of the saved body, which may only
+    // have a face of it. Once the edit took that step away, its bodies are there on their own: that
+    // is an edit of the saved body, which still shows what the step did.
     let edit_changed = |name: &str| {
-        let was = with_pieces(&original, &early.rebuilt, name, &used_before);
-        let is = with_pieces(&saved, &now, &now_called(name), &used);
+        let was = stands_for(&early.model, &original, &early.rebuilt, name, &used_before);
+        let is = stands_for(&s.model, &saved, &now, &now_called(name), &used);
         let new_piece = is.iter().any(|n| !was.iter().any(|w| now_called(w) == *n));
         new_piece
             || was.iter().any(|w| match (early.rebuilt.body(w), now.body(&now_called(w))) {
@@ -1683,7 +1688,9 @@ fn keep_bodies(
             used.push((step, bodies.into_iter().collect()));
         }
     }
-    let all_used = all_used_up(&s.doc, refused.iter().map(|step| step.feature), saved_state, &rebuilt);
+    // Those bodies, and the ones that stay: none goes with a kept body that holds it or has a face of it.
+    let mut apart = all_used_up(&s.doc, refused.iter().map(|step| step.feature), saved_state, &rebuilt);
+    apart.extend(edited.iter().flat_map(|edited| edited.stay.iter().cloned()));
     let total = changes.len();
     if total == 0 && used.is_empty() {
         return (warnings, BTreeMap::new());
@@ -1697,7 +1704,7 @@ fn keep_bodies(
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
     // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
-    let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
+    let mut candidates: Vec<(&ModelBody, String, bool, Frozen, std::collections::BTreeSet<String>)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
         let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
@@ -1715,7 +1722,7 @@ fn keep_bodies(
             continue;
         }
         match freeze_as_saved(s, body) {
-            Ok(frozen) => candidates.push((body, why, still_built, frozen)),
+            Ok(frozen) => candidates.push((body, why, still_built, frozen, stands_for(&s.model, saved_state, &rebuilt, &body.name, &apart))),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
@@ -1743,20 +1750,33 @@ fn keep_bodies(
         let mut doc: Document = (*before.doc).clone();
         let mut kept: Vec<Kept> = Vec::new();
         let mut failed: Vec<usize> = Vec::new();
-        for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
+        // The new bodies taken away so far: one that two saved bodies contain goes once.
+        let mut gone = std::collections::BTreeSet::new();
+        for (i, (body, why, still_built, frozen, stood_for)) in candidates.iter().enumerate() {
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay, and a piece
             // that lies in another saved body goes with that one.
-            let mut removed = with_pieces(saved_state, &rebuilt, &body.name, &all_used);
-            removed.retain(|name| of_saved.get(name).is_none_or(|holder| *holder == body.name));
-            removed.extend(of_saved.iter().filter(|(_, holder)| **holder == body.name).map(|(name, _)| name.clone()));
+            let here = |name: &&String| of_saved.get(*name).is_none_or(|holder| *holder == body.name);
+            let stood_for: BTreeSet<String> = stood_for.iter().filter(here).cloned().collect();
+            let mut own = BTreeSet::from([body.name.clone()]);
+            add_split_pieces(&mut own, saved_state, &rebuilt);
+            own.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
+            // Of a body that is not built any more, only others it contains are left to take away.
+            let others = !*still_built && !stood_for.is_subset(&own);
+            let mut removed = stood_for;
+            removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
+            let made = of_saved.iter().filter(|(name, holder)| **holder == body.name && !apart.contains(*name));
+            removed.extend(made.map(|(name, _)| name.clone()));
+            removed.retain(|name| !gone.contains(name));
             if !*still_built {
                 removed.remove(&body.name);
             }
-            removed.extend(renamed.get(body.name.as_str()).into_iter().flatten().cloned());
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
-            match keep_body(&mut doc, &before.doc, body, &removed, frozen) {
-                Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
+            match keep_body(&mut doc, &before.doc, body, (&removed, others), frozen) {
+                Ok(k) => {
+                    kept.push(Kept { index: i, why: why.clone(), ..k });
+                    gone.extend(removed.into_iter().map(|b| b.0));
+                }
                 Err(e) => {
                     warnings.push(not_kept(&body.name, why, &e.to_string()));
                     failed.push(i);
@@ -1927,12 +1947,53 @@ struct Kept {
     map: std::collections::BTreeMap<String, Option<String>>,
 }
 
+/// The bodies of `rebuilt` that the body `name` of `saved` stands for: itself with its pieces
+/// ([`with_pieces`]), and those it already contains with theirs (#35653). A Join merged them then
+/// and leaves them apart now: shown beside it, their material would be there twice. Those of
+/// `apart` do not count as contained: a step that fails now had used them up, and a Cut leaves
+/// a face of its tool on the body too.
+fn stands_for(model: &solidcraft_doc::Model, saved: &ModelState, rebuilt: &ModelState, name: &str, apart: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut names = with_pieces(saved, rebuilt, name, apart);
+    let Some(body) = saved.body(name) else { return names };
+    let again = rebuilt.body(name);
+    for new in rebuilt.bodies.iter().filter(|b| saved.body(&b.name).is_none()) {
+        if contains(model, body, again, new) {
+            names.extend(with_pieces(saved, rebuilt, &new.name, apart).into_iter().filter(|name| !apart.contains(name)));
+        }
+    }
+    names
+}
+
+/// Whether the saved body `saved` already contains the rebuilt body `new`: it has a face that `new`
+/// had when its feature made it, and that the rebuild of `saved` (`again`) has not. A face `new` got
+/// later does not count: a tool joined to `saved` then may be on `new` now.
+fn contains(model: &solidcraft_doc::Model, saved: &ModelBody, again: Option<&ModelBody>, new: &ModelBody) -> bool {
+    let faces = |body: &ModelBody| -> std::collections::BTreeSet<String> {
+        let names = face_names(body);
+        names.iter().filter(|n| !n.is_empty()).map(|n| strip_piece(n).to_string()).collect()
+    };
+    let Some(made) = model.result(new.feature).and_then(|r| r.state.body(&new.name)).map(faces) else { return false };
+    let (had, has) = (faces(saved), again.map(faces).unwrap_or_default());
+    made.iter().any(|n| had.contains(n) && !has.contains(n))
+}
+
+/// What the Remove feature in front of a saved body is called, before that body's name, when it
+/// takes away only other bodies the saved one contains: the body itself is not built (#35653).
+pub(super) const REMOVE_OTHERS: &str = "Remove Bodies in ";
+
 /// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
-/// does: a Remove feature for the rebuilt body and its newly separated pieces, and a base
+/// does: a Remove feature for the rebuilt body and the new bodies that go with it, and a base
 /// feature with its B-rep. A body that had no material of its own took its copy seed's in
 /// `opened` (the design as it opened); the base feature makes it no copy any more, so that
-/// material becomes its own. All or nothing: on an error `doc` is as it was.
-fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &[BodyName], frozen: &Frozen) -> crate::Result<Kept> {
+/// material becomes its own. With `others`, the rebuilt body is not among the `removed`, and the
+/// Remove feature is called so ([`REMOVE_OTHERS`]). All or nothing: on an error `doc` is as it was.
+fn keep_body(
+    doc: &mut Document,
+    opened: &Document,
+    body: &ModelBody,
+    (removed, others): (&[BodyName], bool),
+    frozen: &Frozen,
+) -> crate::Result<Kept> {
     let (step, records) = match &frozen.payload {
         FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
         FrozenPayload::Step(st) => (st.clone(), None),
@@ -1940,7 +2001,7 @@ fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &
     let mut next = doc.clone();
     let mut added = Vec::new();
     if !removed.is_empty() {
-        let name = free_name(&next, format!("Remove {}", body.name));
+        let name = free_name(&next, format!("{}{}", if others { REMOVE_OTHERS } else { "Remove " }, body.name));
         added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec(), body_features: Vec::new() }, Some(&name))?);
     }
     let base_name = free_name(&next, format!("{} Saved Model", body.name));
@@ -2490,7 +2551,7 @@ impl Session {
                     rebuilt.state(),
                 );
                 let bodies = differs.iter().map(|(name, _, why)| (name.clone(), why.clone())).collect();
-                Some(Arc::new(Early { saved, opened: recheck.doc.clone(), rebuilt: state, bodies, refused, new }))
+                Some(Arc::new(Early { saved, opened: recheck.doc.clone(), model: rebuilt.clone(), rebuilt: state, bodies, refused, new }))
             });
             if early.is_some() {
                 self.recheck = Recheck::start_after(self.doc.clone(), None, None, early, self.model.state(), self.validation());
@@ -3046,6 +3107,7 @@ mod tests {
         super::Early {
             saved,
             opened: opened.doc.clone(),
+            model: opened.model.clone(),
             rebuilt: opened.model.state(),
             bodies: Vec::new(),
             refused: refused.then_some(combine).into_iter().collect(),
