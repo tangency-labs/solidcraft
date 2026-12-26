@@ -283,7 +283,7 @@ fn sound_or_refused_unchanged(moves: &[(usize, f64, [f64; 3])]) {
             assert!(
                 matches!(
                     e.failure().map(|f| &f.reason),
-                    Some(solidcore::error::Reason::Offset(_))
+                    Some(Reason::Offset(_))
                 ),
                 "not an offset refusal: {e}"
             );
@@ -585,8 +585,8 @@ fn a_half_plane_moved_past_a_revolutions_turn_is_refused() {
     assert!(
         matches!(
             e.failure().map(|f| &f.reason),
-            Some(solidcore::error::Reason::Offset(
-                solidcore::error::offset::OffsetFailure::ReachUncertified { .. }
+            Some(Reason::Offset(
+                OffsetFailure::ReachUncertified { .. }
             ))
         ),
         "{e:?}"
