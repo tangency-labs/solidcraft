@@ -2005,13 +2005,18 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         }
         crate::extrude_face_snap::set(drawn.as_ref().and_then(|(_, stop, _)| stop.clone()));
         reverse = matches!(drawn, Some((_, _, true)));
-        if let Some((ts, _, _)) = drawn {
+        if let Some((ts, stop, _)) = drawn {
             if (to_span.is_some() || symmetric_scale != 1.0)
                 && shown_value != original_shown
                 && let Ok(v) = crate::length_input::eval(&app.session.doc, &shown_value, ValueKind::Length)
             {
-                let step = snap_step(half_height, grid_ctx);
-                *value = format_len_drag(&app.session.doc, (v - baseline) / symmetric_scale, step, decimals);
+                let v = (v - baseline) / symmetric_scale;
+                // A free pull, and one that stopped at a face, keeps its exact size, as the arrow wrote it.
+                *value = if crate::tool_modifiers::manipulator_free() || stop.is_some() {
+                    format_len(&app.session.doc, v)
+                } else {
+                    format_len_drag(&app.session.doc, v, snap_step(half_height, grid_ctx), decimals)
+                };
             }
             let behind = pattern_split.map_or(half, |(_, behind)| l * behind);
             // A wall thinner than the arrow is long: the one arrow crosses all of it.

@@ -103,6 +103,13 @@ fn pull(h: &mut Harness, by: [f64; 3]) {
     h.settle();
 }
 
+/// Pull the arrow `by` with Alt held: without steps.
+fn pull_freely(h: &mut Harness, by: [f64; 3]) {
+    let (from, to) = pull_points(h, by);
+    h.step(&json!({"drag": [from, to], "steps": 12, "alt": true})).unwrap();
+    h.settle();
+}
+
 fn pointer(h: &mut Harness, at: [f64; 2], press: Option<bool>) {
     let pos = egui::pos2(at[0] as f32, at[1] as f32);
     let mut events = vec![egui::Event::PointerMoved(pos)];
@@ -226,6 +233,29 @@ fn a_shells_arrow_turns_with_its_direction() {
     ok(&mut h);
     let (_, size) = measured(&mut h);
     assert!(near(size, [42.0, 32.0, 21.0], 1e-6), "{size:?}");
+}
+
+/// Both: a free pull keeps the exact thickness, twice the way of the pointer, down to the thinnest
+/// wall there is. In the two decimals of a pull in steps, that one is 0.
+#[test]
+fn a_free_pull_of_a_wall_on_both_sides_is_not_rounded() {
+    let mut h = block();
+    let top = face(&h, "Body1", TOP);
+    open(&mut h, "solid.shell", vec![top]);
+    choose(&mut h, "both");
+    let thickness = |h: &mut Harness| {
+        let text = text(h);
+        h.app.session.doc.eval(&text, solidcraft_engine::doc::expr::Kind::Length).unwrap()
+    };
+    pull_freely(&mut h, [0.0, -0.777, 0.0]);
+    let free = thickness(&mut h);
+    assert!((free - 3.554).abs() < 0.1, "{free}");
+    assert!((free * 100.0 - (free * 100.0).round()).abs() > 1e-6, "not a whole hundredth: {free}");
+    pull_freely(&mut h, [0.0, 6.0, 0.0]);
+    assert!((thickness(&mut h) - 0.002).abs() < 1e-12, "{}", text(&mut h));
+    // In steps as before.
+    pull(&mut h, [0.0, -2.0, 0.0]);
+    assert_eq!(text(&mut h), "4.00 mm");
 }
 
 /// Without a rim the arrow stands on the largest flat face that stays: for a closed hollow and
