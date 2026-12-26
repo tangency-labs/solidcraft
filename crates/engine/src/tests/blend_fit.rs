@@ -2044,12 +2044,14 @@ fn the_steps_after_a_whole_tunnel_round_build() {
 /// The shell above with other walls and rounds: past the wall's end the round's surface runs on
 /// off the tunnel's swept arch, and the shell was refused there. The volumes are those of the
 /// same body read from STEP and shelled, where a round is a plain surface; on their meshes
-/// (chord 0.001) every inner point is the wall from the outside within 0.001.
+/// (chord 0.001) every inner point is the wall from the outside within 0.001. A round of 0.3 with a
+/// wall of 0.12 built before, as 0.73.0 builds it: there the round's definition reaches far enough.
 #[test]
 fn a_shell_after_a_whole_tunnel_round_builds_at_every_wall() {
-    for (radius, walls) in
-        [("0.3", [("0.05", 2.122_535), ("0.15", 5.953_104), ("0.2", 7.668_941)].as_slice()), ("0.2", [("0.1", 4.075_631)].as_slice())]
-    {
+    for (radius, walls) in [
+        ("0.3", [("0.05", 2.122_535), ("0.12", 4.860_672), ("0.15", 5.953_104), ("0.2", 7.668_941)].as_slice()),
+        ("0.2", [("0.1", 4.075_631)].as_slice()),
+    ] {
         let (mut s, _) = opened_as_saved("reduced-tunnel-round-shell-wall-0.69.0.sc");
         run(&mut s, "parameters.change", json!({"name": "d1", "expression": "3.675"}));
         run(&mut s, "timeline.suppress", json!({"feature": "Shell1", "suppressed": true}));
