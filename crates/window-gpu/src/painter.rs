@@ -8,6 +8,8 @@
 //! `macos-window-resize-jitter-fix` feature; and its `expect`s are warnings instead. A frame that
 //! meets a driver reset is skipped instead of ending the app ([`survive_device_loss`], #14544), and
 //! a device that refuses egui's renderer is an error instead of a crash ([`OpenError`], #26819).
+//! Taking one window away drops that window's surface, not every window's ([`Painter::set_window`],
+//! #36882).
 
 use core::num::NonZeroU32;
 use egui::epaint;
@@ -343,10 +345,14 @@ impl Painter {
         Ok(())
     }
 
-    /// Updates (or clears) the [`winit::window::Window`] associated with the [`Painter`]
+    /// Updates (or clears) the [`winit::window::Window`] of the viewport `viewport_id`.
     ///
     /// This creates a [`wgpu::Surface`] for the given Window (as well as initializing render
     /// state if needed) that is used for egui rendering.
+    ///
+    /// `None` drops that viewport's surface alone. egui-wgpu's painter drops every window's, and a
+    /// window that stays open gets no new one: the main window stopped updating once a panel's
+    /// window was made again (#36882).
     ///
     /// This must be called before trying to render via
     /// [`paint_and_update_textures`](Self::paint_and_update_textures)
@@ -374,10 +380,11 @@ impl Painter {
                 self.add_surface(surface, viewport_id, &window, size).await?;
             }
         } else {
-            log::warn!("No window - clearing all surfaces");
-            self.surfaces.clear();
+            self.surfaces.remove(&viewport_id);
+            self.depth_texture_view.remove(&viewport_id);
+            self.msaa_texture_view.remove(&viewport_id);
             if let Some(host) = &self.surface_host {
-                host.release_all(true);
+                host.release(viewport_id);
             }
         }
         Ok(())

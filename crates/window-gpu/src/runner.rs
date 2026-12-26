@@ -516,8 +516,7 @@ impl Shared {
     }
 
     /// Close the windows of the `ids` viewports and forget their surfaces, so the loop's next
-    /// [`Self::open_pending`] opens them again on the current device. Only their surfaces go:
-    /// `Painter::set_window` with no window would forget every window's.
+    /// [`Self::open_pending`] opens them again on the current device.
     fn reopen_windows(&mut self, ids: &[ViewportId]) {
         if ids.is_empty() {
             return;
