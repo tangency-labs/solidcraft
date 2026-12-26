@@ -176,6 +176,24 @@ fn the_same_constraint_twice_adds_nothing() {
     assert_eq!(sk.constraints.len(), n);
 }
 
+/// #39496: Tangent on two straight lines, sketch axes included, names the tools that make a circle
+/// touching both or a rounded corner, and changes nothing; with a circle it still holds.
+#[test]
+fn tangent_on_two_lines_points_to_the_tools_that_round_them() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 40]], "ids": ["l2"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [60, 20], "radius": 5, "id": "c1"}));
+    let before = s.doc.to_json();
+    let cmd = "sketch.constraint.tangent";
+    for (a, b) in [("l1", "l2"), ("l2", "l1"), ("l1", "y")] {
+        let refused = s.execute(cmd, &json!({"a": a, "b": b})).unwrap_err().to_string();
+        assert_eq!(refused, format!("invalid parameters for `{cmd}`: {}", crate::cmd::TANGENT_TWO_LINES), "{a}, {b}");
+        assert_eq!(s.doc.to_json(), before, "{a}, {b}");
+    }
+    run(&mut s, cmd, json!({"a": "l1", "b": "c1"}));
+}
+
 /// Tangent between the same line and circle, picked three times, leaves one Tangent constraint
 /// (#1174: each pick added another). The second and third picks create nothing and hand back
 /// the first as redundant, and the degrees of freedom stay where the first tangent left them.
