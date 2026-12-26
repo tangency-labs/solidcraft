@@ -370,6 +370,80 @@ fn removes_the_eight_top_rim_rounds_and_keeps_all_four_upright_rounds() {
     );
 }
 
+/// The top rim of a block with only some upright edges rounded: over a sharp upright edge
+/// two rim rounds meet at a mitre, an edge where they are not tangent. The rim comes off as
+/// one chain, and each mitre closes to the block's corner, where the upright edge ends again.
+#[test]
+fn removes_a_top_rim_whose_rounds_meet_at_mitres_over_sharp_upright_edges() {
+    let corners = [(0.0, 0.0), (20.0, 0.0), (20.0, 12.0), (0.0, 12.0)];
+    let d = 3.0 / 2.0_f64.sqrt();
+    // The crest of an upright round, on the diagonal of its corner.
+    let crests = [
+        (3.0 - d, 3.0 - d),
+        (17.0 + d, 3.0 - d),
+        (17.0 + d, 9.0 + d),
+        (3.0 - d, 9.0 + d),
+    ];
+    // No upright rounded (four mitres), one, two next to each other, two at opposite
+    // corners, three.
+    for rounded in [&[][..], &[0], &[0, 1], &[0, 2], &[0, 1, 2]] {
+        let mut k = Kernel::default();
+        let n = rounded.len();
+        let mut block = create_box(&mut k, Point3::ZERO, 20.0, 12.0, 8.0).unwrap();
+        if n > 0 {
+            round_edges(&mut k, &mut block, 3.0, |p| {
+                (p[0].z - p[2].z).abs() > 7.9
+                    && rounded.iter().any(|&i| {
+                        (p[1].x - corners[i].0).abs() < 1e-7 && (p[1].y - corners[i].1).abs() < 1e-7
+                    })
+            });
+        }
+        assert_eq!(block.face_list().len(), 6 + n, "uprights {rounded:?}");
+        round_edges(&mut k, &mut block, 1.0, |p| {
+            p.iter().all(|p| (p.z - 8.0).abs() < 1e-7)
+        });
+        let rim = round_faces(&block, 8.0);
+        assert_eq!(rim.len(), 4 + n, "uprights {rounded:?}");
+
+        let crest: Vec<_> = [(10.0, 0.0), (20.0, 6.0), (10.0, 12.0), (0.0, 6.0)]
+            .into_iter()
+            .chain(rounded.iter().map(|&i| crests[i]))
+            .map(|(x, y)| Point3::new(x, y, 8.0))
+            .collect();
+        // The sharp block again, less (1 - pi/4) 3^2 of its outline at each rounded corner;
+        // a rounded corner trades 2 x 3 of the outline's length for a quarter circle.
+        let outline = 240.0 - n as f64 * (1.0 - PI / 4.0) * 9.0;
+        let length = 64.0 - n as f64 * (6.0 - 1.5 * PI);
+        removes_chain(
+            &mut k,
+            &mut block,
+            &rim,
+            &crest,
+            [8.0 * outline, 2.0 * outline + 8.0 * length],
+        );
+        assert_eq!(
+            block.edges().ids().count(),
+            12 + 3 * n,
+            "uprights {rounded:?}"
+        );
+        assert_eq!(
+            block.vertices().ids().count(),
+            8 + 2 * n,
+            "uprights {rounded:?}"
+        );
+        // Over a sharp upright edge the top and both walls meet at the block's corner again.
+        for (i, &(x, y)) in corners.iter().enumerate() {
+            if !rounded.contains(&i) {
+                assert_eq!(
+                    faces_at(&k, &mut block, Point3::new(x, y, 8.0)),
+                    3,
+                    "uprights {rounded:?}: corner ({x}, {y})"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn removes_an_open_chain_between_two_ends_on_a_section_plane() {
     let mut k = Kernel::default();

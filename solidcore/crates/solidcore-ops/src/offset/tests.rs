@@ -20660,6 +20660,102 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
     }
 }
 
+/// #41139: only some of the upright edges are rounded, so over each sharp one two top rounds
+/// meet at a mitre. The cavity is the same sharp box whichever upright edges are rounded.
+#[test]
+fn shell_with_only_some_uprights_rounded_under_a_thinner_top_round() {
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+
+    all_fixes();
+    // Each upright edge, and a point of the top edge that runs round it once it is rounded.
+    let corners = [
+        ([0.0, 0.0, 12.5], [1.6, 0.8, 25.0]),
+        ([60.0, 0.0, 12.5], [58.4, 0.8, 25.0]),
+        ([60.0, 40.0, 12.5], [58.4, 39.2, 25.0]),
+        ([0.0, 40.0, 12.5], [1.6, 39.2, 25.0]),
+    ];
+    // One upright, two next to each other, two at opposite corners, three.
+    for rounded in [&[0][..], &[0, 1], &[0, 2], &[0, 1, 2]] {
+        let n = rounded.len();
+        let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+        let uprights: Vec<_> = rounded.iter().map(|&i| edge_at(&b, corners[i].0)).collect();
+        blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
+        let top: Vec<_> = [
+            [30.0, 0.0, 25.0],
+            [30.0, 40.0, 25.0],
+            [0.0, 20.0, 25.0],
+            [60.0, 20.0, 25.0],
+        ]
+        .into_iter()
+        .chain(rounded.iter().map(|&i| corners[i].1))
+        .map(|p| edge_at(&b, p))
+        .collect();
+        blend(&b, Blend::Round, &top, &[2.0], &[], Corners::Filled).unwrap();
+        // Six planes, n upright rounds, and a rim of four straight top rounds and n round
+        // the corners. The rim's sections join at two edges over a rounded upright and at
+        // one mitre over a sharp one: 4 + n joins, and as many edges and vertices on each
+        // of the bottom, the walls' tops and the top face.
+        assert_eq!(
+            b.counts().unwrap(),
+            [10 + 2 * n, 20 + 5 * n, 12 + 3 * n],
+            "the rounded box, uprights {rounded:?}"
+        );
+
+        let o = order(&b);
+        let bottom = b.face_at(&o, [30.0, 20.0, 0.0], 1.0).unwrap().unwrap();
+        let wall = 6.0;
+        shell_with(&b, &o, &[bottom], -wall, Contract::Closed)
+            .unwrap_or_else(|e| panic!("uprights {rounded:?}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "uprights {rounded:?}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "uprights {rounded:?}: {}", report.text);
+
+        // The outside loses its bottom face and gains the rim under the walls; the cavity
+        // is a box open below: five planes, twelve edges, eight vertices.
+        assert_eq!(
+            b.counts().unwrap(),
+            [15 + 2 * n, 32 + 5 * n, 20 + 3 * n],
+            "uprights {rounded:?}"
+        );
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
+        {
+            let brep = b.lock();
+            let surfaces = || brep.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+            for (axis, level) in [
+                (0, wall),
+                (0, 60.0 - wall),
+                (1, wall),
+                (1, 40.0 - wall),
+                (2, 25.0 - wall),
+            ] {
+                assert!(
+                    surfaces().map(Surface::kind).any(|s| {
+                        matches!(s, SurfaceKind::Plane(p)
+                            if p.evaluate_normal().to_array()[axis].abs() > 1.0 - 1e-10
+                                && (p.position().origin().to_array()[axis] - level).abs() < 1e-8)
+                    }),
+                    "uprights {rounded:?}: missing cavity plane at axis {axis}, coordinate {level}"
+                );
+            }
+        }
+
+        // The level sections: up to z = 23 the rectangle less (1 - pi/4) 4^2 at each rounded
+        // corner. Over the top two millimetres the outline moves in by d = 2 - s, with s the
+        // half chord of the radius-2 quarter circle: the rectangle is (56 + 2s)(36 + 2s), a
+        // rounded corner has radius 2 + s and a sharp one stays sharp. The integrals of s and
+        // s^2 over the height are pi and 16/3.
+        let lost_per_corner = (1.0 - PI / 4.0) * (1144.0 / 3.0 + 4.0 * PI);
+        let outer = 59_232.0 + 64.0 / 3.0 + 184.0 * PI - n as f64 * lost_per_corner;
+        let cavity = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (25.0 - wall);
+        let want = outer - cavity;
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "uprights {rounded:?}: volume {got} vs {want}"
+        );
+    }
+}
+
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
 /// and shelled inward by 3000 mm leaves 0.01 mm inner corner rounds that are 22 m tall.
 /// Re-recognising those inner cylinders through `Cone::is_nurb_surface_cylinder` must keep
