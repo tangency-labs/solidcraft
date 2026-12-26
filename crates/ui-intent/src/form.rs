@@ -90,6 +90,8 @@ pub enum Element<'a> {
         label: &'a str,
         expanded: bool,
         reveal: bool,
+        /// A checkbox in the heading that switches the section on: unticked, it stays folded.
+        check: Option<&'a mut bool>,
         children: Vec<Field<'a>>,
     },
     /// Settings and actions owned by a selected reference. Its ID survives reordering.
@@ -205,13 +207,21 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Value(label, text))
     }
     pub fn section(id: &'a str, label: &'a str, expanded: bool, children: Vec<Self>) -> Self {
-        Self::new(id, Element::Section { label, expanded, reveal: false, children })
+        Self::new(id, Element::Section { label, expanded, reveal: false, check: None, children })
     }
     pub fn options(id: &'a str, children: Vec<Self>) -> Self {
         Self::section(id, "Options", true, children)
     }
     pub fn advanced(id: &'a str, children: Vec<Self>) -> Self {
         Self::section(id, "Advanced", false, children)
+    }
+    /// Put a checkbox in a section's heading that switches the section on. Unticked, the section
+    /// stays folded and its heading does not open it; ticking it opens the section.
+    pub fn checked(mut self, value: &'a mut bool) -> Self {
+        if let Element::Section { check, .. } = &mut self.element {
+            *check = Some(value);
+        }
+        self
     }
     /// Open a disclosure once when a command specifically requests its contents.
     pub fn reveal(mut self, requested: bool) -> Self {

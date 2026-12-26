@@ -303,11 +303,16 @@ fn show(
             kit::value_row(ui, label, text);
             false
         }
-        Element::Section { label, expanded, reveal, children } => {
+        Element::Section { label, expanded, reveal, check, children } => {
             if reveal {
                 ui.ctx().data_mut(|data| data.insert_persisted(host_id, true));
             }
-            kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
+            let add = |ui: &mut egui::Ui| render_fields(ui, children, scoped);
+            match check {
+                Some(checked) => kit::section_with_check(ui, host_id, label, expanded, checked, add),
+                None => kit::section_with_key(ui, host_id, label, expanded, add),
+            }
+            .unwrap_or(false)
         }
         Element::Group { label, children, delete } => {
             let name = delete.target.strip_prefix("dialog:button:").and_then(|target| target.strip_suffix(":Delete")).unwrap_or(label);
