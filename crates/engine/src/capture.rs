@@ -322,17 +322,71 @@ pub fn png_transparent(scene: &mut Scene, cam: &Camera, width: u32, height: u32)
     Ok(Png { bytes, renderer })
 }
 
+/// For tests: this test's turn with the process's renderer. A test holds it while it draws with one
+/// it installed, or compares pictures drawn at different times: no other test then swaps the renderer
+/// (#41068). The one from before is back when it is dropped, also by a panic. A thread that has it
+/// can take it again; the others wait.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the renderer goes back when this is dropped"]
+pub struct TestRenderer {
+    before: (Option<Arc<Renderer>>, Option<Arc<SequenceRenderer>>),
+    /// `None` where this thread already had the turn. Dropped after `before` is put back.
+    turn: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Whether this thread has the turn.
+    static HAS_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestRenderer {
+    /// Wait for the turn and leave the renderer as it is.
+    pub fn hold() -> Self {
+        static TURN: Mutex<()> = Mutex::new(());
+        // A test that failed with it has put the renderer back: the next one goes on.
+        let turn = (!HAS_TURN.replace(true)).then(|| TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        Self { before: (installed(), installed_sequence()), turn }
+    }
+
+    /// [`Self::hold`], with `renderer` drawing until it is dropped.
+    pub fn install(renderer: Arc<Renderer>) -> Self {
+        let held = Self::hold();
+        install(renderer);
+        held
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for TestRenderer {
+    fn drop(&mut self) {
+        let (renderer, sequence) = std::mem::take(&mut self.before);
+        *RENDERER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = renderer;
+        *SEQUENCE_RENDERER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = sequence;
+        if self.turn.is_some() {
+            HAS_TURN.set(false);
+        }
+    }
+}
+
 /// For tests: a stand-in for the renderer the hosts install, a flat picture whose first byte
 /// counts the scene's meshes.
 #[cfg(test)]
-pub(crate) fn install_test_renderer() {
-    install(Arc::new(|scene: &Scene, _: &Camera, w: u32, h: u32| {
+fn flat_renderer() -> Arc<Renderer> {
+    Arc::new(|scene: &Scene, _: &Camera, w: u32, h: u32| {
         let mut rgba = vec![200; (w * h * 4) as usize];
         if let Some(first) = rgba.first_mut() {
             *first = scene.meshes.len() as u8;
         }
         Ok(Picture { rgba, renderer: "gpu" })
-    }));
+    })
+}
+
+/// For tests: [`flat_renderer`] installed while the test runs.
+#[cfg(test)]
+pub(crate) fn install_test_renderer() -> TestRenderer {
+    TestRenderer::install(flat_renderer())
 }
 
 #[cfg(test)]
@@ -398,10 +452,11 @@ mod tests {
     /// asked for meanwhile, off the window's thread, waits for it instead of failing (#1210).
     #[test]
     fn a_picture_thread_waits_for_a_renderer_that_is_coming() {
+        let _turn = TestRenderer::hold();
         coming(true);
         let installer = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(50));
-            install_test_renderer();
+            install(flat_renderer());
         });
         assert!(wait_for_renderer(Duration::from_secs(10)), "the renderer installed meanwhile is found");
         installer.join().unwrap();
@@ -410,6 +465,43 @@ mod tests {
         let t = Instant::now();
         let _ = wait_for_renderer(Duration::from_secs(10));
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// #41068: the renderer a test installs is gone when the test ends, and the one from before is
+    /// back, sequence too, also when the test fails; the next test still gets its turn. Until then
+    /// a test on another thread waits. Taken again on its own thread, it doesn't.
+    #[test]
+    fn a_tests_renderer_goes_back_when_the_test_ends_or_fails() {
+        let same = |a: &Arc<Renderer>| installed().is_some_and(|now| Arc::ptr_eq(&now, a));
+        let outer = TestRenderer::hold();
+        let (first, second) = (flat_renderer(), flat_renderer());
+        install(Arc::clone(&first));
+        install_sequence(Arc::new(|_, _, _| Ok(None)));
+        {
+            let _inner = TestRenderer::install(Arc::clone(&second));
+            clear_sequence();
+            assert!(same(&second) && installed_sequence().is_none());
+        }
+        assert!(same(&first) && installed_sequence().is_some(), "both are back");
+
+        let (waits, turns) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let _turn = TestRenderer::hold();
+            waits.send(()).unwrap();
+        });
+        assert!(turns.recv_timeout(Duration::from_millis(100)).is_err(), "another test waits");
+        drop(outer);
+        assert!(turns.recv_timeout(Duration::from_secs(60)).is_ok(), "then it has its turn");
+        other.join().unwrap();
+
+        let failing = Arc::clone(&second);
+        let failed = std::thread::spawn(move || {
+            let _renderer = TestRenderer::install(failing);
+            panic!("a test that fails while its renderer is installed");
+        });
+        assert!(failed.join().is_err());
+        let _turn = TestRenderer::hold();
+        assert!(!same(&first) && !same(&second), "nothing of them is left, and the next test has its turn");
     }
 
     #[test]

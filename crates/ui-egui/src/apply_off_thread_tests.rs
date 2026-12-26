@@ -1625,6 +1625,8 @@ fn sc_entries_differing(a: &std::path::Path, b: &std::path::Path) -> Vec<String>
 /// the batch run at once on the window thread.
 #[test]
 fn a_batch_ending_with_a_save_writes_it_on_the_save_worker() {
+    // The two files' thumbnails are compared: one renderer draws both (#41068).
+    let _renderer = solidcraft_engine::capture::TestRenderer::hold();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.preferences.agent_off_thread = true;
@@ -1789,7 +1791,7 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
 
     use crate::control::ControlRequest;
 
-    crate::gpu::install_cpu_picture_renderer();
+    let _renderer = crate::gpu::test_cpu_picture_renderer();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
@@ -1811,8 +1813,6 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
         }
         v
     };
-    // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
-    let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
     let cases = [
         ("active", json!({})),
         ("labelled", json!({"labels": "bodies"})),
@@ -1832,46 +1832,39 @@ fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
             }
             p
         };
-        for attempt in 0.. {
-            let drawn_by = renderer();
-            // Drawn on the window's thread, in the frame that takes it, as before.
-            h.app.apply_off_thread = None;
-            h.app.apply_gate = None;
-            let (req, reply) = ControlRequest::new("ui.render", ask("here"));
-            tx.send(req).unwrap();
+        // Drawn on the window's thread, in the frame that takes it, as before.
+        h.app.apply_off_thread = None;
+        h.app.apply_gate = None;
+        let (req, reply) = ControlRequest::new("ui.render", ask("here"));
+        tx.send(req).unwrap();
+        h.frames(1);
+        let here = reply.try_recv().unwrap_or_else(|_| panic!("{case}: not answered in the frame"));
+        // The desktop app, the render held beside the window until the test lets it go on.
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+        let (req, reply) = ControlRequest::new("ui.render", ask("beside"));
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+        let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+        assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+        go_on.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let beside = loop {
             h.frames(1);
-            let here = reply.try_recv().unwrap_or_else(|_| panic!("{case}: not answered in the frame"));
-            // The desktop app, the render held beside the window until the test lets it go on.
-            h.app.apply_off_thread = Some(Duration::ZERO);
-            let (go_on, gate) = std::sync::mpsc::channel();
-            h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
-            let (req, reply) = ControlRequest::new("ui.render", ask("beside"));
-            tx.send(req).unwrap();
-            h.frames(2);
-            assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
-            let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
-            assert_eq!(waiting, 1, "{case}: the render waits beside the window");
-            go_on.send(()).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(60);
-            let beside = loop {
-                h.frames(1);
-                if let Ok(v) = reply.try_recv() {
-                    break v;
-                }
-                assert!(std::time::Instant::now() < deadline, "{case}: no answer from beside the window");
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            h.app.apply_gate = None;
-            if renderer() != drawn_by && attempt < 5 {
-                continue;
+            if let Ok(v) = reply.try_recv() {
+                break v;
             }
-            assert_eq!(here["ok"], true, "{case}: {here}");
-            assert_eq!(beside["ok"], true, "{case}: {beside}");
-            assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
-            let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
-            assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
-            break;
-        }
+            assert!(std::time::Instant::now() < deadline, "{case}: no answer from beside the window");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        h.app.apply_gate = None;
+        assert_eq!(here["ok"], true, "{case}: {here}");
+        assert_eq!(beside["ok"], true, "{case}: {beside}");
+        assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
+        let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
+        assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
         if case == "hidden" {
             // Left out of that picture only: the design still shows it, with no undo step.
             let picture = |case: &str| std::fs::read(dir.join(format!("{case}-here.png"))).unwrap();
@@ -1892,7 +1885,7 @@ fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
     use crate::control::ControlRequest;
     use crate::control_job::Cancel;
 
-    crate::gpu::install_cpu_picture_renderer();
+    let _renderer = crate::gpu::test_cpu_picture_renderer();
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();

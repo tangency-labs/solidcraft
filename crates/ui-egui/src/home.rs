@@ -1576,7 +1576,7 @@ mod tests {
     #[ignore = "asset authoring: writes assets/samples/exports"]
     fn regenerate_sample_thumbnails() {
         use sha2::{Digest, Sha256};
-        assert!(crate::gpu::test_picture_renderer());
+        let _renderer = crate::gpu::test_picture_renderer().expect("a GPU to draw them");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/samples/exports");
         std::fs::create_dir_all(&dir).unwrap();
         let embedded = std::path::Path::new(env!("OUT_DIR")).join("package-inputs/assets/samples/exports");
@@ -1601,9 +1601,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn cached_recent_uses_a_separate_png_without_reading_or_changing_design_json() {
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-thumb-{}-{nonce}.solidcraft", std::process::id()));
         // Deliberately invalid design: a cached recent must not parse/evaluate it.
@@ -1628,9 +1628,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn portable_thumbnail_loads_without_a_local_picture_or_model_rebuild() {
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
         for body in &session.world_state().unwrap().bodies {
@@ -1682,9 +1682,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn transparent_recent_pictures_use_a_visible_portable_picture_or_regenerate_the_cache() {
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let own = std::env::temp_dir().join(format!("solidcraft-transparent-pictures-{}-{nonce}", std::process::id()));
         TEST_PICTURES.with(|d| *d.borrow_mut() = Some(own.join("pictures")));
@@ -1826,9 +1826,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn imported_step_picture_is_cached_under_its_source_without_a_save_path() {
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-import-thumb-{}-{nonce}.step", std::process::id()));
         let key = path.to_string_lossy().into_owned();
@@ -1881,9 +1881,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn portable_pictures_are_sent_before_any_cold_recent_is_built() {
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-fast-thumb-{}-{nonce}.solidcraft", std::process::id()));
         let key = path.to_string_lossy().into_owned();
@@ -2093,9 +2093,9 @@ mod tests {
     #[test]
     fn sample_card_makes_a_picture_and_opens() {
         solidcraft_engine_app::install();
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let (key, img, session) = make("sample:0");
         assert_eq!(key, "sample:0");
         let img = img.unwrap();

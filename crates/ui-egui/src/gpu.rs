@@ -353,6 +353,9 @@ mod cpu_picture_tests {
 
 #[cfg(test)]
 mod test_support {
+    #[cfg(not(target_arch = "wasm32"))]
+    use solidcraft_engine::capture::TestRenderer;
+
     /// Paint real egui textures and callbacks into a readable window target.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) struct EguiFixture {
@@ -528,29 +531,33 @@ mod test_support {
         bytes.chunks_exact(stride as usize).flat_map(|row| row[..size.width as usize * 4].iter().copied()).collect()
     }
 
-    /// For tests that look at pictures: install the headless GPU renderer (the CLI's). `false`, with
-    /// the reason printed, on a machine without a GPU adapter, and the test skips.
+    /// For tests that look at pictures: the headless GPU renderer (the CLI's), installed until what
+    /// this returns is dropped. `None`, with the reason printed, on a machine without a GPU adapter,
+    /// and the test skips.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn test_picture_renderer() -> bool {
+    pub(crate) fn test_picture_renderer() -> Option<TestRenderer> {
         match solidcraft_viewport_gpu::capture::shared(solidcraft_gpu::env::policy().unwrap_or_else(|e| panic!("{e}"))) {
-            Ok(c) => {
-                solidcraft_engine::capture::install(std::sync::Arc::new(move |scene, cam, w, h| {
-                    c.rgba(scene, cam, w, h)
-                        .map(|rgba| solidcraft_engine::capture::Picture { rgba, renderer: c.renderer() })
-                        .map_err(|e| e.to_string())
-                }));
-                true
-            }
+            Ok(c) => Some(TestRenderer::install(std::sync::Arc::new(move |scene, cam, w, h| {
+                c.rgba(scene, cam, w, h).map(|rgba| solidcraft_engine::capture::Picture { rgba, renderer: c.renderer() }).map_err(|e| e.to_string())
+            }))),
             Err(e @ solidcraft_viewport_gpu::GpuError::NoAdapter(_)) if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() => {
                 eprintln!("skipping: {e}");
-                false
+                None
             }
             Err(e) => panic!("{e}"),
         }
     }
+
+    /// For tests: the CPU rasterizer, installed as the app installs it, until this is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn test_cpu_picture_renderer() -> TestRenderer {
+        let held = TestRenderer::hold();
+        super::install_cpu_picture_renderer();
+        held
+    }
 }
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use test_support::{EguiFixture, test_picture_renderer};
+pub(crate) use test_support::{EguiFixture, test_cpu_picture_renderer, test_picture_renderer};
 
 /// The shader's analysis colours and flags for the theme's colours.
 pub fn analysis_colors(c: &solidcraft_color::AnalysisColors) -> [f32; 44] {
