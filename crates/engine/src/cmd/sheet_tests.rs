@@ -11371,6 +11371,131 @@ fn a_reference_saved_under_a_numbered_piece_of_a_folded_round_cap_finds_that_pie
     }
 }
 
+/// A plate `length` (100) x 60 x 2.5 extruded and turned into a sheet by Recognize Sheet Metal, with
+/// one flange 20 mm down each of its two ends `x = 0` and `x = length`. Returns the flange.
+fn recognized_u(s: &mut Session) -> u64 {
+    let sketch = run(s, "sketch.create", json!({"plane": "XY"}))["sketch"].clone();
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": "length = 100"}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": sketch, "distance": 2.5, "body_name": "U"}));
+    run(s, "sheet.recognize", json!({"body": "U"}));
+    run(s, "sheet.flange", json!({"edges": [[0, 30, 0], [100, 30, 0]], "height": 20}))["feature"].as_u64().unwrap()
+}
+
+/// Whether the sketch `id` is attached to its face, and where its plane is.
+fn attached_at(s: &Session, id: u64) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
+    match s.placed_document().sketch_face_attachment(id, &s.model) {
+        solidcraft_doc::FaceAttachmentStatus::Healthy { plane, .. } => Some((plane.origin, plane.normal())),
+        _ => None,
+    }
+}
+
+/// #38345: the wings one flange bends up from two edges of a recognized plate shared their names
+/// (`F4:top`) and were told apart by a number, so no sketch could be attached to them. Each is named
+/// by the edge it was bent up from: every flat face of the U takes a sketch, and when the plate
+/// grows from 100 to 120 mm the sketches on the wing at its far end move by those 20 mm and the
+/// others stay.
+#[test]
+fn both_wings_of_one_flange_on_a_recognized_plate_take_sketches_that_follow_them() {
+    let mut s = Session::default();
+    recognized_u(&mut s);
+    let mut on = Vec::new();
+    for (index, point, normal) in flat_face_points(&s) {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": point, "body": "U", "index": index}}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(made["attachment"], "exact_face", "face {index} at {point:?}");
+        let id = made["sketch"].as_u64().unwrap();
+        let (origin, _) = attached_at(&s, id).unwrap_or_else(|| panic!("face {index} at {point:?}"));
+        on.push((id, point, normal, origin));
+    }
+    let across = |x: f64| on.iter().filter(|(_, p, n, _)| n.x.abs() > 0.5 && (p.x - x).abs() < 10.0).count();
+    assert_eq!((across(0.0), across(100.0)), (2, 2), "the two sides of each wing: {on:?}");
+
+    run(&mut s, "parameters.change", json!({"name": "length", "expression": "120"}));
+    for (id, point, normal, before) in &on {
+        let (origin, way) = attached_at(&s, *id).unwrap_or_else(|| panic!("the sketch at {point:?}"));
+        assert!(way.dot(*normal) > 1.0 - 1e-9, "{point:?}: {way:?}");
+        if normal.x.abs() > 0.5 {
+            let moved = if point.x > 50.0 { 20.0 } else { 0.0 };
+            assert!((origin.x - before.x - moved).abs() < 1e-9, "{point:?} moved from {before:?} to {origin:?}");
+        }
+    }
+}
+
+/// #38345: with one of the two wings taken out of the flange, a sketch on the other stays on it, and
+/// the sketch that was on the lost wing says so and never moves to the one left. Its edge put back,
+/// it is on its wing again.
+#[test]
+fn a_sketch_on_a_wing_of_a_recognized_plate_never_moves_to_the_other_wing() {
+    let mut s = Session::default();
+    let flange = recognized_u(&mut s);
+    let [near, far] = [0, 100].map(|x| {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [x, 30, -10]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        made["sketch"].as_u64().unwrap()
+    });
+    let (at_near, at_far) = (attached_at(&s, near).unwrap(), attached_at(&s, far).unwrap());
+    let edges = |s: &Session| s.doc.feature(flange).map(|f| serde_json::to_value(&f.kind).unwrap()["edges"].clone()).unwrap();
+    let both = edges(&s);
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": [both[0]]}}));
+    assert_eq!(attached_at(&s, near), Some(at_near), "the wing left keeps its sketch");
+    assert_eq!(attached_at(&s, far), None, "its wing is gone");
+    run(&mut s, "timeline.edit", json!({"feature": flange, "set": {"edges": both}}));
+    assert_eq!((attached_at(&s, near), attached_at(&s, far)), (Some(at_near), Some(at_far)));
+}
+
+/// #38345: a copied component's sketches are on the copy's wings, each on the wing its original is on.
+#[test]
+fn a_copy_of_a_recognized_plate_keeps_the_sketches_on_its_wings() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": part}));
+    recognized_u(&mut s);
+    let originals = [0, 100].map(|x| {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [x, 30, -10]}}));
+        run(&mut s, "sketch.finish", json!({}));
+        made["sketch"].as_u64().unwrap()
+    });
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component": part, "translate": [0, 200, 0]}))["component"].as_u64().unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let copies: Vec<u64> = s.doc.features.iter().filter(|f| f.component == copied && attached_at(&s, f.id).is_some()).map(|f| f.id).collect();
+    assert_eq!(copies.len(), 2, "both sketches on wings are attached in the copy");
+    for (original, copy) in originals.into_iter().zip(copies) {
+        let ((from, way), (to, copy_way)) = (attached_at(&s, original).unwrap(), attached_at(&s, copy).unwrap());
+        assert!(to.dist(from + cad_values::Vec3::Y * 200.0) < 1e-9 && copy_way.dot(way) > 1.0 - 1e-9, "{from:?} to {to:?}");
+    }
+}
+
+/// #38345: a design saved before held the faces of such wings by their numbers (`F4:top#1` on the
+/// wing at `x = 0`, `F4:top#2` on the one at `x = 100`). Each still finds its own wing, wherever the
+/// saved point lies now.
+#[test]
+fn a_reference_saved_under_a_numbered_wing_of_a_recognized_plate_finds_that_wing() {
+    let mut s = Session::default();
+    let flange = recognized_u(&mut s);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let state = reopened.model.state();
+    let names = solidcraft_doc::naming::face_names(&state.bodies[0]);
+    let (left, right) = (cad_values::Vec3::new(0.0, 30.0, -10.0), cad_values::Vec3::new(100.0, 30.0, -10.0));
+    let mut found = Vec::new();
+    for (role, places) in [("top", [1, 2]), ("bottom", [1, 2]), ("far", [1, 2]), ("end0", [1, 2]), ("end1", [1, 2])] {
+        for (place, x) in places.into_iter().zip([0.0, 100.0]) {
+            let saved = format!("F{flange}:{role}#{place}");
+            let hits =
+                [left, right].map(|at| solidcraft_doc::naming::locate_face(&state, &saved, at).unwrap_or_else(|| panic!("{saved}: {names:?}")).face);
+            assert_eq!(hits[0], hits[1], "{saved} is one face: {names:?}");
+            let b = state.bodies[0].body.face_boxes().unwrap()[hits[0]];
+            assert!((b.min.x - x).abs() < 10.0 && (b.max.x - x).abs() < 10.0, "{saved} is on the wing at {x}: {b:?}");
+            found.push(hits[0]);
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    assert_eq!(found.len(), 10, "{names:?}");
+}
+
 /// A 60 x 40 base with a 30 mm flange up its far long edge (y = 40); its thickness.
 fn l_bracket(s: &mut Session) -> f64 {
     base(s, 60.0, 40.0);
@@ -16216,6 +16341,130 @@ fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
         // And it says so: the hem stops short of its edge's end.
         let warning = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
         assert!(warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{name}: {warning:?}");
+    }
+}
+
+/// #36248: the base's flat ends at Y=4 (R+T), but the adjacent hem still
+/// runs the full 30 mm. Warn in either order without changing that construction.
+#[test]
+fn a_hem_beside_an_edge_flange_warns_without_changing_the_body() {
+    let mut volumes = Vec::new();
+    for (hem_first, flip) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "active": true}));
+        base(&mut s, 40.0, 30.0);
+        let hem = |s: &mut Session| {
+            run(s, "sheet.hem", json!({"edges": [[0, 20, 0]], "length": 4, "gap": 0.1, "flip": flip, "name": "Hem"}));
+        };
+        let flange = |s: &mut Session| {
+            run(s, "sheet.flange", json!({"type": "edge", "edges": [[20, 0, 0]], "height": 10, "angle": "90 deg", "radius": 3, "name": "Flange"}));
+        };
+        if hem_first {
+            hem(&mut s);
+            assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+            flange(&mut s);
+        } else {
+            flange(&mut s);
+            assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+            hem(&mut s);
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let last = s.model.results.last().unwrap();
+        assert_eq!(last.name, if hem_first { "Flange" } else { "Hem" });
+        let warning = last.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("the hem on the edge at ("), "{warning}");
+        assert!(warning.contains("4.000 mm past where the bend beside it starts"), "{warning}");
+        assert!(warning.contains("cut a notch in the sheet there before the hem"), "{warning}");
+        assert!(!warning.contains(solidcraft_doc::HEM_STOPS_AT_BEND), "{warning}");
+        // Base: 40 wide, flat 30-(3+1)=26, upright 10-(3+1)=6,
+        // quarter annulus pi/4 * (4²-3²). Hem: returned leg 4-(0.05+1)
+        // plus half annulus pi/2 * (1.05²-0.05²), swept the original 30.
+        // This preserves the untrimmed construction, including the 4 mm overrun.
+        let hem_section = 4.0 - 1.05 + PI / 2.0 * (1.05 * 1.05 - 0.05 * 0.05);
+        let expected = 40.0 * (26.0 + 6.0 + PI / 4.0 * 7.0) + 30.0 * hem_section;
+        let got = volume(&mut s);
+        assert!((got - expected).abs() < 1e-5, "hem first {hem_first}, flip {flip}: {got} vs {expected}");
+        volumes.push(got);
+    }
+    assert!(volumes.windows(2).all(|v| (v[0] - v[1]).abs() < 1e-6));
+}
+
+/// What the warning advises: the same part with a 6 x 6 notch at the corner, cut before the hem. The
+/// hem then starts at Y=6, clear of the bend, and nothing is said, whichever of the two comes first.
+#[test]
+fn a_hem_beside_an_edge_flange_with_a_notch_between_them_does_not_warn() {
+    for hem_first in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "active": true}));
+        base(&mut s, 40.0, 30.0);
+        rectangle_tool(&mut s, "Notch", [-1.0, -1.0], [6.0, 6.0]);
+        run(&mut s, "solid.extrude", json!({"sketch": "Notch", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+        let hem = ("sheet.hem", json!({"edges": [[0, 20, 0]], "length": 4, "gap": 0.1}));
+        let flange = ("sheet.flange", json!({"type": "edge", "edges": [[20, 0, 0]], "height": 10, "angle": "90 deg", "radius": 3}));
+        for (command, params) in if hem_first { [hem, flange] } else { [flange, hem] } {
+            run(&mut s, command, params);
+        }
+        assert!(no_errors_or_warnings(&s), "hem first {hem_first}: {:?}", s.model.results);
+        // The sections of the test above: the flange on the 34 left of its edge, the hem on 24, and
+        // the 6 x 24 of the base beside the notch.
+        let hem_section = 4.0 - 1.05 + PI / 2.0 * (1.05 * 1.05 - 0.05 * 0.05);
+        let expected = 34.0 * (26.0 + 6.0 + PI / 4.0 * 7.0) + 6.0 * 24.0 + 24.0 * hem_section;
+        let got = volume(&mut s);
+        assert!((got - expected).abs() < 1e-5, "hem first {hem_first}: {got} vs {expected}");
+    }
+}
+
+/// A path flange's first bend is an edge flange's: made after the hem, it warns too.
+#[test]
+fn a_path_flange_beside_a_hem_warns() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "active": true}));
+    base(&mut s, 40.0, 30.0);
+    run(&mut s, "sheet.hem", json!({"edges": [[0, 20, 0]], "length": 4, "gap": 0.1}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["p1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    run(&mut s, "sheet.path_flange", json!({"edge": [20, 0, 0], "sketch": "Path", "curves": ["p1"], "radius": "3 mm"}));
+    let last = s.model.results.last().unwrap();
+    assert!(last.error.is_none(), "{last:?}");
+    assert!(last.warning.as_deref().is_some_and(|w| w.contains("past where the bend beside it starts")), "{last:?}");
+}
+
+/// A hem on the side of a path flange's first wall runs into the bends at both its ends: the
+/// second is a path flange's bend past its first.
+#[test]
+fn a_hem_on_a_path_flanges_wall_warns_at_both_bends() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "active": true}));
+    base(&mut s, 40.0, 30.0);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20], [20, 20]], "ids": ["p1", "p2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.path_flange", json!({"edge": [20, 0, 0], "sketch": "Path", "curves": ["p1", "p2"], "radius": "3 mm"}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    run(&mut s, "sheet.hem", json!({"edges": [[0, 0, 10]], "length": 4, "gap": 0.1}));
+    let last = s.model.results.last().unwrap();
+    assert!(last.error.is_none(), "{last:?}");
+    let warning = last.warning.as_deref().unwrap_or_default();
+    assert_eq!(warning.matches("past where the bend beside it starts").count(), 2, "{warning}");
+}
+
+#[test]
+fn a_hem_clear_of_an_edge_bend_or_on_a_folds_flat_does_not_warn() {
+    for fold in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "active": true}));
+        base(&mut s, 40.0, 30.0);
+        if fold {
+            run(&mut s, "sheet.fold", json!({"points": [[0, 10, 0], [40, 10, 0]], "fixed": [20, 25, 0], "angle": "90 deg", "radius": 3}));
+            // On the fixed panel, the edge ends at the fold's tangent, not its sharp.
+            run(&mut s, "sheet.hem", json!({"edges": [[0, 25, 0]], "length": 4, "gap": 0.1}));
+        } else {
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[20, 0, 0]], "height": 10, "angle": "90 deg", "radius": 3}));
+            run(&mut s, "sheet.hem", json!({"edges": [[20, 30, 0]], "length": 4, "gap": 0.1}));
+        }
+        assert!(no_errors_or_warnings(&s), "fold {fold}: {:?}", s.model.results);
     }
 }
 
