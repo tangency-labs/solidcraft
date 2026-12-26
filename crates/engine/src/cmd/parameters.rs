@@ -217,7 +217,7 @@ fn text_now(s: &Session, cmd: &str, name: &str, vals: &std::collections::BTreeMa
 }
 
 /// Whether `name` is (or, with this unit, becomes) a text parameter, whose expression is text.
-fn is_text(s: &Session, name: &str, unit: Option<&str>) -> bool {
+pub(super) fn is_text(s: &Session, name: &str, unit: Option<&str>) -> bool {
     s.doc.text_param(name).is_some() || unit.is_some_and(solidcraft_doc::text_params::is_text_unit)
 }
 
@@ -371,34 +371,16 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(e) = e.as_deref().filter(|_| !is_text(s, &name, str_(p, "unit"))) {
         crate::cmd::features::typed(e).map_err(|why| bad(cmd, why.to_string()))?;
     }
-    // `name = expression` names the value being changed (#4071): the parameter (a dimension's
-    // `d7`, a feature input's) is renamed, references following, and takes the expression. A
-    // text parameter's text is only text.
-    if let Some((new, rhs)) = e.as_deref().filter(|_| !is_text(s, &name, str_(p, "unit"))).and_then(expr::definition) {
-        if renamed.is_some() {
-            return Err(bad(cmd, format!("`{new} = …` renames `{name}` already: give `new_name` or `name = expression`, not both")));
-        }
-        if rhs.is_empty() {
-            return Err(bad(cmd, format!("`{new} =` needs a value after the `=`")));
-        }
-        let (new, rhs) = (new.to_string(), rhs.to_string());
-        // A value that is just a parameter's name changes that parameter: a dimension made as
-        // `w = 20` shows `w`, and `w = 30` typed over it sets `w`.
-        let refers_to = s.doc.all_param_exprs().into_iter().find(|(n, _, _)| *n == name).map(|(_, e, _)| e);
-        if refers_to.as_deref().map(str::trim) == Some(new.as_str()) && s.doc.param(&new).is_some() {
-            changed_through = Some(name);
-            name = new.clone();
-        }
-        if new != name {
-            if known(s, &new) {
-                return Err(bad(cmd, format!("there is already a parameter `{new}`: type `{new}` to use it, or change it in Parameters")));
-            }
-            let mut n = s.doc_mut().rename_param(&name, &new)?;
-            n += rename_pending(s, &|key| (key == name).then_some(new.trim()))?;
-            renamed = Some(ParamRename { from: name, to: new.clone(), references_updated: n });
-            name = new;
-        }
-        e = Some(rhs);
+    if let Some((new, _)) = e.as_deref().filter(|_| renamed.is_some() && !is_text(s, &name, str_(p, "unit"))).and_then(expr::definition) {
+        return Err(bad(cmd, format!("`{new} = …` renames `{name}` already: give `new_name` or `name = expression`, not both")));
+    }
+    if let Some(typed) = &e
+        && let Some(named) = name_by_definition(s, cmd, &name, str_(p, "unit"), typed)?
+    {
+        changed_through = (named.renamed.is_none() && named.name != name).then_some(name);
+        name = named.name;
+        renamed = named.renamed;
+        e = Some(named.expression);
     }
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
     let patterned = patterned_sketches(s);
@@ -460,18 +442,46 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings, lost_with_copies })
 }
 
-/// A negative value on a sided distance dimension flips the free side to the opposite side of its
-/// reference and stores the positive magnitude (or `-(expr)` for parametric expressions), matching
-/// `sketch.dimension`.
-fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) -> Option<String> {
-    let (vals, _) = s.doc.param_values();
-    let w = vals.get(name)?.to_kind(expr::Kind::Length).ok()?;
-    if w >= 0.0 {
-        return None;
+/// What `name = expression` typed as a parameter's value stands for ([`name_by_definition`]).
+pub(super) struct NamedValue {
+    /// The parameter the expression goes to.
+    pub name: String,
+    pub expression: String,
+    /// None when the parameter had that name, or refers to the one that has it.
+    pub renamed: Option<ParamRename>,
+}
+
+/// `name = expression` typed as the value of the parameter `of` names it (#4071): the parameter (a
+/// dimension's `d7`, a feature input's) is renamed, references following, and the expression is
+/// its value. `None` for any other text; a text parameter's text is only text.
+pub(super) fn name_by_definition(s: &mut Session, cmd: &str, of: &str, unit: Option<&str>, typed: &str) -> Result<Option<NamedValue>> {
+    if is_text(s, of, unit) {
+        return Ok(None);
     }
-    let targets: Vec<(u64, Vec<ConstraintKind>)> = s
-        .doc
-        .features
+    let Some((new, rhs)) = expr::definition(typed) else { return Ok(None) };
+    if rhs.is_empty() {
+        return Err(bad(cmd, format!("`{new} =` needs a value after the `=`")));
+    }
+    // A value that is just a parameter's name changes that parameter: a dimension made as
+    // `w = 20` shows `w`, and `w = 30` typed over it sets `w`.
+    let refers_to = s.doc.all_param_exprs().into_iter().find(|(n, _, _)| n == of).map(|(_, e, _)| e);
+    let through = refers_to.as_deref().map(str::trim) == Some(new) && s.doc.param(new).is_some();
+    let mut renamed = None;
+    if new != of && !through {
+        if known(s, new) {
+            return Err(bad(cmd, format!("there is already a parameter `{new}`: type `{new}` to use it, or change it in Parameters")));
+        }
+        let mut n = s.doc_mut().rename_param(of, new)?;
+        n += rename_pending(s, &|key| (key == of).then_some(new))?;
+        renamed = Some(ParamRename { from: of.to_string(), to: new.to_string(), references_updated: n });
+    }
+    Ok(Some(NamedValue { name: new.to_string(), expression: rhs.to_string(), renamed }))
+}
+
+/// The sketches with a driving length dimension whose value is the parameter `name`, each with
+/// those dimensions.
+fn dimensions_of(doc: &solidcraft_doc::Document, name: &str) -> Vec<(u64, Vec<ConstraintKind>)> {
+    doc.features
         .iter()
         .filter_map(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => {
@@ -485,7 +495,32 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
             }
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// Whether the parameter `name` is a sketch dimension that measures to one side, so that a negative
+/// value means its other side ([`normalize_negative_dimension`]) and its sketch cannot solve one.
+pub(super) fn is_sided_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
+    let targets = dimensions_of(doc, name);
+    !targets.is_empty()
+        && targets.iter().all(|(id, kinds)| {
+            sketch_store::read(doc, *id).is_ok_and(|stored| {
+                let mut sk = stored.clone();
+                kinds.iter().all(|kind| sk.flip_for_negative_dimension(kind, 1.0))
+            })
+        })
+}
+
+/// A negative value on a sided distance dimension flips the free side to the opposite side of its
+/// reference and stores the positive magnitude (or `-(expr)` for parametric expressions), matching
+/// `sketch.dimension`.
+pub(super) fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) -> Option<String> {
+    let (vals, _) = s.doc.param_values();
+    let w = vals.get(name)?.to_kind(expr::Kind::Length).ok()?;
+    if w >= 0.0 {
+        return None;
+    }
+    let targets = dimensions_of(&s.doc, name);
     if targets.is_empty() {
         return None;
     }
@@ -597,7 +632,7 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
 /// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
 /// another branch (#4823).
-fn keep_dimension_start(s: &mut Session, name: &str) {
+pub(super) fn keep_dimension_start(s: &mut Session, name: &str) {
     let exprs = param_exprs(&s.doc);
     let targets: Vec<(u64, Vec<usize>)> = s
         .doc

@@ -1368,3 +1368,21 @@ fn searching_finds_groups_filters_by_group_kind_and_acts_on_group_bodies() {
     assert_eq!(kinds(&h), [Kind::Group]);
     assert_eq!((total(&h), count("Fasteners"), count("Nuts"), count("Frame")), (2, 1, 1, 0));
 }
+
+/// The Design and Configurations tabs are there only with configurations to list; the
+/// Configurations tab lists them in place of the design's tree, and a row's circle activates it.
+#[test]
+fn the_browser_has_tabs_only_with_configurations() {
+    let mut h = assembly();
+    assert!(handle_at("browser:configurations").is_none(), "no configurations: no tabs");
+    h.app.run("config.configure", json!({})).unwrap();
+    h.app.run("config.row", json!({"name": "Wide"})).unwrap();
+    h.frames(3);
+    assert!(handle_at("browser:configurations").is_some(), "tabs");
+    assert_eq!(count("Base plate"), 1, "the design's tree is still the one shown");
+    h.app.tree.active_tab = crate::browser::BrowserTab::Configurations;
+    h.frames(3);
+    assert_eq!((count("Default"), count("Wide"), count("Base plate")), (1, 1, 0), "{:?}", rows());
+    click(&mut h, "radio:Wide");
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Wide"));
+}

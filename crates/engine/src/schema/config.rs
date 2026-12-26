@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use solidcraft_doc::config::{MAX_COLUMNS, MAX_RULES, RowKey};
 
 use super::check::whole;
+use super::parameters::ParamRename;
 use crate::params::{self, MAX_STRING_LIST, json_brief};
 
 /// The configuration table: its columns, rows and rules, the active row, and whether the design
@@ -952,6 +953,23 @@ pub struct ConfigTableReply {
     pub param_warnings: Vec<String>,
 }
 
+/// What `config.scoped_edit` returns: the table, and what else the edit did.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigScopedEditReply {
+    #[serde(flatten)]
+    pub table: ConfigTable,
+    /// The parameter was given a name with its value (`name = expression`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<ParamRename>,
+    /// A negative value turned the dimension to its other side. The configurations share the
+    /// sketch, so these ones, which keep their value, turned too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_turned: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `config.table` returns: the full table by default, or its row and column names.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
@@ -1053,4 +1071,57 @@ pub struct ConfigActivation {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Which configurations `config.scoped_edit` goes to.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ConfigScopeParam {
+    /// Edit only the currently active configuration (auto-adds a column if needed).
+    ThisConfiguration,
+    /// Edit all configurations (updates every row if configured, else edits the base design).
+    #[default]
+    AllConfigurations,
+    /// Edit only the listed configuration row IDs (auto-adds a column if needed).
+    Specify { rows: Vec<u64> },
+}
+
+impl From<ConfigScopeParam> for solidcraft_doc::config::ConfigEditScope {
+    fn from(scope: ConfigScopeParam) -> Self {
+        match scope {
+            ConfigScopeParam::ThisConfiguration => Self::ThisConfiguration,
+            ConfigScopeParam::AllConfigurations => Self::AllConfigurations,
+            ConfigScopeParam::Specify { rows } => Self::Specify { rows },
+        }
+    }
+}
+
+/// Apply an inline parameter or suppression change to one, some, or all configurations.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigScopedEditParams {
+    /// Parameter name to edit (requires `expression`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    /// Feature name or ID to suppress/unsuppress (requires `suppressed`).
+    #[serde(default, deserialize_with = "some_feature_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<FeatureKey>")]
+    pub feature: Option<FeatureKey>,
+    /// Joint name or ID to suppress/unsuppress (requires `suppressed`).
+    #[serde(default, deserialize_with = "some_joint_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<JointKey>")]
+    pub joint: Option<JointKey>,
+    /// Timeline folder name or ID to suppress/unsuppress (requires `suppressed`).
+    #[serde(default, deserialize_with = "some_folder_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<FolderKey>")]
+    pub folder: Option<FolderKey>,
+    /// New expression when targeting `param`. `name = expression` also names the parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    /// New suppression state when targeting `feature`, `joint`, or `folder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<bool>,
+    /// Which configurations receive the edit (default: `all_configurations`).
+    #[serde(default)]
+    pub scope: ConfigScopeParam,
 }

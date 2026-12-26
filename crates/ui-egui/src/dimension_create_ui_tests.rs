@@ -1730,6 +1730,222 @@ fn a_parameter_changed_in_the_dimension_window_changes_everywhere_it_is_used() {
     crate::dim_view::cancel();
 }
 
+/// Give the design two configurations, Default (active) and Big Variant, with a column for `param` that
+/// keeps the design's value in Default and holds `two` in Big Variant.
+fn configured(h: &mut Harness, param: &str, two: &str) {
+    h.app.run("config.configure", json!({})).unwrap();
+    h.app.run("config.row", json!({"name": "Big Variant"})).unwrap();
+    h.app.run("config.activate", json!({"row": "Default"})).unwrap();
+    let row = h.app.session.doc.configs.rows.iter().find(|r| r.name == "Big Variant").unwrap().id;
+    h.app.run("config.scoped_edit", json!({"param": param, "expression": two, "scope": {"mode": "specify", "rows": [row]}})).unwrap();
+    h.settle();
+    h.frames(40);
+}
+
+/// What `param` is in the configurations Default and Big Variant, in millimetres.
+fn configured_values(h: &Harness, param: &str) -> [f64; 2] {
+    let configs = &h.app.session.doc.configs;
+    let column = solidcraft_engine::doc::config::Column::Param(param.to_string());
+    let at = configs.columns.iter().position(|c| *c == column).unwrap_or_else(|| panic!("no column for {param}"));
+    ["Default", "Big Variant"].map(|name| {
+        let cell = &configs.rows.iter().find(|r| r.name == name).unwrap().cells[at];
+        cell.trim().trim_end_matches("mm").trim().parse().unwrap_or_else(|_| panic!("{name}: {cell}"))
+    })
+}
+
+/// Pick `choice` in the box's list of what the value goes to, which shows `shown`. As by hand, the
+/// button stays down for some frames.
+#[track_caller]
+fn give_to(h: &mut Harness, shown: &str, choice: &str) {
+    for text in [shown, choice] {
+        let [x, y] = h.widget(text).unwrap_or_else(|| panic!("no {text} on screen"));
+        let pos = egui::pos2(x as f32, y as f32);
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            h.frame_with(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+            h.frames(3);
+        }
+    }
+    assert!(h.widget(choice).is_some(), "the list shows {choice}");
+}
+
+fn close(a: [f64; 2], b: [f64; 2]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9)
+}
+
+/// The box says what a value goes to, and that is what changes (#35434 review). A value with a
+/// column in the table starts on the active configuration; the design alone, every configuration
+/// or ticked ones are picked. The number need not change to give it to them, and a name typed
+/// with the value names it in all of them.
+#[test]
+fn a_value_box_changes_what_its_choice_shows() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    configured(&mut h, "d1", "30 mm");
+    assert!(close(configured_values(&h, "d1"), [20., 30.]));
+    let open = |h: &mut Harness| {
+        crate::dim_view::edit_param(&h.app, "d1");
+        h.frames(3);
+        assert!(crate::dim_view::editing(), "the box is open");
+        assert!(h.widget("This Configuration").is_some(), "a value with a column starts on the active configuration");
+    };
+    let enter = |h: &mut Harness| {
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+    };
+
+    open(&mut h);
+    type_value(&mut h, "22");
+    enter(&mut h);
+    assert!(!crate::dim_view::editing());
+    assert!((length(&h, "d1") - 22.).abs() < 1e-9);
+    assert!(close(configured_values(&h, "d1"), [22., 30.]), "the active one");
+
+    open(&mut h);
+    give_to(&mut h, "This Configuration", "All Configurations");
+    type_value(&mut h, "24");
+    enter(&mut h);
+    assert!((length(&h, "d1") - 24.).abs() < 1e-9);
+    assert!(close(configured_values(&h, "d1"), [24., 24.]), "every configuration");
+
+    open(&mut h);
+    give_to(&mut h, "This Configuration", "This Design Only");
+    type_value(&mut h, "26");
+    enter(&mut h);
+    assert!((length(&h, "d1") - 26.).abs() < 1e-9);
+    assert!(close(configured_values(&h, "d1"), [24., 24.]), "the table is left alone");
+
+    // The number as it is, given to every configuration.
+    open(&mut h);
+    give_to(&mut h, "This Configuration", "All Configurations");
+    enter(&mut h);
+    assert!(close(configured_values(&h, "d1"), [26., 26.]), "the shown value, everywhere");
+
+    // The active configuration comes ticked; Big Variant is ticked as well.
+    open(&mut h);
+    give_to(&mut h, "This Configuration", "Specify Configurations...");
+    h.step(&json!({"widget":"Big Variant"})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::editing(), "ticking keeps the box open");
+    type_value(&mut h, "28");
+    enter(&mut h);
+    assert!((length(&h, "d1") - 28.).abs() < 1e-9);
+    assert!(close(configured_values(&h, "d1"), [28., 28.]), "the ticked ones");
+
+    open(&mut h);
+    type_value(&mut h, "Width = 32");
+    enter(&mut h);
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(h.app.session.doc.param("d1").is_none(), "d1 is Width now");
+    assert!((length(&h, "Width") - 32.).abs() < 1e-9);
+    assert!(close(configured_values(&h, "Width"), [32., 28.]), "the active one has the value");
+    let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(said.contains("Width"), "it says the name: {said}");
+}
+
+/// A negative value typed for the active configuration moves the point to the other side, where
+/// the sketch all configurations share puts the others too, and the status line names them.
+#[test]
+fn a_negative_value_for_this_configuration_turns_the_dimension() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[20, 5],"id":"hole","connect":false})).unwrap();
+    let made = h.app.run("sketch.dimension", json!({"entities":["origin","hole"],"type":"horizontal","value":20})).unwrap();
+    let side = made["param"].as_str().unwrap().to_string();
+    h.settle();
+    configured(&mut h, &side, "30 mm");
+    let at = |h: &Harness| {
+        let sketch = h.app.session.active_sketch.unwrap();
+        let sketch = h.app.session.doc.sketch(sketch).unwrap();
+        sketch.points[sketch.point_index("hole").unwrap()].pos.x
+    };
+    assert!((at(&h) - 20.).abs() < 1e-6);
+    crate::dim_view::edit_param(&h.app, &side);
+    h.frames(3);
+    assert!(h.widget("This Configuration").is_some(), "it starts on the active configuration");
+    type_value(&mut h, "-19");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!((at(&h) + 19.).abs() < 1e-6, "{}", at(&h));
+    assert!(close(configured_values(&h, &side), [19., 30.]), "the active one has the positive value");
+    let (said, failed) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+    assert!(!failed && said.contains("Big Variant"), "it names the other one: {said}");
+}
+
+/// A parameter row changed in the dimension window goes to the configurations chosen there, with
+/// the dimension's own value, in one undo step, also with a name typed with the value.
+#[test]
+fn a_parameter_changed_in_the_dimension_window_goes_to_the_chosen_configurations() {
+    let mut h = parameter_window("corner_r");
+    crate::dim_view::cancel();
+    h.frames(3);
+    configured(&mut h, "corner_r", "7 mm");
+    let open = |h: &mut Harness| {
+        h.frames(40);
+        h.step(&json!({"click":{"dimension":"d1"},"double":true})).unwrap();
+        h.frames(3);
+        assert!(crate::scenario::rect_of("dimwin").is_some(), "the window opens on d1");
+    };
+    open(&mut h);
+    give_to(&mut h, "This Design Only", "All Configurations");
+    let undo = h.app.session.undo.len();
+    type_in_row(&mut h, "corner_r", "8");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(close(configured_values(&h, "corner_r"), [8., 8.]), "every configuration");
+    assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "corner_r", "the dimension keeps its link");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    open(&mut h);
+    give_to(&mut h, "This Design Only", "This Configuration");
+    type_value(&mut h, "Width = corner_r");
+    type_in_row(&mut h, "corner_r", "9");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+    assert!(close(configured_values(&h, "corner_r"), [9., 8.]), "the active one");
+    assert_eq!(h.app.session.doc.param("Width").unwrap().expr, "corner_r", "named, with its link");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one more undo step");
+}
+
+/// The value box of a feature gives its number to the configurations chosen, without the number
+/// having to change first.
+#[test]
+fn a_feature_value_box_gives_an_unchanged_number_to_the_chosen_configurations() {
+    let (mut h, distance) = plate_values_shown();
+    configured(&mut h, &distance, "9 mm");
+    assert!(close(configured_values(&h, &distance), [5., 9.]));
+    let open = |h: &mut Harness| {
+        let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        h.step(&json!({"click": [text.x, text.y]})).unwrap();
+        h.frames(2);
+        assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+    };
+    let undo = h.app.session.undo.len();
+    open(&mut h);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.undo.len(), undo, "nothing typed or picked changes nothing");
+
+    open(&mut h);
+    give_to(&mut h, "This Configuration", "All Configurations");
+    assert!(crate::feature_dims::editing(), "picking keeps the box open");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(!crate::feature_dims::editing());
+    assert!(close(configured_values(&h, &distance), [5., 5.]), "every configuration");
+
+    open(&mut h);
+    h.step(&json!({"text": "8"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 8.0);
+    assert!(close(configured_values(&h, &distance), [8., 5.]), "the active configuration");
+}
+
 /// #26735: With the preference still on In the view, a dimension whose value names a user
 /// parameter opens the window: in the box a typed number replaces `corner_r` and cuts the
 /// dimension's link to the parameter and to every other dimension using it, while the window's

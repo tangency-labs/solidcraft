@@ -1119,6 +1119,31 @@ fn an_open_edit_face_follows_its_parameters_name() {
     box_is(&s, "rise 5", 1500.0);
 }
 
+/// The same for a name typed with a value for one configuration: the moves of the open Edit Face
+/// follow it, and a refused one leaves them their name.
+#[test]
+fn an_open_edit_face_follows_a_name_given_with_a_configurations_value() {
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    for row in ["One", "Two"] {
+        run(&mut s, "config.row", json!({"name": row}));
+    }
+    run(&mut s, "config.activate", json!({"row": "One"}));
+    run(&mut s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+    run(&mut s, "form.edit_face.move", json!({"vertices": [0, 1, 2, 3], "by": [0, 0, "lift"], "points": "control"}));
+    let named = |s: &Session| s.forms_prototype.as_ref().unwrap().driven[0].by[2].to_string();
+    let this = json!({"mode": "this_configuration"});
+    let refused = s.execute("config.scoped_edit", &json!({"param": "lift", "expression": "up = no_such_name + 1", "scope": this}));
+    assert!(refused.is_err_and(|e| e.to_string().contains("no_such_name")));
+    assert!(named(&s) == "lift" && s.doc.has_parameter("lift"));
+    run(&mut s, "config.scoped_edit", json!({"param": "lift", "expression": "rise = 5 mm", "scope": this}));
+    assert_eq!(named(&s), "rise");
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "rise 5", 1500.0);
+    run(&mut s, "config.activate", json!({"row": "Two"}));
+    box_is(&s, "rise 2", 1200.0);
+}
+
 /// The design's unit changed while Edit Face is open: a kept number keeps the size it had, in a
 /// move Undo took back and on a turned body too. The box's top goes up by `lift + 1`: 2 mm and 1
 /// mm (1300 mm3), or 2 mm and 1 inch (100 mm2 x 37.4 mm); with `lift` at 5 mm later, 3 more.

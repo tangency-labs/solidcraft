@@ -1,0 +1,13 @@
+{
+ "sources": [],
+ "what": "config.scoped_edit changes H to 25 only in the active Tall configuration",
+ "method": "A 40x30x25 block with a 10 mm hole through 25 mm: V = 40 30 25 - pi 25 25",
+ "body_count": 1,
+ "volume_mm3": 28036.504422427247,
+ "faces": 7,
+ "bbox": {
+  "min": [0, 0, 0],
+  "max": [40, 30, 25]
+ },
+ "source": "analytic"
+}

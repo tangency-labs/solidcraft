@@ -6582,7 +6582,7 @@ impl Session {
         let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
         // Before anything changes: a refusal leaves the session exactly as it was.
         // A parameter's rename, and a change of units, also rewrite the open Edit Face's moves.
-        let rewrites_form = (spec.id.starts_with("parameters.") || spec.id == "document.units")
+        let rewrites_form = (spec.id.starts_with("parameters.") || matches!(spec.id, "document.units" | "config.scoped_edit"))
             && self.forms_prototype.as_ref().is_some_and(|form| form.keeps_expressions());
         let form_before = ((spec.id.starts_with("form.") || rewrites_form)
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))

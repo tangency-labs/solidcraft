@@ -408,11 +408,32 @@ pub fn drawn_occurrences() -> Vec<crate::semantic_content::DrawnOccurrence> {
     crate::semantic_content::output(crate::semantic_content::ContentOwner::BROWSER).occurrences
 }
 
+/// The tabs at the top of the Browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrowserTab {
+    #[default]
+    Design,
+    Configurations,
+}
+
+/// What the Configurations tab keeps between frames.
+#[derive(Default)]
+pub struct ConfigSidebarState {
+    pub adding: bool,
+    pub focus_new: bool,
+    pub new_name: String,
+    pub renaming: Option<(u64, String)>,
+    pub error: Option<String>,
+}
+
 /// Browser state kept between frames.
 #[derive(Default)]
 pub struct TreeState {
     /// Geometry and assembly queries, independent of the camera, selection and row visibility.
     model: Option<model::Model>,
+    /// The tab shown at the top of the Browser.
+    pub active_tab: BrowserTab,
+    pub config_sidebar: ConfigSidebarState,
     /// Rows closed by the user (keys like `c0/bodies`): read for rows that start open.
     pub collapsed: BTreeSet<String>,
     /// Rows opened by the user: read for rows that start closed. A row opened or closed by hand
@@ -2250,12 +2271,283 @@ pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
         show_search(app);
     }
     if !crate::render_workspace::browser_mode(app, ui) {
-        crate::edit_in_place::browser_strip(app, ui);
-        browser_rows(app, ui, !holds_compact_history(app));
+        if configuration_tabs_shown(app, render) {
+            sidebar_tab_bar(app, ui);
+        }
+        if configuration_tabs_shown(app, render) && app.tree.active_tab == BrowserTab::Configurations {
+            let (owner, request) =
+                (crate::semantic_content::ContentOwner::BROWSER, crate::semantic_content::ContentRequest::Browser { shrink_height: false });
+            crate::semantic_content::render_scope(app, ui, owner, request, configurations_sidebar);
+        } else {
+            crate::edit_in_place::browser_strip(app, ui);
+            browser_rows(app, ui, !holds_compact_history(app));
+        }
     }
     if render {
         ui.ctx().data_mut(|data| data.remove::<bool>(egui::Id::unique("sc_compact_tree")));
     }
+}
+
+/// Whether the Browser has its tabs: only with configurations to list. Without any there is just
+/// the design to show, as before; Configure makes the first one. Deleting the last one keeps the
+/// Configurations tab until another is picked.
+fn configuration_tabs_shown(app: &SolveApp, render: bool) -> bool {
+    let configurations = !app.session.doc.configs.rows.is_empty() || app.tree.active_tab == BrowserTab::Configurations;
+    configurations && !render && !crate::drawing_workspace::active(app)
+}
+
+/// The Design and Configurations tabs at the top of the Browser.
+fn sidebar_tab_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = t.space_4;
+        let design_active = app.tree.active_tab == BrowserTab::Design;
+        let mut tab = if design_active { 0 } else { 1 };
+        let design_label = tr!(app, "ui.design");
+        let cfg_label = tr!(app, "config.tab.title");
+        if crate::ui_kit::segmented(
+            ui,
+            &mut tab,
+            &[design_label, cfg_label],
+            crate::ui_kit::Segments {
+                compact: true,
+                proportional: true,
+                targets: &["browser:design", "browser:configurations"],
+                ..Default::default()
+            },
+        ) {
+            app.tree.active_tab = if tab == 0 { BrowserTab::Design } else { BrowserTab::Configurations };
+        }
+    });
+    ui.separator();
+}
+
+/// The Configurations tab: the configurations as a list to switch, rename, copy and delete, each
+/// with the values it sets.
+fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) -> Actions {
+    let t = Tokens::get();
+
+    // Top quick-action bar: Add, Full Table, Rebuild All.
+    ui.horizontal(|ui| {
+        if crate::ui_kit::button(ui, tr!(app, "config.tab.add"), crate::ui_kit::Button::Small).clicked() {
+            app.tree.config_sidebar.adding = true;
+            app.tree.config_sidebar.focus_new = true;
+            app.tree.config_sidebar.new_name.clear();
+        }
+        if crate::ui_kit::button(ui, tr!(app, "config.tab.table"), crate::ui_kit::Button::Small).clicked() {
+            app.start("config.table");
+        }
+        if !app.session.doc.configs.rows.is_empty()
+            && crate::ui_kit::button(ui, tr!(app, "config.rebuild_all"), crate::ui_kit::Button::Small).clicked()
+        {
+            app.tree.config_sidebar.error = app.run_heavy("config.rebuild_all", json!({})).err();
+        }
+    });
+    ui.add_space(t.space_4);
+
+    // Snapshot lightweight row/column data so `app.run(...)` can mutate freely inside the tree.
+    let doc_name = crate::documents::tab_name(app, &app.session);
+    let active_name = app.session.doc.configs.active.clone();
+    let matches = app.session.doc.configuration_matches();
+    let col_labels: Vec<String> = app.session.doc.configs.columns.iter().map(|col| app.session.doc.config_key(col)).collect();
+    let cfg_rows: Vec<(u64, String, Vec<String>)> = app.session.doc.configs.rows.iter().map(|r| (r.id, r.name.clone(), r.cells.clone())).collect();
+
+    if cfg_rows.is_empty() && !app.tree.config_sidebar.adding {
+        crate::ui_kit::text(ui, tr!(app, "config.tab.empty"), crate::ui_kit::Text::Note("config_sidebar_empty"));
+    }
+
+    let name_hint = tr!(app, "config.tab.name_hint");
+    // The name of a new configuration.
+    if app.tree.config_sidebar.adding {
+        ui.horizontal(|ui| {
+            let id = ui.make_persistent_id("config_sidebar_new_name");
+            let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
+            let resp = crate::ui_kit::cell_editor(ui, id, &mut app.tree.config_sidebar.new_name, name_hint, false);
+            if app.tree.config_sidebar.focus_new {
+                resp.request_focus();
+                app.tree.config_sidebar.focus_new = false;
+            }
+            let enter = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            let esc = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            if esc {
+                app.tree.config_sidebar.adding = false;
+                app.tree.config_sidebar.new_name.clear();
+            } else if enter || crate::ui_kit::button(ui, tr!(app, "config.tab.ok"), crate::ui_kit::Button::Small).clicked() {
+                let typed = app.tree.config_sidebar.new_name.trim().to_owned();
+                let name = if typed.is_empty() {
+                    (cfg_rows.len() + 1..)
+                        .map(|k| format!("Configuration{k}"))
+                        .find(|n| !cfg_rows.iter().any(|(_, existing, _)| existing == n))
+                        .unwrap_or_else(|| "Configuration1".to_owned())
+                } else {
+                    typed
+                };
+                // Bootstrap a Default row first if the table has none yet.
+                let started = if cfg_rows.is_empty() { app.run("config.configure", json!({})).map(|_| ()) } else { Ok(()) };
+                let mut params = json!({ "name": name });
+                if let Some(active) = &active_name {
+                    params["from"] = json!(active);
+                }
+                app.tree.config_sidebar.error = started.and_then(|()| app.run("config.row", params).map(|_| ())).err();
+                app.tree.config_sidebar.adding = false;
+                app.tree.config_sidebar.new_name.clear();
+            }
+        });
+        ui.add_space(t.space_4);
+    }
+
+    let mut acts = Actions { session: Some(app.session.uid), ..Default::default() };
+    let tree_max_h = ui.available_height().max(80.0);
+    ui.scope(|ui| {
+        ui.set_max_height(tree_max_h);
+        present(app, ui, &mut acts, (true, true), |app, rows, _acts| {
+            let root_key = "cfg:root";
+            let root_open = is_open(app, root_key, true);
+            let root_hit = node_row(
+                rows,
+                Spec { key: root_key, ..Default::default() },
+                Row {
+                    depth: 0,
+                    fold: Some(root_open),
+                    icon: "configuration_table",
+                    label: &doc_name,
+                    name: true,
+                    secondary: active_name.as_deref().unwrap_or(""),
+                    ..Default::default()
+                },
+            );
+            if root_hit.fold || root_hit.clicked {
+                toggle(app, root_key, true);
+            }
+            if !root_open {
+                return;
+            }
+
+            for (row_id, row_name, cells) in &cfg_rows {
+                let is_active = active_name.as_deref() == Some(row_name.as_str());
+                let row_key = format!("cfg:row:{row_id}");
+                let has_children = !col_labels.is_empty();
+                let row_open = has_children && is_open(app, &row_key, false);
+
+                // Inline rename box if this row is currently being renamed.
+                if let Some((renaming_id, draft)) = app.tree.config_sidebar.renaming.as_mut()
+                    && *renaming_id == *row_id
+                {
+                    let mut commit: Option<String> = None;
+                    let mut cancel = false;
+                    rows.ui().horizontal(|ui| {
+                        ui.add_space(INDENT);
+                        let edit_id = ui.make_persistent_id(("cfg_sidebar_rename", *row_id));
+                        let focused = ui.memory(|m| m.has_focus(edit_id) || m.had_focus_last_frame(edit_id));
+                        let resp = crate::ui_kit::cell_editor(ui, edit_id, draft, name_hint, false);
+                        if !resp.has_focus() {
+                            resp.request_focus();
+                        }
+                        if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                            cancel = true;
+                        } else if resp.lost_focus() || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))) {
+                            commit = Some(draft.trim().to_owned());
+                        }
+                    });
+                    if cancel {
+                        app.tree.config_sidebar.renaming = None;
+                    } else if let Some(new_name) = commit {
+                        app.tree.config_sidebar.renaming = None;
+                        if !new_name.is_empty() && new_name != *row_name {
+                            app.tree.config_sidebar.error = app.run("config.row", json!({ "name": row_id, "rename": new_name })).err();
+                        }
+                    }
+                    continue;
+                }
+
+                let update_target = format!("{row_key}:update");
+                let dup_target = format!("{row_key}:dup");
+                let del_target = format!("{row_key}:del");
+                let mut actions = Vec::new();
+                if is_active && !matches {
+                    actions.push(crate::ui_kit::TreeAction {
+                        icon: "refresh",
+                        hover_only: false,
+                        label: tr!(app, "config.tab.update_from_design"),
+                        reason: None,
+                        target: &update_target,
+                    });
+                }
+                actions.push(crate::ui_kit::TreeAction {
+                    icon: "copy",
+                    hover_only: true,
+                    label: tr!(app, "config.tab.duplicate"),
+                    reason: None,
+                    target: &dup_target,
+                });
+                actions.push(crate::ui_kit::TreeAction {
+                    icon: "delete",
+                    hover_only: true,
+                    label: tr!(app, "Delete"),
+                    reason: None,
+                    target: &del_target,
+                });
+
+                let status_hint = if is_active && !matches { tr!(app, "config.tab.modified") } else { "" };
+                let hit = node_row(
+                    rows,
+                    Spec { key: &row_key, item: true, ..Default::default() },
+                    Row {
+                        depth: 1,
+                        fold: has_children.then_some(row_open),
+                        icon: "configuration_table",
+                        label: row_name,
+                        name: true,
+                        rename: true,
+                        selected: is_active,
+                        radio: Some(is_active),
+                        secondary: status_hint,
+                        actions: &actions,
+                        ..Default::default()
+                    },
+                );
+
+                if hit.fold {
+                    toggle(app, &row_key, false);
+                }
+                if hit.radio || hit.double {
+                    app.tree.config_sidebar.error = app.run_heavy("config.activate", json!({ "row": row_id })).err();
+                } else if hit.slow_rename {
+                    app.tree.config_sidebar.renaming = Some((*row_id, row_name.clone()));
+                }
+                if hit.actions.contains(&update_target) {
+                    app.tree.config_sidebar.error = app.run("config.update_from_design", json!({ "row": row_id })).err();
+                } else if hit.actions.contains(&dup_target) {
+                    let copy_name = (2..)
+                        .map(|k| format!("{row_name} ({k})"))
+                        .find(|n| !cfg_rows.iter().any(|(_, existing, _)| existing == n))
+                        .unwrap_or_else(|| format!("{row_name} Copy"));
+                    app.tree.config_sidebar.error = app.run("config.row", json!({ "name": copy_name, "from": row_id })).err();
+                } else if hit.actions.contains(&del_target) {
+                    app.tree.config_sidebar.error = app.run("config.row", json!({ "name": row_id, "delete": true })).err();
+                }
+
+                // Expandable preview of this configuration's overrides.
+                if row_open {
+                    for (col_idx, (col_key, cell_val)) in col_labels.iter().zip(cells.iter()).enumerate() {
+                        let cell_key = format!("{row_key}:c{col_idx}");
+                        let icon = if col_key.starts_with("suppress") { "suppress" } else { "params" };
+                        let summary = format!("{col_key} = {cell_val}");
+                        node_row(
+                            rows,
+                            Spec { key: &cell_key, ..Default::default() },
+                            Row { depth: 2, icon, label: &summary, name: true, dim: !is_active, ..Default::default() },
+                        );
+                    }
+                }
+            }
+        });
+    });
+
+    if let Some(err) = &app.tree.config_sidebar.error {
+        crate::ui_kit::text(ui, err, crate::ui_kit::Text::Error("config_sidebar_error"));
+    }
+    acts
 }
 
 /// "Fold other components on activate": when the active component changes, every placement row
@@ -6754,6 +7046,89 @@ pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
 #[cfg(test)]
 pub(crate) fn body_rows(app: &SolveApp) -> Vec<String> {
     entries(app, 0, "bodies").into_iter().map(|e| e.key).collect()
+}
+
+/// What the choice beside the value of `param` starts on: the active configuration where the
+/// table holds that value in a column, since its rows would put the old one back, else the design
+/// alone (`None`).
+pub(crate) fn config_scope_start(app: &SolveApp, param: &str) -> Option<solidcraft_engine::doc::config::ConfigEditScope> {
+    use solidcraft_engine::doc::config::{Column, ConfigEditScope};
+    let configs = &app.session.doc.configs;
+    let held = configs.columns.iter().any(|c| matches!(c, Column::Param(name) if name == param));
+    (held && configs.active_row().is_some()).then_some(ConfigEditScope::ThisConfiguration)
+}
+
+/// How the choice of what a value goes to stands this frame ([`config_scope_selector`]).
+#[derive(Default)]
+pub(crate) struct ScopeChoice {
+    /// Something was picked, or its list closed: the value takes the keyboard back.
+    pub picked: bool,
+    /// Its list is open or the pointer is down on it, so the keyboard the value gives up is no
+    /// click elsewhere.
+    pub busy: bool,
+}
+
+/// The choice above a dimension's or a feature's value of what it goes to: the design alone
+/// (`None`, as without configurations), the active configuration, all, or the ones ticked below
+/// it. Nothing without configurations, then `false`.
+pub(crate) fn config_scope_selector(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    id: &str,
+    scope: &mut Option<solidcraft_engine::doc::config::ConfigEditScope>,
+) -> ScopeChoice {
+    use solidcraft_engine::doc::config::ConfigEditScope;
+
+    let rows = &app.session.doc.configs.rows;
+    if rows.is_empty() {
+        return ScopeChoice::default();
+    }
+    let active = app.session.doc.configs.active_row().map(|r| r.id);
+    let mut choices = vec![(None, tr!(app, "config.scope.design"))];
+    if active.is_some() {
+        choices.push((Some(ConfigEditScope::ThisConfiguration), tr!(app, "config.scope.this")));
+    }
+    choices.push((Some(ConfigEditScope::AllConfigurations), tr!(app, "config.scope.all")));
+    choices.push((Some(ConfigEditScope::Specify { rows: active.into_iter().collect() }), tr!(app, "config.scope.specify")));
+    let before = scope.clone();
+    let was_open = egui::Popup::is_any_open(ui.ctx());
+    let kind = |scope: &Option<ConfigEditScope>| scope.as_ref().map(std::mem::discriminant);
+    let mut selected = choices.iter().position(|(choice, _)| kind(choice) == kind(scope)).unwrap_or_else(|| {
+        *scope = None;
+        0
+    });
+    let options: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
+    let list = crate::ui_kit::dropdown(ui, id, &mut selected, &options);
+    let mut drawn = list.rect;
+    if list.changed()
+        && let Some((choice, _)) = choices.into_iter().nth(selected)
+    {
+        *scope = choice;
+    }
+
+    if let Some(ConfigEditScope::Specify { rows: picked }) = scope {
+        ui.separator();
+        for row in rows {
+            let mut checked = picked.contains(&row.id);
+            let tick = crate::ui_kit::checkbox(ui, &row.name, &mut checked);
+            drawn |= tick.rect;
+            if tick.changed() {
+                if checked {
+                    if !picked.contains(&row.id) {
+                        picked.push(row.id);
+                    }
+                } else {
+                    picked.retain(|id| *id != row.id);
+                }
+            }
+        }
+    }
+    let open = egui::Popup::is_any_open(ui.ctx());
+    let pressed = ui.input(|i| {
+        (i.pointer.any_down() || i.pointer.any_released())
+            && [i.pointer.press_origin(), i.pointer.interact_pos()].iter().flatten().any(|p| drawn.contains(*p))
+    });
+    ScopeChoice { picked: *scope != before || (was_open && !open), busy: open || was_open || pressed }
 }
 
 #[cfg(test)]

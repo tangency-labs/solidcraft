@@ -610,6 +610,7 @@ history/cov-config-rule-drives-a-parameter
 history/cov-config-rule-range-refuses-a-row
 history/cov-config-rule-suppresses-the-hole-on-long-rows
 history/cov-config-rules-lists-the-rules
+history/cov-config-scoped-edit-this-configuration
 history/cov-config-table-lists-every-row
 history/cov-parameters-cyclic-expression-refused
 history/cov-parameters-expression-drives-a-dimension

@@ -50,6 +50,26 @@ An invalid value leaves the table and undo history unchanged; accepted text keep
 Body style columns target body names. Assignments remain stored when a row suppresses the
 feature that produces that body, and become visible when it returns.
 
+## Change one value in some configurations
+
+`config.scoped_edit` sets a parameter, or suppresses a feature, joint or folder, in the active
+configuration, in all of them, or in the ones listed by id. It adds the column when it needs one;
+the other configurations keep the value they had:
+
+```json
+{"command":"config.scoped_edit","params":{"param":"width","expression":"25 mm","scope":{"mode":"this_configuration"}}}
+{"command":"config.scoped_edit","params":{"feature":"Fillet1","suppressed":true,"scope":{"mode":"specify","rows":[2,3]}}}
+```
+
+`all_configurations` is the default. The same choice is above the value in a dimension's or a
+feature's value box when the design has configurations. A value with a column starts on **This
+Configuration**; any other starts on **This Design Only**, which changes the value as usual and
+leaves the table alone. `name = value` also names the value, for every configuration.
+
+The configurations share each sketch. A negative value moves a dimension that measures to one side
+to its other side and is kept as a positive one; the configurations that keep their value move
+too, and the reply lists them in `also_turned`.
+
 ## Suppress one occurrence
 
 An occurrence column leaves one placement of a component out of a configuration. The other
@@ -233,7 +253,8 @@ multiplier. Bare saved feature length cells and rule thresholds gain the previou
 unit; explicit units and nonliteral source expressions retain their text. A matching active
 row rederives its driven values when units change. User parameters retain their own units.
 
-Rules recompute on configured edits, **Apply**, and **Preview Row**. An ordinary parameter edit
+Rules recompute on configured edits, **Apply**, and **Preview Row**. When a configured edit turns a
+rule off, what the rule had set goes back to the row's own value. An ordinary parameter edit
 runs only the rules that switch a feature's suppression and whose condition reads a parameter whose
 value changed (or a feature such a rule just switched), in their order, so a switch parameter alone
 turns its features on and off; `parameters.change` lists them as `switched`. It does not drive

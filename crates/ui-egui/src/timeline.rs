@@ -932,6 +932,14 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !rule.many {
         v.push(Item::action("timeline.suppress", solidcraft_ui_text::tr_by_id(suppress), "suppress").with(json!({ "feature": id })));
     }
+    if !rule.many && app.session.doc.configs.active.is_some() {
+        let label = if feature.suppressed { tr!("config.scope.unsuppress_this") } else { tr!("config.scope.suppress_this") };
+        v.push(Item::action("config.scoped_edit", solidcraft_ui_text::tr_by_id(label), "suppress").with(json!({
+            "feature": id,
+            "suppressed": !feature.suppressed,
+            "scope": { "mode": "this_configuration" },
+        })));
+    }
     if let Some((label, params)) = suppress_selected(app, id) {
         v.push(Item::action("timeline.suppress", &label, "suppress").with(params));
     }
