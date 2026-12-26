@@ -1450,6 +1450,55 @@ fn a_point_picked_in_the_sphere_or_torus_dialog_becomes_its_centre() {
 }
 
 #[test]
+fn a_round_edge_clicked_in_the_box_sphere_torus_or_wedge_dialog_is_its_centre() {
+    // #39319: wherever a rim is clicked, the primitive goes to the centre of its circle, as in the
+    // other tools that take a point. Before, it went to one fixed point of the rim.
+    use cad_values::Vec3;
+    use solidcraft_engine::geom::prelude::*;
+    let mut h = design("mm");
+    h.app.preferences.auto_operation = false;
+    // The top rim: 12 mm above the base, on the axis.
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 0], "radius": 8, "height": 12, "body_name": "Shaft"})).unwrap();
+    // A ball of radius 13 cut flat 5 mm above its centre: the rim there has a radius of 12
+    // (5² + 12² = 13²) and its centre straight above the ball's.
+    h.app.run("solid.sphere", json!({"center": [-30, 0, 13], "radius": 13, "body_name": "Ball", "operation": "new"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [-50, -20, 18], "length": 40, "width": 40, "height": 20, "operation": "cut"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.frames(40);
+    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+        for (centre, radius) in [(Vec3::new(40.0, 0.0, 12.0), 8.0), (Vec3::new(-30.0, 0.0, 18.0), 12.0)] {
+            // Two places on the side of the rim that faces the view.
+            for degrees in [-20.0_f64, -65.0] {
+                h.app.start(cmd);
+                h.frames(3);
+                let (sin, cos) = degrees.to_radians().det_sin_cos();
+                let on_rim = [centre.x + radius * cos, centre.y + radius * sin, centre.z];
+                h.step(&json!({"move": {"world": on_rim}})).unwrap();
+                let shown = crate::viewport::round_pick_feedback(&h.app).1;
+                assert!(shown.len() == 1 && shown[0].dist(centre) < 1e-6, "{cmd}: hovering the rim marks its centre: {shown:?}");
+                h.step(&json!({"click": {"world": on_rim}})).unwrap();
+                h.frames(2);
+                let want = [centre.x, centre.y, centre.z].map(|v| format!("{v} mm"));
+                assert_eq!(sent(&h)[key], json!(want), "{cmd}, clicked at {on_rim:?}");
+                h.app.dialog = None;
+                h.frames(1);
+            }
+        }
+    }
+    // Made there: a ball of 20 mm about the rim's centre.
+    h.app.start("solid.sphere");
+    h.frames(3);
+    h.step(&json!({"click": {"world": [40.0, -8.0, 12.0]}})).unwrap();
+    h.frames(2);
+    ok(&mut h);
+    let made = bounds(&mut h.app.session);
+    let (low, high) = made.last().unwrap();
+    // Round faces are measured on their facets: within a hundredth of a millimetre.
+    assert_within(*low, [30.0, -10.0, 2.0], 1e-2);
+    assert_within(*high, [50.0, 10.0, 22.0], 1e-2);
+}
+
+#[test]
 fn a_sketch_point_places_the_box_sphere_and_torus() {
     // #9403: a point of a sketch, clicked in the window or selected before it opens, is where the
     // primitive goes, where the sketch puts it in the world (here 20 mm up, on an offset plane).

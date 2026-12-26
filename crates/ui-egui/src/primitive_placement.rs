@@ -52,6 +52,14 @@ pub(crate) fn inputs(cmd: &str) -> Vec<SelInput> {
     }
 }
 
+/// Does `cmd` place its primitive by the Point input: the Box, Sphere, Torus or Wedge? A round
+/// edge picked there stands for its centre (`Dialog::circle_centre_pick`), any other edge for the
+/// place on it. The command keeps the place alone, so the input takes no construction point: the
+/// primitive would not follow it (#39319).
+pub(crate) fn takes_point(cmd: &str) -> bool {
+    !inputs(cmd).is_empty()
+}
+
 /// The text a placement coordinate shows: typed text as it is, a stored number (millimetres) as
 /// the edit fields show stored lengths.
 fn shown(s: &Session, v: Option<&Value>) -> String {
