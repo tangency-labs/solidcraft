@@ -2,7 +2,9 @@
 //! toward the pointer in the plane through it that faces the view. Each frame solves the reach on
 //! the drag's own copy of the design and only shows it (`Session::drag_preview`); the release
 //! applies the last frame as one `joint.reach`, the drag's one undo step, and Escape leaves the
-//! design as it was (#6325).
+//! design as it was (#6325). Where the parts' new places make slow features compute again (a cut
+//! across the assembly), the release computes off the window thread, as undo does (`deferred`):
+//! the view goes on showing the last frame until it lands ([`Released`]).
 //!
 //! With contact sets on, a drag stops where two parts of a set touch (#14682). Only `joint.reach`
 //! itself checks that, so such a drag runs the command at each frame, on its own copy of the
@@ -707,18 +709,19 @@ pub fn behind(app: &SolveApp) -> bool {
 /// frames ran on the design has it there already.
 pub fn end(app: &mut SolveApp) {
     let Some(d) = app.viewport.joint_drag.take() else { return };
-    app.session.drag_preview = None;
-    app.viewport.joint_motions = None;
+    let shown_frame = app.session.drag_preview.take();
     let at = apply_point(&world_of(&app.session.doc, d.occurrence, &d.path), d.local);
     let sh = match d.frames {
-        Frames::Shown(sh) => sh,
-        Frames::Checked(ch) => return accept(app, *ch),
-        Frames::Applied { .. } => return,
+        Frames::Shown(sh) if sh.last.is_some() && Arc::ptr_eq(&sh.design, &app.session.doc) => sh,
+        frames => {
+            app.viewport.joint_motions = None;
+            if let Frames::Checked(ch) = frames {
+                accept(app, *ch);
+            }
+            return;
+        }
     };
     let Some((_, aim)) = sh.last else { return };
-    if !Arc::ptr_eq(&sh.design, &app.session.doc) {
-        return;
-    }
     let shown = world_of(&sh.pose, d.occurrence, &d.path);
     let there = Aim { to: apply_point(&shown, d.local), z: aim.z.and_then(|_| apply_vector(&shown, Vec3::Z).normalized()) };
     let mut params = reach_params(d.occurrence, &d.path, at, there, d.scope);
@@ -726,10 +729,181 @@ pub fn end(app: &mut SolveApp) {
     if from.as_array().is_some_and(|f| !f.is_empty()) {
         params["from"] = from;
     }
-    let result = app.run("joint.reach", params.clone());
-    // The reach is `continuous` like the frames, which the journal skips: the release is the
-    // drag's one command, so it is written down.
-    crate::issue_report::ticket::record_released(app, "joint.reach", &params, &result);
+    app.session.drag_preview = shown_frame;
+    release(app, "joint.reach", params, (sh.design, sh.world, sh.pending));
+}
+
+/// The one command a drag's release applies, still computing off the window thread. The view
+/// shows the drag's last frame until it lands, so the part does not go back and come again.
+pub(crate) struct Released {
+    /// Its operation ([`SolveApp::run_heavy_as`]).
+    serial: u64,
+    command: &'static str,
+    params: Value,
+    /// The design `params` takes hold of the part in ([`Released::regrab`]).
+    grabbed_in: Arc<Document>,
+    /// What the frame still shown is drawn over ([`began_on`]).
+    design: Arc<Document>,
+    world: Arc<ModelState>,
+    pending: BTreeMap<u64, Mat>,
+}
+
+impl Released {
+    /// Whether it computes as the operation `serial`.
+    pub(crate) fn is(&self, serial: u64) -> bool {
+        self.serial == serial
+    }
+
+    /// Take hold of the part where `doc`, the design as it now is, has it: `at` and `axis` are
+    /// where the drag held it in the world, and a part moved meanwhile would be held elsewhere.
+    fn regrab(&mut self, doc: &Arc<Document>) {
+        if Arc::ptr_eq(&self.grabbed_in, doc) {
+            return;
+        }
+        let before = std::mem::replace(&mut self.grabbed_in, doc.clone());
+        let Some(occurrence) = self.params["occurrence"].as_u64() else { return };
+        let path: Vec<u64> = self.params["path"].as_array().map(|path| path.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+        let Some(back) = mat_inverse(&world_of(&before, occurrence, &path)) else { return };
+        let moved = mat_mul(&world_of(doc, occurrence, &path), &back);
+        for (key, to) in [("at", apply_point as fn(&Mat, Vec3) -> Vec3), ("axis", apply_vector)] {
+            let Some(held) = self.params.get(key).and_then(crate::dialogs::vec3_of) else { continue };
+            let v = to(&moved, held);
+            self.params[key] = json!([v.x, v.y, v.z]);
+        }
+    }
+
+    /// Run it on `session`, its design, without the window: for a design behind another tab, or
+    /// as the app closes.
+    pub(crate) fn run_on(mut self, session: &mut solidcraft_engine::Session) -> Result<(), String> {
+        self.regrab(&session.doc);
+        session.drag_preview.take_if(|p| Arc::ptr_eq(&p.design, &self.design));
+        session.execute(self.command, &self.params).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// Apply the release of a drag whose last frame is still shown (`Session::drag_preview`), which
+/// began on `began`: at once when it computes within the app's wait, else off the window thread.
+pub(crate) fn release(app: &mut SolveApp, command: &'static str, params: Value, began: (Arc<Document>, Arc<ModelState>, BTreeMap<u64, Mat>)) {
+    let frame = app.session.drag_preview.take();
+    let motions = app.viewport.joint_motions.take();
+    // Behind another command computing it would run on the design that one leaves, not the one
+    // dragged: it runs now, and that one computes again.
+    let result = if app.deferred.is_some() {
+        app.run(command, params.clone())
+    } else {
+        let serial = crate::operations::serial();
+        let result = app.run_heavy_as(command, params.clone(), serial);
+        if app.heavy_waiting(serial) {
+            app.session.drag_preview = frame;
+            app.viewport.joint_motions = motions;
+            let (design, world, pending) = began;
+            let grabbed_in = app.session.doc.clone();
+            app.released = Some(Released { serial, command, params, grabbed_in, design, world, pending });
+            return;
+        }
+        result
+    };
+    landed(app, command, &params, &result);
+}
+
+/// A release's command ran, at once or once its evaluation was in.
+fn landed(app: &mut SolveApp, command: &str, params: &Value, result: &Result<Value, String>) {
+    if command == "joint.reach" {
+        // The reach is `continuous` like the frames, which the journal skips: the release is the
+        // drag's one command, so it is written down.
+        crate::issue_report::ticket::record_released(app, command, params, result);
+    }
+    crate::joint_handles::driven(app, result);
+}
+
+/// The parameters to run the operation `serial` with on the design as it now is: `params`, but for
+/// a release, which takes hold of its part again ([`Released::regrab`]).
+pub(crate) fn params_now(app: &mut SolveApp, serial: u64, params: Value) -> Value {
+    let SolveApp { session, released, .. } = app;
+    let Some(r) = released.as_mut().filter(|r| r.is(serial)) else { return params };
+    r.regrab(&session.doc);
+    r.params.clone()
+}
+
+/// The outcome of the operation `serial`, run once its evaluation came in: a release computing as
+/// it has landed, or was refused and its part goes back.
+pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<Value, String>) {
+    if let Some(r) = app.released.take_if(|r| r.serial == serial) {
+        landed(app, r.command, &r.params, result);
+    }
+}
+
+/// A release whose computation was dropped (Cancel on the Computing toast or in the operations
+/// panel): its part goes back where it was.
+pub(crate) fn forget_dropped(app: &mut SolveApp) {
+    if let Some(r) = app.released.take() {
+        let waiting = app.heavy_waiting(r.serial);
+        app.released = Some(r);
+        if !waiting {
+            hide_released(app);
+            app.released = None;
+        }
+    }
+    follow_design(app);
+}
+
+/// The design changed while a release computes: the frame it keeps is shown over the design as it
+/// now is, where the release computes again, so the part does not go back meanwhile.
+fn follow_design(app: &mut SolveApp) {
+    let SolveApp { session, released: Some(r), .. } = app else { return };
+    if Arc::ptr_eq(&r.design, &session.doc) && r.pending == session.pending_moves {
+        return;
+    }
+    // Out of the session meanwhile, whose world would have the frame's moves in it.
+    let Some(mut shown) = session.drag_preview.take_if(|p| Arc::ptr_eq(&p.design, &r.design)) else { return };
+    shown.design = session.doc.clone();
+    shown.moves.retain(|id, _| session.doc.occurrences.iter().any(|o| o.id == *id));
+    r.design = session.doc.clone();
+    r.pending = session.pending_moves.clone();
+    r.world = crate::open_meshing::session_world(session);
+    session.drag_preview = Some(shown);
+}
+
+/// Stop showing the frame a release computing kept: its command is about to run, or never will.
+pub(crate) fn hide_released(app: &mut SolveApp) {
+    let Some(r) = &app.released else { return };
+    if app.session.drag_preview.as_ref().is_some_and(|p| Arc::ptr_eq(&p.design, &r.design)) {
+        app.session.drag_preview = None;
+        app.viewport.joint_motions = None;
+    }
+}
+
+/// Land the release still computing, if any, waiting for the rest of its evaluation: what comes
+/// next (a save, another tab) takes the design as it is, and the part is where the view shows it.
+/// During a file operation, which refuses commands, it stays computing and lands after.
+pub(crate) fn land(app: &mut SolveApp) {
+    if let Some(serial) = app.released.as_ref().map(|r| r.serial) {
+        app.finish_heavy(serial);
+    }
+}
+
+/// Land the release still computing for the design in `slot`, behind another tab: one let go in a
+/// window of its own.
+pub(crate) fn land_behind(slot: &mut crate::documents::DocSlot) -> Result<(), String> {
+    slot.jobs.take_release().map_or(Ok(()), |r| r.run_on(&mut slot.session))
+}
+
+/// The design, world and uncaptured moves the frame a release computing still shows began on.
+pub(crate) fn released_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
+    let shown = app.session.drag_preview.as_ref()?;
+    app.released.as_ref().filter(|r| Arc::ptr_eq(&r.design, &shown.design)).map(|r| (&r.design, &r.world, &r.pending))
+}
+
+/// While a release computes, a press on a part starts no other drag: it would
+/// go from where the design still has the parts. The status line says to wait, and the press draws
+/// no selection box.
+pub(crate) fn refuse(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    if app.released.is_none() || crate::occurrence_drag::grabbed(app, proj, p).is_none() {
+        return false;
+    }
+    app.set_status(crate::tr!(app, "ui.edit_in_place_wait").to_owned(), false);
+    app.viewport.refused_press = true;
+    true
 }
 
 /// Let go of a drag with contact sets on: the design its frames reached on the copy becomes the
@@ -775,8 +949,12 @@ pub fn cancel(app: &mut SolveApp) -> bool {
 
 /// The design leaves the view (another tab comes in): no drag goes on to the next one. A shown
 /// drag is cancelled, its frame not left with the design; one whose frames ran on the design
-/// has it where its last frame put it and only ends.
+/// has it where its last frame put it and only ends. A release still computing lands first, so
+/// a tab in the background has its parts where they were left; one a file operation holds back
+/// goes with its design and lands when that is shown again.
 pub(crate) fn leave(app: &mut SolveApp) {
+    land(app);
+    hide_released(app);
     if !cancel(app) {
         app.viewport.joint_drag = None;
     }
@@ -1461,6 +1639,487 @@ mod tests {
         let at = arm_at(&h, end);
         let fresh = run(&mut h, "joint.reach", json!({"occurrence": "Arm", "at": [at.x, at.y, at.z], "point": [target.x, target.y, target.z]}));
         assert!(arm_at(&h, end).dist(applied) < 1e-6, "{:?} vs {applied:?} ({fresh})", arm_at(&h, end));
+    }
+
+    /// The release of a drag of the hinged arm, its `joint.reach` computing off the window thread
+    /// until the returned gate is let go: the harness, the arm's end, where the drag ended on
+    /// screen, and how far along Y the last frame showed the arm.
+    fn computing_release() -> (Harness, Vec3, egui::Pos2, f64, std::sync::mpsc::Sender<()>) {
+        computing_release_of(hinged_arm())
+    }
+
+    fn computing_release_of(
+        (mut h, end, a, b): (Harness, Vec3, egui::Pos2, egui::Pos2),
+    ) -> (Harness, Vec3, egui::Pos2, f64, std::sync::mpsc::Sender<()>) {
+        press_and_move(&mut h, a, b);
+        let shown_y = shown_arm_reach(&h);
+        let (gate, held) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(held)));
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        release(&mut h, b);
+        assert!(h.app.released.is_some() && h.app.deferred.is_some(), "the release computes off the window thread");
+        (h, end, b, shown_y, gate)
+    }
+
+    /// Frames until the release has landed or been dropped.
+    fn settle(h: &mut Harness) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.released.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the release did not land");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+    }
+
+    /// A release whose parts take long to compute again leaves the window going: the view keeps
+    /// the last frame, a press on the part waits, and the release lands as the drag's one undo
+    /// step and one step of the journal.
+    #[test]
+    fn a_slow_release_computes_off_the_window_thread_and_keeps_its_last_frame() {
+        let (mut h, end, b, shown_y, gate) = computing_release();
+        let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let reaches = |h: &Harness| h.app.issue_report.steps.iter().filter(|s| s["command"] == "joint.reach").count();
+        h.frames(3);
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "the design has not moved yet");
+        assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-9, "the view keeps the last frame");
+        assert_eq!(reaches(&h), 0);
+        press_and_move(&mut h, b, b + egui::vec2(40.0, 0.0));
+        assert!(!super::active(&h.app) && h.app.viewport.boxsel.is_none(), "a press on the part waits");
+        release(&mut h, b + egui::vec2(40.0, 0.0));
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
+        gate.send(()).unwrap();
+        settle(&mut h);
+        assert!(h.app.session.drag_preview.is_none() && h.app.viewport.joint_motions.is_none());
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+        assert_eq!(reaches(&h), 1, "written down once");
+        assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-6, "the design ends where the last frame showed it");
+        run(&mut h, "edit.undo", json!({}));
+        assert!(arm_at(&h, end).dist(end) < 1e-9);
+    }
+
+    /// Undo while a release computes, by its keys or its button, waits its turn: it takes back
+    /// that move, not the step before it.
+    #[test]
+    fn undo_during_a_slow_release_takes_that_move_back() {
+        for by_key in [true, false] {
+            let (mut h, end, _, _, gate) = computing_release();
+            let undo = h.app.session.undo.len();
+            assert!(undo > 0, "a step before the drag");
+            if by_key {
+                let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+                let key = |pressed| egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers };
+                h.app.synthetic.extend([egui::Event::ModifiersChanged(modifiers), key(true), key(false)]);
+                h.frame();
+                h.app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            } else {
+                crate::toolbar::FileAction::Undo.run(&mut h.app);
+            }
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), undo, "by key {by_key}: the step before the drag stays");
+            assert_eq!(h.app.deferred_queue.len(), 1, "by key {by_key}: the undo waits");
+            // The move's evaluation, then the undo's.
+            for _ in 0..2 {
+                gate.send(()).unwrap();
+            }
+            settle(&mut h);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "the undo did not run");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                h.frame();
+            }
+            assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (undo, 1), "by key {by_key}");
+            assert!(arm_at(&h, end).dist(end) < 1e-9, "by key {by_key}: the arm is back where it was");
+        }
+    }
+
+    /// Cancel on the Computing toast drops a release computing: the part goes back.
+    #[test]
+    fn cancelling_a_slow_release_puts_the_part_back() {
+        let (mut h, end, _, shown_y, _gate) = computing_release();
+        let undo = h.app.session.undo.len();
+        h.app.cancel_computing();
+        settle(&mut h);
+        assert!(h.app.session.drag_preview.is_none() && h.app.viewport.joint_motions.is_none());
+        assert!((shown_arm_reach(&h) - shown_y).abs() > 1.0, "the view shows the arm where the design has it");
+        assert!(arm_at(&h, end).dist(end) < 1e-9);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    /// The design changed while a release computes: it computes again, and moves the part in the
+    /// design as it now is.
+    #[test]
+    fn a_slow_release_lands_on_a_design_changed_meanwhile() {
+        let (mut h, end, _, shown_y, gate) = computing_release();
+        run(&mut h, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+        gate.send(()).unwrap();
+        gate.send(()).unwrap();
+        settle(&mut h);
+        assert!(h.app.session.doc.params.iter().any(|p| p.name == "width"));
+        assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-6);
+        run(&mut h, "edit.undo", json!({}));
+        assert!(arm_at(&h, end).dist(end) < 1e-9 && h.app.session.doc.params.iter().any(|p| p.name == "width"), "the release is its own step");
+    }
+
+    /// The dragged part itself moved while its release computes (an agent drives its joint): the
+    /// release still takes hold of it where the drag did, and it ends where the view shows it,
+    /// computed again, waited for, or run behind another tab.
+    #[test]
+    fn a_slow_release_ends_as_shown_on_a_part_moved_meanwhile() {
+        for how in ["frames", "waited for", "behind"] {
+            let (mut h, end, _, shown_y, gate) = computing_release();
+            run(&mut h, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+            for _ in 0..2 {
+                gate.send(()).unwrap();
+            }
+            match how {
+                "frames" => settle(&mut h),
+                "waited for" => super::land(&mut h.app),
+                _ => {
+                    let released = h.app.take_release().expect("the release");
+                    released.run_on(&mut h.app.session).unwrap();
+                }
+            }
+            assert!(h.app.released.is_none());
+            let at = arm_at(&h, end);
+            assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-6, "{how}: {} for {shown_y}, the arm's end at {at:?}", shown_arm_reach(&h));
+        }
+    }
+
+    /// A turn's release holds a direction of its part too, which turns with a part moved meanwhile.
+    #[test]
+    fn a_slow_turn_takes_hold_of_its_direction_again() {
+        let (mut h, end, _, _, _gate) = computing_release();
+        let r = h.app.released.as_mut().unwrap();
+        r.params["axis"] = json!([1, 0, 0]);
+        let serial = r.serial;
+        run(&mut h, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+        let params = super::params_now(&mut h.app, serial, Value::Null);
+        let axis = crate::dialogs::vec3_of(&params["axis"]).unwrap();
+        let turned = arm_at(&h, end) - arm_at(&h, end - Vec3::new(1.0, 0.0, 0.0));
+        assert!(axis.dist(turned) < 1e-9 && axis.y.abs() > 0.4, "{axis:?} for {turned:?}");
+    }
+
+    /// A save, another tab and the question before closing all take the part where the view shows
+    /// it, though its release is still computing.
+    #[test]
+    fn a_save_or_another_tab_lands_a_slow_release_first() {
+        let (mut h, end, _, _, gate) = computing_release();
+        gate.send(()).unwrap();
+        let dir = std::env::temp_dir().join(format!("solidcraft-release-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arm.solidcraft");
+        run(&mut h, "file.save", json!({"path": path.to_string_lossy()}));
+        assert!(h.app.released.is_none() && !h.app.session.is_dirty());
+        let moved = arm_at(&h, end);
+        assert!(moved.dist(end) > 1.0);
+        let mut saved = solidcraft_engine::Session::default();
+        saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(
+            joints::joint_values(&saved.doc.assembly),
+            joints::joint_values(&h.app.session.doc.assembly),
+            "the file has the part where it was let go"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let (mut h, end, _, _, gate) = computing_release();
+        h.app.session.mark_saved();
+        assert!(crate::documents::any_dirty(&h.app), "closing asks about a release still computing");
+        gate.send(()).unwrap();
+        super::leave(&mut h.app);
+        assert!(h.app.released.is_none() && arm_at(&h, end).dist(end) > 1.0);
+    }
+
+    /// Frames until the worker is done with the release, which has not landed.
+    fn computed(h: &mut Harness) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !h.app.deferred.as_mut().expect("the release waits").finished() {
+            assert!(std::time::Instant::now() < deadline, "the release did not compute");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(5);
+    }
+
+    /// A Save As dialog open while a release finishes computing holds it: the file chosen has the
+    /// part where it was let go, and after Cancel the release lands by itself.
+    #[test]
+    fn a_save_dialog_holds_a_slow_release_and_the_file_has_the_part() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-release-dialog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arm.sc");
+        for chosen in [Some(path.to_string_lossy().into_owned()), None] {
+            let (mut h, end, _, shown_y, gate) = computing_release();
+            let undo = h.app.session.undo.len();
+            let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
+            let asked = answer.clone();
+            h.app.services.pick_save = Some(Box::new(move |_, _| {
+                let asked = asked.clone();
+                Box::pin(std::future::poll_fn(move |cx| match asked.borrow_mut().take() {
+                    Some(path) => std::task::Poll::Ready(path),
+                    None => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                }))
+            }));
+            h.app.pick_save("arm.sc", &["sc"], |app, path| {
+                if let Some(path) = path {
+                    crate::save_job::start(app, "file.save_as", json!({"path": path}));
+                }
+            });
+            assert!(h.app.file_picker_busy(), "the dialog is open");
+            gate.send(()).unwrap();
+            computed(&mut h);
+            assert!(h.app.released.is_some() && h.app.file_picker_busy(), "the release waits for the dialog");
+            assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-9, "the view keeps the last frame");
+            *answer.borrow_mut() = Some(chosen.clone());
+            settle(&mut h);
+            assert!(arm_at(&h, end).dist(end) > 1.0 && (shown_arm_reach(&h) - shown_y).abs() < 1e-6);
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            if chosen.is_some() {
+                crate::save_job::tick(&mut h.app, true);
+                let mut saved = solidcraft_engine::Session::default();
+                saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+                assert_eq!(joints::joint_values(&saved.doc.assembly), joints::joint_values(&h.app.session.doc.assembly));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Save As and a modeling tool ask Capture Position about a move still computing, as about one
+    /// that landed: a file can't hold it uncaptured.
+    #[test]
+    fn a_slow_release_is_asked_about_before_a_save_or_a_tool() {
+        for save in [true, false] {
+            let (mut h, end, _, _, gate) = computing_release();
+            assert!(!h.app.session.has_uncaptured_positions());
+            gate.send(()).unwrap();
+            if save {
+                crate::toolbar::save_as(&mut h.app);
+            } else {
+                h.app.start("sketch.create");
+            }
+            assert!(h.app.released.is_none() && h.app.tree.capture_prompt.is_some());
+            assert!(!h.app.file_picker_busy() && h.app.dialog.is_none());
+            assert!(arm_at(&h, end).dist(end) > 1.0);
+        }
+    }
+
+    /// The last frame stays over a design changed meanwhile, until the release computed again for
+    /// it lands.
+    #[test]
+    fn a_slow_release_computed_again_keeps_its_last_frame() {
+        let (mut h, end, _, shown_y, gate) = computing_release();
+        run(&mut h, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+        h.frames(2);
+        assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-9, "over the changed design");
+        let first = h.app.deferred.as_ref().unwrap().started;
+        gate.send(()).unwrap();
+        computed(&mut h);
+        assert!(h.app.released.is_some() && h.app.deferred.as_ref().unwrap().started >= first, "it computes again");
+        assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-9, "while it computes again");
+        gate.send(()).unwrap();
+        settle(&mut h);
+        assert!(arm_at(&h, end).dist(end) > 1.0 && (shown_arm_reach(&h) - shown_y).abs() < 1e-6);
+    }
+
+    /// So it does where the frame is drawn by moving the part on the GPU: over the part where the
+    /// changed design has it, not moved twice.
+    #[test]
+    fn a_slow_release_computed_again_moves_its_part_on_the_gpu_once() {
+        let mut arm = hinged_arm();
+        arm.0.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        arm.0.app.viewport.suspend_refinement = true;
+        let (mut h, _, b, shown_y, _gate) = computing_release_of(arm);
+        // Off the part: one lit under the pointer is drawn from the world.
+        h.app.synthetic.push(egui::Event::PointerMoved(b + egui::vec2(150.0, 0.0)));
+        h.frames(3);
+        assert!(crate::viewport::joint_motions::ground(&h.app).is_some(), "moved on the GPU");
+        let extent = |h: &Harness| crate::viewport::model_bounds(&h.app).max;
+        let before = extent(&h);
+        assert!((before.y - shown_y).abs() < 0.5, "{before:?} for {shown_y}");
+        run(&mut h, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+        h.frames(2);
+        assert!(h.app.released.is_some());
+        assert!(extent(&h).dist(before) < 1e-3, "{:?} vs {before:?}", extent(&h));
+        assert!(crate::viewport::joint_motions::ground(&h.app).is_some(), "still moved on the GPU");
+    }
+
+    /// Put the design shown behind a new one, its release still computing: one let go in a window
+    /// of its own.
+    fn put_behind(h: &mut Harness) {
+        let released = h.app.released.take();
+        let deferred = h.app.deferred.take();
+        crate::documents::new_design(&mut h.app);
+        let slot = h.app.docs.background_mut().next().expect("the arm's design behind the new one");
+        slot.jobs.put_release(released, deferred);
+    }
+
+    /// A design let go in a window of its own computes its release behind the shown tab: closing
+    /// asks about it, and Save All and the recovery copies take the part where it was let go.
+    #[test]
+    fn a_release_behind_another_tab_is_unsaved_work_and_is_saved() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-release-behind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arm.sc");
+        for save_all in [true, false] {
+            let (mut h, end, _, _, _gate) = computing_release();
+            let arm = occurrence(&h, "Arm");
+            h.app.session.path = Some(path.to_string_lossy().into_owned());
+            h.app.session.mark_saved();
+            put_behind(&mut h);
+            assert!(crate::documents::any_dirty(&h.app), "closing asks about it");
+            if save_all {
+                h.app.run("file.save_all", json!({})).unwrap();
+                let mut saved = solidcraft_engine::Session::default();
+                saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+                let slot = h.app.docs.background_mut().next().unwrap();
+                assert_eq!(joints::joint_values(&saved.doc.assembly), joints::joint_values(&slot.session.doc.assembly));
+            } else {
+                crate::recovery_ui::close(&mut h.app);
+            }
+            let slot = h.app.docs.background_mut().next().unwrap();
+            assert!(!slot.jobs.has_release());
+            assert!(apply_point(&joints::occurrence_world(&slot.session.doc, arm), end).dist(end) > 1.0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An agent's export of a design behind the shown tab has the part where it was let go, though
+    /// its release is still computing; one refused for its folder leaves the release computing.
+    #[test]
+    fn an_export_behind_another_tab_has_a_slow_release() {
+        let (mut h, _, _, shown_y, _gate) = computing_release();
+        let document = h.app.session.document_id.clone();
+        put_behind(&mut h);
+        h.app.preferences.agent_off_thread = true;
+        let path = h.dir.join("arm.stl").to_string_lossy().into_owned();
+        let mut export = json!({"document": document, "command": "file.export_stl", "params": {"path": path}, "allow_paths": 5});
+        let refused = h.call_queued("engine.execute", export.clone()).0;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(h.app.docs.background_mut().next().unwrap().jobs.has_release(), "a refused request lands nothing");
+        export.as_object_mut().unwrap().remove("allow_paths");
+        let reply = h.call_queued("engine.execute", export).0;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let mut read = solidcraft_engine::Session::default();
+        read.execute("doc.open", &json!({"path": path})).unwrap();
+        let top = read.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds().max.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!((top - shown_y).abs() < 1e-3, "{top} for {shown_y}");
+    }
+
+    /// What an agent or a host takes of the shown design has the part where it was let go too: an
+    /// export computed off the window thread, and the design's own text.
+    #[test]
+    fn an_export_of_the_shown_design_has_a_slow_release() {
+        for off_thread in [true, false] {
+            let (mut h, _, _, shown_y, gate) = computing_release();
+            gate.send(()).unwrap();
+            h.app.preferences.agent_off_thread = off_thread;
+            let path = h.dir.join("arm.stl").to_string_lossy().into_owned();
+            let export = json!({"command": "file.export_stl", "params": {"path": path}, "animate": false});
+            let reply = h.call_queued("engine.execute", export).0;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let mut read = solidcraft_engine::Session::default();
+            read.execute("doc.open", &json!({"path": path})).unwrap();
+            let top = read.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds().max.y).fold(f64::NEG_INFINITY, f64::max);
+            assert!((top - shown_y).abs() < 1e-3, "off the window thread {off_thread}: {top} for {shown_y}");
+        }
+        let (mut h, end, _, _, gate) = computing_release();
+        gate.send(()).unwrap();
+        let arm = occurrence(&h, "Arm");
+        let reply = h.call_queued("document.export", json!({})).0;
+        let design = solidcraft_engine::io::read_design(reply["result"]["text"].as_str().unwrap().as_bytes()).unwrap();
+        assert!(apply_point(&joints::occurrence_world(&design, arm), end).dist(end) > 1.0, "the design's text");
+    }
+
+    /// An agent's Save All leaves a design outside its folders alone: its release goes on
+    /// computing, and can still be cancelled.
+    #[test]
+    fn a_save_all_leaves_a_slow_release_outside_its_folders_computing() {
+        let (mut h, _, _, _, _gate) = computing_release();
+        let outside = h.dir.join("outside");
+        let inside = h.dir.join("inside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        h.app.session.path = Some(outside.join("arm.sc").to_string_lossy().into_owned());
+        h.app.session.mark_saved();
+        put_behind(&mut h);
+        let mut save = json!({"command": "file.save_all", "params": {}, "allow_paths": [inside]});
+        let reply = h.call_queued("engine.execute", save.clone()).0;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.docs.background_mut().next().unwrap().jobs.has_release(), "left computing");
+        save["allow_paths"] = json!([outside]);
+        let reply = h.call_queued("engine.execute", save).0;
+        assert_eq!(reply["result"]["saved_count"], 1, "{reply}");
+        assert!(!h.app.docs.background_mut().next().unwrap().jobs.has_release());
+    }
+
+    /// The copy kept when no file dialog can be made has the part where it was let go, for the
+    /// design shown and one behind it, and so does the copy left by Don't Save.
+    #[test]
+    fn the_copy_kept_without_a_dialog_has_a_slow_release() {
+        for (behind, later) in [(false, false), (true, false), (false, true)] {
+            let name = format!("behind {behind}, let go after the dialog failed {later}");
+            let arm = hinged_arm();
+            let recovery = arm.0.dir.join("kept");
+            let (mut h, end, _, _, gate) = if later {
+                let mut arm = arm;
+                crate::recovery_ui::start(&mut arm.0.app, &recovery, std::time::Duration::ZERO);
+                fail_to_save(&mut arm.0);
+                computing_release_of(arm)
+            } else {
+                let mut release = computing_release_of(arm);
+                crate::recovery_ui::start(&mut release.0.app, &recovery, std::time::Duration::ZERO);
+                release
+            };
+            gate.send(()).unwrap();
+            if behind {
+                put_behind(&mut h);
+            }
+            if later {
+                let uid = h.app.session.uid;
+                assert!(crate::recovery_ui::settle_kept_copy(&mut h.app, uid));
+            } else {
+                fail_to_save(&mut h);
+            }
+            let arms: Vec<_> = crate::recovery_ui::kept_copies(&h.app)
+                .into_iter()
+                .filter_map(|doc| {
+                    let arm = doc.find_component("Arm").and_then(|c| doc.occurrence_of(c)).map(|o| o.id)?;
+                    Some(apply_point(&joints::occurrence_world(&doc, arm), end))
+                })
+                .collect();
+            assert_eq!(arms.len(), 1, "{name}");
+            assert!(arms[0].dist(end) > 1.0, "{name}: the arm's end at {:?}", arms[0]);
+        }
+    }
+
+    /// Save As where the system can't make its dialog.
+    fn fail_to_save(h: &mut Harness) {
+        h.app.services.pick_save = Some(Box::new(|_, _| panic!("unexpected NULL returned from +[NSSavePanel savePanel]")));
+        h.app.pick_save("arm.sc", &["sc"], |_, path| assert!(path.is_none()));
+    }
+
+    /// A release still computing marks the design unsaved in its window's title, as in its tab.
+    #[test]
+    fn a_slow_release_marks_the_window_title_unsaved() {
+        let (mut h, _, _, _, _gate) = computing_release();
+        h.app.session.mark_saved();
+        assert!(crate::documents::tabs_info(&h.app)[0].1);
+        h.app.window_title = Default::default();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| crate::documents::sync_window_title(&mut h.app, ui.ctx()));
+        output.textures_delta.clear();
+        let titled =
+            output.viewport_output.values().flat_map(|v| &v.commands).any(|c| matches!(c, egui::ViewportCommand::Title(t) if t.contains(" *")));
+        assert!(titled, "{:?}", output.viewport_output.values().map(|v| &v.commands).collect::<Vec<_>>());
     }
 
     /// Drag modes which commit each frame have no scratch pose. A caller follows the committed

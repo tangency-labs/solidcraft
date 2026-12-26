@@ -186,6 +186,7 @@ impl Saving {
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    crate::joint_drag::land(app);
     // A plain-JSON save of a design holding images is refused before any save starts: the
     // refusal depends only on the design, so it never waits behind a save worker (#28675).
     if let Some(e) = json_refused(app, &params) {
@@ -322,6 +323,7 @@ type Written = (Receiver<(Session, solidcraft_engine::Result<Value>)>, std::sync
 /// and its progress. `None` when it does not start.
 fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check: Option<solidcraft_engine::schema::ParamCheck>) -> Option<Written> {
     // What `control::dispatch` and `SolveApp::run` do before a save runs.
+    crate::joint_drag::land(app);
     crate::render_workspace::sync_backend(app);
     crate::sketch_view::sync(app).ok()?;
     crate::plugins::sync_policy(app);
@@ -941,6 +943,20 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
     started > 0
 }
 
+/// Land the releases still computing for designs behind the shown one, before all are saved. One
+/// outside the folders of the agent asking, which its save skips, goes on computing.
+pub(crate) fn land_behind(app: &mut SolveApp) {
+    let refused: Vec<_> = app
+        .docs
+        .background_mut()
+        .filter(|slot| solidcraft_engine::save_all_skip_reason(&slot.session) != Some("outside_allowed_paths"))
+        .filter_map(|slot| crate::joint_drag::land_behind(slot).err())
+        .collect();
+    if let Some(e) = refused.into_iter().next() {
+        app.set_status(crate::friendly_error("joint.reach", &e), true);
+    }
+}
+
 /// Save every open tab (active + background) that has unsaved changes and a writable file path,
 /// without opening Save As prompts for untitled tabs or overwriting read-only or conflicting files.
 /// Returns true while asynchronous writes are under way.
@@ -948,6 +964,8 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     if app.file_picker_busy() || app.file_load_holds() || app.docs.save_prompt_busy() {
         return false;
     }
+    crate::joint_drag::land(app);
+    land_behind(app);
     let mut params = crate::toolbar::provenance_params(app);
     crate::also_export::not_in_the_save(&mut params);
     // Each design takes its own level (#39412), so the defaults are added per target.
@@ -1045,6 +1063,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     if app.services.persist_design.is_some() {
         return Err("file.save_all cannot run synchronously with browser host storage".into());
     }
+    land_behind(app);
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let pending_uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
     let pending_paths: Vec<String> =

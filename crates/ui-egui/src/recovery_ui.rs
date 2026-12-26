@@ -232,12 +232,28 @@ pub(crate) fn has_own_file(session: &Session) -> bool {
 /// [`Autosaves::settle_copy`] for the open design `uid`. False, with why in the status bar, when
 /// the copy could not be written: the design must then stay open.
 pub(crate) fn settle_kept_copy(app: &mut SolveApp, uid: u64) -> bool {
+    if !app.autosave.as_ref().is_some_and(|a| a.kept.iter().any(|(kept, _)| *kept == uid)) {
+        return true;
+    }
+    // The copy has the part where a release still computing puts it.
+    if app.session.uid == uid {
+        crate::joint_drag::land(app);
+    } else if let Some(Err(e)) = app.docs.background_slot_mut(uid).map(crate::joint_drag::land_behind) {
+        log::warn!("a dragged part went back: {e}");
+    }
     let Some(a) = app.autosave.as_mut() else { return true };
     let Some(session) = app.docs.background().chain([&app.session]).find(|s| s.uid == uid) else { return true };
     let Err(error) = a.settle_copy(session) else { return true };
     let message = format!("{} {error}", tr!(app, "file.picker_keep_open"));
     app.set_status(message, true);
     false
+}
+
+/// The designs in the copies [`Autosaves::keep_copy`] made, as they would be offered back.
+#[cfg(test)]
+pub(crate) fn kept_copies(app: &SolveApp) -> Vec<solidcraft_engine::doc::Document> {
+    let Some(a) = app.autosave.as_ref() else { return Vec::new() };
+    a.kept.iter().filter_map(|(_, copy)| recovery::load(&a.dir, &copy.id).ok()).map(|(doc, _)| doc).collect()
 }
 
 /// A design saved to a file of its own since [`Autosaves::keep_copy`] needs its copy no more.
@@ -369,6 +385,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         let name = if session.doc.name.trim().is_empty() { "Untitled" } else { session.doc.name.trim() };
         unkept.push(format!("{name}: {why}"));
     };
+    // A part let go whose move still computes is unsaved work too: the design takes it now.
+    for slot in app.docs.background_mut() {
+        if let Err(e) = crate::joint_drag::land_behind(slot) {
+            lost(&slot.session, e);
+        }
+    }
+    if let Some(released) = app.take_release()
+        && let Err(e) = released.run_on(&mut app.session)
+    {
+        lost(&app.session, e);
+    }
     drop_saved_copies(app);
     let Some(mut a) = app.autosave.take() else {
         for session in app.docs.background().chain([&app.session]) {
