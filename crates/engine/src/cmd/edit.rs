@@ -7144,6 +7144,32 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
+    } else {
+        // Any other constructor sees the pieces it splits off as new there, and gives them their
+        // body's settings: the bodies the design had keep their own (#41593). A feature that is not
+        // built now, as after the history marker of a window's edit, has the names stored in it.
+        let built = s.model.result(id).filter(|r| !r.skipped && r.error.is_none());
+        let stored = old.body_names.iter().chain(&old.split_names).filter(|_| built.is_none());
+        let state = s.model.state();
+        let had = state.bodies.iter().chain(built.iter().flat_map(|r| &r.state.bodies)).map(|b| &b.name).chain(stored);
+        let doc = trial.doc_mut();
+        for name in had {
+            for (set, was) in [
+                (&mut doc.massless_bodies, &s.doc.massless_bodies),
+                (&mut doc.edgeless_bodies, &s.doc.edgeless_bodies),
+                (&mut doc.triangle_edge_bodies, &s.doc.triangle_edge_bodies),
+            ] {
+                if was.contains(name) {
+                    set.insert(name.clone());
+                } else {
+                    set.remove(name);
+                }
+            }
+            match s.doc.collision_shapes.get(name) {
+                Some(shape) => doc.collision_shapes.insert(name.clone(), *shape),
+                None => doc.collision_shapes.remove(name),
+            };
+        }
     }
     s.pending_moves = trial.pending_moves;
     // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).
