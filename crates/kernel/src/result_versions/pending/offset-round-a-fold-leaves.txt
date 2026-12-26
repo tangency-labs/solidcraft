@@ -1,0 +1,1 @@
+offset: one half of a folded top moved beside a rounded corner takes the fold off the round instead of leaving the round's end on both halves (#39952)
