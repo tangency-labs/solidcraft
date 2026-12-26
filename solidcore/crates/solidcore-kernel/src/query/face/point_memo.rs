@@ -461,4 +461,47 @@ mod tests {
         };
         assert!(check_face_coordinates(&k, &b, f, "test").is_err());
     }
+
+    /// A check that was cancelled while it boxed an edge leaves nothing behind: the next one on
+    /// the same body, not cancelled, still refuses the edge that is too large.
+    #[test]
+    fn a_cancelled_check_does_not_hide_an_edge_that_is_too_large() {
+        use crate::curve::crv_on_surf::CrvOnSurf;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_curves::create_line_segment;
+
+        let mut k = Kernel::default();
+        let (mut b, f) = holed(&mut k);
+        // a line on the face's plane, whose box takes a solve, which asks for cancellation; it
+        // ends 2e150 away (the plane's own parameters are finer than the model's lengths)
+        let line = create_line_segment(Point3::new(0.1, 0.1, 0.0), Point3::new(1.0, 1.2e154, 0.0));
+        let plane = b.face(f).unwrap().surface.as_ref().unwrap();
+        let plane = plane.clone_for_evaluation().unwrap();
+        let far = CrvOnSurf::new(&k, Curve::from(line.unwrap()), plane, None, 3).unwrap();
+        let e = crate::topology::face::p4::edges(&b, f, None, false, None).unwrap()[0];
+        let edge = b.edge_mut(e).unwrap();
+        let far = Curve::from(far);
+        edge.interval = far.natural_interval();
+        edge.curve = Some(far);
+
+        let mut k = Kernel::default();
+        for _ in 0..3 {
+            searches(&k, &b, f);
+        }
+        let stopped = CancelToken::new();
+        stopped.cancel();
+        k.cancel = Some(stopped);
+        let boxed = super::super::p3::check_boundary_coordinates(&k, &b, f, "test");
+        assert!(matches!(boxed, Ok(false)), "{boxed:?}");
+        check_face_coordinates(&k, &b, f, "test").unwrap();
+        with_memo(&k, |memo| {
+            assert!(!memo.of(&b, f).unwrap().coordinates_checked);
+        });
+
+        k.cancel = Some(CancelToken::new());
+        for _ in 0..2 {
+            let refused = check_face_coordinates(&k, &b, f, "test").unwrap_err();
+            assert!(format!("{refused:?}").contains("1e150"), "{refused:?}");
+        }
+    }
 }
