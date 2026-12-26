@@ -477,68 +477,89 @@ impl Drop for MetadataCheckpoint {
 struct HeldEdit {
     /// Whether the edit was kept, unset while it runs.
     kept: OnceLock<bool>,
-    /// The edit around it, whose refusal undoes this one as well.
-    outer: OnceLock<Arc<HeldEdit>>,
+    /// The edits around it, the refusal of any of which undoes this one as well: more than one
+    /// where a lease brought observers here out of an edit that runs elsewhere.
+    around: HeldEdits,
 }
 
-/// What becomes of the observer calls of an edit ([`HeldEdit::standing`]).
+/// The edits that held calls wait for: the calls are told once all of them are kept, and all around
+/// them, and dropped once one is refused.
+type HeldEdits = Vec<Arc<HeldEdit>>;
+
+/// What becomes of the observer calls of some edits ([`HeldEdit::standing`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// The edit and all around it were kept.
+    /// The edits and all around them were kept.
     Kept,
-    /// The edit, or one around it, was refused.
+    /// One of the edits, or one around them, was refused.
     Refused,
-    /// The nearest edit, this one or one around it, that still runs.
-    Open(Arc<HeldEdit>),
+    /// None was refused, and one still runs.
+    Open,
 }
 
 impl HeldEdit {
-    /// How `edit` stands. Being kept settles nothing alone: an edit around it may still be refused,
-    /// and undoes it then (#34749 review).
-    fn standing(edit: &Arc<Self>) -> Standing {
-        let mut at = edit;
-        loop {
-            match at.kept.get() {
-                None => return Standing::Open(Arc::clone(at)),
-                Some(false) => return Standing::Refused,
-                Some(true) => match at.outer.get() {
-                    Some(outer) => at = outer,
-                    None => return Standing::Kept,
-                },
+    /// Shows `at` each of `edits` and of those around them once, but none around one that still runs:
+    /// how that ends comes first.
+    fn walk(edits: &[Arc<Self>], mut at: impl FnMut(&Arc<Self>)) {
+        let mut seen: Vec<*const Self> = Vec::new();
+        let mut next: Vec<&Arc<Self>> = edits.iter().rev().collect();
+        while let Some(edit) = next.pop() {
+            if seen.contains(&Arc::as_ptr(edit)) {
+                continue;
+            }
+            seen.push(Arc::as_ptr(edit));
+            at(edit);
+            if edit.kept.get().is_some() {
+                next.extend(edit.around.iter().rev());
             }
         }
     }
 
-    /// Puts `around` around `inner` and everything around that, unless one holds the other already.
-    fn put_around(inner: &Arc<Self>, around: &Arc<Self>) {
-        let holds = |edit: &Arc<Self>, outer: &Arc<Self>| {
-            std::iter::successors(Some(edit), |at| at.outer.get()).any(|at| Arc::ptr_eq(at, outer))
-        };
-        if holds(inner, around) {
-            return;
-        }
-        if let Some(outermost) = std::iter::successors(Some(inner), |at| at.outer.get()).last() {
-            if !holds(around, outermost) {
-                outermost.outer.get_or_init(|| Arc::clone(around));
+    /// How `edits` stand. Being kept settles nothing alone: an edit around one may still be refused,
+    /// and undoes it then (#34749 review).
+    fn standing(edits: &[Arc<Self>]) -> Standing {
+        let mut standing = Standing::Kept;
+        Self::walk(edits, |edit| match edit.kept.get() {
+            Some(false) => standing = Standing::Refused,
+            None if standing == Standing::Kept => standing = Standing::Open,
+            _ => {}
+        });
+        standing
+    }
+
+    /// The nearest edits that still run, of `edits` and those around them.
+    fn running(edits: &[Arc<Self>]) -> HeldEdits {
+        let mut running = Vec::new();
+        Self::walk(edits, |edit| {
+            if edit.kept.get().is_none() {
+                running.push(Arc::clone(edit));
             }
-        }
+        });
+        running
+    }
+
+    /// Whether calls that wait for `one` and calls that wait for `other` wait for the same.
+    fn same(one: &[Arc<Self>], other: &[Arc<Self>]) -> bool {
+        let holds = |all: &[Arc<Self>], edit| all.iter().any(|at| Arc::ptr_eq(at, edit));
+        one.len() == other.len() && one.iter().all(|edit| holds(other, edit))
     }
 }
 
-/// The edit that the calls held in a context wait for.
+/// The edits that the calls held in a context wait for.
 #[derive(Debug)]
 struct WaitsFor {
-    edit: Arc<HeldEdit>,
+    edits: HeldEdits,
     /// [`HeldCalls::since`] of those calls.
     since: u64,
 }
 
-/// Calls held back for one edit. Only the observers of the identity domain they were made in know
+/// Calls held back for some edits. Only the observers of the identity domain they were made in know
 /// the objects they name, so they are told to those, wherever a lease has them by then (#34749 review).
 #[derive(Debug)]
 struct HeldCalls {
-    edit: Arc<HeldEdit>,
-    /// Which of its observers' queues this was, counted as they began. An outer edit's queue is set
-    /// aside after that of an edit inside it, though its calls were made first (#34749 review).
+    edits: HeldEdits,
+    /// Which of its observers' queues this was, counted as they began: calls are told in the order
+    /// they were made, whatever the order in which their queues were set aside (#34749 review).
     since: u64,
     observers: Weak<()>,
     events: Vec<CallbackEvent>,
@@ -556,11 +577,9 @@ struct ReplacedObservers {
 /// dropped without [`Context::close_candidate`] leaves its calls held in the context.
 #[must_use]
 pub(crate) struct CandidateScope {
-    outer: Option<Vec<CallbackEvent>>,
-    outer_edit: Option<WaitsFor>,
-    /// The observers of `outer` ([`IdentityDomain::observers`]).
-    outer_observers: Weak<()>,
     edit: Arc<HeldEdit>,
+    /// The edit of the same context around it.
+    outer: Option<Arc<HeldEdit>>,
     checkpoint: Option<MetadataCheckpoint>,
 }
 
@@ -663,9 +682,13 @@ pub struct Context {
     sys_notify_callback: Option<Box<dyn NotifyCallback>>,
     /// Calls awaiting the outcome of an atomic edit, lent alongside the callbacks.
     pending_notifications: Option<Vec<CallbackEvent>>,
-    /// The edit `pending_notifications` waits for, lent with them.
+    /// The edits `pending_notifications` wait for, lent with them.
     pending_edit: Option<WaitsFor>,
-    /// Calls that wait for another edit than `pending_edit`, or for observers that are not here.
+    /// The innermost edit that runs in this context ([`Context::open_candidate`]). It stays here
+    /// while a lease is out.
+    candidate: Option<Arc<HeldEdit>>,
+    /// Calls that wait for other edits than `pending_edit`, those of the edits around it among them,
+    /// or for observers that are not here. A lease takes those of its observers along.
     late_notifications: Vec<HeldCalls>,
     /// The observers other than this context's own that some of those calls are for.
     replaced_observers: Vec<ReplacedObservers>,
@@ -1017,6 +1040,7 @@ impl Context {
             sys_notify_callback: None,
             pending_notifications: None,
             pending_edit: None,
+            candidate: None,
             late_notifications: Vec::new(),
             replaced_observers: Vec::new(),
             proof_work: None,
@@ -1042,6 +1066,7 @@ impl Context {
             sys_notify_callback: None,
             pending_notifications: None,
             pending_edit: None,
+            candidate: None,
             late_notifications: Vec::new(),
             replaced_observers: Vec::new(),
             proof_work: None,
@@ -1207,30 +1232,19 @@ impl Context {
     /// So are the calls set aside here for observers that a lease replaced, whatever queue is held
     /// now. Pinned by `an_observer_replaced_in_a_trial_is_told_its_calls_at_the_next_call`.
     fn settle_ended(&mut self) {
-        let is_over = |edit: &Arc<HeldEdit>| !matches!(HeldEdit::standing(edit), Standing::Open(_));
-        if !self
-            .pending_edit
-            .as_ref()
-            .is_some_and(|at| is_over(&at.edit))
+        let is_over = |edits: &[Arc<HeldEdit>]| HeldEdit::standing(edits) != Standing::Open;
+        if matches!(&self.pending_edit, Some(at) if is_over(&at.edits)) {
+            let ended = self.put_aside(Arc::downgrade(&self.identities.observers));
+            // (where one was refused, later calls wait for the others alone)
+            self.hold_for(HeldEdit::running(&ended));
+        } else if !self
+            .late_notifications
+            .iter()
+            .any(|held| is_over(&held.edits))
         {
-            if self
-                .late_notifications
-                .iter()
-                .any(|held| is_over(&held.edit))
-            {
-                self.settle_late();
-            }
             return;
         }
-        if let Some(WaitsFor { edit, since }) = self.pending_edit.take() {
-            self.late_notifications.push(HeldCalls {
-                edit,
-                since,
-                observers: Arc::downgrade(&self.identities.observers),
-                events: self.pending_notifications.take().unwrap_or_default(),
-            });
-            self.settle_late();
-        }
+        self.settle_late();
     }
 
     /// Calls the observers now, whatever edit runs.
@@ -1248,102 +1262,75 @@ impl Context {
     /// context only through the edit's notification environment).
     pub(crate) fn open_candidate(&mut self) -> CandidateScope {
         self.settle_ended();
-        let around = self.pending_edit.as_ref().map(|at| Arc::clone(&at.edit));
+        // (the calls of the edit around this one are set aside, not kept in the scope: a lease taken
+        // in this one takes them along, #40645 review)
+        let mut around = self.put_aside(Arc::downgrade(&self.identities.observers));
+        // (it runs inside that edit also where a lease has taken all that waits for it away)
+        around.extend(self.candidate.clone());
         let edit = Arc::new(HeldEdit {
             kept: OnceLock::new(),
-            outer: around.map_or_else(OnceLock::new, OnceLock::from),
+            around,
         });
-        let waits = self.begin_queue(Arc::clone(&edit));
+        self.hold_for(vec![Arc::clone(&edit)]);
         CandidateScope {
-            outer: self.pending_notifications.replace(Vec::new()),
-            outer_edit: self.pending_edit.replace(waits),
-            outer_observers: Arc::downgrade(&self.identities.observers),
+            outer: self.candidate.replace(Arc::clone(&edit)),
             edit,
             checkpoint: self.metadata_relay.clone().map(MetadataCheckpoint::new),
         }
     }
 
-    /// A new queue of calls for the observers here, waiting for `edit`.
-    fn begin_queue(&mut self, edit: Arc<HeldEdit>) -> WaitsFor {
+    /// Holds back the calls for the observers here from now on, until `edits` have ended; with none,
+    /// nothing is held back.
+    fn hold_for(&mut self, edits: HeldEdits) {
+        if edits.is_empty() {
+            return;
+        }
         let since = self.identities.queues_begun.saturating_add(1);
         self.identities.queues_begun = since;
-        WaitsFor { edit, since }
+        self.pending_edit = Some(WaitsFor { edits, since });
+        self.pending_notifications = Some(Vec::new());
+    }
+
+    /// Sets the calls held here aside for `observers`, which they were made for, and holds back none
+    /// until [`Self::hold_for`]. Returns the edits they wait for.
+    fn put_aside(&mut self, observers: Weak<()>) -> HeldEdits {
+        let Some(WaitsFor { edits, since }) = self.pending_edit.take() else {
+            return Vec::new();
+        };
+        let events = self.pending_notifications.take().unwrap_or_default();
+        if !events.is_empty() {
+            self.late_notifications.push(HeldCalls {
+                edits: edits.clone(),
+                since,
+                observers,
+                events,
+            });
+        }
+        edits
     }
 
     /// Ends `scope` ([`Context::open_candidate`]): with `keep`, its observer calls are
     /// delivered in order (or passed to the enclosing scope); without, they are dropped.
     pub(crate) fn close_candidate(&mut self, scope: CandidateScope, keep: bool) {
         let CandidateScope {
-            outer,
-            outer_edit,
-            outer_observers,
             edit,
+            outer,
             checkpoint,
         } = scope;
-        let events = std::mem::replace(&mut self.pending_notifications, outer);
-        self.pending_edit = outer_edit;
-        if !outer_observers.ptr_eq(&Arc::downgrade(&self.identities.observers)) {
-            // a lease changed the observers inside this edit
-            self.set_pending_aside(outer_observers);
-        }
+        self.candidate = outer;
         // a lease that left with this edit's calls reads it when it is given back
         edit.kept.get_or_init(|| keep);
-        self.settle_ended();
-        if self.pending_edit.is_none() {
-            // a lease given back inside this edit put a running one around it
-            if let Some(Standing::Open(around)) = edit.outer.get().map(HeldEdit::standing) {
-                self.pending_notifications = Some(Vec::new());
-                self.pending_edit = Some(self.begin_queue(around));
-            }
-        }
+        // what the last calls wait for, beside this edit: one that a lease came out of, whose
+        // refusal undoes this one too (#39522 review)
+        let mut waited = self.put_aside(Arc::downgrade(&self.identities.observers));
+        waited.push(edit);
+        self.hold_for(HeldEdit::running(&waited));
         self.settle_late();
-        // an edit put around this one may have been refused since, which undoes this one too
-        // (#39522 review)
-        if keep && !matches!(HeldEdit::standing(&edit), Standing::Refused) {
-            for event in events.into_iter().flatten() {
-                self.deliver_observers(event);
-            }
-            if let Some(checkpoint) = checkpoint {
+        if let Some(checkpoint) = checkpoint {
+            if keep && HeldEdit::standing(&waited) != Standing::Refused {
                 checkpoint.commit();
             }
         }
-    }
-
-    /// Sets the calls held here aside for `observers`, which they were made for: the observers here
-    /// are others now, and only calls made for them go on into the queue of the running edit.
-    fn set_pending_aside(&mut self, observers: Weak<()>) {
-        let Some(WaitsFor { edit, since }) = self.pending_edit.take() else {
-            return;
-        };
-        self.pending_edit = Some(self.begin_queue(Arc::clone(&edit)));
-        if let Some(pending) = &mut self.pending_notifications {
-            let events = std::mem::take(pending);
-            if !events.is_empty() {
-                self.late_notifications.push(HeldCalls {
-                    edit,
-                    since,
-                    observers,
-                    events,
-                });
-            }
-        }
-    }
-
-    /// The edit still running that the newest calls set aside here for these observers wait for. Where
-    /// a stand-in gives them back after its own trial was refused, that is the edit they left, and
-    /// their next calls wait for it too (#39522 review). Pinned by
-    /// `a_lease_back_from_a_refused_trial_waits_for_the_edit_it_left`.
-    fn late_edit(&self) -> Option<Arc<HeldEdit>> {
-        let here = Arc::downgrade(&self.identities.observers);
-        let mine = self
-            .late_notifications
-            .iter()
-            .filter(|held| held.observers.ptr_eq(&here));
-        let open = mine.filter_map(|held| match HeldEdit::standing(&held.edit) {
-            Standing::Open(open) => Some((held.since, open)),
-            Standing::Kept | Standing::Refused => None,
-        });
-        open.max_by_key(|&(since, _)| since).map(|(_, open)| open)
     }
 
     /// Hands on the held calls that need not wait any longer: told to their own observers where every
@@ -1364,20 +1351,25 @@ impl Context {
         let mine = |held: &HeldCalls| held.observers.ptr_eq(&here);
         let mut late = std::mem::take(&mut self.late_notifications);
         late.sort_by_key(|held| held.since);
+        // those that wait for what the calls held here wait for, and were made before them
+        let mut before: Vec<CallbackEvent> = Vec::new();
+        let ours = self.pending_edit.as_ref();
+        let ours = ours.map(|at| HeldEdit::running(&at.edits));
         for mut held in late {
-            match HeldEdit::standing(&held.edit) {
+            match HeldEdit::standing(&held.edits) {
                 Standing::Refused => {}
-                Standing::Open(open) => {
-                    let runs_here =
-                        matches!(&self.pending_edit, Some(at) if Arc::ptr_eq(&at.edit, &open));
-                    match &mut self.pending_notifications {
-                        Some(pending) if runs_here && mine(&held) => {
-                            pending.append(&mut held.events);
+                Standing::Open => {
+                    let running = HeldEdit::running(&held.edits);
+                    if mine(&held) && matches!(&ours, Some(ours) if HeldEdit::same(ours, &running))
+                    {
+                        if before.is_empty() {
+                            before = held.events;
+                        } else {
+                            before.append(&mut held.events);
                         }
-                        _ => {
-                            held.edit = open;
-                            self.late_notifications.push(held);
-                        }
+                    } else {
+                        held.edits = running;
+                        self.late_notifications.push(held);
                     }
                 }
                 Standing::Kept if std::thread::panicking() => self.late_notifications.push(held),
@@ -1400,7 +1392,11 @@ impl Context {
                 }
             }
         }
-        // held calls, and the calls of an edit further out, keep a weak hold on their observers
+        if !before.is_empty() {
+            before.extend(self.pending_notifications.take().into_iter().flatten());
+            self.pending_notifications = Some(before);
+        }
+        // held calls keep a weak hold on their observers
         self.replaced_observers
             .retain(|by| Arc::weak_count(&by.tag) > 0);
     }
@@ -1534,32 +1530,26 @@ impl Context {
             user: core::mem::replace(&mut self.user_notify_callback, lease.user),
             sys: core::mem::replace(&mut self.sys_notify_callback, lease.sys),
         };
-        self.set_pending_aside(Arc::downgrade(&replaced.tag));
+        // the calls made here for the observers before wait for what they waited for, and not for the
+        // edit the lease comes from; what is made from now on waits for both (#40645 review)
+        let mut waits = self.put_aside(Arc::downgrade(&replaced.tag));
         if replaced.user.is_some() || replaced.sys.is_some() {
             self.replaced_observers.push(replaced);
         }
         self.metadata_relay = lease.relay;
         self.late_notifications.extend(lease.late);
-        if let Some(WaitsFor { edit, since }) = lease.pending_edit {
-            let open = match HeldEdit::standing(&edit) {
-                Standing::Open(open) => Some(open),
-                Standing::Kept | Standing::Refused => self.late_edit(),
-            };
-            if let Some(open) = open {
-                if let Some(here) = &self.pending_edit {
-                    HeldEdit::put_around(&here.edit, &open);
-                } else {
-                    self.pending_notifications = Some(Vec::new());
-                    self.pending_edit = Some(self.begin_queue(open));
-                }
-            }
+        if let Some(WaitsFor { edits, since }) = lease.pending_edit {
+            // (where a stand-in gives them back after its own trial was refused, the edit they left
+            // still runs, and is one of these: #39522 review)
+            waits.extend(edits.iter().cloned());
             self.late_notifications.push(HeldCalls {
-                edit,
+                edits,
                 since,
                 observers: Arc::downgrade(&self.identities.observers),
                 events: lease.pending.unwrap_or_default(),
             });
         }
+        self.hold_for(HeldEdit::running(&waits));
         self.settle_late();
     }
 
@@ -2867,6 +2857,81 @@ mod tests {
                 want,
                 "trial kept {kept}, the next call in an edit {in_an_edit}"
             );
+        }
+    }
+
+    /// (solidcraft#40645 review) A lease taken in an inner edit is left with a stand-in, and both edits
+    /// are kept. The outer edit's call was made first: the stand-in tells it, before the inner one and
+    /// before what is made there next. It stayed behind in the inner edit's scope, and its observer
+    /// never heard of it. Where the outer edit is refused, only the next call is told.
+    #[test]
+    fn a_lease_left_with_a_stand_in_takes_the_outer_edits_calls_along() {
+        for (outer_kept, inner_kept) in [(true, true), (true, false), (false, true)] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (mut from, mut to) = (Kernel::default(), Kernel::default());
+            from.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            let outer = from.context.open_candidate();
+            relay_event(&mut from.context, 1);
+            let inner = from.context.open_candidate();
+            relay_event(&mut from.context, 2);
+            let lease = from.context.take_notify_lease().unwrap();
+            to.context.restore_notify_lease(lease).unwrap();
+            from.context.close_candidate(inner, inner_kept);
+            assert!(log.lock().unwrap().is_empty(), "the outer edit still runs");
+            from.context.close_candidate(outer, outer_kept);
+            relay_event(&mut to.context, 3);
+            let want: &[u64] = match (outer_kept, inner_kept) {
+                (true, true) => &[1, 2, 3],
+                (true, false) => &[1, 3],
+                (false, _) => &[3],
+            };
+            let want: Vec<ObjectKey> = want.iter().copied().map(ObjectKey).collect();
+            assert_eq!(
+                *log.lock().unwrap(),
+                want,
+                "outer {outer_kept}, inner {inner_kept}"
+            );
+        }
+    }
+
+    /// (solidcraft#40645 review) A context has a call held in an edit of its own when it is given a
+    /// lease out of a trial elsewhere. Its own edit is kept: that call is told to the observer it was
+    /// made for, whatever becomes of the trial, which began no part of it. The call made under the
+    /// lease waits for both. A refused trial took the earlier call with it.
+    #[test]
+    fn a_lease_out_of_a_refused_trial_drops_no_earlier_call_of_the_edit_it_comes_to() {
+        for (trial_kept, trial_first) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let [log, own] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let (mut from, mut to) = (Kernel::default(), Kernel::default());
+            from.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            to.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(own.clone()))));
+            let edit = to.context.open_candidate();
+            relay_event(&mut to.context, 1);
+            let trial = from.context.open_candidate();
+            relay_event(&mut from.context, 2);
+            let lease = from.context.take_notify_lease().unwrap();
+            to.context.restore_notify_lease(lease).unwrap();
+            relay_event(&mut to.context, 3);
+            if trial_first {
+                from.context.close_candidate(trial, trial_kept);
+                to.context.close_candidate(edit, true);
+            } else {
+                to.context.close_candidate(edit, true);
+                from.context.close_candidate(trial, trial_kept);
+            }
+            relay_event(&mut to.context, 4);
+            let told = |log: &Mutex<Vec<ObjectKey>>| -> Vec<u64> {
+                log.lock().unwrap().iter().map(|key| key.0).collect()
+            };
+            let case = format!("trial kept {trial_kept}, first {trial_first}");
+            assert_eq!(told(&own), [1], "{case}");
+            let want: &[u64] = if trial_kept { &[2, 3, 4] } else { &[4] };
+            assert_eq!(told(&log), want, "{case}");
         }
     }
 
