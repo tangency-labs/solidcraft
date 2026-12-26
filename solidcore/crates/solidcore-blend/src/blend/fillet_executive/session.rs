@@ -107,6 +107,7 @@ mod concave_nxn;
 mod corner_marks;
 mod ease;
 mod edge_refusals;
+mod end_past_valley;
 mod end_rib_knees;
 pub(crate) mod finish;
 pub mod fit_size;
@@ -5158,6 +5159,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 vertex: FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex)),
                 end_face: FilletObject::Topology(FilletBody::Target, EntityRef::Face(end_face)),
                 section,
+                ends_on: Vec::new(),
             });
             Ok(())
         };
