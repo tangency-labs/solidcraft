@@ -1,0 +1,54 @@
+{
+  "area": "booleans",
+  "case": "36787-raise-floor-of-a-leaning-hole",
+  "sources": [
+    "tangency-labs/solidcraft#36787"
+  ],
+  "what": "a 30 x 30 x 13 plate with one blind hole of radius 2, 5 deep, whose axis leans 3e-6 rad (its rim is an ellipse with radii 9e-12 apart); the hole's floor is extruded 50 up and joined",
+  "calls": [
+    {
+      "op": "boolean_tagged",
+      "inputs": [
+        "b11",
+        "b15"
+      ],
+      "outputs": [
+        "b99"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "bodies": {
+    "b11": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b15": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "36787-raise-floor-of-a-leaning-hole.bodies.json.gz",
+  "params": {},
+  "result": [
+    {
+      "body": "Base",
+      "made": "b99"
+    }
+  ],
+  "expected": {
+    "body_count": 1,
+    "faces": 8,
+    "volume_mm3": 12265.486677646162,
+    "source": "analytic",
+    "method": "the hole is filled and a round boss of radius 2 stands 45 above the plate: V = 30*30*13 + 45*pi*2^2 = 11700 + 180 pi = 12265.4867. Faces: 6 of the plate, 1 wall and 1 top = 8",
+    "sources": [
+      "tangency-labs/solidcraft#36787"
+    ],
+    "what": "a 30 x 30 x 13 plate with one blind hole of radius 2, 5 deep, whose axis leans 3e-6 rad (its rim is an ellipse with radii 9e-12 apart); the hole's floor is extruded 50 up and joined"
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

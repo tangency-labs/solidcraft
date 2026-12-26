@@ -665,6 +665,9 @@ impl Revolved {
 ///   in `p`, at most `|w(c)| + sin θ · e`) and `ρ`, the larger lower bound on the two radial
 ///   distances in the box; both must be positive (`e_b` may stand for `e_a`).
 ///
+/// Every rounding is counted ([`revolved_rounding`]): each computed length is taken larger, and
+/// each `ρ` smaller, by the most it can be off.
+///
 /// The bound is symmetric in `a` and `b`. Two cylinders through the same points whose axes
 /// part by `δ` stay within `≈ δ · s / R` of each other over a patch of width `s` at radius
 /// `R`.
@@ -672,6 +675,7 @@ fn revolved_separation_bound(a: Revolved, b: Revolved, region: &Extent3d) -> f64
     if !region.is_defined() {
         return f64::NAN;
     }
+    let off = revolved_rounding(a, b, region);
     let c = region.mid();
     let corners = region.corners();
     let (qa, qb) = (a.across(c - a.origin), b.across(c - b.origin));
@@ -687,12 +691,12 @@ fn revolved_separation_bound(a: Revolved, b: Revolved, region: &Extent3d) -> f64
         _ => 0.0,
     };
     // both radial directions are defined over the whole box
-    let (rho_a, rho_b) = (qa.length() - e_a, qb.length() - e_b);
+    let (rho_a, rho_b) = (qa.length() - e_a - 2.0 * off, qb.length() - e_b - 2.0 * off);
     if rho_a.is_nan() || rho_b.is_nan() || rho_a <= 0.0 || rho_b <= 0.0 {
         return f64::NAN;
     }
     let rho = rho_a.max(rho_b);
-    let lip = 2.0 * ((qb - qa).length() + sin_theta * e) / rho;
+    let lip = 2.0 * ((qb - qa).length() + sin_theta * e + 3.0 * off) / rho;
     let g = qb.length() - qa.length();
     // the radii's signs at the centre hold at every corner, or there is no bound
     let (sa, sb) = (a.radius_at(c).signum(), b.radius_at(c).signum());
@@ -704,7 +708,26 @@ fn revolved_separation_bound(a: Revolved, b: Revolved, region: &Extent3d) -> f64
         }
         at_corners = at_corners.max((g + ra - rb).abs());
     }
-    at_corners + lip * e_a.min(e_b) + sin_theta * e
+    // (the sum's own terms are nonnegative: their rounding is relative)
+    (at_corners + 4.0 * off + lip * (e_a.min(e_b) + off) + sin_theta * e + off) * (1.0 + gamma(32))
+}
+
+/// Not upstream (#36787): the most by which a length read from the definitions of `a` and `b`
+/// at a point of `region` is off by rounding: a distance across an axis, a height, a radius,
+/// and the sine of the axes' angle times a length of the region. Each is a difference of a
+/// point and an origin, correct to its own size, taken through at most 64 further operations
+/// on terms no larger than the sizes summed here, so the bound is `γ_64` of that sum. It is
+/// measured from the surfaces' own origins: moving both and the region changes nothing.
+fn revolved_rounding(a: Revolved, b: Revolved, region: &Extent3d) -> f64 {
+    let size = |s: Revolved| {
+        let far = region
+            .corners()
+            .iter()
+            .map(|&p| (p - s.origin).length())
+            .fold(0.0_f64, f64::max);
+        far * (1.0 + s.slope.abs()) + s.radius.abs()
+    };
+    gamma(64) * (size(a) + size(b))
 }
 
 /// Not upstream: whether two cones (a cylinder is a cone of semi-angle 0), each as its axis
@@ -1035,6 +1058,65 @@ impl Surface {
                     || revolved_within(Revolved::ball(x), Revolved::ball(y), tol, region)
             }),
         }
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#36787): whether two cones (a cylinder is a cone of
+    /// semi-angle 0) are one wall inside `region`: their axes are one line within `tol_3d` over
+    /// the heights of `region`, and the surfaces stay within `tol_3d` of each other there
+    /// (`revolved_within`, an enclosed bound). The distance from a point of one line to another
+    /// line is convex along the first, so the two end heights bound every height between.
+    ///
+    /// Unlike [`Surface::same_analytic_surface`], two cylinders that touch along a line from
+    /// outside, or one inside the other, are never one wall here, however thin `region` is:
+    /// their axes stand apart. `false` for any other pair of surfaces.
+    #[must_use]
+    pub fn is_one_wall_inside(&self, other: &Self, tol_3d: f64, region: &Extent3d) -> bool {
+        let (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) = (self.kind(), other.kind()) else {
+            return false;
+        };
+        if !region.is_defined() || region.has_negative_volume() {
+            return false;
+        }
+        let tol = tol_3d.abs();
+        let (a, b) = (Revolved::cone(a), Revolved::cone(b));
+        // the axis of `s` over the region's heights along it, from the axis of `t`; both ways
+        // round, since a region thin along one axis need not be thin along the other
+        let off = revolved_rounding(a, b, region);
+        let axis_stays = |s: Revolved, t: Revolved| {
+            let Some(axis) = s.axis else { return false };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in region.corners() {
+                let h = (p - s.origin).dot(axis);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+            let apart = s.origin - t.origin;
+            [lo, hi]
+                .iter()
+                .all(|&h| t.across(apart + axis * h).length() + 4.0 * off <= tol)
+        };
+        let axes_are_one = axis_stays(a, b) && axis_stays(b, a);
+        axes_are_one && revolved_within(a, b, tol, region)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#36787): whether a straight line longer than
+    /// `least`, along this cone's axis, fits in `region`. Two walls standing end to end meet
+    /// in a rim, whose box is no thicker along the axis than the tolerances it was grown by:
+    /// they share a curve and no part of a wall. `false` for any other kind of surface.
+    #[must_use]
+    pub fn axis_runs_farther_than(&self, least: f64, region: &Extent3d) -> bool {
+        let SurfaceKind::Cone(c) = self.kind() else {
+            return false;
+        };
+        let axis = c.rev.position.z_axis();
+        let size = region.size();
+        // the line leaves the box by the side it crosses first (a side it runs level with
+        // gives an infinite length, or NaN where the box is flat there: no limit)
+        [(size.x, axis.x), (size.y, axis.y), (size.z, axis.z)]
+            .iter()
+            .map(|&(side, along)| side / along.abs())
+            .fold(f64::INFINITY, f64::min)
+            > least
     }
 
     /// Not upstream: whether `other` is of another kind than this surface among plane, cone
@@ -5676,6 +5758,92 @@ mod tests {
         for (s, o) in [(&a, &b), (&b, &a)] {
             let c = s.base_coincidence_check(&k, o, 1e-5, false).unwrap();
             assert!(!c.are_coincident);
+        }
+    }
+
+    /// #36787: a pocket's round wall that leans 1e-5 rad and the straight wall raised from its
+    /// floor part by 1e-3 over 100 mm, and are one wall over the millimetre both reach. Two
+    /// walls that touch from outside, or that stand apart by more than the tolerance, are not.
+    #[test]
+    fn walls_leaning_by_a_hair_are_one_only_where_both_reach() {
+        use crate::surface::cone::Cone;
+
+        // (the axis is X x `y`)
+        let wall = |centre: Vec3, y: Vec3| {
+            Surface::from(Cone::new_cylinder_bounded(
+                centre,
+                Vec3::X,
+                y,
+                2.0,
+                0.0,
+                360.0,
+                100.0,
+                false,
+                false,
+                true,
+            ))
+        };
+        let part = |height: f64| {
+            Extent3d::from_points(Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, height))
+        };
+        let upright = wall(Vec3::ZERO, Vec3::Y);
+        let leaning = wall(Vec3::ZERO, Vec3::new(0.0, 1.0, 1e-5));
+        for (a, b) in [(&upright, &leaning), (&leaning, &upright)] {
+            assert!(a.is_one_wall_inside(b, 2e-5, &part(1.0)));
+            assert!(!a.is_one_wall_inside(b, 2e-5, &part(100.0)));
+        }
+        // end to end, the two walls share a rim: the box holds no more of the axis than the
+        // tolerances it was grown by, and a millimetre of wall is more than that
+        assert!(leaning.axis_runs_farther_than(4e-5, &part(1.0)));
+        assert!(!leaning.axis_runs_farther_than(4e-5, &part(2e-5)));
+        // the point (2, 0, z) is on both, and near it they part as the square of the distance
+        let outside = wall(Vec3::new(4.0, 0.0, 0.0), Vec3::Y);
+        let contact = Extent3d::from_points(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 1.0));
+        assert!(!upright.is_one_wall_inside(&outside, 2e-5, &contact));
+        let beside = wall(Vec3::new(1e-4, 0.0, 0.0), Vec3::Y);
+        assert!(!upright.is_one_wall_inside(&beside, 2e-5, &part(1.0)));
+        assert!(!upright.is_one_wall_inside(&leaning, 2e-5, &Extent3d::new()));
+        // two walls square to each other that cross in a box thin along the upright one alone
+        let lying = Surface::from(Cone::new_cylinder_bounded(
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec3::Z,
+            2.0,
+            0.0,
+            360.0,
+            100.0,
+            false,
+            false,
+            true,
+        ));
+        let speck = Extent3d::from_points(
+            Vec3::new(-1e-4, 1.99999, -1e-5),
+            Vec3::new(1e-4, 2.00001, 1e-5),
+        );
+        assert!(!upright.is_one_wall_inside(&lying, 2e-5, &speck));
+        assert!(!lying.is_one_wall_inside(&upright, 2e-5, &speck));
+    }
+
+    /// #36787: the bound on how far two walls part counts its rounding, from the walls' own
+    /// place: two coaxial cylinders whose radii differ by exactly 2^-16 part by no less, near
+    /// the world origin and far from it.
+    #[test]
+    fn the_revolved_bound_is_no_less_than_the_walls_part() {
+        let step = 1.0 / 65536.0;
+        for place in [0.0, 1048576.0] {
+            let origin = Vec3::new(place, -place, place);
+            let wall = |radius: f64| Revolved {
+                origin,
+                axis: Some(Vec3::Z),
+                radius,
+                slope: 0.0,
+            };
+            let part = Extent3d::from_points(
+                origin + Vec3::new(1.75, -0.25, 0.0),
+                origin + Vec3::new(2.25, 0.25, 1.0),
+            );
+            let bound = revolved_separation_bound(wall(2.0), wall(2.0 + step), &part);
+            assert!(bound > step && bound < step * (1.0 + 1e-6), "{bound}");
         }
     }
 

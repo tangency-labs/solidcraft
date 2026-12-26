@@ -1912,8 +1912,27 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     }
                     _ => tol,
                 };
-                let (are_coincident, _coincident_distance) =
+                let (mut are_coincident, _coincident_distance) =
                     surface_coincidence_check(k, brep, surf1, surf2, coinc_tol, false)?;
+                // Not upstream (#36787): the check above compares whole surfaces, and two round
+                // walls whose axes lean apart by a hair part beyond the tolerance far from
+                // where the faces meet. The faces meet only where both their boxes reach: walls
+                // that are one within the tolerance there are a coincident pair, and the
+                // crossing the surfaces have in that band is no event (docs/booleans.md §5).
+                if !are_coincident && !k.caches.leaning_walls_apart.get() {
+                    if let (Some(box1), Some(box2), Some(t1), Some(t2), Some(s1), Some(s2)) = (
+                        boxes1.get(ii),
+                        boxes2.get(jj),
+                        ProtoBrep::topology_tolerance(&*brep, f1),
+                        ProtoBrep::topology_tolerance(&*brep, f2),
+                        brep.surface(surf1),
+                        brep.surface(surf2),
+                    ) {
+                        let reach = xsect_tol_3d_from_zones(k, t1, t2);
+                        are_coincident =
+                            crate::query::face::p1::walls_are_one(s1, s2, reach, box1, box2);
+                    }
+                }
 
                 // Not upstream (#15718; replaces WR-614's removal after the fact): two planes
                 // whose crossing lies inside a coincident pair of their faces make no curve,
