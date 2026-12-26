@@ -54,6 +54,10 @@ pub struct BoundaryParams {
     #[serde(default, deserialize_with = "samples")]
     #[schemars(schema_with = "samples_schema")]
     pub samples: Option<f64>,
+    /// Default true: a construction curve is not a side of the patch. False keeps one as a side,
+    /// as boundaries saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(default)]
     pub u: Option<UCurves>,
     #[serde(default)]

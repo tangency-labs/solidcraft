@@ -162,7 +162,20 @@ pub(crate) fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// caller) along the whole chain from its end nearest `start`
 /// ([`crate::fillet_variable_spline_chain`]).
 pub(crate) fn fillet_variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
-    imp::variable_chain(body, edges, start, spline)
+    imp::variable_chain(body, edges, start, spline, false)
+}
+
+/// [`fillet_variable_chain`] with the law of a hold line, read off the chain
+/// ([`crate::fillet_hold_line`]).
+pub(crate) fn fillet_measured_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    imp::variable_chain(body, edges, start, spline, true)
+}
+
+/// The `[position, radius, reach]` points of the rolling-ball law along the chain at `edges`, 0 at
+/// its end nearest `start`, whose round touches the face nearer `on` along the hold line `hold`
+/// ([`crate::fillet_hold_line`]).
+pub(crate) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[Vec3], on: Vec3) -> Result<Vec<[f64; 3]>> {
+    imp::hold_line_radii(body, edges, start, hold, on)
 }
 
 /// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
@@ -816,16 +829,42 @@ mod imp {
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
-    pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
+    pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline, measured: bool) -> Result<Body> {
         body.require_brep("fillet")?;
         if !start.is_finite() {
             return Err(KernelError::Invalid("the start point must be finite".into()));
         }
         let picked = resolve(body, edges)?;
         let tol = pick_tolerance(body);
-        run(body, "variable fillet", &picked.edges, |b, edge_ids| match edge_ids {
-            Some(edge_ids) => b.fillet_variable_chain_edges(edge_ids, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
-            None => b.fillet_variable_chain(&picked.points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+        let (from, degree, knots, radii) = ([start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii);
+        run(body, "variable fillet", &picked.edges, |b, edge_ids| match (edge_ids, measured) {
+            (Some(edge_ids), false) => b.fillet_variable_chain_edges(edge_ids, from, degree, knots, radii),
+            (None, false) => b.fillet_variable_chain(&picked.points, tol, from, degree, knots, radii),
+            (Some(edge_ids), true) => b.fillet_measured_chain_edges(edge_ids, from, degree, knots, radii),
+            (None, true) => b.fillet_measured_chain(&picked.points, tol, from, degree, knots, radii),
+        })
+    }
+
+    pub(super) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[Vec3], on: Vec3) -> Result<Vec<[f64; 3]>> {
+        body.require_brep("fillet")?;
+        if !start.is_finite() || !on.is_finite() || hold.iter().any(|p| !p.is_finite()) {
+            return Err(KernelError::Invalid("a hold line's points must be finite".into()));
+        }
+        let picked = resolve(body, edges)?;
+        let tol = pick_tolerance(body);
+        guard("hold line", || {
+            let (sb, order) = smlib_operand_ordered(body)?;
+            let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
+            let (at, on) = ([start.x, start.y, start.z], [on.x, on.y, on.z]);
+            let line: Vec<[f64; 3]> = hold.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let law = match edge_ids {
+                Some(ids) => sb.hold_line_radii_edges(&ids, at, &line, on),
+                None => sb.hold_line_radii(&picked.points, tol, at, &line, on),
+            };
+            law.map_err(|e| match e {
+                SmError::Unported(why) => KernelError::Invalid(format!("the hold line gives no round: {why}")),
+                e => failed("hold line", "law", e),
+            })
         })
     }
 
