@@ -18296,6 +18296,47 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
     }
 }
 
+/// The foot of a wall on a hub revolved from a spline, rounded 0.8 mm on one side, the wall a
+/// little before or after the hub's seam at 0 degrees and its rounded side towards it: refused
+/// with status 1001, "Fillet Surface Computation Failure" (#39718). The solid is the same at
+/// every angle, so each round has the volume and the faces of the one a quarter turn from the
+/// seam, which built.
+#[test]
+fn a_wall_beside_a_revolved_spline_hub_s_seam_rounds_like_one_away_from_it() {
+    let rounded = |degrees: f64, side: f64| {
+        let (c, d) = (degrees.to_radians().det_cos(), degrees.to_radians().det_sin());
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "HS"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -30], [8, -30]]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[8, -30], [11, -15], [20, -5], [40, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, 5], [0, 5], [0, -30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "HS", "axis": "Z", "angle": 360, "operation": "new", "name": "Hub", "body_name": "Hub"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -2], "x_dir": [c, d, 0], "y_dir": [-d, c, 0]}, "name": "WS"}));
+        run(&mut s, "sketch.line", json!({"points": [[12, -1], [36, -1], [36, 1], [12, 1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "WS", "distance": 32, "operation": "join", "name": "Wall"}));
+        let sharp = volume(&mut s);
+        // On the wall's side, 22.36 along it.
+        let at = [22.36 * c - side * d, 22.36 * d + side * c, 3.724];
+        run(&mut s, "solid.fillet", json!({"body": "Hub", "edges": [at], "radius": 0.8, "name": "Foot"}));
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let bad = bodies[0].body.validity();
+        assert!(bad.is_empty(), "the wall at {degrees}: {bad:?}");
+        let faces = bodies[0].body.face_count();
+        (sharp, volume(&mut s), faces)
+    };
+    let (sharp, away, faces) = rounded(90.0, 1.0);
+    assert!(away > sharp + 1.0, "the round adds material: {sharp} to {away}");
+    // The last two, the side facing away from the seam, built before too.
+    for (degrees, side) in [(330.0, 1.0), (345.0, 1.0), (350.0, 1.0), (30.0, -1.0), (15.0, -1.0), (345.0, -1.0), (15.0, 1.0)] {
+        let (_, v, n) = rounded(degrees, side);
+        assert!((v - away).abs() < 1e-3, "the wall at {degrees}: volume {v}, away from the seam {away}");
+        assert_eq!(n, faces, "the wall at {degrees}");
+    }
+}
+
 /// Regression (#27301): checkpoints clone undo/redo document snapshots without retaining
 /// `KeptEvaluation` geometry, `trim_step_evaluations` and `replace_design` keep checkpoints free
 /// of cached evaluations, and restoring a checkpoint restores document state and history

@@ -1,0 +1,1 @@
+offset: a round or chamfer whose edge ends a little before the seam of a revolved spline face builds at its size, where it was refused (#39718)

@@ -63,9 +63,9 @@
 //!   intervals, loop edge uses) or a fixed count (`sm_CalcRailXEdge`'s nine guesses).
 
 use super::p1::{
-    compute_support_edge, find_next_good_interval, split_rail, test_manifold_tangent_rollover,
-    FilletSolver, FilletSolverOps, FilletSolverType, FilletSphereSolveEnfo, FindClippedRadiusEfo,
-    RailOwnership,
+    compute_support_edge, find_next_good_interval, seam_periods, split_rail,
+    test_manifold_tangent_rollover, FilletSolver, FilletSolverOps, FilletSolverType,
+    FilletSphereSolveEnfo, FindClippedRadiusEfo, RailOwnership,
 };
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_geom::p1::{
@@ -96,6 +96,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p2 as edgeuse_p2};
 use crate::topology::face::p2 as face_p2;
@@ -181,12 +182,18 @@ pub fn find_fillet_tsect_pnt(
         new_tsect,
         None,
         None,
+        [None; 2],
     )
 }
 
 /// [`find_fillet_tsect_pnt`] searching the base surfaces over `domain1` and `domain2`
 /// (`cpOptDomain1`, `cpOptDomain2`, from smlib#82, the fork's 47b5471: the trace's extended
 /// domains for a point past the faces), `None` their natural domains.
+///
+/// Not upstream (#39718): `near` is each surface's UV point on the solver's edge use beside the
+/// section, `None` where there is none on that surface. Over a domain extended past a seam a
+/// point near the seam has two feet, one of them on the extension, and the drop gives either;
+/// its foot is then taken only where it is the one on `near`'s side ([`foot_beside`]).
 ///
 /// # Errors
 ///
@@ -203,6 +210,7 @@ pub fn find_fillet_tsect_pnt_in(
     new_tsect: &mut TsectPnt,
     domain1: Option<&Extent2d>,
     domain2: Option<&Extent2d>,
+    near: [Option<Point2>; 2],
 ) -> Result<()> {
     const OP_F: &str = "blend::fillet_solver::p3::find_fillet_tsect_pnt";
     // check state: SM_ASSERTs only
@@ -261,6 +269,15 @@ pub fn find_fillet_tsect_pnt_in(
     })?;
     // extract surface1 UVPoint
     let uv1 = Point2::new(first.start.param(0)?, first.start.param(1)?);
+    let uv1 = foot_beside(
+        k,
+        surf1,
+        &domain1,
+        pnt_to_drop,
+        (uv1, first.start.solution_value),
+        near[0],
+        this_approx_tol_3d,
+    )?;
 
     // Drop guess point to cpSurf2
     let solutions = surf2.global_point_solve_point_test_off::<NoObject>(
@@ -278,6 +295,15 @@ pub fn find_fillet_tsect_pnt_in(
     })?;
     // extract surface2 UVPoint
     let uv2 = Point2::new(first.start.param(0)?, first.start.param(1)?);
+    let uv2 = foot_beside(
+        k,
+        surf2,
+        &domain2,
+        pnt_to_drop,
+        (uv2, first.start.solution_value),
+        near[1],
+        this_approx_tol_3d,
+    )?;
 
     // Find surface uvPnts on plane = [rPntToDrop, rTraceDir]
     // (virtual: the solver's override, the base's in unit blend.fillet_solver_p2)
@@ -302,6 +328,59 @@ pub fn find_fillet_tsect_pnt_in(
     // store trace direction in data structure
     *new_tsect.crv_deriv_mut() = trace_dir;
     Ok(())
+}
+
+/// Not upstream (#39718): the foot of `point` on `surface` on `near`'s side of its seam.
+///
+/// `foot` is a foot found over `domain`, with its distance. Where `domain` runs on past the seam
+/// of a surface that closes on itself ([`seam_periods`]), a point within the extension's reach
+/// of the seam has a second foot there, equally near, and a search over `domain` may give
+/// either. A section started from the one on the extension is a period away from the edge use
+/// it belongs to, and the trace never meets it. The other foot is no whole period away in the
+/// parameters (the end span of a circle's net is continued, not repeated), so it is solved for
+/// from `near`, not moved there.
+///
+/// `foot` itself where `near` is `None`, where it is less than half a period from `near` in
+/// each closed direction, and where the solve from `near` finds no foot within the surface's own
+/// period as near as `foot`: past the seam as seen from `near` there is only the extension.
+///
+/// # Errors
+///
+/// Those of [`seam_periods`]; an unported or cancelled drop.
+fn foot_beside(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    point: Point3,
+    (foot, distance): (Point2, f64),
+    near: Option<Point2>,
+    tol: f64,
+) -> Result<Point2> {
+    let Some(near) = near else {
+        return Ok(foot);
+    };
+    let [u, v] = seam_periods(k, surface)?;
+    let across = |uv: Point2| {
+        u.is_some_and(|p| (uv.x - near.x).abs() > 0.5 * p.length())
+            || v.is_some_and(|p| (uv.y - near.y).abs() > 0.5 * p.length())
+    };
+    if !across(foot) {
+        return Ok(foot);
+    }
+    let options = DropPointOptions {
+        guess_uv: Some(near),
+        ..DropPointOptions::default()
+    };
+    let beside = ignored(surface.drop_point::<NoObject>(k, point, domain, &options))?;
+    let own = |uv: Point2| {
+        u.is_none_or(|p| p.contains_value(uv.x, 0.0))
+            && v.is_none_or(|p| p.contains_value(uv.y, 0.0))
+    };
+    Ok(beside
+        .filter(|d| {
+            d.success && !across(d.result_uv) && own(d.result_uv) && d.gap <= distance + tol
+        })
+        .map_or(foot, |d| d.result_uv))
 }
 
 // ---- StepSolve --------------------------------------------------------------------------
@@ -2371,6 +2450,80 @@ mod tests {
             out.clipped && !out.found_good_point && !out.boundary_hit,
             "{out:?}"
         );
+    }
+
+    /// #39718: a point just before the seam of a closed surface has a second foot on the
+    /// surface's extension past the seam. The foot kept is the one on the edge use's side;
+    /// where that side has only the extension, the foot found is.
+    #[test]
+    fn a_foot_beside_a_seam_is_the_edge_use_s_own() {
+        use crate::curve::line::Line;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        use crate::surface::surface::p3::set_out_of_bounds_enabled;
+
+        let k = Kernel::default();
+        let line =
+            Line::create_line_segment(3, Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 4.0), None)
+                .unwrap();
+        let revolved =
+            SurfOfRevolution::create_canonical(&k, Curve::from(line), Vec3::ZERO, Vec3::Z, false)
+                .unwrap();
+        // the net alone, as a revolved spline's face has it: a surface of revolution drops a
+        // point by its angle and never lands on the extension
+        let mut s = Surface::from(revolved.base().clone());
+        set_out_of_bounds_enabled(&mut s, true);
+        let natural = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let [u, v] = seam_periods(&k, &s).unwrap();
+        assert!(u.is_some() != v.is_some(), "closed round the axis only");
+        let turn = u.or(v).unwrap();
+        let (lo, hi, period) = (turn.min(), turn.max(), turn.length());
+        // the turn's parameter at `t`, half way along the line
+        let at = |t: f64| {
+            if u.is_some() {
+                Point2::new(t, natural.v_interval().evaluate(0.5))
+            } else {
+                Point2::new(natural.u_interval().evaluate(0.5), t)
+            }
+        };
+        let turned = |uv: Point2| if u.is_some() { uv.x } else { uv.y };
+        let mut domain = natural;
+        domain.add_point(at(lo - 0.1 * period));
+        domain.add_point(at(hi + 0.1 * period));
+
+        // The same point by its parameter before the start: the extension carries on the
+        // circle, so the height off the seam's plane falls steadily there.
+        let own = at(hi - 0.05 * period);
+        let point = s.evaluate_point(&k, own).unwrap();
+        let side = s.evaluate_point(&k, at(lo - 0.05 * period)).unwrap().y;
+        assert!(point.y * side > 0.0, "one side of the seam");
+        let (mut near_seam, mut far) = (0.0, 0.1 * period);
+        for _ in 0..80 {
+            let mid = 0.5 * (near_seam + far);
+            let y = s.evaluate_point(&k, at(lo - mid)).unwrap().y;
+            if y.abs() < point.y.abs() {
+                near_seam = mid;
+            } else {
+                far = mid;
+            }
+        }
+        let past = at(lo - far);
+        let gap = s.evaluate_point(&k, past).unwrap().distance(point);
+        assert!(gap < 1e-9, "the extension's own foot is {gap} off");
+
+        let beside =
+            |foot, near| foot_beside(&k, &s, &domain, point, (foot, gap), near, 1e-6).unwrap();
+        let edge_use = Some(at(hi - 0.07 * period));
+        let found = beside(past, edge_use);
+        assert!(
+            (turned(found) - turned(own)).abs() < 1e-6 * period,
+            "{found:?} for {own:?}"
+        );
+        assert_eq!(beside(own, edge_use), own, "already on the edge use's side");
+        assert_eq!(beside(past, None), past, "no edge use on this surface");
+
+        // an edge use after the start: the point before it is only on the extension there
+        let after = Some(at(lo + 0.02 * period));
+        assert_eq!(beside(own, after), own);
     }
 
     #[test]
