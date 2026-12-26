@@ -240,7 +240,7 @@ pub enum StatedValue {
 pub struct StatedCheck {
     pub scope: StatedScope,
     /// The product names from the root to what it is stated for, at the first place the file puts it
-    /// (empty: the file names none).
+    /// (empty: the file names none, or the paths of all entries would take too much memory).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
     pub quantity: StatedQuantity,
@@ -272,7 +272,8 @@ pub struct StatedCheck {
 /// bodies that came in.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatedChecks {
-    /// One entry for each value: none is left out, whatever came of it.
+    /// An entry for each value with a figure, and for those without one an entry for each part, kind
+    /// and reason ([`StatedCheck::count`]): no value is left out, whatever came of it.
     pub rows: Vec<StatedCheck>,
     /// The parts and assemblies the file states no value for: nothing about them was checked.
     pub not_stated: usize,
