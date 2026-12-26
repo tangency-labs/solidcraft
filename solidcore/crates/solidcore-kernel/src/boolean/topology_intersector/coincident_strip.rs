@@ -155,16 +155,33 @@ struct Strip {
 
 /// Origin and unit normal of a planar face's surface.
 #[derive(Clone, Copy)]
-struct PlanePos {
-    origin: Point3,
-    unit_normal: Vec3,
+pub(super) struct PlanePos {
+    pub(super) origin: Point3,
+    pub(super) unit_normal: Vec3,
 }
 
 impl PlanePos {
+    /// Extracts the origin and unit normal of a planar surface with a valid normal.
+    pub(super) fn from_surface(srf: &Surface) -> Option<Self> {
+        let SurfaceKind::Plane(plane) = srf.kind() else {
+            return None;
+        };
+        let pos = plane.position();
+        let n = pos.z_axis();
+        if !n.is_initialized() {
+            return None;
+        }
+        let len = n.length();
+        (len > EFF_ZERO).then(|| Self {
+            origin: pos.origin(),
+            unit_normal: n / len,
+        })
+    }
+
     /// The signed distance of `pt` from the plane, and a bound on its rounding: the
     /// difference, the dot product and the normal's own normalisation, each a few
     /// rounded operations on coordinates no larger than `|pt| + |origin|`.
-    fn signed_distance(self, pt: Point3) -> (f64, f64) {
+    pub(super) fn signed_distance(self, pt: Point3) -> (f64, f64) {
         let rounding = gamma(16) * (pt.length() + self.origin.length());
         ((pt - self.origin).dot(self.unit_normal), rounding)
     }
@@ -314,7 +331,7 @@ fn boundary_hulls<O: ClassObject>(
 /// normal, so the distance changes by at most `|h| + sine (edge_zone + e)`; with `q`'s own
 /// error `e` that is the slack. A grown edge tolerance, or an edge off its face's plane,
 /// widens it. NaN propagates (and refuses where it is compared).
-fn boundary_slack(own: PlanePos, sine: f64, edge_zone: f64, q: Point3, e: f64) -> f64 {
+pub(super) fn boundary_slack(own: PlanePos, sine: f64, edge_zone: f64, q: Point3, e: f64) -> f64 {
     let (h, h_rounding) = own.signed_distance(q);
     (e + h.abs() + h_rounding + sine * (edge_zone + e)) * (1.0 + gamma(4))
 }
@@ -391,19 +408,7 @@ fn plane_pos<O: ClassObject>(brep: &impl IntersectorBrepP2<O>, face: O) -> Optio
         .face_surface(face)
         .flatten()
         .and_then(|s| brep.surface(s))?;
-    let SurfaceKind::Plane(plane) = srf.kind() else {
-        return None;
-    };
-    let pos = plane.position();
-    let n = pos.z_axis();
-    if !n.is_initialized() {
-        return None;
-    }
-    let len = n.length();
-    (len > EFF_ZERO).then(|| PlanePos {
-        origin: pos.origin(),
-        unit_normal: n / len,
-    })
+    PlanePos::from_surface(srf)
 }
 
 /// The contact points of the coincident strips among the face pairs' curve intervals

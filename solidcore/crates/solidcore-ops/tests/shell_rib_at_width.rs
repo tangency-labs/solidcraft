@@ -72,3 +72,25 @@ fn walls_thinner_than_the_rib_keep_main_s_volumes() {
         );
     }
 }
+
+/// The mirror case (tangency-labs/solidcraft#34359): the rib's own side x = 1 open, shelled by
+/// its width t = 1. The inset of the other wall, x = 0 (the block's whole side, flush with
+/// the rib), lands on the open plane x = 1, so the rib holds no cavity and is solid; the
+/// opening was the rib's own wall and goes with it. The block's cavity is closed: x 1..19,
+/// y 1..19, z 1..13, 18 x 18 x 12 = 3888, and 5710 - 3888 = 1822 (SCX's truth). Refused
+/// before as not a manifold solid: the regularizer took an open face only as the opposing
+/// wall, and the seed wall x = 0 has no concave shoulder.
+#[test]
+fn a_rib_shelled_by_its_width_with_its_own_side_open_is_solid() {
+    let b = ribbed();
+    let order = b.to_record().unwrap().1;
+    let open = b
+        .face_at(&order, [1.0, 10.0, 17.0], 1e-3)
+        .unwrap()
+        .expect("the rib's side x = 1");
+    shell(&b, &order, &[open], -1.0).unwrap_or_else(|e| panic!("{e}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - 1822.0).abs() < 1e-7, "{got} against 1822");
+}

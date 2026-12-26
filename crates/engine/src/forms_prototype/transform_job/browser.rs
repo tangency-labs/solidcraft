@@ -349,7 +349,7 @@ impl FormTransformJob {
                 form.checkpoint();
             }
             // `structure` compared the frozen points: a transform keeps them.
-            let doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy, frozen: _ } =
+            let doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy, frozen: _, result: _ } =
                 data.definition;
             form.imported = imported;
             form.pipe = pipe;

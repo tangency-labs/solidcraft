@@ -25,12 +25,15 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<OccurrenceAlignParams>(),
         &[
+            "angle",
             "capture",
             "coaxial",
             "flip",
             "from",
             "from_face",
+            "from_frame",
             "from_plane",
+            "match_axes",
             "move_grounded",
             "occurrence",
             "occurrences",
@@ -38,6 +41,7 @@ fn schemas_and_the_key_check_agree() {
             "paths",
             "to",
             "to_face",
+            "to_frame",
             "to_plane",
         ],
     );
@@ -50,7 +54,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ListParams>(), &["bodies", "compact"]);
     assert_keys(input_schema_for::<PropertiesParams>(), &["about", "component", "descendants"]);
     assert_keys(input_schema_for::<RenameParams>(), &["component", "name"]);
-    assert_keys(input_schema_for::<DeleteParams>(), &["component"]);
+    assert_keys(input_schema_for::<DeleteParams>(), &["component", "components"]);
     assert_keys(input_schema_for::<UnlockParams>(), &["component"]);
     assert_keys(input_schema_for::<HistoryVisibilityParams>(), &["component"]);
     assert_keys(input_schema_for::<CycleColorParams>(), &["component"]);
@@ -137,6 +141,13 @@ fn strict_keeps_todays_errors() {
         ("component.delete", json!({})),
         ("component.delete", json!({"component": false})),
         ("component.delete", json!({"component": 0})),
+        ("component.delete", json!({"components": null})),
+        ("component.delete", json!({"components": []})),
+        ("component.delete", json!({"components": "Part"})),
+        ("component.delete", json!({"components": [true]})),
+        ("component.delete", json!({"components": [0]})),
+        ("component.delete", json!({"components": ["no such part"]})),
+        ("component.delete", json!({"component": 0, "components": [0]})),
         ("component.unlock", json!({})),
         ("component.unlock", json!({"component": [0]})),
         ("component.unlock", json!({"component": 0})),
@@ -230,7 +241,17 @@ fn the_schemas_take_what_the_handlers_read() {
     // `conforms` doesn't read patterns: pin the text that keeps blank names out.
     let rename = input_schema_for::<RenameParams>();
     assert_eq!(rename.as_value()["$defs"]["ComponentName"]["pattern"], crate::schema::types::not_blank_pattern());
-    takes(input_schema_for::<DeleteParams>(), &[(json!({"component": 2}), true), (json!({}), false)]);
+    takes(
+        input_schema_for::<DeleteParams>(),
+        &[
+            (json!({"component": 2}), true),
+            (json!({"components": [2, "Arm"]}), true),
+            (json!({}), false),
+            (json!({"components": []}), false),
+            (json!({"components": "Arm"}), false),
+            (json!({"component": 2, "components": ["Arm"]}), false),
+        ],
+    );
     takes(input_schema_for::<UnlockParams>(), &[(json!({"component": "rig"}), true), (json!({}), false)]);
     takes(
         input_schema_for::<HistoryVisibilityParams>(),
@@ -628,6 +649,7 @@ fn replies_match_the_output_schema() {
     let required: Vec<&str> = schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     assert!(!required.contains(&"param_warnings"));
     assert!(!required.contains(&"shared"), "`shared` is left out when nothing shared moved");
+    assert!(!required.contains(&"reverted") && !required.contains(&"warning"), "`reverted` and `warning` are left out when nothing was put back");
 
     let mut s = crate::session();
     let comp = s.execute("component.create", &json!({"name": "Extrusion"})).unwrap_or_else(|e| panic!("{e}"));

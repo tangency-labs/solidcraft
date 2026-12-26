@@ -27,6 +27,7 @@ pub static COMMANDS: &[CommandSpec] =
             "distance2?: expr | distance3?: expr (unequal distances: `distance` goes along the edge leaving the vertex most along X, `distance2` along the one of the other two most along Y, `distance3` along the last; each defaults to `distance`); ",
             "body?: the body the vertices are on (default: the one nearest the first point). ",
             "Refused with the reason: a point at no vertex, a vertex picked twice, a vertex with other than three edges or with a curved edge, a distance out of range, overlapping cuts, and a corner that is concave or whose faces are not flat",
+            feature_common_doc!(),
         ))];
 
 /// A length given under `key`, checked and in range, or `None` where it is left out.

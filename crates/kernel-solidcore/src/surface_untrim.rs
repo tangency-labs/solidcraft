@@ -2,7 +2,10 @@
 //! loops (holes), or all of them, are taken away; optionally the outer boundary goes back to
 //! the surface's natural parameter bounds: a free-form surface's own parameter box, and for an
 //! analytic surface (a plane, cylinder, cone, sphere or torus, which has no natural bounds of
-//! its own, or bounds that go all the way round) the box of the face's own span. The restored
+//! its own, or bounds that go all the way round) the box of the face's own span. Asked for the
+//! full boundary ([`UntrimOuter::Full`], #34053), a surface of revolution (a cylinder, cone,
+//! sphere or torus) goes past that span to its full turn, and to its poles, wherever it closes
+//! (solidcore's `closed_whole`); a direction that doesn't close keeps the span. The restored
 //! boundary runs along the surface's parameter lines.
 //!
 //! SMLib does it (`smlib_untrim_face`): holes are deleted from the face, the outer boundary is
@@ -11,7 +14,7 @@
 //! SMLib's tags: the untrimmed face is the face it was, trimmed differently.
 
 use solidcore_record::Vec3;
-use solidcraft_smlib::trim::Holes;
+use solidcraft_smlib::trim::{Holes, Outer};
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin};
@@ -24,14 +27,20 @@ const MAX_PICKS: usize = 10_000;
 /// The inner loops Untrim takes away (kernel-api's, so a held kernel is asked with them).
 pub use solidcraft_kernel_api::UntrimHoles;
 
+/// What Untrim does with the face's outer boundary (kernel-api's; `true` and `false` convert).
+pub use solidcraft_kernel_api::op_values::UntrimOuter;
+
 /// Face `face` of `body` (in its face order) untrimmed: the inner loops `holes` names taken
-/// away and, with `outer`, the outer boundary restored to the surface's natural bounds (an
-/// analytic surface's: the face's own span). The result is a surface body: the untrimmed face on
+/// away and the outer boundary as `outer` says ([`UntrimOuter`]): kept, restored to the
+/// surface's natural bounds (an analytic surface's: the face's own span), or full (a surface of
+/// revolution grown to its full turn and poles where it closes). The result is a surface body: the untrimmed face on
 /// its own, or, with `in_place` and a surface `body`, the body with that face untrimmed (a
 /// solid's face is always copied out). Its history is over `[body]`: the untrimmed face is the
 /// face it came from, trimmed differently, so it keeps that face's name.
-pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_place: bool) -> Result<Body> {
+pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: impl Into<UntrimOuter>, in_place: bool) -> Result<Body> {
     body.require_brep("untrim")?;
+    let outer = outer.into();
+    let restores = outer != UntrimOuter::Kept;
     if let UntrimHoles::At(points) = holes {
         if points.len() > MAX_PICKS {
             return Err(KernelError::Invalid("too many holes picked".into()));
@@ -40,14 +49,14 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_plac
             return Err(KernelError::Invalid("a hole point is not finite".into()));
         }
     }
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let f = record.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
     let inner = f.loops.len().saturating_sub(1);
     let removes = match holes {
         UntrimHoles::All => inner > 0,
         UntrimHoles::At(points) => !points.is_empty(),
     };
-    if !outer && !removes {
+    if !restores && !removes {
         return Err(KernelError::Invalid(if inner == 0 {
             "the face has no holes to remove (restore its outer boundary instead)".into()
         } else {
@@ -73,6 +82,11 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_plac
     // A hole is picked within a twentieth of the body's size of its edges, the face by a point
     // inside it.
     let reach = size * 0.05 + 1e-6;
+    let outer = match outer {
+        UntrimOuter::Kept => Outer::Kept,
+        UntrimOuter::Span => Outer::Span,
+        UntrimOuter::Full => Outer::Full,
+    };
     let r = tagged.untrim_face([at.x, at.y, at.z], reach, which, outer, in_place).map_err(|e| match e {
         solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid("no hole of the face at a picked point".into()),
         solidcraft_smlib::Error::Unsupported => {
@@ -317,6 +331,192 @@ mod tests {
         assert_eq!((whole.face_count(), inner_loops(&whole)), (2, 3));
         let want = 1600.0 - 3.0 * 4.0 * PI;
         assert!(rel(measure(&whole).unwrap().area, want) < 1e-3, "{} vs {want}", measure(&whole).unwrap().area); // (measured on meshes)
+    }
+
+    /// The issue's quarter cylinder (radius 10, angles 0…π/2, height 20: area 100π) with its
+    /// outer boundary full: the cylinder closes round its axis, so the face goes all the way
+    /// round, its height kept: 2π · 10 · 20 = 400π, on the same cylinder, closed on its seam.
+    /// Its span (`true`) is the quarter as before.
+    #[test]
+    fn a_quarter_cylinder_untrims_to_the_full_cylinder() {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: PI / 2.0 }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap();
+        let span = untrim(&sheet, 0, UntrimHoles::All, true, true).unwrap();
+        assert!(rel(measure(&span).unwrap().area, 100.0 * PI) < 1e-3, "{}", measure(&span).unwrap().area); // (measured on meshes)
+        let full = untrim(&sheet, 0, UntrimHoles::All, UntrimOuter::Full, true).unwrap();
+        assert_eq!(full.face_count(), 1);
+        let m = measure(&full).unwrap();
+        assert!(rel(m.area, 400.0 * PI) < 1e-3, "{} vs {}", m.area, 400.0 * PI); // (measured on meshes)
+        assert!((m.bbox.min.x + 10.0).abs() < 1e-6 && (m.bbox.min.y + 10.0).abs() < 1e-6, "{:?}", m.bbox);
+        assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 20.0).abs() < 1e-9, "{:?}", m.bbox);
+        assert!(matches!(
+            crate::face_surface(&full, 0),
+            Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-9
+        ));
+        assert_eq!(full.history().unwrap().faces.first().map(|f| f.change), Some(crate::history::Change::Modified));
+    }
+
+    /// The cone frustum of `a_trimmed_cone_face_is_restored_to_its_span` (radius 5 at z = 0 to 10
+    /// at z = −10, slant √125, angles 0…1) full: all the way round, its length along the
+    /// generator kept (an apex is a point on one side only): the frustum's lateral area
+    /// π (5 + 10) √125.
+    #[test]
+    fn a_cone_piece_untrims_to_its_full_frustum() {
+        let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(10.0, 10.0) }];
+        let sheet = crate::revolve_sheet(&Plane::XZ, &[line], Vec2::ZERO, Vec2::Y, 0.0, 1.0).unwrap();
+        let full = untrim(&sheet, 0, UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        let want = PI * 15.0 * 125f64.sqrt();
+        let m = measure(&full).unwrap();
+        assert!(rel(m.area, want) < 1e-3, "{} vs {want}", m.area); // (measured on meshes)
+        assert!((m.bbox.min.z + 10.0).abs() < 1e-6 && m.bbox.max.z.abs() < 1e-6, "{:?}", m.bbox);
+        assert!(matches!(crate::face_surface(&full, 0), Some(crate::FaceSurface::Cone { .. })));
+    }
+
+    /// A sphere's face (radius 10) cut to its half y > 0 and then below z = 5: full, it closes
+    /// round its axis and runs to both poles: the whole sphere, 4π · 10² = 400π.
+    #[test]
+    fn a_sphere_piece_untrims_to_the_whole_sphere() {
+        let ball = crate::sphere(Vec3::ZERO, 10.0).unwrap();
+        let face = crate::copy_faces(&ball, &[Vec3::new(0.0, 10.0, 0.0)]).unwrap();
+        let half = crate::trim(&face, &crate::SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::Y).unwrap()), Vec3::new(0.0, 10.0, 0.0)).unwrap();
+        let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 5.0), Vec3::Z).unwrap());
+        let piece = crate::trim(&half, &tool, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+        assert!(measure(&piece).unwrap().area < 200.0 * PI);
+        let at = Vec3::new(0.0, 10.0, 0.0);
+        let full = untrim(&piece, face_at(&piece, at), UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        let m = measure(&full).unwrap();
+        assert!(rel(m.area, 400.0 * PI) < 1e-3, "{} vs {}", m.area, 400.0 * PI); // (measured on meshes)
+        assert!(matches!(crate::face_surface(&full, 0), Some(crate::FaceSurface::Sphere { .. })));
+    }
+
+    /// A torus's face (major 10, minor 3) cut to y > 0 and below z = 1: full, it closes round
+    /// its axis and round its tube: the whole torus, 4π² · 10 · 3 = 120π².
+    #[test]
+    fn a_torus_piece_untrims_to_the_whole_torus() {
+        let torus = crate::torus(Vec3::ZERO, 10.0, 3.0).unwrap();
+        let face = crate::copy_faces(&torus, &[Vec3::new(0.0, 13.0, 0.0)]).unwrap();
+        let half = crate::trim(&face, &crate::SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::Y).unwrap()), Vec3::new(0.0, 13.0, 0.0)).unwrap();
+        let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 1.0), Vec3::Z).unwrap());
+        let piece = crate::trim(&half, &tool, Vec3::new(0.0, 13.0, 0.0)).unwrap();
+        let at = Vec3::new(0.0, 13.0, 0.0);
+        let full = untrim(&piece, face_at(&piece, at), UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        let want = 120.0 * PI * PI;
+        let m = measure(&full).unwrap();
+        assert!(rel(m.area, want) < 1e-3, "{} vs {want}", m.area); // (measured on meshes)
+        assert!(matches!(crate::face_surface(&full, 0), Some(crate::FaceSurface::Torus { .. })));
+    }
+
+    /// A plane never closes: the plate's top, full, is its 40 × 20 rectangle as the span is.
+    #[test]
+    fn a_planes_full_boundary_is_its_span() {
+        let b = plate();
+        let top = face_at(&b, Vec3::new(5.0, 5.0, 2.0));
+        let full = untrim(&b, top, UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        assert!(rel(measure(&full).unwrap().area, 800.0) < 1e-9);
+    }
+
+    /// The step-conformance cylinder (r 10, z 0…30, written by another system) with its surface's
+    /// axis `axis` and its angles counted from `from`, as read back: a solid, its seam edges
+    /// where its circles' vertices are (+x).
+    fn imported_cylinder(axis: &str, from: &str) -> Body {
+        let text = include_str!("../../../tests/step-conformance/cylinder.step");
+        let (axis_was, from_was) = ("#44=DIRECTION('',(0.0,0.0,1.0));", "#45=DIRECTION('',(1.0,0.0,0.0));");
+        assert!(text.contains(axis_was) && text.contains(from_was));
+        let text = text.replace(axis_was, &format!("#44=DIRECTION('',({axis}));")).replace(from_was, &format!("#45=DIRECTION('',({from}));"));
+        let imported = crate::step_import(&text).unwrap();
+        let solid = imported.bodies.into_iter().next().unwrap().body;
+        assert!(rel(measure(&solid).unwrap().volume, 3000.0 * PI) < 1e-3); // (measured on meshes)
+        solid
+    }
+
+    /// The angle of each edge of `b` along the whole cylinder's height (length 30, z 0…30): its
+    /// seam on a face all the way round, the sides of a piece.
+    fn seams(b: &Body) -> Vec<f64> {
+        let edges = b.edges(1e-3).unwrap();
+        let along = edges.iter().filter(|e| (e.length - 30.0).abs() < 1e-6 && (e.mid.z - 15.0).abs() < 1e-6);
+        along.map(|e| e.mid.y.det_atan2(e.mid.x)).collect()
+    }
+
+    /// `a` and `b` the same angle.
+    fn same_angle(a: f64, b: f64) -> bool {
+        let d = (a - b).rem_euclid(2.0 * PI);
+        d.min(2.0 * PI - d) < 1e-6
+    }
+
+    /// A face whose span crosses its surface's angle 0: the imported cylinder (r 10, 30 high, its
+    /// seam edge on +x) with its surface's angles counted from +y, its side cut to y > 5 (surface
+    /// angles −60°…60°, i.e. 300° round to 60°: a third, (2π/3) · 10 · 30 = 200π) with a hole cut by
+    /// the bore r 2 at surface angle 30° (world (−5, 8.66), half way up). Untrimmed full, the
+    /// cylinder closes round its axis: all of it, 2π · 10 · 30 = 600π. The full turn starts where
+    /// the face's span starts (surface angle −60°, world (8.66, 5), angle 30°), so the face closes
+    /// on a seam there, on the face's own boundary and clear of the hole. Kept, the hole is
+    /// rebuilt in the full face and takes away what it takes from the span (the span's area less
+    /// the span with the hole kept). Each result is one valid face on the same cylinder.
+    #[test]
+    fn a_face_across_angle_0_untrims_full_with_its_hole() {
+        let solid = imported_cylinder("0.0,0.0,1.0", "0.0,1.0,0.0");
+        let deg = |d: f64| d.to_radians();
+        let at = |angle: f64, r: f64, z: f64| Vec3::new(r * angle.det_cos(), r * angle.det_sin(), z);
+        let on = at(deg(60.0), 10.0, 15.0);
+        let side = crate::copy_faces(&solid, &[on]).unwrap();
+        assert!(matches!(seams(&side)[..], [s] if same_angle(s, 0.0)), "{:?}", seams(&side));
+        let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 5.0, 0.0), Vec3::Y).unwrap());
+        let piece = crate::trim(&side, &tool, on).unwrap();
+        let hole = deg(120.0);
+        let bore = crate::cylinder(at(hole, 0.0, 15.0), at(hole, 1.0, 0.0), 2.0, 15.0).unwrap();
+        let bore_side = face_at(&bore, at(hole, 12.0, 17.0));
+        let piece = crate::trim(&piece, &crate::SplitTool::Face { body: &bore, face: bore_side }, on).unwrap();
+        assert_eq!((piece.face_count(), inner_loops(&piece)), (1, 1));
+        // its sides are the cut lines at 30° and 150°; no seam edge at 0° splits it
+        let sides = seams(&piece);
+        assert!(sides.len() == 2 && sides.iter().all(|&a| same_angle(a, deg(30.0)) || same_angle(a, deg(150.0))), "{sides:?}");
+        let span = untrim(&piece, 0, UntrimHoles::All, true, false).unwrap();
+        let span_area = measure(&span).unwrap().area;
+        assert!(rel(span_area, 200.0 * PI) < 1e-3, "{span_area}"); // (measured on meshes)
+        let span_holed = measure(&untrim(&piece, 0, UntrimHoles::At(&[]), true, false).unwrap()).unwrap().area;
+        let full = untrim(&piece, 0, UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        let held = untrim(&piece, 0, UntrimHoles::At(&[]), UntrimOuter::Full, false).unwrap();
+        for (what, b, want, holes) in [("full", &full, 600.0 * PI, 0), ("full, hole kept", &held, 600.0 * PI - (span_area - span_holed), 1)] {
+            assert!(crate::validity(b).ok(), "{what}: {:?}", crate::validity(b));
+            assert_eq!((b.face_count(), inner_loops(b)), (1, holes), "{what}");
+            let m = measure(b).unwrap();
+            assert!(rel(m.area, want) < 1e-3, "{what}: {} vs {want}", m.area); // (measured on meshes)
+            assert!((m.bbox.min.x + 10.0).abs() < 1e-6 && (m.bbox.max.y - 10.0).abs() < 1e-6, "{what}: {:?}", m.bbox);
+            assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-9, "{what}: {:?}", m.bbox);
+            assert!(matches!(seams(b)[..], [s] if same_angle(s, deg(30.0))), "{what}: seams at {:?}", seams(b));
+            assert!(matches!(
+                crate::face_surface(b, 0),
+                Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-9
+            ));
+        }
+    }
+
+    /// A cylinder from another system's STEP, parametrised unlike ours: the step-conformance
+    /// cylinder (r 10, 30 high) with its surface's axis turned to −z and its angles counted from
+    /// +y (clockwise seen from above). Its side cut to y > 5 is the piece at angles −60°…60° of
+    /// that surface (a third: 600π/3 = 200π). Full, it is the whole side, 2π · 10 · 30 = 600π,
+    /// on the same cylinder, z 0…30.
+    #[test]
+    fn an_imported_cylinder_piece_untrims_full() {
+        let solid = imported_cylinder("0.0,0.0,-1.0", "0.0,1.0,0.0");
+        let on = Vec3::new(0.0, 10.0, 15.0);
+        let side = crate::copy_faces(&solid, &[on]).unwrap();
+        let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 5.0, 0.0), Vec3::Y).unwrap());
+        let piece = crate::trim(&side, &tool, on).unwrap();
+        assert_eq!(piece.face_count(), 1);
+        let span = measure(&untrim(&piece, 0, UntrimHoles::All, true, false).unwrap()).unwrap().area;
+        assert!(rel(span, 200.0 * PI) < 1e-3, "{span}"); // (measured on meshes)
+        let full = untrim(&piece, 0, UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        assert!(crate::validity(&full).ok(), "{:?}", crate::validity(&full));
+        assert_eq!(full.face_count(), 1);
+        let m = measure(&full).unwrap();
+        assert!(rel(m.area, 600.0 * PI) < 1e-3, "{} vs {}", m.area, 600.0 * PI); // (measured on meshes)
+        assert!((m.bbox.min.y + 10.0).abs() < 1e-6 && (m.bbox.max.y - 10.0).abs() < 1e-6, "{:?}", m.bbox);
+        assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-9, "{:?}", m.bbox);
+        assert!(matches!(
+            crate::face_surface(&full, 0),
+            Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-9
+        ));
     }
 
     /// Points that are not finite and too many picks are refused, never panic.

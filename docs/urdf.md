@@ -72,9 +72,14 @@ created:
 
 ## Joint dynamics
 
-`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?}` saves what a simulator
-reads for one joint value, in the design, in SI units: effort in N or N m, velocity in m/s or rad/s,
-damping in N s/m or N m s/rad, friction in N or N m. Editing a joint shows them under **Dynamics**.
+`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?, armature?, drive_stiffness?,
+drive_damping?, drive_target?}` saves what a simulator reads for one joint value, in the design, in
+SI units: effort in N or N m, velocity in m/s or rad/s, damping in N s/m or N m s/rad, friction in N
+or N m, armature (a motor's rotor inertia seen at the joint) in kg or kg m², and a position drive's
+stiffness (N/m or N m/rad), damping and target (m or rad), its output limited by the effort. URDF
+has no armature or drive: MJCF writes the armature, OpenUSD physics both. Edit Joint shows effort,
+velocity, damping and friction under **Dynamics**. Set the armature and the drive with
+`joint.dynamics`; Edit Joint keeps those values. `joint.list` reports all of them.
 The joint solver does not use them. `damping` and `friction` are written as `<dynamics>` only where
 set. In a chain, each step uses the values of the joint value it follows.
 
@@ -212,7 +217,7 @@ shape that gives it a volume. It still adds no mass.
 
 ## Linked sub-assemblies
 
-A component linked to another document (`component.link`) is one block by default. With
+A component linked to another document (`component.insert_design`) is one block by default. With
 `expand_linked: true` the export reads the child document through the same linked-document loader
 and folder scope as the rest of the app, and puts the child's links and joints in the tree. The
 child is joined to the placement link by a fixed joint, and every child element is named

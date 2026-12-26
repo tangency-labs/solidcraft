@@ -20,7 +20,7 @@ impl AssistantTone {
             Self::Working => (t.selected_ink, t.accent_soft),
             Self::Success => (t.form_success, t.form_success_fill),
             Self::Warning => (t.warning, t.warning.gamma_multiply(0.12)),
-            Self::Error => (t.form_error, t.form_error_fill),
+            Self::Error => (t.error_ink(), t.form_error_fill),
         }
     }
 }
@@ -204,7 +204,9 @@ pub fn assistant_tool_status(ui: &mut Ui, state: AssistantToolState) -> Response
         }
         AssistantToolState::Failed => {
             ui.painter().circle_filled(rect.center(), size / 2.0, t.form_error_fill);
-            crate::icons::paint_ink(ui.painter(), rect, "close", t.form_error);
+            // The mark lies on a failed row, which has the same fill.
+            let row = solidcraft_theme::composite(t.form_error_fill, t.dialog_body.to_opaque());
+            crate::icons::paint_ink(ui.painter(), rect, "close", t.error_ink_over(row));
         }
     }
     response
@@ -420,6 +422,19 @@ pub fn assistant_add(ui: &mut Ui, enabled: bool, label: &str) -> Response {
     .inner
 }
 
+/// Fill and icon ink of [`assistant_send`]. As on the kit's primary buttons, the icon keeps the
+/// theme's on-accent ink when a slightly deeper accent lets it read (white on Dark's blue rather
+/// than black on it); such a fill darkens on hover.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn send_look(t: &Tokens, hovered: bool) -> (egui::Color32, egui::Color32) {
+    if let Some(deeper) = solidcraft_theme::deepened_for(t.on_accent, t.form_primary).filter(|deeper| *deeper != t.form_primary) {
+        return (if hovered { solidcraft_theme::darkened(deeper, 0.12) } else { deeper }, t.on_accent);
+    }
+    let fill = if hovered { t.form_primary.gamma_multiply(0.9) } else { t.form_primary };
+    let ink = if solidcraft_theme::contrast_ratio(t.on_accent, fill) >= 4.5 { t.on_accent } else { t.tab_on_fill_dark };
+    (fill, ink)
+}
+
 /// Circular primary send or stop action. The caller retains queue and cancellation dispatch.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_send(ui: &mut Ui, enabled: bool, busy: bool, label: &str) -> Response {
@@ -427,9 +442,8 @@ pub fn assistant_send(ui: &mut Ui, enabled: bool, busy: bool, label: &str) -> Re
     ui.add_enabled_ui(enabled, |ui| {
         let size = t.control_height + t.space_2;
         let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
-        let fill = if response.hovered() { t.form_primary.gamma_multiply(0.9) } else { t.form_primary };
+        let (fill, ink) = send_look(&t, response.hovered());
         ui.painter().circle_filled(rect.center(), size / 2.0, fill);
-        let ink = if solidcraft_theme::contrast_ratio(t.on_accent, fill) >= 4.5 { t.on_accent } else { t.tab_on_fill_dark };
         crate::icons::paint_ink(ui.painter(), rect.shrink(t.space_6), if busy { "stop" } else { "send" }, ink);
         if response.has_focus() {
             ui.painter().circle_stroke(rect.center(), size / 2.0 + t.space_2, egui::Stroke::new(1.0, t.form_primary));
@@ -652,6 +666,18 @@ mod tests {
                 clicked |= assistant_send(ui, enabled, false, "Send").clicked();
             });
             assert_eq!(clicked, enabled);
+        }
+    }
+
+    #[test]
+    fn assistant_send_keeps_the_on_accent_ink_in_both_themes() {
+        for (dark, t) in [(false, Tokens::light()), (true, Tokens::dark())] {
+            for hovered in [false, true] {
+                let (fill, ink) = send_look(&t, hovered);
+                assert_eq!(ink, t.on_accent, "dark={dark} hovered={hovered}: the send icon keeps the theme's on-accent ink");
+                let ratio = solidcraft_theme::contrast_ratio(ink, fill);
+                assert!(ratio >= 4.5, "dark={dark} hovered={hovered}: the send icon is {ratio:.2}:1");
+            }
         }
     }
 

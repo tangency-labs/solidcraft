@@ -435,45 +435,47 @@ fn clip_polygon_halfplane(
     Some(out)
 }
 
-/// Whether the 2D convex inset polygon of `walls` (unit outward normals `(nx, ny)` and
-/// offsets `c`, bounding `group` inside `[u_lo, u_hi] x [v_lo, v_hi]`) is bounded at `d = 0`
-/// and at inset `t` is either empty or wholly covered by one of `cylinders` (`(cu, cv, r)`).
+/// The convex hull of `points`, counterclockwise from the lowest first coordinate.
+fn convex_hull(mut points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    points.dedup();
+    if points.len() < 3 {
+        return points;
+    }
+    let half = |sorted: &mut dyn Iterator<Item = (f64, f64)>| {
+        let mut chain: Vec<(f64, f64)> = Vec::new();
+        for p in sorted {
+            while let [.., a, b] = chain.as_slice() {
+                if (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0) > 0.0 {
+                    break;
+                }
+                chain.pop();
+            }
+            chain.push(p);
+        }
+        chain.pop();
+        chain
+    };
+    let mut hull = half(&mut points.iter().copied());
+    hull.extend(half(&mut points.iter().rev().copied()));
+    hull
+}
+
+/// Whether the inset by `t` of the protrusion with the convex `outline` (every column of it lies
+/// inside) and the vertical planar `walls` (unit outward normals `(nx, ny)` and offsets `c`) is
+/// either empty or wholly covered by one of `cylinders` (`(cu, cv, r)`). The outline closes the
+/// side that a hole wider than the protrusion has taken away, where no wall is left.
 fn inset_polygon_consumed_by_cylinder(
     walls: &[(f64, f64, f64)],
     cylinders: &[(f64, f64, f64)],
-    bounds: ((f64, f64), (f64, f64)),
+    outline: Vec<(f64, f64)>,
     t: f64,
     tol: f64,
 ) -> bool {
-    if walls.len() < 3 || cylinders.is_empty() || !t.is_finite() || t <= 0.0 {
+    if outline.len() < 3 || cylinders.is_empty() || !t.is_finite() || t <= 0.0 {
         return false;
     }
-    let ((u_lo, u_hi), (v_lo, v_hi)) = bounds;
-    let span = (u_hi - u_lo).max(v_hi - v_lo).max(1.0);
-    let pad = span;
-    let mut q0 = vec![
-        (u_lo - pad, v_lo - pad),
-        (u_hi + pad, v_lo - pad),
-        (u_hi + pad, v_hi + pad),
-        (u_lo - pad, v_hi + pad),
-    ];
-    for &(nx, ny, c) in walls {
-        let Some(clipped) = clip_polygon_halfplane(&q0, nx, ny, c + tol) else {
-            return false;
-        };
-        q0 = clipped;
-        if q0.len() < 3 {
-            return false;
-        }
-    }
-    // Every vertex of Q_0 must lie strictly inside the outer padding box, proving Q_0 is bounded.
-    let half_pad = 0.5 * pad;
-    if !q0.iter().all(|&(x, y)| {
-        x > u_lo - half_pad && x < u_hi + half_pad && y > v_lo - half_pad && y < v_hi + half_pad
-    }) {
-        return false;
-    }
-    let mut qt = q0;
+    let mut qt = outline;
     for &(nx, ny, c) in walls {
         let Some(clipped) = clip_polygon_halfplane(&qt, nx, ny, c - t + tol) else {
             return false;
@@ -674,8 +676,7 @@ fn bitten_candidates(
                 continue;
             }
 
-            let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut outline = Vec::new();
             let mut coords_ok = true;
             for &pt in &group_pts {
                 let q = pt.to_euclid();
@@ -685,12 +686,9 @@ fn bitten_candidates(
                     coords_ok = false;
                     break;
                 }
-                u_lo = u_lo.min(pu);
-                u_hi = u_hi.max(pu);
-                v_lo = v_lo.min(pv);
-                v_hi = v_hi.max(pv);
+                outline.push((pu, pv));
             }
-            if !(coords_ok && u_lo < u_hi && v_lo < v_hi) {
+            if !coords_ok {
                 continue;
             }
 
@@ -723,13 +721,8 @@ fn bitten_candidates(
                 }
             }
 
-            if inset_polygon_consumed_by_cylinder(
-                &walls,
-                &cylinders,
-                ((u_lo, u_hi), (v_lo, v_hi)),
-                t,
-                tol,
-            ) {
+            if inset_polygon_consumed_by_cylinder(&walls, &cylinders, convex_hull(outline), t, tol)
+            {
                 found.push(BittenCandidate {
                     faces: group,
                     biting,
@@ -746,21 +739,23 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
     let mut found = Vec::new();
     for &seed in &faces {
         k.check_cancelled(OP)?;
-        if open.contains(&seed) {
-            continue;
-        }
+        let seed_open = open.contains(&seed);
         let Some(a) = plane(b, seed)? else { continue };
         for &persistent in &faces {
             if seed == persistent {
                 continue;
             }
-            // Not upstream (SCX catalogue 17, #34025): an open face can be the opposing wall.
-            // It does not move, so the seed's inset alone meets it: only where that inset
-            // lands on it, the gap the wall's thickness within the tolerance. There the
-            // offset leaves a cavity of no width, and the protrusion is consumed. A gap
+            // Not upstream (SCX catalogue 17, #34025, #34359): an open face can be either
+            // wall of the protrusion, the opposing wall or its own short wall (the seed).
+            // It does not move, so the other wall's inset alone meets it: only where that
+            // inset lands on it, the gap the wall's thickness within the tolerance. There
+            // the offset leaves a cavity of no width, and the protrusion is consumed. A gap
             // short of the wall (the inset passes the open plane) or past it is left to the
-            // ordinary offset, as before.
-            let opening = open.contains(&persistent);
+            // ordinary offset, as before. Two open faces never move, so never meet.
+            let opening = seed_open || open.contains(&persistent);
+            if seed_open && open.contains(&persistent) {
+                continue;
+            }
             let Some(p) = plane(b, persistent)? else {
                 continue;
             };
@@ -1220,6 +1215,7 @@ pub(super) fn regularize_with(
     t: f64,
     necks: bool,
 ) -> Result<Option<(Brep, Vec<FaceId>)>> {
+    // one plane for each of `openings`, in its order
     let mut opening_planes = Vec::new();
     for &f in open {
         let Some(p) = plane(original, f)? else {
@@ -1369,6 +1365,16 @@ pub(super) fn regularize_with(
                 return Ok(None);
             }
         }
+        // An opening that was the protrusion's own short wall went with it (SCX catalogue
+        // 17, #34359): its plane holds no face of the source now, and the cavity has no
+        // opening there.
+        let mut kept = Vec::new();
+        for (&p, f) in opening_planes.iter().zip(&openings) {
+            if !consumed.contains(f) {
+                kept.push(p);
+            }
+        }
+        opening_planes = kept;
         openings.clear();
         for &p in &opening_planes {
             let Some(f) = match_plane(&source, p)? else {
@@ -1399,35 +1405,35 @@ mod tests {
             (0.0, -1.0, -8.5), // y >= 8.5
             (0.0, 1.0, 11.5),  // y <= 11.5
         ];
-        let bounds = ((8.5, 11.5), (8.5, 11.5));
+        let outline = vec![(8.5, 8.5), (11.5, 8.5), (11.5, 11.5), (8.5, 11.5)];
         let tol = 1e-6;
 
         // y = 8.0: surviving at 1.0 and 1.13 (tiny corner pockets), consumed at 1.14 and 1.2.
         assert!(!inset_polygon_consumed_by_cylinder(
             &walls,
             &[(10.0, 8.0, 1.25)],
-            bounds,
+            outline.clone(),
             1.0,
             tol
         ));
         assert!(!inset_polygon_consumed_by_cylinder(
             &walls,
             &[(10.0, 8.0, 1.25)],
-            bounds,
+            outline.clone(),
             1.13,
             tol
         ));
         assert!(inset_polygon_consumed_by_cylinder(
             &walls,
             &[(10.0, 8.0, 1.25)],
-            bounds,
+            outline.clone(),
             1.14,
             tol
         ));
         assert!(inset_polygon_consumed_by_cylinder(
             &walls,
             &[(10.0, 8.0, 1.25)],
-            bounds,
+            outline.clone(),
             1.2,
             tol
         ));
@@ -1436,19 +1442,41 @@ mod tests {
         assert!(!inset_polygon_consumed_by_cylinder(
             &walls,
             &[(10.0, 7.5, 1.25)],
-            bounds,
+            outline.clone(),
             1.2,
             tol
         ));
 
-        // Unbounded walls (missing back wall) must be rejected.
+        // Without the back wall the inset reaches the outline's far side, y = 11.5, past the hole.
         assert!(!inset_polygon_consumed_by_cylinder(
             &walls[..3],
             &[(10.0, 8.0, 1.25)],
-            bounds,
+            outline.clone(),
             1.2,
             tol
         ));
+
+        // A hole wider than the pad has taken the front wall and both its corners: the three walls
+        // left do not close, the outline does. At 1.814 the side walls' insets have passed each
+        // other; at 1.45 the hole's covers the back corners, 4.089 from its axis; at 1 it does not.
+        let walls = [(-1.0, 0.0, -10.5), (1.0, 0.0, 13.5), (0.0, 1.0, 16.71)];
+        let at_side = 11.171 + (2.87_f64 * 2.87 - 1.5 * 1.5).sqrt();
+        let outline = convex_hull(vec![
+            (13.5, 16.71),
+            (10.5, at_side),
+            (12.0, 16.71),
+            (13.5, at_side),
+            (10.5, 16.71),
+        ]);
+        assert_eq!(outline.len(), 4, "{outline:?}");
+        let hole = [(12.0, 11.171, 2.87)];
+        for (t, gone) in [(1.814, true), (1.45, true), (1.0, false)] {
+            assert_eq!(
+                inset_polygon_consumed_by_cylinder(&walls, &hole, outline.clone(), t, tol),
+                gone,
+                "{t}"
+            );
+        }
     }
 
     /// Two 10 x 10 x 6 blocks, 4 apart along x, joined by a bar 4 long and 2 x 2 across

@@ -1,0 +1,23 @@
+# SolidCraft: gerber-types 0.7.0 from crates.io, vendored (vendor/README.md). Without strum and
+# strum_macros (src/names.rs); the examples are left out.
+[package]
+name = "gerber-types"
+version = "0.7.0"
+documentation = "https://docs.rs/gerber-types/"
+repository = "https://github.com/MakerPnP/gerber-types"
+homepage = "https://github.com/MakerPnP/gerber-types"
+license = "MIT OR Apache-2.0"
+authors = [
+    "Danilo Bargen <mail@dbrgn.ch>",
+    "Dominic Clifton <me@dominicclifton.name>",
+]
+description = "Types and code generation for Gerber files (RS-274X)."
+readme = "README.md"
+edition = "2018"
+publish = false
+
+[dependencies]
+chrono = "0.4"
+num-rational = "0.4"
+thiserror = "2.0"
+uuid = "1"
