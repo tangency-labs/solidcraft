@@ -1,0 +1,1 @@
+blend: a round or chamfer that ends on a face its edge meets tangent, across the joint of two edges with different sections, is built at every size that fits, where many sizes were refused as not certified; one that was built may have other points on that end edge, within the tolerance
