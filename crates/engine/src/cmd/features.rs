@@ -5369,6 +5369,59 @@ pub(super) fn add_note(reply: &mut Value, note: &str) {
     out.insert("note".into(), Value::from(note));
 }
 
+/// A body in a feature's list, with what tells two picks of one body apart: the placement a
+/// Pattern or Mirror copies it from, or the frame a copying Move captured. Empty where the list
+/// has only names.
+type BodyPick<'a> = (&'a str, Vec<u64>);
+
+/// Each of `bodies` with its entry of `from`, which counts only with one entry per body.
+fn body_picks<'a, B: AsRef<str>>(bodies: &'a [B], from: &[Vec<u64>]) -> Vec<BodyPick<'a>> {
+    let from = if from.len() == bodies.len() { from } else { &[] };
+    bodies.iter().enumerate().map(|(i, b)| (b.as_ref(), from.get(i).cloned().unwrap_or_default())).collect()
+}
+
+/// Frames as [`BodyPick`] compares them.
+fn frame_keys(frames: &[solidcraft_doc::Mat]) -> Vec<Vec<u64>> {
+    frames.iter().map(|m| m.iter().flatten().map(|v| v.to_bits()).collect()).collect()
+}
+
+/// The bodies a feature acts on once for each time they are listed. Empty for other features.
+fn acted_on(kind: &FeatureKind) -> Vec<BodyPick<'_>> {
+    match kind {
+        FeatureKind::Move { bodies, copy_frames, .. } => body_picks(bodies, &frame_keys(copy_frames)),
+        FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. } => body_picks(bodies, placements),
+        FeatureKind::Scale { bodies, .. }
+        | FeatureKind::Align { bodies, .. }
+        | FeatureKind::Thicken { bodies, .. }
+        | FeatureKind::Stitch { bodies, .. } => body_picks(bodies, &[]),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuses `picks` that list one body twice at one placement (#41338): the feature would act on it
+/// twice. `saved` is the feature an edit changes: a list it was saved with stays, so a design made
+/// before this check keeps its shape and its other values can still be edited.
+fn refuse_listed_twice(cmd: &str, picks: &[BodyPick<'_>], saved: Option<&FeatureKind>) -> Result<()> {
+    if saved.is_some_and(|saved| acted_on(saved) == picks) {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    match picks.iter().find(|pick| !seen.insert(*pick)) {
+        Some((body, _)) => Err(bad(cmd, format!("body `{body}` was listed more than once"))),
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_listed_twice`] for a feature as `timeline.edit` leaves it, `was` before the edit.
+pub(crate) fn refuse_edit_listing_twice(was: &FeatureKind, now: &FeatureKind, cmd: &str) -> Result<()> {
+    refuse_listed_twice(cmd, &acted_on(now), Some(was))
+}
+
+/// The feature Edit Feature is making again, as saved.
+fn redefined(s: &Session) -> Option<&FeatureKind> {
+    s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind)
+}
+
 fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     let normalized = move_matrix_params(p)?;
     let p = normalized.as_ref().unwrap_or(p);
@@ -5391,6 +5444,12 @@ fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if p.get("copy").is_some_and(|v| !v.is_boolean()) {
         return Err(bad(cmd, "copy must be a boolean"));
+    }
+    // Before the move is split by frame or run on placements. Two placements of one body still
+    // have the two names they were picked by here, except in a copy, whose frames tell them apart
+    // (`move_body_feature`).
+    if !bool_(p, "copy").unwrap_or(false) {
+        refuse_listed_twice(cmd, &body_picks(&string_list(cmd, p, "bodies")?, &[]), redefined(s))?;
     }
     let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     if !body_features.is_empty() && copied_components(p)?.is_some() {
@@ -5700,6 +5759,9 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if !copy_frames.is_empty() && (copy_frames.len() != bodies.len() || copy_frames.iter().any(|m| !solidcraft_doc::valid_transfer_matrix(m))) {
         return Err(bad(cmd, "invalid copy placements"));
+    }
+    if copy {
+        refuse_listed_twice(cmd, &body_picks(&bodies, &frame_keys(&copy_frames)), redefined(s))?;
     }
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
@@ -11025,6 +11087,8 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && body_features.is_empty() {
         return Err(bad(cmd, "`bodies` must list bodies"));
     }
+    // Two placements of one body are one name by now (`frames::Mapper::scaled_bodies`).
+    refuse_listed_twice(cmd, &body_picks(&bodies, &[]), redefined(s))?;
     if !body_features.is_empty() {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "scaled")?;
     }

@@ -7510,6 +7510,168 @@ fn placements_moved_alone_refuse_carry() {
     assert_eq!(s.doc.to_json(), document);
 }
 
+/// `id` with `p` is refused for listing `body` twice, and the design and its undo steps stay.
+fn refused_for_listing_twice(s: &mut Session, id: &str, p: Value, body: &str) {
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    let e = match s.execute(id, &p) {
+        Ok(r) => panic!("{id} {p} was taken: {r}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(e.contains(&format!("body `{body}` was listed more than once")), "{id} {p}: {e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "{id} {p}");
+}
+
+/// #41338: Move and Scale acted on a body once for each time it was listed: a 20 mm cube scaled by
+/// 2 held 512,000 mm³ instead of 64,000, one moved by 100 went 200, and a copy was made twice in
+/// the same place.
+#[test]
+fn move_and_scale_refuse_a_body_listed_twice() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new", "body_name": "Post"}));
+    for (id, p) in [
+        ("solid.scale", json!({"bodies": ["Cube", "Cube"], "factor": 2})),
+        ("solid.scale", json!({"bodies": ["Cube", "Post", "Cube"], "factor": 2})),
+        ("solid.move", json!({"bodies": ["Cube", "Cube"], "translate": [0, 100, 0]})),
+        ("solid.move", json!({"bodies": ["Post", "Cube", "Cube"], "axis": [0, 0, 1], "angle": 90})),
+        ("solid.move", json!({"bodies": ["Cube", "Cube"], "translate": [0, 100, 0], "copy": true})),
+    ] {
+        refused_for_listing_twice(&mut s, id, p, "Cube");
+    }
+    run(&mut s, "solid.scale", json!({"bodies": ["Cube", "Post"], "factor": 2}));
+    assert!((body_volume(&s, "Cube") - 64_000.0).abs() < 1e-6 && (body_volume(&s, "Post") - 1_000.0).abs() < 1e-6);
+    run(&mut s, "solid.move", json!({"bodies": ["Cube", "Post"], "translate": [0, 100, 0]}));
+    let cube = placed_bounds(&s, "Cube");
+    assert!(about(cube.min.y, 100.0) && about(cube.max.y, 140.0), "{cube:?}");
+}
+
+/// The same for an edit that sets the list, by `timeline.edit` and by Edit Feature.
+#[test]
+fn an_edit_that_lists_a_body_twice_is_refused() {
+    let sheet = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 100], "p1": [10, 110]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "Outline", "body_name": "Cube"}));
+    };
+    for (id, p) in [
+        ("solid.move", json!({"bodies": ["Cube"], "translate": [0, 100, 0]})),
+        ("solid.move", json!({"bodies": ["Cube"], "translate": [0, 100, 0], "copy": true})),
+        ("solid.scale", json!({"bodies": ["Cube"], "factor": 2})),
+        ("solid.align", json!({"bodies": ["Cube"], "from": [0, 0, 0], "to": [0, 0, 30]})),
+        ("solid.pattern.rectangular", json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 40})),
+        ("solid.mirror", json!({"bodies": ["Cube"], "plane": "YZ"})),
+        ("surface.thicken", json!({"bodies": ["Cube"], "thickness": 2})),
+    ] {
+        let mut s = Session::default();
+        if id == "surface.thicken" {
+            sheet(&mut s);
+        } else {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [10, 0, 0], "body_name": "Cube"}));
+        }
+        let feature = run(&mut s, id, p.clone())["feature"].clone();
+        refused_for_listing_twice(&mut s, "timeline.edit", json!({"feature": feature, "set": {"bodies": ["Cube", "Cube"]}}), "Cube");
+        // Its list given as it is, with nothing twice in it, is still taken.
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"bodies": ["Cube"]}}));
+        if matches!(id, "solid.move" | "solid.scale") {
+            let mut twice = p;
+            twice["bodies"] = json!(["Cube", "Cube"]);
+            refused_for_listing_twice(&mut s, "timeline.redefine", json!({"feature": feature, "command": id, "params": twice}), "Cube");
+        }
+    }
+}
+
+/// A part placed twice is one body with two names, and picking both is not listing it twice: a
+/// move takes each placement along, a copy copies each, and Scale scales the shared body once.
+#[test]
+fn a_body_picked_at_two_placements_is_not_listed_twice() {
+    let mut s = Session::default();
+    let (a, b) = twice_placed_blade(&mut s);
+    let (a0, b0) = (placed_bounds(&s, &a), placed_bounds(&s, &b));
+    run(&mut s, "solid.move", json!({"bodies": [a.clone(), b.clone()], "translate": [240, -100, 0]}));
+    assert!(shifted(a0, placed_bounds(&s, &a), [240.0, -100.0, 0.0]) && shifted(b0, placed_bounds(&s, &b), [240.0, -100.0, 0.0]));
+    run(&mut s, "edit.undo", json!({}));
+
+    // 20 × 8 × 30 is 4,800 mm³: by 2 it is 38,400, and by 2 for each placement it was 307,200.
+    run(&mut s, "solid.scale", json!({"bodies": [a.clone(), b.clone()], "factor": 2, "origin": [0, 0, 0]}));
+    assert!((body_volume(&s, "Blade") - 38_400.0).abs() < 1e-6, "{}", body_volume(&s, "Blade"));
+    let scaled = placed_bounds(&s, &a);
+    assert!(about(scaled.max.x, 40.0) && about(scaled.max.y, 16.0) && about(scaled.max.z, 60.0), "{scaled:?}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let made = run(&mut s, "solid.move", json!({"bodies": [a.clone(), b.clone()], "translate": [0, 300, 0], "copy": true}));
+    assert_eq!(made["created_bodies"].as_array().map(Vec::len), Some(2), "{made}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // One of the two names given again is.
+    for (id, p) in [
+        ("solid.move", json!({"translate": [240, -100, 0]})),
+        ("solid.move", json!({"translate": [0, 300, 0], "copy": true})),
+        ("solid.scale", json!({"factor": 2})),
+    ] {
+        let mut p = p;
+        p["bodies"] = json!([a.clone(), b.clone(), b.clone()]);
+        let before = s.doc.to_json();
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains("was listed more than once"), "{id} {p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{id} {p}");
+    }
+}
+
+/// Two placements turned alike are copied by one Move, which holds the body's name twice: an edit
+/// of another value keeps it, and the frames it captured.
+#[test]
+fn a_move_that_copies_two_placements_of_one_body_can_be_edited() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": made["occurrence"], "translate": [100, 0, 0]}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let copied = run(&mut s, "solid.move", json!({"bodies": names, "translate": [0, 50, 0], "copy": true}));
+    let copies: Vec<String> = copied["created_bodies"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    assert_eq!(copies.len(), 2, "{copied}");
+    let kind = &s.doc.feature(copied["feature"].as_u64().unwrap()).unwrap().kind;
+    let solidcraft_doc::FeatureKind::Move { bodies, .. } = kind else { panic!("{kind:?}") };
+    assert_eq!(solidcraft_doc::plain::<String, _>(bodies), ["Cube", "Cube"]);
+    run(&mut s, "timeline.edit", json!({"feature": copied["feature"], "set": {"translate": ["0 mm", "70 mm", "0 mm"]}}));
+    let all = s.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds()).filter(|b| about(b.min.y, 70.0)).count();
+    assert!(all >= 2, "both copies moved on to y 70");
+}
+
+/// `body-listed-twice-0.72.1.sc`, saved by 0.72.1: a 20 mm cube `Body1` with
+/// `solid.scale {"bodies": ["Body1", "Body1"], "factor": 2}` and a 10 mm cube `Body2` at y 100
+/// with `solid.move {"bodies": ["Body2", "Body2"], "translate": [0, 30, 0]}`. It keeps its shape,
+/// rebuilt too, and its features can still be edited; only a list newly given is checked.
+#[test]
+fn a_design_saved_with_a_body_listed_twice_keeps_its_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/body-listed-twice-0.72.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let side = |s: &Session| body_volume(s, "Body1").det_cbrt();
+    let y = |s: &Session| placed_bounds(s, "Body2").min.y;
+    let as_saved = |s: &Session, what: &str| {
+        assert!((side(s) - 80.0).abs() < 1e-6 && about(y(s), 160.0), "{what}: {} mm, y {}", side(s), y(s));
+    };
+    as_saved(&s, "opened");
+    s.settle_recheck(true);
+    run(&mut s, "timeline.compute_all", json!({}));
+    as_saved(&s, "rebuilt");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Scale1", "set": {"factor": "3"}}));
+    assert!((side(&s) - 180.0).abs() < 1e-6, "{}", side(&s));
+    run(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"translate": ["0 mm", "10 mm", "0 mm"]}}));
+    assert!(about(y(&s), 120.0), "{}", y(&s));
+    // Edit Feature sends every value back, the list too.
+    let params = json!({"bodies": ["Body2", "Body2"], "translate": ["0 mm", "20 mm", "0 mm"]});
+    run(&mut s, "timeline.redefine", json!({"feature": "Move1", "command": "solid.move", "params": params}));
+    assert!(about(y(&s), 140.0), "{}", y(&s));
+
+    run(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"bodies": ["Body2"]}}));
+    assert!(about(y(&s), 120.0), "{}", y(&s));
+    refused_for_listing_twice(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"bodies": ["Body2", "Body2"]}}), "Body2");
+}
+
 /// The same part inserted from a STEP assembly, where a rigid group holds the placements in the
 /// imported component: the move goes to the placement of the whole import, once.
 #[test]

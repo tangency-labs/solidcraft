@@ -1330,6 +1330,24 @@ impl Mapper<'_> {
         })
     }
 
+    /// Scale's `bodies`: a part placed more than once is one body, so its other placements stand
+    /// for the body listed already. A name given again stays, for the command to refuse.
+    fn scaled_bodies(&mut self, v: &Value) -> Option<Value> {
+        let names = v.as_array()?;
+        let mut out: Vec<Value> = Vec::with_capacity(names.len());
+        let mut given: Vec<&Value> = Vec::with_capacity(names.len());
+        for name in names {
+            let own = self.body(name).unwrap_or_else(|| name.clone());
+            if given.contains(&name) || !out.contains(&own) {
+                out.push(own);
+            } else {
+                self.changed = true;
+            }
+            given.push(name);
+        }
+        Some(Value::Array(out))
+    }
+
     fn body(&mut self, v: &Value) -> Option<Value> {
         match v {
             Value::String(n) => self.own_name(n).map(Value::String),
@@ -2681,6 +2699,7 @@ fn map_local_with_input(
                 Plane => m.limit(v, body.as_deref()),
                 UpTo => m.up_to(v, body.as_deref()),
                 ToolFace => m.tool_face(v, body.as_deref()),
+                Body if id == "solid.scale" => m.scaled_bodies(v),
                 Body => m.body(v),
                 TargetPoints => {
                     // A Boundary Fill has no target: its cells go with its first tool (or first
