@@ -3568,6 +3568,7 @@ mod tests {
                 extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
                 to_next: false,
                 whole_curves: false,
+                omit_construction: false,
             },
             None,
         )

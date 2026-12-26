@@ -82,6 +82,17 @@ impl Surface {
         }
     }
 
+    /// The surface solidcore made, as the fitter keeps it.
+    pub fn of(s: Analytic) -> Surface {
+        match s {
+            Analytic::Plane { origin, normal } => Surface::Plane { origin, normal },
+            Analytic::Cylinder { axis, point, radius } => Surface::Cylinder { axis, point, radius },
+            Analytic::Cone { axis, apex, half_angle } => Surface::Cone { axis, apex, half_angle },
+            Analytic::Sphere { center, radius } => Surface::Sphere { center, radius },
+            Analytic::Torus { axis, center, major, minor } => Surface::Torus { axis, center, major, minor },
+        }
+    }
+
     /// Signed distance from the surface.
     pub fn distance(&self, q: V3) -> f64 {
         self.analytic().signed_distance(q)

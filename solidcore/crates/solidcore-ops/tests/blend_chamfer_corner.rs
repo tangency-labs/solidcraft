@@ -3572,7 +3572,7 @@ fn a_distance_and_angle_chamfer_into_a_leaning_end_keeps_its_size() {
 /// leaves the angle little room.
 #[test]
 fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on_every_wall() {
-    use solidcore_ops::BooleanOp;
+    use solidcore_ops::{fuel, BooleanOp};
     all_fixes();
     let (half_x, half_y, r) = (7.0, 6.0, 2.5);
     let right = std::f64::consts::FRAC_PI_2;
@@ -3640,6 +3640,20 @@ fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on
             chamfer_sides_facing(&after, &chain.members, d, second, facing)
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
             assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            // a size only tried is sampled, not proved: the same volume to what it is sampled to,
+            // for less work
+            let made = || {
+                let body = before.copy().unwrap();
+                chamfer_sides_facing(&body, &chain.members, d, second, facing).unwrap();
+                body.volume(1e-12).unwrap()
+            };
+            let (tried, sampling) = fuel::counting(|| session::trying_sizes(made));
+            let apart = tried - after.volume(1e-12).unwrap();
+            assert!(apart.abs() < 1e-5, "{what}: tried, {apart} off");
+            if q > 0.7 {
+                let (_, proving) = fuel::counting(made);
+                assert!(sampling < proving, "{what}: {sampling} vs {proving}");
+            }
             let taken = |corner: [f64; 3], size: [f64; 3]| {
                 let within = |b: &Body| {
                     let slab = make_box(corner, size).unwrap();
