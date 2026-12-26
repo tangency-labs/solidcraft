@@ -27848,6 +27848,137 @@ fn plate_under_a_flush_boss() -> Body {
     boolean(plate, boss, BooleanOp::Union).unwrap().unwrap()
 }
 
+/// An edge of a web running tangentially between two cylindrical bosses — one taller than the
+/// round radius and one shorter — is not mistaken for running under the taller boss at its far
+/// end: `wall_carried_down` does not fire when the far end's contact point is off the web only
+/// because of the second boss, so the round builds directly at radii below, between and above the
+/// two boss heights.
+///
+/// Geometry: two cylinders of radius `R = 20` at `(0, 0)` (height `15`, `5` above the web) and
+/// `(80, 0)` (height `11`, `1` above the web), joined by a tangent web `x in 0..80, y in -20..20,
+/// z in 0..10`. Rounding the web edge `y = -20, z = 10` at radius `r < R` removes, at depth
+/// `d in [0, r]` in from `y = -20`, height `h(d) = r - sqrt(2 r d - d^2)` over the web length
+/// outside both bosses, `L - 2 sqrt(2 R d - d^2)`. With `d = r (1 - cos theta)` for
+/// `theta in [0, pi/2]`, the integrand is smooth with no endpoint singularity.
+#[test]
+fn a_round_between_two_tangent_bosses_builds_when_one_boss_is_shorter_than_the_radius() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let (big, len, web_h, tall_h, short_h) = (20.0_f64, 80.0_f64, 10.0_f64, 15.0_f64, 11.0_f64);
+    let make_body = || {
+        let web = make_box([0.0, -big, 0.0], [len, 2.0 * big, web_h]).unwrap();
+        let tall = make_cylinder([0.0, 0.0, 0.0], big, tall_h).unwrap();
+        let short = make_cylinder([len, 0.0, 0.0], big, short_h).unwrap();
+        let joined = boolean(web, tall, BooleanOp::Union).unwrap().unwrap();
+        boolean(joined, short, BooleanOp::Union).unwrap().unwrap()
+    };
+    let expected_removed = |r: f64| -> f64 {
+        let steps = 2000_u32;
+        let integrand = |theta: f64| {
+            let d = r * (1.0 - theta.cos());
+            let dd = r * theta.sin();
+            let h = r * (1.0 - theta.sin());
+            let span = len - 2.0 * (2.0 * big * d - d * d).max(0.0).sqrt();
+            h * span * dd
+        };
+        let mut sum = 0.0;
+        for i in 0..=steps {
+            let theta = 0.5 * PI * f64::from(i) / f64::from(steps);
+            let w = if i == 0 || i == steps {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += w * integrand(theta);
+        }
+        (0.5 * PI / f64::from(steps) / 3.0) * sum
+    };
+
+    for r in [0.5_f64, 2.0, 4.0] {
+        let body = make_body();
+        let before = volume(&body);
+        let edges = [
+            edge_at(&body, [0.5 * len, -big, web_h]),
+            edge_at(&body, [0.5 * len, big, web_h]),
+        ];
+        {
+            let (k, mut brep) = kernel_copy(&body);
+            let native_edges = [brep.edge_list()[edges[0]], brep.edge_list()[edges[1]]];
+            let p =
+                solidcore::blend::wall_carried_down::plan(&k, &mut brep, &native_edges, r).unwrap();
+            assert!(
+                p.is_none(),
+                "r = {r}: wall_carried_down::plan unexpectedly fired: fits={:?}",
+                p.map(|w| w.fits)
+            );
+        }
+        let made = blend(&body, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+        assert_eq!(made.dropped, vec![false, false], "r = {r}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r = {r}: {}", report.text);
+        let removed = before - volume(&body);
+        let expected = 2.0 * expected_removed(r);
+        assert!(
+            (removed - expected).abs() < 1e-4,
+            "r = {r}: removed {removed} against expected {expected}"
+        );
+    }
+}
+
+/// Between two bosses close together the contact point of a round is off the web at the edge's far
+/// end, though the way to it does not meet the wall at the touch point: the rounds build, valid and
+/// with what they take off as the closed form has it. (Where the straight wall that carries the
+/// touching arc on is there instead: `a_round_under_a_wall_that_goes_on_straight_builds` in the
+/// engine's `round_under_taller_wall_saved.rs`.)
+///
+/// At the depth `d` in from the edge, `d = r (1 - cos t)`, the round is `r (1 - sin t)` high and
+/// runs over what the bosses leave of the edge's length: a boss of radius `R` that touches the edge
+/// is at `sqrt(2 R d - d^2)` from the touch point there.
+#[test]
+fn rounds_between_two_bosses_closer_than_their_radius_build() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let removed = |r: f64, length: &dyn Fn(f64) -> f64| -> f64 {
+        let steps = 4000_u32;
+        let step = 0.5 * PI / f64::from(steps);
+        (0..steps)
+            .map(|i| {
+                let (sin, cos) = ((f64::from(i) + 0.5) * step).sin_cos();
+                let d = r * (1.0 - cos);
+                r * (1.0 - sin) * length(d).max(0.0) * r * sin * step
+            })
+            .sum()
+    };
+    let touching = |radius: f64, d: f64| (2.0 * radius * d - d * d).max(0.0).sqrt();
+    let rounded = |body: &Body, at: &[[f64; 3]], r: f64, want: f64| {
+        let before = volume(body);
+        let edges: Vec<usize> = at.iter().map(|p| edge_at(body, *p)).collect();
+        let sizes = vec![r; edges.len()];
+        blend(body, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        let got = before - volume(body);
+        assert!((got - want).abs() < 1e-3, "removed {got}, by hand {want}");
+    };
+
+    // two bosses of radius 20, both 5 above the web, 20 apart
+    let (big, len) = (20.0_f64, 20.0_f64);
+    let web = make_box([0.0, -big, 0.0], [len, 2.0 * big, 10.0]).unwrap();
+    let mut body = web;
+    for x in [0.0, len] {
+        let boss = make_cylinder([x, 0.0, 0.0], big, 15.0).unwrap();
+        body = boolean(body, boss, BooleanOp::Union).unwrap().unwrap();
+    }
+    let want = 2.0 * removed(3.0, &|d| len - 2.0 * touching(big, d));
+    assert!((want - 41.5948).abs() < 1e-3, "{want}");
+    let at = [[0.5 * len, -big, 10.0], [0.5 * len, big, 10.0]];
+    rounded(&body, &at, 3.0, want);
+}
+
 /// The body of [`a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_ends_on_it`]
 /// and the kernel case `24512-round-arm-rim-runs-under-a-taller-cylinder-past-its-arc`: a
 /// cylinder of radius 42 about the z axis, 5 tall, with an arm 2 tall along +x (to x = 60)
