@@ -289,3 +289,42 @@ fn a_chamfer_of_a_short_flat_whose_ends_reach_past_its_middle_is_built() {
     let (got, want) = (volume(&mut both), volume(&mut alone));
     assert!((got - want).abs() < 1e-6 && (want - 46.984695).abs() < 1e-5, "{got} against {want}");
 }
+
+/// #41202: `chamfer-both-edges-of-a-flat-0.73.0.sc`, saved by SolidCraft 0.73.0: a shaft of radius 5.25 and length
+/// 6.254 with a flat 3.177 beyond its middle, both edges of the flat chamfered 0.685 by 3.391 in one step. 0.73.0 took
+/// off 292.3 mm³, by hand it is 21.8. The design opens as saved, the note says that it came out differently, and Undo
+/// shows the chamfers at the size asked.
+#[test]
+fn both_chamfers_of_a_flat_saved_too_large_by_0_73_0_open_as_saved_and_say_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-both-edges-of-a-flat-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!((volume(&mut s) - 173.531833).abs() < 1e-4, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (r, c, h, first, second) = (5.25f64, -3.177f64, 6.254f64, 0.685f64, 3.391f64);
+    let part = h * (r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt());
+    let between = (c / r).det_acos() - (second / (2.0 * r)).det_asin();
+    let cut = 2.0 * h * (first * second * between.det_sin() / 2.0 + sliver(r, second));
+    let got = volume(&mut s);
+    assert!((got - (part - cut)).abs() < 1e-4, "{got} against {}", part - cut);
+}
+
+/// #41202: `chamfer-flat-edges-and-end-0.73.0.sc`, saved by SolidCraft 0.73.0: both edges of a flat and the edge at its
+/// end in one chamfer, which took off 213 mm³ of a shaft of 343 mm³. Such a chamfer is refused now. The design opens as
+/// saved, the note says that the chamfer can't be rebuilt, and Undo shows the shaft without it.
+#[test]
+fn chamfers_saved_too_large_by_0_73_0_that_are_refused_now_open_as_saved_and_say_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-flat-edges-and-end-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Ch can't be rebuilt") && said.contains("do not come out at the size asked"), "{said}");
+    assert!((volume(&mut s) - 129.58883).abs() < 1e-4, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (r, c, h) = (5.523f64, -0.988f64, 5.831f64);
+    let part = h * (r * r * (c / r).det_acos() - c * (r * r - c * c).sqrt());
+    let got = volume(&mut s);
+    assert!((got - part).abs() < 1e-4, "{got} against {part}");
+}
