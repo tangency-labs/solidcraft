@@ -99,7 +99,7 @@ struct SaveAllOutcome {
 }
 
 impl Saving {
-    fn single(
+    pub(crate) fn single(
         command: &'static str,
         done: Receiver<(Session, solidcraft_engine::Result<Value>)>,
         progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
@@ -203,12 +203,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     // The window's saves compress the saved model at the design's own level, else as Preferences
     // says, or as the organization's policy set that preference (#19988). An explicit
     // `cache_level` wins. Nothing is shown.
-    let level =
-        solidcraft_engine::io::saved_model_level(None, app.session.doc.metadata.cache_level(), Some(app.preferences.saved_model_compression.level()));
-    if let Some(given) = params.as_object_mut() {
-        given.entry("preview").or_insert(Value::Bool(true));
-        given.entry("cache_level").or_insert(Value::from(level));
-    }
+    window_defaults(&mut params, &app.session, app.preferences.saved_model_compression.level());
     if app.services.persist_design.is_some() {
         return match start_host(app, command, params, None, None) {
             Ok(()) => true,
@@ -470,14 +465,19 @@ fn report_off_screen(app: &mut SolveApp, command: &str, r: &Result<Value, String
     show_warning(app, r);
 }
 
-/// Run the same host save as [`start`], applying window preview and compression defaults.
-pub(crate) fn start_host_default(app: &mut SolveApp, command: &'static str, mut params: Value) -> Result<(), String> {
-    let level =
-        solidcraft_engine::io::saved_model_level(None, app.session.doc.metadata.cache_level(), Some(app.preferences.saved_model_compression.level()));
+/// What a window save of `design` adds where the caller said nothing: the preview meshes, and the
+/// saved model compressed at the design's own level, else at `preferred`.
+fn window_defaults(params: &mut Value, design: &Session, preferred: u8) {
+    let level = solidcraft_engine::io::saved_model_level(None, design.doc.metadata.cache_level(), Some(preferred));
     if let Some(given) = params.as_object_mut() {
         given.entry("preview").or_insert(Value::Bool(true));
         given.entry("cache_level").or_insert(Value::from(level));
     }
+}
+
+/// Run the same host save as [`start`], applying window preview and compression defaults.
+pub(crate) fn start_host_default(app: &mut SolveApp, command: &'static str, mut params: Value) -> Result<(), String> {
+    window_defaults(&mut params, &app.session, app.preferences.saved_model_compression.level());
     start_host(app, command, params, None, None)
 }
 
@@ -596,6 +596,15 @@ fn offer_container<T>(app: &mut SolveApp, r: &Result<T, String>) {
 
 /// Take up a finished save (`wait`: wait for a running one).
 pub fn tick(app: &mut SolveApp, wait: bool) {
+    take_up_saves(app, wait);
+    // `wait` is the app closing: the Also save as files of this save, or of one taken up just
+    // before, are written too, or they would end with the process.
+    if wait {
+        crate::also_export::finish(app);
+    }
+}
+
+fn take_up_saves(app: &mut SolveApp, wait: bool) {
     tick_host(app);
     let Some(saving) = app.saving.take() else { return };
     let command = saving.command;
@@ -752,6 +761,36 @@ fn report_save_all_status(
     app.set_localized_status(status, false);
 }
 
+/// Report Save All, and say what each saved design's reply warned of, as a single Save does, with
+/// the design's name. A failed save stays on the status line.
+fn report_save_all(
+    app: &mut SolveApp,
+    saved: &[(String, Value)],
+    saved_paths: &[String],
+    skipped: &[SaveAllSkippedEntry],
+    errors: &[(String, String)],
+    cancelled_count: usize,
+) {
+    if errors.is_empty() {
+        report_save_all_status(app, saved_paths, skipped, errors, cancelled_count);
+    }
+    // Every print-face notice first, so that none takes the status line from a warning.
+    for (name, reply) in saved {
+        if let Some(bodies) = crate::print_face_ui::left_out_names(app, reply) {
+            let text = tr!(app, "ui.print_faces_not_saved", bodies = &bodies);
+            app.set_localized_status(format!("{name}: {text}"), false);
+        }
+    }
+    for (name, reply) in saved {
+        for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
+        }
+    }
+    if !errors.is_empty() {
+        report_save_all_status(app, saved_paths, skipped, errors, cancelled_count);
+    }
+}
+
 fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<SaveAllSkippedEntry>) {
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let pending_uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
@@ -825,11 +864,14 @@ fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previou
 
 fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: Vec<SaveAllSkippedEntry>) {
     let mut saved_paths = Vec::new();
+    let mut replies = Vec::new();
     let mut errors = Vec::new();
     let mut cancelled_count = 0usize;
     for item in outcomes {
         match item.result {
-            Ok(_) => {
+            Ok(reply) => {
+                // The save may rename the design (a default name takes the file's).
+                replies.push((item.copy.doc.name.clone(), reply));
                 if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, item.uid, &item.document_id) {
                     owner.adopt_save(&item.copy);
                 }
@@ -850,7 +892,7 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
         crate::operations::Outcome::Done
     };
     crate::operations::ended(app, "save:file.save_all", op_outcome);
-    report_save_all_status(app, &saved_paths, &skipped, &errors, cancelled_count);
+    report_save_all(app, &replies, &saved_paths, &skipped, &errors, cancelled_count);
 }
 
 fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: Vec<SaveAllSkippedEntry>, params: &Value) -> bool {
@@ -861,7 +903,9 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
         let original_path = target.copy.path.clone();
         let original_name = target.copy.doc.name.clone();
         let original_revision = target.copy.revision;
-        match target.copy.prepare_host_save("file.save", params) {
+        let mut params = params.clone();
+        window_defaults(&mut params, &target.copy, app.preferences.saved_model_compression.level());
+        match target.copy.prepare_host_save("file.save", &params) {
             Ok((value, bytes)) => {
                 let Some(path) = target.copy.path.clone() else {
                     errors.push((target.name, "no path for the prepared save".to_string()));
@@ -905,10 +949,9 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         return false;
     }
     let mut params = crate::toolbar::provenance_params(app);
-    if let Some(given) = params.as_object_mut() {
-        given.entry("preview").or_insert(Value::Bool(true));
-    }
     crate::also_export::not_in_the_save(&mut params);
+    // Each design takes its own level (#39412), so the defaults are added per target.
+    let preferred = app.preferences.saved_model_compression.level();
     let (targets, skipped) = collect_save_all_targets(app);
     if targets.is_empty() {
         report_save_all_status(app, &[], &skipped, &[], 0);
@@ -939,7 +982,9 @@ pub fn start_all(app: &mut SolveApp) -> bool {
                     });
                     continue;
                 }
-                let r = solidcraft_engine::doc::progress::watch(watching.clone(), || target.copy.execute("file.save", &given));
+                let mut each = given.clone();
+                window_defaults(&mut each, &target.copy, preferred);
+                let r = solidcraft_engine::doc::progress::watch(watching.clone(), || target.copy.execute("file.save", &each));
                 let cancelled = matches!(&r, Err(solidcraft_engine::EngineError::Cancelled(_)));
                 outcomes.push(SaveAllOutcome {
                     uid: target.uid,
@@ -964,7 +1009,9 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         let mut saved_paths = Vec::new();
         let mut errors = Vec::new();
         for mut target in targets {
-            match target.copy.execute("file.save", &params) {
+            let mut each = params.clone();
+            window_defaults(&mut each, &target.copy, preferred);
+            match target.copy.execute("file.save", &each) {
                 Ok(_) => {
                     if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, target.uid, &target.document_id) {
                         owner.adopt_save(&target.copy);
@@ -1016,6 +1063,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     let mut recent_paths: Vec<String> = Vec::new();
     let mut active_saved = false;
     let mut errors: Vec<(String, String)> = Vec::new();
+    let mut replies: Vec<(String, Value)> = Vec::new();
 
     crate::documents::for_each_session_mut(app, |_, is_active, session| {
         let refreshing =
@@ -1053,6 +1101,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                             recent_paths.push(path);
                         }
                         saved_events.push((session.document_id.clone(), session.path.clone(), session.disk, previous_path));
+                        replies.push((session.doc.name.clone(), v.clone()));
                         if let Ok(res) = serde_json::from_value::<SaveResult>(v) {
                             saved.push(res);
                         }
@@ -1092,7 +1141,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
         crate::control::post_design_saved_for(app, &doc_id, path, disk, previous);
     }
     let saved_paths: Vec<String> = saved.iter().map(|s| s.path.clone()).collect();
-    report_save_all_status(app, &saved_paths, &skipped_entries, &errors, 0);
+    report_save_all(app, &replies, &saved_paths, &skipped_entries, &errors, 0);
     let result = SaveAllResult { saved_count: saved.len(), skipped_count: skipped.len(), saved, skipped, param_warnings: Vec::new() };
     serde_json::to_value(result).map_err(|e| format!("file.save_all: {e}"))
 }
@@ -1568,6 +1617,34 @@ mod tests {
         assert!(over < own, "the save's own level wins over the design's: {over} against {own}");
     }
 
+    /// #39412: Save All compresses the saved model as Save does.
+    #[test]
+    fn save_all_compresses_the_saved_model_as_the_preference_says() {
+        use crate::prefs::SavedModelCompression as Compression;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for i in 0..12 {
+            h.app.run("solid.box", json!({"length": 10 + i, "width": 20, "height": 5, "corner": [40 * i, 0, 0], "operation": "new"})).unwrap();
+        }
+        h.frames(2);
+        let path = h.dir.join("Part.sc");
+        h.app.session.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        // A property of the same length each time dirties the design and leaves its model alone.
+        let mut all = |choice: Compression, note: &str| {
+            h.app.preferences.saved_model_compression = choice;
+            h.app.run("document.metadata.set", json!({"key": "description", "value": note})).unwrap();
+            h.frames(2);
+            assert!(super::start_all(&mut h.app), "a save is under way");
+            super::tick(&mut h.app, true);
+            assert!(!h.app.session.is_dirty(), "saved");
+            std::fs::metadata(&path).unwrap().len()
+        };
+        let smallest = all(Compression::Smallest, "one");
+        let fastest = all(Compression::Fastest, "two");
+        // By more than a letter of the property could make.
+        assert!(fastest > smallest + 100, "{fastest} against {smallest}");
+    }
+
     /// #6003: an agent's `engine.script` that arrives while the window's Save is being written
     /// waits for the save, as the other design-changing requests do, and runs after it: the
     /// file has the design as it was when Save was pressed, and the script's change is left
@@ -1772,8 +1849,23 @@ mod tests {
         assert!(!path.exists() && h.app.session.is_dirty(), "nothing written, nothing lost");
         let (text, _, error) = h.app.status.clone().unwrap();
         assert!(error && text.contains("plugin files"), "{text}");
-        assert!(h.app.status_save_sc, "the toast offers Save as .sc");
         h.frame();
+        // The button as the toast shows it.
+        let offered = |h: &mut crate::scenario::Harness| {
+            let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+            modules.iter().find(|m| m["role"] == "notices").unwrap().to_string().contains("document.save_as_sc")
+        };
+        assert!(offered(&mut h), "the toast offers Save as .sc");
+        // #39411: another design in front, with the message still shown, is not offered it.
+        let shown = h.app.session.uid;
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.frame();
+        assert!(h.app.status_save_sc, "the message is still the one shown");
+        assert!(h.app.session.uid != shown && !offered(&mut h), "not for the other design");
+        h.app.run("view.previous_tab", json!({})).unwrap();
+        h.frame();
+        assert_eq!(h.app.session.uid, shown);
+        assert!(offered(&mut h), "offered again in front of its own design");
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
@@ -2184,6 +2276,62 @@ mod tests {
         super::tick(&mut bh.app, false);
         assert!(!crate::documents::open_sessions(&bh.app)[0].is_dirty());
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
+    }
+
+    /// Save All says what each design's save warned of, naming the design, as Save does.
+    #[test]
+    fn save_all_says_each_designs_save_warnings_by_name() {
+        for window in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("block.sc").to_string_lossy()})).unwrap();
+            h.app.run("body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+            // A design whose opening was cancelled has no bodies to keep in the model cache, and
+            // its save says so.
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 6})).unwrap();
+            let stopped = h.dir.join("stopped.sc").to_string_lossy().to_string();
+            h.app.run("file.save_as", json!({"path": stopped, "cache": false})).unwrap();
+            let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+            progress.cancel();
+            solidcraft_engine::doc::progress::watch(progress, || h.app.session.execute("doc.open", &json!({"path": stopped, "reuse_import": false})))
+                .unwrap();
+            assert!(h.app.session.model.results.iter().all(|r| r.skipped), "nothing was built after Cancel");
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("plain.sc").to_string_lossy()})).unwrap();
+            h.app.run("solid.sphere", json!({"diameter": 3})).unwrap();
+            // A later design with only a print-face notice must not hide an earlier warning.
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Lid"})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("tail.sc").to_string_lossy()})).unwrap();
+            h.app.run("body.print_face", json!({"body": "Lid", "point": [20, 5, 2.5]})).unwrap();
+            // A default name takes the file's when saved: the warnings use the name after it.
+            crate::documents::for_each_session_mut(&mut h.app, |_, _, session| {
+                if ["block", "stopped"].contains(&session.doc.name.as_str()) {
+                    std::sync::Arc::make_mut(&mut session.doc).name = "Untitled".into();
+                }
+            });
+            h.app.messages.clear();
+
+            if window {
+                assert!(super::start_all(&mut h.app));
+                super::tick(&mut h.app, true);
+            } else {
+                assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["saved_count"], 4);
+            }
+
+            let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
+            assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("print faces of Block") && !error), "{window}: {log:?}");
+            assert!(
+                log.iter().any(|(m, error)| m.starts_with("stopped: ") && m.contains("there are no evaluated bodies to cache") && *error),
+                "{window}: {log:?}"
+            );
+            assert!(!log.iter().any(|(m, _)| m.starts_with("plain: ")), "{window}: {log:?}");
+            let (text, _, error) = h.app.status.clone().unwrap_or_default();
+            assert!(text.starts_with("stopped: ") && error, "{window}: {text}");
+        }
     }
 
     /// An assembly whose links are one past the link graph limit, opened in the window.
