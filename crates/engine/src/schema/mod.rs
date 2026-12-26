@@ -58,6 +58,7 @@ pub(crate) mod tests;
 pub mod align;
 pub mod annotation;
 pub mod annotation_standard;
+pub mod annotation_zone;
 pub mod appearance;
 pub mod apps;
 pub mod assemble_mode;
