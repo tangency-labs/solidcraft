@@ -9751,6 +9751,157 @@ fn a_plate_with_round_corners_thickens_to_its_prism() {
     }
 }
 
+/// A flat blank of six rectangles in the plane y = 0, sewn into one open sheet 680 by 530: a
+/// 400 x 230 panel, a 280 x 230 panel beside it and four flanges 150 deep, with a slot `w` wide
+/// between the two flanges on each side, centred on x = -200. A flange's edge on a panel ends
+/// `w / 2` short of the panels' corner, so the sew splits the panel's edge there; it sews at
+/// 0.254, or at `w / 4` when that is less, so that it does not glue those ends to the corner.
+fn slotted_blank(w: f64) -> Body {
+    use crate::sweep::{planar_faces, Curve};
+
+    let patch = |x0: f64, x1: f64, z0: f64, z1: f64| {
+        let c = [[x0, 0.0, z0], [x1, 0.0, z0], [x1, 0.0, z1], [x0, 0.0, z1]];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: c[i],
+                end: c[(i + 1) % 4],
+            })
+            .collect();
+        planar_faces(&sides).unwrap()
+    };
+    let (a, b) = (-200.0 - 0.5 * w, -200.0 + 0.5 * w);
+    let patches = [
+        patch(-200.0, 200.0, -115.0, 115.0),
+        patch(-480.0, -200.0, -115.0, 115.0),
+        patch(-480.0, a, -265.0, -115.0),
+        patch(b, 200.0, -265.0, -115.0),
+        patch(-480.0, a, 115.0, 265.0),
+        patch(b, 200.0, 115.0, 265.0),
+    ];
+    let refs: Vec<&Body> = patches.iter().collect();
+    let sewn = crate::stitch::sew(&refs, f64::min(0.254, 0.25 * w)).unwrap();
+    assert!(!sewn.closed);
+    sewn.body
+}
+
+/// The y component (1 or -1) of the front normal of [`slotted_blank`], read at the first
+/// panel's middle.
+fn blank_front(blank: &Body) -> f64 {
+    let order = crate::measure::tests::kernel_order(blank);
+    let faces = blank.counts().unwrap()[0];
+    let normals: Vec<[f64; 3]> = (0..faces)
+        .filter_map(|f| blank.face_normal_at_point(&order, f, [0.0; 3]).unwrap())
+        .map(|n| n.value)
+        .collect();
+    assert_eq!(normals.len(), 1);
+    assert_eq!(normals[0][1].abs(), 1.0, "{normals:?}");
+    normals[0][1]
+}
+
+/// Checks that `body` is [`slotted_blank`] of slots `w` made one closed solid from y = `low` to
+/// y = `high`: one lump (one region besides the outside, each with one shell), of the blank's
+/// area times the thickness, with the slots open through it.
+fn assert_slotted_plate(body: &Body, w: f64, [low, high]: [f64; 2], what: &str) {
+    use crate::measure::PointClass::{Inside, Outside};
+    use solidcore::topology::brep::p1;
+
+    assert!(body.is_manifold_solid().unwrap(), "{what}");
+    {
+        let b = body.lock();
+        let regions = p1::regions(&b, None).unwrap().len();
+        let shells = b.shells().ids().count();
+        assert_eq!((regions, shells), (2, 2), "{what}: regions and shells");
+    }
+    // the blank's bounding rectangle less its two slots
+    let want = (680.0 * 530.0 - 2.0 * (w * 150.0)) * (high - low);
+    let got = volume(body);
+    assert!(rel(got, want) < 1e-9, "{what}: {got} against {want}");
+    let (from, to) = body.bounds().unwrap();
+    assert!(
+        (from[1] - low).abs() < 1e-9 && (to[1] - high).abs() < 1e-9,
+        "{what}: y from {} to {}, not {low} to {high}",
+        from[1],
+        to[1]
+    );
+    // halfway through the plate: inside a panel, outside in the middle of each slot
+    let y = 0.5 * (low + high);
+    for (at, want) in [
+        ([0.0, y, 0.0], Inside),
+        ([-200.0, y, -190.0], Outside),
+        ([-200.0, y, 190.0], Outside),
+    ] {
+        assert_eq!(body.classify_point(at).unwrap(), want, "{what}: at {at:?}");
+    }
+}
+
+/// [`slotted_blank`] with slots 2, 1 and 0.5 wide, thickened by 3, -3, 5 and 10, and by 3
+/// symmetrically, is one closed solid with its slots open ([`assert_slotted_plate`]): on the
+/// blank's front for a positive thickness, behind it for a negative one, half each way when
+/// symmetric.
+///
+/// The thickened sheet's merged offset is open along the blank's rim until the blank is merged
+/// in, so upstream's widening of its stitch welded the walls of each slot together, and the
+/// thicken was refused as not a closed solid.
+#[test]
+fn a_sewn_blank_thickens_with_its_narrow_slots_open() {
+    all_fixes();
+    for w in [2.0, 1.0, 0.5] {
+        for (t, symmetric) in [
+            (3.0, false),
+            (-3.0, false),
+            (5.0, false),
+            (10.0, false),
+            (3.0, true),
+        ] {
+            let what = format!("slots {w} wide, by {t}, symmetric {symmetric}");
+            let body = slotted_blank(w);
+            let end = t * blank_front(&body);
+            thicken(&body, t, symmetric).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let ends = if symmetric {
+                [-0.5 * t, 0.5 * t]
+            } else {
+                [end.min(0.0), end.max(0.0)]
+            };
+            assert_slotted_plate(&body, w, ends, &what);
+        }
+    }
+}
+
+/// [`a_sewn_blank_thickens_with_its_narrow_slots_open`] with the kernel's rounded offset
+/// (`extend_convex_edges` off), which [`thicken`] does not ask for: that path widened the stitch
+/// of its merged offset too.
+#[test]
+fn a_sewn_blank_thickens_with_its_narrow_slots_open_by_the_rounded_offset() {
+    use solidcore::offset::offset_executive::p2::{shell_brep_simple, OffsetOptions, ShellOptions};
+
+    all_fixes();
+    for w in [2.0, 1.0, 0.5] {
+        for t in [3.0, -3.0] {
+            let what = format!("slots {w} wide, by {t}, rounded");
+            let body = slotted_blank(w);
+            let end = t * blank_front(&body);
+            session::with_body("SmApiShellBrepFull", &body, |k, b| {
+                let options = ShellOptions {
+                    offset: OffsetOptions {
+                        distance: t,
+                        extend_convex_edges: false,
+                        merge_results: true,
+                    },
+                    create_offset_solid: true,
+                    merge_sheet_side_walls: true,
+                };
+                match shell_brep_simple(k, b, options, &[]) {
+                    Ok(made) => super::replace_closed(k, b, made, crate::body::Expect::SOLID),
+                    Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
+                }
+            })
+            .and_then(|r| r)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_slotted_plate(&body, w, [end.min(0.0), end.max(0.0)], &what);
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#32027: [`super::sheet_turns_sharply`] pairs an edge's uses as the
 /// construction does (a manifold edge has four uses: two faces, two sides each). What is left of
 /// the block: its top and a side meet at a right angle; the top alone, or the top and the bottom
@@ -9775,6 +9926,130 @@ fn a_sheet_turns_sharply_where_two_faces_meet_at_an_angle() {
     // The closed block turns at every edge.
     assert!(super::sheet_turns_sharply(&b, 1.0).unwrap());
     assert_eq!(super::sheet_turns_sharply(&b, 0.0), Err(Error::Argument));
+}
+
+/// The box with its lowest corner at `low` and its highest at `high`.
+fn box_between(low: [f64; 3], high: [f64; 3]) -> Body {
+    make_box(low, [high[0] - low[0], high[1] - low[1], high[2] - low[2]]).unwrap()
+}
+
+/// The face of `b` that `pick` accepts, as a sheet of its own.
+fn face_alone(b: &Body, pick: impl Fn(&Extent3d) -> bool) -> Body {
+    let o = order(b);
+    let kept = face(b, &o, pick);
+    let others: Vec<usize> = (0..o.faces.len()).filter(|i| *i != kept).collect();
+    crate::trim::remove_faces(b, &o, &others).unwrap()
+}
+
+/// A slit cut into a sheet from its rim that stops short of the other end keeps its width when
+/// the sheet is thickened, however narrow it is beside the sheet. The offset and its side walls
+/// are open along the sheet until it is joined on, and the stitch before that took its tolerance
+/// up to a 200th of the size: it welded the corners at the slit's mouth into one.
+///
+/// The top of the 300 x 200 block with a slit `w` wide over 180 of its 200 is an outline of eight
+/// corners, so its prism has ten faces, 24 edges and 16 corners, and the volume
+/// (300 * 200 - 180 w) t.
+#[test]
+fn a_narrow_slit_in_a_plate_stays_open_when_it_is_thickened() {
+    all_fixes();
+    for w in [2.0, 1.0, 0.1] {
+        let slit = box_between(
+            [150.0 - 0.5 * w, 20.0, -10.0],
+            [150.0 + 0.5 * w, 210.0, 20.0],
+        );
+        let block = box_between([0.0; 3], [300.0, 200.0, 10.0]);
+        let cut = crate::boolean::boolean(block, slit, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        for t in [3.0, -3.0, 1.0] {
+            let sheet = face_alone(&cut, |bx| (bx.min().z - 10.0).abs() < 1e-6);
+            thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{w} wide, by {t}: {e:?}"));
+            let checked = sheet.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(checked.failures, 0, "{w} wide, by {t}: {checked:?}");
+            let (got, want) = (volume(&sheet), (300.0 * 200.0 - 180.0 * w) * t.abs());
+            assert!(
+                rel(got, want) < 1e-9,
+                "{w} wide, by {t}: {got} against {want}"
+            );
+            assert_eq!(sheet.counts().unwrap(), [10, 24, 16], "{w} wide, by {t}");
+        }
+    }
+}
+
+/// [`a_narrow_slit_in_a_plate_stays_open_when_it_is_thickened`] on a round sheet: the wall of the
+/// cylinder of radius `r` = 150 and height 200, slit `w` wide from 10 above its foot to its top,
+/// thickened by `t` along its normals. Its side walls stand on the slit along those normals, so
+/// the metal is the sector between r and r + t, 2 pi round over the height less the slit's angle
+/// 2 asin(w / 2r) over 190: ((r + t)^2 - r^2) (200 pi - 190 asin(w / 2r)).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_narrow_slit_in_a_tube_stays_open_when_it_is_thickened() {
+    all_fixes();
+    let r = 150.0;
+    for w in [2.0, 1.0, 0.1] {
+        let slit = box_between([-200.0, -0.5 * w, 10.0], [0.0, 0.5 * w, 210.0]);
+        let rod = make_cylinder([0.0; 3], r, 200.0).unwrap();
+        let cut = crate::boolean::boolean(rod, slit, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        for t in [3.0_f64, -3.0, 1.0] {
+            let sheet = face_alone(&cut, |bx| {
+                bx.max().x > r - 1e-6 && bx.max().z - bx.min().z > 1.0
+            });
+            thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{w} wide, by {t}: {e:?}"));
+            let checked = sheet.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(checked.failures, 0, "{w} wide, by {t}: {checked:?}");
+            let ring = ((r + t) * (r + t) - r * r).abs();
+            let want = ring * (200.0 * PI - 190.0 * (0.5 * w / r).asin());
+            let got = volume(&sheet);
+            assert!(
+                rel(got, want) < 1e-7,
+                "{w} wide, by {t}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// [`a_narrow_slit_in_a_plate_stays_open_when_it_is_thickened`] on a sheet with two curvatures: the
+/// band -60 <= z <= 60 of the ball of radius `r` = 150, slit `w` wide on its -x side from z = -40
+/// up through its upper rim. Its side walls stand on the rims along the ball's normals, so the
+/// metal is the sheet's solid angle times ((r + t)^3 - r^3) / 3: 4 pi 60 / r for the whole band
+/// (Archimedes), less the slit's, the integral over |y| < w / 2 of
+/// (asin(60 / s) + asin(40 / s)) / r with s^2 = r^2 - y^2 (Simpson's rule, even in y).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_narrow_slit_in_a_ball_stays_open_when_it_is_thickened() {
+    all_fixes();
+    let r = 150.0;
+    for w in [2.0, 1.0, 0.1] {
+        let ball = make_sphere([0.0; 3], r).unwrap();
+        let slab = box_between([-200.0, -200.0, -60.0], [200.0, 200.0, 60.0]);
+        let band = crate::boolean::boolean(ball, slab, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let slit = box_between([-200.0, -0.5 * w, -40.0], [0.0, 0.5 * w, 100.0]);
+        let cut = crate::boolean::boolean(band, slit, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let across = |y: f64| {
+            let s = (r * r - y * y).sqrt();
+            ((60.0 / s).asin() + (40.0 / s).asin()) / r
+        };
+        let slit_angle = w / 6.0 * (across(-0.5 * w) + 4.0 * across(0.0) + across(0.5 * w));
+        for t in [3.0_f64, -3.0, 1.0] {
+            let sheet = face_alone(&cut, |bx| bx.max().x > r - 1e-6);
+            thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{w} wide, by {t}: {e:?}"));
+            let checked = sheet.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(checked.failures, 0, "{w} wide, by {t}: {checked:?}");
+            let deep = ((r + t).powi(3) - r.powi(3)).abs() / 3.0;
+            let want = deep * (4.0 * PI * 60.0 / r - slit_angle);
+            let got = volume(&sheet);
+            assert!(
+                rel(got, want) < 1e-7,
+                "{w} wide, by {t}: {got} against {want}"
+            );
+        }
+    }
 }
 
 #[test]

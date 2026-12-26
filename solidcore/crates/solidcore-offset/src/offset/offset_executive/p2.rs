@@ -1721,6 +1721,17 @@ fn collapses(
     .into_error()
 }
 
+/// Not upstream: whether `original` has an open edge (a lamina edge,
+/// [`eu::edge_is_lamina`]), the rim of a sheet that is not closed.
+fn has_rim(original: &Brep) -> Result<bool> {
+    for edge in bp1::edges(original, None)? {
+        if eu::edge_is_lamina(original, edge)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Not upstream (solidcraft#13704): whether `face` has an open edge, one no other face
 /// shares (a lamina edge, [`eu::edge_is_lamina`]): only a sheet's face has one.
 fn face_has_lamina_edge(original: &Brep, face: FaceId) -> Result<bool> {
@@ -2616,8 +2627,15 @@ impl OffsetExecutive {
 
             // cpp:887–902: a failed merge drops its partial result.
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
-            // cpp:965: the stitch status is only asserted.
-            crate::error::ignore_status(stitch::stitch_into_solid(kernel, &mut result))?;
+            // cpp:965: the stitch status is only asserted. (Not upstream) the merged offset of
+            // a sheet with a rim that is thickened is stitched once and not widened
+            // ([`stitch_merged_offset`]); every other one is stitched as upstream's.
+            let stitched = if self.create_offset_solid() && has_rim(original)? {
+                stitch_merged_offset(kernel, &mut result, false)
+            } else {
+                stitch::stitch_into_solid(kernel, &mut result).map(|_| ())
+            };
+            crate::error::ignore_status(stitched)?;
             // (not upstream, solidcraft#33641) a rounded inset keeps the regions that are
             // cavity, as the extended one does (WR-667): where an edge's tube or a face's
             // offset crosses the planes' offsets beyond a corner of the body (a hole's offset
@@ -3296,8 +3314,10 @@ impl OffsetExecutive {
             // FindAndSetInfiniteRegion when >1 region (editing temporarily false),
             // refresh regions, set void flags by infinite-region identity, then
             // transfer result ownership and clear the executive temporary.
-            // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`].
-            let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
+            // WR-455 (#855; tangency-labs/smlib@601d804): [`stitch_merged_offset`]. (Not
+            // upstream) the merged offset of a thickened sheet with a rim is not widened.
+            let to_be_solid = (self.create_offset_solid() || brep_is_manifold_solid(original)?)
+                && !has_rim(original)?;
             stitch_merged_offset(kernel, &mut result, to_be_solid)?;
             // (not upstream, solidcraft#32440) The merge can fail on a face rebuilt with its seam
             // (`resolve_crossing_loops`), as where a wall only just dips through an open face's
@@ -6972,8 +6992,15 @@ fn shell_difference_with(
 ///   The trial's `MakeManifold` keeps every finite region; an inset's cavity selection
 ///   only drops regions after it.
 ///
-/// An offset sheet is never widened: welding its lamina edges at up to a 200th of its
-/// size could close its slots.
+/// The caller asks for no widening (`to_be_solid` false) for an offset sheet, as upstream, and,
+/// not upstream, for a thickened sheet with a rim (a lamina edge, [`has_rim`]). A thickened
+/// sheet's walls are ruled from its rim, and each wall's edge on the rim has no other use until
+/// `shell_brep` merges the sheet in (docs/offset-and-shell.md §7), so lamina edges remaining
+/// here do not say that the stitch was too tight, and they cannot tell the widening when to
+/// stop: its last tolerance can weld the two walls of a slot. The sheet's own stitch in
+/// `shell_brep` joins the pieces. That one tries a tenth of the tolerance, the tolerance, and
+/// ten and a hundred times it, and stops when the body is closed or before the next value would
+/// exceed |d| / 2; it can still join rim edges that near each other.
 ///
 /// # Errors
 ///

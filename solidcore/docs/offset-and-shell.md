@@ -1089,8 +1089,14 @@ stitch:
    every parameter.
 4. **A sheet** (the input is no manifold solid, `create_offset_solid`) is merged with the offset
    and stitched: from a tenth of the input's tolerance, ×10 per pass, at most four passes and never
-   past |d| / 2. With `merge_sheet_side_walls` the side walls of a thickened sheet's coplanar edges
-   become one face.
+   past |d| / 2; it stops once no lamina edge is left. With `merge_sheet_side_walls` the side
+   walls of a thickened sheet's coplanar edges become one face. Before that, the offset itself (its
+   faces and the walls ruled from the sheet's rim) was stitched once at its own tolerance. When the
+   sheet has a rim that stitch is not widened (not upstream: upstream widens it with
+   `StitchIntoSolid`, whose tolerance doubles while lamina edges remain): the offset stays open
+   along the rim until the sheet is merged in, so its lamina edges cannot tell the widening when to
+   stop, and it can weld the two walls of a narrow slot. This step's own passes can still join rim
+   edges as near each other as their tolerance.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
