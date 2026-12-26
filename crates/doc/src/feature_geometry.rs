@@ -113,7 +113,7 @@ impl FeatureKind {
             FeatureKind::SheetConvert { .. } | FeatureKind::Lip { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceRuled { .. } => {
                 &["face"]
             }
-            FeatureKind::Emboss { .. } | FeatureKind::Dome { .. } | FeatureKind::TransformFace { .. } => &["face"],
+            FeatureKind::Emboss { .. } | FeatureKind::Dome { .. } | FeatureKind::TransformFace { .. } | FeatureKind::ImageRelief { .. } => &["face"],
             FeatureKind::EditFace { .. } => &["face"],
             FeatureKind::Revolve { .. } => &["to"],
             FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from", "extent.to2"],
@@ -124,7 +124,7 @@ impl FeatureKind {
 
     /// The body a feature that works on one body's faces names (shell, draft, split, offset,
     /// delete and replace face, surface offset, the placed plastic features, sheet metal
-    /// conversion, ruled surface, untrim, Split Body's tool face): its face points pick faces of
+    /// conversion, ruled surface, untrim, Split Body's tool face, image relief): its face points pick faces of
     /// that body.
     pub fn face_body(&self) -> Option<&str> {
         match self {
@@ -149,6 +149,7 @@ impl FeatureKind {
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::ImageRelief { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
             | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),

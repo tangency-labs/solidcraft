@@ -62,7 +62,7 @@ fn raised(
 ) -> Result<(Body, Order, Brep, Raised), ReliefRefused> {
     let (_, order) = b.to_record()?;
     let (cut, piece) = cut(b, &order, face, rect)?;
-    let (record, how) = raise(&cut.to_record()?.0, piece, fine, height)?;
+    let (record, how) = raise(&cut.to_record()?.0, piece, rect, fine, height)?;
     let (body, order) = Body::from_record(&record, true)?;
     let report = body.check(CheckLevel::All)?;
     assert!(report.is_valid(), "{}", report.text);
@@ -341,6 +341,48 @@ fn a_relief_lies_across_a_cylinders_seam() {
     }
 }
 
+/// A plain picture turned on a cylinder is raised as it is straight, whatever the angle: its own sides
+/// are no detail that needs finer spans, and it adds the same volume (its spans, and so its slope, are
+/// the same size to a hundredth; the box round it is what grows).
+#[test]
+fn a_plain_picture_is_raised_alike_at_every_angle_on_a_cylinder() {
+    let (r, size) = (25.0, [40.0, 26.0]);
+    let centre = [r, 0.0, 30.0];
+    let mut straight = None;
+    for degrees in [0.0, 3.0, 5.0, 10.0, 30.0, 45.0, 87.0, 90.0_f64] {
+        let (s, c) = degrees.to_radians().sin_cos();
+        let b = make_cylinder([0.0; 3], r, 60.0).unwrap();
+        let side = face_at(&b, centre, [1.0, 0.0, 0.0]);
+        let rect = Rect {
+            centre,
+            x: [0.0, c, s],
+            size,
+        };
+        // white on the picture, nothing past its sides
+        let white = |p: P3| {
+            let (a, z) = (r * p[1].atan2(p[0]), p[2] - 30.0);
+            let (x, y) = (a * c + z * s, z * c - a * s);
+            if x.abs() < size[0] / 2.0 + 1e-6 && y.abs() < size[1] / 2.0 + 1e-6 {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let (body, _, _, how) = raised(&b, side, &rect, &fine(0.5, 0.02), &white).unwrap();
+        // the spans asked: none made finer
+        let around = size[0] * c + size[1] * s;
+        let most = f64::from(u32::try_from(how.spans[0].max(how.spans[1])).unwrap());
+        let long = around.max(size[0] * s + size[1] * c);
+        assert!((most - long / 0.5).abs() < 1.01, "{degrees}: {how:?}");
+        let added = volume(&body) - PI * r * r * 60.0;
+        let first = *straight.get_or_insert(added);
+        assert!(
+            (added / first - 1.0).abs() < 0.01,
+            "{degrees}: {added}, not {first}"
+        );
+    }
+}
+
 /// What is not made says why, and leaves nothing behind.
 #[test]
 fn a_relief_is_refused_with_its_reason() {
@@ -518,5 +560,124 @@ fn a_relief_sunk_into_a_cylinders_hidden_hollow_is_refused() {
         let sunk = |h: f64| raised(&b, side, &rect, &fine(1.0, 1e-3), &|_| -h).map(|_| ());
         assert_eq!(sunk(3.0), Err(ReliefRefused::NotSolid), "{name}");
         assert_eq!(sunk(1.0), Ok(()), "{name}");
+    }
+}
+
+/// A picture small against its face is cut out of it and raised as any other: in the middle, turned, off
+/// the middle, and round a long cylinder.
+#[test]
+fn a_relief_small_against_its_face_is_raised() {
+    let up = |b: &Body, at: P3, n: P3, rect: &Rect, cell: f64| {
+        let (body, _, _, how) =
+            raised(b, face_at(b, at, n), rect, &fine(cell, 1e-3), &|_| 1.0).unwrap();
+        (volume(&body) - volume(b), how.spans)
+    };
+    let wide = make_box([0.0; 3], [600.0, 400.0, 10.0]).unwrap();
+    for (centre, x, size) in [
+        ([300.0, 200.0, 10.0], [1.0, 0.0, 0.0], [30.0, 20.0]),
+        ([300.0, 200.0, 10.0], [0.8, 0.6, 0.0], [30.0, 20.0]),
+        ([300.0, 200.0, 10.0], [1.0, 0.0, 0.0], [3.0, 2.0]),
+        ([171.0, 93.0, 10.0], [1.0, 0.0, 0.0], [6.0, 4.0]),
+    ] {
+        let rect = Rect { centre, x, size };
+        let (added, [n, m]) = up(
+            &wide,
+            [5.0, 5.0, 10.0],
+            [0.0, 0.0, 1.0],
+            &rect,
+            size[0] / 20.0,
+        );
+        close(added, size[0] * size[1] * share(n) * share(m), 1e-3);
+    }
+    let long = make_cylinder([0.0; 3], 25.0, 2000.0).unwrap();
+    let rect = Rect {
+        centre: [0.0, 25.0, 1000.0],
+        x: [-1.0, 0.0, 0.0],
+        size: [6.0, 4.0],
+    };
+    let (added, _) = up(&long, [0.0, 25.0, 1000.0], [0.0, 1.0, 0.0], &rect, 0.3);
+    assert!(added > 12.0 && added < 24.0 * 26.0 / 25.0, "{added}");
+}
+
+/// Whether each of `before`'s surfaces and points is in `after` as it was, and, unless the picture
+/// is `flush` with a side and so shares its edges, each of its edges too.
+fn untouched(before: &Brep, after: &Brep, flush: bool) -> bool {
+    let faces = |b: &Brep, f: &Surface| b.faces.iter().filter(|g| g.surface == *f).count();
+    let points = |b: &Brep, p: P3| b.vertices.iter().filter(|v| v.point == p).count();
+    (before.faces.iter()).all(|f| faces(before, &f.surface) == faces(after, &f.surface))
+        && (before.vertices.iter()).all(|v| points(after, v.point) == 1)
+        && (flush
+            || (before.edges.iter()).all(|e| {
+                (after.edges.iter()).any(|g| g.curve == e.curve && g.interval == e.interval)
+            }))
+}
+
+/// Pictures of 6 by 4 and 30 by 20 on plates from 100 x 100 to 2000 x 1000: in the middle, a
+/// millimetre from an edge and from a corner, and flush with them. Each adds its closed form and one
+/// face, and leaves the rest of the plate as it was.
+#[test]
+fn a_relief_anywhere_on_plates_of_any_size_leaves_the_rest() {
+    for [l, w] in [
+        [100.0, 100.0],
+        [500.0, 300.0],
+        [1000.0, 1000.0],
+        [2000.0, 1000.0],
+    ] {
+        let b = make_box([0.0; 3], [l, w, 10.0]).unwrap();
+        let before = b.to_record().unwrap().0;
+        let top = face_at(&b, [l / 3.0, w / 3.0, 10.0], [0.0, 0.0, 1.0]);
+        for size in [[6.0, 4.0], [30.0, 20.0]] {
+            let [x, y] = size.map(|s| s / 2.0);
+            for (at, flush) in [
+                ([l / 2.0, w / 2.0], false),
+                ([l / 2.0, y + 1.0], false),
+                ([l - x - 1.0, w - y - 1.0], false),
+                ([l / 2.0, y], true),
+                ([l - x, w - y], true),
+            ] {
+                let rect = Rect {
+                    centre: [at[0], at[1], 10.0],
+                    x: [1.0, 0.0, 0.0],
+                    size,
+                };
+                let what = format!("{size:?} at {at:?} on {l} x {w}");
+                let made = raised(&b, top, &rect, &fine(size[0] / 20.0, 1e-3), &|_| 1.0);
+                let (body, _, after, how) = made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(after.faces.len(), before.faces.len() + 1, "{what}");
+                assert!(untouched(&before, &after, flush), "{what}");
+                let added = size[0] * size[1] * share(how.spans[0]) * share(how.spans[1]);
+                let got = volume(&body) - l * w * 10.0;
+                assert!((got - added).abs() < 1e-3, "{what}: {got}, not {added}");
+            }
+        }
+    }
+}
+
+/// The same round cylinders from 40 to 2000 long: in the middle and a millimetre from an end.
+#[test]
+fn a_relief_anywhere_on_long_cylinders_leaves_the_rest() {
+    for (r, l) in [(25.0, 40.0), (25.0, 500.0), (25.0, 2000.0), (200.0, 1000.0)] {
+        let b = make_cylinder([0.0; 3], r, l).unwrap();
+        let before = b.to_record().unwrap().0;
+        let side = face_at(&b, [0.0, r, l / 3.0], [0.0, 1.0, 0.0]);
+        for size in [[6.0, 4.0], [30.0, 20.0]] {
+            for z in [l / 2.0, l - size[1] / 2.0 - 1.0] {
+                let rect = Rect {
+                    centre: [0.0, r, z],
+                    x: [-1.0, 0.0, 0.0],
+                    size,
+                };
+                let what = format!("{size:?} at {z} on r {r} x {l}");
+                let made = raised(&b, side, &rect, &fine(size[0] / 20.0, 1e-3), &|_| 1.0);
+                let (body, _, after, how) = made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(after.faces.len(), before.faces.len() + 1, "{what}");
+                assert!(untouched(&before, &after, false), "{what}");
+                // the spans are as long as wide, so more of them run the longer way: round
+                let [m, n] = sorted(how.spans);
+                let added = round_volume(r, 1.0, size, [n, m]);
+                let got = volume(&body) - PI * r * r * l;
+                assert!((got - added).abs() < 0.01, "{what}: {got}, not {added}");
+            }
+        }
     }
 }

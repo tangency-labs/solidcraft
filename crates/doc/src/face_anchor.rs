@@ -1079,6 +1079,13 @@ pub fn face_centroid(body: &ModelBody, indices: &[usize]) -> Option<Vec3> {
     (area > 0.0).then(|| moment * (1.0 / area)).filter(|c| c.is_finite())
 }
 
+/// The middle of face `index` of `body`: its area centroid ([`face_centroid`]), where that lies on
+/// the face. `None` where it does not (a ring, a whole cylinder), and for a mesh body.
+pub fn face_middle(body: &ModelBody, index: usize) -> Option<Vec3> {
+    let middle = face_centroid(body, &[index])?;
+    (body.body.face_at_point(middle).ok().flatten() == Some(index)).then_some(middle)
+}
+
 fn map_plane(matrix: &crate::Mat, plane: &Plane) -> Result<Plane> {
     crate::map_plane(matrix, plane).ok_or_else(|| DocError::Invalid("attached plane transform is degenerate".into()))
 }

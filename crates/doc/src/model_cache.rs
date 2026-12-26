@@ -2410,6 +2410,7 @@ impl Model {
                 unchecked: None,
                 unretried: false,
             };
+            prev = super::fingerprint_after(prev, &result.error);
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies
@@ -2788,6 +2789,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
         | FeatureKind::EditFace { .. }
+        | FeatureKind::ImageRelief { mode: crate::ReliefMode::Spline, .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceExtend { .. } => Some(Family::Offset),
         // A Frame Trim that copes with a gap above 0 to a body or a face's surface moves it by
