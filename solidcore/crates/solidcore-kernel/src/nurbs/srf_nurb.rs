@@ -2392,7 +2392,9 @@ impl Surface {
     /// apart, by the coordinates they come from: a cone a few metres across, moved so that its
     /// apex comes to the origin, had a ring of points a few 1e-12 apart there, over the 1e-12
     /// the pole and continuity tests allow at the origin. The point is moved once, and each
-    /// control point of the side is its image times its weight.
+    /// control point of the side is its image times its weight. A side counts as one point where
+    /// its control points agree to 4 units in the last place of their coordinates, of the order of
+    /// the rounding with which each is moved by itself.
     ///
     /// Errors with `InvalidInput` (changing nothing) when `rma`'s storage is smaller
     /// than 4x4.

@@ -110,9 +110,11 @@ fn a_leaning_cone_saved_by_0_73_0_is_cut_below_its_apex() {
     run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let k = 0.64_f64 - 25.0 / 169.0;
-    let tip = PI * 1300.0_f64.powi(3) * (100.0 / 2197.0) / (k * k.sqrt());
+    let tip = PI * (1300.0 * 1300.0 * 1300.0) * (100.0 / 2197.0) / (k * k.sqrt());
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
-    assert_eq!(m["bodies"][0]["kernel"]["faces"].as_u64(), Some(2), "{m}");
+    let kernel = |what: &str| m["bodies"][0]["kernel"][what].as_u64();
+    assert_eq!(["faces", "edges", "vertices", "shells"].map(kernel), [Some(2), Some(3), Some(3), Some(1)], "{m}");
+    assert_eq!(m["bodies"][0]["face_types"], json!({"cone": 1, "plane": 1}), "{m}");
     assert!(rel(volume(&mut s), tip) < 1e-9, "{} vs {tip}", volume(&mut s));
 }
