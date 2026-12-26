@@ -23,7 +23,8 @@
     "ui.drawing_edge_indication.horizontal": "Horizontal on the sheet",
     "ui.drawing_edge_indication.vertical": "Vertical on the sheet",
     "ui.drawing_edge_indication.all_round": "All around the outline",
-    "ui.drawing_edge_indication.out_of_range": "Enter a limit above 0 and at most 1000 mm. A lower limit may be negative.",
+    "ui.drawing_edge_indication.out_of_range": "Enter a limit above 0 and at most 1000 mm.",
+    "ui.drawing_edge_indication.two_out_of_range": "Enter limits other than 0 and at most 1000 mm in size. Both may be negative.",
     "ui.drawing_edge_indication.out_of_order": "The upper limit must be greater than the lower limit.",
     "ui.drawing_edge_indication.rounds_to_zero": "The limit rounds to zero in the drawing's units.",
     "ui.drawing_edge_indication.round_to_same": "Both limits round to the same number in the drawing's units."
@@ -52,7 +53,8 @@
     "ui.drawing_edge_indication.horizontal": "أفقي على الورقة",
     "ui.drawing_edge_indication.vertical": "رأسي على الورقة",
     "ui.drawing_edge_indication.all_round": "على كامل المحيط",
-    "ui.drawing_edge_indication.out_of_range": "أدخل حدًا أكبر من 0 ولا يزيد على 1000 مم. يمكن أن يكون الحد الأدنى سالبًا.",
+    "ui.drawing_edge_indication.out_of_range": "أدخل حدًا أكبر من 0 ولا يزيد على 1000 مم.",
+    "ui.drawing_edge_indication.two_out_of_range": "أدخل حدّين لا يساوي أيٌّ منهما 0 ولا تتجاوز قيمته المطلقة 1000 مم. يمكن أن يكون كلاهما سالبًا.",
     "ui.drawing_edge_indication.out_of_order": "يجب أن يكون الحد الأعلى أكبر من الحد الأدنى.",
     "ui.drawing_edge_indication.rounds_to_zero": "يُقرَّب الحد إلى الصفر بوحدات الرسم.",
     "ui.drawing_edge_indication.round_to_same": "يُقرَّب الحدان إلى العدد نفسه بوحدات الرسم."
@@ -81,7 +83,8 @@
     "ui.drawing_edge_indication.horizontal": "Waagerecht auf dem Blatt",
     "ui.drawing_edge_indication.vertical": "Senkrecht auf dem Blatt",
     "ui.drawing_edge_indication.all_round": "Ringsum",
-    "ui.drawing_edge_indication.out_of_range": "Geben Sie einen Grenzwert über 0 und höchstens 1000 mm ein. Ein unterer Grenzwert darf negativ sein.",
+    "ui.drawing_edge_indication.out_of_range": "Geben Sie einen Grenzwert über 0 und höchstens 1000 mm ein.",
+    "ui.drawing_edge_indication.two_out_of_range": "Geben Sie Grenzwerte ungleich 0 mit einem Betrag von höchstens 1000 mm ein. Beide dürfen negativ sein.",
     "ui.drawing_edge_indication.out_of_order": "Der obere Grenzwert muss größer als der untere sein.",
     "ui.drawing_edge_indication.rounds_to_zero": "Der Grenzwert wird in den Einheiten der Zeichnung auf null gerundet.",
     "ui.drawing_edge_indication.round_to_same": "Beide Grenzwerte werden in den Einheiten der Zeichnung auf dieselbe Zahl gerundet."
@@ -110,7 +113,8 @@
     "ui.drawing_edge_indication.horizontal": "אופקי על הגיליון",
     "ui.drawing_edge_indication.vertical": "אנכי על הגיליון",
     "ui.drawing_edge_indication.all_round": "לאורך כל המתאר",
-    "ui.drawing_edge_indication.out_of_range": "הזינו גבול גדול מ-0 ולכל היותר 1000 מ״מ. גבול תחתון יכול להיות שלילי.",
+    "ui.drawing_edge_indication.out_of_range": "הזינו גבול גדול מ-0 ולכל היותר 1000 מ״מ.",
+    "ui.drawing_edge_indication.two_out_of_range": "הזינו גבולות שונים מ-0 שערכם המוחלט לכל היותר 1000 מ״מ. שניהם יכולים להיות שליליים.",
     "ui.drawing_edge_indication.out_of_order": "הגבול העליון חייב להיות גדול מהגבול התחתון.",
     "ui.drawing_edge_indication.rounds_to_zero": "הגבול מתעגל לאפס ביחידות השרטוט.",
     "ui.drawing_edge_indication.round_to_same": "שני הגבולות מתעגלים לאותו מספר ביחידות השרטוט."
@@ -139,7 +143,8 @@
     "ui.drawing_edge_indication.horizontal": "シート上で水平",
     "ui.drawing_edge_indication.vertical": "シート上で垂直",
     "ui.drawing_edge_indication.all_round": "全周",
-    "ui.drawing_edge_indication.out_of_range": "0 より大きく 1000 mm 以下の限界値を入力してください。下限は負の値にできます。",
+    "ui.drawing_edge_indication.out_of_range": "0 より大きく 1000 mm 以下の限界値を入力してください。",
+    "ui.drawing_edge_indication.two_out_of_range": "0 以外で絶対値が 1000 mm 以下の限界値を入力してください。どちらも負の値にできます。",
     "ui.drawing_edge_indication.out_of_order": "上限は下限より大きくしてください。",
     "ui.drawing_edge_indication.rounds_to_zero": "限界値は図面の単位ではゼロに丸められます。",
     "ui.drawing_edge_indication.round_to_same": "両方の限界値は図面の単位では同じ数値に丸められます。"
@@ -168,7 +173,8 @@
     "ui.drawing_edge_indication.horizontal": "시트에서 수평",
     "ui.drawing_edge_indication.vertical": "시트에서 수직",
     "ui.drawing_edge_indication.all_round": "전체 둘레",
-    "ui.drawing_edge_indication.out_of_range": "0보다 크고 1000 mm 이하인 한계값을 입력하세요. 하한은 음수일 수 있습니다.",
+    "ui.drawing_edge_indication.out_of_range": "0보다 크고 1000 mm 이하인 한계값을 입력하세요.",
+    "ui.drawing_edge_indication.two_out_of_range": "0이 아니고 절댓값이 1000 mm 이하인 한계값을 입력하세요. 둘 다 음수일 수 있습니다.",
     "ui.drawing_edge_indication.out_of_order": "상한은 하한보다 커야 합니다.",
     "ui.drawing_edge_indication.rounds_to_zero": "한계값이 도면 단위에서 0으로 반올림됩니다.",
     "ui.drawing_edge_indication.round_to_same": "두 한계값이 도면 단위에서 같은 숫자로 반올림됩니다."
@@ -197,7 +203,8 @@
     "ui.drawing_edge_indication.horizontal": "Ngang trên trang",
     "ui.drawing_edge_indication.vertical": "Dọc trên trang",
     "ui.drawing_edge_indication.all_round": "Quanh toàn bộ đường bao",
-    "ui.drawing_edge_indication.out_of_range": "Nhập giới hạn lớn hơn 0 và tối đa 1000 mm. Giới hạn dưới có thể âm.",
+    "ui.drawing_edge_indication.out_of_range": "Nhập giới hạn lớn hơn 0 và tối đa 1000 mm.",
+    "ui.drawing_edge_indication.two_out_of_range": "Nhập các giới hạn khác 0 có giá trị tuyệt đối tối đa 1000 mm. Cả hai đều có thể âm.",
     "ui.drawing_edge_indication.out_of_order": "Giới hạn trên phải lớn hơn giới hạn dưới.",
     "ui.drawing_edge_indication.rounds_to_zero": "Giới hạn được làm tròn thành 0 theo đơn vị của bản vẽ.",
     "ui.drawing_edge_indication.round_to_same": "Hai giới hạn được làm tròn thành cùng một số theo đơn vị của bản vẽ."
@@ -226,7 +233,8 @@
     "ui.drawing_edge_indication.horizontal": "在图纸上水平",
     "ui.drawing_edge_indication.vertical": "在图纸上垂直",
     "ui.drawing_edge_indication.all_round": "整个轮廓一周",
-    "ui.drawing_edge_indication.out_of_range": "请输入大于 0 且不超过 1000 mm 的极限值。下限可以为负。",
+    "ui.drawing_edge_indication.out_of_range": "请输入大于 0 且不超过 1000 mm 的极限值。",
+    "ui.drawing_edge_indication.two_out_of_range": "请输入不为 0 且绝对值不超过 1000 mm 的极限值。两者都可以为负。",
     "ui.drawing_edge_indication.out_of_order": "上限必须大于下限。",
     "ui.drawing_edge_indication.rounds_to_zero": "该极限值按图纸单位舍入为零。",
     "ui.drawing_edge_indication.round_to_same": "两个极限值按图纸单位舍入为相同的数。"

@@ -123,6 +123,9 @@ fn add_edit_inspect_remove_dry_run_and_undo() {
     assert_eq!(run(&mut s, INSPECT, json!({"edge_indication": id}))["record"], reply["record"]);
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["edge_indications"], json!([reply["record"]]));
 
+    let reads: Vec<&str> = COMMANDS.iter().filter(|command| command.effect == craft_plugin::Effect::Read).map(|command| command.id).collect();
+    assert_eq!(reads, [INSPECT], "it is the one that only reads");
+
     let saved = json_of(&s);
     let set = json!({"at": [15, 30], "along": 0.25, "indication": {"limits": {"two": {"upper_mm": -0.1, "lower_mm": -0.5}}, "direction": "vertical", "all_round": true}});
     let dry = run(&mut s, EDIT, json!({"edge_indication": id, "set": set, "dry_run": true}));
@@ -225,7 +228,7 @@ fn a_lost_edge_keeps_the_symbol_and_is_reported() {
 /// Limits are saved in millimetres and written as the drawing writes a length, with a real minus.
 #[test]
 fn limits_are_written_in_the_drawings_units_and_number_format() {
-    let (mut s, view, top, _) = fixture();
+    let (mut s, view, top, hole) = fixture();
     let id = added(&mut s, &view, top, two(0.3, -0.05));
     run(&mut s, "drawing.set", json!({"profile": "iso_decimal_point"}));
     let first = settled(&mut s);
@@ -246,6 +249,14 @@ fn limits_are_written_in_the_drawings_units_and_number_format() {
     assert_eq!((&inspected["status"], inspected["attention"].as_array().unwrap().len()), (&json!("ok"), 1));
     let check = run(&mut s, "drawing.check", json!({}));
     assert!(check["findings"].as_array().unwrap().iter().any(|f| f["object"]["id"] == id && f["kind"] == "failed"), "{check}");
+
+    // It would be as unwritable at another edge, so that waits for a limit too; moving it doesn't.
+    let before = json_of(&s);
+    refused(&mut s, EDIT, json!({"edge_indication": id, "set": {"edge": edge(hole)}}));
+    assert_eq!(json_of(&s), before);
+    run(&mut s, EDIT, json!({"edge_indication": id, "set": {"at": [20, 30], "along": 0.25}}));
+    run(&mut s, EDIT, json!({"edge_indication": id, "set": {"edge": edge(hole), "indication": one("either", 0.3)}}));
+    assert!(run(&mut s, INSPECT, json!({"edge_indication": id})).get("attention").is_none());
 }
 
 /// The symbol follows its view and its part, and grows with the drawing's text height.
@@ -368,4 +379,65 @@ fn a_view_of_another_design_draws_none_and_says_so() {
     }
     let why = refused(&mut s, ADD, json!({"view": view, "edge": edge(top), "at": [10, 25], "indication": one("plus", 0.3)}));
     assert!(why.contains("another design"), "{why}");
+}
+
+/// The kinds of `drawing.check`'s findings on edge indication `id`.
+fn findings(s: &mut Session, id: &str) -> Vec<String> {
+    let check = run(s, "drawing.check", json!({}));
+    let on_it = check["findings"].as_array().unwrap().iter().filter(|f| f["object"] == json!({"kind": "edge_indication", "id": id}));
+    on_it.map(|f| f["kind"].as_str().unwrap().to_owned()).collect()
+}
+
+/// An edge is read on the open design as it is now, so a view that shows another configuration would
+/// get a leader to where its edge is not: it keeps the record, draws nothing and says so once, and
+/// takes no new one. Back on the active configuration the symbol is as it was.
+#[test]
+fn a_view_of_another_configuration_draws_none_and_says_so_once() {
+    let (mut s, _, [front, _], _) = crate::drawing_scene::tests::configured_front_and_top();
+    let view = ids::encode(front);
+    let asked = json!({"view": view, "edge": [50, 0, 20], "at": [10, 25], "indication": one("plus", 0.3)});
+    let id = run(&mut s, ADD, asked.clone())["edge_indication"].as_str().unwrap().to_owned();
+    let raw = ids::decode(&id).unwrap();
+    let whole = items(&settled(&mut s), &id);
+    assert_eq!(findings(&mut s, &id), Vec::<String>::new());
+
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Long"}}));
+    let drawing = s.drawing("test").unwrap().clone();
+    let once = crate::drawing_scene::build(&s, &drawing, drawing.sheets[0].id).unwrap();
+    let shown = settled(&mut s);
+    for (scene, failures) in [(&once.scene, &once.annotation_failures), (shown.scene.as_ref(), &shown.annotation_failures)] {
+        assert!(!scene.groups.iter().any(|g| g.object == raw));
+        assert!(failures.iter().any(|f| f.object == raw && f.reason.contains("configuration")), "{failures:?}");
+    }
+    assert_eq!(findings(&mut s, &id), ["failed"]);
+    let inspected = run(&mut s, INSPECT, json!({"edge_indication": id}));
+    assert!(inspected["attention"][0].as_str().unwrap().contains("configuration"), "{inspected}");
+    assert!(refused(&mut s, ADD, asked).contains("configuration"));
+    assert!(refused(&mut s, EDIT, json!({"edge_indication": id, "set": {"edge": [50, 0, 0]}})).contains("configuration"));
+
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "active"}}));
+    assert_eq!(items(&settled(&mut s), &id), whole);
+}
+
+/// A deferred drawing shows an edge indication as it last was, leader and all: a change to the model
+/// leaves it out of date and nothing else until Update.
+#[test]
+fn a_held_views_edge_indication_is_out_of_date_not_suppressed() {
+    let (mut s, view, top, hole) = fixture();
+    let both = [added(&mut s, &view, hole, one("minus", 0.2)), added(&mut s, &view, top, one("plus", 0.3))];
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    let shown = settled(&mut s);
+    let whole = both.each_ref().map(|id| items(&shown, id));
+    assert_eq!(both.each_ref().map(|id| findings(&mut s, id)), [vec![], Vec::<String>::new()]);
+
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": true}));
+    for id in &both {
+        assert_eq!(findings(&mut s, id), ["out_of_date"]);
+    }
+    let shown = settled(&mut s);
+    assert_eq!(both.each_ref().map(|id| items(&shown, id)), whole, "the sheet shows them as they were");
+
+    run(&mut s, "drawing.update", json!({}));
+    assert_eq!(both.each_ref().map(|id| findings(&mut s, id)), [vec!["suppressed".to_owned()], vec![]]);
 }

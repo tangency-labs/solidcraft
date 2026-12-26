@@ -25,18 +25,21 @@ Limits are saved in millimetres, above 0 and at most 1000 mm. The sheet writes t
 drawing's units and number format, with up to four decimals and a real minus sign (U+2212). A limit
 that rounds to zero there, or two that round to the same number, are refused when they are entered.
 If a later change of units causes it, `drawing.check` reports the indication and the sheet leaves it
-out.
+out. It can still be moved, but takes another edge only together with limits the sheet can write.
 
 ## Commands
 
 `drawing.edge_indication.add`, `.edit`, `.inspect` and `.remove`. Moving, deleting, and copying a
-view to another sheet work as for the other annotations. In the app: Annotate, Symbols, Edge
-Indication.
+view to another sheet work as for the other annotations. In the app: Edge Indication, in the menu of
+the Symbols group on the Annotate tab.
 
 The symbol moves with its view, and its leader follows the edge when the part changes. When the edge
 is lost, ambiguous or suppressed, the symbol stays without its leader, and `inspect`,
 `drawing.check` and the card report it until the edge is back or another is picked. Turning the view
 by a quarter swaps horizontal and vertical; other angles leave the direction as it was.
+
+A deferred drawing shows the symbol and its leader as they last were. Until `drawing.update`,
+`drawing.check` lists it as out of date with its view and says nothing of its edge.
 
 ## The symbol
 
@@ -64,7 +67,10 @@ These are our own choices:
 - A sign without a size, and collective indications beside the title block.
 - An indication for only part of an edge's length.
 - The outline of a curved face: only edges of the model can be pointed at.
-- Views of another design and flat pattern views.
+- Views that show another state of the model than the open design has now: of another design, a
+  configuration or a position of their own, exploded views and flat pattern views. The edge is read on
+  the open design, so the leader would end in the wrong place. A new indication there is refused; one
+  whose view is changed to such a view keeps its record, is left out of the sheet and is reported.
 - Whether the edge is an outside or an inside one is not checked, so a direction can be given where
   the standard gives it no meaning.
 - Whether an all-round indication is on a section is not checked. The 2000 edition does not allow

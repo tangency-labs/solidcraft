@@ -1419,8 +1419,8 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
     extract_waiting(s, sheet, true)?;
     settle(s, d);
     let shown = extract_waiting(s, sheet, true)?;
-    // A held view's dimensions, notes and balloons are out of date with it: listed after the views,
-    // never read again here against its old lines. `stale_dimensions`, `stale_notes` and
+    // A held view's dimensions, notes, balloons and edge indications are out of date with it: listed
+    // after the views, never read again here against its old lines. `stale_dimensions`, `stale_notes` and
     // `stale_balloons` hold those of the views up to date, each list one kind, as do the sheet's
     // `stale_sketches` and `stale_fills`.
     let of = |listed: Vec<u64>, kind: ObjectKind| listed.into_iter().map(move |id| (id, kind));
@@ -2639,13 +2639,15 @@ fn keeps_off_views(record: &Dimension) -> bool {
     matches!(record.kind, DimensionKind::Ordinate { .. })
 }
 
-/// The dimensions, notes and balloons of `d` a sheet shows as they last were, by id with their kind:
-/// those of each view out of date (`stale_views`), as their view is, then `up_to_date`, those of the
-/// views up to date that were read from another record, model, drawing of their view, lettering or
-/// revision ([`Cache::stale_dimensions`]).
+/// The dimensions, notes, balloons and edge indications of `d` a sheet shows as they last were, by id
+/// with their kind: those of each view out of date (`stale_views`), as their view is, then
+/// `up_to_date`, those of the views up to date that were read from another record, model, drawing of
+/// their view, lettering or revision ([`Cache::stale_dimensions`]); an edge indication there is read
+/// again with every assembly.
 fn out_of_date_annotations(d: &Drawing, stale_views: &[u64], up_to_date: impl IntoIterator<Item = (u64, ObjectKind)>) -> Vec<(u64, ObjectKind)> {
     let held = dimensions_on(d, stale_views.iter().copied()).into_iter().map(|record| (record.id(), record.kind()));
-    held.chain(up_to_date).collect()
+    let edges = d.edge_indications.iter().filter(|edge| stale_views.contains(&edge.view));
+    held.chain(edges.map(|edge| (edge.id, ObjectKind::EdgeIndication))).chain(up_to_date).collect()
 }
 
 /// `notes`, each on its view (`frame`, as [`draw_dimensions`] gives it), read once, as dimensions are
@@ -4901,7 +4903,8 @@ pub struct ViewStanding {
 pub struct Standing {
     /// Each view, in id order.
     pub views: Vec<ViewStanding>,
-    /// The dimensions, notes and balloons its sheets show as they last were ([`out_of_date_annotations`]).
+    /// The dimensions, notes, balloons and edge indications its sheets show as they last were
+    /// ([`out_of_date_annotations`]).
     pub annotations: Vec<u64>,
 }
 

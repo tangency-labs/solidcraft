@@ -12,7 +12,7 @@
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::drawing::edge_indication::EdgeIndication;
 use solidcraft_engine::doc::ids;
-use solidcraft_engine::drawing_scene::edge_indication::preview_scene;
+use solidcraft_engine::drawing_scene::edge_indication::{preview_scene, unsupported_view};
 use solidcraft_engine::geom::edge_indication::{self as geom, Direction, Indication, Limits, Sign};
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
@@ -80,7 +80,11 @@ impl Fields {
         };
         let direction = self.direction.checked_sub(1).and_then(|at| DIRECTIONS.get(at)).copied();
         let indication = Indication { limits, direction, all_round: self.all_round };
-        indication.validate().map_err(|why| reason(why.0))?;
+        indication.validate().map_err(|why| match (why.0, limits) {
+            // Two limits carry their own signs; one takes its sign from Allowance.
+            (geom::OUT_OF_RANGE, Limits::Two { .. }) => tr!("ui.drawing_edge_indication.two_out_of_range").to_owned(),
+            (why, _) => reason(why),
+        })?;
         Ok(indication)
     }
 }
@@ -103,6 +107,15 @@ struct Pick {
     revision: u64,
     view: u64,
     picked: edge_pick::Picked,
+}
+
+impl Pick {
+    /// Whether `other` is the same edge as it stands: of the same view, at the same revision.
+    fn is(&self, other: &Pick) -> bool {
+        let named = |pick: &Pick| (pick.sheet, pick.revision, pick.view);
+        let (one, two) = (&self.picked, &other.picked);
+        named(self) == named(other) && (&one.body, &one.of, &one.path) == (&two.body, &two.of, &two.path)
+    }
 }
 
 #[derive(Default)]
@@ -129,9 +142,10 @@ impl Draft {
     }
 }
 
-/// The preview last drawn, for the fields and place it was drawn for: drawn again once either
-/// differs, or while a text waits for a font (no marks).
+/// The preview last drawn, for the edge, the fields and the place it was drawn for: drawn again once
+/// one of them differs, or while a text waits for a font (no marks).
 struct Shown {
+    edge: Pick,
     fields: Fields,
     at: Vec2,
     marks: Option<Marks>,
@@ -267,10 +281,13 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     let edge = draft.edge.clone();
     if clicked && draft.picking() {
         match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, picked))) if wanted(view, &picked) => {
-                draft.edge = Some(Pick { sheet, revision, view, picked });
-                draft.repick = false;
-            }
+            Ok(Some((view, picked))) if wanted(view, &picked) => match unsupported(app, view) {
+                Some(why) => app.set_status(crate::i18n::tr_diagnostic(&why), true),
+                None => {
+                    draft.edge = Some(Pick { sheet, revision, view, picked });
+                    draft.repick = false;
+                }
+            },
             Ok(Some((view, _))) if home.is_some_and(|home| home != view) => {
                 app.set_status(tr!("ui.drawing_edge_indication.other_view").to_owned(), true);
             }
@@ -278,7 +295,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             Err(error) => app.set_status(error, true),
         }
     }
-    let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.picking()).filter(|(view, picked)| wanted(*view, picked));
+    let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.picking())
+        .filter(|(view, picked)| wanted(*view, picked) && unsupported(app, *view).is_none());
     if let Some((_, picked)) = &hovered {
         edge_pick::paint_pick(painter, at, picked.shape, &picked.stroke);
     }
@@ -296,12 +314,25 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     app.drawing_workspace.edge_indication = Some(draft);
 }
 
+/// Why `view` takes no edge indications, if it takes none: said as one of its edges is clicked, not
+/// once the symbol is placed.
+fn unsupported(app: &SolveApp, view: u64) -> Option<String> {
+    unsupported_view(app.session.drawing("drawing.inspect").ok()?, view)
+}
+
+/// The preview shown under the pointer, for tests.
+#[cfg(test)]
+pub(crate) fn previewed(app: &SolveApp) -> Option<&Marks> {
+    app.drawing_workspace.edge_indication.as_ref()?.shown.as_ref()?.marks.as_ref()
+}
+
 /// Shows the symbol with its corner at `point`, drawn as the sheet will draw it, its leader too:
 /// once for each place the pointer rests, since the leader and the side it leaves on follow it.
 fn preview(app: &SolveApp, painter: &egui::Painter, at: OnScreen, draft: &mut Draft, edge: &Pick, point: Vec2) {
     use solidcraft_engine::geom::Vec2Geom as _;
     let same = |shown: &Shown| {
-        shown.fields == draft.fields && shown.marks.is_some() && shown.at.dist(point) * edge_pick::at_scale(at) <= edge_pick::RELAYOUT_PX
+        let still = shown.at.dist(point) * edge_pick::at_scale(at) <= edge_pick::RELAYOUT_PX;
+        still && shown.marks.is_some() && shown.fields == draft.fields && shown.edge.is(edge)
     };
     let (fields, revision) = (draft.fields.clone(), app.session.revision);
     if draft.refused.as_ref().is_some_and(|(refused, at, _)| *refused == fields && *at == revision) {
@@ -318,7 +349,8 @@ fn preview(app: &SolveApp, painter: &egui::Painter, at: OnScreen, draft: &mut Dr
                 if scene.is_none() {
                     painter.ctx().request_repaint();
                 }
-                draft.shown = Some(Shown { fields, at: point, marks: scene.map(|scene| Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM)) });
+                let marks = scene.map(|scene| Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM));
+                draft.shown = Some(Shown { edge: edge.clone(), fields, at: point, marks });
             }
             // The card says why; it was drawn before the sheet.
             Err(why) => {

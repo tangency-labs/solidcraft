@@ -1939,6 +1939,16 @@ mod tests {
         assert!(ids.iter().skip(count).any(|id| *id == "assembly.constraint.create"), "{ids:?}");
     }
 
+    /// The same for Edge Indication in the drawing's Symbols (#37705).
+    #[test]
+    fn edge_indication_joins_the_symbols_menu_without_changing_its_buttons() {
+        let specs = solidcraft_engine_app::command_specs();
+        let (commands, count) = layout("DRAWING ANNOTATE", "SYMBOLS", &specs).unwrap();
+        let ids: Vec<&str> = commands.iter().map(|c| c.id).collect();
+        let buttons = ["drawing.centre_mark", "drawing.centre_line", "drawing.surface_texture", "drawing.weld"];
+        assert_eq!((ids.get(..count), ids.get(count..)), (Some(&buttons[..]), Some(&["drawing.edge_indication"][..])));
+    }
+
     #[test]
     fn promoted_long_labels_have_compact_ribbon_names() {
         let specs = solidcraft_engine_app::command_specs();

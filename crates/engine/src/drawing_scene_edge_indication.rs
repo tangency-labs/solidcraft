@@ -3,7 +3,8 @@
 //! The symbol is [`Indication::draw`]'s in the drawing's lettering and number format; its leader and
 //! filled arrowhead are the paper leader's ([`Leader`]), in the symbol's line width, to the edge as a
 //! GD&T frame's goes to it ([`super::gdt::leader_end`]). A lost edge loses only the leader. A symbol
-//! the drawing can't write (a limit its number format rounds away) has no group and says why.
+//! the drawing can't write (a limit its number format rounds away) has no group and says why, and
+//! neither has one on a view that shows another state of the model ([`unsupported_view`]).
 
 use std::collections::BTreeMap;
 
@@ -27,6 +28,13 @@ const ARROW_MM: f64 = 3.0;
 const ARROW_ANGLE: f64 = 20.0 * std::f64::consts::PI / 180.0;
 /// The most decimals a limit is written with, as a GD&T frame's tolerance: no trailing zeros.
 const DECIMALS: u8 = 4;
+
+/// Why `view` of `drawing` takes no edge indications, if it takes none. Their edges are read on the
+/// open design as it is now, so on a view of another design, configuration or position, or on an
+/// exploded one, the leader would end where the edge is not. The rule is the centre annotations'.
+pub fn unsupported_view(drawing: &Drawing, view: u64) -> Option<String> {
+    crate::drawing_view::unsupported_centre_view(drawing, view).map(|view| format!("edge indications on {view} are not supported yet"))
+}
 
 /// Every edge indication in the views of `frames`, in the drawing's order.
 pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, wait: bool) -> Vec<Mark> {
@@ -93,8 +101,8 @@ pub fn preview_scene(s: &Session, record: &EdgeIndication) -> std::result::Resul
 fn draw(s: &Session, drawing: &Drawing, record: &EdgeIndication, &(frame, centre): &(ViewFrame, Vec2), wait: bool) -> Mark {
     let (object, kind) = (record.id, ObjectKind::EdgeIndication);
     let mark = |group, why, fonts, pending| Mark { object, view: record.view, kind, group, why, fonts, pending, rim: None };
-    if crate::drawing_view::centre_on_another_design(drawing, record.view) {
-        return mark(None, Some("edge indications on a view of another design are not supported yet".to_owned()), Vec::new(), false);
+    if let Some(why) = unsupported_view(drawing, record.view) {
+        return mark(None, Some(why), Vec::new(), false);
     }
     let corner = Vec2::new(record.at[0], record.at[1]);
     let found = matches!(s.doc.resolve_edge_indication(&s.model, record).0, Status::Ok | Status::Overridden);

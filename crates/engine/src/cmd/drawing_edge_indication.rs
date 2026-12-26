@@ -18,7 +18,7 @@ use solidcraft_geom::edge_indication::Indication;
 use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use super::drawing_view::check_drawn;
-use crate::drawing_scene::edge_indication::draw_symbol;
+use crate::drawing_scene::edge_indication::{draw_symbol, unsupported_view};
 use crate::params::bad;
 use crate::schema::drawing_dimension::EdgeParam;
 use crate::schema::drawing_edge_indication::{
@@ -42,9 +42,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: pick, an edge the view draws; along?: where on it the leader ends, 0 to 1 of its length (default: the point of a straight edge nearest the symbol, a curved one's middle); at: [x, y] the corner of the symbol's two legs, paper mm from the view's centre; indication: {limits: {one: {sign: plus|minus|either, size_mm}} or {two: {upper_mm, lower_mm}}, direction?: horizontal|vertical, all_round?}; dry_run? → {edge_indication, view, record, text?, status, attention, dry_run}. An ISO 13715 indication for an edge of undefined shape: plus allows a burr or a passing up to the size, minus asks for an undercut of up to it, either allows both; two limits carry their own signs. direction is the way the burr or the undercut goes on paper; all_round holds for every edge around the outline shown. It belongs to this sheet and changes nothing in the model. Limits are kept in mm and written in the drawing's units and number format, up to four decimals. One undo step."),
     CommandSpec::new(EDIT, "Edit Edge Indication", crate::checked!("drawing.edge_indication.edit", edit))
         .icon("edit").in_drawing().doc_only().contract(&EDIT_CONTRACT).output(output_schema_for::<EdgeIndicationChange>)
-        .params("edge_indication: id; set: {edge?, along?, at?, indication?} as drawing.edge_indication.add takes them; dry_run? → {id, changed: [fields], dry_run}. indication is replaced as a whole; another edge starts without along unless it is given. at and indication change even while the edge is lost; edge needs one the view draws now. One undo step if changed."),
+        .params("edge_indication: id; set: {edge?, along?, at?, indication?} as drawing.edge_indication.add takes them; dry_run? → {id, changed: [fields], dry_run}. indication is replaced as a whole; another edge starts without along unless it is given. at and indication change even while the edge is lost; edge needs one the view draws now, and a symbol the drawing can write. One undo step if changed."),
     CommandSpec::new(INSPECT, "Inspect Edge Indication", crate::checked!("drawing.edge_indication.inspect", inspect))
-        .icon("inspect").in_drawing().noundo().doc_only().contract(&CONTRACT).output(output_schema_for::<EdgeIndicationResult>)
+        .icon("inspect").in_drawing().noundo().read_only().doc_only().contract(&CONTRACT).output(output_schema_for::<EdgeIndicationResult>)
         .params("edge_indication: id → {edge_indication, view, record, text?: what it asks for in words, status: ok|lost|ambiguous|suppressed|failed (its edge's), attention, dry_run}. Read-only."),
     CommandSpec::new(REMOVE, "Remove Edge Indication", crate::checked!("drawing.edge_indication.remove", remove))
         .icon("delete").in_drawing().doc_only().contract(&CONTRACT).output(output_schema_for::<EdgeIndicationChange>)
@@ -59,11 +59,11 @@ fn none_called(id: u64, cmd: &str) -> EngineError {
     bad(cmd, format!("no edge indication {}", ids::encode(id)))
 }
 
-/// `edge` as the record saves it, read on view `view`: refused when it is no edge, or one of a part
-/// the view doesn't draw.
+/// `edge` as the record saves it, read on view `view`: refused when it is no edge, one of a part the
+/// view doesn't draw, or the view shows another state of the model than the edge is read on.
 fn read_edge(s: &Session, record: &Drawing, view: u64, edge: &EdgeParam, cmd: &str) -> Result<ModelEdge> {
-    if crate::drawing_view::centre_on_another_design(record, view) {
-        return Err(bad(cmd, "edge indications on a view of another design are not supported yet"));
+    if let Some(why) = unsupported_view(record, view) {
+        return Err(bad(cmd, why));
     }
     let edge = s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(cmd, e.to_string()))?;
     check_drawn(s, record, view, [Reference::Edge(&edge)], cmd)?;
@@ -121,9 +121,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     new.along = request.set.along.or(new.along);
     new.at = request.set.at.unwrap_or(new.at);
-    if let Some(indication) = request.set.indication {
-        check_symbol(s, &d, &indication, EDIT)?;
-        new.indication = indication;
+    let placed_only = request.set.edge.is_none() && request.set.indication.is_none();
+    new.indication = request.set.indication.unwrap_or(new.indication);
+    // One that a change of units left unwritable can still be moved.
+    if !placed_only {
+        check_symbol(s, &d, &new.indication, EDIT)?;
     }
     let changed: Vec<String> = [
         ("edge", new.edge != old.edge),
@@ -163,7 +165,7 @@ fn reply(s: &Session, d: &Drawing, id: u64, cmd: &str) -> Result<EdgeIndicationR
     let status = s.doc.resolve_edge_indication(&s.model, record).0;
     let found = matches!(status, Status::Ok);
     let (status, why, _) = status_words(status);
-    let mut attention = Vec::new();
+    let mut attention: Vec<String> = unsupported_view(d, record.view).into_iter().collect();
     if !found {
         attention.push(why.unwrap_or_else(|| format!("its edge is {status}")));
     }

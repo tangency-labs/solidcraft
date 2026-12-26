@@ -5669,6 +5669,17 @@ fn edge_indication_tool_points_at_the_edge_clicked_and_stays_in_hand() {
     h.frames(4);
     assert!(says(&h, tr!("ui.drawing_edge_indication.rounds_to_zero")));
 
+    // Two limits carry their own signs, so what they refuse is said for both.
+    choose_edge_row(&mut h, "allowance", tr!("ui.drawing_edge_indication.two"));
+    for (upper, lower) in [("0", "-0.1"), ("0.3", "0"), ("-0.1", "-1001")] {
+        retype(&mut h, "drawing:edge_indication:upper", upper);
+        retype(&mut h, "drawing:edge_indication:lower", lower);
+        assert!(says(&h, tr!("ui.drawing_edge_indication.two_out_of_range")), "{upper} and {lower}");
+    }
+    retype(&mut h, "drawing:edge_indication:lower", "-0.5");
+    assert!(says(&h, tr!("ui.drawing_edge_indication.place")), "both may be negative");
+    choose_edge_row(&mut h, "allowance", tr!("ui.drawing_edge_indication.minus"));
+
     // Esc closes a list open in the card and nothing else.
     retype(&mut h, "drawing:edge_indication:size", "0.5");
     h.step(&json!({"click": {"handle": "drawing:edge_indication:direction"}})).unwrap();
@@ -5759,6 +5770,62 @@ fn a_placed_edge_indications_card_edits_it_and_picks_another_edge() {
     let after = edge_indications(&h)[0].clone();
     assert_ne!(after.edge, before, "{:?}", status(&h));
     assert_eq!((after.at, h.app.session.undo.len()), ([-40.0, -40.0], undo + 1), "the symbol stays where it is");
+}
+
+/// The preview belongs to the edge picked: one dropped with Esc and another picked where the pointer
+/// rests shows that edge's leader at once, as moving away and back does.
+#[test]
+fn an_edge_indications_preview_follows_the_edge_picked_under_a_still_pointer() {
+    let preview = |h: &Harness| crate::drawing_workspace::edge_indication::previewed(&h.app).map(|marks| format!("{:?}", marks.groups[0].marks));
+    let (mut h, _) = plate_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.edge_indication"));
+    h.frames(4);
+    click_paper(&mut h, 125.0, 175.0);
+    let rest = on_screen(165.0, 180.0);
+    h.step(&json!({"move": rest})).unwrap();
+    h.frames(30);
+    let first = preview(&h).expect("the first edge's symbol under the pointer");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": rest})).unwrap();
+    h.frames(4);
+    let second = preview(&h).expect("the second edge's symbol, the pointer where it was");
+    assert_ne!(second, first, "its leader goes to the edge picked now");
+    h.step(&json!({"move": on_screen(200.0, 210.0)})).unwrap();
+    h.frames(4);
+    h.step(&json!({"move": rest})).unwrap();
+    h.frames(4);
+    assert_eq!(preview(&h).unwrap(), second, "as if it had been drawn afresh");
+    assert!(edge_indications(&h).is_empty());
+}
+
+/// A view that shows another configuration takes no edge indication: its edges aren't shaded, and a
+/// click on one says why and picks nothing. The view back on the active one takes them again.
+#[test]
+fn the_edge_indication_tool_refuses_a_view_of_another_configuration() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("parameters.add", json!({"name": "L", "expression": "100 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "L", "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    h.app.run("config.configure", json!({"params": ["L"]})).unwrap();
+    h.app.run("config.row", json!({"name": "Long", "values": {"L": "120 mm"}})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.edge_indication"));
+    for (row, takes) in [("Long", false), ("active", true)] {
+        h.app.status = None;
+        h.app.run("drawing.view.edit", json!({"view": view, "set": {"configuration": row}})).unwrap();
+        settle(&mut h);
+        h.frames(30);
+        click_paper(&mut h, 125.0, 175.0);
+        let place = tr!("ui.drawing_edge_indication.place");
+        let says = crate::scenario::rect_of(&format!("dialog:status:{place}")).is_some() || h.widget(place).is_some();
+        assert_eq!(says, takes, "{row}: {:?}", status(&h));
+        assert_eq!(status(&h).is_some_and(|text| text.contains("configuration")), !takes, "{row}: {:?}", status(&h));
+        assert!(edge_indications(&h).is_empty());
+    }
 }
 
 /// An edge indication previews as it will be placed, item for item, for every place its limits can

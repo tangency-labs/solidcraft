@@ -517,7 +517,8 @@ pub struct SheetSceneResult {
     /// Each revision tag on the sheet, in the drawing's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<SheetSceneTag>,
-    /// The views, dimensions, notes, balloons and sketches a deferred drawing shows as they last were.
+    /// The views, dimensions, notes, balloons, edge indications and sketches a deferred drawing shows as
+    /// they last were.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub out_of_date: Vec<String>,
     /// Each sheet sketch on the sheet, in id order.

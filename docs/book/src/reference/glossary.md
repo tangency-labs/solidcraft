@@ -449,7 +449,8 @@ Material past an outside edge is a *burr*, and past an inside edge a *passing*. 
 either is an *undercut*. The limits are signed: plus for a burr or a passing, minus for an undercut.
 
 - **In SolidCraft:** the Edge Indication tool on the Annotate tab; the `drawing.edge_indication.*`
-  commands; the `edge_indications` design-file key; [scope and limits](../../../edge-indication.md).
+  commands; the `edge_indications` design-file key;
+  [scope and limits](https://github.com/tangency-labs/solidcraft/blob/main/docs/edge-indication.md).
 - **Don't use:** edge break, deburr note; chamfer or fillet (a modelled shape with its own dimension).
 - **Elsewhere:** edge condition, edge of undefined shape, ISO 13715 symbol.
 - **For translators:** the terms of ISO 13715 in your language: German *Kantenangabe*, with *Grat*,
