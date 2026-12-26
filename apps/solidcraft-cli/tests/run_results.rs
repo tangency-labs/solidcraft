@@ -968,6 +968,63 @@ fn timings_and_profile_report_each_command() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--timings needs a script"));
 }
 
+/// What a run printed, without the time each step took.
+fn untimed(out: &std::process::Output) -> Value {
+    let mut v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for step in v.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        step.remove("ms");
+    }
+    v
+}
+
+/// A script with a misspelled key in every step says so in 20 lines and one with the count, so that
+/// a program that reads stderr only at the end is not left waiting on a full pipe (#37632). Every
+/// step's result still names its key, `--param-check warn` prints them all, a step that fails
+/// doesn't lose the count, and a script with nothing wrong prints what it prints with `off`.
+#[test]
+fn many_misspelled_keys_are_counted_past_the_first_twenty() {
+    let dir = Scratch::new();
+    let script = |name: &str, steps: Vec<Value>| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, json!({"commands": steps}).to_string()).unwrap();
+        path
+    };
+    let add = |i: usize, key: &str| json!({"command": "parameters.add", "params": {"name": format!("p{i}"), "expression": "5 mm", key: "x"}});
+    let misspelled = |n: usize| (0..n).map(|i| add(i, "coment")).collect::<Vec<_>>();
+    let run = |path: &PathBuf, extra: &[&str]| cli().arg("run").arg(path).arg("--results").args(extra).output().unwrap();
+    let lines = |out: &std::process::Output| -> Vec<String> {
+        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("coment") || l.contains("more warning")).map(str::to_string).collect()
+    };
+
+    let many = script("many.json", misspelled(45));
+    let out = run(&many, &[]);
+    let said = lines(&out);
+    assert!(out.status.success(), "{said:?}");
+    assert_eq!(said.len(), 21, "{said:?}");
+    assert!(
+        said[19].contains("step 20: ") && said[20].contains("25 more warnings about parameters (--param-check warn prints them all)"),
+        "{said:?}"
+    );
+    let results = untimed(&out);
+    let named = |r: &Value| r["param_warnings"][0].as_str().is_some_and(|w| w.contains("coment"));
+    assert!(results.as_array().is_some_and(|r| r.len() == 45 && r.iter().all(named)), "{results}");
+    assert_eq!(lines(&run(&many, &["--param-check", "warn"])).len(), 45);
+    assert!(lines(&run(&many, &["--param-check", "off"])).is_empty());
+
+    // As many as are printed: nothing to count. One more, and the script then fails.
+    assert_eq!(lines(&run(&script("twenty.json", misspelled(20)), &[])).len(), 20);
+    let mut steps = misspelled(21);
+    steps.push(json!({"command": "solid.extrude", "params": {"sketch": "Nope"}}));
+    let out = run(&script("fails.json", steps), &[]);
+    let said = lines(&out);
+    assert_eq!(out.status.code(), Some(1), "{said:?}");
+    assert!(said.len() == 21 && said[20].contains("1 more warning about parameters"), "{said:?}");
+
+    let right = script("right.json", (0..3).map(|i| add(i, "comment")).collect());
+    let (off, out) = (run(&right, &["--param-check", "off"]), run(&right, &[]));
+    assert_eq!((untimed(&out), out.stderr), (untimed(&off), off.stderr));
+}
+
 /// #6921: `--param-check` checks a script's steps against their contracts on every path `run`
 /// takes (a script alone, on an `--in` design or script, with `--results`, `--timings` or
 /// `--profile`), and a warning reaches stderr even when a later step fails.
@@ -989,10 +1046,28 @@ fn param_check_reaches_every_script_run_takes() {
         cli().args(["run", typo, "--save", saved_arg]).args(check).args(extra).output().unwrap()
     };
 
-    // Off, the default: the step runs as it always has, without a word.
-    let off = run(None, &[]);
+    // Off: the step runs as it always has, without a word.
+    let off = run(Some("off"), &[]);
     assert!(off.status.success() && !String::from_utf8_lossy(&off.stderr).contains("operaton"), "{off:?}");
     assert_eq!(body_count(&saved), 1);
+
+    // Not given (#37632): stderr names the key on each path, and so does the step's result; the
+    // rest of stdout is as with `off`.
+    for extra in paths {
+        let (off, output) = (run(Some("off"), extra), run(None, extra));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && saved.exists(), "{extra:?}: {stderr}");
+        assert!(stderr.contains("step 1: unknown key `operaton`; did you mean `operation`?"), "{extra:?}: {stderr}");
+        if extra.contains(&"--timings") {
+            continue;
+        }
+        let mut printed = untimed(&output);
+        if extra == ["--results"] {
+            let warnings = printed[0].as_object_mut().unwrap().remove("param_warnings");
+            assert!(warnings.as_ref().and_then(|w| w[0].as_str()).is_some_and(|w| w.contains("operaton")), "{warnings:?}");
+        }
+        assert_eq!(printed, untimed(&off), "{extra:?}");
+    }
 
     // Warn: each path runs the step, saves, and reports it on stderr; `--results` keeps it too.
     for extra in paths {

@@ -808,7 +808,12 @@ pub fn load(path: &str) -> Result<Session, String> {
 /// `load`, with scripts and recipes run at the parameter-check level `check`, which the
 /// session keeps.
 fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
-    let options = InputOptions { check, validation: solidcraft_engine::kernel::Validation::default(), fail_on_import_warnings: false };
+    let options = InputOptions {
+        check,
+        most_param_lines: usize::MAX,
+        validation: solidcraft_engine::kernel::Validation::default(),
+        fail_on_import_warnings: false,
+    };
     load_with(path, options, Next::Other).map(|(s, _)| s)
 }
 
@@ -816,6 +821,8 @@ fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Res
 #[derive(Clone, Copy)]
 struct InputOptions {
     check: solidcraft_engine::schema::ParamCheck,
+    /// The most `param_warnings` lines a script puts on stderr ([`ParamNotes`]).
+    most_param_lines: usize,
     validation: solidcraft_engine::kernel::Validation,
     fail_on_import_warnings: bool,
 }
@@ -882,7 +889,7 @@ fn read_session(
     check: solidcraft_engine::schema::ParamCheck,
     validation: solidcraft_engine::kernel::Validation,
 ) -> Result<Session, String> {
-    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }).map(|(s, _)| s)
+    read_input(path, InputOptions { check, most_param_lines: usize::MAX, validation, fail_on_import_warnings: false }).map(|(s, _)| s)
 }
 
 /// Say on stderr, one line each, what came out differently in the design `s` as this build
@@ -915,7 +922,7 @@ fn report_rebuilt_differently(out: &mut Value, differs: &[String]) {
 /// or plain JSON.
 fn read_input(
     path: &str,
-    InputOptions { check, validation, fail_on_import_warnings }: InputOptions,
+    InputOptions { check, most_param_lines, validation, fail_on_import_warnings }: InputOptions,
 ) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>), String> {
     // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
     let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
@@ -957,7 +964,7 @@ fn read_input(
     } else {
         script_path(path)?;
         let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
-        run_script_warning(&mut s, path, &script)?;
+        run_script_warning(&mut s, path, &script, most_param_lines)?;
     }
     Ok((s, None))
 }
@@ -1020,8 +1027,8 @@ fn print_import_check_warnings(path: &str, s: &Session) -> bool {
 
 /// Run `script`, read from `path`, on `s`. At the warn level each step's `param_warnings` go to
 /// stderr as the step completes, even when a later step fails (stdout stays the caller's).
-fn run_script_warning(s: &mut Session, path: &str, script: &Value) -> Result<Vec<Value>, String> {
-    run_script_noting(s, path, script, &mut Vec::new())
+fn run_script_warning(s: &mut Session, path: &str, script: &Value, most_param_lines: usize) -> Result<Vec<Value>, String> {
+    run_script_noting(s, path, script, &mut Vec::new(), most_param_lines)
 }
 
 /// Whether a command id might read or restore undo/redo step evaluations.
@@ -1042,17 +1049,19 @@ fn script_may_undo(script: &Value) -> bool {
 
 /// [`run_script_warning`], also keeping in `lost` what each `component.update_links` step
 /// warned about (a feature that newly fails after the update, as `<feature>: <error>`).
-fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>) -> Result<Vec<Value>, String> {
+fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec<String>, most_param_lines: usize) -> Result<Vec<Value>, String> {
+    let mut notes = ParamNotes::new(path, most_param_lines);
     let prev = s.keep_step_evaluations();
     if !script_may_undo(script) {
         s.set_keep_step_evaluations(false);
     }
     let result = s
         .run_script_each(script, &mut |step, r| {
-            print_param_warnings(path, step, r);
+            notes.step(step, r);
             note_lost_references(r, lost);
         })
         .map_err(|e| e.to_string());
+    notes.finish();
     s.set_keep_step_evaluations(prev);
     result
 }
@@ -1076,11 +1085,47 @@ fn note_lost_references(r: &Value, lost: &mut Vec<String>) {
     }
 }
 
-/// Step `step`'s `param_warnings` and plugin warnings on stderr, one per line, named after the script at `path`.
-fn print_param_warnings(path: &str, step: usize, r: &Value) {
-    for w in r.get("param_warnings").and_then(Value::as_array).into_iter().flatten() {
-        solidcraft_engine::note!("{path}: step {}: {}", step + 1, w.as_str().unwrap_or_default());
+/// The `param_warnings` lines `run` prints when `--param-check` isn't given. A script can have one a
+/// step, and a program that reads stderr only once the run has ended would leave it waiting on a
+/// full pipe (#37632).
+const PARAM_LINES: usize = 20;
+
+/// What the steps of the script at `path` warn about, on stderr as each completes: at most `most`
+/// lines of `param_warnings`, then how many more there were.
+struct ParamNotes<'a> {
+    path: &'a str,
+    most: usize,
+    found: usize,
+}
+
+impl<'a> ParamNotes<'a> {
+    fn new(path: &'a str, most: usize) -> Self {
+        ParamNotes { path, most, found: 0 }
     }
+
+    /// The warnings of step `step`, whose result is `r`.
+    fn step(&mut self, step: usize, r: &Value) {
+        for w in r.get("param_warnings").and_then(Value::as_array).into_iter().flatten() {
+            self.found += 1;
+            if self.found <= self.most {
+                solidcraft_engine::note!("{}: step {}: {}", self.path, step + 1, w.as_str().unwrap_or_default());
+            }
+        }
+        print_plugin_warnings(self.path, step, r);
+    }
+
+    /// After the last step, or the one that failed.
+    fn finish(self) {
+        let more = self.found.saturating_sub(self.most);
+        if more > 0 {
+            let warnings = if more == 1 { "warning" } else { "warnings" };
+            solidcraft_engine::note!("{}: {more} more {warnings} about parameters (--param-check warn prints them all)", self.path);
+        }
+    }
+}
+
+/// Step `step`'s plugin warnings on stderr, one per line, named after the script at `path`.
+fn print_plugin_warnings(path: &str, step: usize, r: &Value) {
     for m in r.get("messages").and_then(Value::as_array).into_iter().flatten() {
         let level = m.get("level").and_then(Value::as_str).unwrap_or("info");
         let msg = m.get("message").and_then(Value::as_str).unwrap_or_default();
@@ -1092,11 +1137,15 @@ fn print_param_warnings(path: &str, step: usize, r: &Value) {
 }
 
 /// `--param-check off|warn|strict`: how calls that break a command's parameter contract are
-/// treated (docs/mcp.md); off when the option isn't given.
-fn parse_param_check(cmd: &str, args: &[String]) -> Result<solidcraft_engine::schema::ParamCheck, String> {
+/// treated (docs/mcp.md); `default` when the option isn't given.
+fn parse_param_check(
+    cmd: &str,
+    args: &[String],
+    default: solidcraft_engine::schema::ParamCheck,
+) -> Result<solidcraft_engine::schema::ParamCheck, String> {
     match flag(args, "--param-check") {
         None if args.iter().any(|a| a == "--param-check") => Err(format!("{cmd}: --param-check wants off, warn or strict")),
-        None => Ok(solidcraft_engine::schema::ParamCheck::Off),
+        None => Ok(default),
         Some(v) => {
             solidcraft_engine::schema::ParamCheck::parse(v).ok_or_else(|| format!("{cmd}: --param-check wants off, warn or strict, not `{v}`"))
         }
@@ -1296,7 +1345,9 @@ pub(crate) fn print_line(text: &str) -> Result<(), String> {
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let json_out = json_out(args)?;
     // Before the option check, so a bare `--param-check` gets the words `mcp` uses.
-    let check = parse_param_check("run", args)?;
+    // Not given, a misspelled key is said, in few lines, and the run goes on (#37632).
+    let check = parse_param_check("run", args, solidcraft_engine::schema::ParamCheck::Warn)?;
+    let most_param_lines = if flag(args, "--param-check").is_some() { usize::MAX } else { PARAM_LINES };
     known_args(
         "run",
         args,
@@ -1329,7 +1380,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         true,
     )?;
     let validation = validation_flag("run", args)?;
-    let input = InputOptions { check, validation, fail_on_import_warnings: args.iter().any(|a| a == "--fail-on-import-warnings") };
+    let input = InputOptions { check, most_param_lines, validation, fail_on_import_warnings: args.iter().any(|a| a == "--fail-on-import-warnings") };
     let quality = export_quality("run", args)?;
     let chord = export_chord("run", args)?;
     if quality.is_some() && chord.is_some() {
@@ -1381,13 +1432,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         if !script_may_undo(&v) {
             s.set_keep_step_evaluations(false);
         }
+        let mut notes = ParamNotes::new(script, most_param_lines);
         let run = s
             .run_script_kept(&v, timings.then_some(profile), &mut |step, r| {
-                print_param_warnings(script, step, r);
+                notes.step(step, r);
                 note_lost_references(r, &mut lost);
             })
             .map_err(|e| e.to_string());
         s.set_keep_step_evaluations(prev_keep);
+        notes.finish();
         let run = run?;
         let mut out = match run.timings {
             Some(mut t) => {
@@ -1586,7 +1639,7 @@ fn open_overriding(
 ) -> Result<(Session, Vec<String>), String> {
     // Overrides or a script after the load change the bodies before the command reads them.
     let load = |p: &str, then_more: bool| load_with(p, input, if then_more || !overrides.is_empty() { Next::Other } else { next });
-    let InputOptions { check, validation, .. } = input;
+    let InputOptions { check, most_param_lines, validation, .. } = input;
     match (base, path) {
         // A command script as `--in` runs as it loads, before any override could be set.
         (Some(b), _) if !overrides.is_empty() && is_script(b) => Err(overrides_need_design(cmd)),
@@ -1595,7 +1648,7 @@ fn open_overriding(
             let rest = apply_known_overrides(cmd, &mut s, overrides)?;
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, &rest, true)?;
-            run_script_noting(&mut s, p, &script, lost)?;
+            run_script_noting(&mut s, p, &script, lost, most_param_lines)?;
             Ok((s, differs))
         }
         (Some(b), None) => {
@@ -1611,7 +1664,7 @@ fn open_overriding(
             let mut s = Session::default();
             s.param_check = check;
             s.set_validation(validation);
-            run_script_noting(&mut s, "-", &script, lost)?;
+            run_script_noting(&mut s, "-", &script, lost, most_param_lines)?;
             Ok((s, Vec::new()))
         }
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
@@ -1620,7 +1673,7 @@ fn open_overriding(
             let mut s = Session::default();
             s.param_check = check;
             s.set_validation(validation);
-            run_script_noting(&mut s, p, &script, lost)?;
+            run_script_noting(&mut s, p, &script, lost, most_param_lines)?;
             Ok((s, Vec::new()))
         }
         (None, Some(p)) => {
@@ -2067,6 +2120,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         path,
         InputOptions {
             check: solidcraft_engine::schema::ParamCheck::Off,
+            most_param_lines: usize::MAX,
             validation,
             fail_on_import_warnings: args.iter().any(|a| a == "--fail-on-import-warnings"),
         },
@@ -2344,6 +2398,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         path,
         InputOptions {
             check: solidcraft_engine::schema::ParamCheck::Off,
+            most_param_lines: usize::MAX,
             validation: solidcraft_engine::kernel::Validation::default(),
             fail_on_import_warnings: false,
         },
@@ -2653,7 +2708,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         return cmd_mcp_setup(&args[1..]);
     }
     // Before the option check, so a bare `--param-check` or `--http` gets the words its own check uses.
-    let param_check = parse_param_check("mcp", args)?;
+    let param_check = parse_param_check("mcp", args, solidcraft_engine::schema::ParamCheck::Off)?;
     let http = parse_mcp_http_args(args)?;
     let normalized_args: Vec<String> = args
         .iter()
