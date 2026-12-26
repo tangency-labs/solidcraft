@@ -6960,3 +6960,237 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
+
+/// A closed outline of cubic splines, each from its first point to the next one's.
+fn cubic_outline(sk: &mut Sketch, curves: &[[Vec2; 4]]) {
+    for controls in curves {
+        let pts = controls.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+    }
+}
+
+/// The area inside a closed outline of cubic splines, by Green's theorem.
+fn cubic_area(curves: &[[Vec2; 4]]) -> f64 {
+    const WEIGHTS: [[f64; 4]; 4] = [[0.0, 6.0, 3.0, 1.0], [-6.0, 0.0, 3.0, 3.0], [-3.0, -3.0, 0.0, 6.0], [-1.0, -3.0, -6.0, 0.0]];
+    curves.iter().map(|c| (0..4).flat_map(|i| (0..4).map(move |j| (i, j))).map(|(i, j)| WEIGHTS[i][j] * c[i].x * c[j].y).sum::<f64>() / 20.0).sum()
+}
+
+fn cubic_split(c: [Vec2; 4], t: f64) -> [[Vec2; 4]; 2] {
+    let mid = |a: Vec2, b: Vec2| a + (b - a) * t;
+    let (a, b, d) = (mid(c[0], c[1]), mid(c[1], c[2]), mid(c[2], c[3]));
+    let (e, f) = (mid(a, b), mid(b, d));
+    let m = mid(e, f);
+    [[c[0], a, e, m], [m, f, d, c[3]]]
+}
+
+/// #38512: the report's outline, in the sketch twice with its long side split at two places and
+/// its points rounded to four decimals, is one area and no crumbs. A pick saved with the names of
+/// the second drawing's curves, or of both, finds it.
+#[test]
+fn an_outline_drawn_twice_a_hair_apart_is_one_area() {
+    let drawing = |curves: [[(f64, f64); 4]; 4]| curves.map(|c| c.map(|(x, y)| v(x, y)));
+    let first = drawing([
+        [(11.2791, 0.0), (11.3213, 0.7989), (9.8347, 2.039), (7.7645, 3.2718)],
+        [(7.7645, 3.2718), (3.8659, 5.5936), (-2.1021, 7.8896), (-3.8258, 7.1651)],
+        [(-3.8258, 7.1651), (-6.4648, 6.0558), (-7.0724, -5.4615), (-4.5549, -6.6557)],
+        [(-4.5549, -6.6557), (-2.0374, -7.8499), (11.1576, -2.3035), (11.2791, 0.0)],
+    ]);
+    let second = drawing([
+        [(11.2791, 0.0), (11.3128, 0.6376), (10.3727, 1.5562), (8.9394, 2.5278)],
+        [(8.9394, 2.5278), (5.1945, 5.0665), (-1.9173, 7.9673), (-3.8258, 7.1651)],
+        [(-3.8258, 7.1651), (-6.4648, 6.0558), (-7.0724, -5.4615), (-4.5549, -6.6557)],
+        [(-4.5549, -6.6557), (-2.0374, -7.8499), (11.1576, -2.3035), (11.2791, 0.0)],
+    ]);
+    let mut sk = Sketch::new();
+    cubic_outline(&mut sk, &first);
+    cubic_outline(&mut sk, &second);
+    let ps = find_profiles(&sk);
+    let areas: Vec<f64> = ps.iter().map(|p| p.area).collect();
+    assert_eq!(ps.len(), 1, "{areas:?}");
+    assert!((areas[0] - cubic_area(&first)).abs() < 1e-6, "{areas:?} for {}", cubic_area(&first));
+    let name = |i: usize| sk.curves[i].id.clone();
+    // Sides 3 and 4 are the same in both drawings, so the sketch names them after the first.
+    let of_both: Vec<String> = [0, 4, 0, 4, 5, 1, 5, 2, 3].map(name).to_vec();
+    assert_eq!(pick_drawn_twice(&ps, &of_both), Some(DrawnTwicePick::Profile(0)));
+    assert_eq!(pick_drawn_twice(&ps, &[4, 5, 2, 3].map(name)), Some(DrawnTwicePick::Profile(0)));
+    assert_eq!(pick_drawn_twice(&ps, &[1, 5].map(name)), Some(DrawnTwicePick::Crumb));
+    assert_eq!(pick_drawn_twice(&ps, &[1].map(name)), None, "the first drawing's own curves");
+}
+
+/// Letters drawn twice a tenth of a micron apart: the `d` and the `h` have a side too short to run
+/// along anything by itself, and each is one area with no crumbs, as drawn once. The `K` has
+/// straight sides, which are cut exactly where they cross: its two drawings keep their crumbs.
+#[test]
+fn letters_with_a_short_side_drawn_twice_are_one_area_each() {
+    for (text, at) in [("Owsd", v(0.0001, -4.7152524090479035e-05)), ("KDh", v(0.0001, -9.9171266631736e-05))] {
+        let once = text_sketch(text, v(0.0, 0.0), 20.0);
+        let mut twice = once.clone();
+        let source = LinkSource::Text {
+            text: text.into(),
+            at,
+            height: 20.0,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
+        twice.add_link(LinkKind::Text, source, &text_geometry(text, at, 20.0, 0.0).unwrap()).unwrap();
+        let (once, twice) = (sorted_areas(&find_profiles(&once)), sorted_areas(&find_profiles(&twice)));
+        let (crumbs, areas): (Vec<f64>, Vec<f64>) = twice.iter().partition(|a| **a < 0.01);
+        assert_eq!(areas.len(), once.len(), "{text}: {twice:?} for {once:?}");
+        let mut straight = 0;
+        for (a, b) in areas.iter().zip(&once) {
+            // A tenth of a micron along the K's 80 mm of outline is less than 0.01 mm².
+            straight += usize::from((a - b).abs() >= 1e-6);
+            assert!((a - b).abs() < 0.01, "{text}: {twice:?} for {once:?}");
+        }
+        assert_eq!((straight, crumbs.is_empty()), if text == "KDh" { (1, false) } else { (0, true) }, "{text}: {twice:?} for {once:?}");
+    }
+}
+
+/// Texts drawn twice 0.0001 mm apart, where the corners of the two drawings are as near each other
+/// as ends that meet: every letter and every hole is an area, as drawn once. The ring of the `q`
+/// was left out with its hole still there, and the `z`, with straight sides only, altogether.
+#[test]
+fn every_letter_drawn_twice_a_tenth_of_a_micron_apart_is_an_area() {
+    let mut wrong = Vec::new();
+    for text in ["q", "Z3f", "Sz", "z", "V", "L", "%", "SolidCraft", "1qOzI", "I4", "F", "IM", "adegop", "NKWX", "A4", "HTE", "&@R$"] {
+        for (height, angle) in [(20.0, 0.0), (20.0, 30.0), (5.0, 0.0), (60.0, 30.0)] {
+            let areas = |places: &[Vec2]| {
+                let mut sk = Sketch::new();
+                for at in places {
+                    let source = LinkSource::Text {
+                        text: text.into(),
+                        at: *at,
+                        height,
+                        angle,
+                        font: None,
+                        color: None,
+                        style: Default::default(),
+                        exprs: Default::default(),
+                    };
+                    sk.add_link(LinkKind::Text, source, &text_geometry(text, *at, height, angle).unwrap()).unwrap();
+                }
+                sorted_areas(&find_profiles(&sk)).into_iter().filter(|a| *a > 0.02).collect::<Vec<f64>>()
+            };
+            let once = areas(&[v(0.0, 0.0)]);
+            for at in [v(0.0001, 0.0), v(0.0, 0.0001), v(0.0001, 0.0001), v(-5.1822771587611484e-05, 8.552426757931487e-05)] {
+                let twice = areas(&[v(0.0, 0.0), at]);
+                // The width between the two drawings along no more than 60 times the height.
+                let near = |(a, b): (&f64, &f64)| (a - b).abs() < 0.00015 * 60.0 * height;
+                if twice.len() != once.len() || !twice.iter().zip(&once).all(near) {
+                    wrong.push(format!("{text} {height} mm at {angle} deg, {at:?}: {twice:?} for {once:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #38512: outlines of three to five splines drawn twice, up to 0.005 mm apart: rounded to three,
+/// four or six decimals, or each point moved a little, with one side split at another place, the
+/// other way round in every second one. Each is its own area, whole.
+#[test]
+fn outlines_drawn_twice_up_to_five_thousandths_apart_keep_their_area() {
+    let mut numbers = Lcg(38512);
+    let mut random = |lo: f64, hi: f64| numbers.range(lo, hi);
+    let mut lost = Vec::new();
+    for case in 0..210 {
+        let n = 3 + case % 3;
+        let size = random(5.0, 14.0);
+        let corners: Vec<(Vec2, f64)> = (0..n)
+            .map(|i| {
+                let turn = (i as f64 + random(-0.2, 0.2)) * 2.0 * PI / n as f64;
+                (Vec2::from_angle(turn) * (size * random(0.75, 1.25)), turn)
+            })
+            .collect();
+        let whole: Vec<[Vec2; 4]> = (0..n)
+            .map(|i| {
+                let ((a, ta), (b, tb)) = (corners[i], corners[(i + 1) % n]);
+                let reach = 0.36 * a.dist(b);
+                [a, a + Vec2::from_angle(ta + PI / 2.0) * reach, b - Vec2::from_angle(tb + PI / 2.0) * reach, b]
+            })
+            .collect();
+        let mut again = whole.clone();
+        let split = cubic_split(whole[0], random(0.3, 0.7));
+        again.splice(0..1, split);
+        let (digits, moved) = [(3, 0.0), (4, 0.0), (6, 0.0), (0, 0.0002), (0, 0.001), (0, 0.002), (0, 0.0045)][case % 7];
+        let mut place = |curves: &[[Vec2; 4]], moved: f64| -> Vec<[Vec2; 4]> {
+            let mut placed: Vec<(Vec2, Vec2)> = Vec::new();
+            let mut at = |p: Vec2| {
+                if let Some((_, q)) = placed.iter().find(|(from, _)| *from == p) {
+                    return *q;
+                }
+                let scale = 10_f64.det_powi(digits);
+                let q = if digits > 0 {
+                    v((p.x * scale).round() / scale, (p.y * scale).round() / scale)
+                } else {
+                    p + Vec2::from_angle(random(0.0, 2.0 * PI)) * random(0.0, moved)
+                };
+                placed.push((p, q));
+                q
+            };
+            curves.iter().map(|c| c.map(&mut at)).collect()
+        };
+        let first = place(&whole, 0.0);
+        let mut second = place(&again, moved);
+        if case % 2 == 1 {
+            second.reverse();
+            second.iter_mut().for_each(|c| c.reverse());
+        }
+        let mut sk = Sketch::new();
+        cubic_outline(&mut sk, &first);
+        cubic_outline(&mut sk, &second);
+        let areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        let (want, largest) = (cubic_area(&first), areas.iter().copied().fold(0.0, f64::max));
+        // Half the strip between the two, at most 0.0025 mm wide over a boundary of about 8 sizes.
+        if (largest - want).abs() > 0.02 * size {
+            lost.push(format!("{case}: {areas:?} for {want}"));
+        }
+    }
+    assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
+}
+
+/// #38512: a layer 0.004 mm thick under a free-form top, drawn as a second curve that never
+/// crosses the first, is a region of its own: it was drawn, unlike the crumbs of a second outline.
+#[test]
+fn a_layer_thinner_than_two_drawings_of_one_outline_stays_a_region() {
+    let mut sk = Sketch::new();
+    let top = |dy: f64| [v(0.0, 10.0 - dy), v(10.0, 14.0 - dy), v(20.0, 12.0 - dy), v(30.0, 10.0 - dy)];
+    cubic_outline(&mut sk, &[top(0.0), top(0.004)]);
+    for (a, b) in [(v(0.0, 10.0), v(0.0, 0.0)), (v(0.0, 0.0), v(30.0, 0.0)), (v(30.0, 0.0), v(30.0, 10.0))] {
+        sk.add_line(a, b, None, None, None).unwrap();
+    }
+    let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!((areas[0] - 30.0 * 0.004).abs() < 1e-6, "{areas:?}");
+}
+
+/// #38512: the bottoms of two overlapping plates, conics up to 0.0001 mm apart that cross. A short
+/// one runs along the other plate's all the way, but it ends at the second plate's side, which
+/// would end 0.00007 mm off the conic without it. It stays, and the second plate stays closed.
+#[test]
+fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner() {
+    let mut sk = Sketch::new();
+    let conic = |sk: &mut Sketch, a: Vec2, apex: Vec2, b: Vec2| {
+        let [a, apex, b] = [a, apex, b].map(|p| sk.add_point(p, None).unwrap());
+        sk.add_curve(CurveKind::Conic { a, b, apex, rho: 0.5 }, None).unwrap()
+    };
+    conic(&mut sk, v(0.0, 0.0), v(1.2, -6.989e-5), v(2.4, -6.14e-6));
+    let short = conic(&mut sk, v(2.0, 7.006e-5), v(2.1, -1.17e-6), v(2.2, -2.336e-5));
+    conic(&mut sk, v(2.2, -2.336e-5), v(3.1, -4.669e-5), v(4.0, 0.0));
+    for side in [[v(2.4, -6.14e-6), v(2.4, 0.6), v(0.0, 0.6), v(0.0, 0.0)], [v(4.0, 0.0), v(4.0, 0.61), v(2.0, 0.61), v(2.0, 7.006e-5)]] {
+        for ends in side.windows(2) {
+            sk.add_line(ends[0], ends[1], None, None, None).unwrap();
+        }
+    }
+    let curves: Vec<usize> = (0..sk.curves.len()).collect();
+    let mut drawings = crate::drawn_twice::Drawings::new(&sk, &curves, false).expect("the short conic runs along the long one");
+    for leave_out in [crate::drawn_twice::LeaveOut::Crossing, crate::drawn_twice::LeaveOut::Any] {
+        assert!(drawings.once(leave_out).is_none_or(|once| once.contains(&short)));
+    }
+    let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
+    assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
+}
