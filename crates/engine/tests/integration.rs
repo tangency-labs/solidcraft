@@ -13,6 +13,8 @@ mod mesh_export_regressions;
 mod pleat_regressions;
 #[path = "save_as_cache.rs"]
 mod save_as_cache;
+#[path = "sheet_3d_first.rs"]
+mod sheet_3d_first;
 #[path = "sheetmetal_documented_examples.rs"]
 mod sheetmetal_documented_examples;
 #[path = "shell_opening_regressions.rs"]
