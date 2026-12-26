@@ -2334,10 +2334,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             // this proto vertex is glued: the final vertex, where it is, and whether it is that
             // B-rep's own at the end of a seam edge. B-rep 1 is glued through before B-rep 2, so
             // by then what the rule for the vertex that stays asks of the other B-rep is gone.
-            // And whether it is on the seam of a closed surface (#40580): the curves that the
-            // imprint drew into a face from a corner look like seams until the face is split, and
-            // the other B-rep's corner is no place for this one's vertex.
-            let mut before: [Vec<Option<(O, Point3, bool, bool)>>; 2] = [Vec::new(), Vec::new()];
+            let mut before: [Vec<Option<Unglued<O>>>; 2] = [Vec::new(), Vec::new()];
             for ((which, own), side) in [1, 2].into_iter().zip([&own1, &own2]).zip(&mut before) {
                 for slot in &vds {
                     let vertex = slot
@@ -2345,9 +2342,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         .and_then(|def| def.final_vertex(which));
                     side.push(match vertex {
                         Some(v) => {
-                            let on_seam = own.contains(&v) && ends_seam(&*brep, v)?;
-                            let closed = on_seam && on_own_seam(k, &*brep, v)?;
-                            Some((v, brep.vertex_point(v)?, on_seam, closed))
+                            let ends_seam = own.contains(&v) && ends_seam(&*brep, v)?;
+                            Some(Unglued {
+                                vertex: v,
+                                at: brep.vertex_point(v)?,
+                                ends_seam,
+                                on_closed_seam: ends_seam && on_closed_seam(k, &*brep, v)?,
+                            })
                         }
                         None => None,
                     });
@@ -2516,12 +2517,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     } else {
                         (&own2, before2, before1)
                     };
-                    let was = |v: O| here.iter().flatten().find(|b| b.0 == v).copied();
-                    let ends_own_seam = |v: O| was(v).is_some_and(|(_, _, on_seam, _)| on_seam);
+                    let was = |v: O| here.iter().flatten().find(|b| b.vertex == v).copied();
+                    let ends_own_seam = |v: O| was(v).is_some_and(|b| b.ends_seam);
                     // the seam's vertex of the other B-rep that a definition with `v` has
                     let stands_for = |v: O| {
                         here.iter().zip(there).find_map(|(h, t)| match (h, t) {
-                            (Some(h), Some(t)) if h.0 == v && t.3 => Some(*t),
+                            (Some(h), Some(t)) if h.vertex == v && t.on_closed_seam => Some(*t),
                             _ => None,
                         })
                     };
@@ -2532,9 +2533,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     } else {
                         match (stands_for(v1), stands_for(v2)) {
                             (None, Some(_)) => true,
-                            (Some((seam, at, _, _)), Some((other_seam, _, _, _))) => {
-                                let off = |v: O| was(v).map(|(_, p, _, _)| p.distance(at));
-                                seam == other_seam
+                            (Some(seam), Some(other_seam)) => {
+                                let off = |v: O| was(v).map(|b| b.at.distance(seam.at));
+                                seam.vertex == other_seam.vertex
                                     && matches!((off(v1), off(v2)), (Some(a), Some(b)) if b < a)
                             }
                             _ => false,
@@ -3643,6 +3644,20 @@ fn ends_seam<O: Copy>(brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
     }
 }
 
+/// The final vertex of a definition in one B-rep, as it was before the vertices of its proto vertex
+/// are glued.
+#[derive(Clone, Copy)]
+struct Unglued<O> {
+    vertex: O,
+    at: Point3,
+    /// It is that B-rep's own, at the end of a seam edge.
+    ends_seam: bool,
+    /// And it is on the seam of a closed surface (#40580). The curves that the imprint drew into a
+    /// face from a corner look like seams until the face is split, and the other B-rep's corner is no
+    /// place for this one's vertex.
+    on_closed_seam: bool,
+}
+
 /// Whether vertex `v` is on the seam of a closed surface and ends an edge there
 /// ([`crate::topology::vertex::ends_edge_on_seam`]); `false` for a handle the adapter
 /// cannot resolve.
@@ -3650,7 +3665,7 @@ fn ends_seam<O: Copy>(brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
 /// # Errors
 ///
 /// Those of [`crate::topology::vertex::ends_edge_on_seam`].
-fn on_own_seam<O: Copy>(k: &Kernel, brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
+fn on_closed_seam<O: Copy>(k: &Kernel, brep: &impl ClassGeometry<O>, v: O) -> Result<bool> {
     match brep.topology_entity(v) {
         Some((b, EntityRef::Vertex(id))) => crate::topology::vertex::ends_edge_on_seam(k, b, id),
         _ => Ok(false),
