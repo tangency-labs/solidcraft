@@ -711,6 +711,31 @@ fn shell_refusal_cause(failure: &SmError) -> String {
     }
 }
 
+thread_local! {
+    static KEPT_ROUNDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rounds [`kept_rounds_scope`] named, until it is dropped, when those before it are back.
+#[must_use = "the rounds are named only while the scope is kept"]
+#[derive(Debug)]
+pub struct KeptRounds {
+    before: Vec<usize>,
+}
+
+impl Drop for KeptRounds {
+    fn drop(&mut self) {
+        KEPT_ROUNDS.with(|r| r.replace(std::mem::take(&mut self.before)));
+    }
+}
+
+/// Every Offset Face this thread makes until the returned scope is dropped is told that the
+/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
+/// faces they are bigger than: one the move rolls again keeps them where it can (#30685). The
+/// caller knows how each round was made; the face does not say. With none held, rounds roll past.
+pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRounds {
+    KeptRounds { before: KEPT_ROUNDS.with(|r| r.replace(faces)) }
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -721,7 +746,13 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
+    let kept: Vec<usize> = KEPT_ROUNDS.with(|r| r.borrow().iter().copied().filter(|&f| f < b.face_count()).collect());
+    let kept = match order.as_ref() {
+        Some(order) => in_smlib_order(NAME, &kept, order)?,
+        // An import whose topology was shared again has no numbering to name them by: they roll past.
+        None => Vec::new(),
+    };
+    let (r, extended) = match tagged.offset_faces_keeping_rounds(&picked.smlib, &kept, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)
