@@ -90,9 +90,32 @@ fn column(p: &PastOpening) -> Result<Body> {
     )
 }
 
-/// The material of one of the round's faces carried on, within `column`: `None` where a
-/// boolean gives nothing.
-fn within(column: &Body, s: Support) -> Result<Option<Body>> {
+/// The part of `column` within the material of a face carried on: `None` where a boolean gives
+/// nothing.
+pub(super) fn within(column: &Body, s: Support) -> Result<Option<Body>> {
+    let (solid, inside) = solid_of(s)?;
+    let op = if inside {
+        BooleanOp::Intersect
+    } else {
+        BooleanOp::Subtract
+    };
+    crate::boolean::boolean(column.copy()?, solid, op)
+}
+
+/// The part of `column` outside the material of a face carried on ([`within`]'s other part).
+pub(super) fn without(column: &Body, s: Support) -> Result<Option<Body>> {
+    let (solid, inside) = solid_of(s)?;
+    let op = if inside {
+        BooleanOp::Subtract
+    } else {
+        BooleanOp::Intersect
+    };
+    crate::boolean::boolean(column.copy()?, solid, op)
+}
+
+/// The solid of a face carried on, and whether the face's material is that solid (else what lies
+/// outside it).
+fn solid_of(s: Support) -> Result<(Body, bool)> {
     match s {
         Support::Behind {
             origin,
@@ -115,7 +138,7 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
                 from,
                 to,
             )?;
-            crate::boolean::boolean(column.copy()?, behind, BooleanOp::Intersect)
+            Ok((behind, true))
         }
         Support::Turned {
             axis_from,
@@ -151,14 +174,39 @@ fn within(column: &Body, s: Support) -> Result<Option<Body>> {
                 std::f64::consts::TAU,
                 true,
             )?;
-            let op = if inside {
-                BooleanOp::Intersect
-            } else {
-                BooleanOp::Subtract
-            };
-            crate::boolean::boolean(column.copy()?, turned, op)
+            Ok((turned, inside))
         }
     }
+}
+
+/// The edges of `filled` through each of `mids` ([`edges_through`]), by index in its edge list:
+/// the picked edges on the part made for the round, by the points halfway along them, and the
+/// points they end at ([`end_points`]). `None` where one of them has no edge there.
+pub(super) fn edges_again(
+    filled: &Body,
+    mids: &[[f64; 3]],
+    tolerance: f64,
+) -> Result<Option<(Vec<usize>, Vec<Vec3>)>> {
+    with_body("edges_again", filled, |k, b| {
+        let native = b.edge_list().to_vec();
+        let mut at = Vec::new();
+        let mut on = Vec::new();
+        for m in mids {
+            let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
+            if through.is_empty() {
+                return Ok(Ok::<_, Error>(None));
+            }
+            for e in through {
+                if let Some(i) = native.iter().position(|&n| n == e) {
+                    if !at.contains(&i) {
+                        at.push(i);
+                        on.push(e);
+                    }
+                }
+            }
+        }
+        Ok(Ok(Some((at, end_points(b, &on)?))))
+    })?
 }
 
 /// The concave round of `each` (one radius) on the edges at `edges` of `body` (through
@@ -292,27 +340,7 @@ pub(super) fn round_past_opening(
     })??;
     // the picked edges on the filled part, and their run-on within the columns
     let tolerance = plans.iter().map(|p| p.tolerance).fold(0.0_f64, f64::max);
-    let found = with_body("round_past_opening", &filled, |k, b| {
-        let native = b.edge_list().to_vec();
-        let mut at = Vec::new();
-        let mut on = Vec::new();
-        for m in &mids {
-            let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
-            if through.is_empty() {
-                return Ok(Ok::<_, Error>(None));
-            }
-            for e in through {
-                if let Some(i) = native.iter().position(|&n| n == e) {
-                    if !at.contains(&i) {
-                        at.push(i);
-                        on.push(e);
-                    }
-                }
-            }
-        }
-        Ok(Ok(Some((at, end_points(b, &on)?))))
-    })??;
-    let Some((mapped, run_to)) = found else {
+    let Some((mapped, run_to)) = edges_again(&filled, &mids, tolerance)? else {
         return Ok(None);
     };
     // (#38092) an opening across an edge parts it in two, and the fill joins them again: a piece

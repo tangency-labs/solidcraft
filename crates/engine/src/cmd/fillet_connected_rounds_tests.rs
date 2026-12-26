@@ -2263,6 +2263,72 @@ fn top_round_follows_two_rounds_beside_a_flush_boss() {
     assert_stepped_block(&mut s, smooth_stepped_block_volume(false) - taken, 15, "0.5 mm along the top");
 }
 
+/// #38845: the same round along the top with the boss's foot at 16.5 and 16.57, so near the place
+/// x = 24 - sqrt(55) = 16.584 where the second 4 mm round starts that the boss's side, wider under
+/// the top, reaches past it. The straight piece of the rim has no end on the boss, and the round
+/// was refused. It is the round with the boss joined last, up to the boss's cylinder carried on.
+/// What the wider side saves is the integral of the test above, with the part past 16.584 taken
+/// from the arc there: at the depth t the round takes w = 0.5 - sqrt(0.25 - (0.5 - t)^2) off the
+/// wall, so between the arcs of 4 + w and 4 about (16.584, 14) it is
+/// sqrt((4 + w)^2 - u^2) - sqrt(16 - u^2) at u past the arc's start.
+#[test]
+fn top_round_ends_at_a_flush_boss_where_the_rim_starts_to_curve() {
+    let root = 55.0_f64.sqrt();
+    for (foot, saved) in [(16.5, 0.003_248_067), (16.57, 0.003_248_327)] {
+        let mut s = stepped_block_with_flush_boss(foot, false);
+        run(&mut s, "solid.fillet", json!({"body":"Body1", "edges":[[30,15,7]], "radius":0.5, "tangent_chain":true}));
+        let length = (24.0 - root - foot) + 8.0 * (root / 8.0).det_asin() + 16.0;
+        let want = smooth_stepped_block_volume(false) - 0.25 * (1.0 - std::f64::consts::FRAC_PI_4) * length + saved;
+        let volume = valid_volume(&mut s, "Body1");
+        assert!((volume - want).abs() < 1e-5, "foot at {foot}: {volume} against {want}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies":["Body1"]}));
+        assert_eq!(measured["bodies"][0]["closed"], true, "foot at {foot}");
+        assert_eq!(measured["bodies"][0]["faces"], 15, "foot at {foot}");
+    }
+}
+
+/// #38845, the part as reported: the block 8.247 high with rounds of 4.554 and 6.763 on its step,
+/// the boss's foot at 17.964 and the second round's start at 18.375. The straight piece of the rim
+/// is 0.41 long, and 0.5 under the top the boss is 0.56 wider than its foot. It was refused. Now
+/// the round is the one on the block without the boss, from the foot on, less the 0.007574 mm³ that
+/// the boss's cylinder keeps where it is wider than its foot (the integral of the test above).
+#[test]
+fn the_reported_top_round_beside_a_flush_boss_builds() {
+    let block = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane":"XY", "name":"L"}));
+        for ends in [[0.0, 0.0], [52.939, 0.0], [52.939, 19.506], [24.087, 19.506], [24.087, 12.951], [0.0, 12.951], [0.0, 0.0]].windows(2) {
+            run(s, "sketch.line", json!({"points":ends}));
+        }
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch":"L", "profiles":"all", "distance":8.247, "operation":"new_body"}));
+        for (y, r) in [(19.506, 4.554), (12.951, 6.763)] {
+            run(s, "solid.fillet", json!({"body":"Body1", "edges":[[24.087,y,4.1235]], "radius":r, "tangent_chain":false}));
+        }
+    };
+    let boss = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane":{"origin":[24.087,7.641,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}, "name":"B"}));
+        run(s, "sketch.circle.center", json!({"center":[-8.295_503_912_539_63, 5.26], "radius":3.6935}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch":"B", "profiles":"all", "distance":-5.31, "operation":"join"}));
+    };
+    let round = json!({"body":"Body1", "edges":[[51.439,19.506,8.247]], "radius":0.5, "tangent_chain":true});
+    let mut last = Session::default();
+    block(&mut last);
+    let bare = valid_volume(&mut last, "Body1");
+    run(&mut last, "solid.fillet", round.clone());
+    let rounded = valid_volume(&mut last, "Body1");
+    let mut s = Session::default();
+    block(&mut s);
+    boss(&mut s);
+    let before = valid_volume(&mut s, "Body1");
+    run(&mut s, "solid.fillet", round);
+    let took = before - valid_volume(&mut s, "Body1");
+    // on the bare block the round starts at x = 0: straight up to the foot at 17.964, where its
+    // section takes 0.25 (1 - pi/4)
+    let want = bare - rounded - 0.25 * (1.0 - std::f64::consts::FRAC_PI_4) * 17.964 - 0.007_574;
+    assert!((took - want).abs() < 1e-5, "{took} against {want}");
+}
+
 /// [`stepped_block_with_flush_boss`] with a round boss and its foot at 16.3, saved by SolidCraft
 /// 0.70.0 (`solidcraft-cli run --save`), which left the ledge. Opening shows it as saved. The
 /// rebuild says that the body came out differently and keeps the saved one; Undo shows the smooth
