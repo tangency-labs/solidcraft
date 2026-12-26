@@ -725,6 +725,14 @@ a smooth edge that ends on the round's own edge, at the end's vertex, where the 
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
 
+**An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
+the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
+its rail pass that corner twice, a whole turn apart and equally near it. An end there is not
+found by its point alone: the rail's two ends are the pair whose section runs beside the edge
+(`rail_ends_on_one_pass`), and the two ends of the end rib lie on one pass of the round
+(`ends_on_one_pass`). Test:
+`a_rim_round_to_a_sharp_corner_of_a_closed_wall_builds_wherever_the_part_stands`.
+
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
 *Figure 6. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the

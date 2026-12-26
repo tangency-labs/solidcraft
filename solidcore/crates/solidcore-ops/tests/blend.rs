@@ -30785,6 +30785,124 @@ fn spline_prism_rim_rounded_along(direction: [f64; 3], r: f64) -> Body {
     body
 }
 
+/// SolidCraft #41697: a prism whose wall is one face that closes on itself in a sharp corner,
+/// with a box joined over part of its rim, takes a round of the rest of that rim wherever it
+/// stands. The round runs from the box to the sharp corner. It is built on past both ends of its
+/// edge, so it passes the corner twice, a whole turn apart; it was refused or built by which of
+/// the two places a search by the corner's point alone returned.
+///
+/// The round takes off what one of its sections does, a = r²(1 - π/4), along the edge's length
+/// L, less the edge's turning θ times the section's first moment about the wall,
+/// m = r³(5/6 - π/4). It ends on the box's side and on the wall's other piece, not square to its
+/// edge, within one section's reach of either end: by less than a r. L and θ are the natural
+/// cubic spline's through the outline's points, integrated apart from the kernel.
+#[test]
+fn a_rim_round_to_a_sharp_corner_of_a_closed_wall_builds_wherever_the_part_stands() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    const LENGTH: f64 = 6.983_180_762_8;
+    const TURNING: f64 = 4.315_805_188_4;
+    let outline = [
+        [1.6, 0.0],
+        [0.0, 1.325],
+        [-1.432, 0.0],
+        [0.0, -1.633],
+        [1.6, 0.0],
+    ];
+    let mut failures = Vec::new();
+    let (mut built, mut wanted) = (0, 0);
+    for (radius, reversed) in [(0.1, false), (0.02, false), (0.1, true)] {
+        for [x, y] in [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [5.0, 0.0],
+            [10.0, 0.0],
+            [50.0, 0.0],
+            [100.0, 0.0],
+            [1000.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 5.0],
+            [100.0, 100.0],
+        ] {
+            wanted += 1;
+            let case = format!("radius {radius} at ({x}, {y}), reversed {reversed}");
+            let mut points: Vec<_> = outline
+                .iter()
+                .map(|p| solidcore_record::Vec2 {
+                    x: p[0] + x,
+                    y: p[1] + y,
+                })
+                .collect();
+            if reversed {
+                points.reverse();
+            }
+            let profile: Vec<Curve> =
+                solidcore_ops::fit_projection::fit_splines(&points, false, 1000)
+                    .unwrap()
+                    .iter()
+                    .map(|s| Curve::Nurbs {
+                        degree: s.degree,
+                        points: s.points.iter().map(|p| [p.x, p.y, 0.0, 1.0]).collect(),
+                        knots: s.knots.clone(),
+                    })
+                    .collect();
+            assert_eq!(profile.len(), 1, "{case}: the wall is one face");
+            let up = [0.0, 0.0, 1.0];
+            let prism = extrude(&profile, up, 2.0, 0.0, DraftCorner::default(), true).unwrap();
+            let corner = [0.123 + x, 1.082 + y, 1.711];
+            let block = make_box(corner, [1.622, 1.221, 0.408]).unwrap();
+            let body = boolean(prism, block, BooleanOp::Union).unwrap().unwrap();
+            assert_eq!(body.counts().unwrap(), [9, 21, 14], "{case}");
+            let before = body.volume(1e-10).unwrap();
+            let (record, order) = body.to_record().unwrap();
+            // the rim's piece from the box's side to the sharp corner, not the short one beside it
+            let at = |v: u32, p: [f64; 2]| {
+                let q = record.vertices[v as usize].point;
+                (q[0] - p[0]).abs() < 1e-6
+                    && (q[1] - p[1]).abs() < 1e-6
+                    && (q[2] - 2.0).abs() < 1e-6
+            };
+            let on_side = |v: u32| {
+                let q = record.vertices[v as usize].point;
+                (q[0] - corner[0]).abs() < 1e-6 && q[1] > corner[1] + 1e-3
+            };
+            let edge: Vec<usize> = (0..record.edges.len())
+                .filter(|&i| {
+                    let ends = &record.edges[i].vertices;
+                    ends.iter().any(|&v| at(v, [1.6 + x, y])) && ends.iter().any(|&v| on_side(v))
+                })
+                .collect();
+            assert_eq!(edge.len(), 1, "{case}");
+            if let Err(e) = blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &edge,
+                &[radius],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            ) {
+                failures.push(format!("{case}: {e}"));
+                continue;
+            }
+            built += 1;
+            assert_eq!(body.counts().unwrap(), [10, 24, 16], "{case}");
+            assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let section = radius * radius * (1.0 - PI / 4.0);
+            let moment = radius * radius * radius * (5.0 / 6.0 - PI / 4.0);
+            let taken = before - body.volume(1e-10).unwrap();
+            let want = section * LENGTH - moment * TURNING;
+            assert!(
+                (taken - want).abs() < section * radius,
+                "{case}: {taken}, want {want}"
+            );
+        }
+    }
+    assert_eq!(built, wanted, "{}", failures.join("\n"));
+}
+
 /// A check takes the gap samples of a body's rounds' edges side by side before it
 /// (`Body::check`), and each is the sample the check would take itself: on a spline prism with
 /// its top rim rounded there is one sample to take per edge and round, but for the rails, whose
