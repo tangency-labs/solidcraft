@@ -135,6 +135,48 @@ fn tiny_tube_and_box([outside, bore, height, chamfer]: [f64; 4], corner: [f64; 3
     }
 }
 
+/// What the first of those tubes, turned, and its box share has all its area: the bore pokes through the
+/// box's side by 0.00003 mm and leaves a strip 0.0055 mm wide open in that wall. A look at the answer left
+/// the wall in two halves with half that strip, 0.3 percent of the area, on neither; 0.73.0 has it whole.
+#[test]
+fn a_wall_a_bore_just_opens_keeps_its_area_in_an_intersect() {
+    let [outside, bore, height, chamfer] = [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616];
+    let near = 0.13163637030105366;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": outside, "height": height, "axis": [0, 0, 1], "body_name": "Tube"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, -1], "radius": bore, "height": height + 2.0, "axis": [0, 0, 1], "operation": "cut", "targets": ["Tube"]}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[bore, 0, 0], [bore, 0, height]], "distance": chamfer}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [near, -0.2592238573870707, -0.02481149372224535], "length": 0.12758748708601705, "width": 0.5184477147741414, "height": 0.2977379246669442, "body_name": "Box"}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Tube", "Box"], "axis": [1, 0, 0], "angle": 16.8248}));
+    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Box"], "operation": "intersect"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+
+    // Of a circle of radius `r` about the axis, past the box's side: its arc, its half chord there and
+    // the area between them.
+    let arc = |r: f64| 2.0 * r * (near / r).det_acos();
+    let half = |r: f64| (r * r - near * near).sqrt();
+    let cap = |r: f64| 0.5 * r * arc(r) - near * half(r);
+    // The sum of `f` over the chamfer's radii, which are its depths too (45 degrees).
+    let over_chamfer = |f: &dyn Fn(f64) -> f64| (0..4000).map(|k| f(bore + (f64::from(k) + 0.5) / 4000.0 * chamfer)).sum::<f64>() / 4000.0 * chamfer;
+    let straight = height - 2.0 * chamfer;
+    let round = arc(outside) * height + arc(bore) * straight + 2.0 * 2.0_f64.sqrt() * over_chamfer(&arc);
+    let ends = 2.0 * (cap(outside) - cap(bore + chamfer));
+    let wall = 2.0 * (half(outside) * height - half(bore) * straight - 2.0 * over_chamfer(&half));
+    let expected = round + ends + wall;
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!(rel(area, expected) < 1e-3, "{area}, expected {expected}: {m}");
+}
+
 /// An oval bar 0.000003 mm past the top of a grooved block, turned about its axis, intersected with it.
 /// Its side crosses edges of the block twice close together. With a vertex for each crossing, and with
 /// one for both, the kernel can give a closed body that passes the check and is wrong, such as one of

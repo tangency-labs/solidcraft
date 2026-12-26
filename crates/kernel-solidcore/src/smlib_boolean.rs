@@ -204,9 +204,9 @@ mod smlib {
         }
         let made = solidcore_ops::session::settling_grazes(
             || settled(&[a, b], attempt, passes),
-            passes,
-            |r| disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err),
-            |r| agrees(a, b, op, r.as_ref().map(Option::as_ref)),
+            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
+            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
+            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
         );
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
@@ -346,6 +346,19 @@ mod smlib {
     /// work was stopped. `None` where none does, or where that cannot be told.
     fn disproved(a: &Body, b: &Body, op: BoolOp, made: std::result::Result<Option<&Body>, &KernelError>) -> Option<KernelError> {
         held_against(a, b, op, made.ok()?).unwrap_or_else(|e| stopped(&e).then_some(e))
+    }
+
+    /// `look` at the answer `made`, without the kernel forms it leaves on the body. A look can fill in
+    /// what its form lacks and widen tolerances there, and what follows the boolean reads that form: the
+    /// two pieces of a plane split along a graze were then no longer joined to one face
+    /// ([`Body::regularize_certified_planar_faces`], #39348).
+    fn leaving_no_form<T>(made: Option<&Body>, look: impl FnOnce() -> T) -> T {
+        let before = made.map(Body::kernel_forms_snapshot);
+        let seen = look();
+        if let (Some(body), Some(before)) = (made, before) {
+            body.release_kernel_forms_since(before);
+        }
+        seen
     }
 
     /// `op` as SMLib names it.
@@ -568,9 +581,9 @@ mod smlib {
         let made = match bodies {
             [a, b] => solidcore_ops::session::settling_grazes(
                 attempt,
-                passes,
-                |r| disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err),
-                |r| agrees(a, b, BoolOp::Union, r.as_ref().map(Some)),
+                |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
+                |r| leaving_no_form(r.as_ref().ok(), || disproved(a, b, BoolOp::Union, r.as_ref().map(Some)).map(Err)),
+                |r| leaving_no_form(r.as_ref().ok(), || agrees(a, b, BoolOp::Union, r.as_ref().map(Some))),
             ),
             _ => attempt(),
         };
