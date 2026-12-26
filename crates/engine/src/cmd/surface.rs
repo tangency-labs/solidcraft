@@ -8638,6 +8638,40 @@ mod tests {
         }
     }
 
+    /// Several walls extended together up to a slanted plane that crosses their picked rim (#38413):
+    /// every wall ends on it, one that lies wholly past it too. The square tube 10 x 10, 10 high, up
+    /// to z = 10 + 0.2 (x - 5): 10 · (9 + 11 + 10 + 10) = 400. The L (0, 0)-(10, 0)-(10, 10) up to
+    /// z = 10 + 0.2 (x + y - 15): 10 · (8 + 10) = 180.
+    #[test]
+    fn extend_walls_up_to_a_plane_across_their_rim_ends_each_on_it() {
+        for (points, closed, curves, edges, up_to, want) in [
+            (
+                json!([[0, 0], [10, 0], [10, 10], [0, 10]]),
+                true,
+                json!(["l1", "l2", "l3", "l4"]),
+                json!([[5, 0, 10], [10, 5, 10], [5, 10, 10], [0, 5, 10]]),
+                json!({"origin": [5, 5, 10], "normal": [-0.2, 0, 1]}),
+                400.0,
+            ),
+            (
+                json!([[0, 0], [10, 0], [10, 10]]),
+                false,
+                json!(["l1", "l2"]),
+                json!([[5, 0, 10], [10, 5, 10]]),
+                json!({"origin": [10, 5, 10], "normal": [-0.2, -0.2, 1]}),
+                180.0,
+            ),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": points, "closed": closed}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": curves, "distance": 10, "body_name": "A"}));
+            run(&mut s, "surface.extend", json!({"body": "A", "edges": edges, "up_to": up_to}));
+            assert!((area(&s, "A") - want).abs() < 1e-6, "{} vs {want}", area(&s, "A"));
+        }
+    }
+
     /// A plane that crosses the picked edge itself (#38413): the sheet ends on it, longer on one side
     /// and trimmed on the other.
     ///
