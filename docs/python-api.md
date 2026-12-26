@@ -143,6 +143,13 @@ Arguments:
 - **A misspelt keyword fails in Python, where it was written.** Every command with a contract
   declares a closed set of parameters, so its method takes no other keywords. The 20 commands
   without an input schema take any keyword.
+- **To keep an existing setting, omit the keyword.** In both `d.call(...)` and `d.cmd` methods,
+  passing `None` sends JSON `null` when the argument's schema allows it.
+  For example, `d.cmd.drawing.sheet.set(sheet="Sheet 1", dpi=600)` keeps the sheet's scale,
+  while `d.call("drawing.sheet.set", sheet="Sheet 1", scale=None)` clears it. A required
+  argument can also accept `None`, as in `d.cmd.parameters.group.assign(name="width", group=None)`
+  to remove a parameter from its group. For arguments that exclude `null` or have no known
+  schema, the client still omits `None`. The same rules apply to tool arguments.
 - **NumPy arrays and scalars, pandas Series and tuples are sent as plain JSON values.** The client
   imports none of those libraries.
 - **NaN and infinities are refused before the request is sent,** naming the argument.
@@ -266,11 +273,12 @@ At 0.51.0 this gives 898 commands and 27 tools.
 
 ### Tests
 
-- `python/tests/`: seven pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
+- `python/tests/`: pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
   build):
   - every MCP tool in `tools/list` has a method, so a tool added without regenerating fails here;
   - a volume matching its closed form exactly;
   - NumPy values sent as numbers;
+  - omitted arguments and explicit `None` in calls by id and typed methods;
   - mistakes failing where they were written;
   - the change report;
   - `find`;

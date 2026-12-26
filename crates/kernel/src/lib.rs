@@ -49,8 +49,8 @@ pub use solidcraft_kernel_api::measure::ParallelTurnError;
 /// every write refused.
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::step_export::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
-    PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
+    Ap242Edition, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
 };
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
@@ -100,10 +100,10 @@ pub use stub::hlr;
 pub use stub::import::{
     HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
     iges_native_system, iges_native_system_bytes, import_trims, record_note, records_digest, records_from_bodies, records_import,
-    records_import_shared, records_import_shared_with_workers, records_noted, records_text, set_iges_max_bytes, set_import_store, set_step_max_bytes,
-    step_check_memory, step_import, step_import_selection_shared, step_import_selection_shared_mode, step_import_shared,
-    step_import_shared_with_workers, step_import_shared_with_workers_mode, step_import_unchecked, step_read_pmi, step_with_memory_to_spare,
-    wait_for_kept_imports, with_import_store,
+    records_import_shared, records_import_shared_with_workers, records_noted, records_stating_their_gaps, records_text, set_iges_max_bytes,
+    set_import_store, set_step_max_bytes, step_check_memory, step_import, step_import_selection_shared, step_import_selection_shared_mode,
+    step_import_shared, step_import_shared_with_workers, step_import_shared_with_workers_mode, step_import_unchecked, step_read_pmi,
+    step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -127,16 +127,19 @@ pub use stub::process::{
 pub use stub::query;
 /// The stub build's checks of a feature's results, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
-pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
+pub use stub::validation::{
+    KeptCheck, NotedFolds, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, noted_folds, validating, validating_recorded,
+};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
-    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, half_space_part, intersect_prism,
-    loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_shaped,
-    loft_sheet_space_connected, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends,
-    loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
-    split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, trim_sheet_keep, untrim,
+    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, half_space_part, inset_face,
+    intersect_prism, loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1, loft_sheet_relimited,
+    loft_sheet_shaped, loft_sheet_space_connected, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
+    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with,
+    offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
+    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, touch_on_plane,
+    trim_sheet_keep, untrim,
 };
 
 pub mod affine;
@@ -147,8 +150,9 @@ pub mod axes;
 mod blends;
 #[cfg(feature = "solidcore")]
 pub use blends::{
-    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
-    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+    chamfer_vertices, fillet_chord, fillet_chord_removing, fillet_g2, fillet_g2_corners, fillet_g2_corners_removing,
+    fillet_g2_with_g2_corners_removing, fillet_radii, fillet_tapered, fillet_two_distances, fillet_variable, fillet_variable_points,
+    fillet_variable_spline, fillet_variable_spline_chain,
 };
 #[cfg(feature = "solidcore")]
 mod closest;
@@ -184,7 +188,7 @@ pub mod mesh_edit;
 mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
-    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cut_in_turn, cylinder, delete_faces,
     delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
     face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
     loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
@@ -268,6 +272,8 @@ pub use solidcraft_kernel_api::op_values::{
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint, SpaceLoftSection,
     Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
+/// Which side of a curve an offset on a face goes to.
+pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
@@ -275,8 +281,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
-    OffsetKeptApart, RailFit, SweepOrientation, ThickWall, TrimKeep,
+    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, FirstFace, OffsetCause,
+    OffsetCorners, OffsetKeptApart, RailFit, SweepOrientation, ThickWall, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
@@ -351,6 +357,13 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
 /// until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
+/// `[width, asked]` of a chamfer built narrower than asked (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
+    None
+}
+
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]
 #[derive(Debug)]
@@ -393,6 +406,12 @@ impl FilletOverflowScope {
     /// Whether a fillet made meanwhile left a ride on an edge out: never, no fillet is made.
     #[must_use]
     pub fn left_a_ride(&self) -> bool {
+        false
+    }
+
+    /// Whether a chamfer made meanwhile cut past an edge it was to keep: none is made.
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
         false
     }
 }
@@ -465,10 +484,13 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, fill_closed_shells,
-    morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
+    morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, stitch_order, stitch_ranked,
+    unstitch, unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
+#[cfg(feature = "solidcore")]
+pub use surface_ops::stitch_as_surface;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;

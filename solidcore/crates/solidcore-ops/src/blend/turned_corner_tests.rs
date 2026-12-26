@@ -1,4 +1,4 @@
-//! T-7759: a turned sphere-seam pass ([`pass_turning_corner_seams`]) that builds and is then
+//! T-7759: a turned sphere-seam pass ([`pass_turning_sphere_seams_first`]) that builds and is then
 //! discarded leaves nothing behind for the pass that runs after it: that pass gives what it gives
 //! with no turned pass tried at all (the pass as before T-7759), to the last bit, and the blend
 //! reports the same faces as made ([`Blended::made`], read from the kernel's face log, which
@@ -148,4 +148,29 @@ fn a_discarded_turned_pass_puts_back_what_it_left_behind() {
         assert_eq!(left(&k, &stopped, &trim), expected, "kept {kept}");
     }
     crate::session::note_back(None);
+}
+
+/// Whether a pass met an edge it could not map is put back with the rest: a discarded pass
+/// leaves it as it was given, set or not, and one that built keeps its own.
+#[test]
+fn a_discarded_turned_pass_puts_back_the_unmapped_edge_note() {
+    for given in [false, true] {
+        for kept in [false, true] {
+            let (mut k, mut stopped) = (Kernel::default(), Stopped::default());
+            let trim = ConcaveTrim::on();
+            trim.unmapped_edge.set(given);
+            let r = kept_or_put_back(&mut k, &mut stopped, &trim, |_, _| {
+                trim.unmapped_edge.set(!given);
+                Ok(if kept { Ok(()) } else { Err(()) })
+            })
+            .unwrap();
+            assert_eq!(r.is_some(), kept);
+            let expected = if kept { !given } else { given };
+            assert_eq!(
+                trim.unmapped_edge.get(),
+                expected,
+                "given {given}, kept {kept}"
+            );
+        }
+    }
 }

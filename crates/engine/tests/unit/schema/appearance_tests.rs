@@ -477,11 +477,7 @@ fn favourite_refusals_name_the_command_called() {
         s.execute("appearance.favorite", &p).err().map(|e| e.to_string())
     };
     for level in [ParamCheck::Off, ParamCheck::Warn] {
-        assert_eq!(
-            error(json!({"look": {"appearance": "Copper"}}), level),
-            bad_params("appearance.favorite", "missing field `favorite`"),
-            "{level:?}"
-        );
+        assert_eq!(error(json!({"look": {"appearance": "Copper"}}), level), bad_params("appearance.favorite", "`favorite` is required"), "{level:?}");
     }
     assert_eq!(error(json!({"look": {"appearance": "Copper"}}), ParamCheck::Strict), bad_params("appearance.favorite", "`favorite` is required"));
     for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {

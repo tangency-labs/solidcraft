@@ -1062,6 +1062,43 @@ fn answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value
     reply.try_recv().expect("answered")
 }
 
+/// #13480: the reported plate must be built beside the window, including adoption of each
+/// successive modelled thread. Count evaluations on the window instead of timing frames.
+/// Priming reuses feature results while still visiting the timeline. The cumulative
+/// recomputed counter counts actual feature builds, unlike Progress::features(), which
+/// counts visits even when a primed result supplies the exact geometry.
+#[test]
+fn four_modelled_plate_threads_do_not_evaluate_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let mut commands = vec![("solid.box", json!({"length": "60", "width": "40", "height": "5"}))];
+    for (x, y) in [(15, 10), (45, 10), (15, 30), (45, 30)] {
+        commands.push(("solid.hole", json!({"position": [x, y, 5], "diameter": "5"})));
+    }
+    for (x, y) in [(12.5, 10), (42.5, 10), (12.5, 30), (42.5, 30)] {
+        commands.push(("solid.thread", json!({"face": [x, y, 2.5], "designation": "M6", "modeled": true})));
+    }
+    for (index, (command, params)) in commands.into_iter().enumerate() {
+        let built_before = h.app.session.model.recomputed;
+        {
+            let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            assert!(req.ticket.take());
+            let left = h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App);
+            assert!(left.is_none(), "{command} computes beside the window");
+            let response = answered(&mut h, &reply);
+            assert_eq!(response["ok"], true, "{command}: {response}");
+        }
+        // Model::evaluate increments recomputed only on a cache/primed miss that builds
+        // a feature. Progress counts every timeline visit, so its nonzero count cannot
+        // establish window-thread geometry work. No feature needs rebuilding on adoption.
+        assert_eq!(h.app.session.model.recomputed, built_before, "{command}: adoption must reuse the worker's geometry");
+        assert_eq!(h.app.session.doc.features.len(), index + 1);
+    }
+    h.step(&json!({"expect": {"bodies": 1}})).unwrap();
+}
+
 /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
 fn untimed(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
@@ -1516,6 +1553,228 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert_eq!(untimed(&acted["result"]), untimed(&at_once["result"]));
     assert!(*h.app.session.doc == *twin.app.session.doc, "the same design");
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
+}
+
+/// An agent's `engine.batch` sent through the control channel, run as `run_control` runs it: at
+/// once on the window thread in a headless app (`apply_off_thread` unset), otherwise with the save
+/// it ends with written on the save worker, as that save sent alone is (#29137). Its reply.
+fn batch_ending_with_a_save(h: &mut Harness, steps: serde_json::Value, off_thread: bool) -> serde_json::Value {
+    h.app.apply_off_thread = off_thread.then_some(Duration::ZERO);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps, "param_check": "warn"}));
+    h.app.run_control(&h.ctx, req);
+    if off_thread {
+        // The steps before the save ran here. The save is under way on the worker, and only the
+        // window's tick takes it up and answers the batch.
+        assert_eq!(h.app.saving.as_ref().map(crate::save_job::Saving::command), Some("file.save"), "the save is written on the worker");
+        assert!(reply.try_recv().is_err(), "answered once the save is taken up");
+        crate::save_job::tick(&mut h.app, true);
+    }
+    assert!(h.app.saving.is_none());
+    reply.try_recv().expect("the batch is answered")
+}
+
+/// A batch's reply, status line (text, error) and last echo, and whether the design is unsaved,
+/// with the file it saved to written `<file>`.
+type LeftByBatch = (serde_json::Value, Option<(String, bool)>, Option<String>, bool);
+
+fn left_by_batch(h: &Harness, reply: &serde_json::Value, path: &std::path::Path) -> LeftByBatch {
+    let path = path.to_string_lossy();
+    let named = |text: &str| text.replace(path.as_ref(), "<file>");
+    let mut reply = reply.clone();
+    if let Some(save) = reply.pointer_mut("/result/results/1")
+        && save.get("path").and_then(serde_json::Value::as_str) == Some(path.as_ref())
+    {
+        save["path"] = json!("<file>");
+    }
+    if let Some(err) = reply.pointer_mut("/result/failed/error")
+        && let Some(s) = err.as_str()
+    {
+        *err = json!(named(s));
+    }
+    let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
+    (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
+}
+
+/// The entries of two `.sc` files that differ, apart from the saved model's manifest
+/// (`cache/model.json`), which two saves by the same path already write differently (#28896).
+/// Both files have the same entries.
+fn sc_entries_differing(a: &std::path::Path, b: &std::path::Path) -> Vec<String> {
+    use std::io::Read as _;
+    let entries = |path: &std::path::Path| {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut entry = zip.by_index(i).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect::<std::collections::BTreeMap<String, Vec<u8>>>()
+    };
+    let (a, b) = (entries(a), entries(b));
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "the same entries");
+    a.iter().filter(|(name, bytes)| name.as_str() != "cache/model.json" && b.get(*name) != Some(*bytes)).map(|(name, _)| name.clone()).collect()
+}
+
+/// An agent's batch that sets the design's properties and then saves it held the window while
+/// the file was written, 3.5 to 4.7 s on a large assembly: a `file.save` sent alone is written on
+/// the save worker (#29137), but one ending a batch was written on the window thread. The steps
+/// before the save still run here; the save is now written on the worker, and the batch is
+/// answered once it is taken up, with the reply, file, design, history, echo and status line of
+/// the batch run at once on the window thread.
+#[test]
+fn a_batch_ending_with_a_save_writes_it_on_the_save_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let file = |h: &Harness, folder: &str| {
+        let dir = h.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("Plate.sc")
+    };
+    // The design gets its name and a file; each batch below writes it again to another file.
+    h.app.run("file.save", json!({"path": file(&h, "first")})).unwrap();
+    let steps = |path: &std::path::Path| {
+        json!([
+            {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+            {"command": "file.save", "params": {"path": path}},
+        ])
+    };
+    let (worker_file, here_file) = (file(&h, "worker"), file(&h, "here"));
+    let worker = batch_ending_with_a_save(&mut h, steps(&worker_file), true);
+    let worker_left = left_by_batch(&h, &worker, &worker_file);
+    assert_eq!(h.app.session.path.as_deref(), worker_file.to_str());
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    // The same batch from the same design, at once on the window thread.
+    h.app.run("edit.undo", json!({})).unwrap();
+    let here = batch_ending_with_a_save(&mut h, steps(&here_file), false);
+    let here_left = left_by_batch(&h, &here, &here_file);
+    assert_eq!(worker["ok"], true, "{worker}");
+    assert_eq!(worker["result"]["completed"], 2, "{worker}");
+    assert_eq!(worker["param_check"], "warn", "{worker}");
+    assert_eq!(worker_left, here_left);
+    assert!(!worker_left.3, "saved");
+    assert_eq!(h.app.session.doc.to_json(), doc);
+    assert_eq!(h.app.session.undo.len(), history);
+    assert_eq!(sc_entries_differing(&worker_file, &here_file), Vec::<String>::new());
+}
+
+/// A batch whose save, written on the save worker, fails answers as the batch run at once on the
+/// window thread: failed at the save's step, its design back at the batch's checkpoint, nothing
+/// written, and the same status line and echo.
+#[test]
+fn a_batch_whose_save_fails_on_the_save_worker_rolls_back_as_on_the_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let bad = h.dir.join("missing").join("Plate.sc");
+    let steps = json!([
+        {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+        {"command": "file.save", "params": {"path": bad}},
+    ]);
+    let here = batch_ending_with_a_save(&mut h, steps.clone(), false);
+    let here_left = left_by_batch(&h, &here, &bad);
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.status = None;
+    let worker = batch_ending_with_a_save(&mut h, steps, true);
+    assert_eq!(worker["result"]["failed"]["index"], 1, "{worker}");
+    assert_eq!(worker["result"]["rolled_back"], true, "{worker}");
+    assert_eq!(left_by_batch(&h, &worker, &bad), here_left);
+    assert!(here_left.1.as_ref().is_some_and(|(_, error)| *error), "{here_left:?}");
+    assert_eq!(h.app.session.doc.to_json(), doc, "back at the checkpoint, as at once");
+    assert_eq!(h.app.session.undo.len(), history);
+    assert!(!bad.exists());
+}
+
+#[test]
+fn a_batch_save_preserves_design_also_export_and_error_as_on_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("document.metadata.set", json!({"key": "also_export", "value": ["stl"]})).unwrap();
+    let file = |h: &Harness, folder: &str| {
+        let dir = h.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("Plate.sc")
+    };
+    h.app.run("file.save", json!({"path": file(&h, "first")})).unwrap();
+    let steps = |path: &std::path::Path| {
+        json!([
+            {"command": "document.metadata.set", "params": {"values": {"part_number": "P-101"}}},
+            {"command": "file.save", "params": {"path": path}},
+        ])
+    };
+    let (worker_file, here_file) = (file(&h, "worker"), file(&h, "here"));
+    let worker = batch_ending_with_a_save(&mut h, steps(&worker_file), true);
+    assert!(h.app.also_exports.is_empty(), "worker batch must write also_export inline, not start after_save twice");
+    assert!(worker_file.with_extension("stl").is_file(), "STL export must exist when batch save answers");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let here = batch_ending_with_a_save(&mut h, steps(&here_file), false);
+
+    let norm_export = |v: &serde_json::Value, dir: &std::path::Path| -> serde_json::Value {
+        let unquote = |p: std::path::PathBuf| {
+            let j = serde_json::to_string(&p).unwrap();
+            j[1..j.len() - 1].to_string()
+        };
+        let s = v.to_string().replace(&unquote(dir.join("Plate.sc")), "<sc>").replace(&unquote(dir.join("Plate.stl")), "<stl>");
+        serde_json::from_str(&s).unwrap()
+    };
+    let w_save = &worker["result"]["results"][1];
+    let h_save = &here["result"]["results"][1];
+    assert!(w_save["also_exported"].as_array().is_some_and(|a| !a.is_empty()), "{worker}");
+    assert_eq!(norm_export(w_save, worker_file.parent().unwrap()), norm_export(h_save, here_file.parent().unwrap()));
+
+    // Directory blocking the STL export path reports `also_exported[0].error` identically to inline.
+    let worker_bad = file(&h, "worker_bad");
+    std::fs::create_dir_all(worker_bad.with_extension("stl")).unwrap();
+    let here_bad = file(&h, "here_bad");
+    std::fs::create_dir_all(here_bad.with_extension("stl")).unwrap();
+    let wb_reply = batch_ending_with_a_save(&mut h, steps(&worker_bad), true);
+    h.app.run("edit.undo", json!({})).unwrap();
+    let hb_reply = batch_ending_with_a_save(&mut h, steps(&here_bad), false);
+    assert!(wb_reply["result"]["results"][1]["also_exported"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{wb_reply}");
+    assert_eq!(
+        norm_export(&wb_reply["result"]["results"][1], worker_bad.parent().unwrap()),
+        norm_export(&hb_reply["result"]["results"][1], here_bad.parent().unwrap()),
+    );
+}
+
+#[test]
+fn a_batch_whose_save_fails_rolls_back_even_when_file_load_is_queued() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.preferences.file_operations_wait = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let other_file = h.dir.join("other.sc");
+    h.app.run("file.save", json!({"path": other_file})).unwrap();
+    let before_doc = h.app.session.doc.to_json();
+    let before_history = h.app.session.undo.len();
+
+    let bad = h.dir.join("missing").join("Plate.sc");
+    let steps = json!([
+        {"command": "document.metadata.set", "params": {"values": {"part_number": "P-202"}}},
+        {"command": "file.save", "params": {"path": bad}},
+    ]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps}));
+    h.app.run_control(&h.ctx, req);
+    assert!(h.app.saving.is_some());
+
+    // Queue a file load while the batch's save is in flight (`file_operations_wait` holds it).
+    crate::file_load::begin(&mut h.app, other_file.to_str().unwrap(), false);
+    assert!(h.app.file_load.busy(), "load queued while save is in flight");
+
+    crate::save_job::tick(&mut h.app, true);
+    let got = reply.try_recv().expect("batch answers after save fails");
+    assert_eq!(got["result"]["rolled_back"], json!(true), "{got}");
+    assert_eq!(h.app.session.doc.to_json(), before_doc);
+    assert_eq!(h.app.session.undo.len(), before_history);
+    assert!(h.app.file_load.busy(), "queued load stays queued after rollback");
 }
 
 /// A model render (`ui.render`) of the active design, with its bodies labelled or not or hidden

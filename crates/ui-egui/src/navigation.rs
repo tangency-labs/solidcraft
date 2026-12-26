@@ -925,6 +925,7 @@ pub(crate) fn with_camera(app: &mut SolveApp, cam: &mut solidcraft_viewport::Cam
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ViewDrag {
     button_nav: Option<crate::viewport::ButtonNav>,
+    chord_origin: Option<Pos2>,
     primary_nav: Option<NavMode>,
     modifier_nav: Option<(NavMode, Pos2)>,
     right_drag: bool,
@@ -948,6 +949,7 @@ impl ViewDrag {
     pub(crate) fn swap(&mut self, app: &mut SolveApp) {
         let v = &mut app.viewport;
         std::mem::swap(&mut self.button_nav, &mut v.button_nav);
+        std::mem::swap(&mut self.chord_origin, &mut v.chord_origin);
         std::mem::swap(&mut self.primary_nav, &mut v.primary_nav);
         std::mem::swap(&mut self.modifier_nav, &mut v.modifier_nav);
         std::mem::swap(&mut self.right_drag, &mut v.right_drag);
@@ -1026,6 +1028,43 @@ pub(crate) fn hold_perspective_distance(app: &mut SolveApp) {
     }
 }
 
+/// On the web a side tap under a held middle button can arrive as two pointer moves.
+/// Read the button masks directly. Synthesizing clicks at the final pointer position
+/// would also click any control the drag has crossed.
+fn middle_tap_in_moves(app: &SolveApp) -> bool {
+    use crate::input_sources::{Phase, PointerEvent, Source};
+    use crate::prefs::{NavButton, nav_chord};
+    let frame = app.pointers.frame();
+    if frame.lost || frame.dropped != 0 {
+        return false;
+    }
+    let mut mouse = frame.events.iter().rev().filter(|e| e.source == Source::Mouse);
+    let Some(last) = mouse.next() else { return false };
+    let held = |e: &PointerEvent| e.on_canvas && e.phase == Phase::Move && e.id == last.id && e.buttons & 4 != 0;
+    held(last)
+        && mouse.take_while(|e| held(e)).any(|e| {
+            let released = e.buttons & !last.buttons;
+            (released & 1 != 0 && nav_chord(app, NavButton::Left).is_some()) || (released & 2 != 0 && nav_chord(app, NavButton::Right).is_some())
+        })
+}
+
+/// A quick side click can arrive in the same frame as the middle press. egui's shared
+/// press origin is then gone. Read back only as far as this middle press, so an earlier
+/// click (or a previous drag) cannot put a fresh pan into zoom.
+fn middle_chord_start(app: &SolveApp, input: &egui::InputState) -> (Option<Pos2>, bool) {
+    use egui::PointerButton::{Middle, Primary, Secondary};
+    let mut tapped = middle_tap_in_moves(app);
+    for event in input.events.iter().rev() {
+        let egui::Event::PointerButton { pos, button, pressed: true, .. } = event else { continue };
+        match button {
+            Middle => return (Some(*pos), tapped),
+            Primary | Secondary => tapped |= crate::prefs::nav_chord(app, crate::prefs::NavButton::of_pointer(*button)).is_some(),
+            _ => {}
+        }
+    }
+    (None, tapped)
+}
+
 fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: NavCanvas) -> CameraInput {
     let (caps, sheet) = match canvas {
         NavCanvas::View(caps) => (caps, false),
@@ -1055,6 +1094,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // too, as their key still turns them off there; only the view's own input stops at them.
     let toggled_hover = hover.filter(|_| app.viewport.nav_toggle.is_some());
     let hover = hover.filter(|p| !crate::shell::covered(app, *p));
+    let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
+    let (middle_press, tapped) = if release.is_some() { ui.input(|i| middle_chord_start(app, i)) } else { (None, false) };
     // A drag that starts this frame starts where its button went down: the pointer's motion before
     // it (frames skipped over a still view, #17104, bring it all in one) is not the drag's (#19477).
     // Only a start: a button pressed while another is already held keeps the running drag's motion.
@@ -1062,7 +1103,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         .input(|i| {
             let starts =
                 i.pointer.any_pressed() && egui::PointerButton::ALL.iter().all(|b| !i.pointer.button_down(*b) || i.pointer.button_pressed(*b));
-            starts.then(|| i.pointer.press_origin().zip(i.pointer.latest_pos()).map(|(from, to)| to - from)).flatten()
+            starts.then(|| middle_press.or_else(|| i.pointer.press_origin()).zip(i.pointer.latest_pos()).map(|(from, to)| to - from)).flatten()
         })
         .filter(|d| d.is_finite())
         .unwrap_or(delta);
@@ -1112,6 +1153,16 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
     // also what the next orbit turns about. A double-click (Home or Fit) keeps its own meaning.
     middle_click_recentre(app, ui, inside, rect, middle_double);
+    // A release and a new press can share a frame. Only retire the old chord once its
+    // release has been classified, then arm the fresh press for a click or a drag.
+    if let Some(at) = middle_press {
+        app.viewport.chord_latched = false;
+        app.viewport.chord_press = true;
+        app.viewport.chord_origin = Some(at);
+        app.viewport.button_nav = None;
+    } else if release.is_none() {
+        app.viewport.chord_origin = None;
+    }
     // The 3D mouse's motion this frame, with what this page's camera may do.
     if !app.viewport.card {
         device(app, rect, caps);
@@ -1441,8 +1492,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     };
     // The full canvas response can report a drag whose press belonged to a panel above it.
     // A camera drag that started in free space keeps its capture when it crosses a panel.
-    let press_in_view = ui
-        .input(|input| input.pointer.press_origin())
+    let press_in_view = middle_press
+        .or_else(|| ui.input(|input| input.pointer.press_origin()))
         .is_some_and(|at| input_rect.contains(at) && !on_control(at) && !crate::shell::covered(app, at));
     // A second button held during a middle drag switches it to the preset's chord while it is held
     // (NX: middle + right pans, middle + left zooms, #22063); letting go goes back to the middle
@@ -1460,12 +1511,6 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // with the middle button still down switches the rest of the drag to the preset's release mode
     // (zoom) instead of going back to the middle drag's own mode; pressing it again turns the view
     // again. The hand never lifts the middle button. Letting the middle button go ends it.
-    let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
-    // A tap pressed and let go between two frames is never seen held, only pressed: it latches too.
-    let tapped = ui.input(|i| {
-        (i.pointer.secondary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some())
-            || (i.pointer.primary_pressed() && crate::prefs::nav_chord(app, crate::prefs::NavButton::Left).is_some())
-    });
     if release.is_none() {
         app.viewport.chord_latched = false;
     } else if chord.is_some() || tapped {
@@ -1682,7 +1727,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 // Opt-in drag-zoom holds the press point (#7435). Following the moving pointer
                 // would slide the zoom away from what was pressed on.
                 Some(NavMode::Zoom) => {
-                    let press = ui.input(|i| i.pointer.press_origin());
+                    let press = app.viewport.chord_origin.or_else(|| ui.input(|i| i.pointer.press_origin()));
                     let anchor = model_zoom_anchor(app, rect, press.or(hover), caps.orbit);
                     let sign = if crate::prefs::nav_preset(&app.preferences.nav).reverse_drag_zoom { -1.0 } else { 1.0 };
                     let horizontal = app.preferences.nav == "maya"
@@ -2247,6 +2292,11 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect,
     }
     // egui pairs clicks of any buttons; the first click must have been the middle one too (or
     // both arrive in this frame).
+    // A chord release cannot be either half of a middle double-click.
+    if middle && app.viewport.chord_latched {
+        app.viewport.middle_clicked = false;
+        return false;
+    }
     let go = double && inside && !other && (app.viewport.middle_clicked || releases >= 2);
     app.viewport.middle_clicked = if other || dragging || go { false } else { middle || app.viewport.middle_clicked };
     if !go {
@@ -6175,6 +6225,115 @@ mod tests {
         let (a, b) = drag(&mut frame, &mut app, &mut at, vec2(0.0, 10.0));
         assert_eq!((a.yaw, a.pitch, a.distance), (b.yaw, b.pitch, b.distance), "Fusion's middle drag stays a pan");
         assert!((a.target - b.target).len2() > 1e-12);
+    }
+
+    #[test]
+    fn catia_a_side_tap_can_share_the_first_frame_with_the_middle_press() {
+        use egui::{
+            Event, Modifiers,
+            PointerButton::{Middle, Primary, Secondary},
+            vec2,
+        };
+        for side in [Primary, Secondary] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+            h.app.preferences.zoom_stop_at_model = true;
+            h.app.run("solid.box", serde_json::json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            h.settle();
+            let [x, y] = h.at(&serde_json::json!({"world": [20, 15, 20]})).unwrap();
+            let at = egui::pos2(x as f32, y as f32);
+            let rect = h.app.viewport.rect.unwrap();
+            let proj = super::projection(&h.app, rect);
+            let point = crate::viewport::surface_under(&mut h.app, &proj, at).unwrap();
+            let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            h.frame_with(vec![Event::PointerMoved(at)]);
+            let before = h.app.cam;
+            h.frame_with(vec![button(at, Middle, true), button(at, side, true), button(at, side, false)]);
+            assert!(h.app.session.selection.is_empty(), "{side:?}: the tap over the box picks nothing");
+            let up = at - vec2(0.0, 40.0);
+            h.frame_with(vec![Event::PointerMoved(up)]);
+            let zoomed = h.app.cam;
+            assert!(zoomed.distance < before.distance, "{side:?}: the tap zooms without a prior pan");
+            assert_eq!(zoomed.back(), before.back());
+            let screen = super::projection(&h.app, rect).to_screen(point).unwrap();
+            assert!(screen.distance(at) < 0.1, "zoom holds the middle press at {at:?}, got {screen:?}");
+            assert!(h.app.viewport.context_menu.is_none());
+            assert!(h.app.session.selection.is_empty());
+
+            // The release and a new middle press can also arrive together.
+            h.frame_with(vec![button(up, Middle, false), button(up, Middle, true)]);
+            assert_eq!(h.app.cam.target, zoomed.target, "the previous chord does not centre");
+            assert!(h.app.viewport.centred_pivot.is_none());
+            h.frame_with(vec![Event::PointerMoved(at)]);
+            assert_eq!(h.app.cam.distance, zoomed.distance);
+            assert_ne!(h.app.cam.target, zoomed.target, "the fresh drag pans");
+        }
+    }
+
+    #[test]
+    fn catia_a_tap_reported_only_in_pointer_moves_zooms_without_a_click() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use egui::{Event, Modifiers, PointerButton, vec2};
+        for (buttons, lost) in [(5, false), (6, false), (6, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+            h.frames(3);
+            let at = h.app.viewport.rect.unwrap().center();
+            h.frame_with(vec![Event::PointerMoved(at)]);
+            h.frame_with(vec![Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE }]);
+            let before = h.app.cam;
+            let mut input = PointerFrame { lost, ..Default::default() };
+            for mask in [buttons, 4] {
+                let mut event = PointerEvent::new(Source::Mouse, 1, Phase::Move, at, 0.0);
+                event.buttons = mask;
+                input.push(event);
+            }
+            h.frame_with_input(vec![Event::PointerMoved(at)], input);
+            assert!(!h.ctx.input(|i| i.pointer.any_click()));
+            h.frame_with(vec![Event::PointerMoved(at - vec2(0.0, 40.0))]);
+            assert_eq!(h.app.cam.distance < before.distance, !lost, "buttons={buttons}, lost={lost}");
+        }
+    }
+
+    #[test]
+    fn catia_a_two_button_turn_in_one_frame_starts_at_the_middle_press() {
+        use egui::{Event, Modifiers, PointerButton, vec2};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+        h.frames(3);
+        let at = h.app.viewport.rect.unwrap().center();
+        let end = at + vec2(30.0, 0.0);
+        h.frame_with(vec![Event::PointerMoved(at)]);
+        let before = h.app.cam;
+        h.frame_with(vec![
+            Event::PointerButton { pos: at, button: PointerButton::Middle, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerMoved(end),
+            Event::PointerButton { pos: end, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        assert_ne!(h.app.cam.back(), before.back(), "the second press must not discard the movement");
+    }
+
+    #[test]
+    fn catia_a_middle_click_can_start_in_the_chord_release_frame() {
+        use egui::{
+            Event, Modifiers,
+            PointerButton::{Middle, Secondary},
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+        h.frames(3);
+        let at = h.app.viewport.rect.unwrap().center();
+        let press = |button, pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+        h.frame_with(vec![Event::PointerMoved(at)]);
+        h.frame_with(vec![press(Middle, true), press(Secondary, true), press(Secondary, false)]);
+        h.frame_with(vec![press(Middle, false), press(Middle, true)]);
+        assert!(h.app.viewport.centred_pivot.is_none(), "a stationary chord does not centre");
+        h.frame_with(vec![press(Middle, false)]);
+        assert!(h.app.viewport.centred_pivot.is_some(), "the fresh middle click centres");
     }
 
     /// #14589: with the CATIA preset, a middle drag pans, holding left or right too turns the view,

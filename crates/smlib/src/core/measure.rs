@@ -64,14 +64,15 @@ fn measure_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Str
 
 /// `smlib_brep_bounds`: `SmBrep::CalculateTightBoundingBox` ([`Body::bounds`]); no box (not
 /// finite, or its corners out of order) is the capi's rejected input.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 pub(crate) fn bounds(body: &Body) -> Result<([f64; 3], [f64; 3])> {
     ops_as(
         "bounds",
         &[("brep", body)],
-        |call, e, detail| match e {
-            solidcore_ops::Error::Status(solidcore_ops::error::INVALID_INPUT) => Error::Rejected { operation: OP, reason: "no box" },
-            e => super::call::error(call, e, detail),
+        |call, e, detail| {
+            if e.is_input_rejected_without_reason() {
+                return Error::Rejected { operation: OP, reason: "no box" };
+            }
+            super::call::error(call, e, detail)
         },
         || body.bounds(),
     )
@@ -122,6 +123,38 @@ pub(crate) fn curve_face_gap_bound(
     })
 }
 
+/// [`curve_face_gap_bound`] to the side of the face's domain that the curve runs along:
+/// [`Body::curve_face_side_gap_bound`].
+pub(crate) fn curve_face_side_gap_bound(
+    body: &Body,
+    curve: &solidcore_record::brep::Curve,
+    interval: [f64; 2],
+    face: usize,
+    floor: f64,
+) -> Result<Option<f64>> {
+    if body.kernel_left_unfinished() {
+        return Err(Error::Internal("curve_face_side_gap_bound: the body was left unfinished by an earlier panic".to_owned()));
+    }
+    if !(interval[0].is_finite() && interval[1].is_finite() && interval[0] < interval[1] && floor.is_finite() && floor >= 0.0) {
+        return Err(Error::Argument);
+    }
+    // a circle or ellipse is the kernel's exact rational spline, over its interval there
+    let (curve, interval) = match crate::stop::unstoppable(|| {
+        ops_on("curve_face_side_gap_bound", &[], || solidcore_ops::curve_gap::GapCurve::of_conic(curve, interval))
+    })? {
+        Some(found) => found,
+        None => (solidcore_ops::curve_gap::GapCurve::new(curve).ok_or(Error::Argument)?, interval),
+    };
+    let order = body.own_order();
+    if face >= order.faces.len() {
+        return Ok(None);
+    }
+    // A read on a body itself is not stopped by a cancelled token (as before with `with_body`).
+    crate::stop::unstoppable(|| {
+        ops_on("curve_face_side_gap_bound", &[("brep", body)], || body.curve_face_side_gap_bound(&order, face, &curve, interval, floor))
+    })
+}
+
 /// `smlib_brep_classify_point`: `SmBrep::Point3DClassify` at the body's own zone tolerance
 /// (`SmTol::GetZoneTol3d` of the body), with boundary intersections, so a point within that
 /// tolerance of a vertex, an edge or a face is on the boundary and never decided by a ray; else
@@ -133,7 +166,7 @@ pub(crate) fn classify_point(body: &Body, p: [f64; 3]) -> Result<PointClass> {
     if !finite(&p) {
         return Err(Error::Argument);
     }
-    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Status(SM_ERR)))
+    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Rejected { operation: OP, reason: "no answer for the point" }))
 }
 
 /// [`classify_point`] for each of `points`, through one classification of the body
@@ -158,9 +191,6 @@ fn point_class(l: Result<PointLocation>) -> Result<PointClass> {
         PointLocation::Inside | PointLocation::Unsure { .. } => Ok(PointClass::Inside),
     }
 }
-
-/// `SM_ERR`.
-const SM_ERR: i32 = 1001;
 
 /// `smlib_brep_is_manifold_solid`: `SmApiBrepIsManifoldSolid`.
 pub(crate) fn is_manifold_solid(body: &Body) -> Result<bool> {
@@ -238,6 +268,11 @@ pub(crate) fn check_local(body: &Body, faces: &[usize], edges: &[usize], level: 
 pub(crate) fn face_flat_corners(body: &Body, face: usize) -> Result<Vec<[f64; 3]>> {
     let order = body.own_order();
     crate::stop::unstoppable(|| ops_on("face_flat_corners", &[("brep", body)], || body.face_flat_corners(&order, face)))
+}
+
+/// [`Body::has_trim_pole_at_middle`]. A body others read: a read is never stopped part way.
+pub(crate) fn has_trim_pole_at_middle(body: &Body) -> Result<bool> {
+    crate::stop::unstoppable(|| ops_on("has_trim_pole_at_middle", &[("brep", body)], || body.has_trim_pole_at_middle()))
 }
 
 /// The check's refusal as the capi words it: a test solidcore has not ported, or a body whose

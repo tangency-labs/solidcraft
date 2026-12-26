@@ -58,6 +58,27 @@ impl Brep {
         r
     }
 
+    /// A copy trimmed where the boundary of the closed solid `solid` meets it (its faces as they
+    /// are), keeping every region on the side of the solid `side` is on (inside its material, or
+    /// outside), or with `side` `None` the regions nearest `points`, as [`Brep::trim_sheet`]
+    /// picks them ([`solidcore_ops::trim::trim_sheet_by_solid`]). The operands and their
+    /// provenance are preserved. A solid that separates no region (or, keeping a side, leaves
+    /// every region on it), and a pick on the boundary or the cut, are [`crate::Error::Refused`]
+    /// (`CurveDoesNotCut`, `Unsupported`).
+    pub fn trim_sheet_by_solid(&self, solid: &Brep, side: Option<[f64; 3]>, points: &[[f64; 3]]) -> Result<Brep> {
+        use solidcore_ops::trim::SolidKeep;
+        let keep = match side {
+            Some(p) => SolidKeep::Side(p),
+            None => SolidKeep::Regions(points),
+        };
+        let r = core::call::ops_as("trim_sheet_by_solid", &[("brep", self.core()), ("solid", solid.core())], trim_refusal, || {
+            solidcore_ops::trim::trim_sheet_by_solid(self.core(), solid.core(), keep)
+        })
+        .map(Brep::made_core);
+        trace::made("trim_sheet_by_solid", &[self, solid], &r, || json!({"side": side, "points": points}));
+        r
+    }
+
     /// Copies of `self`, one for each connected region the complete bounded cutting `sheet` cuts
     /// it into, as [`Brep::trim_sheet`] cuts it: the cutter's faces as they are, never extended.
     /// Each copy keeps one region and drops the others. Together they are the whole of `self`.
@@ -119,7 +140,38 @@ impl Brep {
         how: Continuation,
         measure: Measure,
     ) -> Result<(Brep, Option<ExtendNote>)> {
-        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure) {
+        self.extend_sheet_impl(point, tolerance, distance, how, measure, false)
+    }
+
+    /// [`Brep::extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
+    /// whole-box face, for a caller growing one face taken from a multi-face sheet whose edge
+    /// count or neighbour sewing relies on those splits.
+    pub fn extend_sheet_keeping_splits(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        self.extend_sheet_impl(point, tolerance, distance, how, measure, true)
+    }
+
+    fn extend_sheet_impl(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+        keep_side_splits: bool,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        let res = if keep_side_splits {
+            core::trim::extend_sheet_keeping_splits(self.core(), point, tolerance, distance, how, measure)
+        } else {
+            core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure)
+        };
+        let (r, note) = match res {
             Ok((b, note)) => (Ok(Brep::made_core(b)), note),
             Err(e) => (Err(e), None),
         };
@@ -177,6 +229,28 @@ impl Brep {
             &[self],
             &r,
             || json!({"chains": chains.iter().map(|chain| trace::curves(chain)).collect::<Vec<_>>(), "points": points, "tolerance": tolerance}),
+        );
+        r
+    }
+}
+
+impl Brep {
+    /// A copy with each face cut along its own `chains` (the face, in SMLib's face order, and
+    /// curves on it meeting end to end), keeping the regions the faces nearest `points` lie in:
+    /// solidcore's `trim::trim_faces_by_curves`. A chain that bounds nothing is left out; the
+    /// refusals are [`Brep::trim_by_dropped_curves`]'s.
+    pub fn trim_faces_by_curves(&self, chains: &[(usize, Vec<Curve>)], points: &[[f64; 3]], tolerance: f64) -> Result<Brep> {
+        let given: Vec<(usize, Vec<solidcore_ops::sweep::Curve>)> =
+            chains.iter().map(|(face, chain)| (*face, chain.iter().map(ops_curve).collect())).collect();
+        let r = core::call::ops_as("trim_faces_by_curves", &[("brep", self.core())], trim_refusal, || {
+            solidcore_ops::trim::trim_faces_by_curves(self.core(), &given, points, tolerance)
+        })
+        .map(Brep::made_core);
+        trace::made(
+            "trim_faces_by_curves",
+            &[self],
+            &r,
+            || json!({"chains": chains.iter().map(|(face, chain)| json!({"face": face, "curves": trace::curves(chain)})).collect::<Vec<_>>(), "points": points, "tolerance": tolerance}),
         );
         r
     }
