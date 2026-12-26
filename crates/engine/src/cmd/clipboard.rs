@@ -157,13 +157,13 @@ pub(in crate::cmd) fn keep_axes_with_profiles(s: &mut Session, turned: &[Turned]
 }
 
 /// What [`Session::clipboard_ups`] keeps of `copied`, in the order of the history: only a Surface
-/// Chamfer by two sizes has an up to turn. Where the history is rolled back before one, its
+/// Chamfer that chooses by its up has one to turn. Where the history is rolled back before one, its
 /// surfaces are read in a copy of the design, built once, to the last of them.
 fn up_frames(s: &Session, copied: &[solidcraft_doc::Feature]) -> std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)> {
-    let two_sided = |f: &&solidcraft_doc::Feature| matches!(&f.kind, FeatureKind::SurfaceChamfer { distance2, angle, .. } if distance2.is_some() || angle.is_some());
-    let built = copied.iter().rfind(two_sided).and_then(|f| super::edit::built_to(s, f.id));
+    let by_up = |f: &&solidcraft_doc::Feature| f.kind.chamfers_by_up();
+    let built = copied.iter().rfind(by_up).and_then(|f| super::edit::built_to(s, f.id));
     let s = built.as_ref().unwrap_or(s);
-    copied.iter().filter(two_sided).filter_map(|f| Some((f.id, up_frame(s, f)?))).collect()
+    copied.iter().filter(by_up).filter_map(|f| Some((f.id, up_frame(s, f)?))).collect()
 }
 
 /// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer, in `s`, where what it is made on
@@ -1324,6 +1324,23 @@ mod tests {
             assert!((p.y - 3. - p.x * p.x).abs() < 1e-8, "{p:?}");
         }
         assert!(target.doc.param("t").is_none());
+    }
+
+    #[test]
+    fn foreign_sketch_paste_copies_a_range_parameter_named_as_the_variable() {
+        let mut source = Session::default();
+        run(&mut source, "parameters.add", json!({"name":"t","expression":"2"}));
+        run(&mut source, "sketch.create", json!({"plane":"XY","name":"Curve"}));
+        run(&mut source, "sketch.equation_curve", json!({"x":"t","y":"t * t","start":0,"end":"t"}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features":["Curve"]}));
+        let mut target = Session::default();
+        run(&mut target, "parameters.add", json!({"name":"t","expression":"9"}));
+        target.foreign_copy = source.foreign_copy.clone();
+        let id = run(&mut target, "timeline.paste", json!({"from_design":true}))["pasted"][0]["id"].as_u64().unwrap();
+        let state = target.model.state();
+        let equation = &state.sketch(id).unwrap().sketch.equations[0];
+        assert_eq!((equation.x.as_deref(), equation.y.as_str(), equation.end.as_str()), (Some("t"), "t * t", "t_2"));
     }
 
     /// Features pasted into a component placed elsewhere (offset and turned) are carried into its

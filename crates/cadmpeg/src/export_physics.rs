@@ -92,6 +92,7 @@ fn connector(path: Option<&[OccurrenceId]>, frame: Transform) -> Option<JointCon
                 domain: None,
                 witness: None,
                 resolved: None,
+                resolution: None,
             };
             let members = Members::new(vec![pick]).ok()?;
             vec![ConstructionInput {
@@ -223,6 +224,7 @@ pub(crate) fn build(
                 domain: None,
                 witness: None,
                 resolved: None,
+                resolution: None,
             })
             .collect();
         let selection = Members::new(picks).ok().map(|members| Selection { at: Anchor::Current, picks: Picks::Named(members), native: None });
