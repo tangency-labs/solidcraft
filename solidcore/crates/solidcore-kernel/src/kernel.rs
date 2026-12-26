@@ -430,6 +430,7 @@ struct LooseEdges {
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
     left_out: bool,
+    walls_left_out: bool,
     every_dip: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
@@ -460,6 +461,15 @@ impl AddedCrossings {
         }
     }
 
+    /// Those of a wall and a plane ([`Self::note_wall`]) stay left out, and a curve's are added.
+    #[must_use]
+    pub fn walls_left_out() -> Self {
+        Self {
+            walls_left_out: true,
+            ..Self::default()
+        }
+    }
+
     /// Such crossings are added, and [`AddedCrossings::dips`] holds those of every curve solved
     /// against a plane, also where no crossing was added to it: for an answer that is not to be
     /// trusted on its check alone.
@@ -472,7 +482,8 @@ impl AddedCrossings {
     }
 
     /// Whether the dips of every curve are noted ([`AddedCrossings::noting_every_dip`]).
-    pub(crate) const fn notes_every_dip(&self) -> bool {
+    #[must_use]
+    pub const fn notes_every_dip(&self) -> bool {
         self.every_dip
     }
 
@@ -481,8 +492,19 @@ impl AddedCrossings {
     pub fn watched(&self) -> Self {
         Self {
             left_out: self.left_out,
+            walls_left_out: self.walls_left_out,
             every_dip: self.every_dip,
             ..Self::default()
+        }
+    }
+
+    /// [`Self::watched`], with the crossings of a wall and a plane left out
+    /// ([`Self::walls_left_out`]).
+    #[must_use]
+    pub fn watched_without_walls(&self) -> Self {
+        Self {
+            walls_left_out: true,
+            ..self.watched()
         }
     }
 
@@ -561,6 +583,12 @@ impl ContactReadings {
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
     pub(crate) const fn adds_crossings(&self) -> bool {
         !self.crossings.left_out
+    }
+
+    /// Whether the crossings of a wall and a plane that the general intersector lost are added
+    /// ([`AddedCrossings::note_wall`]).
+    pub(crate) const fn adds_wall_crossings(&self) -> bool {
+        !(self.crossings.left_out || self.crossings.walls_left_out)
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.

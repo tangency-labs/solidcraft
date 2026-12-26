@@ -275,7 +275,26 @@ mod smlib {
             let (sa, sb, whole) = (a.smlib()?, b.smlib()?, result.map(Body::smlib).transpose()?);
             sa.refuting_point(&sb, kind(op), whole.as_deref(), dips).map_err(|e| failed("operation", e))
         };
-        match at() {
+        wrong_at(at())
+    }
+
+    /// [`refuted`] of `result`, the union of `bodies`.
+    fn union_refuted(bodies: &[&Body], result: &Body, dips: &[[f64; 3]]) -> Option<KernelError> {
+        if dips.is_empty() {
+            return None;
+        }
+        let at = || -> Result<Option<[f64; 3]>> {
+            let own = bodies.iter().map(|b| b.smlib()).collect::<Result<Vec<_>>>()?;
+            let breps: Vec<&solidcraft_smlib::Brep> = own.iter().map(|b| &**b).collect();
+            let whole = result.smlib()?;
+            solidcraft_smlib::Brep::refuting_point_of_union(&breps, &whole, dips).map_err(|e| failed("operation", e))
+        };
+        wrong_at(at())
+    }
+
+    /// The refusal of a result found wrong `at` a point, or the stop where the work was stopped.
+    fn wrong_at(at: Result<Option<[f64; 3]>>) -> Option<KernelError> {
+        match at {
             Ok(at) => at.map(|[x, y, z]| {
                 KernelError::Failed(format!(
                     "SMLib boolean: operation: the result is wrong at ({x}, {y}, {z}), where a side of one body dips through a face of the other and runs flush with it nearby: an intersection was missed"
@@ -496,7 +515,12 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
-            solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
+            solidcore_ops::session::settling_splits_held(
+                || union_all_as_read(bodies),
+                |r| stands(r.as_ref().map(Some)) && !lost(r),
+                whole,
+                |r, dips| union_refuted(bodies, r.as_ref().ok()?, dips).map(Err),
+            )
         };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);

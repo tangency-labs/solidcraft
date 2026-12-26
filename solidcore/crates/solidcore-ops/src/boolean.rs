@@ -265,6 +265,53 @@ pub fn refuting_point(
     Ok(None)
 }
 
+/// The first of `points` that shows `result` is not the union of `bodies`, as [`refuting_point`] finds
+/// it for two: where a point lies on the boundary of one body alone, the union is material if
+/// another holds the point, and has its boundary there if it is clear of every other. Where a point
+/// is clear of every boundary, the union is material if any body is.
+///
+/// # Errors
+/// Those of [`Body::locate_points`].
+pub fn refuting_point_of_union(
+    bodies: &[&Body],
+    result: &Body,
+    points: &[[f64; 3]],
+) -> Result<Option<[f64; 3]>> {
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let in_bodies = bodies
+        .iter()
+        .map(|b| b.locate_points(points))
+        .collect::<Result<Vec<_>>>()?;
+    let in_result = result.locate_points(points)?;
+    for (i, (point, found)) in points.iter().zip(&in_result).enumerate() {
+        let (mut on, mut inside, mut unsure) = (0_usize, false, false);
+        for located in &in_bodies {
+            match located.get(i) {
+                Some(Ok(PointLocation::OnBoundary)) => on += 1,
+                Some(Ok(PointLocation::Inside)) => inside = true,
+                Some(Ok(PointLocation::Outside)) => {}
+                Some(Ok(PointLocation::Unsure { .. }) | Err(_)) | None => unsure = true,
+            }
+        }
+        if on > 1 || unsure {
+            continue;
+        }
+        let known = match (inside, on) {
+            (true, _) => PointLocation::Inside,
+            (false, 0) => PointLocation::Outside,
+            (false, _) => PointLocation::OnBoundary,
+        };
+        match found {
+            Ok(PointLocation::Unsure { .. }) | Err(_) => {}
+            Ok(found) if *found == known => {}
+            Ok(_) => return Ok(Some(*point)),
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a body has material at a point located in it: `None` on its boundary, or where that is
 /// not told.
 const fn material_at(location: PointLocation) -> Option<bool> {
@@ -1880,6 +1927,35 @@ mod tests {
             refuted(BooleanOp::Subtract, Some(&a), &[on_both, both]),
             Some(both)
         );
+    }
+
+    /// #39245: three unit cubes along x, each 0.6 on from the one before. The middle of the first's
+    /// end face lies in the second alone, that of the second's in the third, and that of the
+    /// first's start face is clear of both. The union of all three passes at each. Without the third cube
+    /// or the first it is shown wrong, and a point on two of the boundaries shows nothing.
+    #[test]
+    fn a_point_on_one_boundary_shows_a_union_of_three_that_lost_a_part() {
+        all_fixes();
+        let cubes = [0.0, 0.6, 1.2].map(|x| cube([x, 0.0, 0.0]));
+        let bodies: Vec<&Body> = cubes.iter().collect();
+        let (first, second, clear) = ([1.0, 0.5, 0.5], [1.6, 0.5, 0.5], [0.0, 0.5, 0.5]);
+        let of = |given: &[&Body]| union_all(given.iter().map(|b| b.copy().unwrap()).collect());
+        let refuted = |result: &Body, points: &[[f64; 3]]| {
+            refuting_point_of_union(&bodies, result, points).unwrap()
+        };
+        let whole = of(&bodies).unwrap();
+        assert_eq!(refuted(&whole, &[first, second, clear]), None);
+        let (no_third, no_first) = (of(&bodies[..2]).unwrap(), of(&bodies[1..]).unwrap());
+        assert_eq!(refuted(&no_third, &[clear, second]), Some(second));
+        assert_eq!(refuted(&no_first, &[second, clear]), Some(clear));
+        // on a side of the first and of the second, and clear of the third cube
+        let shared = [0.8, 0.0, 0.5];
+        assert_eq!(refuted(&cubes[2], &[shared, [3.0; 3]]), None);
+        assert_eq!(refuted(&no_first, &[]), None);
+        // clear of every boundary: in the first cube alone, and outside all three
+        let (within, outside) = ([0.3, 0.5, 0.5], [3.0; 3]);
+        assert_eq!(refuted(&whole, &[within, outside]), None);
+        assert_eq!(refuted(&no_first, &[outside, within]), Some(within));
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each

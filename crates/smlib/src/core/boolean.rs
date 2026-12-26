@@ -58,6 +58,11 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points))
 }
 
+/// The first of `points` that shows `result` is not the union of `bodies` ([`ops::refuting_point_of_union`]).
+pub(crate) fn refuting_point_of_union(bodies: &[&Body], result: &Body, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+    call::ops_on("classify_points", &operands(bodies), || ops::refuting_point_of_union(bodies, result, points))
+}
+
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
 /// copies are the operation's to consume, so they are not copied again. A boolean of tagged
 /// copies made them and then copied them both, the larger operand's copy as dear as the
