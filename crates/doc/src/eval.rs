@@ -837,6 +837,13 @@ impl ModelBody {
         found
     }
 
+    /// Edge `index`'s midpoint and length on its exact curve, never on the polyline
+    /// [`ModelBody::edge_measures`] falls back on: `None` where the kernel gives no exact curve or no
+    /// measure.
+    pub fn exact_edge_measure(&self, index: usize) -> Option<(Vec3, f64)> {
+        exact_mid_and_length(&self.body, index)
+    }
+
     /// A box around the body without meshing it ([`Body::outline_bounds`]), worked out once.
     pub fn outline_bounds(&self) -> solidcraft_geom::Aabb3 {
         match self.outline.get_or_init(|| (self.body.clone(), self.body.outline_bounds())) {
