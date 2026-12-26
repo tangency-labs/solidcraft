@@ -278,11 +278,14 @@ fn a_refused_result_is_called_open_only_where_it_is() {
     })
     .unwrap();
     let (open, turned) = (refusal(&rectangle(0.0, 0.0, 10.0, 10.0)), refusal(&Body::from_kernel(turned)));
-    for e in [super::call::error("smlib_chamfer", open, None), super::call::error("smlib_chamfer", turned, None)] {
-        assert!(e.is_no_solid(), "{e:?}");
+    for (what, refused, is_open) in [("open square", open, true), ("turned box", turned, false)] {
+        let e = super::call::error("smlib_chamfer", refused, None);
+        assert_eq!(matches!(e, Error::NotSolid), is_open, "{what}: {e:?}");
+        assert_eq!(matches!(e, Error::ResultRefused(_)), !is_open, "{what}: {e:?}");
+        assert!(e.is_no_solid(), "{what}: {e:?}");
         let words = e.to_string();
-        assert_eq!(words == "SMLib's result is not a closed solid", e == Error::NotSolid, "{words}");
-        assert_eq!(words.contains("closed solid"), e == Error::NotSolid, "{words}");
+        assert_eq!(words == "SMLib's result is not a closed solid", is_open, "{words}");
+        assert_eq!(words.contains("closed solid"), is_open, "{words}");
         // an edge among the picks, a size that fits, a kind of input not taken yet
         for read in ["at the edge at (", "the largest ", "builds at", "not supported", "larger than", "only "] {
             assert!(!words.contains(read), "{words}");
