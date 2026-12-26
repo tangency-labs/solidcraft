@@ -85,12 +85,13 @@ struct Chosen {
     id: ObjectId,
     /// The name being typed.
     name: String,
-    /// The window's picks when it was chosen: another pick is about something else.
+    /// The window's picks when it was chosen: another pick is about something else. While it is
+    /// picked again, the picks as they were in the last frame.
     beside: Vec<Sel>,
     /// The window's picks are to replace what it measures.
     picking: bool,
     /// The frame its buttons came up in: they stand under the list, which a short window ends with,
-    /// so they are brought into view then, for each measurement picked.
+    /// so they are brought into view then, for each measurement chosen and each pick.
     shown: Option<u64>,
 }
 
@@ -439,6 +440,10 @@ fn chosen_rows(
     let Some(chosen) = &mut draft.chosen else { return };
     let mut act = None;
     if chosen.picking {
+        // The results above change with each pick and push the buttons along.
+        if chosen.beside != picks {
+            (chosen.beside, chosen.shown) = (picks.to_vec(), None);
+        }
         let two = *wanted(&kept.value).start() == 2;
         let hint = if two { tr!("measure.kept_pick_two", name = &kept.name) } else { tr!("measure.kept_pick_one", name = &kept.name) };
         let refused = picks.iter().find_map(|pick| app.session.measurement_refusal(pick)).map(not_kept);
