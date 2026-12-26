@@ -1918,7 +1918,10 @@ impl SolveApp {
             let warm_progress = progress.clone();
             let reported = progress.clone();
             let names = plugin_names(self, &params);
+            // The plugin reads the window's language with `control.locale` (#31599).
+            let language = self.preferences.language.clone();
             let Some(done) = spawn(scope, progress, move || {
+                let _language = solidcraft_ui_text::scope(&language);
                 #[cfg(test)]
                 if let Some(gate) = gate {
                     let _ = gate.lock().ok()?.recv();
@@ -3517,7 +3520,10 @@ fn offload_background_chat_control(
         let entry = params.get("entry").and_then(Value::as_str).unwrap_or_default();
         let folder = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let names = (folder, entry.to_string());
+        // The plugin reads the window's language with `control.locale` (#31599).
+        let language = bg.preferences.language.clone();
         let Some(done) = spawn(scope, progress, move || {
+            let _language = solidcraft_ui_text::scope(&language);
             #[cfg(test)]
             if let Some(gate) = gate {
                 let _ = gate.lock().ok()?.recv();

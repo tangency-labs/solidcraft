@@ -415,6 +415,13 @@ pub trait PluginHost {
     /// that do not report it need not implement it.
     fn run_usage(&mut self, _usage: RunUsage) {}
 
+    /// The language of the app's interface as a BCP 47 tag, which a guest reads with
+    /// `control.locale`. Hosts without an interface language keep the default, English. The
+    /// runtime gives the guest [`language_tag`] of this answer.
+    fn ui_language(&self) -> &str {
+        "en"
+    }
+
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
         Err(HostError::InteractiveRequired { entry: entry.into() })
@@ -555,6 +562,28 @@ pub trait PluginHost {
     fn ui_show_panel(&mut self, _panel: &str, _visible: bool) -> Result<()> {
         Err(HostError::Unsupported { reason: "plugin panels are unavailable".into() })
     }
+}
+
+/// `tag` when it has the shape of a BCP 47 language tag (a 2 to 8 letter language, then
+/// subtags of 1 to 8 ASCII letters or digits, joined by `-`, at most 35 bytes in all), else
+/// "en". A one-character subtag opens an extension (`de-u-co-phonebk`) or private use
+/// (`en-x-private`), so a subtag must follow it. A guest reading `control.locale` gets a tag it
+/// can parse, whatever the host gives.
+pub fn language_tag(tag: &str) -> &str {
+    let subtags: Vec<&str> = tag.split('-').collect();
+    let language = subtags.first().is_some_and(|s| (2..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()));
+    let rest = subtags.iter().skip(1).all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    // After `x` (private use) any subtags may follow; before it, an extension's singleton needs
+    // a subtag of 2 to 8 characters after it.
+    let private = subtags.iter().skip(1).position(|s| s.eq_ignore_ascii_case("x")).map_or(subtags.len(), |at| at + 1);
+    let singletons_closed = subtags
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(private)
+        .filter(|(_, s)| s.len() == 1)
+        .all(|(at, _)| subtags.get(at + 1).is_some_and(|next| at == private || next.len() >= 2));
+    if tag.len() <= 35 && language && rest && singletons_closed { tag } else { "en" }
 }
 
 /// User-owned ceilings, separate from the package's exact content-approved request.

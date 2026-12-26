@@ -569,6 +569,10 @@ impl<H: PluginHost> control::Host for State<H> {
             deadline_ms: self.deadline.budget_ms,
         }
     }
+    /// Like `usage`, an observation that spends no host call.
+    fn locale(&mut self) -> String {
+        craft_plugin::language_tag(self.host.ui_language()).to_owned()
+    }
     fn progress(&mut self, fraction: f32, message: String) {
         if self.check().is_err() {
             return;

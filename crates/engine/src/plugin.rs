@@ -867,6 +867,7 @@ fn update_dialog_with_schema(
             messages: Vec::new(),
             usage: None,
             user_data: None,
+            language: solidcraft_ui_text::language(),
         };
         let (host, result) = craft_plugin_wasm::dialog_fields(
             host,
@@ -1120,6 +1121,7 @@ fn run_package(
             messages: Vec::new(),
             usage: None,
             user_data: None,
+            language: solidcraft_ui_text::language(),
         };
         let approved = host.granted_folders();
         let file_read_folders = approved_file_folders(&approved, &rt.permissions.files, false);
@@ -1216,6 +1218,9 @@ pub struct SolidCraftHost {
     usage: Option<craft_plugin::RunUsage>,
     /// User settings staged for this call; never copied into a document or undo snapshot.
     user_data: Option<user_storage::Pending>,
+    /// The interface language of the thread that made this host, which `control.locale` gives
+    /// the plugin. Read there, because the plugin may run on a thread of its own.
+    language: &'static str,
 }
 
 impl SolidCraftHost {
@@ -1296,6 +1301,9 @@ pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", 
 impl PluginHost for SolidCraftHost {
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
+    }
+    fn ui_language(&self) -> &str {
+        self.language
     }
 
     fn open_form(&mut self, entry: &str, params: &Value) -> craft_plugin::Result<()> {

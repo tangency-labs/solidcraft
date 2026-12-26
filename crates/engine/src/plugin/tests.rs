@@ -250,6 +250,7 @@ fn edit_form_takes_vertex_picks_on_a_body_that_exists() {
 fn deferred_forms_are_scoped_to_interactive_plugin_entries_and_rollback() {
     let mut host = SolidCraftHost {
         user_data: None,
+        language: "en",
         session: Session::default(),
         input_folders: Vec::new(),
         transaction: None,
@@ -675,6 +676,7 @@ fn layout_file_budgets_are_separate_from_manifest_and_count_distinct_files() {
 fn design_host(session: Session) -> SolidCraftHost {
     SolidCraftHost {
         user_data: None,
+        language: "en",
         session,
         input_folders: Vec::new(),
         transaction: None,
@@ -983,6 +985,7 @@ fn panel_host() -> SolidCraftHost {
     session.plugin_state.ui_caller = Some("sample".into());
     SolidCraftHost {
         user_data: None,
+        language: "en",
         session,
         input_folders: Vec::new(),
         transaction: None,
@@ -1183,6 +1186,7 @@ fn an_importer_checks_its_own_design_apart_from_the_open_one() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     let mut made = Session::new(solidcraft_doc::Document::new("Bracket"));
     made.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
@@ -1219,6 +1223,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     let catalog = host.command_catalog();
     let built = crate::command_specs().into_iter().filter(|c| c.planned.is_none()).count();
@@ -1298,6 +1303,7 @@ fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.begin_transaction().unwrap();
     host.run_command("sketch.insert_dxf", &json!({"text": dxf, "sketch": sketch})).unwrap();
@@ -1341,6 +1347,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.begin_transaction().unwrap();
     craft_plugin::PluginHost::log_level(&mut host, craft_plugin::LogLevel::Warn, "mortise cheek 6.0 mm under 8 mm");
@@ -1427,6 +1434,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.begin_transaction().unwrap();
     let inserted = host.run_command("file.insert_step", &json!({"path":source_path}));
@@ -1474,6 +1482,7 @@ fn read_only_grant_refuses_step_split_to_files() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.session.plugin_state.file_grants = vec![
         FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
@@ -1530,6 +1539,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.session.plugin_state.file_grants = vec![
         FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
@@ -1597,6 +1607,7 @@ fn drawing_file_commands_use_granted_folders_with_read_and_write_scopes() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     no_file.begin_transaction().unwrap();
     s_box(&mut no_file);
@@ -1630,6 +1641,7 @@ fn drawing_file_commands_use_granted_folders_with_read_and_write_scopes() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.session.plugin_state.file_grants = vec![
         FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
@@ -1706,6 +1718,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.session.plugin_state.file_grants = vec![FileGrant { name: "lib".into(), folder: lib.clone(), read: true, write: false }];
     host.begin_transaction().unwrap();
@@ -1786,6 +1799,7 @@ fn native_file_commands_preserve_caller_scope_and_default_hidden_restrictions() 
             messages: Vec::new(),
             usage: None,
             user_data: None,
+            language: "en",
             file_read_folders: vec![granted.clone()],
             transaction: None,
             sketch_exits: Vec::new(),
@@ -1831,6 +1845,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.begin_transaction().unwrap();
     s_box(&mut host);
@@ -1868,6 +1883,7 @@ fn nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance(
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     let before = host.session.design_token();
     let mut accepted = Session::default();
@@ -1913,6 +1929,7 @@ fn a_command_in_another_spelling_is_never_granted() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     host.begin_transaction().unwrap();
     for id in ["file.save_as", "file.export_step", "doc.open", "plugin.run", "plugin.list", "settings.get", "diagnostics.crash_reports", "solid.box"]
@@ -4366,6 +4383,7 @@ mod native {
             messages: Vec::new(),
             usage: None,
             user_data: None,
+            language: "en",
         };
         assert_eq!(catalog_command("pointcloud.deviation").unwrap().effect, Effect::Read);
         host.begin_transaction().unwrap();
@@ -4541,6 +4559,7 @@ mod native {
                     messages: Vec::new(),
                     usage: None,
                     user_data: None,
+                    language: "en",
                 };
                 solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([f.0.clone()])), || {
                     assert!(host.authorize_file_path(&target, write).is_ok(), "explicit scope grants hidden access");
@@ -5865,6 +5884,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     let catalog = host.command_catalog();
     for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf"] {
@@ -5943,6 +5963,7 @@ fn granted_roots_allow_hidden_ancestors_but_exclude_hidden_descendants() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     solidcraft_io::vfs::scoped(None, || {
         for write in [false, true] {
@@ -5982,6 +6003,7 @@ fn a_write_may_reach_a_missing_folder_exactly_when_its_nearest_existing_folder_i
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     };
     solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([root.clone()])), || {
         assert!(host.authorize_file_path(&root.join("New/Deep/x.json"), true).is_ok(), "two missing levels inside the scope");
@@ -7018,6 +7040,98 @@ mod importers {
         solidcraft_io::vfs::scoped(Some(scope), || {
             assert!(file_facts(&file, "smp.convert", 10).is_err(), "dialog facts obey the caller's file scope");
         });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The importer fixture with a file-aware options-dialog hook that changes no field, and a
+    /// check that, as the component starts, traps unless `control.locale` gives `expected`.
+    fn locale_importer(expected: &str) -> Vec<u8> {
+        let (package, version) = API.split_once('@').unwrap();
+        let hook = r#"
+    (export "dialog" (func $dialog))
+    (func $dialog (param i32 i32 i32 i32) (result i32)
+      i32.const 80 i32.const 0 i32.store
+      i32.const 84 i32.const 3200 i32.store
+      i32.const 88 i32.const 13 i32.store
+      i32.const 80)
+    (data (i32.const 3200) "{\22fields\22:{}}")
+    (func $import"#;
+        let source = include_str!("importer_fixture.wat").replacen("(func $import (;3;)", &format!("{hook} (;3;)"), 1);
+        let (prefix, _) = source.rsplit_once(')').unwrap();
+        let checks: String = expected
+            .bytes()
+            .enumerate()
+            .map(|(at, byte)| format!("i32.const 4000 i32.load i32.load8_u offset={at} i32.const {byte} i32.ne if unreachable end\n"))
+            .collect();
+        let source = format!(
+            r##"{prefix}
+      (alias core export $main "dialog" (core func $dialog-core))
+      (type $dialog-result (result $json (error $"#type6 plugin-error")))
+      (type $dialog-type (func (param "entry" string) (param "context" $json) (result $dialog-result)))
+      (func $update (type $dialog-type) (canon lift (core func $dialog-core) (memory $memory) (realloc $cabi_realloc) string-encoding=utf8))
+      (instance $dialog-export
+        (export "json" (type $json))
+        (export "plugin-error" (type $"#type6 plugin-error"))
+        (export "update-fields" (func $update)))
+      (export "__PACKAGE__/dialog-provider@__VERSION__" (instance $dialog-export))
+      (import "__PACKAGE__/control@__VERSION__" (instance $control (export "locale" (func (result string)))))
+      (alias export $control "locale" (func $locale))
+      (core func $locale-lowered (canon lower (func $locale) (memory $memory) (realloc $cabi_realloc) string-encoding=utf8))
+      (core module $probe
+        (import "probe" "locale" (func $locale (param i32)))
+        (import "probe" "memory" (memory 1))
+        (func $check
+          i32.const 4000 call $locale
+          i32.const 4004 i32.load i32.const {len} i32.ne if unreachable end
+          {checks})
+        (start $check))
+      (core instance $probe-imports (export "locale" (func $locale-lowered)) (export "memory" (memory $memory)))
+      (core instance $probe-instance (instantiate $probe (with "probe" (instance $probe-imports))))
+    )"##,
+            len = expected.len()
+        );
+        wat::parse_str(source.replace("__PACKAGE__", package).replace("__VERSION__", version)).unwrap()
+    }
+
+    /// #31599: an importer reads the interface language with `control.locale`, in its options
+    /// dialog and in an import with or without that dialog, and English after switching back.
+    #[test]
+    fn importers_read_the_interface_language_with_and_without_the_options_dialog() {
+        // Engine tests install no message catalogs; these have no messages, so every message
+        // still reads as its id, as with none installed.
+        static ENGLISH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", "{}");
+        static GERMAN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", "{}");
+        static CATALOGS: [&solidcraft_ui_text::Catalog; 2] = [&ENGLISH, &GERMAN];
+        solidcraft_ui_text::install(&CATALOGS);
+        let (mut s, root) = installed("locale", &[("smp", &["smp"], false)]);
+        let mut manifest = importer_manifest("smp", &["smp"], false);
+        manifest["capabilities"] = json!(["formats@0.2", "dialog@0.1"]);
+        manifest["runtime"]["entries"][0]["input_schema"] = json!({"type":"object","properties":{"mode":{"type":"string"}}});
+        let plugin = root.join("plugins/smp");
+        std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
+        let folder = plugin.to_string_lossy().into_owned();
+        let file = put(&root, "part.smp", &design());
+        let expecting = |tag: &str| {
+            std::fs::write(plugin.join("importer.wasm"), locale_importer(tag)).unwrap();
+            read_package(&folder).unwrap().approval
+        };
+        let approval = expecting("de");
+        {
+            let _language = solidcraft_ui_text::scope("de");
+            let dialog = import_dialog(&s, &folder, &approval, "convert", &file, 1, &json!({})).unwrap();
+            assert!(dialog.hook, "the options dialog ran the plugin's hook");
+            // The import after the dialog, which is also the import that skips it.
+            s.execute("file.import", &json!({"path":file,"options":{}})).unwrap();
+        }
+        // Outside the German interface the same plugin hears another language, and its check stops it.
+        assert!(import_dialog(&s, &folder, &approval, "convert", &file, 2, &json!({})).is_err());
+        assert!(s.execute("file.import", &json!({"path":file,"options":{}})).is_err());
+        let approval = expecting("en");
+        {
+            let _language = solidcraft_ui_text::scope("en");
+            assert!(import_dialog(&s, &folder, &approval, "convert", &file, 3, &json!({})).unwrap().hook);
+            s.execute("file.import", &json!({"path":file,"options":{}})).unwrap();
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8816,6 +8930,7 @@ fn user_storage_host(root: &Path, id: &str) -> SolidCraftHost {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
     }
 }
 
@@ -9264,6 +9379,7 @@ fn annotated_folders_need_bound_ui_consent_or_a_current_read_approval() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
         session: Session::default(),
         input_folders: vec![grant.clone()],
         transaction: None,
@@ -9665,6 +9781,7 @@ fn a_design_a_plugin_links_keeps_the_plugins_folders_for_later_reads() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
         session: Session::default(),
         input_folders: Vec::new(),
         transaction: None,
@@ -9707,6 +9824,7 @@ fn the_links_of_a_design_a_plugin_opens_keep_the_plugins_folders() {
         messages: Vec::new(),
         usage: None,
         user_data: None,
+        language: "en",
         session: Session::default(),
         input_folders: Vec::new(),
         transaction: None,

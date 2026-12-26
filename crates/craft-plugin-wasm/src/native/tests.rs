@@ -47,6 +47,8 @@ struct App {
     /// small default every other test uses. A reply over the host's JSON limit is refused, and the
     /// refusal has to say which call it refused and how large the reply was (#25866).
     reply_bytes: usize,
+    /// The interface language the host reports; empty keeps the trait's default, English.
+    language: &'static str,
 }
 impl PluginHost for App {
     fn hidden_beside_import(&self, _: &Path, relative: &Path) -> bool {
@@ -55,6 +57,9 @@ impl PluginHost for App {
     }
     fn time_limit_clock_stopped(&self) -> bool {
         !self.real_clock
+    }
+    fn ui_language(&self) -> &str {
+        if self.language.is_empty() { "en" } else { self.language }
     }
     fn open_form(&mut self, entry: &str, params: &Value) -> Result<()> {
         if !self.interactive {
@@ -3710,4 +3715,68 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     let mut app = App::default();
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
+}
+
+/// Component text that imports `control.locale` and, as the component starts, traps unless it
+/// gives exactly `expected`. `realloc` is the fixture's name for its allocator.
+fn locale_probe(expected: &str, realloc: &str) -> String {
+    let (package, version) = API.split_once('@').unwrap();
+    let bytes: String = expected
+        .bytes()
+        .enumerate()
+        .map(|(at, byte)| format!("i32.const 4000 i32.load i32.load8_u offset={at} i32.const {byte} i32.ne if unreachable end\n"))
+        .collect();
+    format!(
+        r#"
+      (import "{package}/control@{version}" (instance $locale-control
+        (export "locale" (func (result string)))))
+      (alias export $locale-control "locale" (func $locale))
+      (core func $locale-lowered (canon lower (func $locale) (memory $memory) (realloc {realloc}) string-encoding=utf8))
+      (core module $locale-probe
+        (import "probe" "locale" (func $locale (param i32)))
+        (import "probe" "memory" (memory 1))
+        (func $check
+          i32.const 4000 call $locale
+          i32.const 4004 i32.load i32.const {len} i32.ne if unreachable end
+          {bytes})
+        (start $check))
+      (core instance $locale-probe-imports
+        (export "locale" (func $locale-lowered))
+        (export "memory" (memory $memory)))
+      (core instance $locale-probe-instance (instantiate $locale-probe (with "probe" (instance $locale-probe-imports))))
+    "#,
+        len = expected.len()
+    )
+}
+
+#[test]
+fn control_locale_gives_the_hosts_interface_language_and_english_without_one() {
+    // A command: the host's tag as it is; English with no language or one that is not a tag.
+    for (language, expected) in [("de-DE", "de-DE"), ("pt-BR", "pt-BR"), ("", "en"), ("de_DE; rm", "en"), ("x", "en")] {
+        let bytes = with_control_probe(&locale_probe(expected, "$realloc"));
+        crate::check_component(&manifest(), &bytes).unwrap();
+        let mut app = App { language, ..Default::default() };
+        run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
+        assert_eq!((app.value, app.commits), (2, 1), "{language}");
+    }
+    let mut app = App { language: "en", ..Default::default() };
+    assert!(run(&mut app, &manifest(), &with_control_probe(&locale_probe("de", "$realloc")), "make", &json!({})).is_err(), "the probe compares");
+    // An importer: in its options-dialog hook and in the import itself.
+    let root = import_folder(&[("file.smp", b"design bytes")]);
+    let request = ImportRequest { path: root.join("file.smp"), input_folder: false };
+    let importer = |expected: &str| {
+        let source = importer_dialog_source("");
+        let (prefix, _) = source.rsplit_once(')').unwrap();
+        wat::parse_str(format!("{prefix}\n{}\n)", locale_probe(expected, "$cabi_realloc"))).unwrap()
+    };
+    let context = json!({"values":{},"file":{"name":"file.smp","extension":"smp","size":12,"format":"sample.convert","generation":1}});
+    let de = App { language: "de", ..Default::default() };
+    crate::check_component(&dialog_manifest(), &importer("de")).unwrap();
+    assert_eq!(crate::update_fields(de, &dialog_manifest(), &importer("de"), "convert", &context, &request).1.unwrap(), context);
+    let de = App { language: "de", ..Default::default() };
+    let imported = crate::run_import(de, &dialog_manifest(), &importer("de"), "convert", &json!({}), &request).1.unwrap();
+    assert_eq!(imported.design, b"design bytes");
+    let en = App::default();
+    assert!(crate::run_import(en, &dialog_manifest(), &importer("de"), "convert", &json!({}), &request).1.is_err(), "the probe compares");
+    std::fs::remove_dir_all(root).unwrap();
 }

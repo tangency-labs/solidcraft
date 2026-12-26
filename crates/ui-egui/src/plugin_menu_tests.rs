@@ -5449,6 +5449,61 @@ mod native {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A package like [`package`] whose component, as it starts, traps unless `control.locale`
+    /// gives `expected` (#31599).
+    fn locale_package(tag: &str, expected: &str) -> std::path::PathBuf {
+        let root = package(tag);
+        let (name, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+        let wat = include_str!("plugin_menu_fixture.wat").replace("PLUGIN_PACKAGE", name).replace("PLUGIN_VERSION", version);
+        let (prefix, _) = wat.trim_end().rsplit_once(')').unwrap();
+        let checks: String = expected
+            .bytes()
+            .enumerate()
+            .map(|(at, byte)| format!("i32.const 4000 i32.load i32.load8_u offset={at} i32.const {byte} i32.ne if unreachable end\n"))
+            .collect();
+        let source = format!(
+            r#"{prefix}
+  (import "{name}/control@{version}" (instance $control (export "locale" (func (result string)))))
+  (alias export $control "locale" (func $locale))
+  (core func $locale-lowered (canon lower (func $locale) (memory $memory) (realloc $realloc) string-encoding=utf8))
+  (core module $probe
+    (import "probe" "locale" (func $locale (param i32)))
+    (import "probe" "memory" (memory 1))
+    (func $check
+      i32.const 4000 call $locale
+      i32.const 4004 i32.load i32.const {len} i32.ne if unreachable end
+      {checks})
+    (start $check))
+  (core instance $probe-imports (export "locale" (func $locale-lowered)) (export "memory" (memory $memory)))
+  (core instance $probe-instance (instantiate $probe (with "probe" (instance $probe-imports))))
+)"#,
+            len = expected.len()
+        );
+        std::fs::write(root.join("boxes").join("plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
+        root
+    }
+
+    /// #31599: a command plugin run from the Plugins menu reads the window's language with
+    /// `control.locale`. The run computes on a worker thread, which enters the window's language.
+    #[test]
+    fn a_plugin_run_from_the_menu_reads_the_windows_language() {
+        for (language, other) in [("de", "en"), ("en", "de")] {
+            let mut h = crate::scenario::Harness::new();
+            h.call("ui.prefs", json!({"language": language}));
+            for (expected, runs) in [(language, true), (other, false)] {
+                let root = locale_package(&format!("locale-{language}-{expected}"), expected);
+                h.app.plugin_menu.listed = list(&h.app, Some(&root));
+                h.app.plugin_menu.dialogs.clear();
+                let undo = h.app.session.undo.len();
+                open_entry(&mut h.app, 0, 0);
+                run(&mut h.app).unwrap();
+                settle(&mut h);
+                assert_eq!(h.app.session.undo.len() > undo, runs, "{language} window, plugin expecting {expected}");
+                let _ = std::fs::remove_dir_all(root);
+            }
+        }
+    }
+
     /// #35773: a prefilled form runs on its first Apply when the design is as it was when the form
     /// opened, after an undo too.
     #[test]

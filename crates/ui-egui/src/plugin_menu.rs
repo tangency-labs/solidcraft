@@ -1810,8 +1810,11 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
         let entry = dialog.entry.clone();
         let generation = hook.generation;
         let schema = hook.schema.clone();
+        // The hook reads the window's language with `control.locale`, as the import itself does.
+        let language = app.preferences.language.clone();
         hook.submitted = Some(generation);
         hook.pending = crate::control_job::spawn(None, Default::default(), move || {
+            let _language = solidcraft_ui_text::scope(&language);
             let result = (|| {
                 let mut package =
                     solidcraft_engine::plugin::with_installed(&session, &plugin.path, || solidcraft_engine::plugin::read_package(&plugin.path))?;
@@ -2445,8 +2448,11 @@ fn start_file_job(app: &mut SolveApp, id: u64) {
     session.disabled_plugins = app.session.disabled_plugins.clone();
     session.plugin_limits = app.session.plugin_limits;
     let scope = dialog.source_scope.clone();
+    // The hook reads the window's language with `control.locale`, as the import itself does.
+    let language = app.preferences.language.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let started = std::thread::Builder::new().name("import-dialog".into()).spawn(move || {
+        let _language = solidcraft_ui_text::scope(&language);
         let result = solidcraft_engine::io::vfs::scoped(scope, || {
             session.plugin_state.refresh_stored();
             solidcraft_engine::plugin::import_dialog(&session, &folder, &approval, &entry, &source, generation, &values)

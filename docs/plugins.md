@@ -2073,7 +2073,9 @@ values always take precedence. Automated imports therefore do not depend on earl
   empty values left out. **Copy report** puts the whole report on the clipboard as text, and
   **Save report…** saves it as a `.txt` file, or as a `.json` file in the shape of the reply.
   After OK, Plugins › Last import report… shows the last import's report again.
-  Nothing changes unless the whole import succeeds.
+  Nothing changes unless the whole import succeeds. To write the report in the language of the
+  app's interface, read it with `control.locale()` (see
+  [Reading the interface language](#reading-the-interface-language)).
 - **Per-user preferences.** An importer with `user-storage@0.1` can read its settings during an
   import and stage `set` or `remove` calls, for example to remember the options used for a format.
   Settings are saved only after the imported design is valid and the host accepts the successful
@@ -2408,3 +2410,25 @@ Command discovery exposes each built-in command's default `ribbon` placements th
 placements to describe where a command lives; its legacy `panel` category and
 command label can differ from the ribbon's group and button caption. This is
 catalogue metadata and requires no new plugin capability or manifest field.
+
+### Reading the interface language
+
+A guest can call `control.locale()` to learn the language of SolidCraft's interface, as a
+BCP 47 tag such as `en`, `de`, `pt-BR` or `zh-TW`. An importer uses it to write its import
+report (the summary, each item's title and message) and its options-dialog patches in that
+language, from translations it ships itself. The tag names the language the interface is
+shown in, so it is always one of SolidCraft's languages. It is the same in the options
+dialog's hook, in the import after that dialog, and in an import that skips the dialog (a
+direct File › Open, or a script or MCP client driving the app). A call made with no interface
+language, such as from the command-line tool, gets `en`.
+
+The host always returns a well-formed tag: a 2 to 8 letter language, then subtags of 1 to 8
+letters or digits joined by `-`, at most 35 bytes. Match it the usual BCP 47 way: try the whole
+tag, then its language alone (`pt-BR`, then `pt`), then your default. SolidCraft may add
+languages at any time, so never fail on a tag you don't know. Reading the language does not
+consume a host call, like `control.usage()`, and it is available in every call to every
+world that imports `control`.
+
+This is an additive function in `craft:plugin/control@0.2.0`, like `usage`: existing components
+that don't import it keep working unchanged. Regenerate guest bindings from the current WIT to
+call it. Components built against `craft:plugin@0.1.0` don't have it.
