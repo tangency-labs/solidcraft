@@ -1304,7 +1304,7 @@ fn a_design_keeps_the_shape_it_holds_of_a_part() {
         assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
         let (count, volume, _) = weighed(&mut opened);
         assert!(count == 1 && (volume - 1000.0).abs() < 1e-6, "{count} bodies, {volume} mm3");
-        let (names, mesh) = (body_names(&opened), opened.model.bodies[0].body.is_mesh());
+        let (names, mesh) = (body_names(&opened), opened.model.state().bodies[0].body.is_mesh());
         (opened, names, mesh)
     };
     for (first, second, mesh) in [(&unread, &readable, [true; 3]), (&readable, &unread, [false, true, false])] {
@@ -1312,7 +1312,7 @@ fn a_design_keeps_the_shape_it_holds_of_a_part() {
         let mut s = Session::default();
         run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
         let names = body_names(&s);
-        assert_eq!((names.len(), s.model.bodies[0].body.is_mesh()), (1, mesh[0]));
+        assert_eq!((names.len(), s.model.state().bodies[0].body.is_mesh()), (1, mesh[0]));
         std::fs::remove_file(&path).unwrap();
         let (mut once, once_names, once_mesh) = reopened(&mut s, second);
         let (_, twice_names, twice_mesh) = reopened(&mut once, first);
