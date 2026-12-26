@@ -1,10 +1,13 @@
-//! Drafting profiles: how a drawing writes its numbers (W09d, #4896). A drawing keeps a whole
-//! copy of its profile, never only a name, so a later change to a built-in can't change how an
-//! old drawing reads; `differs_from_library` reports such a change and never applies it.
+//! Drafting profiles: how a drawing writes its numbers (W09d, #4896) and which standard its weld
+//! symbols follow (#40775). A drawing keeps a whole copy of its profile, never only a name, so a
+//! later change to a built-in can't change how an old drawing reads; `differs_from_library`
+//! reports such a change and never applies it.
 
 use std::sync::LazyLock;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::display_units::{DecimalMarker, DimensionStyle, MAX_DECIMALS, NumberFormat};
 use crate::expr::Kind;
@@ -15,8 +18,32 @@ use crate::{DocError, Result};
 const MAX_ID: usize = 64;
 const MAX_TEXT: usize = 128;
 
+/// The built-in ASME profile's id.
+const ASME: &str = "asme_y14_5";
+
+/// The standard a drawing's weld symbols follow. ISO 2553's system A or B is each symbol's own
+/// choice ([`crate::drawing::weld::WeldAnnotation::system_b`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WeldSymbols {
+    #[serde(rename = "iso2553")]
+    Iso2553,
+    #[serde(rename = "aws_a2_4")]
+    AwsA2_4,
+}
+
+impl WeldSymbols {
+    /// What a record of the profile `id` that doesn't name its weld symbols means. 0.73.0, the
+    /// first release to draw them, chose by the id alone: AWS A2.4 for the built-in ASME
+    /// profile's, ISO 2553 for every other, a copy of the ASME profile included.
+    fn unnamed(id: Option<&str>) -> WeldSymbols {
+        if id == Some(ASME) { WeldSymbols::AwsA2_4 } else { WeldSymbols::Iso2553 }
+    }
+}
+
+/// It reads through its own `Deserialize`, which fills in the weld symbols of a record saved
+/// without them (`remote = "Self"` keeps the derived reading and writing for it).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct DraftingProfile {
     /// Lower-case letters, digits and `_`, starting with a letter: a built-in's id, or another
     /// for a profile of the drawing's own.
@@ -45,6 +72,26 @@ pub struct DraftingProfile {
     /// field existed reads with none.
     #[serde(default, skip_serializing_if = "GeneralTolerance::is_none")]
     pub general_tolerance: GeneralTolerance,
+    /// The standard the drawing's weld symbols are drawn to. Always saved, so a copy keeps it
+    /// under any id.
+    pub weld_symbols: WeldSymbols,
+}
+
+impl Serialize for DraftingProfile {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        DraftingProfile::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for DraftingProfile {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut record = serde_json::Map::deserialize(d)?;
+        if !record.contains_key("weld_symbols") {
+            let symbols = WeldSymbols::unnamed(record.get("id").and_then(Value::as_str));
+            record.insert("weld_symbols".into(), serde_json::to_value(symbols).map_err(D::Error::custom)?);
+        }
+        DraftingProfile::deserialize(Value::Object(record)).map_err(D::Error::custom)
+    }
 }
 
 /// Zone dimensions shared by every sheet using a drafting profile.
@@ -77,16 +124,16 @@ impl DraftingProfile {
     /// A saved or commanded profile is an object, including its nested struct records.
     /// Serde's positional struct arrays are not this wire format: future representations must
     /// remain unreadable and retained, rather than being silently normalized on save.
-    pub fn from_record(value: serde_json::Value) -> Result<Self> {
+    pub fn from_record(value: Value) -> Result<Self> {
         let object = value.as_object().ok_or_else(|| invalid("a drafting profile is an object"))?;
         if object.get("number").is_some_and(|number| !number.is_object()) {
             return Err(invalid("a drafting profile's number format is an object"));
         }
-        if let Some(serde_json::Value::Object(tolerance)) = object.get("general_tolerance") {
+        if let Some(Value::Object(tolerance)) = object.get("general_tolerance") {
             for record in tolerance.values() {
                 let record = record.as_object().ok_or_else(|| invalid("a general tolerance record is an object"))?;
                 for key in ["linear", "ranges"] {
-                    if let Some(serde_json::Value::Array(rows)) = record.get(key)
+                    if let Some(Value::Array(rows)) = record.get(key)
                         && rows.iter().any(|row| !row.is_object())
                     {
                         return Err(invalid("a general tolerance row is an object"));
@@ -113,6 +160,7 @@ impl DraftingProfile {
             tolerance_decimals: 2,
             repeat,
             general_tolerance: GeneralTolerance::None,
+            weld_symbols: WeldSymbols::Iso2553,
         }
     }
 
@@ -141,7 +189,8 @@ impl DraftingProfile {
                     trailing_zeros_outside_mm: true,
                     // ASME Y14.2-2014 Table 1 gives a 6 mm minimum.
                     border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
-                    ..DraftingProfile::new("asme_y14_5", "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X)
+                    weld_symbols: WeldSymbols::AwsA2_4,
+                    ..DraftingProfile::new(ASME, "ASME Y14.5", "ASME Y14.5-2018", NumberFormat { trailing_zeros: false, ..point }, Repeat::X)
                 },
             ]
         });
