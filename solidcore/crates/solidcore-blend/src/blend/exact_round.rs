@@ -20,6 +20,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use std::collections::BTreeSet;
+
 use crate::blend::blend_corner::ball::ball_triangle_face;
 use crate::eval::{Curve, Curve2, Frame, Surface};
 use crate::math::det;
@@ -1269,6 +1271,8 @@ pub struct PlaneEdge<'a> {
     pub points: [V3; 2],
     /// Whether the rounds made it or cut it back.
     pub changed: bool,
+    /// Whether its loop runs along it from its interval's start to its end.
+    pub forward: bool,
     /// The face's loop it is on.
     pub r#loop: usize,
 }
@@ -1281,9 +1285,52 @@ enum Piece {
     Box([f64; 2], [f64; 2]),
 }
 
+impl Piece {
+    /// Its box: its least and greatest (u, v).
+    fn bounds(&self) -> [[f64; 2]; 2] {
+        match self {
+            Piece::Path(path) => box_of(path),
+            Piece::Box(lo, hi) => [*lo, *hi],
+        }
+    }
+}
+
+/// The box of `points`: their least and greatest (u, v).
+fn box_of(points: &[[f64; 2]]) -> [[f64; 2]; 2] {
+    points.iter().fold(
+        [[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]],
+        |[lo, hi], p| {
+            [
+                [lo[0].min(p[0]), lo[1].min(p[1])],
+                [hi[0].max(p[0]), hi[1].max(p[1])],
+            ]
+        },
+    )
+}
+
+/// The pairs of `boxes` that come within `margin` of each other in u and in v, each pair once:
+/// found along u, so boxes far apart there are never compared.
+fn near_pairs(boxes: &[[[f64; 2]; 2]], margin: f64) -> Vec<(usize, usize)> {
+    let mut along: Vec<(usize, &[[f64; 2]; 2])> = boxes.iter().enumerate().collect();
+    along.sort_by(|(_, a), (_, b)| a[0][0].total_cmp(&b[0][0]));
+    let mut pairs = Vec::new();
+    for (n, (i, a)) in along.iter().enumerate() {
+        for (j, b) in along.iter().skip(n + 1) {
+            if b[0][0] > a[1][0] + margin {
+                break;
+            }
+            if !(b[0][1] > a[1][1] + margin || a[0][1] > b[1][1] + margin) {
+                pairs.push((*i, *j));
+            }
+        }
+    }
+    pairs
+}
+
 /// Whether the loops of a plane face (on `plane`, its box `domain`) are simple and nested: no
-/// changed edge crosses or touches another of the face's edges but at a vertex they share, and
-/// every loop but the outer lies inside the outer. `None` where an edge cannot be followed.
+/// changed edge crosses or touches another of the face's edges but at a vertex they share,
+/// every loop but the outer lies inside the outer, and none lies inside another that changed.
+/// `None` where an edge cannot be followed.
 #[must_use]
 pub fn plane_loops_hold(
     plane: &Surface,
@@ -1330,17 +1377,18 @@ pub fn plane_loops_hold(
     }
     let [[u0, u1], [v0, v1]] = domain;
     let eps = 1e-9 * (u1 - u0).abs().max((v1 - v0).abs()).max(1.0) + 10.0 * tolerance;
-    for (i, (ea, pa)) in edges.iter().zip(&pieces).enumerate() {
-        if !ea.changed {
-            continue;
-        }
-        let Piece::Path(a) = pa else {
-            return None;
-        };
-        for (j, (eb, pb)) in edges.iter().zip(&pieces).enumerate() {
-            if i == j {
+    let boxes: Vec<[[f64; 2]; 2]> = pieces.iter().map(Piece::bounds).collect();
+    // edges whose boxes are further apart than `eps` do not meet (twice it, for the rounding)
+    for (i, j) in near_pairs(&boxes, 2.0 * eps) {
+        for (a, b) in [(i, j), (j, i)] {
+            let (ea, pa) = (edges.get(a)?, pieces.get(a)?);
+            let (eb, pb) = (edges.get(b)?, pieces.get(b)?);
+            if !ea.changed {
                 continue;
             }
+            let Piece::Path(a) = pa else {
+                return None;
+            };
             let shared: Vec<[f64; 2]> = ea
                 .vertices
                 .iter()
@@ -1399,8 +1447,9 @@ pub fn plane_loops_hold(
                     .iter()
                     .zip(&pieces)
                     .filter(|(e, _)| e.r#loop == li)
-                    .flat_map(|(_, p)| match p {
-                        Piece::Path(x) => x.clone(),
+                    .flat_map(|(e, p)| match p {
+                        Piece::Path(x) if e.forward => x.clone(),
+                        Piece::Path(x) => x.iter().rev().copied().collect(),
                         Piece::Box(lo, hi) => vec![*lo, *hi],
                     })
                     .collect()
@@ -1420,6 +1469,24 @@ pub fn plane_loops_hold(
         for (li, p) in polys.iter().enumerate() {
             if li != outer && !p.iter().all(|x| inside_polygon(*x, ring)) {
                 return Some(false);
+            }
+        }
+        // a hole's loop that grew may have taken in another hole without touching it
+        let grown: BTreeSet<usize> = edges
+            .iter()
+            .filter(|e| e.changed && e.r#loop != outer)
+            .map(|e| e.r#loop)
+            .collect();
+        let loop_boxes: Vec<[[f64; 2]; 2]> = polys.iter().map(|p| box_of(p)).collect();
+        for (li, lj) in near_pairs(&loop_boxes, 0.0) {
+            for (around, within) in [(li, lj), (lj, li)] {
+                let (ring, p) = (polys.get(around)?, polys.get(within)?);
+                if within != outer
+                    && grown.contains(&around)
+                    && p.iter().all(|x| inside_polygon(*x, ring))
+                {
+                    return Some(false);
+                }
             }
         }
     }

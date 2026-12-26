@@ -364,3 +364,40 @@ fn a_pentagonal_pyramid_apex_rounds_to_its_tree_of_ridges_exactly() {
     let (record, _) = body.to_record().unwrap();
     assert_eq!(record.faces.len(), 26);
 }
+
+/// The upright edges of posts on a plate round in closed form too: the plate's top has a loop
+/// round every post besides its outer one.
+#[test]
+fn posts_on_a_plate_round_in_closed_form() {
+    let mut b = crate::make_box([0.0; 3], [20.0, 20.0, 3.0]).unwrap();
+    let mut uprights = Vec::new();
+    for (x, y) in [(4.0, 4.0), (12.0, 4.0), (4.0, 12.0), (12.0, 12.0)] {
+        let post = crate::make_box([x, y, 3.0], [4.0, 4.0, 3.0]).unwrap();
+        b = crate::boolean::boolean(b, post, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        for (x, y) in [(x, y), (x + 4.0, y), (x, y + 4.0), (x + 4.0, y + 4.0)] {
+            uprights.push(([x, y, 3.0], [x, y, 6.0]));
+        }
+    }
+    let rec = b.to_record().unwrap().0;
+    let picked: Vec<u32> = uprights
+        .iter()
+        .map(|&(p, q)| edge_between(&rec, p, q))
+        .collect();
+    let r = round(&Kernel::default(), &rec, &picked, &[0.5]).expect("built in closed form");
+    r.record.validate_built().unwrap();
+    // each of the 16 rounds adds a face, three edges and two vertices
+    assert_eq!(
+        (
+            r.record.faces.len(),
+            r.record.edges.len(),
+            r.record.vertices.len()
+        ),
+        (
+            rec.faces.len() + 16,
+            rec.edges.len() + 48,
+            rec.vertices.len() + 32
+        )
+    );
+}

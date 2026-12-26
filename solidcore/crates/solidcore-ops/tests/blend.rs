@@ -45675,3 +45675,54 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A step of 10 between two walls, both its upright edges rounded with 5.5: the rounds overlap
+/// on the step, so the second rolls off the step onto the first. The first takes or fills all
+/// that a round of a square corner does, the second a little less, whichever edge goes first.
+/// Picked together, the outside edge goes first. In a notch cut out of a block, the
+/// step's wall is one a cut left.
+#[test]
+fn overlapping_rounds_on_a_notch_s_step_build() {
+    let (leg, r, height) = (10.0_f64, 5.5_f64, 10.0);
+    // seen from above with the first edge at the origin, the step's wall on x = 0 and the
+    // second edge at (0, leg): the first round about (r, r), the second one about `c`
+    let c = [
+        r - det::sqrt(4.0 * r * r - (leg - 2.0 * r) * (leg - 2.0 * r)),
+        leg - r,
+    ];
+    let ring = [c, [c[0], leg], [0.0, leg], [0.0, r], [r, r]];
+    let twice: f64 = (0..5)
+        .map(|i| (ring[i], ring[(i + 1) % 5]))
+        .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+        .sum();
+    let lean = det::asin((2.0 * r - leg) / (2.0 * r));
+    let second = twice.abs() / 2.0 - r * r * lean / 2.0 - r * r * (PI / 2.0 - lean) / 2.0;
+    let first = r * r * (1.0 - PI / 4.0);
+    let sharp = 30.0 * 30.0 - 20.0 * 10.0 - 10.0 * 10.0;
+    let (inside, outside) = ([25.0, 10.0, 5.0], [15.0, 10.0, 5.0]);
+    for (steps, gain) in [
+        (vec![vec![inside, outside]], second - first),
+        (vec![vec![outside], vec![inside]], second - first),
+        (vec![vec![inside], vec![outside]], first - second),
+    ] {
+        let want = (sharp + gain) * height;
+        let mut b = make_box([0.0; 3], [30.0, 30.0, height]).unwrap();
+        for (from, size) in [
+            ([5.0, -1.0, -1.0], [20.0, 11.0, 12.0]),
+            ([5.0, 9.0, -1.0], [10.0, 11.0, 12.0]),
+        ] {
+            let cut = make_box(from, size).unwrap();
+            b = solidcore_ops::boolean::boolean(b, cut, solidcore_ops::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        for picked in &steps {
+            let edges: Vec<usize> = picked.iter().map(|p| edge_at(&b, *p)).collect();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{steps:?}: {}", report.text);
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{steps:?}: {got}, want {want}");
+    }
+}

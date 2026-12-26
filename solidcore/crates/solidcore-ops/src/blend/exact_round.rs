@@ -1397,13 +1397,14 @@ fn replane(
     changed: &[bool],
     tolerance: f64,
 ) -> Option<()> {
-    // per use: its curve and form, interval, vertices and their points, changed, loop
+    // per use: its curve and form, interval, vertices and their points, changed, forward, loop
     type Use = (
         k::Curve,
         Option<k::Curve>,
         [f64; 2],
         [u32; 2],
         [x::V3; 2],
+        bool,
         bool,
         usize,
     );
@@ -1436,19 +1437,22 @@ fn replane(
                 vertices.get(s as usize)?.point,
                 vertices.get(t as usize)?.point,
             ];
-            all.push((curve, form, e.interval, e.vertices, points, is_changed, li));
+            all.push((
+                curve, form, e.interval, e.vertices, points, is_changed, u.forward, li,
+            ));
         }
     }
     let pieces: Vec<PlaneEdge<'_>> = all
         .iter()
         .map(
-            |(curve, form, interval, vs, points, is_changed, li)| PlaneEdge {
+            |(curve, form, interval, vs, points, is_changed, forward, li)| PlaneEdge {
                 curve,
                 nurbs: form.as_ref(),
                 interval: *interval,
                 vertices: *vs,
                 points: *points,
                 changed: *is_changed,
+                forward: *forward,
                 r#loop: *li,
             },
         )
@@ -1632,6 +1636,25 @@ fn on_kernel(
         Ok(()) => {}
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => return Ok(None),
+    }
+    // every face the way the sessions leave it, its natural normal out of the material: a cut
+    // leaves its walls turned the other way, and a later round that rolls off a wall held so
+    // onto a round beside it finds no section there. Turned only now, so that the definitions
+    // are read off the faces as they were built
+    for shell in &rounded.record.shells {
+        let Shell::Faces { faces, .. } = shell else {
+            continue;
+        };
+        for of in faces.iter().filter(|of| !of.forward) {
+            let Some(&face) = made_order.faces.get(of.face as usize) else {
+                return Ok(None);
+            };
+            match solidcore::topology::face::p1::swap_uv(k, &mut out, face) {
+                Ok(()) => {}
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
     }
     Ok(Some((out, made)))
 }

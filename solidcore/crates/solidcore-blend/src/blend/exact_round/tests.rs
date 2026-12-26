@@ -73,3 +73,70 @@ fn a_box_corner_s_ball_is_r_in_from_each_face() {
     .unwrap();
     assert_eq!(c, [-3.0, -3.0, -3.0]);
 }
+
+/// Whether the loops `rings` of the plane z = 0 hold: each its corners in walking order and
+/// whether the rounds changed it. Every second edge is stored against its loop's direction.
+fn rings_hold(rings: &[(&[[f64; 2]], bool)]) -> Option<bool> {
+    let mut sides = Vec::new();
+    for (li, (ring, changed)) in rings.iter().enumerate() {
+        for i in 0..ring.len() {
+            let j = (i + 1) % ring.len();
+            let forward = i % 2 == 0;
+            let (s, t) = if forward { (i, j) } else { (j, i) };
+            let points = [s, t].map(|n| [ring[n][0], ring[n][1], 0.0]);
+            let vertices = [s, t].map(|n| (100 * li + n) as u32);
+            let [start, end] = points;
+            let line = Curve::Line { start, end };
+            sides.push((line, vertices, points, *changed, forward, li));
+        }
+    }
+    let edges: Vec<PlaneEdge<'_>> = sides
+        .iter()
+        .map(
+            |(curve, vertices, points, changed, forward, li)| PlaneEdge {
+                curve,
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: *vertices,
+                points: *points,
+                changed: *changed,
+                forward: *forward,
+                r#loop: *li,
+            },
+        )
+        .collect();
+    let face = plane([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    plane_loops_hold(&face, [[0.0, 20.0], [0.0, 20.0]], &edges, 1e-6)
+}
+
+/// The corners of the square from (`a`, `a`) to (`b`, `b`).
+fn square(a: f64, b: f64) -> [[f64; 2]; 4] {
+    [[a, a], [b, a], [b, b], [a, b]]
+}
+
+/// A face with holes holds whichever way its edges are stored, as long as its loops keep
+/// apart and nested.
+#[test]
+fn a_plane_face_with_holes_holds_only_while_its_loops_stay_nested() {
+    let outer = square(0.0, 20.0);
+    let (left, right) = (square(2.0, 5.0), square(8.0, 12.0));
+    let holds = |rings: &[(&[[f64; 2]], bool)]| rings_hold(rings);
+    assert_eq!(holds(&[(&outer, false), (&left, true)]), Some(true));
+    assert_eq!(
+        holds(&[(&outer, true), (&left, true), (&right, false)]),
+        Some(true)
+    );
+    // a hole that grew across the other, across the outer loop, and round the whole of the other
+    for grown in [square(2.0, 9.0), square(2.0, 21.0), square(7.0, 13.0)] {
+        assert_eq!(
+            holds(&[(&outer, false), (&grown, true), (&right, false)]),
+            Some(false),
+            "{grown:?}"
+        );
+    }
+    // the outer loop drawn in past a hole
+    assert_eq!(
+        holds(&[(&square(6.0, 20.0), true), (&left, false), (&right, false)]),
+        Some(false)
+    );
+}
