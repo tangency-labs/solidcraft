@@ -156,6 +156,9 @@ pub(crate) struct Shape<'a> {
     pub(crate) planar: Planar,
     /// How a curved face is meshed ([`crate::CurvedFaces`]).
     pub(crate) curved: crate::CurvedFaces,
+    /// The points inside the face from the round before ([`Planned::Split`]), its seeds in place
+    /// of the lattice's; empty in the first round.
+    pub(crate) inside: &'a [[f64; 2]],
 }
 
 /// How the mesh path meshes a face that lies on a plane.
@@ -208,10 +211,15 @@ enum Columns {
 /// planning the faces of those edges again.
 const MAX_SPLIT_ROUNDS: usize = 16;
 
+/// From this round on a face starts from the points its last one ended with. Most faces have all
+/// their sides by then. One that has not started from its lattice anew each time, so its shaping
+/// asked for other sides every round, its neighbours' with them.
+const CARRY_FROM: usize = 4;
+
 /// A face planned: its plan, or on the mesh path the boundary sides its shaping split.
 pub(crate) enum Planned {
     Face(FacePlan),
-    Split(Vec<SplitSide>),
+    Split(Vec<SplitSide>, Vec<[f64; 2]>),
 }
 
 /// A boundary side the mesh path's shaping split: its two end points (the shared edge nodes, in
@@ -361,7 +369,7 @@ fn plan_with_stations(
         .count();
     // One face for `purpose`: its plan, oriented, with its poles of higher order; or the boundary
     // sides the mesh path's shaping split.
-    let plan_one = |fi: usize, purpose, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
+    let plan_one = |fi: usize, purpose: Purpose<'_>, boundaries: &[Boundary], may_split: bool| -> Result<(Planned, PlanStats)> {
         if let Some(Some(e)) = why.get(fi) {
             return Err(e.clone());
         }
@@ -437,6 +445,8 @@ fn plan_with_stations(
     let mut kept = vec![false; faces.len()];
     let mut capped = vec![false; faces.len()];
     let mut columns = vec![Columns::Own; faces.len()];
+    // The points inside each face when its shaping asked for a split, where its next round starts.
+    let mut inside: Vec<Vec<[f64; 2]>> = vec![Vec::new(); faces.len()];
     let mut todo: Vec<usize> = (0..faces.len()).collect();
     // One round past the last that splits sides: for the faces found there to want their columns.
     for round in 0..=MAX_SPLIT_ROUNDS + 1 {
@@ -461,7 +471,7 @@ fn plan_with_stations(
                         } else {
                             Sides::Split
                         };
-                        Purpose::Mesh(Shape { sides, ..shape })
+                        Purpose::Mesh(Shape { sides, inside: inside.get(fi).filter(|_| round >= CARRY_FROM).map_or(&[], Vec::as_slice), ..shape })
                     }
                     None => Purpose::Display,
                 };
@@ -492,11 +502,17 @@ fn plan_with_stations(
                 Ok(((Planned::Face(fp), s), across)) => {
                     if across && let Some(c) = columns.get_mut(fi) {
                         *c = Columns::Shared;
+                        if let Some(slot) = inside.get_mut(fi) {
+                            slot.clear();
+                        }
                         again.push(fi);
                     }
                     Ok((fp, s))
                 }
-                Ok(((Planned::Split(sides), _), _)) => {
+                Ok(((Planned::Split(sides, points), _), _)) => {
+                    if let Some(slot) = inside.get_mut(fi) {
+                        *slot = points;
+                    }
                     let on = faces
                         .get(fi)
                         .map_or_else(Vec::new, |f| on_edges(f, &nodes, &sides));
@@ -833,7 +849,7 @@ fn plan_with_stations(
             for (&fi, r) in affected.iter().zip(redone) {
                 let updated = match r {
                     Ok((Planned::Face(fp), s)) => Ok((fp, s)),
-                    Ok((Planned::Split(_), _)) => {
+                    Ok((Planned::Split(..), _)) => {
                         Err(unsupported(format!("face {fi}: unexpected boundary split")))
                     }
                     Err(e) => Err(e),
@@ -4617,6 +4633,52 @@ fn mesh_seeds(
     (seeds, whole)
 }
 
+/// Whether a triangle of `tris` on the points `pos` faces against the surface at its corners, or
+/// stands square to it over a turn of more than 90 degrees. Square alone says nothing: a sliver's
+/// normal is its corners' rounding.
+fn turned_over(tris: &[[u32; 3]], pos: &[Vec3], normal: impl Fn(usize) -> Option<Vec3>) -> bool {
+    let nodes: Vec<Option<(Vec3, Vec3)>> = pos.iter().enumerate().map(|(i, p)| Some((*p, normal(i)?))).collect();
+    let node = |i: u32| nodes.get(i as usize).copied().flatten();
+    tris.iter().any(|t| {
+        let (Some((a, na)), Some((b, nb)), Some((c, nc))) = (node(t[0]), node(t[1]), node(t[2])) else { return false };
+        let Some(facet) = (b - a).cross(c - a).normalized() else { return false };
+        let facing = facet.dot(na + nb + nc);
+        facing < -0.3 || (facing < 0.3 && (na.dot(nb) < 0.0 || nb.dot(nc) < 0.0 || nc.dot(na) < 0.0))
+    })
+}
+
+/// The points `inside` a face that lie in no boundary side's diametral ball, as every point its
+/// shaping adds ([`shape`]): a side that was split, or moved with its edge, may have taken one in.
+/// The loops are `ranges` of `map`, whose nodes are at `pos`.
+fn clear_of_sides(inside: &[[f64; 2]], ranges: &[std::ops::Range<usize>], map: &[usize], pos: &[Vec3], point: impl Fn([f64; 2]) -> Option<Vec3>) -> Vec<[f64; 2]> {
+    let node = |k: usize| map.get(k).and_then(|&i| pos.get(i)).copied();
+    let sides: Vec<(Vec3, f64)> = ranges
+        .iter()
+        .flat_map(|r| (0..r.len()).map(move |k| (r.start + k, r.start + (k + 1) % r.len())))
+        .filter_map(|(i, j)| node(i).zip(node(j)))
+        .map(|(a, b)| ((a + b) * 0.5, 0.5 * a.dist(b)))
+        .filter(|(_, reach)| *reach > 0.0)
+        .collect();
+    // The sides by their middles, those of one size (within a factor of two) together, in cells as
+    // wide as the widest of their balls reaches: a ball a point lies in is in the point's cell or
+    // a neighbour.
+    let cell = |p: Vec3, wide: f64| [p.x, p.y, p.z].map(|x| (x / wide).floor() as i64);
+    let mut by_size: std::collections::BTreeMap<i32, crate::hash::BitsMap<[i64; 3], Vec<(Vec3, f64)>>> = std::collections::BTreeMap::new();
+    let wide = |size: i32| det::powi(2.0, size);
+    for (middle, reach) in sides {
+        let size = det::log2(reach).ceil() as i32;
+        by_size.entry(size).or_default().entry(cell(middle, wide(size))).or_default().push((middle, reach));
+    }
+    let clear = |p: Vec3| {
+        by_size.iter().all(|(size, cells)| {
+            let [x, y, z] = cell(p, wide(*size));
+            let near = |i, j, k| cells.get(&[x + i, y + j, z + k]).into_iter().flatten().any(|(m, reach)| m.dist(p) < *reach);
+            !(-1..=1).any(|i| (-1..=1).any(|j| (-1..=1).any(|k| near(i, j, k))))
+        })
+    };
+    inside.iter().copied().filter(|q| point(*q).is_some_and(clear)).collect()
+}
+
 /// [`plan_face_split`] for a face that does not ask to split its sides (the tests' entry).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -4825,7 +4887,7 @@ fn plan_face_split(
                 .flatten()
                 .collect();
             if !far.is_empty() {
-                return Ok(Planned::Split(far));
+                return Ok(Planned::Split(far, Vec::new()));
             }
         }
         let (mut nodes, mut pos): (Vec<[f64; 2]>, Vec<Vec3>) = (uvs.clone(), fixed.clone());
@@ -4942,7 +5004,16 @@ fn plan_face_split(
             scale: fast,
             strays: Some(&strays),
         };
-        let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, refine)
+        // The points carried over were refined already. The face starts from its lattice again where
+        // one of them lands on a side of the boundary as it is now, which it would split.
+        let carried = (!shape.inside.is_empty())
+            .then(|| {
+                let kept = clear_of_sides(shape.inside, &mranges, &map, &pos, |q| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0));
+                cdt::mesh(&muv, &mranges, &kept, &sag, shape.size_at, None)
+            })
+            .flatten();
+        let meshed = carried
+            .or_else(|| cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, refine))
             .ok_or_else(|| fail("boundary crosses itself"))?;
         let mut limits: Vec<crate::ShapeLimit> = Vec::new();
         if !whole {
@@ -5056,9 +5127,27 @@ fn plan_face_split(
                         })
                     })
                     .collect();
-                return Ok(Planned::Split(sides));
+                // A pole's cap is made anew, its ring with it: such a face starts from its lattice.
+                let inside = if caps.is_empty() {
+                    nodes.split_off(nb)
+                } else {
+                    Vec::new()
+                };
+                return Ok(Planned::Split(sides, inside));
             }
             shape::Shaped::Done(more) => {
+                // Points carried over need not suit a strip narrower than the side asked: a triangle
+                // can reach round a rod, from one end of its seam to the other. The lattice's mesh is
+                // taken then, where it is finished on the same boundary; round a bend tighter than
+                // the chord every mesh has such triangles.
+                if !shape.inside.is_empty() && turned_over(&tris, &pos, |i| nodes.get(i).and_then(|q| eval(q[0], q[1])?.1)) {
+                    let anew = Purpose::Mesh(Shape { inside: &[], ..shape });
+                    let mut named = stats.clone();
+                    if let Ok(face @ Planned::Face(_)) = plan_face_split(fi, kind, s, loops, lines, rules, size, reach, &mut named, lenient, anew, may_split) {
+                        *stats = named;
+                        return Ok(face);
+                    }
+                }
                 for l in more {
                     if !limits.contains(&l) {
                         limits.push(l);
@@ -5270,7 +5359,7 @@ fn plan_face_split(
         if may_split {
             let sides = turned_sides_of(s, &fixed, &all, &triangles);
             if !sides.is_empty() {
-                return Ok(Planned::Split(sides));
+                return Ok(Planned::Split(sides, Vec::new()));
             }
         }
         let mut refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
@@ -5332,7 +5421,7 @@ fn plan_face_split(
     if may_split {
         let sides = turned_sides_of(s, &fixed, &all, &triangles);
         if !sides.is_empty() {
-            return Ok(Planned::Split(sides));
+            return Ok(Planned::Split(sides, Vec::new()));
         }
     }
     // Both evaluators take a closed spline's parameters inside its active interval.
