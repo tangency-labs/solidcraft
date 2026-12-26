@@ -19,10 +19,27 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch`], also returning the native face indices of any dividing open sheets left
+    /// out.
+    pub fn stitch_noted(&self, tolerance: f64) -> Result<(Brep, bool, Vec<usize>)> {
+        let r = core::merge::stitch_noted(self.core(), tolerance).map(|(b, closed, left_out)| (Brep::made_core(b), closed, left_out));
+        trace::call("stitch", &[self], &r, |(b, _, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
     /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
     pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
         trace::call("stitch_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
+    /// [`Brep::stitch_at_requested_tolerance`], also returning the native face indices of any
+    /// dividing open sheets left out.
+    pub fn stitch_at_requested_tolerance_noted(&self, tolerance: f64) -> Result<(Brep, bool, Vec<usize>)> {
+        let r = core::merge::stitch_at_requested_tolerance_noted(self.core(), tolerance)
+            .map(|(b, closed, left_out)| (Brep::made_core(b), closed, left_out));
+        trace::call("stitch_at_requested_tolerance", &[self], &r, |(b, _, _)| vec![b.id], || json!({"tolerance": tolerance}));
         r
     }
 

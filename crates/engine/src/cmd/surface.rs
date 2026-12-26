@@ -5291,6 +5291,222 @@ mod tests {
         assert!(err.contains("stays_surface"), "{err}");
     }
 
+    /// #40160: stitching two stacked cylinder tubes, their end discs, and a middle disc across
+    /// their shared join (or a box of ten outer sheets and a middle divider) leaves out the
+    /// dividing sheet in every body order, builds the closed outer solid (50,265.48 mm³ for the
+    /// cylinder, 2,000 mm³ for the box), and emits a warning naming the left-out sheet. A partial
+    /// flap with a free edge inside is not left out.
+    #[test]
+    fn stitch_leaves_out_a_sheet_dividing_a_closed_body_and_warns_in_every_order() {
+        let make_five = || {
+            let mut s = Session::default();
+            for (name, z) in [("SLow", 0.0), ("SHigh", 15.0), ("SBottom", 0.0), ("SMiddle", 15.0), ("STop", 40.0)] {
+                run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "surface.extrude", json!({"sketch": "SLow", "distance": 15, "body_name": "Low"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SHigh", "distance": 25, "body_name": "High"}));
+            run(&mut s, "surface.patch", json!({"sketch": "SBottom", "body_name": "Bottom"}));
+            run(&mut s, "surface.patch", json!({"sketch": "SMiddle", "body_name": "Middle"}));
+            run(&mut s, "surface.patch", json!({"sketch": "STop", "body_name": "Top"}));
+            s
+        };
+        let want_cyl = std::f64::consts::PI * 20.0 * 20.0 * 40.0;
+        let want_warn = "`Middle` divides the body and was left out: an edge joins only two faces.";
+
+        for (tag, first, stays_surface, params) in [
+            ("mid_1st", "Middle", false, json!({"bodies": ["Middle", "Low", "High", "Bottom", "Top"]})),
+            ("mid_2nd", "Low", false, json!({"bodies": ["Low", "Middle", "High", "Bottom", "Top"]})),
+            ("mid_3rd", "Low", false, json!({"bodies": ["Low", "High", "Middle", "Bottom", "Top"]})),
+            ("mid_4th", "Low", false, json!({"bodies": ["Low", "High", "Bottom", "Middle", "Top"]})),
+            ("mid_5th", "Low", false, json!({"bodies": ["Low", "High", "Bottom", "Top", "Middle"]})),
+            ("allow_open", "Low", false, json!({"bodies": ["Low", "High", "Bottom", "Middle", "Top"], "allow_open": true})),
+            ("stays_surface", "Low", true, json!({"bodies": ["Low", "High", "Bottom", "Middle", "Top"], "stays_surface": true})),
+        ] {
+            let mut s = make_five();
+            let reply = run(&mut s, "surface.stitch", params);
+            assert_eq!(reply["warning"], want_warn, "{tag}: {reply}");
+            let st = s.world_state().unwrap();
+            let body = &st.body(first).unwrap().body;
+            assert_eq!(body.open_edge_count().unwrap(), 0, "{tag}: should have no open edges");
+            if stays_surface {
+                assert!(body.is_surface(), "{tag}: stays_surface keeps surface body");
+            } else {
+                let got = volume(&s, first);
+                assert!((got - want_cyl).abs() < 1e-2, "{tag}: got={got}, want={want_cyl}");
+            }
+        }
+
+        // Two pre-stitched cups plus the middle disc build the exact solid and warn in both orders.
+        for (order, first) in [(["Low", "High", "Middle"], "Low"), (["Middle", "Low", "High"], "Middle")] {
+            let mut s = make_five();
+            run(&mut s, "surface.stitch", json!({"bodies": ["Low", "Bottom"], "allow_open": true}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["High", "Top"], "allow_open": true}));
+            let reply = run(&mut s, "surface.stitch", json!({"bodies": order}));
+            assert_eq!(reply["warning"], want_warn, "{order:?}: {reply}");
+            let got = volume(&s, first);
+            assert!((got - want_cyl).abs() < 1e-2, "{order:?}: got={got}, want={want_cyl}");
+        }
+
+        // Without the dividing disc, the four outer surfaces close silently into the exact solid.
+        let mut s = make_five();
+        let reply = run(&mut s, "surface.stitch", json!({"bodies": ["Low", "High", "Bottom", "Top"]}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        let got = volume(&s, "Low");
+        assert!((got - want_cyl).abs() < 1e-2, "got={got}, want={want_cyl}");
+
+        // Ten outer sheets of a 20 x 10 x 10 box plus a middle divider at x = 10: every order
+        // builds the exact 2,000 mm³ solid and warns about `Middle`.
+        let make_box_sheets = |mid_w: f64| {
+            let mut s = Session::default();
+            let rect = |s: &mut Session, name: &str, origin: [f64; 3], x_dir: [f64; 3], y_dir: [f64; 3], w: f64, h: f64| {
+                let sk = format!("S{name}");
+                run(s, "sketch.create", json!({"name": sk, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+                run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [w, h]}));
+                run(s, "sketch.finish", json!({}));
+                run(s, "surface.patch", json!({"sketch": sk, "body_name": name}));
+            };
+            let (vx, vy, vz) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+            rect(&mut s, "Left", [0.0, 0.0, 0.0], vy, vz, 10.0, 10.0);
+            rect(&mut s, "Right", [20.0, 0.0, 0.0], vy, vz, 10.0, 10.0);
+            rect(&mut s, "Middle", [10.0, 0.0, 0.0], vy, vz, mid_w, 10.0);
+            rect(&mut s, "LBot", [0.0, 0.0, 0.0], vx, vy, 10.0, 10.0);
+            rect(&mut s, "LTop", [0.0, 0.0, 10.0], vx, vy, 10.0, 10.0);
+            rect(&mut s, "LFront", [0.0, 0.0, 0.0], vx, vz, 10.0, 10.0);
+            rect(&mut s, "LBack", [0.0, 10.0, 0.0], vx, vz, 10.0, 10.0);
+            rect(&mut s, "RBot", [10.0, 0.0, 0.0], vx, vy, 10.0, 10.0);
+            rect(&mut s, "RTop", [10.0, 0.0, 10.0], vx, vy, 10.0, 10.0);
+            rect(&mut s, "RFront", [10.0, 0.0, 0.0], vx, vz, 10.0, 10.0);
+            rect(&mut s, "RBack", [10.0, 10.0, 0.0], vx, vz, 10.0, 10.0);
+            s
+        };
+        for (tag, order) in [
+            ("box_mid_last", ["Left", "LBot", "LTop", "LFront", "LBack", "Right", "RBot", "RTop", "RFront", "RBack", "Middle"]),
+            ("box_mid_first", ["Middle", "Left", "LBot", "LTop", "LFront", "LBack", "Right", "RBot", "RTop", "RFront", "RBack"]),
+            ("box_mid_interleaved", ["LFront", "Middle", "RBack", "LBack", "Left", "LBot", "LTop", "Right", "RBot", "RTop", "RFront"]),
+        ] {
+            let mut s = make_box_sheets(10.0);
+            let reply = run(&mut s, "surface.stitch", json!({"bodies": order}));
+            assert_eq!(reply["warning"], want_warn, "{tag}: {reply}");
+            let got = volume(&s, order[0]);
+            assert!((got - 2000.0).abs() < 1e-3, "{tag}: got={got}, want=2000");
+        }
+
+        // A partial flap (half width, free edge at y = 5) does not divide the box and must not
+        // be left out with a dividing-sheet warning.
+        let mut s = make_box_sheets(5.0);
+        if let Ok(reply) = s.execute(
+            "surface.stitch",
+            &json!({"bodies": ["Left", "LBot", "LTop", "LFront", "LBack", "Right", "RBot", "RTop", "RFront", "RBack", "Middle"], "allow_open": true}),
+        ) {
+            let warn = reply["warning"].as_str().unwrap_or("");
+            assert!(!warn.contains("divides the body"), "flap must not be left out: {reply}");
+        }
+    }
+
+    /// #40160: designs saved by SolidCraft 0.72.0 with a Stitch that included a dividing sheet
+    /// still open cleanly: one saved as a solid rebuilds to the same solid with the warning naming
+    /// the left-out sheet; one saved as an open body opens showing what was saved, reports that it
+    /// came out differently when rebuilt, and Undo shows the rebuilt solid with the warning.
+    #[test]
+    fn stitch_with_dividing_sheet_saved_by_0_72_0_opens_and_rebuilds_cleanly() {
+        use std::io::{Read as _, Write as _};
+        let write_0_72_0 = |dir: &std::path::Path, name: &str, doc: &solidcraft_doc::Document, saved: &mut solidcraft_doc::SavedModel| {
+            if let Some(features) = saved.records["features"].as_array_mut() {
+                for feature in features {
+                    if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut)
+                        && let Some(v) = tag.get("make").and_then(Value::as_u64)
+                    {
+                        tag.insert("make".into(), json!(v.saturating_sub(1)));
+                    }
+                }
+            }
+            let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).unwrap();
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(&mut out);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let entry_name = entry.name().unwrap().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if entry_name == "cache/model.json" {
+                    let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+                    manifest["evaluation"] = json!(format!("{}/x86_64-windows", "0".repeat(64)));
+                    manifest["build"] = json!(format!("{}/x86_64-windows", "1".repeat(40)));
+                    manifest["app"] = json!("0.72.0");
+                    data = serde_json::to_vec(&manifest).unwrap();
+                }
+                zip.start_file(entry_name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+                zip.write_all(&data).unwrap();
+            }
+            zip.finish().unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, out.into_inner()).unwrap();
+            path
+        };
+
+        let make_five = || {
+            let mut s = Session::default();
+            for (name, z) in [("SLow", 0.0), ("SHigh", 15.0), ("SBottom", 0.0), ("SMiddle", 15.0), ("STop", 40.0)] {
+                run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "surface.extrude", json!({"sketch": "SLow", "distance": 15, "body_name": "Low"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SHigh", "distance": 25, "body_name": "High"}));
+            run(&mut s, "surface.patch", json!({"sketch": "SBottom", "body_name": "Bottom"}));
+            run(&mut s, "surface.patch", json!({"sketch": "SMiddle", "body_name": "Middle"}));
+            run(&mut s, "surface.patch", json!({"sketch": "STop", "body_name": "Top"}));
+            s
+        };
+        let want_cyl = std::f64::consts::PI * 20.0 * 20.0 * 40.0;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. A 0.72.0 file whose Stitch saved the solid: opens without error and rebuilds to the
+        // same solid while reporting the left-out sheet warning.
+        let mut solid_src = make_five();
+        run(&mut solid_src, "surface.stitch", json!({"bodies": ["Low", "High", "Bottom", "Top", "Middle"]}));
+        let mut solid_saved = solid_src.model.saved(&solid_src.doc).unwrap();
+        let solid_path = write_0_72_0(dir.path(), "stitch-solid-0.72.0.sc", &solid_src.doc, &mut solid_saved);
+
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": solid_path.to_string_lossy()}));
+        assert!((volume(&opened, "Low") - want_cyl).abs() < 1e-2, "shown as saved");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("can't be rebuilt"), "{said}");
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+        assert!(
+            opened.model.results.iter().any(|r| r.warning.as_deref().is_some_and(|w| w.contains("`Middle` divides the body"))),
+            "{:?}",
+            opened.model.results
+        );
+
+        // 2. A 0.72.0 file whose Stitch saved an open body (inner sheet left in): opens showing
+        // the saved open body, says it came out differently on rebuild, and Undo shows the rebuilt
+        // solid with the left-out sheet warning.
+        let mut open_src = make_five();
+        run(&mut open_src, "surface.stitch", json!({"bodies": ["Low", "High", "Middle"], "allow_open": true}));
+        let mut open_saved = solid_src.model.saved(&solid_src.doc).unwrap();
+        open_saved.bodies = open_src.model.saved(&open_src.doc).unwrap().bodies;
+        let open_path = write_0_72_0(dir.path(), "stitch-open-0.72.0.sc", &solid_src.doc, &mut open_saved);
+
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": open_path.to_string_lossy()}));
+        assert!(volume(&opened, "Low") < 1e-6, "shown as saved open body: {}", volume(&opened, "Low"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!(volume(&opened, "Low") < 1e-6, "kept as saved open body: {}", volume(&opened, "Low"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((volume(&opened, "Low") - want_cyl).abs() < 1e-2, "rebuilt solid: {}", volume(&opened, "Low"));
+        assert!(
+            opened.model.results.iter().any(|r| r.warning.as_deref().is_some_and(|w| w.contains("`Middle` divides the body"))),
+            "{:?}",
+            opened.model.results
+        );
+    }
+
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
     #[test]
     fn stitch_reports_open_boundary_edges() {

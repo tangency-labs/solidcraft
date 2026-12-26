@@ -1,0 +1,1 @@
+make: stitch leaves out a picked open sheet that divides a closed body along shared edges and warns instead of leaving the body open or dropping it silently (#40160)

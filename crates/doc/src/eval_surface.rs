@@ -202,7 +202,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // into the result as the others' are.
             let transferred = mb.transferred || mb.component != f.component;
             let baked = transferred && doc.model_body_offset(&mb).is_some();
-            let sewn = {
+            let (sewn, left_out) = {
                 let placed: Vec<Option<kernel::Body>> = idx
                     .iter()
                     .map(|&i| match st.bodies.get(i).filter(|_| baked || i != first) {
@@ -212,7 +212,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                if *stays_surface { kernel::stitch_as_surface(&refs, tol, true)? } else { kernel::stitch_at_requested_tolerance(&refs, tol)? }
+                if *stays_surface {
+                    kernel::stitch_as_surface_noted(&refs, tol, true)?
+                } else {
+                    kernel::stitch_at_requested_tolerance_noted(&refs, tol)?
+                }
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -241,6 +245,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 None => (mb.name, mb.feature),
             };
+            if !left_out.is_empty() {
+                let names: Vec<String> = left_out
+                    .iter()
+                    .filter_map(|item| {
+                        let n = resolved_bodies.get(item.body)?;
+                        Some(if item.whole { format!("`{n}`") } else { format!("a sheet of `{n}`") })
+                    })
+                    .collect();
+                if let [only] = names.as_slice() {
+                    append_warning(warning, format!("{only} divides the body and was left out: an edge joins only two faces."));
+                } else if !names.is_empty() {
+                    append_warning(warning, format!("{} divide the body and were left out: an edge joins only two faces.", names.join(", ")));
+                }
+            }
             let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
