@@ -437,10 +437,16 @@ struct Reader {
     /// The part whose shapes the walk is reading, for `left_out`: `None` where a mapping places
     /// one shape for itself.
     walk_part: Option<u64>,
+    /// The representations of alternative shapes that a mapping places for themselves, each with
+    /// its part's definition: they come in, though they are left out of the part.
+    placed_alone: HashSet<(u64, u64)>,
     /// The walk is at the shapes a mapped part does not use, counted apart from `visits`: they
     /// must not use up what the file's own instances may take.
     walk_spare: bool,
     spare_visits: usize,
+    /// Only the solids left out of the part come from the walk, to be set aside: the shape mapped
+    /// comes in, and a body of another shape of the part has a place of its own.
+    walk_left_out: bool,
     /// The planned solid each one planned again stands for: its body goes in that one's place.
     again: HashMap<usize, usize>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
@@ -545,8 +551,10 @@ impl Reader {
             states: Vec::new(),
             states_aside: HashMap::new(),
             walk_part: None,
+            placed_alone: HashSet::new(),
             walk_spare: false,
             spare_visits: 0,
+            walk_left_out: false,
             again: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
@@ -1288,6 +1296,13 @@ impl Reader {
                         owner: self.walk_owner,
                     });
                     for item in batch {
+                        let left_out = self.walk_part.and_then(|pd| Some((pd, self.left_out.get(&pd).filter(|out| !out.is_empty())?)));
+                        let aside = |piece: &u64| left_out.filter(|(_, out)| out.contains(piece)).map(|(pd, _)| pd);
+                        let pieces = solidcore_step::topology::items(&self.ex, item);
+                        let aside: Vec<Option<u64>> = pieces.iter().map(aside).collect();
+                        if self.walk_left_out && aside.iter().any(Option::is_none) {
+                            continue;
+                        }
                         self.used_items.insert(item);
                         if self.node_items.contains(&item) {
                             continue;
@@ -1296,18 +1311,13 @@ impl Reader {
                         for (k, x) in key.iter_mut().zip(m.iter().flatten()) {
                             *k = (*x + 0.0).to_bits();
                         }
-                        let left_out = self.walk_part.and_then(|pd| Some((pd, self.left_out.get(&pd).filter(|out| !out.is_empty())?)));
-                        let aside = |piece: &u64| left_out.filter(|(_, out)| out.contains(piece)).map(|(pd, _)| pd);
                         if let Some(slots) = self.node_placed.get(&(item, key)).cloned() {
                             // Placed for itself where it was only another view of a part: it
                             // comes in.
-                            let shown = |i: &usize| self.plan.get(*i).is_some_and(|p| aside(&p.item).is_none());
-                            let shown: Vec<usize> = slots.filter(shown).collect();
+                            let shown: Vec<usize> = slots.zip(&aside).filter(|(_, aside)| aside.is_none()).map(|(i, _)| i).collect();
                             self.bring_in(&shown);
                             continue;
                         }
-                        let pieces = solidcore_step::topology::items(&self.ex, item);
-                        let aside: Vec<Option<u64>> = pieces.iter().map(aside).collect();
                         if self.set_aside.len() >= MAX_BODIES && aside.iter().any(Option::is_some) {
                             continue;
                         }
@@ -1359,21 +1369,30 @@ impl Reader {
                             // Another part's own shape, mapped here, is read as that part's (the
                             // first by id, of several); one this part owns too stays this part's,
                             // whichever has the lower id (#25169 review, raised by CodeRabbit).
-                            let (outer, outer_part, outer_spare) = (self.walk_owner, self.walk_part, self.walk_spare);
+                            let (outer, outer_part) = (self.walk_owner, self.walk_part);
+                            let (outer_spare, outer_left_out) = (self.walk_spare, self.walk_left_out);
                             let mut reps = self.rep_closure(&[map.rep]);
                             let own = reps.len();
+                            let mut instead = false;
                             if let Some(owners) = self.rep_owner.get(&map.rep)
                                 && !outer.is_some_and(|pd| owners.contains(&pd))
                             {
                                 self.walk_owner = owners.first().copied();
                                 self.walk_part = owners.iter().copied().find(|pd| self.in_use.contains(&(*pd, map.rep)));
-                                reps.extend(self.other_shapes(&reps));
+                                if let (None, Some(pd), false) = (self.walk_part, self.walk_owner, outer_left_out) {
+                                    self.placed_alone.insert((pd, map.rep));
+                                }
+                                let others;
+                                (others, instead) = self.other_shapes(&reps);
+                                reps.extend(others);
                             }
                             for (i, r) in reps.into_iter().enumerate() {
                                 self.walk_spare = outer_spare || i >= own;
+                                self.walk_left_out = outer_left_out || (i >= own && !instead);
                                 self.rep_bodies(r, &mm, path, product, instance, out, depth + 1);
                             }
-                            (self.walk_owner, self.walk_part, self.walk_spare) = (outer, outer_part, outer_spare);
+                            (self.walk_owner, self.walk_part) = (outer, outer_part);
+                            (self.walk_spare, self.walk_left_out) = (outer_spare, outer_left_out);
                         }
                         Err(e) => self.warn(format!("mapped item #{item}: {e}")),
                     }
@@ -1383,17 +1402,21 @@ impl Reader {
         }
     }
 
-    /// The representations of the shapes of [`Self::walk_part`] other than those in `mapped`, which
-    /// a mapping places: the part's next shape comes in at the same place where the mapped one
-    /// gives no body. None where nothing is left out of the part.
-    fn other_shapes(&self, mapped: &[u64]) -> Vec<u64> {
-        let part = self.walk_part.filter(|pd| self.left_out.get(pd).is_some_and(|out| !out.is_empty()));
-        let part = part.and_then(|pd| self.alternatives.binary_search_by_key(&pd, |p| p.definition).ok()).and_then(|i| self.alternatives.get(i));
-        if self.spare_visits > MAX_VISITS {
-            return Vec::new();
-        }
+    /// The representations of the shapes of [`Self::walk_part`] that can stand in for the one in
+    /// `mapped`, which a mapping places: the next of them comes in at the same place where the
+    /// mapped one gives no body. None where nothing is left out of the part, and never the part's
+    /// other main shapes, which are no stand-ins. Then whether one stands in for it already: a
+    /// design holds the part in another shape than the one mapped.
+    fn other_shapes(&self, mapped: &[u64]) -> (Vec<u64>, bool) {
+        let part = self.walk_part.and_then(|pd| Some((pd, self.left_out.get(&pd).filter(|out| !out.is_empty())?)));
+        let Some((pd, left_out)) = part.filter(|_| self.spare_visits <= MAX_VISITS) else { return (Vec::new(), false) };
+        let at = self.alternatives.binary_search_by_key(&pd, |p| p.definition).ok();
+        let shapes = at.and_then(|i| self.alternatives.get(i)).map(|p| p.shapes.as_slice()).unwrap_or_default();
         let mut seen: HashSet<u64> = mapped.iter().copied().collect();
-        part.into_iter().flat_map(|p| &p.shapes).flat_map(|s| &s.representations).copied().filter(|rep| seen.insert(*rep)).collect()
+        let is_mapped = |s: &&alternative::Shape| s.used && s.representations.iter().any(|rep| seen.contains(rep));
+        let instead = shapes.iter().filter(is_mapped).any(|s| s.items.iter().any(|item| left_out.contains(item)));
+        let others = shapes.iter().filter(|s| !s.used).flat_map(|s| &s.representations).copied().filter(|rep| seen.insert(*rep)).collect();
+        (others, instead)
     }
 
     /// Whether the planned solid at `slot` is of a shape or a state left out.
@@ -1643,14 +1666,18 @@ impl Reader {
             let here = held.get(&part.definition).filter(|held| part.shapes.iter().flat_map(|s| &s.items).any(|item| held.contains(item)));
             let held = here.unwrap_or(&all);
             let Some(out) = self.left_out.get_mut(&part.definition).filter(|out| out.iter().any(|item| held.contains(item))) else { continue };
-            let holds = |s: &&alternative::Shape| s.items.iter().any(|item| held.contains(item));
-            if part.shapes.iter().any(|s| s.used && holds(&s)) {
-                out.clear();
-                continue;
-            }
-            let kept: HashSet<u64> = part.shapes.iter().filter(holds).flat_map(|s| s.items.iter().copied()).collect();
+            let holds = |s: &alternative::Shape| s.items.iter().any(|item| held.contains(item) && (s.used || out.contains(item)));
+            // The main shapes belong together.
+            let main = part.shapes.iter().any(|s| s.used && holds(s));
+            let kept = part.shapes.iter().filter(|s| holds(s) || (main && s.used));
+            let kept: HashSet<u64> = kept.flat_map(|s| s.items.iter().copied()).collect();
             *out = part.shapes.iter().flat_map(|s| s.items.iter().copied()).filter(|item| !kept.contains(item)).collect();
         }
+    }
+
+    /// Whether a mapping brought in `shape` of `definition` for itself.
+    fn came_alone(&self, definition: u64, shape: &alternative::Shape, read: &HashSet<u64>) -> bool {
+        shape.representations.iter().any(|rep| self.placed_alone.contains(&(definition, *rep))) && shape.items.iter().any(|item| read.contains(item))
     }
 
     /// The shapes of each part the file gives alternatives or several states of, and which came in.
@@ -1672,7 +1699,7 @@ impl Reader {
         let told = |definition: u64, came: bool| !selected || (came && owner.is_none_or(|pd| pd == definition));
         let in_states: HashSet<u64> = self.states.iter().flatten().map(|s| s.definition).collect();
         for p in self.alternatives.iter().filter(|p| !in_states.contains(&p.definition)) {
-            let used = |s: &alternative::Shape| came_in(s, &read, self.left_out.get(&p.definition));
+            let used = |s: &alternative::Shape| came_in(s, &read, self.left_out.get(&p.definition)) || self.came_alone(p.definition, s, &read);
             if told(p.definition, p.shapes.iter().any(used)) {
                 let part = self.product_name(p.definition);
                 out.extend(p.shapes.iter().map(|s| shape(p.definition, &part, s, used(s), None)));
@@ -1687,7 +1714,8 @@ impl Reader {
             for s in states {
                 let (part, left_out) = (self.product_name(s.definition), self.left_out.get(&s.definition));
                 let state = PartState { formation: s.formation, name: s.name.clone(), order: s.order };
-                let used = |x: &alternative::Shape| came.contains(&s.definition) && came_in(x, &read, left_out);
+                let used =
+                    |x: &alternative::Shape| (came.contains(&s.definition) && came_in(x, &read, left_out)) || self.came_alone(s.definition, x, &read);
                 out.extend(s.shapes.iter().map(|x| shape(s.definition, &part, x, used(x), Some(state.clone()))));
             }
         }
