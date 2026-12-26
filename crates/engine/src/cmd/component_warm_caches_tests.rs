@@ -172,8 +172,7 @@ fn restamps_stale_cache_without_touching_authoritative_content() {
     assert_eq!(cache_standing_of(&leaf), Some(CacheStanding::Stale));
     let before_doc = read_zip_entry(&std::fs::read(&leaf).unwrap(), "document.json");
 
-    let mut top = Session::default();
-    top.path = Some(dir.path().join("top.sc").to_string_lossy().into_owned());
+    let mut top = Session { path: Some(dir.path().join("top.sc").to_string_lossy().into_owned()), ..Default::default() };
     run(&mut top, "component.insert_design", json!({"path": &leaf, "name": "Leaf"}));
     let res = run(&mut top, "component.warm_caches", json!({"include_active": false, "preview": true}));
     assert_eq!(res["cached_count"], 1, "{res}");
@@ -219,8 +218,7 @@ fn skips_signed_and_readonly_containers_cleanly() {
 
     save_box_part(&ok_path, 35, false);
 
-    let mut top = Session::default();
-    top.path = Some(dir.path().join("top.sc").to_string_lossy().into_owned());
+    let mut top = Session { path: Some(dir.path().join("top.sc").to_string_lossy().into_owned()), ..Default::default() };
     run(&mut top, "component.insert_design", json!({"path": &signed_path, "name": "Signed"}));
     run(&mut top, "component.insert_design", json!({"path": &ro_path, "name": "ReadOnly", "translate": [20, 0, 0]}));
     run(&mut top, "component.insert_design", json!({"path": &ok_path, "name": "Writable", "translate": [40, 0, 0]}));
@@ -264,8 +262,7 @@ fn handles_dependency_cycles_without_infinite_loop() {
     // Overwrite placeholder with node_a so disk graph contains node_a -> node_b -> node_a cycle.
     std::fs::copy(&node_a, &placeholder).unwrap();
 
-    let mut top = Session::default();
-    top.path = Some(dir.path().join("top.sc").to_string_lossy().into_owned());
+    let mut top = Session { path: Some(dir.path().join("top.sc").to_string_lossy().into_owned()), ..Default::default() };
     run(&mut top, "component.insert_design", json!({"path": &node_a, "name": "EntryA"}));
     let res = run(&mut top, "component.warm_caches", json!({"include_active": false}));
     assert_eq!(res["error_count"], 0, "{res}");

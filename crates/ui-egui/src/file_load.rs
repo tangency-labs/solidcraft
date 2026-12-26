@@ -6726,9 +6726,9 @@ M30
             h.frames(4);
 
             assert!(
-                h.app.session.made_bodies().is_empty(),
-                "unallowed outside link must remain unread (no bodies loaded): {:?}",
-                h.app.session.made_bodies()
+                h.app.session.model.state().bodies.is_empty(),
+                "unallowed outside link must remain unread, {} bodies loaded",
+                h.app.session.model.state().bodies.len()
             );
             assert!(!h.app.link_folders_prompt.is_empty(), "expected folder consent prompt without reading outside file");
             assert_eq!(std::fs::read(&outside).unwrap(), before_bytes, "outside linked file bytes must stay unchanged on open");

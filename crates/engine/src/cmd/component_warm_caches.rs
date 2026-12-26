@@ -528,7 +528,7 @@ fn warm_active_design(
         state.errors.push(WarmCacheError { path: shown, error: e.to_string() });
         return;
     }
-    note_file_read(&entry.abs);
+    note_file_read(&abs);
     let bytes = match solidcraft_io::limits::read(&shown, solidcraft_io::limits::Kind::Design) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -820,13 +820,14 @@ pub(super) fn warm_caches(s: &mut Session, p: &Value) -> Result<Value> {
     let access = LinkAccess { own: s.path.as_deref(), link_folders: &s.plugin_state.link_folders, linked_files: &s.plugin_state.linked_files };
     let mut state = WarmState::default();
     let discovered = collect_discovered_designs(&access, &s.doc.links, &mut state);
-    let cancelled = warm_waves(discovered, validation, generate_preview, generate_preview, &mut state);
+    // Also when it was cancelled while the linked files were looked for, which lists none to warm.
+    let mut cancelled = warm_waves(discovered, validation, generate_preview, generate_preview, &mut state) || is_cancelled();
+    if include_active && !cancelled {
+        warm_active_design(s, validation, generate_preview, generate_preview, &mut state);
+        cancelled = is_cancelled();
+    }
     if cancelled {
         state.warnings.push("cache warming cancelled".into());
-    }
-
-    if include_active && !cancelled && !is_cancelled() {
-        warm_active_design(s, validation, generate_preview, generate_preview, &mut state);
     }
 
     let cached_count = state.cached.len();
