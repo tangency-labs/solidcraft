@@ -114,6 +114,11 @@
 //!   vertex, `trim_extended_edge` ends the curve there. Neither the two places where a dip
 //!   within the tolerance crosses the offset nor the place where another neighbour's extension
 //!   stops is the corner. Solidcore-native, no fork commit.
+//! - **An edge that runs on into an open face's edge (solidcraft#39058).** Upstream asks
+//!   whether the other use's neighbour is tangent to the edge at the edge's far end;
+//!   `trim_extended_edge` asks it at the end being trimmed where one of the two faces beside
+//!   them moves and the other is open (`other_use_tangency_vertex`). Solidcore-native, no
+//!   fork commit.
 //! - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the
 //!   wall collapses and the face beyond a collapsed round is tangent to one of the curve's
 //!   faces along an original edge T, `trim_extended_edge` ends the curve where T's offset
@@ -6791,9 +6796,14 @@ impl OffsetGeometryCreation {
                         .edgeuse_ccw(other_base)?
                         .ok_or(dangling("edge use without CCW"))?;
                     if obccw != other_base {
-                        let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                        let other_base_vertex = Self::other_use_tangency_vertex(
+                            brep,
+                            executive,
+                            base_edgeuse,
+                            obccw,
+                            base_edge,
+                            base_vertex,
+                        )?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -6855,9 +6865,14 @@ impl OffsetGeometryCreation {
                         .edgeuse_cw(other_base)?
                         .ok_or(dangling("edge use without CW"))?;
                     if obcw != other_base {
-                        let other_base_vertex = brep
-                            .edge_other_vertex(base_edge, base_vertex)?
-                            .ok_or(dangling("edge without other vertex"))?;
+                        let other_base_vertex = Self::other_use_tangency_vertex(
+                            brep,
+                            executive,
+                            base_edgeuse,
+                            obcw,
+                            base_edge,
+                            base_vertex,
+                        )?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -8952,6 +8967,47 @@ impl OffsetGeometryCreation {
         let uv = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
         let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
         Ok(point + normal * (sign * self.offset_distance))
+    }
+
+    /// The vertex at which `TrimExtendedEdge` asks whether `neighbour`, next to the other use
+    /// of `base_edge` at the end `base_vertex`, runs on tangent from the edge (then the face
+    /// across it gives no cut there). Upstream asks at the edge's far end, where the neighbour
+    /// is not, so a neighbour that does run on is taken for one that crosses. Where the face
+    /// across it moves by the wall as the edge's own two faces do, that costs nothing: its
+    /// offset only touches the curve at the corner, and a touch is no cut (`passes_through`).
+    ///
+    /// Not upstream (#39058): where just one of the two faces, that of `base_edgeuse` and the
+    /// one across `neighbour`, is a face the shell leaves open, that one stays while the other
+    /// moves, so the two, tangent at the vertex, cross well away from the corner (a wall `w`
+    /// in from a round of radius `r` meets it about `sqrt(2 r w)` along), and that crossing
+    /// was taken for the wall's end. There it is asked at `base_vertex`, as it is for the base
+    /// use's own neighbour. Elsewhere the far end stays: asked at the near end, an edge that
+    /// runs on between the same two faces (a ball's rim through its pole) lost the grazing
+    /// solve for its corner, and shells beside a ball or a loft moved or were refused (#38780).
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for an edge without its other vertex; those of the
+    /// topology lookups.
+    fn other_use_tangency_vertex<O: ClassObject + SolutionObject>(
+        brep: &impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        base_edgeuse: O,
+        neighbour: O,
+        base_edge: O,
+        base_vertex: O,
+    ) -> Result<O> {
+        let shell_faces = executive.shell_faces();
+        let stays = |face: Option<O>| face.is_some_and(|f| contains(&shell_faces, &f));
+        let across = match brep.edgeuse_radial(neighbour)? {
+            Some(radial) => brep.edgeuse_face(radial)?,
+            None => None,
+        };
+        if stays(brep.edgeuse_face(base_edgeuse)?) != stays(across) {
+            return Ok(base_vertex);
+        }
+        brep.edge_other_vertex(base_edge, base_vertex)?
+            .ok_or(dangling("edge without other vertex"))
     }
 
     /// The neighbour classification of `TrimExtendedEdge` (repeated for each end of

@@ -1,0 +1,1 @@
+offset: a wall that runs on smoothly into the edge of an open face ends at that corner whichever end the larger radius of an open variable round is at (#39058)

@@ -44949,15 +44949,13 @@ fn bored_cone_boss(
 }
 
 /// A triangular prism with its sharp upright edge rounded by a radius that grows or shrinks along
-/// it, shelled inward with that round open: as made it builds whichever end the larger radius is
-/// at, and to the same volume. The walls' ends at the round are trimmed at each corner of the
-/// prism's lid and floor, where the round carries on tangent from the edge and must not be taken
-/// for a face that crosses it. For one of the edge's two faces that is asked at the edge's far
-/// end, as upstream does, so the shell with the larger radius on top is refused where its mirror
-/// image builds: of a body read back from its record, as a design's is, whose edges' faces come in
-/// another order than those of the body as extruded. To ask it at the near end built this one, but
-/// moved or refused shells beside a ball and beside a loft that built before (#38780). So the read
-/// back body may be refused, with that reason, and where it builds its volume is the closed form's.
+/// it, shelled inward with that round open: it builds whichever end the larger radius is at, and to
+/// the same volume, drawn upwards or downwards and mirrored or not. The walls' ends at the round
+/// are trimmed at each corner of the prism's lid and floor, where the round carries on tangent from
+/// the edge and must not be taken for a face that crosses it. For one of the edge's two faces that
+/// was asked at the edge's far end, so the shell with the larger radius on top was refused where
+/// its mirror image built: of a body read back from its record, as a design's is, whose edges'
+/// faces come in another order than those of the body as extruded (#39058). So both are shelled.
 ///
 /// At each height the round leaves out `c r²` of the corner, `c` from the rounded prism's own
 /// volume. The walls end square at the round's two rails, `r` from the balls' centre line, so the
@@ -44965,7 +44963,7 @@ fn bored_cone_boss(
 /// beyond the centre line, `(r - wall)² / tan(half the angle)`, plus what the round and its two
 /// rails enclose, `(1 / tan(half the angle) - c) r²`, from the floor's top to the lid's underside.
 #[test]
-fn a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_end() {
+fn a_prism_shelled_open_at_its_variable_round_builds_from_either_end() {
     all_fixes();
     let side = 60.0;
     for (degrees, length, small, large, wall) in [
@@ -44975,32 +44973,42 @@ fn a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_en
     ] {
         let angle = degrees.to_radians();
         let half = 0.5 * angle;
-        let corners = [
-            [0.0; 3],
-            [side, 0.0, 0.0],
-            [side * angle.cos(), side * angle.sin(), 0.0],
-        ];
-        let outline: Vec<Curve> = (0..3)
-            .map(|i| Curve::Line {
-                start: corners[i],
-                end: corners[(i + 1) % 3],
-            })
-            .collect();
         let across = side * half.cos();
         // the triangle `depth` deep from the sharp corner
         let triangle = |depth: f64| depth * depth * half.tan();
-        for (r0, r1) in [(small, large), (large, small)] {
-            let case = format!("{degrees} degrees, {length} long, {r0} to {r1}, wall {wall}");
+        for (r0, r1, turned, up) in [
+            (small, large, 1.0, 1.0),
+            (large, small, 1.0, 1.0),
+            (small, large, -1.0, 1.0),
+            (large, small, -1.0, 1.0),
+            (small, large, 1.0, -1.0),
+            (large, small, 1.0, -1.0),
+        ] {
+            let case = format!(
+                "{degrees} degrees, {length} long, {r0} to {r1}, wall {wall}, \
+                 side {turned}, up {up}"
+            );
+            let corners = [
+                [0.0; 3],
+                [side, 0.0, 0.0],
+                [side * angle.cos(), turned * side * angle.sin(), 0.0],
+            ];
+            let outline: Vec<Curve> = (0..3)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 3],
+                })
+                .collect();
             let b = &extrude(
                 &outline,
-                [0.0, 0.0, 1.0],
+                [0.0, 0.0, up],
                 length,
                 0.0,
                 DraftCorner::default(),
                 true,
             )
             .unwrap();
-            let e = edge_at(b, [0.0, 0.0, 0.5 * length]);
+            let e = edge_at(b, [0.0, 0.0, up * 0.5 * length]);
             fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
             // the integral of `(r - less)²` from height `from` to `to`
             let squares = |from: f64, to: f64, less: f64| {
@@ -45027,16 +45035,8 @@ fn a_prism_shelled_open_at_its_variable_round_is_right_or_refused_from_either_en
                 + (1.0 / half.tan() - c) * squares(low, high, 0.0);
             let want = rounded - cavity;
             for (b, order, from) in [(b, &order, "as made"), (&read.0, &read.1, "read back")] {
-                if let Err(e) = solidcore_ops::shell(b, order, &round, -wall) {
-                    let why = e.to_string();
-                    assert!(
-                        from == "read back"
-                            && r1 > r0
-                            && why.contains("where it is tangent to an open face"),
-                        "{case}, {from}: {why}"
-                    );
-                    continue;
-                }
+                solidcore_ops::shell(b, order, &round, -wall)
+                    .unwrap_or_else(|e| panic!("{case}, {from}: {e}"));
                 let report = b.check(CheckLevel::All).unwrap();
                 assert!(report.is_valid(), "{case}, {from}: {}", report.text);
                 let got = volume(b);
