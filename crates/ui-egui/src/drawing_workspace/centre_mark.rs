@@ -1,7 +1,7 @@
 //! The Drawing workspace's Center Mark tool (#25430): a click on a circle or an arc in a view marks
 //! its centre with `drawing.center_mark.add`, one undo step, with the automatic marks' overshoot
 //! ([`CENTRE_MARK_OVERSHOOT_MM`]). It picks with the drawing tools' shared pick ([`edge_pick`]) and
-//! shades only what it can mark: a round edge, not a line, an outline or an ellipse. The tool stays
+//! shades a round edge or an open model arc seen obliquely, never an outline. The tool stays
 //! in hand for the next hole; Esc leaves it.
 use serde_json::json;
 use solidcraft_engine::doc::ids;
@@ -11,7 +11,7 @@ use solidcraft_engine::render::VisualStyle;
 use solidcraft_kernel::api::record::Vec2;
 
 use super::close_panel;
-use super::edge_pick::{self, Picked, Shape};
+use super::edge_pick::{self, Of, Picked, Shape, Want};
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// The tool's card, as Detail View's (@Nathan-Dane on #25430 and #25431): one line on what a click
@@ -37,14 +37,19 @@ pub(crate) fn on_sheet(
     clicked: bool,
 ) {
     if clicked {
-        match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, edge))) if round(app, &edge) => mark(app, view, &edge),
-            Ok(Some(_)) => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
+        match edge_pick::pick_want(app, sheet, point, band, true, Want::Centre) {
+            Ok(Some((view, edge))) if markable(app, view, &edge) => mark(app, view, &edge),
+            Ok(Some((view, edge))) => match rim_of_outline(app, view, &edge, point, band) {
+                Some(rim) => mark(app, view, &rim),
+                None => app.set_status(tr!("ui.drawing_centre_mark_tool.not_round").to_owned(), true),
+            },
             Ok(None) => say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
         }
     }
-    if let Some((_, edge)) = edge_pick::hovered(app, at, sheet, point, band, true).filter(|(_, edge)| round(app, edge)) {
+    if let Some((_, edge)) =
+        edge_pick::hovered_want(app, at, sheet, point, band, true, Want::Centre).filter(|(view, edge)| markable(app, *view, edge))
+    {
         edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
     }
 }
@@ -70,10 +75,27 @@ fn shaded(app: &SolveApp, view: u64) -> bool {
     resolved.is_some_and(|resolved| resolved.visual_style.value == VisualStyle::Shaded)
 }
 
-/// Whether `edge` has a centre to mark: a circle or an arc in the model, not a line, an outline,
-/// an ellipse or a curve round only as the view sees it ([`Picked::has_centre`]).
-fn round(app: &SolveApp, edge: &Picked) -> bool {
-    !edge.is_outline() && matches!(edge.shape, Shape::Round(_)) && edge.has_centre(app)
+/// Both centre tools can use the centre of an open model arc even when its stroke is
+/// foreshortened or reduced to a chord. Keep the stroke's actual shape for dimension picks.
+pub(super) fn markable(app: &SolveApp, view: u64, edge: &Picked) -> bool {
+    let Of::Edge(index) = edge.of else { return false };
+    if matches!(edge.shape, Shape::Round(_)) {
+        return edge.has_centre(app, None);
+    }
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return false };
+    let Ok(resolved) = drawing.resolve_view(view) else { return false };
+    // A section's edge numbers belong to the cut body, and a broken view has several translations.
+    resolved.cut.is_none()
+        && resolved.breaks.is_none()
+        && app.session.doc.can_mark_open_arc(&app.session.model, &edge.body, index, &edge.path, &resolved.basis)
+}
+
+/// Where the click landed on the outline of a round face (a fillet's torus) with no edge drawn under
+/// it: the face's round edge whose circle the outline traces there, picked as that edge (#33115).
+fn rim_of_outline(app: &SolveApp, view: u64, outline: &Picked, point: Vec2, band: f64) -> Option<Picked> {
+    let Of::Outline(face) = outline.of else { return None };
+    let index = solidcraft_engine::cmd::drawing_outline_rim(&app.session, view, &outline.body, face, &outline.path, point, band)?;
+    Some(Picked { of: Of::Edge(index), ..outline.clone() })
 }
 
 /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves

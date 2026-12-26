@@ -91,6 +91,7 @@ pub mod rollover;
 pub mod section_mitre;
 pub mod separate_ends;
 pub mod setback;
+pub mod step_ends;
 pub mod support_ball;
 pub mod swept;
 pub mod tight_corner;

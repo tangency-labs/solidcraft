@@ -154,7 +154,7 @@ use crate::math::{
 };
 use crate::nurbs::b_spline_surface::p2::EditNotify;
 use crate::nurbs::b_spline_surface::{
-    BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
+    BSplineSurface, BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
 };
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::surface::surf_of_revolution::p1::gen_max_analytic_domain;
@@ -1466,6 +1466,34 @@ impl Cone {
         }
     }
 
+    /// Whether this is the cylinder of `placement`'s z axis and `radius` to `EFF_ZERO` as far as
+    /// `form` reaches: the radii's difference and the distance between the axes, at the height of
+    /// either end of the form, together. Which way an axis points does not count. `false` for a
+    /// cone, or where the form gives no point. Not upstream: a reader that works a cylinder back
+    /// out of its form asks it before it takes the written numbers instead (solidcraft#29904).
+    #[must_use]
+    pub fn is_cylinder_over(
+        &self,
+        placement: &Axis2Placement,
+        radius: f64,
+        form: &BSplineSurface,
+    ) -> bool {
+        if !self.cylinder {
+            return false;
+        }
+        let (o, z) = (placement.origin(), placement.z_axis());
+        let (own_o, own_z) = (self.rev.position.origin(), self.rev.position.z_axis());
+        let domain = form.natural_uv_domain();
+        [domain.min(), domain.max()].into_iter().all(|uv| {
+            form.evaluate_point(uv).is_ok_and(|p| {
+                // From the own origin: a world coordinate far out would round the distance away.
+                let on_axis = (o - own_o) + z * (p - o).dot(z);
+                let axes = on_axis.cross(own_z).length();
+                axes + (self.base_radius - radius).abs() <= EFF_ZERO
+            })
+        })
+    }
+
     /// `SmCone_TYPE` or `SmCylinder_TYPE` (`GetType`).
     #[must_use]
     pub const fn type_code(&self) -> i64 {
@@ -2419,12 +2447,13 @@ impl Cone {
                     gen_line.set_analytic_domain(v_ivl);
                 }
             } else {
-                // (Not upstream, #3386: a rigid motion rebuilds the generator's step from
-                // its moved ends (`Line::transform`), which rounds by an ulp of the distance
-                // moved, so a cone moved 1e5 away kept a speed 1.8e-11 off 1/cos of its
-                // half angle and failed "Bad Cone Line Scale". A speed off by more than
-                // the check's own rounding term is the semi-angle's again; the domain
-                // already has the height domain's length.)
+                // (Not upstream, #3386: a rigid motion rebuilt the generator's step from
+                // its moved ends, which rounds by an ulp of the distance moved, so a cone
+                // moved 1e5 away kept a speed 1.8e-11 off 1/cos of its half angle and
+                // failed "Bad Cone Line Scale". `Line::transform` still does so for a line
+                // used only between its steps 0 and 1 (tangency-labs/solidcraft#34135). A
+                // speed off by more than the check's own rounding term is the semi-angle's
+                // again; the domain already has the height domain's length.)
                 let speed = 1.0 / det::cos(deg2rad(semi_angle_deg));
                 let line_scale = gen_line.line_scale();
                 if !are_same_to_tol(line_scale, speed, EFF_ZERO * (1.0 + line_scale)) {
@@ -2677,6 +2706,48 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         a.distance(b) < 1e-12
+    }
+
+    /// Cylinders of radius 3 about the z axis, their form 10 or 1000 high, against written ones
+    /// off by hand-picked amounts either side of 1e-12: an axis tilted by 5e-14 is 5e-13 away at
+    /// a height of 10 and 5e-11 at 1000. The same amounts count 100 m from the origin, where a
+    /// coordinate's last digit is 1.5e-11.
+    #[test]
+    fn a_cylinder_is_the_written_one_to_the_kernels_zero_over_its_form() {
+        let along = |origin: Vec3, z: Vec3| Axis2Placement::new(origin, Vec3::X, z.cross(Vec3::X));
+        let tilted_at = |origin: Vec3, by: f64| {
+            let x = Vec3::new(1.0, 0.0, -by);
+            Axis2Placement::new(origin, x, Vec3::Y)
+        };
+        let tilted = |by: f64| tilted_at(Vec3::ZERO, by);
+        let up = along(Vec3::ZERO, Vec3::Z);
+        let raised = along(Vec3::new(0.0, 0.0, 7.0), Vec3::Z);
+        let moved = along(Vec3::new(2e-12, 0.0, 0.0), Vec3::Z);
+        let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let up_far = along(far, Vec3::Z);
+        for (height, own, written, radius, same) in [
+            (10.0, up, up, 3.0, true),
+            (10.0, up, along(Vec3::ZERO, -Vec3::Z), 3.0, true),
+            (10.0, up, raised, 3.0, true),
+            (10.0, up, up, 3.0 + 5e-13, true),
+            (10.0, up, up, 3.0 + 2e-12, false),
+            (10.0, up, moved, 3.0, false),
+            (10.0, up, tilted(5e-14), 3.0, true),
+            (1000.0, up, tilted(5e-14), 3.0, false),
+            (10.0, up_far, up_far, 3.0, true),
+            (10.0, up_far, tilted_at(far, 5e-14), 3.0, true),
+            (10.0, up_far, tilted_at(far, 2e-13), 3.0, false),
+        ] {
+            let made = Cone::create_canonical_bounded_cylinder(&k(), &own, 3.0, 0.0, 360.0, height)
+                .unwrap();
+            let form = made.rev().base();
+            let got = made.is_cylinder_over(&written, radius, form);
+            assert_eq!(
+                got, same,
+                "height {height}, radius {radius}, {own:?}, {written:?}"
+            );
+        }
+        assert!(!cone123().is_cylinder_over(&up, 1.0, cone123().rev().base()));
     }
 
     #[test]

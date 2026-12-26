@@ -414,6 +414,26 @@ fn face_list_measures_an_eccentric_bore_without_tessellating() {
     assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
 }
 
+/// The list measures its faces side by side: every face's area and centre are, to the bit, those
+/// of the face measured alone on a body made anew, also where some faces were measured before.
+#[test]
+fn face_list_gives_each_face_as_measured_alone() {
+    let bits = |(area, c): (f64, Vec3)| [area, c.x, c.y, c.z].map(f64::to_bits);
+    let alone = plate();
+    let alone: Vec<_> = (0..alone.face_count()).map(|i| bits(alone.face_centroid(i).unwrap().unwrap())).collect();
+    assert!(alone.len() > 12, "a plate with twelve holes: {}", alone.len());
+    for known in [0, 1, 5] {
+        let body = plate();
+        for i in 0..known {
+            body.face_centroid(i * 2).unwrap().unwrap();
+        }
+        let listed: Vec<_> = body.faces(0.01).unwrap().iter().map(|f| bits((f.area, f.centroid))).collect();
+        assert_eq!(listed, alone, "{known} faces measured before");
+        let kept: Vec<_> = (0..body.face_count()).map(|i| bits(body.face_centroid(i).unwrap().unwrap())).collect();
+        assert_eq!(kept, alone);
+    }
+}
+
 #[test]
 fn face_list_keeps_the_other_faces_when_one_trim_encloses_no_area() {
     let cube = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0)).unwrap();

@@ -598,6 +598,16 @@ impl<'d> NetSurface<'d> {
         if !d.is_finite() {
             return Ok(None);
         }
+        match Self::offset_of_exact(k, base, d)? {
+            Some(net) => net.probed(k, surface, probe),
+            None => Ok(None),
+        }
+    }
+
+    /// The net of `base` offset by `d`, for a base with an exact net.
+    fn offset_of_exact(k: &Kernel, base: &Surface, d: f64) -> Result<Option<Self>> {
+        use crate::surface::surface::exact_pieces::exact_nurbs_surface;
+
         let Some(bs) = exact_nurbs_surface(k, base)? else {
             return Ok(None);
         };
@@ -605,15 +615,14 @@ impl<'d> NetSurface<'d> {
             return Ok(None);
         };
         let far_from_origin = is_far_from_origin(&net);
-        Self {
+        Ok(Some(Self {
             net,
             ends: EndContinuation::default(),
             offset: Some(Ivl::from(d)),
             far_from_origin,
             memo: Box::default(),
             def: None,
-        }
-        .probed(k, surface, probe)
+        }))
     }
 
     /// Not upstream (#20432): the offset `Q = S + d (S_u x S_v) / |S_u x S_v|` of a blend `S`
@@ -736,10 +745,15 @@ impl<'d> NetSurface<'d> {
     /// `self` where its point and `surface`'s agree at every parameter of `probe` (to `1e-9`
     /// relative), else `None` ([`Self::of`]).
     fn probed(self, k: &Kernel, surface: &Surface, probe: &[Point2]) -> Result<Option<Self>> {
-        let me = self;
+        Ok(self.agrees(k, surface, probe)?.then_some(self))
+    }
+
+    /// Whether this net's point and `surface`'s agree at every parameter of `probe` (to `1e-9`
+    /// relative).
+    fn agrees(&self, k: &Kernel, surface: &Surface, probe: &[Point2]) -> Result<bool> {
         for &uv in probe {
-            let Some(on_net) = me.point(uv) else {
-                return Ok(None);
+            let Some(on_net) = self.point(uv) else {
+                return Ok(false);
             };
             let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags {
                 u_side: crate::nurbs::knots::Side::Left,
@@ -750,14 +764,14 @@ impl<'d> NetSurface<'d> {
             let Some(on_surface) = crate::error::ignored(surface.evaluate(k, uv, 0, 0, flags))?
                 .and_then(|d| d.into_iter().next().and_then(|row| row.into_iter().next()))
             else {
-                return Ok(None);
+                return Ok(false);
             };
             let scale = 1.0 + on_surface.x.abs() + on_surface.y.abs() + on_surface.z.abs();
             if on_net.distance(on_surface) > 1.0e-9 * scale {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        Ok(Some(me))
+        Ok(true)
     }
 
     /// Not upstream (#18166): the net moved by `-t` ([`translated_pw`]), with the slack no
@@ -2000,6 +2014,18 @@ fn gap_shown_past(
     Ok(false)
 }
 
+/// The values of the increasing list `at` strictly between `lo` and `hi`.
+fn between(at: &[f64], lo: f64, hi: f64) -> &[f64] {
+    at.get(at.partition_point(|&x| x <= lo)..at.partition_point(|&x| x < hi))
+        .unwrap_or(&[])
+}
+
+/// The values of the increasing list `at` from `lo` to `hi`, both taken in.
+fn from_to(at: &[f64], lo: f64, hi: f64) -> &[f64] {
+    at.get(at.partition_point(|&x| x < lo)..at.partition_point(|&x| x <= hi))
+        .unwrap_or(&[])
+}
+
 /// How far the curve `cn` jumps at its knot `y` ([`jumps`]), rounded up: from its points
 /// over the last units in the last place before `y`, which are the span's that ends there
 /// and hold that span's limit at `y` (an interval that ends on a knot is the span it lies
@@ -2265,10 +2291,10 @@ fn piece_reparametrised_within(
     let cp = scaled(*c1, p1);
     let h = Ivl::from(b) - Ivl::from(a);
     let surf_centre = centre && s.far_from_origin;
-    let corner = sides.trim_kinks.iter().any(|&x| a < x && x < b)
-        || sides.curve_kinks.iter().any(|&x| r0.lo < x && x < r0.hi)
-        || sides.trim_jumps.iter().any(|&x| a <= x && x <= b)
-        || sides.curve_jumps.iter().any(|&x| r0.lo <= x && x <= r0.hi);
+    let corner = !(between(&sides.trim_kinks, a, b).is_empty()
+        && between(&sides.curve_kinks, r0.lo, r0.hi).is_empty()
+        && from_to(&sides.trim_jumps, a, b).is_empty()
+        && from_to(&sides.curve_jumps, r0.lo, r0.hi).is_empty());
     if corner {
         let (p, slack) = s.partials_with(&wd, 1, 0, surf_centre)?;
         let sw = plus(scaled(p.at(1, 0), w1.x), scaled(p.at(0, 1), w1.y));
@@ -2336,18 +2362,14 @@ fn across_joints(
     cpp: V3<Ivl>,
     centre: bool,
 ) -> Result<Option<(Ivl, f64)>> {
-    if sides.trim_kinks.iter().any(|&x| a < x && x < b)
-        || sides.trim_jumps.iter().any(|&x| a <= x && x <= b)
-        || sides.curve_jumps.iter().any(|&y| r0.lo <= y && y <= r0.hi)
+    if !(between(&sides.trim_kinks, a, b).is_empty()
+        && from_to(&sides.trim_jumps, a, b).is_empty()
+        && from_to(&sides.curve_jumps, r0.lo, r0.hi).is_empty())
     {
         return Ok(None);
     }
     let mut steps = Ivl::from(0.0);
-    for &y in sides
-        .curve_kinks
-        .iter()
-        .filter(|&&y| r0.lo < y && y < r0.hi)
-    {
+    for &y in between(&sides.curve_kinks, r0.lo, r0.hi) {
         let Some(size) = turn_size(sides.curve, y)? else {
             return Ok(None);
         };
@@ -3250,12 +3272,25 @@ fn look_ends<'a>(
 /// interior knots of multiplicity at least its degree (a span's polynomial meets the next
 /// only in its value there), in increasing order.
 fn kinks(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
+    repeated_knots(cn, lo, hi, cn.p.max(1))
+}
+
+/// The parameters strictly inside `(lo, hi)` where the curve `cn` may not be C²: its interior
+/// knots of multiplicity at least its degree less one (at a knot of multiplicity `m` a curve of
+/// degree `p` is C^(p−m), *The NURBS Book* P3.2), [`kinks`] among them, in increasing order.
+fn bends(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
+    repeated_knots(cn, lo, hi, cn.p.saturating_sub(1).max(1))
+}
+
+/// The interior knots of `cn` strictly inside `(lo, hi)` of multiplicity `least` or more, in
+/// increasing order.
+fn repeated_knots(cn: &NurbsCurve, lo: f64, hi: f64, least: usize) -> Vec<f64> {
     let Some(knots) = cn.u.get(cn.p..=cn.n) else {
         return Vec::new();
     };
     knots
         .chunk_by(|a, b| a == b)
-        .filter(|run| run.len() >= cn.p.max(1))
+        .filter(|run| run.len() >= least)
         .filter_map(|run| run.first().copied())
         .filter(|&x| lo < x && x < hi)
         .collect()
@@ -3417,6 +3452,114 @@ pub fn curve_face_gap_bound(
     curve_face_gap_bound_capped(k, brep, face, curve, range, floor, None)
 }
 
+/// [`curve_face_gap_bound`] for a curve on a face that may be closed round, as a tube's rim:
+/// the same bound, but with every nearest point read on one side of the seam
+/// ([`on_one_side_of_the_seam`]) before the correspondence is drawn through them.
+///
+/// A piece of such a curve that ends at the seam, or a hair past it, has points whose nearest
+/// point is at either end of the closed parameter; a correspondence through a point at each end
+/// runs round the whole face between them, and [`curve_face_gap_bound`] then answers the tube's
+/// width. Here a piece that runs `h` past the seam is bounded by its distance from the face plus
+/// at most `h`.
+///
+/// On a closed face the curve is also bounded in parts, cut where it may not be C² ([`bends`]),
+/// and the largest bound is the answer. The nearest point's parameter runs at the curve's own
+/// pace, so it bends where the curve's parameter does (a circle's at each quarter turn, between
+/// the arcs its rational form is made of), and one cubic through points either side cuts that
+/// corner: about 1e-5 of the radius for a whole circle's 257 points. That is no distance from
+/// the face, only a poorer witness along it, but it grows with the ring, and past a radius of
+/// 1 m it was more than a tube's sides are allowed (tangency-labs/solidcraft#35147 review).
+///
+/// On a face that is not closed the answer is [`curve_face_gap_bound`]'s exactly.
+///
+/// (A curve that runs on across the seam is still a caller's to cut there: its points past the
+/// seam are all read at it.)
+///
+/// # Errors
+///
+/// As [`curve_face_gap_bound`].
+pub fn curve_closed_face_gap_bound(
+    k: &Kernel,
+    brep: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+) -> Result<Option<f64>> {
+    let [lo, hi] = range;
+    if !(lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0) {
+        return Ok(None);
+    }
+    let rec = brep.face(face)?;
+    let Some(surface) = rec.surface.as_ref() else {
+        return Ok(None);
+    };
+    let surface = surface.clone_for_evaluation()?;
+    let domain = &rec.uv_domain;
+    let mut cuts = vec![lo];
+    if let Ok(cn) = NurbsCurve::of(curve) {
+        let bends = bends(&cn, lo, hi);
+        if !bends.is_empty() && is_closed_round(k, &surface, domain)? {
+            // a part too short for its points to be told apart has no bound, and what a cubic
+            // misses beside a bend that near an end is as short
+            let whole = match (cn.u.get(cn.p), cn.u.get(cn.n)) {
+                (Some(a), Some(b)) => b - a,
+                _ => hi - lo,
+            };
+            let margin = BEND_MARGIN * whole;
+            for t in bends {
+                if cuts.last().is_some_and(|last| t - last > margin) && hi - t > margin {
+                    cuts.push(t);
+                }
+            }
+        }
+    }
+    cuts.push(hi);
+    let mut worst = 0.0_f64;
+    for w in cuts.windows(2) {
+        let &[a, b] = w else {
+            continue;
+        };
+        let part = [a, b];
+        let Some((params, mut uvs)) = correspondence_samples(k, &surface, domain, curve, part)?
+        else {
+            return Ok(None);
+        };
+        on_one_side_of_the_seam(k, &surface, domain, &mut uvs)?;
+        let gap = gap_over_samples_or_slid(k, &surface, curve, &params, &uvs, part, floor)?;
+        let Some(gap) = gap else {
+            return Ok(None);
+        };
+        worst = worst.max(gap);
+    }
+    Ok(Some(worst))
+}
+
+/// How near an end of the range (a fraction of the curve's whole parameter) a bend may be and
+/// not cut it in [`curve_closed_face_gap_bound`].
+const BEND_MARGIN: f64 = 1.0e-9;
+
+/// Whether `surface` closes on itself over `domain` in either parameter.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn is_closed_round(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    for param in [SurfParamType::U, SurfParamType::V] {
+        if crate::error::ignored(surface.is_closed(k, domain, param, None, false))?
+            .is_some_and(|(closed, _)| closed)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [`curve_face_gap_bound`] for a caller that takes the bound only through a maximum with `cap`
 /// (a width the caller needs for other reasons). `None` is the bound exactly. With a `cap`
 /// the answer is `None` where [`curve_face_gap_bound`]'s is and the same bound where that is
@@ -3467,17 +3610,7 @@ pub fn curve_face_gap_bound_capped(
     let bound_over =
         |uvs: &[Point2]| gap_over_samples(k, &surface, curve, &params, uvs, range, floor);
     let Some(cap) = cap else {
-        let gap = bound_over(&uvs)?;
-        // an end on a collapsed side, slid back to its neighbour's parameter: either
-        // correspondence is a witness, so the smaller bound holds ([`slid_ends`])
-        let Some(slid) = slid_ends(k, &surface, &uvs, floor)? else {
-            return Ok(gap);
-        };
-        let other = bound_over(&slid)?;
-        return Ok(match (gap, other) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        });
+        return gap_over_samples_or_slid(k, &surface, curve, &params, &uvs, range, floor);
     };
     let slid = slid_ends(k, &surface, &uvs, floor)?;
     let enough = 0.5 * cap;
@@ -3518,6 +3651,141 @@ pub fn curve_face_gap_bound_capped(
     })
 }
 
+/// The samples along each side of a face's domain that [`curve_face_side_gap_bound`] starts its
+/// search for a nearest point from.
+const SIDE_SAMPLES: usize = 1025;
+
+/// Golden-section steps [`curve_face_side_gap_bound`] takes between a nearest sample's
+/// neighbours: past the resolution of a distance's flat minimum.
+const SIDE_STEPS: usize = 40;
+
+/// An upper bound on the distance from `curve` over `range` to one side of the domain of `face`'s
+/// surface: the side (`u` or `v` at either end of the face's domain) nearest the curve, each
+/// curve point corresponding to its nearest point along that side. For a curve the surface was
+/// built to run along.
+///
+/// The side is part of the surface, so the bound holds for [`curve_face_gap_bound`]'s question
+/// too. That one takes the nearest point anywhere on the face: where the face turns back and
+/// passes by its own side, the nearest points jump between the side and the other sheet, the
+/// curve through them runs across the face in between, and the bound is far larger than the
+/// gap. `None` where the bound is not enclosed.
+///
+/// # Errors
+///
+/// As [`curve_face_gap_bound`].
+pub fn curve_face_side_gap_bound(
+    k: &Kernel,
+    brep: &crate::topology::Brep,
+    face: crate::topology::FaceId,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+) -> Result<Option<f64>> {
+    const GOLDEN: f64 = 0.618_033_988_749_894_8;
+    use crate::curve::curve::Curve;
+    use crate::error::ignored;
+
+    let [lo, hi] = range;
+    if !(lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0) {
+        return Ok(None);
+    }
+    let rec = brep.face(face)?;
+    let Some(surface) = rec.surface.as_ref() else {
+        return Ok(None);
+    };
+    let surface = surface.clone_for_evaluation()?;
+    let domain = &rec.uv_domain;
+    let (min, max) = (domain.min(), domain.max());
+    if !(min.x.is_finite() && min.y.is_finite() && max.x.is_finite() && max.y.is_finite()) {
+        return Ok(None);
+    }
+    let params = correspondence_params(range);
+    let evaluated = Curve::from(curve.clone_exact());
+    let mut points = Vec::new();
+    for &t in &params {
+        k.check_cancelled(OP)?;
+        let Some(p) =
+            ignored(evaluated.evaluate(k, t, 0, true, false))?.and_then(|d| d.into_iter().next())
+        else {
+            return Ok(None);
+        };
+        points.push(p);
+    }
+    // each side from one corner of the domain to another
+    let sides = [
+        (min, Point2::new(max.x, min.y)),
+        (Point2::new(min.x, max.y), max),
+        (min, Point2::new(min.x, max.y)),
+        (Point2::new(max.x, min.y), max),
+    ];
+    let along = |(a, b): (Point2, Point2), s: f64| {
+        Point2::new(a.x + (b.x - a.x) * s, a.y + (b.y - a.y) * s)
+    };
+    let step = 1.0 / ((SIDE_SAMPLES - 1) as f64);
+    // the side whose samples come nearest the curve's ends and points between them
+    let mut best: Option<(f64, (Point2, Point2), Vec<crate::math::Point3>)> = None;
+    for side in sides {
+        k.check_cancelled(OP)?;
+        let mut samples = Vec::new();
+        for i in 0..SIDE_SAMPLES {
+            let Some(q) = ignored(surface.evaluate_point(k, along(side, i as f64 * step)))? else {
+                return Ok(None);
+            };
+            samples.push(q);
+        }
+        let far = points
+            .iter()
+            .step_by(32)
+            .map(|&p| {
+                samples
+                    .iter()
+                    .map(|&q| (q - p).length())
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max);
+        if best.as_ref().is_none_or(|(d, ..)| far < *d) {
+            best = Some((far, side, samples));
+        }
+    }
+    let Some((_, side, samples)) = best else {
+        return Ok(None);
+    };
+    let mut uvs = Vec::new();
+    for &p in &points {
+        k.check_cancelled(OP)?;
+        let (mut at, mut near) = (0.0, f64::INFINITY);
+        for (i, &q) in samples.iter().enumerate() {
+            let d = (q - p).length();
+            if d < near {
+                (at, near) = (i as f64 * step, d);
+            }
+        }
+        let distance = |s: f64| -> Result<Option<f64>> {
+            Ok(ignored(surface.evaluate_point(k, along(side, s)))?.map(|q| (q - p).length()))
+        };
+        let (mut a, mut b) = ((at - step).max(0.0), (at + step).min(1.0));
+        for _ in 0..SIDE_STEPS {
+            let (c, d) = (b - GOLDEN * (b - a), a + GOLDEN * (b - a));
+            let (Some(at_c), Some(at_d)) = (distance(c)?, distance(d)?) else {
+                return Ok(None);
+            };
+            if at_c < at_d {
+                b = d;
+            } else {
+                a = c;
+            }
+        }
+        // (an end of the side is the nearest sample itself, which the search only nears)
+        let found = 0.5 * (a + b);
+        if distance(found)?.is_some_and(|d| d < near) {
+            at = found;
+        }
+        uvs.push(along(side, at));
+    }
+    on_one_side_of_the_seam(k, &surface, domain, &mut uvs)?;
+    gap_over_samples(k, &surface, curve, &params, &uvs, range, floor)
+}
+
 /// [`curve_face_gap_bound`]'s bound over the correspondence through the samples `uvs` at the
 /// curve parameters `params` ([`correspondence`]); `None` where the surface has no net for
 /// them, the interpolation fails or the gap is not enclosed.
@@ -3545,6 +3813,33 @@ fn gap_over_samples(
         f64::NEG_INFINITY,
         None,
     )
+}
+
+/// [`gap_over_samples`] over the samples as given and, where an end lies on a collapsed side,
+/// with that end slid back to its neighbour's parameter: either correspondence is a witness,
+/// so the smaller bound holds ([`slid_ends`]).
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn gap_over_samples_or_slid(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &BSplineCurve,
+    params: &[f64],
+    uvs: &[Point2],
+    range: [f64; 2],
+    floor: f64,
+) -> Result<Option<f64>> {
+    let gap = gap_over_samples(k, surface, curve, params, uvs, range, floor)?;
+    let Some(slid) = slid_ends(k, surface, uvs, floor)? else {
+        return Ok(gap);
+    };
+    let other = gap_over_samples(k, surface, curve, params, &slid, range, floor)?;
+    Ok(match (gap, other) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
 }
 
 /// [`gap_over_samples`] with the bisection closing a piece whose bound is at most `enough`
@@ -3947,6 +4242,139 @@ pub fn curve_surface_gap_bound_within(
         true,
     )
 }
+
+/// Not upstream (#37063): whether every point of the short `curve` lies within `tol` of the offset
+/// surface `surface`, shown by covering it: the curve is cut into pieces shorter than a quarter
+/// of `tol`, and each piece's enclosure lies within `tol` of one enclosed point of the surface,
+/// at the parameters nearest the piece's middle or a neighbouring piece's.
+///
+/// It proves less than [`curve_surface_gap_bound_within`] (no bound tighter than about a piece),
+/// but asks less of the surface. A point of an offset is its base's point moved along its base's
+/// normal wherever that one point is, so the surface may be carried past its base's domain by an
+/// extension of its own, where [`NetSurface::of_exact`] takes no one net for both, and may run to
+/// a point, where a normal is lost and no box of parameters is enclosed: a corner patch between
+/// three rounds is both.
+///
+/// `false` where it is not shown: for any other surface, a base or extension without an exact
+/// net, and a curve of more than [`MAX_COVER_PIECES`] pieces.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+pub fn offset_surface_points_cover_curve(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    tol: f64,
+) -> Result<bool> {
+    use crate::error::ignored;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    use crate::surface::surface::SurfaceKind;
+
+    let surface = surface.clone_for_evaluation()?;
+    let SurfaceKind::OffsetSurface(off) = surface.kind() else {
+        return Ok(false);
+    };
+    let base = off.base_surface();
+    if matches!(base.kind(), SurfaceKind::OffsetSurface(_)) || !(tol.is_finite() && tol > 0.0) {
+        return Ok(false);
+    }
+    let d = off.offset_distance();
+    let base_net = NetSurface::offset_of_exact(k, base, d)?;
+    let extended = off.with_extended_base_surface(|e| -> Result<_> {
+        let Some(e) = e else { return Ok(None) };
+        Ok(NetSurface::offset_of_exact(k, e, d)?.zip(Some(e.natural_uv_domain_with_nurb(k)?)))
+    })?;
+    let base_domain = base.natural_uv_domain_with_nurb(k)?;
+    // (the net the offset evaluates by at `uv`: its base's inside the base's domain, else its
+    // extension's inside that one's)
+    let net_at = |uv: Point2| {
+        if base_domain.contains_point(uv, 0.0) {
+            return base_net.as_ref();
+        }
+        let (net, over) = extended.as_ref()?;
+        over.contains_point(uv, 0.0).then_some(net)
+    };
+    let Ok(cn) = NurbsCurve::of(curve) else {
+        return Ok(false);
+    };
+    let (Some(&lo), Some(&hi)) = (cn.u.get(cn.p), cn.u.get(cn.n)) else {
+        return Ok(false);
+    };
+    let speed = ignored(curve_derivs_over(&cn, Ivl::new(lo, hi), 1, None))?;
+    let Some(length) = speed
+        .and_then(|c| c.get(1).copied())
+        .and_then(norm_upper)
+        .map(|v| v * (hi - lo))
+    else {
+        return Ok(false);
+    };
+    let pieces = (4.0 * length / tol).ceil().max(1.0);
+    if !pieces.is_finite() || pieces > MAX_COVER_PIECES {
+        return Ok(false);
+    }
+    let count = pieces as usize;
+    let at = |i: usize| {
+        if i == count {
+            hi
+        } else {
+            lo + (hi - lo) * (i as f64 / pieces)
+        }
+    };
+    // (an enclosed point of the surface near the middle of each piece, where there is one)
+    let mut near: Vec<Option<V3<Ivl>>> = Vec::new();
+    let mut guess = None;
+    for i in 0..count {
+        k.check_cancelled(OP)?;
+        let point = curve.evaluate_point(0.5 * (at(i) + at(i + 1)))?;
+        let opts = DropPointOptions {
+            guess_uv: guess,
+            ..DropPointOptions::default()
+        };
+        let foot = ignored(surface.drop_point::<NoObject>(k, point, domain, &opts))?
+            .filter(|d| d.success)
+            .map(|d| d.result_uv);
+        guess = foot.or(guess);
+        let Some((uv, net)) = foot.and_then(|uv| Some((uv, net_at(uv)?))) else {
+            near.push(None);
+            continue;
+        };
+        if !net.agrees(k, &surface, &[uv])? {
+            return Ok(false);
+        }
+        let w = V3 {
+            x: Ivl::from(uv.x),
+            y: Ivl::from(uv.y),
+            z: Ivl::from(0.0),
+        };
+        near.push(match net.partials(&[w], 0, 0) {
+            Ok((p, _)) => Some(p.at(0, 0)),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // a point where the normal is lost: a neighbouring piece's stands for it
+            Err(_) => None,
+        });
+    }
+    for i in 0..count {
+        let piece = ignored(curve_derivs_over(&cn, Ivl::new(at(i), at(i + 1)), 0, None))?;
+        let Some(piece) = piece.and_then(|c| c.first().copied()) else {
+            return Ok(false);
+        };
+        let covered = [Some(i), i.checked_sub(1), i.checked_add(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|j| near.get(j).copied().flatten())
+            .any(|q| norm_upper(minus(piece, q)).is_some_and(|far| far <= tol));
+        if !covered {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The most pieces [`offset_surface_points_cover_curve`] covers a curve by.
+const MAX_COVER_PIECES: f64 = 1024.0;
 
 /// Not upstream (#20373): [`plane_gap_bound`] of the curve data `cn` over `range` against the
 /// net of `surface`, for a plane or a B-spline surface (whose net is the surface, as
@@ -6477,6 +6905,19 @@ fn interpolated_correspondence(params: &[f64], uvs: &[Point2]) -> Option<BSpline
     .ok()
 }
 
+/// The [`CORRESPONDENCE_POINTS`] equally spaced parameters of `[lo, hi]`.
+fn correspondence_params([lo, hi]: [f64; 2]) -> Vec<f64> {
+    (0..CORRESPONDENCE_POINTS)
+        .map(|i| {
+            if i + 1 == CORRESPONDENCE_POINTS {
+                hi
+            } else {
+                lo + (hi - lo) * (i as f64) / ((CORRESPONDENCE_POINTS - 1) as f64)
+            }
+        })
+        .collect()
+}
+
 /// The [`CORRESPONDENCE_POINTS`] equally spaced parameters of `curve` over `[lo, hi]` and the
 /// parameters in `domain` of their nearest points on `surface`; `None` where a nearest point is
 /// not found.
@@ -6497,15 +6938,7 @@ fn correspondence_samples(
     use crate::surface::surface::p5::DropPointOptions;
 
     let evaluated = Curve::from(curve.clone_exact());
-    let params: Vec<f64> = (0..CORRESPONDENCE_POINTS)
-        .map(|i| {
-            if i + 1 == CORRESPONDENCE_POINTS {
-                hi
-            } else {
-                lo + (hi - lo) * (i as f64) / ((CORRESPONDENCE_POINTS - 1) as f64)
-            }
-        })
-        .collect();
+    let params = correspondence_params([lo, hi]);
     // The nearest points are followed from the middle of the curve out to each end, each drop
     // started from its neighbour's: an end on a side of the net collapsed to one point (the apex
     // of a loft between curves that meet there) has every parameter of that side for its nearest
@@ -6548,6 +6981,76 @@ fn correspondence_samples(
     }
     let uvs: Vec<Point2> = found.into_iter().flatten().collect();
     Ok(Some((params, uvs)))
+}
+
+/// Puts the correspondence samples `uvs` of a curve piece on one side of the seam of a closed
+/// `surface`. The two ends of a closed parameter are one curve of the surface, so the points of
+/// a piece that runs a hair past the seam drop at the other end of the parameter from the rest
+/// (and one at the seam may drop at either); a cubic through neighbours read at opposite ends
+/// runs across the whole parameter between them.
+///
+/// Followed out both ways from the sample farthest from the seam (the one whose side is surest),
+/// a sample more than half the parameter's range from its neighbour is across the seam from it,
+/// and is moved to the end of the range its neighbour is nearer: the seam itself, on the
+/// neighbour's side. (Neighbouring samples on the same side are never that far apart: a piece
+/// round the whole face steps by 1/256 of it.) Any correspondence inside the domain is a
+/// witness, so the bound over the moved samples holds whatever was moved.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn on_one_side_of_the_seam(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    uvs: &mut [Point2],
+) -> Result<()> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let (min, max) = (domain.min(), domain.max());
+    for (param, lo, hi) in [
+        (SurfParamType::U, min.x, max.x),
+        (SurfParamType::V, min.y, max.y),
+    ] {
+        let along = |uv: &Point2| {
+            if param == SurfParamType::U {
+                uv.x
+            } else {
+                uv.y
+            }
+        };
+        let half = 0.5 * (hi - lo);
+        let jumps = |w: &[Point2]| matches!(w, [a, b] if (along(a) - along(b)).abs() > half);
+        if !uvs.windows(2).any(jumps)
+            || !crate::error::ignored(surface.is_closed(k, domain, param, None, false))?
+                .is_some_and(|(closed, _)| closed)
+        {
+            continue;
+        }
+        let from_seam = |uv: &Point2| (along(uv) - lo).min(hi - along(uv));
+        let surest = uvs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| from_seam(a.1).total_cmp(&from_seam(b.1)))
+            .map_or(0, |(i, _)| i);
+        let follow = |uvs: &mut dyn Iterator<Item = &mut Point2>| {
+            let mut last: Option<f64> = None;
+            for uv in uvs {
+                let mut at = along(uv);
+                if let Some(l) = last.filter(|l| (at - l).abs() > half) {
+                    at = if l - lo < hi - l { lo } else { hi };
+                    if param == SurfParamType::U {
+                        uv.x = at;
+                    } else {
+                        uv.y = at;
+                    }
+                }
+                last = Some(at);
+            }
+        };
+        follow(&mut uvs.iter_mut().skip(surest));
+        follow(&mut uvs.iter_mut().take(surest + 1).rev());
+    }
+    Ok(())
 }
 
 /// The correspondence samples `uvs` with each end slid back to its neighbour's parameter where
@@ -17215,6 +17718,271 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A side with a kink, and a face that turns back over it: the side is the polyline
+    /// (0,0,0), (5,0,0), (10,3,0); across `v` the face runs out to `y = 4`, up to the height
+    /// `h(u)` and back over its own side to `y = -4`, with `h` = -0.98, 0.02, 1.02 at the three
+    /// points. The curve is the side moved `d` = 0.02 up, on the same parameter, so it is at
+    /// most `d` from the face. At the middle the sheet coming back passes through the curve, so
+    /// the nearest points are there and not on the side: over them the bound is `|h(u) - d|`,
+    /// 1 at the ends, or larger where they jump back to the side. Bounded along the side, each
+    /// point has the point `d` below it: the answer is `d`. Moved 2 up, a real gap, it is 2.
+    #[test]
+    fn a_side_the_face_turns_back_over_is_bounded_along_the_side() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let floor = 1e-6;
+        let side = [[0.0, 0.0], [5.0, 0.0], [10.0, 3.0]];
+        let heights = [-0.98, 0.02, 1.02];
+        let rows = side
+            .iter()
+            .zip(heights)
+            .map(|(&[x, y], h)| {
+                [(0.0, 0.0), (4.0, 0.0), (4.0, h), (-4.0, h)]
+                    .iter()
+                    .map(|&(out, z)| CPoint::new(x, y + out, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let along = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let across = vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        let net = NlSurface::new(rows, 1, 1, along.clone(), across).unwrap();
+        let mut k = Kernel::default();
+        let (brep, face) = crate::topology::brep::sheet::sheet_on(
+            &mut k,
+            Surface::from(BSplineSurface::from_nurb(net, false)),
+            1e-5,
+        )
+        .unwrap();
+        let lifted = |d: f64| {
+            let points = side
+                .iter()
+                .map(|&[x, y]| CPoint::new(x, y, d, NOW))
+                .collect();
+            let c = NurbCurve::new(points, 1, along.clone()).unwrap();
+            BSplineCurve::from_nurb(c, 3, false)
+        };
+        let whole = curve_face_gap_bound(&k, &brep, face, &lifted(0.02), [0.0, 1.0], floor);
+        assert!(whole.unwrap().is_none_or(|g| g > 0.5));
+        for d in [0.02, 2.0] {
+            let g = curve_face_side_gap_bound(&k, &brep, face, &lifted(d), [0.0, 1.0], floor)
+                .unwrap()
+                .unwrap();
+            assert!(
+                g >= d && g <= d * (1.0 + 2.0 * CLOSE_RELATIVE) + 2.0 * floor,
+                "{g} against {d}"
+            );
+        }
+    }
+
+    /// A tube closed round in `u`: cubic along `u` through four Bezier quarter circles of
+    /// radius 10 from 0° (each its own curve: the test needs no circle), linear along `v` from
+    /// `z = 0` to `z = 20`, its first and last control columns one point each (the seam at 0°,
+    /// `u = 0` and `u = 4`), as a sheet face; and its top row read from 90° (the same control
+    /// points, the first quarter last), so that the curve crosses the seam at `t = 3`.
+    fn tube_and_rim() -> (
+        Kernel,
+        crate::topology::Brep,
+        crate::topology::FaceId,
+        BSplineCurve,
+    ) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let (r, k4) = (10.0, 0.552_284_749_830_793_4);
+        let at = |q: usize| {
+            // the cosine and sine of `q` quarter turns
+            let (c, s) = match q {
+                1 => (0.0, 1.0),
+                2 => (-1.0, 0.0),
+                3 => (0.0, -1.0),
+                _ => (1.0, 0.0),
+            };
+            ([r * c, r * s], [-s, c])
+        };
+        // 13 control points round the circle, the last the first
+        let mut ring: Vec<[f64; 2]> = vec![at(0).0];
+        for q in 0..4 {
+            let ((p0, t0), (p3, t3)) = (at(q), at(q + 1));
+            let p3 = if q == 3 { at(0).0 } else { p3 };
+            ring.push([p0[0] + k4 * r * t0[0], p0[1] + k4 * r * t0[1]]);
+            ring.push([p3[0] - k4 * r * t3[0], p3[1] - k4 * r * t3[1]]);
+            ring.push(p3);
+        }
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0,
+        ];
+        let rows = ring
+            .iter()
+            .map(|p| {
+                vec![
+                    CPoint::new(p[0], p[1], 0.0, NOW),
+                    CPoint::new(p[0], p[1], 20.0, NOW),
+                ]
+            })
+            .collect();
+        let net = NlSurface::new(rows, 3, 1, knots.clone(), vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let mut k = Kernel::default();
+        let (brep, face) = crate::topology::brep::sheet::sheet_on(
+            &mut k,
+            Surface::from(BSplineSurface::from_nurb(net, false)),
+            1e-5,
+        )
+        .unwrap();
+        let rim: Vec<CPoint> = ring[3..]
+            .iter()
+            .chain(&ring[1..4])
+            .map(|p| CPoint::new(p[0], p[1], 20.0, NOW))
+            .collect();
+        let rim = BSplineCurve::from_nurb(NurbCurve::new(rim, 3, knots).unwrap(), 3, false);
+        (k, brep, face, rim)
+    }
+
+    /// tangency-labs/solidcraft#35147 review: a curve on a tube, proved in pieces cut at the
+    /// tube's seam, is bounded by its distance from the face however the cut falls about the
+    /// seam: at it, or up to 1e-3 of a quarter to either side, and however short the piece is. The
+    /// points of a piece near the seam have their nearest point at either end of `u`, and a
+    /// correspondence through one at each end made the bound the tube's width (20).
+    ///
+    /// The rim lies on the face (its control points are the top row's), so its gap is rounding
+    /// and a bound closes at the end values plus `floor`. A piece `h` of the parameter past the
+    /// seam is that much of the curve from the seam at most: the cubic's speed at a quarter's end
+    /// is three times its first leg, `3 k r` = 16.57 per unit of parameter, and nowhere on the
+    /// quarter more than that, so its points are at most `16.6 h` from the seam; the bound is
+    /// held to twice that, for the swing of the cubic about the points held at the seam.
+    /// [`curve_face_gap_bound`], which reads each point wherever it drops, answers the tube's
+    /// width for a piece 1e-5 past the seam: what the reading on one side is for.
+    #[test]
+    fn a_curve_cut_near_a_tubes_seam_is_bounded_by_its_distance() {
+        let floor = 1e-6;
+        let (k, brep, face, rim) = tube_and_rim();
+        let across = curve_face_gap_bound(&k, &brep, face, &rim, [0.0, 3.0 + 1e-5], floor)
+            .unwrap()
+            .unwrap();
+        assert!(across > 10.0, "{across}");
+        for h in [0.0, 1e-13, 1e-11, 1e-9, 1e-7, 1e-5, 1e-3] {
+            let mut ranges = vec![
+                [0.0, 3.0 + h],
+                [3.0 - h, 4.0],
+                [2.5, 3.0 + h],
+                [3.0 - h, 3.5],
+                [3.0 - h, 3.0 + 2.0 * h + 1e-6],
+                [3.0 - 2.0 * h - 1e-6, 3.0 + h],
+            ];
+            // a piece short of the seam, or from just past it, by itself (its 257 points need
+            // that many parameters between its ends)
+            if h > 1e-10 {
+                ranges.extend([[3.0 - h, 3.0], [3.0, 3.0 + h]]);
+            }
+            for range in ranges {
+                let g = curve_closed_face_gap_bound(&k, &brep, face, &rim, range, floor)
+                    .unwrap()
+                    .unwrap();
+                assert!(g <= 3.0 * floor + 33.2 * h, "{range:?}, {h:e}: {g:e}");
+            }
+        }
+    }
+
+    /// tangency-labs/solidcraft#35147 review: a curve that lies on a tube is bounded by its
+    /// distance from it whatever pace its parameter runs at. The rim of the tube above, its four
+    /// quarters over parameters 1, 2, 1 and 3 long (the same control points, so the same curve):
+    /// its speed jumps at each quarter's end, and so does the pace of its nearest point's `u`.
+    /// One cubic through points `s` apart cuts a corner of slope change `j` by about `0.09 s j`:
+    /// here `s = 3.5/256` and `j = 1/2`, so 6e-4 of `u`, 0.01 along the rim (its speed there is
+    /// 16.57 per unit of `u`), and that is about the bound of [`curve_face_gap_bound`], which has
+    /// no cut there, though the gap is rounding. Cut there, each part's `u` is linear in the
+    /// parameter, and the bound closes at the end values plus `floor`.
+    #[test]
+    fn a_rim_whose_pace_jumps_is_bounded_by_its_distance() {
+        let floor = 1e-6;
+        let (k, brep, face, rim) = tube_and_rim();
+        let paced = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 7.0, 7.0, 7.0, 7.0,
+        ];
+        let net = rim.nurb.as_ref().unwrap();
+        let rim = BSplineCurve::from_nurb(
+            NurbCurve::new(net.cpts().to_vec(), 3, paced).unwrap(),
+            3,
+            false,
+        );
+        // to the seam (the end of the third quarter), and past it
+        for range in [[0.0, 3.5], [0.5, 4.0], [4.0, 7.0]] {
+            let g = curve_closed_face_gap_bound(&k, &brep, face, &rim, range, floor)
+                .unwrap()
+                .unwrap();
+            assert!(g <= 3.0 * floor, "{range:?}: {g:e}");
+        }
+        let whole = curve_face_gap_bound(&k, &brep, face, &rim, [0.0, 3.5], floor)
+            .unwrap()
+            .unwrap();
+        assert!(whole > 1000.0 * floor, "{whole:e}");
+    }
+
+    /// The knots a curve may bend at, by its continuity C^(p−m): a cubic's double and triple
+    /// knots, not its simple ones; only those inside the range.
+    #[test]
+    fn a_curve_bends_at_knots_it_is_not_c2_at() {
+        let u = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0,
+        ];
+        let points = (0..10)
+            .map(|i| CPoint::new(f64::from(i), 0.0, 0.0, NOW))
+            .collect();
+        let c = BSplineCurve::from_nurb(NurbCurve::new(points, 3, u).unwrap(), 3, false);
+        let cn = NurbsCurve::of(&c).unwrap();
+        assert_eq!(bends(&cn, 0.0, 4.0), [2.0, 3.0]);
+        assert_eq!(bends(&cn, 2.0, 4.0), [3.0]);
+        assert_eq!(kinks(&cn, 0.0, 4.0), [3.0]);
+    }
+
+    /// What [`on_one_side_of_the_seam`] moves, on the tube above (`u` from 0 to 4, closed): the
+    /// samples across the seam from their neighbours go to the end of `u` on the neighbours'
+    /// side, wherever in the piece they are, and a piece read all on one side, or running round
+    /// the whole tube, keeps every sample. A surface that is not closed keeps them whatever they
+    /// are: the triangle of [`collapsed_triangle`], whose two ends of `u` are different curves.
+    #[test]
+    fn samples_across_a_seam_are_read_on_their_neighbours_side() {
+        let of = |us: &[f64]| us.iter().map(|u| Point2::new(*u, 1.0)).collect::<Vec<_>>();
+        let (k, brep, face, _) = tube_and_rim();
+        let rec = brep.face(face).unwrap();
+        let surface = rec
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        for (read, kept) in [
+            // the last point, and the last few, read past the seam
+            (&[3.5, 3.9, 3.99, 0.0][..], &[3.5, 3.9, 3.99, 4.0][..]),
+            (&[3.9, 3.99, 1e-9, 2e-9], &[3.9, 3.99, 4.0, 4.0]),
+            // the first few
+            (&[4.0, 3.9999, 0.1, 0.2], &[0.0, 0.0, 0.1, 0.2]),
+            // a short piece at the seam, read at either end in turn
+            (
+                &[0.0, 4.0, 1e-7, 4.0, 2e-7, 4.0],
+                &[0.0, 0.0, 1e-7, 0.0, 2e-7, 0.0],
+            ),
+            // on one side, and once round
+            (&[0.0, 0.1, 0.2], &[0.0, 0.1, 0.2]),
+            (&[0.0, 1.0, 2.0, 3.0, 4.0], &[0.0, 1.0, 2.0, 3.0, 4.0]),
+        ] {
+            let mut uvs = of(read);
+            on_one_side_of_the_seam(&k, &surface, &rec.uv_domain, &mut uvs).unwrap();
+            assert_eq!(uvs, of(kept), "{read:?}");
+        }
+        let (mut k, open, _, _) = collapsed_triangle(true);
+        let (brep, face) = crate::topology::brep::sheet::sheet_on(
+            &mut k,
+            open.clone_for_evaluation().unwrap(),
+            1e-5,
+        )
+        .unwrap();
+        let domain = &brep.face(face).unwrap().uv_domain;
+        let (lo, hi) = (domain.min(), domain.max());
+        let read = [lo, Point2::new(hi.x, lo.y), hi, Point2::new(lo.x, hi.y)];
+        let mut uvs = read.to_vec();
+        on_one_side_of_the_seam(&k, &open, domain, &mut uvs).unwrap();
+        assert_eq!(uvs, read);
     }
 
     #[test]

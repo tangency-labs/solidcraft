@@ -17,6 +17,9 @@ use crate::sheet::rule_references;
 use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 
+/// Most rows a refused import names one by one.
+const MOST_ROWS_NAMED: usize = 10;
+
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
 /// keeps bare numbers in mm whatever the design's units.
@@ -109,6 +112,30 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// The feature's typed values, as (label, expression): its inputs and placement coordinates in
+    /// a fixed order, and a Tab and Slot's seed, which is no parameter.
+    pub fn values(&self) -> Vec<(&'static str, &str)> {
+        let mut v = Vec::new();
+        self.walk_exprs(&mut |(label, e, ..)| v.push((label, e.as_str())));
+        if let FeatureKind::TabSlot { seed: Some(seed), .. } = self {
+            v.push(("Seed", seed.as_str()));
+        }
+        v
+    }
+
+    /// The feature's values that `saved`, the same feature before an edit, does not hold in the same
+    /// place, as (label, expression): inputs and placement coordinates. Where the edit gave the
+    /// feature more or fewer values, one is held when `saved` has it under the same label.
+    pub fn values_changed_from(&self, saved: &FeatureKind) -> Vec<(&'static str, &str)> {
+        let (now, before) = (self.values(), saved.values());
+        let same_places = now.iter().map(|(label, _)| label).eq(before.iter().map(|(label, _)| label));
+        now.into_iter()
+            .enumerate()
+            .filter(|(i, value)| if same_places { before.get(*i) != Some(value) } else { !before.contains(value) })
+            .map(|(_, value)| value)
+            .collect()
     }
 
     /// Every expression the feature uses: its inputs, then a primitive's placement coordinates.
@@ -291,7 +318,11 @@ impl Document {
         // A sketch's dimension that would depend on itself through a driven dimension of the same
         // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
         // the parameters: it solves the sketches that do this.
-        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+        // Only a sketch with driven dimensions can: without one, the references of every parameter
+        // are not gathered.
+        if self.features.iter().any(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.driven_dimensions().is_empty()))
+            && let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self))
+        {
             return Err(DocError::Expr(err));
         }
         Ok(())
@@ -470,7 +501,7 @@ impl Document {
 
     /// Whether `n` names an actual parameter row (stored user/model parameter, text parameter,
     /// named feature input or driven dimension), excluding namespace folders.
-    pub(crate) fn has_parameter(&self, n: &str) -> bool {
+    pub fn has_parameter(&self, n: &str) -> bool {
         self.param(n).is_some()
             || self.text_param(n).is_some()
             || self.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
@@ -821,10 +852,10 @@ impl Document {
             *target = normalized.into();
         }
         let (vals, errors) = next.param_values();
-        for (name, error) in errors {
-            if changed.contains(&name) || !before_errors.contains_key(&name) {
-                return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
-            }
+        if let Some(name) = next.param_to_blame(&errors, &before_errors, &changed)
+            && let Some(error) = errors.get(name)
+        {
+            return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
         }
         // A text built from parameters must come to a text, read with this batch's numbers: an unknown
         // name or a circle is refused here as it is for one change (#26038).
@@ -836,6 +867,23 @@ impl Document {
         next.check_driven_timeline()?;
         *self = next;
         Ok(())
+    }
+
+    /// The parameter to name when the change of `changed` is refused: of the `errors` it leaves in
+    /// `changed` or adds to those there were `before`, first one of a changed parameter, and among
+    /// those first one whose own expression is wrong. A parameter that reads a wrong one has an
+    /// error too, and its name may sort first (#37610).
+    fn param_to_blame<'e>(
+        &self,
+        errors: &'e BTreeMap<String, String>,
+        before: &BTreeMap<String, String>,
+        changed: &BTreeSet<String>,
+    ) -> Option<&'e str> {
+        let mut refused = errors.keys().filter(|n| changed.contains(*n) || !before.contains_key(*n)).peekable();
+        refused.peek()?;
+        let exprs: BTreeMap<String, String> = self.param_defs().into_iter().map(|d| (d.name, d.expr)).collect();
+        let reads_a_wrong_one = |n: &String| exprs.get(n).is_some_and(|e| expr::references(e).iter().any(|r| r != n && errors.contains_key(r)));
+        refused.min_by_key(|n| (!changed.contains(*n), reads_a_wrong_one(n))).map(String::as_str)
     }
 
     /// The parameters table (user, sketch dimensions, driven dimensions, feature inputs).
@@ -1082,8 +1130,10 @@ impl Document {
     /// favorite?}]`): existing ones are updated, new ones added, all checked before anything
     /// changes. A `favorite` column or field, which export writes, sets or clears the favourite mark.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
-        let rows: Vec<ImportRow> = if text.trim_start().starts_with('[') {
-            let v: serde_json::Value = serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
+        // An editor may put a byte order mark in front of a JSON list; it is not part of the JSON.
+        let json = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let rows: Vec<ImportRow> = if json.trim_start().starts_with('[') {
+            let v: serde_json::Value = serde_json::from_str(json).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
             v.as_array()
                 .ok_or_else(|| DocError::Invalid("parameters JSON must be a list".into()))?
                 .iter()
@@ -1099,11 +1149,13 @@ impl Document {
                             Some(serde_json::Value::Bool(b)) => Some(*b),
                             Some(other) => Some(favorite_mark(other.as_str().unwrap_or_default())?),
                         },
+                        r.get("value").and_then(serde_json::Value::as_f64),
                     ))
                 })
                 .collect::<Result<_>>()?
         } else {
-            let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
+            let text = crate::csv::line_feeds(text.strip_prefix('\u{feff}').unwrap_or(text));
+            let mut records = split_csv(&text, '\n');
             let header_line = records.next().unwrap_or_default();
             let separator = crate::csv::separator(header_line);
             let header = csv_fields(header_line, separator)?;
@@ -1111,7 +1163,7 @@ impl Document {
             let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
                 return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
             };
-            let (ui, ci, fi) = (col("unit"), col("comment"), col("favorite"));
+            let (ui, ci, fi, vi) = (col("unit"), col("comment"), col("favorite"), col("value"));
             records
                 .filter(|record| !record.trim().is_empty())
                 .take(MAX_PARAMS + 1)
@@ -1123,13 +1175,16 @@ impl Document {
                         Some(mark) => Some(favorite_mark(&mark)?),
                         None => None,
                     };
-                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite))
+                    // A spreadsheet may write the number back with a decimal comma.
+                    let value = get(vi).and_then(|v| v.replace(',', ".").parse().ok());
+                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite, value))
                 })
                 .collect::<Result<_>>()?
         };
         if rows.len() > MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
+        let own_values: BTreeSet<&str> = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)).collect();
         let mut row_by_name: BTreeMap<&str, usize> = BTreeMap::new();
         let mut previous_row = vec![None; rows.len()];
         let mut text_rows = vec![false; rows.len()];
@@ -1141,10 +1196,39 @@ impl Document {
             }
             previous_row[index] = row_by_name.insert(name, index);
             let was_text = previous_row[index].map_or(self.text_param(name).is_some(), |previous| text_rows[previous]);
-            text_rows[index] = unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
+            // A feature's own value is a number, whatever unit its row gives (`import_row`).
+            text_rows[index] = !own_values.contains(name.as_str()) && unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
         }
+        let imported = self.with_imported_rows(&rows, &text_rows);
+        // A table is typed too: `2 500 mm` in it would come in as 1000 mm. Nothing is guessed, and
+        // every such row is named, so that the file can be put right in one go. A table exported from
+        // an older design that holds such a product has the product in its `value` column too, so
+        // that row is what it says.
+        let is_product = |name: &str, given: Option<f64>| {
+            let read = imported.as_ref().ok().and_then(|(next, vals)| next.param_display_value(vals, name));
+            given.zip(read).is_some_and(|(given, read)| (given - read).abs() <= 1e-9 * read.abs())
+        };
+        let mut separated = rows.iter().zip(&text_rows).filter(|(_, is_text)| !**is_text).filter_map(|((name, expression, .., value), _)| {
+            let why = expr::thousands_separator(expression)?;
+            (!is_product(name, *value)).then(|| format!("`{name}`: {why}"))
+        });
+        let named: Vec<String> = separated.by_ref().take(MOST_ROWS_NAMED).collect();
+        if !named.is_empty() {
+            let more = match separated.count() {
+                0 => String::new(),
+                n => format!("; and {n} more"),
+            };
+            return Err(DocError::Expr(format!("{}{more}. Nothing was imported", named.join("; "))));
+        }
+        let (next, _) = imported?;
+        *self = next;
+        Ok(rows.into_iter().map(|(name, ..)| name).collect())
+    }
+
+    /// The design with an imported table's rows in it, all checked, and its values.
+    fn with_imported_rows(&self, rows: &[ImportRow], text_rows: &[bool]) -> Result<(Self, BTreeMap<String, Value>)> {
         let graph: Vec<_> =
-            rows.iter().zip(&text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
+            rows.iter().zip(text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
         let ordered_rows =
             import_order::order(&graph, expr::references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
 
@@ -1153,10 +1237,10 @@ impl Document {
         let mut next = self.clone();
         let (mut vals, _) = next.param_values();
         for index in ordered_rows {
-            let (n, e, u, c, _) = &rows[index];
+            let (n, e, u, c, ..) = &rows[index];
             next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
         }
-        for (name, .., favorite) in &rows {
+        for (name, .., favorite, _) in rows {
             if let Some(on) = favorite {
                 next.set_favorite(name.trim(), *on)?;
             }
@@ -1179,7 +1263,6 @@ impl Document {
                 },
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let names = rows.iter().map(|(name, ..)| name.clone()).collect();
         let (vals, errors) = next.param_values();
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
@@ -1190,8 +1273,7 @@ impl Document {
             return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
         }
         next.check_driven_timeline()?;
-        *self = next;
-        Ok(names)
+        Ok((next, vals))
     }
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
@@ -1948,6 +2030,10 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
+    /// A saved plane's distance from its support.
+    Section { section: u64, name: String, plane: u64 },
 }
 
 impl ParamUser {
@@ -1967,7 +2053,9 @@ impl ParamUser {
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
+            ParamUser::Section { name, plane, .. } => format!("section {name} (plane {plane})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
         }
     }
 }
@@ -2040,8 +2128,8 @@ fn rename_param_in_sketch_with(sketch: &mut solidcraft_sketch::Sketch, plan: &Pa
             n += 1;
         }
     }
-    // An equation curve's variable hides a parameter of its name: such a parameter is not what
-    // its formulas refer to.
+    // An equation curve's variable hides a parameter of its name from its x, y and z: such a
+    // parameter is not what those formulas refer to.
     for (variable, e) in sketch.equation_exprs_mut() {
         if variable == old {
             continue;
@@ -2193,6 +2281,28 @@ impl Document {
         vals
     }
 
+    /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads
+    /// nothing, worked out from it alone.
+    pub(crate) fn check_constant_param(&self, p: &crate::Param) -> Result<()> {
+        let def = ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() };
+        match expr::eval_def(&def, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                Err(DocError::Expr(msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()))
+            }
+        }
+    }
+
+    /// The values of [`Document::param_values_with`] for a reader of `name` alone: only `name` is
+    /// sure to be among them. Without driven dimensions only what it reads is evaluated.
+    pub fn param_values_for(&self, name: &str, live_driven: Option<&BTreeMap<String, Value>>) -> BTreeMap<String, Value> {
+        if self.has_driven_params() || live_driven.is_some_and(|live| !live.is_empty()) {
+            return self.param_values_with(live_driven).0;
+        }
+        self.param_values_of(&[name])
+    }
+
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
     /// the problem (`circular reference: a → b → a`, `cannot add a length and an angle`).
     pub fn param_values(&self) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
@@ -2303,6 +2413,13 @@ impl Document {
     /// expressions refer to it, and the sketch dimensions it drives.
     pub fn param_users(&self, name: &str) -> Vec<ParamUser> {
         let mut out = Vec::new();
+        for section in &self.saved_sections {
+            for plane in &section.planes {
+                if plane.attachment.as_ref().is_some_and(|a| expr::references(&a.offset).iter().any(|r| r == name)) {
+                    out.push(ParamUser::Section { section: section.id, name: section.name.clone(), plane: plane.id });
+                }
+            }
+        }
         for rule in &self.configs.rules {
             if rule.parameter_references().iter().any(|reference| reference == name) {
                 out.push(ParamUser::Configuration { row: None, column: format!("rule `{}`", rule.name) });
@@ -2374,9 +2491,12 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
+                let formulas = sketch.equations.iter().flat_map(|q| q.list().into_iter().filter(move |(what, _)| !q.hides(what, name)));
                 for (what, e) in sketch
                     .text_exprs()
                     .into_iter()
+                    .filter(|(what, _)| !what.starts_with("Curve "))
+                    .chain(formulas)
                     .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
                 {
                     if expr::references(e).iter().any(|r| r == name) {
@@ -2429,7 +2549,13 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                // A text parameter's override names parameters only when it is built from them.
+                let references = match self.text_param(&pk.name) {
+                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
+                    Some(_) => Vec::new(),
+                    None => expr::references(&pk.value),
+                };
+                if pk.name == name || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
@@ -2483,6 +2609,11 @@ impl Document {
                 }
             });
         }
+        for w in &self.welds {
+            for (field, _) in w.settings.expressions.iter().filter(|(_, e)| uses(e)) {
+                out.push(ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
+            }
+        }
         out
     }
 
@@ -2515,6 +2646,20 @@ impl Document {
     /// dimension, favourite and comment that refers to it follows. Returns how many
     /// references were updated.
     pub fn rename_param(&mut self, old: &str, new: &str) -> Result<usize> {
+        // A newer feature input is restored verbatim on save. Renaming a parameter
+        // it uses would leave a dangling reference or silently bind it to a reused name.
+        let references_old = |field: &serde_json::Value| {
+            let mut used = false;
+            solidcraft_format::newer::strings_in(field, &mut |s| {
+                if !used && s.contains(old) {
+                    used = expr::references(s).iter().any(|name| name == old);
+                }
+            });
+            used
+        };
+        if old != new.trim() && self.newer_file.as_ref().is_some_and(|f| f.any_unread_field_in("features", references_old)) {
+            return Err(DocError::Invalid(format!("update SolidCraft before renaming `{old}`: an unread input may use it")));
+        }
         self.rename_param_with(old, new, &|e| expr::rename_reference(e, old, new.trim()))
     }
 
@@ -2647,6 +2792,16 @@ impl Document {
                 expr::rename_references(input, &|name| if renamed_texts.contains(name) { None } else { lookup(name) })
             }
         };
+        for section in &mut next.saved_sections {
+            for a in section.planes.iter_mut().filter_map(|p| p.attachment.as_mut()) {
+                let r = numeric_override(&a.offset);
+                check_rewritten_len(old, new, &a.offset, &r, &format!("section `{}`", section.name))?;
+                if r != a.offset {
+                    a.offset = r;
+                    n += 1;
+                }
+            }
+        }
         for p in &mut next.text_params {
             if let Some(to) = lookup(&p.name) {
                 p.name = to.to_owned();
@@ -2700,6 +2855,18 @@ impl Document {
                 check_rewritten_len(old, new, e, &r, &format!("feature `{}` thread size", f.name))?;
                 *e = r;
                 n += 1;
+            }
+            // A Coil's sizing record (#31021) keeps the height as typed; its parameter follows
+            // the rename, as the coil's own inputs do.
+            if let FeatureKind::Coil { sizing: Some(sizing), .. } = &mut f.kind
+                && let Some(h) = &mut sizing.height
+            {
+                let r = numeric(h);
+                check_rewritten_len(old, new, h, &r, &format!("feature `{}` coil height", f.name))?;
+                if r != *h {
+                    *h = r.into();
+                    n += 1;
+                }
             }
             if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                 n += rename_param_in_sketch_with(sketch, plan)?;
@@ -2838,6 +3005,23 @@ impl Document {
             if r != *e {
                 *e = r;
                 n += 1;
+            }
+        }
+        // Welds sized by expressions (#24180 W35).
+        for w in &mut next.welds {
+            for (field, e) in &mut w.settings.expressions {
+                let r = numeric(e);
+                if r != *e && r.len() > crate::weld::MAX_EXPRESSION_LEN {
+                    return Err(DocError::Invalid(format!(
+                        "renaming `{old}` to `{new}` makes weld W{}'s {field} longer than {} bytes",
+                        w.number,
+                        crate::weld::MAX_EXPRESSION_LEN
+                    )));
+                }
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
         }
         // Canvas planes, and the planes mirrored occurrences are placed across.
@@ -3026,8 +3210,9 @@ impl Document {
     }
 }
 
-/// One row of an imported parameter table: name, expression, unit, comment, favourite mark.
-type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>);
+/// One row of an imported parameter table: name, expression, unit, comment, favourite mark, and
+/// the number in the `value` column beside an expression.
+type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>, Option<f64>);
 
 /// The `favorite` cell export writes: `true` or `false`.
 fn favorite_mark(text: &str) -> Result<bool> {
@@ -3357,6 +3542,8 @@ pub(crate) mod param_rows_tests {
         static RULES_READ: Cell<usize> = const { Cell::new(0) };
         static WORDS_READ: Cell<usize> = const { Cell::new(0) };
         static TEXT_SEARCHES: Cell<usize> = const { Cell::new(0) };
+        static TEXTS_INDEXED: Cell<usize> = const { Cell::new(0) };
+        static TEXT_SCANS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// A search of the parameter list by name on this thread ([`Document::param`]).
@@ -3367,6 +3554,18 @@ pub(crate) mod param_rows_tests {
     /// A search of the text parameter list by name on this thread ([`Document::text_param`]).
     pub(crate) fn count_text_search() {
         TEXT_SEARCHES.set(TEXT_SEARCHES.get() + 1);
+    }
+
+    /// Text parameters put into a name index on this thread
+    /// ([`crate::text_params::TextLookup`]).
+    pub(crate) fn count_texts_indexed(n: usize) {
+        TEXTS_INDEXED.set(TEXTS_INDEXED.get() + n);
+    }
+
+    /// A scan of the text list for one name by a lookup on this thread
+    /// ([`crate::text_params::TextLookup`]).
+    pub(crate) fn count_text_scan() {
+        TEXT_SCANS.set(TEXT_SCANS.get() + 1);
     }
 
     /// A rule's expression read for the names it uses on this thread
@@ -3785,10 +3984,14 @@ pub(crate) mod param_rows_tests {
         doc.text_params =
             (0..texts).map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true }).collect();
         TEXT_SEARCHES.set(0);
+        TEXT_SCANS.set(0);
         let rows = doc.param_rows();
         // Reading the words of the 2000 built texts used to search the list once per name per
         // text, 2000 × 2000 at least; the index makes it none.
         assert_eq!(TEXT_SEARCHES.get(), 0, "{}", TEXT_SEARCHES.get());
+        // One lookup serves the whole listing, so it scans the list for its first names only, a
+        // fixed number however many texts there are; a lookup per text would scan it for each.
+        assert!(TEXT_SCANS.get() <= crate::text_params::SCANNED_NAMES, "{}", TEXT_SCANS.get());
         // Every text reads the same words and comes to the same text.
         let built: Vec<&ParamRow> = rows.iter().filter(|r| r.text.is_some()).collect();
         assert_eq!(built.len(), texts);
@@ -3798,6 +4001,66 @@ pub(crate) mod param_rows_tests {
         assert_eq!(h.used_by.len(), texts);
         assert_eq!(h.used_by.first().map(String::as_str), Some("t0"));
         assert_eq!(h.used_by.last().map(String::as_str), Some("t999"));
+    }
+
+    /// What `parameters.add` asks the document for a new text parameter: add it, evaluate the
+    /// numbers, and read what it comes to. Reading it built an index of every text parameter, so
+    /// adding many cost the square of their number on top of the rest (#29895). One text that
+    /// reads a number asks for fewer names than are indexed for, however long the list is.
+    #[test]
+    fn adding_a_text_parameter_indexes_no_thing_like_the_number_of_text_parameters() {
+        for texts in [10, 2000] {
+            let mut doc = Document::new("many texts");
+            doc.params = vec![Param { name: "h".into(), expr: "5 mm".into(), unit: "mm".into(), comment: String::new(), model: false }];
+            doc.text_params = (0..texts)
+                .map(|i| TextParam { name: format!("t{i}"), text: "'S' + number(h, 0)".into(), comment: String::new(), built: true })
+                .collect();
+            TEXTS_INDEXED.set(0);
+            doc.add_user_param("added", "'S' + number(h, 0)", Some("text"), None).unwrap();
+            let (vals, _) = doc.param_values();
+            assert_eq!(doc.text_value("added", &vals).unwrap(), "S5");
+            assert_eq!(TEXTS_INDEXED.get(), 0, "{texts} texts: {}", TEXTS_INDEXED.get());
+        }
+    }
+
+    /// The names read by a scan and those read through the index, which takes over after a few
+    /// ([`crate::text_params::TextLookup`]), give the same texts and the same refusals (#29895).
+    #[test]
+    fn texts_read_the_same_before_and_after_the_names_are_indexed() {
+        let mut doc = Document::new("mixed");
+        doc.add_user_param("h", "5 mm", None, None).unwrap();
+        doc.add_user_param("t0", "'S' + number(h, 0)", Some("text"), None).unwrap();
+        // A chain far longer than the names found by a scan: each text reads the one before.
+        for i in 1..20 {
+            doc.add_user_param(&format!("t{i}"), &format!("t{} + '-' + number(h, 0)", i - 1), Some("text"), None).unwrap();
+        }
+        let (vals, _) = doc.param_values();
+        let chained = format!("S5{}", "-5".repeat(19));
+        TEXTS_INDEXED.set(0);
+        assert_eq!(doc.text_value("t19", &vals).unwrap(), chained);
+        assert_eq!(TEXTS_INDEXED.get(), 20, "the chain is read through the index");
+        assert_eq!(doc.text_value("t1", &vals).unwrap(), "S5-5");
+        assert_eq!(doc.eval_words("t19 + '/' + t0", &vals).unwrap(), format!("{chained}/S5"));
+        // A duplicate name adds nothing.
+        let before = doc.clone();
+        for (name, unit) in [("t3", Some("text")), ("h", Some("text")), ("t3", None)] {
+            let refused = doc.add_user_param(name, "'x'", unit, None).unwrap_err().to_string();
+            assert!(refused.ends_with(&format!("there is already a parameter `{name}`")), "{refused}");
+        }
+        assert!(doc == before);
+        // A loop is refused when it is read, before and after the index takes over.
+        doc.set_text_param("t0", "t19 + ''", None).unwrap();
+        for name in ["t0", "t19"] {
+            let refused = doc.text_value(name, &vals).unwrap_err().to_string();
+            assert!(refused.contains(&format!("in a circle: {name} → ")) && refused.ends_with(&format!(" → {name}")), "{refused}");
+        }
+        // Of two texts that share a name, as a design file can hold, the first is read, whether
+        // the name is found by a scan or through the index.
+        let text = |name: &str, text: &str, built: bool| TextParam { name: name.into(), text: text.into(), comment: String::new(), built };
+        let mut twice = Document::new("twice");
+        twice.text_params = vec![text("a", "first", false), text("a", "second", false)];
+        assert_eq!(twice.text_value("a", &vals).unwrap(), "first");
+        assert_eq!(twice.eval_words("a + ".repeat(12).trim_end_matches(" + "), &vals).unwrap(), "first".repeat(12));
     }
 
     /// User parameter `p0`, `rules` sheet metal rules and `rules` plastic rules, and `features`
@@ -3855,6 +4118,27 @@ pub(crate) mod param_rows_tests {
         assert_eq!(pks[0].value, "width");
         assert_eq!(pks[1].value, "span * 2");
     }
+
+    #[test]
+    fn a_text_study_override_uses_only_the_parameters_it_is_built_from() {
+        let mut doc = Document::new("study-param-users");
+        doc.set_param("A", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "none", None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "REV-A".into() }],
+        });
+        // The text "REV-A" is a text as typed, not parameter `A` taken from `REV`.
+        assert!(doc.param_users("A").is_empty(), "{:?}", doc.param_users("A"));
+        doc.clone().remove_param("A").unwrap();
+        doc.assembly.studies[0].params[0].value = "'REV ' + number(A)".into();
+        assert!(doc.remove_param("A").is_err(), "built from `A`");
+        assert!(doc.remove_param("caption").is_err(), "the study sets it");
+    }
 }
 
 #[cfg(test)]
@@ -3905,6 +4189,42 @@ mod user_group_tests {
         updated.rename_param("servo.width", "servo.length").unwrap();
         model.results[0].warning = Some("Check servo.width.".into());
         assert!(!model.rename_param(&doc, &updated, "servo.width", "servo.length"));
+    }
+
+    /// #37610: a refused change of several parameters names the changed one whose expression is
+    /// wrong, not one that only reads it and sorts first.
+    #[test]
+    fn a_refused_change_of_several_names_the_wrong_one() {
+        let mut d = Document::new("d");
+        for (name, expr, unit) in [
+            ("len", "25", "mm"),
+            ("n", "2", ""),
+            ("area", "len * n", "mm"),
+            ("b", "1", "mm"),
+            ("quotient", "10 mm / n", "mm"),
+            ("c", "quotient * 2", "mm"),
+        ] {
+            d.set_param(name, expr, Some(unit), None).unwrap();
+        }
+        let before = d.clone();
+        let mut refused = |changes: &[(&str, &str)]| {
+            let changes: Vec<(String, String)> = changes.iter().map(|(n, e)| (n.to_string(), e.to_string())).collect();
+            let e = d.change_params_atomic(&changes).unwrap_err().to_string();
+            assert_eq!(d, before, "nothing changes");
+            e
+        };
+        // `area` reads `len` and is not changed.
+        let e = refused(&[("len", "len * n"), ("n", "3")]);
+        assert!(e.contains("parameter `len`: circular reference: len → len (a parameter can't use itself)"), "{e}");
+        // `b` is changed too, but only reads the wrong one.
+        let e = refused(&[("b", "len + 1 mm"), ("len", "nosuch")]);
+        assert!(e.contains("parameter `len`: unknown parameter `nosuch`"), "{e}");
+        // The changed one is right, and what it breaks is named: `quotient`, not `c` that reads it.
+        let e = refused(&[("n", "0")]);
+        assert!(e.contains("parameter `quotient`: "), "{e}");
+        // A loop of two changed ones names the loop.
+        let e = refused(&[("len", "b"), ("b", "len")]);
+        assert!(e.contains("parameter `b`: circular reference: ") && !e.contains("itself"), "{e}");
     }
 
     #[test]

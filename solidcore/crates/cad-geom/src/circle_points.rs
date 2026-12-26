@@ -6,12 +6,75 @@
 //! mark's arm or a centre line's end, dragged along its own line, is moved here too.
 
 use crate::prelude::*;
-use cad_values::Vec2;
+use cad_values::{Plane, Vec2, Vec3};
+
+/// The distances from the projected centre of an open arc to its supporting ellipse
+/// along the two axes of an orthonormal view. A closed rim or an edge-on projection
+/// has no open-arc reading. The axis and view are in the same frame.
+#[must_use]
+pub fn projected_arc_radii(
+    axis: Vec3,
+    angle: f64,
+    radius: f64,
+    view: &Plane,
+    same_angle: f64,
+    edge_on: f64,
+) -> Option<[f64; 2]> {
+    if !(same_angle..std::f64::consts::TAU - same_angle).contains(&angle)
+        || !radius.is_finite()
+        || radius <= 0.0
+    {
+        return None;
+    }
+    let cosine = |v: Vec3| crate::affine::direction_cosine(axis.into(), v.into());
+    let depth = cosine(view.normal())?.abs();
+    if depth <= edge_on {
+        return None;
+    }
+    // Lift a unit step along u back to the circle's plane along the view normal.
+    // Its length there is hypot(1, (axis . u) / (axis . normal)). Scale to the
+    // model radius before projecting back, keeping the denominator well scaled.
+    let along = |u| Some(radius * (depth / crate::det::hypot(depth, cosine(u)?)));
+    Some([along(view.x)?, along(view.y)?])
+}
+
+/// The horizontal and vertical strokes of a cross through a projected circle.
+/// Each arm extends beyond its own radius by the given distance (+x, +y, -x, -y).
+#[must_use]
+pub fn centre_cross_ends(
+    centre: Vec2,
+    [rx, ry]: [f64; 2],
+    [px, py, nx, ny]: [f64; 4],
+    min_arm: f64,
+) -> Option<[[Vec2; 2]; 2]> {
+    let [px, py, nx, ny] = [rx + px, ry + py, rx + nx, ry + ny];
+    if !centre.is_finite()
+        || ![px, py, nx, ny]
+            .iter()
+            .all(|arm| arm.is_finite() && *arm > min_arm)
+    {
+        return None;
+    }
+    let ends = [
+        [centre - Vec2::new(nx, 0.0), centre + Vec2::new(px, 0.0)],
+        [centre - Vec2::new(0.0, ny), centre + Vec2::new(0.0, py)],
+    ];
+    ends.iter().flatten().all(|p| p.is_finite()).then_some(ends)
+}
 
 /// How far `p` stands off the line through `a` along the unit `along`: positive on its left.
 #[must_use]
 pub fn off_line(a: Vec2, along: Vec2, p: Vec2) -> f64 {
     along.cross(p - a)
+}
+
+/// Whether every one of `points` stands within `tol` of the line through `a` and `b`. False where
+/// those two coincide or a point is not finite.
+#[must_use]
+pub fn on_line(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> bool {
+    (b - a)
+        .normalized()
+        .is_some_and(|along| points.iter().all(|&p| off_line(a, along, p).abs() <= tol))
 }
 
 /// Three of `points` spread as far apart as they go, as indices: the first, the one farthest from
@@ -118,6 +181,45 @@ mod tests {
             .iter()
             .map(|d| centre + Vec2::from_angle(d.to_radians()) * radius)
             .collect()
+    }
+
+    #[test]
+    fn open_arc_radii_follow_the_view_and_exclude_full_or_edge_on_rims() {
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        let read =
+            |axis, angle, view: &Plane| projected_arc_radii(axis, angle, 5.0, view, 1e-9, 1e-6);
+        let half = std::f64::consts::PI;
+        let axis = Vec3::new(4.0, 0.0, 3.0);
+        let [rx, ry] = read(axis, half, &plane).unwrap();
+        assert!((rx - 3.0).abs() < 1e-12 && (ry - 5.0).abs() < 1e-12);
+        let turned = Plane {
+            x: Vec3::Y,
+            y: -Vec3::X,
+            ..plane
+        };
+        assert_eq!(read(-axis, half, &turned), Some([ry, rx]));
+        assert_eq!(read(Vec3::Z, half, &plane), Some([5.0; 2]));
+        assert_eq!(read(Vec3::X, half, &plane), None);
+        assert_eq!(read(Vec3::new(1.0, 0.0, 5e-7), half, &plane), None);
+        assert!(read(Vec3::new(1.0, 0.0, 2e-6), half, &plane).is_some());
+        assert_eq!(read(axis, std::f64::consts::TAU, &plane), None);
+        assert_eq!(read(axis, 1e-10, &plane), None);
+    }
+
+    #[test]
+    fn projected_cross_extends_each_arm_from_its_own_rim() {
+        let ends = centre_cross_ends(Vec2::ZERO, [3.0, 5.0], [1.0, 2.0, 3.0, 4.0], 0.0);
+        assert_eq!(
+            ends,
+            Some([
+                [Vec2::new(-6.0, 0.0), Vec2::new(4.0, 0.0)],
+                [Vec2::new(0.0, -9.0), Vec2::new(0.0, 7.0)],
+            ])
+        );
     }
 
     /// The left of a line is positive, its right negative, and a point on it is nothing.

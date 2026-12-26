@@ -32,6 +32,7 @@ use std::sync::Arc;
 use solidcore::curve::curve::Curve;
 use solidcore::error::SolidError;
 use solidcore::geom::context::NotifyCallback;
+use solidcore::geom::global_solver::ran_past_branch_limit;
 use solidcore::geom::object::{NotifyOperation, ObjectRef};
 use solidcore::math::det;
 use solidcore::nurbs::b_spline_curve::p1::{
@@ -565,6 +566,38 @@ fn an_open_arc_drafted_past_its_centre_is_not_the_whole_cone() {
                 let p = b.vertex(v).unwrap().point;
                 assert!(p.distance(apex) > 1e-6, "a vertex at the apex: {p:?}");
             }
+        }
+    });
+}
+
+/// #13766 (panic fuzz `body_queries:18284262140922664241`): a taper extrude of an ellipse far
+/// from the origin (centre x = 1e15, radii 0.95 and 6.73) at 36 degrees, here to a height of
+/// 1e12: the fuzz case's own 1e100 is refused before its offset is trimmed. The offset,
+/// `1e12 tan 36°`, is about 7e11, and a curve/curve solve that trims the offset
+/// pieces runs past `MAX_SOLVE_BRANCHES`. Such a solve gave no answer, which is not the same
+/// as finding none: the trim skipped the pair and went on, and each later solve of these
+/// pieces ran for up to about a minute, so the case ran for minutes. The trim now ends with
+/// that solve's refusal, after its first solve (about two seconds in the `goldens` profile).
+#[test]
+fn an_offset_trim_whose_solve_runs_past_the_branch_bound_is_refused() {
+    within_budget(std::time::Duration::from_secs(120), || {
+        let mut k = Kernel::default();
+        let centre = Point3::new(1e15, 4.550_510_229_637_899, 2.526_888_586_419_885_6);
+        let ellipse = Curve::from(
+            curves::create_ellipse(&k, centre, 0.952_436_106_859_052_4, 6.732_762_202_420_514)
+                .unwrap(),
+        );
+        let r = sweeps::create_taper_extrude_with_corner(
+            &mut k,
+            &[Some(&ellipse)],
+            1e12,
+            36.158_182_534_827_5,
+            3,
+            sweeps::OffsetCornerType::LinearExtension,
+        );
+        match r {
+            Err(e) => assert!(ran_past_branch_limit(&e), "refused for another reason: {e}"),
+            Ok(_) => panic!("a body was built from an offset trim whose solve gave no answer"),
         }
     });
 }

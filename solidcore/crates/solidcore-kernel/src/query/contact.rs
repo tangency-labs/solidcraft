@@ -27,15 +27,18 @@
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
-//! or not decided is no answer. If the bracket still straddles `tol` at [`MAX_CONTACT_PAIRS`],
-//! a radial gap between the entire solids can still prove separation (a pin in a through
-//! bore). Otherwise return [`Verdict::Undecided`] with the bracket.
+//! or not decided is no answer. If the bracket still straddles `tol` after the first
+//! [`FIRST_CONTACT_PAIRS`], a radial gap between the entire bodies, solids or open surfaces,
+//! can prove separation (a pin in a through bore). Where it does not, the bracket is refined up to [`MAX_CONTACT_PAIRS`];
+//! still straddling there, the answer is [`Verdict::Undecided`] with the bracket.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::math::det;
+use cad_geom::affine::{recenter_pair, translated_point, Matrix};
 use cad_geom::interval::{round_down, round_up, Interval};
+use cad_geom::Aabb3;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
@@ -44,14 +47,16 @@ use crate::error::query::QueryFailure;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::{gamma, Verdict};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::{no_unsure_region, region_material};
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Transform, Vec3};
 use crate::query::api_queries::{
-    edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
+    brep_ray_box, curve_closest_point, edge_closest_point, face_bounding_box, face_classify_uv,
+    surface_closest_point,
 };
 use crate::query::brep::{BrepClassifier, BrepQuery};
 use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
@@ -60,6 +65,7 @@ use crate::surface::implicit::AnalyticSupport;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p1::regions;
 use crate::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::transform_with_notifications;
@@ -68,6 +74,7 @@ use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId
 use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "query::contact::meets";
+const SOLID_GAP: &str = "query::contact::solid_gap";
 
 /// The most piece pairs made for a distance-reporting answer.
 pub const MAX_PAIRS: usize = 1 << 16;
@@ -75,6 +82,9 @@ pub const MAX_PAIRS: usize = 1 << 16;
 /// The most piece pairs made for one contact answer: more than a distance gets, as faces
 /// close beside each other need finer pieces before the clearance is decided.
 pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
+
+/// The pairs [`meets_prepared`] walks before it tries the radial gap.
+const FIRST_CONTACT_PAIRS: usize = 1 << 12;
 
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
@@ -95,6 +105,199 @@ pub struct Contact {
     pub witness: Option<[Point3; 2]>,
 }
 
+/// A reported gap and its two witness points in the caller's coordinates.
+#[non_exhaustive]
+pub struct PlacedGap {
+    distance: f64,
+    error: f64,
+    witness: [[f64; 3]; 2],
+}
+
+impl PlacedGap {
+    /// Distance, absolute error allowance, and the two world-space witnesses.
+    pub const fn into_parts(self) -> (f64, f64, [[f64; 3]; 2]) {
+        (self.distance, self.error, self.witness)
+    }
+}
+
+/// The common local frame and rounding allowance for a placed gap query.
+#[non_exhaustive]
+pub struct GapPlacement {
+    frames: [Matrix; 2],
+    width: f64,
+    cutoff: f64,
+    origin: [f64; 3],
+    rounding: f64,
+    precision: f64,
+    world_cutoff: f64,
+}
+
+impl GapPlacement {
+    /// Prepare a gap query at the given world precision and cutoff.
+    ///
+    /// # Errors
+    /// Invalid frames, a non-positive or non-finite precision, or an invalid cutoff.
+    pub fn new(a: &Matrix, b: &Matrix, precision: f64, cutoff: f64) -> Result<Self> {
+        if !(precision.is_finite() && precision > 0.0 && cutoff >= 0.0) {
+            return Err(SolidError::invalid_input(
+                SOLID_GAP,
+                "invalid precision or cutoff",
+            ));
+        }
+        let (frames, rounding) = recenter_pair(a, b)
+            .map_err(|_| SolidError::invalid_input(SOLID_GAP, "invalid placements"))?;
+        let width = if rounding == 0.0 {
+            precision
+        } else {
+            round_down(precision - 2.0 * rounding)
+        };
+        let [x, y, z, _] = a[3];
+        Ok(Self {
+            frames,
+            width,
+            cutoff: if rounding > 0.0 && cutoff.is_finite() {
+                round_up(cutoff + rounding)
+            } else {
+                cutoff
+            },
+            origin: [x, y, z],
+            rounding,
+            precision,
+            world_cutoff: cutoff,
+        })
+    }
+
+    /// The two body placements, relative to the first translation.
+    pub const fn frames(&self) -> [Matrix; 2] {
+        self.frames
+    }
+
+    /// Whether a local certificate can reach the requested world precision.
+    /// The box test can still prove separation when it cannot.
+    pub fn can_measure(&self) -> bool {
+        self.width > 0.0
+    }
+
+    fn world_lower(&self, lower: f64) -> f64 {
+        if self.rounding == 0.0 {
+            lower
+        } else {
+            Interval::point(lower)
+                .sub(Interval::point(self.rounding))
+                .lo
+        }
+    }
+
+    fn world_bounds(&self, lower: f64, upper: f64) -> Interval {
+        let hi = if self.rounding == 0.0 {
+            upper
+        } else {
+            Interval::point(upper)
+                .add(Interval::point(self.rounding))
+                .hi
+        };
+        Interval {
+            lo: self.world_lower(lower),
+            hi,
+        }
+    }
+
+    fn precise(&self, bound: Interval) -> bool {
+        bound.is_finite() && round_up(bound.hi - bound.lo) <= self.precision
+    }
+
+    /// Whether the placed boxes, each widened for its body's tolerance, prove
+    /// that the gap exceeds the cutoff.
+    ///
+    /// # Errors
+    /// An invalid transformed box.
+    pub fn boxes_apart(&self, a: (Aabb3, f64), b: (Aabb3, f64)) -> Result<bool> {
+        let placed = |(bb, tolerance): (Aabb3, f64), frame: &Matrix| -> Result<Aabb3> {
+            let bb = bb.inflated_outward(2.0 * tolerance);
+            let (lo, hi) = Transform { m: *frame }.transformed_box(
+                Point3::new(bb.min.x, bb.min.y, bb.min.z),
+                Point3::new(bb.max.x, bb.max.y, bb.max.z),
+            );
+            let (min, max) = (lo.to_array().into(), hi.to_array().into());
+            let bb = Aabb3 { min, max };
+            if bb.is_empty() || !(bb.min.is_finite() && bb.max.is_finite()) {
+                return Err(SolidError::invalid_input(SOLID_GAP, "invalid gap box"));
+            }
+            Ok(bb)
+        };
+        Ok(self.world_cutoff.is_finite()
+            && !placed(a, &self.frames[0])?
+                .inflated_outward(self.world_cutoff)
+                .meets(&placed(b, &self.frames[1])?.inflated_outward(self.rounding)))
+    }
+
+    /// Read the local gap at the world cutoff and restore its world witness points.
+    /// A gap straddling the cutoff within the rounding allowance is reported at the cutoff.
+    ///
+    /// # Errors
+    /// Returns the bracket when the gap remains undecided at the requested precision.
+    pub fn answer(&self, gap: Contact) -> std::result::Result<Option<PlacedGap>, [f64; 2]> {
+        if gap.verdict == Verdict::No {
+            return Ok(None);
+        }
+        let bound = self.world_bounds(gap.lower, gap.upper);
+        if bound.lo > self.world_cutoff {
+            return Ok(None);
+        }
+        let Some(at) = gap
+            .witness
+            .filter(|_| gap.verdict == Verdict::Yes && self.precise(bound))
+        else {
+            return Err([bound.lo, bound.hi]);
+        };
+        let distance = if bound.lo <= 0.0 && bound.hi <= self.precision {
+            0.0
+        } else {
+            bound.hi.min(self.world_cutoff)
+        };
+        let witness = at.map(|point| translated_point(point.to_array(), self.origin));
+        if witness
+            .iter()
+            .flatten()
+            .any(|coordinate| !coordinate.is_finite())
+        {
+            return Err([bound.lo, bound.hi]);
+        }
+        // TwoSum recovers the rounding of each translated coordinate. Include
+        // the two displacements so the world witnesses meet the same precision
+        // as the distance.
+        let coordinate_error = |local: f64, origin: f64, world: f64| {
+            let recovered = world - local;
+            ((local - (world - recovered)) + (origin - recovered)).abs()
+        };
+        let displacement = |p: Point3, world: [f64; 3]| {
+            let [px, py, pz] = p.to_array();
+            let [ox, oy, oz] = self.origin;
+            let [wx, wy, wz] = world;
+            cad_geom::interval::norm3_upper([
+                coordinate_error(px, ox, wx),
+                coordinate_error(py, oy, wy),
+                coordinate_error(pz, oz, wz),
+            ])
+        };
+        let [a, b] = [
+            displacement(at[0], witness[0]),
+            displacement(at[1], witness[1]),
+        ];
+        let error =
+            round_up((distance - bound.lo.max(0.0)).max(bound.hi - distance) + round_up(a + b));
+        if error <= self.precision {
+            Ok(Some(PlacedGap {
+                distance,
+                error,
+                witness,
+            }))
+        } else {
+            Err([bound.lo, bound.hi])
+        }
+    }
+}
+
 /// A face's pieces and what decides whether a piece is on it.
 struct FacePieces {
     face: FaceId,
@@ -104,9 +307,9 @@ struct FacePieces {
     pieces: Vec<Piece>,
     /// The decomposition reused for the many interior-point bounds in a depth query.
     depth_patches: Option<BezierPatches>,
-    /// The boxes of its own UV trim curves `[u0, u1, v0, v1]`; `None` when a trim curve or
-    /// its box is missing (then no piece is dropped).
-    trims: Option<Vec<[f64; 4]>>,
+    /// The parts of its own UV trim curves; `None` when a trim curve or its box is missing
+    /// (then no piece is dropped).
+    trims: Option<Vec<TrimPart>>,
     planar_box: Option<([f64; 3], [f64; 3])>,
 }
 
@@ -159,18 +362,68 @@ fn body_box(k: &Kernel, b: &Brep) -> Result<(Point3, Point3)> {
 
 /// The common point two bodies' pieces are made about: the centre of their boxes.
 fn common_origin(k: &Kernel, a: &Brep, b: &Brep) -> Result<Point3> {
-    let ((al, ah), (bl, bh)) = (body_box(k, a)?, body_box(k, b)?);
+    Ok(box_pair_origin(body_box(k, a)?, body_box(k, b)?))
+}
+
+fn box_pair_origin((al, ah): (Point3, Point3), (bl, bh): (Point3, Point3)) -> Point3 {
     let mid = |x: f64, y: f64, z: f64, w: f64| 0.5 * (x.min(z) + y.max(w));
-    Ok(Point3::new(
+    Point3::new(
         mid(al.x, ah.x, bl.x, bh.x),
         mid(al.y, ah.y, bl.y, bh.y),
         mid(al.z, ah.z, bl.z, bh.z),
-    ))
+    )
 }
 
 /// The parts each Bézier segment of a trim curve is cut into for its boxes: a rectangle
 /// that no part's box meets is proved clear of the curve.
 const TRIM_PARTS: usize = 16;
+
+/// A part of a UV trim curve: the box `[u0, u1, v0, v1]` it lies in, the points whose hull,
+/// each coordinate widened by `widen`, holds it too.
+#[derive(Debug, Clone)]
+struct TrimPart {
+    bounds: [f64; 4],
+    pts: Vec<[f64; 2]>,
+    widen: f64,
+}
+
+impl TrimPart {
+    /// Whether the part may meet the rectangle `[u0, u1, v0, v1]`: its box meets it, and no
+    /// line through two consecutive points of its hull (the last back to the first)
+    /// separates the hull from it. The box of an arc's part stands off the arc by about the
+    /// part's length where the arc runs diagonally; its hull only by the part's sagitta.
+    fn may_meet(&self, [u0, u1, v0, v1]: [f64; 4]) -> bool {
+        let [a0, a1, b0, b1] = self.bounds;
+        if a1 < u0 || a0 > u1 || b1 < v0 || b0 > v1 {
+            return false;
+        }
+        let corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        // each control point with the next, the last with the first
+        let next = self.pts.iter().skip(1).chain(self.pts.first());
+        for (p, q) in self.pts.iter().zip(next) {
+            let d = [-(q[1] - p[1]), q[0] - p[0]];
+            if !(d[0].is_finite() && d[1].is_finite()) || (d[0] == 0.0 && d[1] == 0.0) {
+                continue;
+            }
+            let along = |x: &[f64; 2]| d[0] * x[0] + d[1] * x[1];
+            let size = |x: &[f64; 2]| d[0].abs() * x[0].abs() + d[1].abs() * x[1].abs();
+            let range = |xs: &[[f64; 2]]| {
+                xs.iter().fold(
+                    (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64),
+                    |(l, h, s), x| (l.min(along(x)), h.max(along(x)), s.max(size(x))),
+                )
+            };
+            let (hl, hh, hs) = range(&self.pts);
+            let (rl, rh, rs) = range(&corners);
+            // the hull's widening along d, and the products' rounding
+            let slack = self.widen * (d[0].abs() + d[1].abs()) + gamma(3) * (hs + rs);
+            if rl > hh + slack || rh < hl - slack {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// The NURBS form of a UV trim curve, where it has one.
 fn trim_nurb(c: &Curve) -> Option<&crate::nurbs::crv_basic::Curve> {
@@ -226,24 +479,22 @@ fn nurb_segments(
 /// needs one box. Other Bézier segments are cut in [`TRIM_PARTS`] by de Casteljau on
 /// their homogeneous points. Each part's box holds its Euclidean control points and
 /// includes subdivision rounding. A form without positive weights has no bound here.
-fn nurb_boxes(
+fn nurb_parts(
     c: &crate::nurbs::crv_basic::Curve,
-    for_depth: bool,
     poll: impl Fn() -> Result<()>,
-) -> Result<Option<Vec<[f64; 4]>>> {
+) -> Result<Option<Vec<TrimPart>>> {
     let Some(segments) = nurb_segments(c, &poll)? else {
         return Ok(None);
     };
-    segment_boxes(segments, for_depth, &poll).map(Some)
+    segment_parts(segments, &poll).map(Some)
 }
 
-/// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_boxes`]),
-/// polling once per box.
-fn segment_boxes(
+/// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]),
+/// with the parts they box, polling once per box.
+fn segment_parts(
     segments: Vec<Vec<[f64; 3]>>,
-    for_depth: bool,
     poll: impl Fn() -> Result<()>,
-) -> Result<Vec<[f64; 4]>> {
+) -> Result<Vec<TrimPart>> {
     let mut out = Vec::new();
     for pts in segments {
         let size = pts.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
@@ -272,7 +523,7 @@ fn segment_boxes(
         };
         let degree = pts.len().saturating_sub(1);
         let parts = match pts.as_slice() {
-            [[ax, ay, aw], [bx, by, bw]] if for_depth && aw == bw && (ax == bx || ay == by) => 1,
+            [[ax, ay, aw], [bx, by, bw]] if aw == bw && (ax == bx || ay == by) => 1,
             _ => TRIM_PARTS,
         };
         // At most `parts` levels of convex combinations: their rounding, of the size.
@@ -287,9 +538,10 @@ fn segment_boxes(
                 cut(&rest, t)
             };
             rest = next;
+            let pts: Vec<[f64; 2]> = part.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
             let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-            for q in &part {
-                for (k, v) in [q[0] / q[2], q[1] / q[2]].into_iter().enumerate() {
+            for q in &pts {
+                for (k, &v) in q.iter().enumerate() {
                     if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
                         *l = l.min(v);
                         *h = h.max(v);
@@ -299,26 +551,33 @@ fn segment_boxes(
             // a quotient of coefficients within err: within err (1 + |x|) / (w - err)
             let widen = err * (1.0 + size / wmin) / (wmin - err).max(f64::MIN_POSITIVE)
                 + gamma(2) * size / wmin;
-            out.push([lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen]);
+            out.push(TrimPart {
+                bounds: [lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen],
+                pts,
+                widen,
+            });
         }
     }
     Ok(out)
 }
 
 /// The boxes of face `f`'s own UV trim curves (each its NURBS form's parts,
-/// [`nurb_boxes`], or the curve's whole box where it has none); `None` where a trim curve or
+/// [`nurb_parts`], or the curve's whole box where it has none); `None` where a trim curve or
 /// its box is missing.
 pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[f64; 4]>>> {
-    trim_boxes_impl(k, b, f, false, || Ok(()))
+    Ok(trim_parts(k, b, f, false, || Ok(()))?
+        .map(|parts| parts.into_iter().map(|p| p.bounds).collect()))
 }
 
-fn trim_boxes_impl(
+/// The parts of face `f`'s own UV trim curves, as [`trim_boxes`] boxes them; for a depth
+/// query (`for_depth`) with certified boxes, polling as it goes.
+fn trim_parts(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
     for_depth: bool,
     poll: impl Fn() -> Result<()>,
-) -> Result<Option<Vec<[f64; 4]>>> {
+) -> Result<Option<Vec<TrimPart>>> {
     let Some(fu) = b.face(f)?.faceuse else {
         return Ok(None);
     };
@@ -332,8 +591,8 @@ fn trim_boxes_impl(
                 return Ok(None);
             };
             if let Some(n) = trim_nurb(c) {
-                if let Some(boxes) = nurb_boxes(n, for_depth, &poll)? {
-                    out.extend(boxes);
+                if let Some(parts) = nurb_parts(n, &poll)? {
+                    out.extend(parts);
                     continue;
                 }
             }
@@ -358,7 +617,13 @@ fn trim_boxes_impl(
             let (l, h) = (e.min(), e.max());
             // the box's own rounding, a few ulps of its size
             let r = 16.0 * f64::EPSILON * (l.x.abs() + h.x.abs() + l.y.abs() + h.y.abs());
-            out.push([l.x - r, h.x + r, l.y - r, h.y + r]);
+            let bounds = [l.x - r, h.x + r, l.y - r, h.y + r];
+            let [u0, u1, v0, v1] = bounds;
+            out.push(TrimPart {
+                bounds,
+                pts: vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                widen: 0.0,
+            });
         }
     }
     Ok(Some(out))
@@ -372,6 +637,7 @@ fn planar_trim_box(
     f: FaceId,
     surface: &Surface,
     origin: Point3,
+    poll: impl Fn() -> Result<()>,
 ) -> Result<Option<([f64; 3], [f64; 3])>> {
     let SurfaceKind::Plane(plane) = surface.kind() else {
         return Ok(None);
@@ -386,6 +652,7 @@ fn planar_trim_box(
     let mut any = false;
     for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
         for eu in loopuse::edgeuses(b, lu, None, None)? {
+            poll()?;
             let Some(c) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Ok(None);
             };
@@ -394,7 +661,10 @@ fn planar_trim_box(
             // enclose the curve; divide each coordinate outward before mapping.
             let points = if let Some(net) = c.b_spline_base().and_then(|base| base.gw_nurb()) {
                 let mut points = Vec::new();
-                for q in net.cpts() {
+                for (i, q) in net.cpts().iter().enumerate() {
+                    if i % 64 == 0 {
+                        poll()?;
+                    }
                     let w = if q.w == crate::nurbs::math::NOW {
                         1.0
                     } else {
@@ -428,7 +698,10 @@ fn planar_trim_box(
             if points.is_empty() {
                 return Ok(None);
             }
-            for (u, v) in points {
+            for (i, (u, v)) in points.into_iter().enumerate() {
+                if i % 64 == 0 {
+                    poll()?;
+                }
                 let u = u.mul_ulp(Ivl::from(scale.x));
                 let v = v.mul_ulp(Ivl::from(scale.y));
                 for (((((l, h), o), p), x), y) in lo
@@ -464,17 +737,23 @@ impl Prepared {
     /// `InvalidInput` for a body without faces or a face without a surface; those of the
     /// pieces ([`crate::query::distance_bound`]) and the trim curves' boxes.
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, false)
+        Self::prepare(k, b, origin, false, None)
     }
 
     fn for_depth(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, true)
+        Self::prepare(k, b, origin, true, Some("query::contact::penetration"))
     }
 
-    fn prepare(k: &Kernel, b: &Brep, origin: Point3, keep_patches: bool) -> Result<Self> {
+    fn prepare(
+        k: &Kernel,
+        b: &Brep,
+        origin: Point3,
+        keep_patches: bool,
+        poll_op: Option<&'static str>,
+    ) -> Result<Self> {
         let poll = || {
-            if keep_patches {
-                k.check_cancelled("query::contact::penetration")?;
+            if let Some(op) = poll_op {
+                k.check_cancelled(op)?;
             }
             Ok(())
         };
@@ -490,11 +769,11 @@ impl Prepared {
             let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_boxes_impl(k, b, f, keep_patches, poll)?;
+            let trims = trim_parts(k, b, f, keep_patches, poll)?;
             let planar_box = if keep_patches {
                 None
             } else {
-                planar_trim_box(b, f, &surface, origin)?
+                planar_trim_box(b, f, &surface, origin, poll)?
             };
             faces.push(FacePieces {
                 planar_box,
@@ -540,19 +819,48 @@ fn pair_lower(
             (Some(a), Some(b)) => boxes_apart(a, b),
             _ => 0.0,
         });
-    let Some(u) = axis else {
-        return Ok(by_box);
+    // Along each piece's normal too: where two curved faces run beside each other (a pin in
+    // its bore), the hulls' extents along it close in on the gap quadratically as the pieces
+    // shrink, where the boxes, tilted against the surfaces, close in only linearly. Any
+    // direction bounds the distance, so the normals need not be exact.
+    let by_normals = gap_along(a, b, chord_normal(a))?.max(gap_along(a, b, chord_normal(b))?);
+    let by_axis = match axis {
+        Some(u) => gap_along(a, b, u)?,
+        None => 0.0,
     };
+    Ok(by_box.max(by_normals).max(by_axis))
+}
+
+/// A direction near a piece's normal at its centre: the cross product of its chords across
+/// the middle each way; zero or not finite where the piece degenerates.
+fn chord_normal(p: &Piece) -> [f64; 3] {
+    let [x, y, z, w] = &p.h;
+    let at = |u: f64, v: f64| {
+        let wc = w.eval(u, v);
+        [x.eval(u, v) / wc, y.eval(u, v) / wc, z.eval(u, v) / wc]
+    };
+    let (u0, u1, v0, v1) = (at(0.0, 0.5), at(1.0, 0.5), at(0.5, 0.0), at(0.5, 1.0));
+    let du = [u1[0] - u0[0], u1[1] - u0[1], u1[2] - u0[2]];
+    let dv = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    [
+        du[1] * dv[2] - du[2] * dv[1],
+        du[2] * dv[0] - du[0] * dv[2],
+        du[0] * dv[1] - du[1] * dv[0],
+    ]
+}
+
+/// The gap between two pieces' hulls along the direction `u` (any length), rounded down:
+/// a lower bound of their distance; 0 for a direction not finite and nonzero.
+fn gap_along(a: &Piece, b: &Piece, u: [f64; 3]) -> Result<f64> {
     let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
     if !(len > 0.0 && len.is_finite()) {
-        return Ok(by_box);
+        return Ok(0.0);
     }
     let ((a0, a1), (b0, b1)) = (a.extent_along(u)?, b.extent_along(u)?);
     let gap = (b0 - a1).max(a0 - b1).max(0.0);
     // (the difference rounded down by gamma_1 of its terms, then over the length)
     let gap = (gap - gamma(1) * (a0.abs() + a1.abs() + b0.abs() + b1.abs())).max(0.0);
-    let by_axis = gap / len * (1.0 - gamma(2));
-    Ok(by_box.max(by_axis))
+    Ok(gap / len * (1.0 - gamma(2)))
 }
 
 /// The distance of two boxes, each its low and high corner, rounded down: the length of their
@@ -588,9 +896,7 @@ fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result
     let [u0, u1, v0, v1] = p.uv;
     let crosses = match &fp.trims {
         None => true,
-        Some(boxes) => boxes
-            .iter()
-            .any(|t| !(t[1] < u0 || t[0] > u1 || t[3] < v0 || t[2] > v1)),
+        Some(parts) => parts.iter().any(|t| t.may_meet([u0, u1, v0, v1])),
     };
     let centre = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
     let class = match face_classify_uv(k, b, fp.face, centre) {
@@ -606,26 +912,75 @@ fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result
     })
 }
 
-/// A point of body `b` for face `fp` at `uv`: the surface's point when the face classifies
-/// `uv` decisively inside it; when it classifies it on the face's boundary (within its
-/// tolerance, either side), the nearest point of the face's edges to the surface's point,
-/// which is on the body whichever side `uv` was; `None` outside or not decided.
+/// A point of body `b` for face `fp` at `uv`: evaluate the surface at a decisively
+/// interior point or project a boundary classification onto the permitted trim or edge.
 fn on_face(
     k: &Kernel,
     b: &mut Brep,
     fp: &FacePieces,
     uv: Point2,
-    allow_edges: bool,
+    projection: Projection,
 ) -> Result<Option<Point3>> {
     match face_classify_uv(k, b, fp.face, uv) {
         Ok(PointClassType::Face) => Ok(Some(fp.surface.evaluate_point(k, uv)?)),
-        Ok(PointClassType::Edge | PointClassType::Vertex) if allow_edges => {
+        Ok(PointClassType::Edge | PointClassType::Vertex)
+            if matches!(projection, Projection::ToTrim | Projection::ToPlanarTrim) =>
+        {
+            nearest_trim_point(k, b, fp, uv)
+        }
+        Ok(PointClassType::Edge | PointClassType::Vertex)
+            if matches!(projection, Projection::AtTrim) =>
+        {
             let x = fp.surface.evaluate_point(k, uv)?;
             nearest_edge_point(k, b, fp.face, x)
         }
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
     }
+}
+
+/// Lift a point of the face's own trimming curve. The parameter-space foot
+/// chooses the seed. Evaluating the face at that foot gives the boundary witness.
+fn nearest_trim_point(
+    k: &Kernel,
+    b: &mut Brep,
+    fp: &FacePieces,
+    uv: Point2,
+) -> Result<Option<Point3>> {
+    if matches!(fp.surface.kind(), SurfaceKind::Plane(_)) {
+        k.check_cancelled(SOLID_GAP)?;
+        match prepare_planar_trims(k, b, fp.face) {
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => return Ok(None),
+            Ok(()) => {}
+        }
+    }
+    let Some(fu) = b.face(fp.face)?.faceuse else {
+        return Ok(None);
+    };
+    let seed = fp.surface.evaluate_point(k, uv)?;
+    let mut best = None;
+    let mut nearest = f64::INFINITY;
+    for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        for eu in loopuse::edgeuses(b, lu, None, None)? {
+            k.check_cancelled(SOLID_GAP)?;
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                continue;
+            };
+            let foot = match curve_closest_point(k, trim, Point3::new(uv.x, uv.y, 0.0)) {
+                Ok(foot) => foot.closest.point,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            let point = fp.surface.evaluate_point(k, Point2::new(foot.x, foot.y))?;
+            let distance = distance_up(seed, point);
+            if distance < nearest {
+                nearest = distance;
+                best = Some(point);
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// The nearest point to `x` of face `f`'s edges (each solved on its edge, so on the body);
@@ -637,11 +992,14 @@ fn nearest_edge_point(k: &Kernel, b: &Brep, f: FaceId, x: Point3) -> Result<Opti
     let mut best: Option<(f64, Point3)> = None;
     for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
         for eu in loopuse::edgeuses(b, lu, None, None)? {
+            k.check_cancelled(OP)?;
             let Some(e) = b.edgeuse(eu)?.edge else {
                 continue;
             };
-            let Ok(c) = edge_closest_point(k, b, e, x) else {
-                continue;
+            let c = match edge_closest_point(k, b, e, x) {
+                Ok(c) => c,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
             };
             let d = c.closest.point.distance(x);
             if best.is_none_or(|(m, _)| d < m) {
@@ -658,14 +1016,22 @@ fn distance_up(p: Point3, q: Point3) -> f64 {
     p.distance(q) * (1.0 + gamma(5)) + gamma(5) * size
 }
 
-/// The closest point of `fp`'s surface to `x`, kept when its face classifies it decisively
-/// inside; `None` for a solve that fails or a point off the face.
+#[derive(Clone, Copy)]
+enum Projection {
+    Interior,
+    AtTrim,
+    ToPlanarTrim,
+    ToTrim,
+}
+
+/// Project `x` onto `fp`'s surface and check the face. With trim projection
+/// enabled, an off-face parameter seeds a witness on a trimming curve.
 fn closest_on(
     k: &Kernel,
     b: &mut Brep,
     fp: &FacePieces,
     x: Point3,
-    allow_edges: bool,
+    projection: Projection,
 ) -> Result<Option<(Point3, Point2)>> {
     let c = match surface_closest_point(k, &fp.surface, x) {
         Ok(c) => c,
@@ -675,7 +1041,18 @@ fn closest_on(
     let Some(&uv) = c.uvs.first() else {
         return Ok(None);
     };
-    Ok(on_face(k, b, fp, uv, allow_edges)?.map(|p| (p, uv)))
+    let on = on_face(k, b, fp, uv, projection)?;
+    let p = if on.is_none()
+        && (matches!(projection, Projection::ToTrim)
+            || matches!(projection, Projection::ToPlanarTrim)
+                && matches!(fp.surface.kind(), SurfaceKind::Plane(_)))
+    {
+        k.check_cancelled(OP)?;
+        nearest_trim_point(k, b, fp, uv)?
+    } else {
+        on
+    };
+    Ok(p.map(|p| (p, uv)))
 }
 
 /// The bracket between `a` and `b` (as [`Prepared`]), refined until `stop` says done or the
@@ -688,6 +1065,8 @@ fn bracket(
     pb: &Prepared,
     seed: f64,
     limit: usize,
+    projection: Projection,
+    initial: Option<Contact>,
     stop: &dyn Fn(f64, f64) -> bool,
 ) -> Result<(f64, f64, Option<[Point3; 2]>, bool)> {
     let mut heap = BinaryHeap::new();
@@ -714,9 +1093,12 @@ fn bracket(
             }
         }
     }
-    let (mut upper, mut witness) = (f64::INFINITY, None);
+    let (mut upper, mut witness) =
+        initial.map_or((f64::INFINITY, None), |gap| (gap.upper, gap.witness));
+    let solid_gap = matches!(projection, Projection::ToPlanarTrim);
     // witnesses first from every face pair whose bound is within `seed`, nearest first (the
     // pairs tie closely where two bodies lie along each other; each is visited once here)
+    let first_lower = heap.peek().map_or(0.0, |p| p.lower);
     let mut first: Vec<&Pair> = heap.iter().filter(|p| p.lower <= seed).collect();
     first.sort_by(|x, y| x.lower.total_cmp(&y.lower));
     for pair in first {
@@ -736,7 +1118,11 @@ fn bracket(
                 (&mut *b, fb, &pair.b.1),
                 &mut upper,
                 &mut witness,
+                projection,
             )?;
+        }
+        if solid_gap && stop(first_lower.min(upper), upper) {
+            return Ok((first_lower.min(upper), upper, witness, true));
         }
         if stop(0.0, upper) {
             break;
@@ -791,7 +1177,11 @@ fn bracket(
                 (&mut *b, fb, y),
                 &mut upper,
                 &mut witness,
+                projection,
             )?;
+            if solid_gap && stop(pair.lower.min(upper), upper) {
+                return Ok((pair.lower.min(upper), upper, witness, true));
+            }
         }
         // split the larger piece
         let size = |p: &Piece| -> Result<f64> {
@@ -834,19 +1224,24 @@ fn witness_from(
     (b, fb, y): (&mut Brep, &FacePieces, &Piece),
     upper: &mut f64,
     witness: &mut Option<[Point3; 2]>,
+    projection: Projection,
 ) -> Result<()> {
     let (_, ua) = x.centre();
     let (_, ub) = y.centre();
-    let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]), true)?;
-    let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), true)?;
+    let seed_projection = match projection {
+        Projection::Interior => Projection::AtTrim,
+        other => other,
+    };
+    let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]), seed_projection)?;
+    let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), seed_projection)?;
     for _ in 0..PROJECTIONS {
         if let Some(p) = pa_pt {
-            if let Some((q, _)) = closest_on(k, b, fb, p, true)? {
+            if let Some((q, _)) = closest_on(k, b, fb, p, projection)? {
                 pb_pt = Some(q);
             }
         }
         if let Some(q) = pb_pt {
-            if let Some((p, _)) = closest_on(k, a, fa, q, true)? {
+            if let Some((p, _)) = closest_on(k, a, fa, q, projection)? {
                 pa_pt = Some(p);
             }
         }
@@ -879,42 +1274,49 @@ fn face_shell_key(b: &Brep, f: FaceId) -> Result<Option<(Option<u32>, Option<u32
     Ok(Some(if s0 <= s1 { (s0, s1) } else { (s1, s0) }))
 }
 
-/// Classifies every boundary shell of `inner` against `outer`: `Some(true)` if any shell has
-/// a point inside `outer`'s material, `Some(false)` only when every distinct shell of `inner`
+enum Containment {
+    Inside(Point3),
+    Outside,
+    Undecided,
+}
+
+/// Classifies every boundary shell of `inner` against `outer`: a witness if any shell has
+/// a point inside `outer`'s material, or outside only when every distinct shell of `inner`
 /// (every lump boundary and every cavity wall) has a point proved more than twice the
 /// classification's tolerance from `outer`'s boundary
 /// ([`crate::query::distance_bound::face_distance_lower_bound`] over `outer`'s faces) and
-/// classified outside `outer`, or `None` when any shell cannot be sampled or decided.
+/// classified outside `outer`. An unclassified shell leaves containment undecided.
 fn point_in(
     k: &Kernel,
     inner: &mut Brep,
     p_inner: &Prepared,
     outer: &Brep,
-) -> Result<Option<bool>> {
+    projection: Projection,
+) -> Result<Containment> {
     use crate::query::distance_bound::face_distance_lower_bound;
     let tol = brep_zone_tol_3d(k, outer, SmallTopoType::NormalSize);
     let clear = 2.0 * tol;
     let mut shells: BTreeMap<(Option<u32>, Option<u32>), Vec<usize>> = BTreeMap::new();
     for (idx, fp) in p_inner.faces.iter().enumerate() {
         let Some(key) = face_shell_key(inner, fp.face)? else {
-            return Ok(None);
+            return Ok(Containment::Undecided);
         };
         shells.entry(key).or_default().push(idx);
     }
     if shells.is_empty() {
-        return Ok(None);
+        return Ok(Containment::Undecided);
     }
     let mut classifier = BrepClassifier::of_brep(outer);
     for face_indices in shells.into_values() {
         let mut shell_outside = false;
         'shell: for idx in face_indices {
             let Some(fp) = p_inner.faces.get(idx) else {
-                return Ok(None);
+                return Ok(Containment::Undecided);
             };
             for piece in &fp.pieces {
                 k.check_cancelled(OP)?;
                 let (_, uv) = piece.centre();
-                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), true)? else {
+                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), projection)? else {
                     continue;
                 };
                 let mut far = true;
@@ -933,15 +1335,16 @@ fn point_in(
                         shell_outside = true;
                         break 'shell;
                     }
-                    other => return Ok(other),
+                    Some(true) => return Ok(Containment::Inside(p)),
+                    None => return Ok(Containment::Undecided),
                 }
             }
         }
         if !shell_outside {
-            return Ok(None);
+            return Ok(Containment::Undecided);
         }
     }
-    Ok(Some(false))
+    Ok(Containment::Outside)
 }
 
 /// Whether a point of this classification is in the material of `b`; `None` on its boundary and
@@ -986,23 +1389,55 @@ pub fn meets_prepared(
     }
     let pb = Prepared::new(k, b, pa.origin)?;
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
-    let (mut lower, upper, witness, done) =
-        bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?;
+    // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
+    // the first pairs leave the answer open, and walk the rest only where it proves nothing.
+    let first = bracket(
+        k,
+        a,
+        pa,
+        b,
+        &pb,
+        tol,
+        FIRST_CONTACT_PAIRS,
+        Projection::AtTrim,
+        None,
+        &stop,
+    )?;
+    let (lower, upper, witness, done) = if first.3 {
+        first
+    } else if let Some(gap) = usable_radial_gap(radial_clearance(k, a, pa, b, &pb, tol), first.1)? {
+        return Ok(Contact {
+            verdict: Verdict::No,
+            lower: first.0.max(gap),
+            upper: first.1,
+            witness: first.2,
+        });
+    } else {
+        bracket(
+            k,
+            a,
+            pa,
+            b,
+            &pb,
+            tol,
+            MAX_CONTACT_PAIRS,
+            Projection::AtTrim,
+            None,
+            &stop,
+        )?
+    };
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
-        let clearance = radial_clearance(k, a, pa, b, &pb, tol);
-        if let Some(gap) = usable_radial_gap(clearance, upper)? {
-            lower = lower.max(gap);
-            Verdict::No
-        } else {
-            Verdict::Undecided
-        }
+        Verdict::Undecided
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
-        match (point_in(k, b, &pb, a)?, point_in(k, a, pa, b)?) {
-            (Some(true), _) | (_, Some(true)) => Verdict::Yes,
-            (Some(false), Some(false)) => Verdict::No,
+        match (
+            point_in(k, b, &pb, a, Projection::AtTrim)?,
+            point_in(k, a, pa, b, Projection::AtTrim)?,
+        ) {
+            (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
+            (Containment::Outside, Containment::Outside) => Verdict::No,
             _ => Verdict::Undecided,
         }
     };
@@ -1045,9 +1480,21 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
     let origin = common_origin(k, a, b)?;
     let pa = Prepared::new(k, a, origin)?;
     let pb = Prepared::new(k, b, origin)?;
-    let stop = |lower: f64, upper: f64| upper - lower <= width * upper.max(1.0);
-    let (lower, upper, witness, done) =
-        bracket(k, a, &pa, b, &pb, f64::INFINITY, MAX_PAIRS, &stop)?;
+    // An infinite upper end is no witness and must never satisfy the width test.
+    let stop =
+        |lower: f64, upper: f64| upper.is_finite() && upper - lower <= width * upper.max(1.0);
+    let (lower, upper, witness, done) = bracket(
+        k,
+        a,
+        &pa,
+        b,
+        &pb,
+        f64::INFINITY,
+        MAX_PAIRS,
+        Projection::AtTrim,
+        None,
+        &stop,
+    )?;
     Ok(Contact {
         verdict: if done {
             Verdict::Yes
@@ -1058,6 +1505,568 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
         upper,
         witness,
     })
+}
+
+/// Bracket the minimum distance between the solids, including their interiors. A solid
+/// inside the other has zero gap, with the same material point returned for both.
+/// A decided gap has absolute width at most the placement's precision in model units.
+/// `No` proves that the solids are farther apart than the cutoff. Within the rounding allowance at the
+/// inclusive cutoff, `Yes` can enclose a gap on either side of it.
+///
+/// # Errors
+/// Failures preparing, classifying or measuring the faces.
+pub fn solid_gap(
+    k: &Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    placement: &GapPlacement,
+) -> Result<Contact> {
+    // The box used to cull rays during containment must come from the solid too.
+    let locks = (a.locked_bounding_box(), b.locked_bounding_box());
+    a.set_locked_bounding_box(None);
+    b.set_locked_bounding_box(None);
+    let result = solid_gap_unlocked(k, a, b, placement);
+    a.set_locked_bounding_box(locks.0);
+    b.set_locked_bounding_box(locks.1);
+    result
+}
+
+fn solid_gap_unlocked(
+    k: &Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    placement: &GapPlacement,
+) -> Result<Contact> {
+    let (width, cutoff) = (placement.width, placement.cutoff);
+    let beyond = |lower| placement.world_lower(lower) > placement.world_cutoff;
+    k.check_cancelled(SOLID_GAP)?;
+    let _exact = NetScope::exact(k);
+    // The face boxes used to choose an origin can miss the interior of a
+    // ruled face. Only the enclosing ray boxes can rule out containment.
+    let enclosing = |body: &Brep| -> Result<_> {
+        let b = brep_ray_box(k, body)?;
+        Ok((b.min(), b.max()))
+    };
+    let (a_box, b_box) = (enclosing(a)?, enclosing(b)?);
+    let box_floor = boxes_apart(
+        (a_box.0.to_array(), a_box.1.to_array()),
+        (b_box.0.to_array(), b_box.1.to_array()),
+    );
+    if beyond(box_floor) {
+        return Ok(gap_apart(box_floor));
+    }
+    if !placement.can_measure() {
+        return Ok(Contact {
+            verdict: Verdict::Undecided,
+            lower: 0.0,
+            upper: f64::INFINITY,
+            witness: None,
+        });
+    }
+    let scale = [a_box.0, a_box.1, b_box.0, b_box.1]
+        .into_iter()
+        .flat_map(Point3::to_array)
+        .map(f64::abs)
+        .fold(1.0, f64::max);
+    // At the inclusive cutoff include the error allowance of distance_up. The
+    // coordinate sum and the distance each contribute at most six times scale,
+    // multiplied by gamma(5). Gamma(64) covers those terms and their rounding.
+    let limit = if cutoff.is_finite() {
+        round_up(cutoff + (gamma(64) * scale).min(width * 0.125))
+    } else {
+        cutoff
+    };
+    let origin = box_pair_origin(a_box, b_box);
+    let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
+    let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
+    let planar = planar_separation(k, a, &pa, b, &pb)?;
+    let floor = planar.map_or(box_floor, |(gap, _)| box_floor.max(gap));
+    if beyond(floor) {
+        return Ok(gap_apart(floor));
+    }
+    let along = planar.map(|(_, n)| n);
+    let corner = planar_corner_gap(k, a, &pa, b, &pb, floor, along, width)?;
+    let analytic = analytic_gap(k, a, &pa, b, &pb, scale, corner, cutoff, width)?;
+    let floor = analytic.lower;
+    if beyond(floor) {
+        return Ok(gap_apart(floor));
+    }
+    if analytic.upper <= limit && placement.precise(placement.world_bounds(floor, analytic.upper)) {
+        return Ok(Contact {
+            verdict: Verdict::Yes,
+            ..analytic
+        });
+    }
+    let stop = |lower: f64, upper: f64| {
+        let lower = lower.max(floor);
+        beyond(lower) || (upper <= limit && placement.precise(placement.world_bounds(lower, upper)))
+    };
+    let (lower, upper, witness, done) = bracket(
+        k,
+        a,
+        &pa,
+        b,
+        &pb,
+        limit,
+        MAX_PAIRS,
+        Projection::ToPlanarTrim,
+        Some(analytic),
+        &stop,
+    )?;
+    let lower = lower.max(floor);
+    if floor == 0.0 && lower > 0.0 {
+        // The solids may contain one another, but zero and the boundary
+        // witness already bound the gap tightly enough in this case.
+        if upper <= limit && placement.precise(placement.world_bounds(0.0, upper)) {
+            return Ok(Contact {
+                verdict: Verdict::Yes,
+                lower: 0.0,
+                upper,
+                witness,
+            });
+        }
+        let ab = point_in(k, a, &pa, b, Projection::ToTrim)?;
+        if let Containment::Inside(p) = ab {
+            return Ok(solid_overlap(p));
+        }
+        let ba = point_in(k, b, &pb, a, Projection::ToTrim)?;
+        if let Containment::Inside(p) = ba {
+            return Ok(solid_overlap(p));
+        }
+        if !matches!((ab, ba), (Containment::Outside, Containment::Outside)) {
+            return Ok(Contact {
+                verdict: Verdict::Undecided,
+                lower: 0.0,
+                upper,
+                witness,
+            });
+        }
+    }
+    let verdict = if !done {
+        Verdict::Undecided
+    } else if beyond(lower) {
+        Verdict::No
+    } else {
+        Verdict::Yes
+    };
+    Ok(Contact {
+        verdict,
+        lower,
+        upper,
+        witness,
+    })
+}
+
+fn gap_apart(lower: f64) -> Contact {
+    Contact {
+        verdict: Verdict::No,
+        lower,
+        upper: f64::INFINITY,
+        witness: None,
+    }
+}
+
+/// A circular cylinder covering a solid, with its projected end planes. The
+/// circle covers the actual trims as well as the curved faces.
+#[derive(Clone, Copy)]
+struct GapCylinder {
+    spec: CylSpec,
+    axis_span: Interval,
+    centre: Point3,
+}
+
+impl GapCylinder {
+    /// Axis foot at the common height of parallel cylinders or the closest
+    /// approach of their axes. This only seeds a trimmed projection.
+    fn seed(self, other: Self) -> Point3 {
+        let axis = self.spec.axis;
+        let alignment = axis.dot(other.spec.axis);
+        let denom = 1.0 - alignment * alignment;
+        let mid = self.axis_span.lo.midpoint(self.axis_span.hi);
+        let height = if denom > gamma(16) {
+            let d = other.centre - self.centre;
+            let travel = (d.dot(axis) - alignment * d.dot(other.spec.axis)) / denom;
+            (mid + travel).max(self.axis_span.lo).min(self.axis_span.hi)
+        } else {
+            let limit = other.axis_span.mul(Interval::point(alignment));
+            let lo = self.axis_span.lo.max(limit.lo);
+            let hi = self.axis_span.hi.min(limit.hi);
+            lo.midpoint(hi)
+                .max(self.axis_span.lo)
+                .min(self.axis_span.hi)
+        };
+        self.centre + axis * (height - mid)
+    }
+}
+
+fn gap_cylinder(
+    k: &Kernel,
+    b: &mut Brep,
+    prep: &Prepared,
+    choices: &[CylSpec],
+) -> Result<Option<GapCylinder>> {
+    for &spec in choices {
+        if !body_inside_cylinder(k, b, prep, &spec, None)? {
+            continue;
+        }
+        let Some((lo, hi)) = prepared_extent_along(Some(k), prep, spec.axis)? else {
+            continue;
+        };
+        let mid = lo.midpoint(hi);
+        let height = mid - (spec.origin - prep.origin).dot(spec.axis);
+        return Ok(Some(GapCylinder {
+            spec,
+            axis_span: Interval { lo, hi },
+            centre: spec.origin + spec.axis * height,
+        }));
+    }
+    Ok(None)
+}
+
+/// Project the enclosed solid on an arbitrary direction. A cylinder is the
+/// sum of its axis interval and the cross-sectional disc. For a ball, the
+/// corresponding interval is its centre's projection plus or minus its radius.
+fn gap_extent(
+    k: &Kernel,
+    b: &mut Brep,
+    prep: &Prepared,
+    cylinder: Option<GapCylinder>,
+    sphere: Option<(Point3, f64)>,
+    n: Vec3,
+    scale: f64,
+) -> Result<Option<Interval>> {
+    let (lo, hi, size) = if let Some((centre, r)) = sphere {
+        let delta = centre - prep.origin;
+        let d = delta.dot(n);
+        (d - r, d + r, scale.max(delta.length()).max(r))
+    } else if let Some(cyl) = cylinder {
+        let axis = cyl.spec.axis;
+        let d = cyl.spec.origin - prep.origin;
+        let axial = n.dot(axis);
+        let offset = d.dot(n) - d.dot(axis) * axial;
+        let radial = round_up(cyl.spec.radius + cyl.spec.eps) * n.cross(axis).length();
+        let p = Interval::point(axial)
+            .mul(cyl.axis_span)
+            .add(Interval::point(offset));
+        let size = scale
+            .max(d.length())
+            .max(cyl.spec.radius)
+            .max(cyl.axis_span.lo.abs())
+            .max(cyl.axis_span.hi.abs());
+        (p.lo - radial, p.hi + radial, size)
+    } else {
+        return Ok(depth_extent_along(k, b, prep, n)?.map(|(lo, hi)| Interval { lo, hi }));
+    };
+    // n and the cylinder's frame are normalised to rounding. Include the
+    // subtraction, dot/cross products, length and recombination at model scale.
+    let pad = gamma(64) * size;
+    let span = Interval {
+        lo: round_down(lo - pad),
+        hi: round_up(hi + pad),
+    };
+    Ok(span.is_finite().then_some(span))
+}
+
+/// Project a seed onto the actual faces and trims. The seed can come from an
+/// untrimmed support, but only a point returned from a trimmed face is a witness.
+fn gap_foot(
+    k: &Kernel,
+    b: &mut Brep,
+    prep: &Prepared,
+    seed: Point3,
+) -> Result<Option<(Point3, f64)>> {
+    let mut best = None;
+    let mut nearest = f64::INFINITY;
+    for fp in &prep.faces {
+        k.check_cancelled(SOLID_GAP)?;
+        if let Some((point, _)) = closest_on(k, b, fp, seed, Projection::ToTrim)? {
+            let distance = distance_up(seed, point) + fp.slack;
+            if distance < nearest {
+                nearest = distance;
+                best = Some((point, fp.slack));
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Project `seed` onto `other` and that point back onto `first`, and keep the pair in
+/// `answer` where it is nearer than the witness there. `from_a`: `first` is the query's `a`.
+fn gap_from_seed(
+    k: &Kernel,
+    (first, pf): (&mut Brep, &Prepared),
+    (other, po): (&mut Brep, &Prepared),
+    seed: Point3,
+    from_a: bool,
+    answer: &mut Contact,
+) -> Result<()> {
+    let Some((q, eq)) = gap_foot(k, other, po, seed)? else {
+        return Ok(());
+    };
+    let Some((p, ep)) = gap_foot(k, first, pf, q)? else {
+        return Ok(());
+    };
+    let upper = round_up(distance_up(p, q) + ep + eq);
+    if upper >= answer.lower && upper < answer.upper {
+        answer.upper = upper;
+        answer.witness = Some(if from_a { [p, q] } else { [q, p] });
+    }
+    Ok(())
+}
+
+/// Try the closed-form radial and projected support bounds before walking the
+/// piece heap. A projected gap applies to the whole solid (linear extrema are
+/// on its boundary), and a concentric outside/inside pair bounds a bore gap
+/// directly. A witness has to reach the bound for this to settle the query.
+fn analytic_gap(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+    scale: f64,
+    mut answer: Contact,
+    cutoff: f64,
+    width: f64,
+) -> Result<Contact> {
+    let spheres = (ball(k, a)?, ball(k, b)?);
+    let mut choices = candidate_separating_cylinders(k, a, b, scale)?;
+    if choices.is_empty() && spheres == (None, None) {
+        return Ok(answer);
+    }
+    choices.sort_by(|x, y| x.radius.total_cmp(&y.radius));
+    let cylinders = (
+        gap_cylinder(k, a, pa, &choices)?,
+        gap_cylinder(k, b, pb, &choices)?,
+    );
+    let projected_floor = |a: &mut Brep, b: &mut Brep, along: Vec3| -> Result<f64> {
+        let Ok(n) = along.unitize() else {
+            return Ok(0.0);
+        };
+        let (Some(a_range), Some(b_range)) = (
+            gap_extent(k, a, pa, cylinders.0, spheres.0, n, scale)?,
+            gap_extent(k, b, pb, cylinders.1, spheres.1, n, scale)?,
+        ) else {
+            return Ok(0.0);
+        };
+        let len = cad_geom::interval::norm3_upper(n.to_array());
+        let gap = b_range.sub(a_range).lo.max(a_range.sub(b_range).lo);
+        Ok(round_down(gap / len))
+    };
+    let centre =
+        |sphere: Option<(Point3, f64)>, cyl: Option<GapCylinder>, opposite: Option<GapCylinder>| {
+            sphere
+                .map(|(centre, _)| centre)
+                .or_else(|| cyl.map(|c| opposite.map_or(c.centre, |o| c.seed(o))))
+        };
+    let centres = (
+        centre(spheres.0, cylinders.0, cylinders.1),
+        centre(spheres.1, cylinders.1, cylinders.0),
+    );
+    if let (Some(p), Some(q)) = centres {
+        answer.lower = answer.lower.max(projected_floor(a, b, q - p)?);
+        if answer.lower > cutoff {
+            return Ok(answer);
+        }
+    }
+    if (cylinders.0.is_some() || cylinders.1.is_some())
+        && is_manifold_solid(a)?
+        && is_manifold_solid(b)?
+        && no_unsure_region(a).is_ok()
+        && no_unsure_region(b).is_ok()
+    {
+        for (cyl, outer_body, outer_prep) in
+            [(cylinders.0, &mut *b, pb), (cylinders.1, &mut *a, pa)]
+        {
+            let Some(GapCylinder { spec: inner, .. }) = cyl else {
+                continue;
+            };
+            for other in &choices {
+                let offset = inner.radial_dist(other.origin);
+                let tilt = inner.axis.cross(other.axis).length();
+                let radius = round_down(other.radius - offset - tilt * scale);
+                let outer = CylSpec { radius, ..inner };
+                let gap =
+                    round_down(round_down(radius - outer.eps) - round_up(inner.radius + inner.eps));
+                if gap > answer.lower && body_outside_cylinder(k, outer_body, outer_prep, &outer)? {
+                    answer.lower = gap;
+                    if gap > cutoff {
+                        return Ok(answer);
+                    }
+                }
+            }
+        }
+    }
+    for from_a in [true, false] {
+        let (first, pf, other, po, start, cyl) = if from_a {
+            (&mut *a, pa, &mut *b, pb, centres.0, cylinders.0)
+        } else {
+            (&mut *b, pb, &mut *a, pa, centres.1, cylinders.1)
+        };
+        let Some(start) = start else {
+            continue;
+        };
+        // An on-axis projection in a coaxial bore has no unique foot. Also
+        // try its radial point. For adjacent cylinders the axis point yields
+        // the radial direction between their centres directly.
+        let radial = cyl.map(|c| start + c.spec.u * c.spec.radius);
+        for point in std::iter::once(start).chain(radial) {
+            gap_from_seed(
+                k,
+                (&mut *first, pf),
+                (&mut *other, po),
+                point,
+                from_a,
+                &mut answer,
+            )?;
+            if round_up(answer.upper - answer.lower) <= width {
+                return Ok(answer);
+            }
+        }
+    }
+    if let Some([p, q]) = answer.witness {
+        let proved = projected_floor(a, b, q - p)?;
+        if proved <= answer.upper {
+            answer.lower = answer.lower.max(proved);
+        }
+    }
+    Ok(answer)
+}
+
+fn solid_overlap(p: Point3) -> Contact {
+    Contact {
+        verdict: Verdict::Yes,
+        lower: 0.0,
+        upper: 0.0,
+        witness: Some([p, p]),
+    }
+}
+
+/// How far apart two solids with plane faces only are along the face normal that parts them
+/// most, less than zero where they overlap along every one, and that normal, pointing from
+/// `a` to `b`. A positive separation between the bodies' projected trim bounds holds for their
+/// interiors too. In a face-to-corner approach this can give the distance without
+/// subdividing the wider boxes of the untrimmed face pieces.
+fn planar_separation(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+) -> Result<Option<(f64, Vec3)>> {
+    let mut normals: Vec<Vec3> = Vec::new();
+    for face in pa.faces.iter().chain(&pb.faces) {
+        k.check_cancelled(SOLID_GAP)?;
+        let SurfaceKind::Plane(plane) = face.surface.kind() else {
+            return Ok(None);
+        };
+        let Ok(n) = plane.position().z_axis().unitize() else {
+            continue;
+        };
+        if normals.len() < MAX_SEPARATING_NORMALS
+            && !normals.iter().any(|&axis| n == axis || n == -axis)
+        {
+            normals.push(n);
+        }
+    }
+    let mut best: Option<(f64, Vec3)> = None;
+    for n in normals {
+        if let Some((gap, along)) = separation_along(k, a, pa, b, pb, n)? {
+            if best.is_none_or(|(most, _)| gap > most) {
+                best = Some((gap, along));
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// How far apart the two solids' extents along `n` are, rounded down and less than zero where
+/// they overlap, and `n` turned to point from `a` to `b`.
+fn separation_along(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+    n: Vec3,
+) -> Result<Option<(f64, Vec3)>> {
+    let len = cad_geom::interval::norm3_upper(n.to_array());
+    if !(len > 0.0 && len.is_finite()) {
+        return Ok(None);
+    }
+    let (Some((a0, a1)), Some((b0, b1))) = (
+        depth_extent_along(k, a, pa, n)?,
+        depth_extent_along(k, b, pb, n)?,
+    ) else {
+        return Ok(None);
+    };
+    let ab = Interval::point(b0).sub(Interval::point(a1)).lo;
+    let ba = Interval::point(a0).sub(Interval::point(b1)).lo;
+    let gap = round_down(ab.max(ba) / len);
+    Ok(Some((gap, if ab >= ba { n } else { -n })))
+}
+
+/// The bracket of the gap between two solids with plane faces only from the corners that face
+/// each other along `along`, the direction [`planar_separation`] found. Where the solids are
+/// nearest at a corner, its projection onto the other solid is the other witness, and their
+/// extents along the line between the two prove it. Moving a point between two faces instead
+/// closes in on their nearest points by only the squared cosine of the faces' angle a round:
+/// two boxes at 18 degrees took thousands of polls where they nearly touch.
+fn planar_corner_gap(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+    lower: f64,
+    along: Option<Vec3>,
+    width: f64,
+) -> Result<Contact> {
+    let mut answer = Contact {
+        verdict: Verdict::Undecided,
+        lower,
+        upper: f64::INFINITY,
+        witness: None,
+    };
+    let Some(along) = along else {
+        return Ok(answer);
+    };
+    for from_a in [true, false] {
+        let (first, pf, other, po, reach) = if from_a {
+            (&mut *a, pa, &mut *b, pb, along)
+        } else {
+            (&mut *b, pb, &mut *a, pa, -along)
+        };
+        let Some(seed) = furthest_vertex(k, first, pf.origin, reach)? else {
+            continue;
+        };
+        gap_from_seed(k, (first, pf), (other, po), seed, from_a, &mut answer)?;
+        if round_up(answer.upper - answer.lower) <= width {
+            return Ok(answer);
+        }
+    }
+    if let Some([p, q]) = answer.witness {
+        if let Some((gap, _)) = separation_along(k, a, pa, b, pb, q - p)? {
+            if gap <= answer.upper {
+                answer.lower = answer.lower.max(gap);
+            }
+        }
+    }
+    Ok(answer)
+}
+
+/// The vertex of `b` furthest along `n`, measured about `origin`.
+fn furthest_vertex(k: &Kernel, b: &Brep, origin: Point3, n: Vec3) -> Result<Option<Point3>> {
+    let mut best: Option<(f64, Point3)> = None;
+    for &v in b.vertex_list() {
+        k.check_cancelled(SOLID_GAP)?;
+        let point = b.vertex(v)?.point;
+        let reach = (point - origin).dot(n);
+        if best.is_none_or(|(most, _)| reach > most) {
+            best = Some((reach, point));
+        }
+    }
+    Ok(best.map(|(_, point)| point))
 }
 
 /// Whether the depth bracket decides the answer at the caller's tolerance.
@@ -1567,7 +2576,7 @@ fn signed_depth_at(
             continue;
         }
         *tested += 1;
-        if let Some((near, _)) = closest_on(k, target, face, point, false)? {
+        if let Some((near, _)) = closest_on(k, target, face, point, Projection::Interior)? {
             upper = upper.min(depth_distance_up(point, near));
         }
     }
@@ -1883,6 +2892,40 @@ fn prepared_extent_along(
     }
 }
 
+/// Project the affine plane about the shared origin before adding its
+/// parameter terms. Interval subtraction encloses the origin shift even
+/// for small parts authored at large coordinates.
+fn plane_trim_projection(plane: &Plane, uv: &Extent2d, origin: Point3, n: Vec3) -> Interval {
+    let project = |p: Vec3, origin: Point3| {
+        p.to_array()
+            .into_iter()
+            .zip(origin.to_array())
+            .zip(n.to_array())
+            .fold(Interval::ZERO, |sum, ((p, o), n)| {
+                sum.add(
+                    Interval::point(p)
+                        .sub(Interval::point(o))
+                        .mul(Interval::point(n)),
+                )
+            })
+    };
+    let at = plane.position();
+    let scale = plane.uv_scale();
+    let u = Interval {
+        lo: uv.min().x,
+        hi: uv.max().x,
+    }
+    .mul(Interval::point(scale.x));
+    let v = Interval {
+        lo: uv.min().y,
+        hi: uv.max().y,
+    }
+    .mul(Interval::point(scale.y));
+    project(at.origin(), origin)
+        .add(project(at.x_axis(), Point3::ZERO).mul(u))
+        .add(project(at.y_axis(), Point3::ZERO).mul(v))
+}
+
 /// On a plane, a projection has its extrema on the trimming loops. Map the
 /// corners of their certified UV box through the affine plane instead of using
 /// the face's wider stored parameter box or the toleranced 3D edge records.
@@ -1912,20 +2955,12 @@ fn depth_extent_along(
         let Some(uv) = certified_uv_trim_domain(k, body, face.face)? else {
             return prepared_extent_along(Some(k), prep, n);
         };
-        for (u, v) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
-            let uv = uv.evaluate(u, v);
-            let [p, du, dv] = plane.first_partials(uv);
-            let d = (p - prep.origin).dot(n);
-            let scale = (plane.position().origin() - prep.origin).length()
-                + du.length() * uv.x.abs()
-                + dv.length() * uv.y.abs();
-            let pad = gamma(32) * scale;
-            if !d.is_finite() || !pad.is_finite() {
-                return prepared_extent_along(Some(k), prep, n);
-            }
-            lo = lo.min(round_down(d - pad));
-            hi = hi.max(round_up(d + pad));
+        let range = plane_trim_projection(plane, &uv, prep.origin, n);
+        if !range.is_finite() {
+            return prepared_extent_along(Some(k), prep, n);
         }
+        lo = lo.min(range.lo);
+        hi = hi.max(range.hi);
     }
     Ok((lo <= hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
 }
@@ -2750,8 +3785,9 @@ fn planar_trim_certifies(
 }
 
 /// Whether every face of `brep` is certified to lie outside the open cylinder
-/// `r < cyl.radius - cyl.eps`. Since `{r < R}` is connected and unbounded while `brep` is a
-/// bounded closed manifold solid, this certifies that the entire solid lies in `r >= R`.
+/// `r < cyl.radius - cyl.eps`. Since `{r < R}` is connected and unbounded while the material
+/// of `brep` is bounded by its faces, this certifies that the entire body lies in `r >= R`:
+/// a solid cannot hold the cylinder in its material, and an open surface is only its faces.
 fn body_outside_cylinder(
     k: &Kernel,
     brep: &mut Brep,
@@ -2878,10 +3914,24 @@ fn usable_radial_gap(clearance: Result<Option<f64>>, upper: f64) -> Result<Optio
     }
 }
 
+/// Whether the faces of `b` bound all its material: a manifold solid, or a body with no
+/// material (an open surface). A region the kernel is unsure of is an error.
+fn faces_bound_the_material(b: &Brep) -> Result<bool> {
+    let mut material = false;
+    for r in regions(b, None)? {
+        material |= region_material(b, r)?;
+    }
+    Ok(!material || is_manifold_solid(b)?)
+}
+
 /// A hole in a planar trim can keep the patch boxes overlapping. Try two cylinders
 /// about the *same* axis instead. Distance to the axis is 1-Lipschitz, so if every
-/// point of one solid has radius at most r and every point of the other at least R,
+/// point of one body has radius at most r and every point of the other at least R,
 /// their distance is at least R - r. A single separating cylinder would allow touch.
+///
+/// Neither body has to be closed: the two tests bound each face with its edges, and the
+/// space inside r and the space outside R each reach past both bodies without crossing
+/// the other's faces, so neither lies in the other's material.
 fn radial_clearance(
     k: &Kernel,
     a: &mut Brep,
@@ -2890,11 +3940,7 @@ fn radial_clearance(
     pb: &Prepared,
     tol: f64,
 ) -> Result<Option<f64>> {
-    if !is_manifold_solid(a)?
-        || !is_manifold_solid(b)?
-        || no_unsure_region(a).is_err()
-        || no_unsure_region(b).is_err()
-    {
+    if !faces_bound_the_material(a)? || !faces_bound_the_material(b)? {
         return Ok(None);
     }
     let Some(scale) = box_union_scale(body_box(k, a)?, body_box(k, b)?) else {
@@ -2954,6 +4000,104 @@ mod tests {
     use crate::primitive::api_primitives::{create_box, create_cone};
 
     #[test]
+    fn a_gap_ignores_locked_boxes_and_preserves_the_lock() {
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut b = create_box(&mut k, Point3::new(3.0, 3.0, 3.0), 4.0, 4.0, 4.0).unwrap();
+        let locked = crate::geom::extent3d::Extent3d::from_points(
+            Point3::new(100.0, 0.0, 0.0),
+            Point3::new(110.0, 10.0, 10.0),
+        );
+        a.set_locked_bounding_box(Some(locked));
+        let identity = cad_geom::affine::IDENTITY;
+        let placement = GapPlacement::new(&identity, &identity, 1e-6, 1e-5).unwrap();
+        let gap = solid_gap(&k, &mut a, &mut b, &placement).unwrap();
+        assert_eq!(gap.verdict, Verdict::Yes, "{gap:?}");
+        assert_eq!(placement.answer(gap).unwrap().unwrap().distance, 0.0);
+        assert_eq!(a.locked_bounding_box(), Some(locked));
+    }
+
+    #[test]
+    fn restoring_the_gap_bounds_includes_rounding_at_the_distance_scale() {
+        let identity = cad_geom::affine::IDENTITY;
+        let mut placement = GapPlacement::new(&identity, &identity, 2e-14, f64::INFINITY).unwrap();
+        // Even a small translation allowance rounds the two bound endpoints
+        // outwards at the gap's scale.
+        placement.rounding = 1e-15;
+        let bounds = placement.world_bounds(100.0, 100.0);
+        assert!(bounds.lo < 100.0 && bounds.hi > 100.0);
+        assert!(!placement.precise(bounds));
+    }
+
+    #[test]
+    fn distant_boxes_can_prove_separation_before_gap_precision_is_available() {
+        let a = cad_geom::affine::translation([1.0, 0.0, 0.0]).unwrap();
+        let b = cad_geom::affine::translation([1e10, 0.0, 0.0]).unwrap();
+        let placement = GapPlacement::new(&a, &b, 1e-7, 1e-6).unwrap();
+        let cube = Aabb3 {
+            min: [0.0; 3].into(),
+            max: [1.0; 3].into(),
+        };
+        assert!(!placement.can_measure());
+        assert!(placement.boxes_apart((cube, 0.0), (cube, 0.0)).unwrap());
+    }
+
+    #[test]
+    fn a_gap_refuses_world_witnesses_that_cannot_keep_its_precision() {
+        let frame = cad_geom::affine::translation([1e12, 0.0, 0.0]).unwrap();
+        let placement = GapPlacement::new(&frame, &frame, 1e-6, f64::INFINITY).unwrap();
+        let p = Point3::new(1.0, 0.0, 0.0);
+        let q = Point3::new(1.00005, 0.0, 0.0);
+        let d = q.x - p.x;
+        assert!(placement
+            .answer(Contact {
+                verdict: Verdict::Yes,
+                lower: d,
+                upper: d,
+                witness: Some([p, q])
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn a_gap_witness_lifts_the_trim_instead_of_the_stored_edge() {
+        let mut k = Kernel::default();
+        let mut body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let prep = Prepared::new(&k, &body, Point3::ZERO).unwrap();
+        let bottom = prep.faces.iter().find(|f| {
+            matches!(f.surface.kind(), SurfaceKind::Plane(p) if p.position().z_axis().z.abs() == 1.0 && p.position().origin().z == 0.0)
+        }).unwrap();
+        let query = Point3::new(15.0, 5.0, 0.0);
+        let foot = surface_closest_point(&k, &bottom.surface, query).unwrap();
+        let witness = nearest_trim_point(&k, &mut body, bottom, foot.uvs[0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            witness.distance(Point3::new(10.0, 5.0, 0.0)) < 1e-10,
+            "{witness:?}"
+        );
+        let mut shift = Axis2Placement::IDENTITY;
+        // The 3D edge curve can be stored a small distance from its trim.
+        shift.translate(Vec3::new(1e-8, 0.0, 0.0));
+        for id in body.edge_list().to_vec() {
+            body.edge_mut(id)
+                .unwrap()
+                .curve
+                .as_mut()
+                .unwrap()
+                .transform(&k, &shift, None)
+                .unwrap();
+        }
+        let witness = nearest_trim_point(&k, &mut body, bottom, foot.uvs[0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            witness.distance(Point3::new(10.0, 5.0, 0.0)) < 1e-10,
+            "{witness:?}"
+        );
+    }
+
+    #[test]
     fn a_trim_curve_charges_for_extracting_its_bezier_spans() {
         use crate::nurbs::crv_basic::Curve;
         use crate::nurbs::math::{CPoint, NOW};
@@ -2972,7 +4116,7 @@ mod tests {
         // After extraction each axis-aligned span takes two polls: one for
         // the span and one for its single box. Extraction needs fuel too.
         k.set_cancel_token(crate::kernel::CancelToken::with_fuel(u64::from(2 * SPANS)));
-        let error = nurb_boxes(&trim, true, || k.check_cancelled("trim test")).unwrap_err();
+        let error = nurb_parts(&trim, || k.check_cancelled("trim test")).unwrap_err();
         assert!(error.is_out_of_fuel(), "{error}");
     }
 
@@ -2985,11 +4129,30 @@ mod tests {
         let face = body.face_list()[0];
         create_uv_trim_curves(&k, &mut body, face).unwrap();
         k.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
-        let error = trim_boxes_impl(&k, &body, face, true, || {
+        let error = trim_parts(&k, &body, face, true, || {
             k.check_cancelled("query::contact::penetration")
         })
         .unwrap_err();
         assert!(error.is_cancelled(), "{error}");
+    }
+
+    #[test]
+    fn a_distant_plane_trim_keeps_its_sub_ulp_projection() {
+        use crate::geom::vector2d::Vec2;
+
+        let origin = Point3::new(1e12, 0.0, 0.0);
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Plane::new(
+            origin,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        let range = plane_trim_projection(&plane, &domain, origin, Vec3::X);
+        let reach = 1.0 / 2.0_f64.sqrt();
+        assert!(range.lo <= -reach && range.hi >= reach, "{range:?}");
+        assert!(range.hi - range.lo < 2.0 * reach + 1e-12, "{range:?}");
     }
 
     #[test]
@@ -3202,9 +4365,18 @@ mod tests {
         let pb = Prepared::new(&k, &b, origin).unwrap();
         // The two x intervals end at 10 and start at 10.005; y and z overlap.
         // Their least boundary distance is therefore 10.005 - 10 = 0.005 mm.
-        let (lower, _, _, done) = bracket(&k, &mut a, &pa, &mut b, &pb, 0.00346, 999, &|lo, _| {
-            lo > 0.00346
-        })
+        let (lower, _, _, done) = bracket(
+            &k,
+            &mut a,
+            &pa,
+            &mut b,
+            &pb,
+            0.00346,
+            999,
+            Projection::AtTrim,
+            None,
+            &|lo, _| lo > 0.00346,
+        )
         .unwrap();
         assert!(done, "the pair limit was reached");
         assert!((lower - 0.005).abs() < 1e-9, "lower={lower}");
@@ -3212,5 +4384,144 @@ mod tests {
             meets(&k, &mut a, &mut b, 0.00346).unwrap().verdict,
             Verdict::No
         );
+    }
+
+    #[test]
+    fn a_plate_turning_into_a_blocks_edge_is_measured_from_that_edge() {
+        // A plate 100 x 4 x 50 hinged on the z axis swings toward a block whose edge stands at
+        // (80, 30). The plate's far face is the plane y cos t - x sin t = 4, so that edge is
+        // 30 cos t - 80 sin t - 4 from it, and past the edge the two overlap.
+        let touch = det::atan2(30.0, 80.0) - det::asin(4.0 / det::hypot(80.0, 30.0));
+        let identity = cad_geom::affine::IDENTITY;
+        let scale = 112.0;
+        for t in [
+            0.0,
+            0.1,
+            0.3,
+            touch - 1e-3,
+            touch - 1e-6,
+            touch - 1e-8,
+            touch + 1e-6,
+            touch + 1e-3,
+        ] {
+            let (sin, cos) = (det::sin(t), det::cos(t));
+            let turned = [
+                [cos, sin, 0.0, 0.0],
+                [-sin, cos, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let expected = (30.0 * cos - 80.0 * sin - 4.0).max(0.0);
+            for plate_first in [true, false] {
+                let mut k = Kernel::default();
+                let mut plate = create_box(&mut k, Point3::ZERO, 100.0, 4.0, 50.0).unwrap();
+                crate::topology::brep::mirror::transform_matrix(&mut k, &mut plate, &turned, false)
+                    .unwrap();
+                let mut block =
+                    create_box(&mut k, Point3::new(60.0, 30.0, 0.0), 20.0, 20.0, 50.0).unwrap();
+                let precision = scale * 1e-6 / 8.0;
+                let placement =
+                    GapPlacement::new(&identity, &identity, precision, f64::INFINITY).unwrap();
+                // Setting up two boxes takes about 730 polls.
+                k.set_cancel_token(crate::kernel::CancelToken::with_fuel(1_200));
+                let (a, b) = if plate_first {
+                    (&mut plate, &mut block)
+                } else {
+                    (&mut block, &mut plate)
+                };
+                let gap = solid_gap(&k, a, b, &placement).unwrap();
+                let at = format!("{t} plate first {plate_first}: {gap:?}, expected {expected}");
+                assert_eq!(gap.verdict, Verdict::Yes, "{at}");
+                assert!(
+                    gap.lower <= expected + 1e-12 && expected - 1e-12 <= gap.upper,
+                    "{at}"
+                );
+                assert!(gap.upper - gap.lower <= precision, "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_trim_part_on_a_diagonal_arc_clears_a_rectangle_its_box_meets() {
+        // a sixteenth of a quarter circle of radius 2 about 45 degrees, as the rational
+        // quadratic's control points: its box's outer corner stands about 0.1 off the arc
+        let (t0, t1) = (
+            std::f64::consts::FRAC_PI_4,
+            std::f64::consts::FRAC_PI_4 + std::f64::consts::FRAC_PI_2 / 16.0,
+        );
+        let tm = 0.5 * (t0 + t1);
+        let r = 2.0;
+        let mid = r / det::cos(0.5 * (t1 - t0));
+        let pts = vec![
+            [r * det::cos(t0), r * det::sin(t0)],
+            [mid * det::cos(tm), mid * det::sin(tm)],
+            [r * det::cos(t1), r * det::sin(t1)],
+        ];
+        let (lo, hi) =
+            pts.iter()
+                .fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(l, h), p| {
+                    (
+                        [l[0].min(p[0]), l[1].min(p[1])],
+                        [h[0].max(p[0]), h[1].max(p[1])],
+                    )
+                });
+        let part = TrimPart {
+            bounds: [lo[0], hi[0], lo[1], hi[1]],
+            pts,
+            widen: 0.0,
+        };
+        // a small square in the box's outer corner, 0.05 outside the circle
+        let corner = [hi[0] - 0.01, hi[0], hi[1] - 0.01, hi[1]];
+        assert!((det::hypot(hi[0], hi[1]) - r) > 0.05);
+        assert!(!part.may_meet(corner));
+        // and one on the arc still meets it
+        let on = [
+            r * det::cos(tm) - 0.005,
+            r * det::cos(tm) + 0.005,
+            r * det::sin(tm) - 0.005,
+            r * det::sin(tm) + 0.005,
+        ];
+        assert!(part.may_meet(on));
+    }
+
+    #[test]
+    fn contact_coaxial_cylinders_close_the_lower_bound_before_the_pair_limit() {
+        use crate::primitive::api_primitives::create_cylinder;
+        // a pin of radius r a gap inside a cylinder (#34448): each cap's plane runs on past
+        // its circle into the other's wall, and the two walls run beside each other all round
+        for (r, gap, tol) in [(2.0, 0.1, 0.0085), (32.0, 0.6, 0.029)] {
+            let mut k = Kernel::default();
+            let mut a = create_cylinder(&mut k, Point3::new(0.0, 0.0, 1.0), r, 15.0).unwrap();
+            let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), r + gap, 17.0).unwrap();
+            let origin = common_origin(&k, &a, &b).unwrap();
+            let pa = Prepared::new(&k, &a, origin).unwrap();
+            let pb = Prepared::new(&k, &b, origin).unwrap();
+            let (lower, upper, _, done) = bracket(
+                &k,
+                &mut a,
+                &pa,
+                &mut b,
+                &pb,
+                tol,
+                1 << 15,
+                Projection::AtTrim,
+                None,
+                &|lo, up| up <= tol || lo > tol,
+            )
+            .unwrap();
+            assert!(
+                done,
+                "r={r}: the pair limit was reached at [{lower}, {upper}]"
+            );
+            assert!(
+                lower > tol && lower <= gap && upper < gap + 1e-9,
+                "r={r}: [{lower}, {upper}]"
+            );
+            // the boundaries are apart and the cylinder encloses the pin: they meet
+            assert_eq!(
+                meets(&k, &mut a, &mut b, tol).unwrap().verdict,
+                Verdict::Yes
+            );
+        }
     }
 }

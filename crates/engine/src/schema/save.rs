@@ -215,13 +215,19 @@ pub struct SaveResult {
     /// Absent when the cache was included, disabled, or the format does not support it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_not_saved: Option<String>,
-    /// Save notices shown in the desktop app, including an omitted model cache.
+    /// Save notices shown in the desktop app, including an omitted model cache, unless it was
+    /// omitted only because a sketch is open (`cache_not_saved` alone says that).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
     /// Saving to a new file: the component link check stopped at a link graph limit, as opening
     /// the file will say. Also the last of `warnings`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_warning: Option<String>,
+    /// Saving to another file: the drawings the design kept in drawing files (`.scdwg`) of their
+    /// own, by name. The new file holds them itself; the drawing files are not changed and still
+    /// draw the original (#39388). Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drawings_moved_in: Vec<String>,
     /// The bodies the design shows, by their shown names (each placement of a component by its
     /// own), whose print faces (`body.print_face`) the file was written without, because print
     /// faces are not kept (#11512); the design on screen keeps them. Empty when it has none or

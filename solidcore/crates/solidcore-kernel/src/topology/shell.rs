@@ -519,14 +519,14 @@ pub fn wire_edges(kernel: &mut Kernel, brep: &Brep, id: ShellId) -> Result<Vec<E
     }
     // GetBrep is required even when the edge list happens to be empty.
     let owner = shell_brep(brep, id)?.ok_or(invalid_members())?;
-    // SmBrep::GetEdges (unit topology.brep_p1, which replaced the co-port)
-    for edge in crate::topology::brep::p1::edges(owner, None)? {
-        if crate::topology::edge::is_wire(owner, edge)? {
-            let primary = crate::topology::edgeuse::p1::primary_edgeuse(owner, edge)?
-                .ok_or(invalid_members())?;
-            if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
-                output.push(edge);
-            }
+    // Iterate the B-rep's edge list directly without cloning all edge ids; an edge is a
+    // wire edge of `id` iff its primary edge use is owned by `EdgeuseOwner::Shell(Some(id))`.
+    for &edge in owner.edge_list() {
+        let Some(&primary) = owner.edge(edge)?.edgeuses.first() else {
+            continue;
+        };
+        if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
+            output.push(edge);
         }
     }
     Ok(output)
@@ -1103,7 +1103,12 @@ fn refresh_faceuse_sibling_links(brep: &mut Brep, owner: ShellId) -> Result<()> 
     let members = brep.shell(owner)?.get_faceuses()?;
     let mut previous = members.last().copied();
     for (&member, &next) in members.iter().zip(members.iter().cycle().skip(1)) {
-        brep.faceuse_mut(member)?.sibling_links = Some((Some(next), previous));
+        // (a link that stays is not written, so an edit's undo log keeps no copy of its face
+        // use: removing one face would else write every face use of the shell)
+        let links = Some((Some(next), previous));
+        if brep.faceuse(member)?.sibling_links != links {
+            brep.faceuse_mut(member)?.sibling_links = links;
+        }
         previous = Some(member);
     }
     Ok(())
@@ -1962,6 +1967,43 @@ fn limit_crossing<O>(
         .any(|s| s.limit_root)
 }
 
+/// (Not upstream, SolidCraft#39525) Whether `start`, a point of face `f`, stands on a sliver:
+/// another face crosses the line through it along `direction` within
+/// [`NEAR_START`](crate::topology::topology_traverser::NEAR_START) tolerances of `f`, on either
+/// side. Two such faces may stand on the wrong side of each other, and a ray from between them
+/// then counts one shell too many or too few. A line that cannot be solved is on none.
+fn starts_on_sliver(
+    k: &Kernel,
+    b: &mut Brep,
+    f: crate::FaceId,
+    start: crate::math::Vec3,
+    direction: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::curve::curve::Curve;
+    use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::topology::brep_cache::CacheObject;
+    let reach = crate::topology::topology_traverser::NEAR_START * b.face(f)?.tolerance;
+    let line = Curve::from(Line::bounded(
+        start,
+        direction,
+        &crate::geom::extent1d::Extent1d::from_min_max(-reach, reach),
+        &BoundedLineOptions {
+            scale: 1.0,
+            dim: 3,
+            ..BoundedLineOptions::default()
+        },
+    ));
+    let Checked::Value(crossings) = checked(ray_brep_solve(k, b, &line, tol))? else {
+        return Ok(false);
+    };
+    Ok(crossings
+        .as_slice()
+        .iter()
+        .filter_map(|s| s.objects.get(1).copied().flatten())
+        .any(|o| matches!(o, CacheObject::Face(other) | CacheObject::Surface(other) if other != f)))
+}
+
 /// When a ray crosses two faces of disjoint shells whose separation along the ray exceeds
 /// both faces' individual tolerances (`gap > max(tol_a, tol_b)` and `> 4 * tol`, so neither
 /// face's tolerance band reaches the other face) yet lies within the sum of their tolerances
@@ -2089,7 +2131,9 @@ pub fn is_inner_shell_of_tri(
 /// (ND-1), against the whole B-rep; the first ray whose crossings are
 /// all simple face crossings decides, by the stack of shells it exits and enters. (Not
 /// upstream) A ray with a crossing past its start that is a limit root decides nothing, and
-/// the next sample is tried.
+/// the next sample is tried. (Not upstream, SolidCraft#39525) A face use's ray that starts close
+/// to another face ([`starts_on_sliver`]) answers only where no other ray does, as in
+/// [`crate::topology::topology_traverser::is_inner_shell`].
 /// Returns [`SM_TRUE`], [`SM_FALSE`] or [`SM_UNSURE`] (no ray decided).
 ///
 /// The random directions and the face samples' dithers come from one generator the call
@@ -2111,13 +2155,34 @@ pub fn is_inner_shell_of_tri(
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] where
 /// upstream dereferences null (a wire shell without edge or edge curve, a vertex shell
 /// without vertex, a crossing face without surface or face uses); the errors upstream
-/// does not ignore; an [`SolidError::Unported`] or cancelled call always propagates.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// does not ignore; an [`SolidError::Unported`] or cancelled call propagates. None but a
+/// cancelled call does once a ray that starts on a sliver has answered: that answer stands.
 pub fn is_inner_shell_of(
     k: &mut Kernel,
     b: &mut Brep,
     id: ShellId,
     outer: Option<ShellId>,
+) -> Result<i32> {
+    // the first answer of a ray that starts on a sliver
+    let mut doubtful = None;
+    let asked = is_inner_shell_of_holding(k, b, id, outer, &mut doubtful);
+    // a held answer stands where a later face's sample, ray or crossing fails: without the
+    // sliver's rays put last it was the answer, and no later face was asked
+    match (asked, doubtful) {
+        (Ok(SM_UNSURE), Some(held)) => Ok(held),
+        (Err(e), Some(held)) if !e.is_cancelled() => Ok(held),
+        (asked, _) => asked,
+    }
+}
+
+/// [`is_inner_shell_of`], with the answer of a ray that starts on a sliver left in `doubtful`.
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn is_inner_shell_of_holding(
+    k: &mut Kernel,
+    b: &mut Brep,
+    id: ShellId,
+    outer: Option<ShellId>,
+    doubtful: &mut Option<i32>,
 ) -> Result<i32> {
     use crate::curve::curve::Curve;
     use crate::curve::line::{BoundedLineOptions, Line};
@@ -2202,10 +2267,13 @@ pub fn is_inner_shell_of(
     let cnt = if is_fu_shell { inner_faceuses.len() } else { 1 };
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
-    while ii < cnt && !found_solution {
+    // (a held answer of a sliver's ray stops nothing: a later face's ray may decide)
+    while ii < cnt && (!found_solution || doubtful.is_some()) {
         k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint
+        // the face the rays start on
+        let mut source = None;
         if is_fu_shell {
             let fu = *inner_faceuses
                 .get(ii)
@@ -2215,6 +2283,7 @@ pub fn is_inner_shell_of(
                 fu_rec.face.ok_or_else(|| null("face use without face"))?,
                 fu_rec.orientation,
             );
+            source = Some(f);
             // SmFaceuse::GetPointsInFace (which resets its outputs first; a failure
             // here leaves them empty)
             let r = crate::topology::face::p2::points_in_face_drawing(k, b, f, smp_cnt, &mut rng);
@@ -2405,14 +2474,9 @@ pub fn is_inner_shell_of(
                 }
             }
 
-            // when the CurveClassification has only one interval then the ray moved into
-            // the infinite region and sailed on out into space - we're done
-            if curve_class.size() == 1 {
-                // shell is an inner shell of the infinite region
-                return Ok(if outer.is_none() { SM_TRUE } else { SM_FALSE });
-            }
-
-            // classify by the unbalanced ray/shell crossings
+            // classify by the unbalanced ray/shell crossings: none when the CurveClassification
+            // has only one interval, as the ray then moved into the infinite region and sailed
+            // on out into space
             let mut shell_stack: Vec<Option<ShellId>> = Vec::new();
 
             // for every classification but the first - it starts on the current faceuse
@@ -2481,30 +2545,29 @@ pub fn is_inner_shell_of(
                 }
             }
 
-            // check the stack to pick the return value
-            if shell_stack.is_empty() {
-                // this is an inner shell of the infinite region
-                return Ok(if outer.is_none() { SM_TRUE } else { SM_FALSE });
-            }
-
-            // when pOptOuterShell == NULL we were testing for an infinite region inner
-            // shell
-            let Some(outer) = outer else {
-                return Ok(SM_FALSE);
-            };
-
-            // when pOptOuterShell == sShellStack[0] then this was an inner shell of the
+            // the stack picks the return value: empty, this is an inner shell of the infinite
+            // region; when pOptOuterShell == sShellStack[0] then this was an inner shell of the
             // given outer shell
-            return Ok(if shell_stack.first().copied().flatten() == Some(outer) {
-                SM_TRUE
-            } else {
-                SM_FALSE
-            });
+            let inside = match (shell_stack.first(), outer) {
+                (None, outer) => outer.is_none(),
+                (Some(first), Some(outer)) => *first == Some(outer),
+                (Some(_), None) => false,
+            };
+            let answer = if inside { SM_TRUE } else { SM_FALSE };
+            if let Some(f) = source {
+                if starts_on_sliver(k, b, f, line_pnt, line_vec, tol)? {
+                    *doubtful = doubtful.or(Some(answer));
+                    found_solution = false;
+                    continue;
+                }
+            }
+            return Ok(answer);
         }
         ii += 1;
     }
 
-    // arrive here when no candidate ray produced a simple set of intersections
+    // arrive here when no candidate ray produced a simple set of intersections, but for those
+    // that start on a sliver
     Ok(SM_UNSURE)
 }
 

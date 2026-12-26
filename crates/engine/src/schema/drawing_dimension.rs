@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
+use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, Extreme, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_geom::paper::annotate::EndStyle;
 
@@ -30,8 +30,8 @@ const FACE: &str = "a face is a point on it [x, y, z], or {point} or {body, inde
 const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}";
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
 const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face}";
-const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge} \
-                      or {intersection: {a, b}}, with path?";
+const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge}, \
+                      {slot_centre: a round end of a slot}, {extreme: a circle or an arc, side: low or high} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
 const ATTACH_PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}, each as add takes it, path? included";
 const SLOT: &str = "a slot is `a`, `b`, `edge`, `face`, `origin`, or a chain's point or a set's target by its number from 0";
@@ -198,9 +198,25 @@ fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
     }
-    let o = keys(v, &["point", "edges", "centre", "intersection", "midpoint", "path"], CORNER)?;
+    let o = keys(v, &["point", "edges", "centre", "intersection", "midpoint", "extreme", "side", "slot_centre", "path"], CORNER)?;
+    // A slot's centre (#38838) is given by either of its round ends, on the point's body too.
+    if let Some(edge) = o.get("slot_centre") {
+        if o.keys().any(|k| k != "slot_centre" && k != "path") || edge.get("path").is_some() {
+            return Err(CORNER.to_string());
+        }
+        return Ok(CornerParam { pick: CornerPick::SlotCentre(edge_pick(edge)?), path: path(o.get("path"))? });
+    }
     let has_outer_path = o.get("path").is_some();
     let path = path(o.get("path"))?;
+    if o.contains_key("extreme") || o.contains_key("side") {
+        let alone = o.keys().all(|k| matches!(k.as_str(), "extreme" | "side" | "path"));
+        // As a centre's, the edge is on the point's body, with no path of its own.
+        let (Some(edge), Some(side)) = (o.get("extreme").filter(|e| alone && e.get("path").is_none()), o.get("side")) else {
+            return Err(CORNER.to_string());
+        };
+        let side = serde_json::from_value::<Extreme>(side.clone()).map_err(|_| CORNER.to_string())?;
+        return Ok(CornerParam { pick: CornerPick::Extreme { edge: edge_pick(edge)?, side }, path });
+    }
     let pick = match (o.get("point"), o.get("edges"), o.get("centre"), o.get("intersection"), o.get("midpoint")) {
         (Some(p), None, None, None, None) => CornerPick::Point(params::vec3(p).ok_or(CORNER)?),
         // The centre's edge is on the point's body, so it has no path of its own.
@@ -357,7 +373,7 @@ impl JsonSchema for CornerParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A corner: a point [x, y, z] in the design's frame, or {point} (on a dimension measured horizontally, vertically or along a direction, a point where no corner is can be the outermost point of a circle or an arc that way, or the other way, saved as that edge), {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
+            "description": "A corner: a point [x, y, z] in the design's frame, or {point} (on a dimension measured horizontally, vertically or along a direction, a point where no corner is can be the outermost point of a circle or an arc that way, or the other way, saved as that edge), {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, {extreme: an edge that is a circle or an arc, side: \"low\" or \"high\"} for its point least far or farthest along a dimension's direction (horizontally, vertically or along a direction; only drawing.dimension.add and a set's new targets, and not on a section view), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -489,7 +505,7 @@ pub enum KindParam {
         /// A face on the cylinder.
         face: FaceParam,
     },
-    /// A sphere's size, on any view: SØ when the body's faces on it are the whole sphere, else SR
+    /// A sphere's size, on any view: S⌀ when the body's faces on it are the whole sphere, else SR
     /// on the arc of its outline in the view that is on them.
     Sphere {
         /// A face on the sphere.

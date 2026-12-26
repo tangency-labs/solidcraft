@@ -716,6 +716,25 @@ pub fn destination(c: &CommandSpec) -> Option<(&'static str, &'static str)> {
     legacy_render_destination(c).filter(|(tab, _)| !tab.starts_with("RENDER"))
 }
 
+/// The first section that lists the command. Asked for every command by every section when the
+/// ribbon is laid out, so it is looked up, not searched for.
+fn first_section(id: &str) -> Option<(&'static str, &'static str)> {
+    type Homes = std::collections::HashMap<&'static str, (&'static str, &'static str)>;
+    static HOMES: std::sync::OnceLock<Homes> = std::sync::OnceLock::new();
+    HOMES
+        .get_or_init(|| {
+            let mut homes = Homes::new();
+            for section in SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS) {
+                for id in section.ids {
+                    homes.entry(id).or_insert((section.tab, section.panel));
+                }
+            }
+            homes
+        })
+        .get(id)
+        .copied()
+}
+
 pub fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str, &'static str)> {
     // A few shared commands have a canonical home that differs from their first occurrence.
     let primary = match c.id {
@@ -730,9 +749,7 @@ pub fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str, &'sta
         "config.table" | "config.configure" => Some(("MANAGE", "CONFIGURATIONS")),
         _ => None,
     };
-    primary
-        .or_else(|| SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).find(|s| s.ids.contains(&c.id)).map(|s| (s.tab, s.panel)))
-        .or_else(|| PLACEMENTS.iter().find(|(t, p, ..)| *t == c.tab && *p == c.panel).map(|(_, _, t, p)| (*t, *p)))
+    primary.or_else(|| first_section(c.id)).or_else(|| PLACEMENTS.iter().find(|(t, p, ..)| *t == c.tab && *p == c.panel).map(|(_, _, t, p)| (*t, *p)))
 }
 
 /// Ordered menu commands, with the promoted commands first. Empty sections are omitted by
@@ -839,4 +856,25 @@ pub fn placements(id: &str) -> Vec<Placement> {
     .get(id)
     .cloned()
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn searched(id: &str) -> Option<(&'static str, &'static str)> {
+        SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).find(|s| s.ids.contains(&id)).map(|s| (s.tab, s.panel))
+    }
+
+    #[test]
+    fn a_commands_first_section_is_the_first_that_lists_it() {
+        let listed = SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).flat_map(|s| s.ids).copied();
+        let mut several = 0;
+        for id in listed.chain(crate::command_specs().iter().map(|c| c.id)).chain(["no.such.command"]) {
+            assert_eq!(first_section(id), searched(id), "{id}");
+            several += usize::from(SECTIONS.iter().filter(|s| s.ids.contains(&id)).count() > 1);
+        }
+        assert!(several > 0, "no command is in two sections, so the order is not tested");
+        assert_eq!(first_section("no.such.command"), None);
+    }
 }

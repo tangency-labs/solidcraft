@@ -159,6 +159,9 @@ or without nextest):
 - `solidcraft-kernel`: `tests::boolean_identity_on_tangent_primitives`,
   `tspline::tests::hostile_tsplines_never_panic`, and the `boolean_props` property tests
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
+- `solidcraft-kernel-solidcore`: `step_export_bytes::step_export_keeps_its_bytes_and_reads_back`
+  (about half a minute; in the merge queue so a change of the exported STEP text is seen before it lands,
+  and on a pull request that touches STEP code or STEP test files)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
 - the tests that take over a minute on a CI runner (#25666):
   - `solidcraft-engine`: `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
@@ -177,6 +180,8 @@ are the geometry tests that took over about 45 s on a CI runner, the certified-g
 fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is_gone`):
 
 - `solidcraft-cli`: `naming_corpus::corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone`
+  (a merge batch that changes an example design or this test runs it too, and a pull request that
+  adds or changes designs it reads runs it on those designs only)
 - `solidcraft-engine`: `tests::blend_fit::a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified`,
   `tests::hostile_params_never_panic`,
   `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,
@@ -190,8 +195,7 @@ fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_
   `unit::cmd::gears_tests::turning_a_double_helical_gear_into_a_ring_drops_the_flag_but_an_explicit_true_is_refused`
 - `solidcraft-doc`: `eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole`
 - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
-  the two `step_in::tests::a_coil_spring_wire_*`, `heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges`,
-  `step_export_bytes::step_export_keeps_its_bytes_and_reads_back`
+  the two `step_in::tests::a_coil_spring_wire_*`, `heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges`
 - `solidcraft-smlib`: `ssi_corpus::solidcore_global_intersect_at_1e_6`
 - `solidcraft-feature-forms`: `fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes`
 - `solidcraft-sketch`: `construct_tests::fan_polygons_mirror_without_the_seed`,

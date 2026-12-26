@@ -73,6 +73,11 @@ impl<T> Stamped<T> {
         &self.origin
     }
 
+    /// How many mutable accesses this field has had (paired with the B-rep's shared [`Origin`]).
+    pub(crate) const fn writes(&self) -> u64 {
+        self.writes
+    }
+
     /// The value's stamp now.
     pub(crate) fn stamp(&self) -> Stamp {
         Stamp {

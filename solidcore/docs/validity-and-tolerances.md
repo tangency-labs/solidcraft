@@ -158,7 +158,10 @@ sum of 2e-5 keeps the sliver of its bottom face past the edge, its arc 2.0000000
 edge at the apex, and samples 1.7e-6 beside the apex read 1.99999997e-5 (#30012).
 
 A containment ray starts from a sampled face. A face with no interior sampling iso line supplies
-no ray. The containment test can still use the other faces to decide (Brep 12).
+no ray. The containment test can still use the other faces to decide (Brep 12). The first ray that
+decides speaks for the whole shell, which is right only when no other shell crosses it. Before the
+conversion of a mesh to a faceted solid builds the body, it proves on the mesh's facets that the
+outer shell a cavity lies in does not cross it (`mesh_reduce/nesting.rs`).
 
 A shell is closed (`Shell::is_closed`, `topology/shell.rs`) when a face use's mate lies in another
 shell: in the radial-edge structure the two sides of a closed shell's faces belong to the shells of
@@ -430,7 +433,13 @@ no growth is valid whatever the gap.
 
 **Where the code stands.** `Fix_TolSizes` and `validate_and_update_tolerances` take 20-sample gaps, and
 the stitch grows vertices to the glued gap: those are imported data, where the gap is the data's own
-error. In a construction the topology intersector bounds each tolerance update by the entity's current
+error. A record whose pcurves lie off their edges, as a body an earlier version saved can, has
+each edge the record check finds off (it looks at the start, the middle and the end of each use)
+given a bound of its gap proved over the whole edge as its tolerance, with the edge's vertices
+raised to it, or is left as it was where a bound is not proved or a vertex would reach its limit
+(`state_pcurve_gaps`, `solidcore-ops/src/curve_gap.rs`). An edge the check does not find off keeps
+its tolerance, even where its gap between those places is larger.
+In a construction the topology intersector bounds each tolerance update by the entity's current
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it
 (`update_object_tolerance_within` in `geom/tol.rs`);
@@ -496,6 +505,12 @@ and the tolerance pass.
 
 **Open.**
 - Gaps are sampled (20 samples), not enclosed; every growth path of §8 rests on them.
+- A file import raises an edge's tolerance over a trim by a sampled distance, not an enclosed one: for
+  every trim a face is read with (`Kernel::with_sampled_trim_raise`), and, where the faces of a part
+  with very long edges are sewn, for the trims of those edges (`Kernel::with_long_trims_sampled`). A
+  proof fast enough for them removes both.
+- In every command, the proof of a trim of an edge of more than 4,096 knots stops at a number of
+  pieces (`trim_raise_distance`). Where they run out, the raise is the measured one.
 - No growth is recorded on the body. Imported data (the healer, the stitch) grows to the gap; a
   construction refuses a measured gap past the tolerances its two inputs certify
   (`ToleranceGrowthPastBound`, or `EdgeMergeOverreaches` in the imprint), and the lens collapse

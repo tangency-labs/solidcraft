@@ -54,6 +54,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
     // workspace dependencies)
     ("ui-text-macros", Class::Standalone),
+    // `#[plugin]`: UI kit functions a plugin panel may call (proc-macro, no workspace dependencies)
+    ("ui-kit-macros", Class::Shared),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
     // security-scoped bookmarks for the Mac App Store build (no workspace dependencies; #26091)
@@ -1090,6 +1092,53 @@ pub fn cadmpeg_check(manifests: &[(String, String)], allow: &str) -> Vec<String>
     errors
 }
 
+/// The window's crate, which the workspace takes without its default features.
+const UI_CRATE: &str = "solidcraft-ui-egui";
+
+/// The window-features rule: an app (a manifest under `apps/`) that depends on `solidcraft-ui-egui` has every
+/// default feature of that crate on in its own default build. The workspace takes the crate without its defaults,
+/// while its own tests run with them, so what sits behind a feature an app forgets is missing from the shipped
+/// window and every test stays green. `manifests` are (repo-relative path, text). Returns the messages, sorted.
+pub fn window_features_check(manifests: &[(String, String)]) -> Vec<String> {
+    let strings = |v: Option<&toml::Value>| -> Vec<String> {
+        v.and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_str).map(str::to_owned).collect()
+    };
+    let docs: Vec<(&str, toml::Table)> = manifests.iter().filter_map(|(f, t)| Some((f.as_str(), t.parse().ok()?))).collect();
+    let is_ui = |d: &toml::Table| d.get("package").and_then(|p| p.get("name")).and_then(toml::Value::as_str) == Some(UI_CRATE);
+    let Some((_, ui)) = docs.iter().find(|(_, d)| is_ui(d)) else {
+        return vec![format!("no manifest of `{UI_CRATE}` found: the window-features rule has nothing to read")];
+    };
+    let wanted = strings(ui.get("features").and_then(|f| f.get("default")));
+    let mut errors = Vec::new();
+    for (file, doc) in docs.iter().filter(|(f, _)| f.starts_with("apps/")) {
+        let Some(dep) = doc.get("dependencies").and_then(|d| d.get(UI_CRATE)) else { continue };
+        let mut on = strings(dep.get("features"));
+        // What the app's own defaults turn on, one feature of its own leading to the next.
+        let features = doc.get("features");
+        let (mut open, mut seen) = (vec!["default".to_owned()], Vec::new());
+        while let Some(name) = open.pop() {
+            if seen.contains(&name) {
+                continue;
+            }
+            for entry in strings(features.and_then(|f| f.get(&name))) {
+                match entry.split_once('/') {
+                    Some((krate, feature)) if krate.trim_end_matches('?') == UI_CRATE => on.push(feature.to_owned()),
+                    Some(_) => {}
+                    None => open.push(entry),
+                }
+            }
+            seen.push(name);
+        }
+        for feature in wanted.iter().filter(|f| !on.contains(f)) {
+            errors.push(format!(
+                "{file}: its default build leaves out `{UI_CRATE}/{feature}`, so what the window has behind `{feature}` is missing from the app while {UI_CRATE}'s own tests have it; add it to the app's `{feature}` feature"
+            ));
+        }
+    }
+    errors.sort();
+    errors
+}
+
 pub fn describe(class: Option<Class>) -> String {
     match class {
         Some(Class::Layer(l)) => format!("L{l}"),
@@ -1713,5 +1762,40 @@ mod tests {
         assert!(e[0].contains("no longer used"));
         assert_eq!(cadmpeg_check(&[], "crates/kernel/Cargo.toml -> cadmpeg-ir\n").len(), 1);
         assert_eq!(cadmpeg_check(&[], "crates/kernel/Cargo.toml cadmpeg-ir  #24808\n").len(), 1);
+    }
+
+    #[test]
+    fn an_app_turns_on_every_default_feature_of_the_window_crate() {
+        const DEP: &str = "[dependencies]\nsolidcraft-ui-egui = { workspace = true }\n";
+        let m = |app: &str| {
+            let ui = "[package]\nname = \"solidcraft-ui-egui\"\n[features]\ndefault = [\"usage-stats\", \"solidcore\"]\n";
+            vec![("crates/ui-egui/Cargo.toml".to_owned(), ui.to_owned()), ("apps/a/Cargo.toml".to_owned(), app.to_owned())]
+        };
+        // Named for the engine only, as both apps were.
+        let forgot = "[features]\ndefault = [\"solidcore\", \"usage-stats\"]\nsolidcore = [\"solidcraft-engine/solidcore\"]\nusage-stats = [\"solidcraft-ui-egui/usage-stats\"]\n";
+        let e = window_features_check(&m(&format!("{forgot}{DEP}")));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].starts_with("apps/a/Cargo.toml:") && e[0].contains("`solidcraft-ui-egui/solidcore`"), "{e:?}");
+        // Through a feature of its own that another one turns on, or on the dependency itself.
+        let through = "[features]\ndefault = [\"all\"]\nall = [\"solidcore\", \"solidcraft-ui-egui/usage-stats\"]\nsolidcore = [\"solidcraft-ui-egui/solidcore\"]\n";
+        assert!(window_features_check(&m(&format!("{through}{DEP}"))).is_empty());
+        let on_dep = "[dependencies]\nsolidcraft-ui-egui = { workspace = true, features = [\"solidcore\", \"usage-stats\"] }\n";
+        assert!(window_features_check(&m(on_dep)).is_empty());
+        // A feature the app has but doesn't turn on by default is still left out.
+        let off = "[features]\ndefault = [\"solidcraft-ui-egui/usage-stats\"]\nsolidcore = [\"solidcraft-ui-egui/solidcore\"]\n";
+        assert_eq!(window_features_check(&m(&format!("{off}{DEP}"))).len(), 1);
+        // An app without the window has nothing to turn on; a missing window crate is said.
+        assert!(window_features_check(&m("[dependencies]\nsolidcraft-engine = { workspace = true }\n")).is_empty());
+        assert_eq!(window_features_check(&[]).len(), 1);
+    }
+
+    /// The apps as they are in the repository.
+    #[test]
+    fn the_apps_in_the_repository_have_the_whole_window() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let manifests = read_all_manifests(root).unwrap();
+        let apps = manifests.iter().filter(|(f, t)| f.starts_with("apps/") && t.contains("solidcraft-ui-egui = ")).count();
+        assert!(apps >= 2, "the desktop and the web app are read: {apps}");
+        assert_eq!(window_features_check(&manifests), Vec::<String>::new());
     }
 }

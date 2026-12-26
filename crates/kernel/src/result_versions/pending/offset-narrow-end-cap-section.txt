@@ -1,1 +1,0 @@
-offset: a convex blend put back by Move or Offset Faces running past a narrow oblique end face that meets a concave edge in the cross-section plane caps at that section plane instead of extending the oblique end face into the material beyond it (#33634)

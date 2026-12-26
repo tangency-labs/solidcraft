@@ -206,45 +206,55 @@ enum MergeMethod {
 }
 
 /// One edge of a boolean operand, as [`glue_self_touching_edges`] compares them: its
-/// vertices (the lower index first), its shell, its faces, whether a face lies on both sides
-/// of it, and its curve's kind (the shell, faces, crack flag and kind only for an edge that
-/// shares its vertices with another).
+/// vertices (the lower index first), its shell, its faces, and its curve's kind (the shell,
+/// faces and kind only for an edge that shares its vertices with another).
 struct TouchingEdge {
     edge: EdgeId,
     start: crate::topology::VertexId,
     ends: (u32, u32),
     shell: Option<crate::topology::ShellId>,
     faces: Vec<crate::topology::FaceId>,
-    /// A face on both sides of the edge (more than two of its edge uses on one face: the
-    /// kernel's crack edge, which its check refuses glued to another edge).
-    crack: bool,
+    /// A face on both sides of the edge that is not to be glued ([`edge_faces`]).
+    apart: bool,
     kind: Option<core::mem::Discriminant<crate::curve::curve::p2::CurveKind>>,
 }
 
 impl TouchingEdge {
     /// Whether `other` may be a second copy of this edge, before its geometry is compared:
-    /// the same vertices and curve kind, both on faces (not wires), and neither a crack edge
-    /// (a face on both sides of it). The faces against those already glued are checked by
-    /// [`copy_pairs`]. The shells may differ: the record round trip leaves a solid touching
+    /// the same vertices and curve kind, both on faces (not wires), and neither kept apart. The
+    /// faces against those already glued are checked by [`copy_pairs`]. The shells may differ: the record round trip leaves a solid touching
     /// itself in two shells joined along the line, and the kernel shares one edge between
     /// shells that touch.
     fn may_copy(&self, other: &Self) -> bool {
         self.shell.is_some()
             && other.shell.is_some()
-            && !self.crack
-            && !other.crack
+            && !self.apart
+            && !other.apart
             && self.ends == other.ends
             && self.kind.is_some()
             && self.kind == other.kind
     }
 }
 
+/// What the gluing does with a copy of a line that has one face on both of its sides (a crack
+/// edge), as the tip of a notch has that runs along a face and ends inside it (#38620).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cracks {
+    /// Glued like any other, except at the seam of a closed surface ([`closes_on_itself`]): for a
+    /// cut and an intersect, which can part the solid at the line.
+    Glued,
+    /// Left apart, for a union and every other operation. A union can close the notch's open end,
+    /// and the line then ends inside the face at both ends. Of a glued line the merge keeps the
+    /// notch's walls only, not the face it lies in, and the next cut across it is refused.
+    Left,
+}
+
 /// The edges to glue, `(surviving, to_delete, orientation)`: in each bucket of edges that
 /// share their vertices (indices into `touches`), each edge not yet glued away keeps every
 /// later edge that [`TouchingEdge::may_copy`] it, shares no face with it **or with any copy
-/// already glued into it**, and whose curve `coincide` proves within the tolerance. So no
-/// face ever ends up on both sides of the glued edge (the crack-glued form the kernel's check
-/// refuses), however many copies a bucket holds.
+/// already glued into it**, and whose curve `coincide` proves within the tolerance. So a
+/// face lies on both sides of the glued edge only where it does on one of the copies, however
+/// many copies a bucket holds.
 ///
 /// # Errors
 ///
@@ -453,10 +463,20 @@ fn about_circle(
 /// ([`coincidence_bound`]: a bound over the whole edge, never samples; a pair with no bound,
 /// or a NaN, is not glued), is glued into its first edge (`GlueEdgesGeneral`, no gap, with
 /// region nesting), whether the copies lie in one shell or in two shells that touch along the
-/// line (the round trip leaves a self-touching solid in two). Edges whose faces repeat (a
-/// face on both sides of the line: the kernel's crack edges, which its check refuses glued)
-/// are left alone, and a copy sharing a face with the edge or with a copy already glued into
-/// it is not glued ([`copy_pairs`]). Returns the number of edges glued away.
+/// line (the round trip leaves a self-touching solid in two). A copy sharing a face with the
+/// edge or with a copy already glued into it is not glued ([`copy_pairs`]). Returns the number
+/// of edges glued away.
+///
+/// A copy with one face on both of its sides (a crack edge) is glued like any other for a cut and
+/// an intersect (#38620, `cracks`), unless it may be the seam of a closed surface, whose two sides
+/// lie apart in the face's parameters ([`edge_faces`]); that stays as it is. A
+/// notch whose tip runs along the bottom face of a block and ends inside it leaves the solid
+/// touching itself along the tip, with the bottom face on both sides of the line: the record
+/// writes one copy used twice by the bottom face and one between the notch's walls. Such copies
+/// were left apart, and a cut that took the notch's end off, and with it the only material
+/// joining the two sides, kept them one solid: the walls hung together by one copy and the two
+/// halves of the bottom face by the other. The next cut that took one side away opened the
+/// solid's region to the outside and lost the other side in it.
 ///
 /// The edges are bucketed by their vertex pair; only a bucket of two or more edges has its
 /// pairs compared, so a body without self-touch costs one pass over its edges.
@@ -491,14 +511,18 @@ fn about_circle(
 /// A failure at an "after" site would leave the operand half glued, so a check up front
 /// cannot replace the snapshot. A snapshot the B-rep cannot take (a cleared surface owner,
 /// or nesting past the copy bound) means no gluing at all.
-pub(crate) fn glue_self_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<usize> {
-    let joins = split_end_joins(k, b)?;
+pub(crate) fn glue_self_touching_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cracks: Cracks,
+) -> Result<usize> {
+    let joins = split_end_joins(k, b, cracks)?;
     if joins.vertices.is_empty() {
-        return Ok(glue_copies_sharing_ends(k, b)?.len());
+        return Ok(glue_copies_sharing_ends(k, b, cracks)?.len());
     }
     // all or nothing over both steps: the operand as given when the copies are not all glued
     let Ok(saved) = b.snapshot() else {
-        return Ok(glue_copies_sharing_ends(k, b)?.len());
+        return Ok(glue_copies_sharing_ends(k, b, cracks)?.len());
     };
     let ub = k.upstream_ub_passed.clone();
     let mut glued = None;
@@ -529,7 +553,7 @@ pub(crate) fn glue_self_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<u
     }
     if failure.is_none() {
         b.refresh_cached_topology();
-        match glue_copies_sharing_ends(k, b) {
+        match glue_copies_sharing_ends(k, b, cracks) {
             Ok(pairs) => glued = Some(pairs),
             Err(e) => failure = Some(e),
         }
@@ -545,7 +569,7 @@ pub(crate) fn glue_self_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<u
         // a port defect or a cancellation goes on; an ordinary failure merges as given
         crate::error::native_failure::<()>(Err(e))?;
     }
-    Ok(glue_copies_sharing_ends(k, b)?.len())
+    Ok(glue_copies_sharing_ends(k, b, cracks)?.len())
 }
 
 /// Whether every pair of copies in `needed` ended in one edge: the edges are joined by the
@@ -603,8 +627,8 @@ struct SplitEndJoins {
 /// Two vertices coincide when their distance, every rounding included ([`norm_up`]), is
 /// within the tolerance of each; the glue grows the kept vertex's tolerance to cover the
 /// glued one's (`GlueVertices`), which is no change for the bit-identical copies a round trip
-/// writes. Only vertices that two copies need are glued: two edges on faces, neither a crack
-/// edge, of one curve kind, sharing no face, whose ends coincide pairwise (or are one vertex)
+/// writes. Only vertices that two copies need are glued: two edges on faces,
+/// of one curve kind, sharing no face, whose ends coincide pairwise (or are one vertex)
 /// with at least one pair two vertices, and whose curves [`coincidence_bound`] proves within the
 /// B-rep tolerance, as [`TouchingEdge::may_copy`] and [`copy_pairs`] compare a bucket's edges.
 /// The vertices a glue joins are a class (copies share ends with copies); every two vertices of a
@@ -623,10 +647,10 @@ struct SplitEndJoins {
 /// # Errors
 ///
 /// Those of the topology walk; [`SolidError::Cancelled`] when the boolean is cancelled.
-fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
+fn split_end_joins(k: &Kernel, b: &Brep, cracks: Cracks) -> Result<SplitEndJoins> {
     use crate::nurbs::crv_deviation::norm_up;
     use crate::topology::{edge, vertex, VertexId};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     const OP: &str = "boolean::api_brep::split_end_joins";
     let none = || SplitEndJoins {
@@ -644,48 +668,132 @@ fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
         }
         points.push((p, tol, tolerance_scale(tol, p), v));
     }
-    let scales: BTreeSet<Option<i32>> = points.iter().map(|&(_, _, s, _)| s).collect();
-    // each scale's grid holds the vertices of that scale and of every coarser one
-    let mut grids: BTreeMap<Option<i32>, BTreeMap<[i64; 3], Vec<usize>>> = BTreeMap::new();
-    for (i, &(p, _, own, _)) in points.iter().enumerate() {
-        for &s in scales.iter().filter(|&&s| s <= own) {
-            grids
-                .entry(s)
-                .or_default()
-                .entry(grid_cell(s, p))
-                .or_default()
-                .push(i);
-        }
+    if points.is_empty() {
+        return Ok(none());
     }
-    // the coincident vertex pairs (lower index first)
-    let mut close: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
-    for (i, &(p, tp, own, v)) in points.iter().enumerate() {
+    if points.len() == 1 {
         k.check_cancelled(OP)?;
-        let Some(grid) = grids.get(&own) else {
-            continue;
-        };
-        let [cx, cy, cz] = grid_cell(own, p);
-        let reach: i64 = i64::from(own.is_some());
-        for dx in -reach..=reach {
-            for dy in -reach..=reach {
-                for dz in -reach..=reach {
-                    let key = [
-                        cx.saturating_add(dx),
-                        cy.saturating_add(dy),
-                        cz.saturating_add(dz),
-                    ];
-                    for &j in grid.get(&key).into_iter().flatten() {
+        return Ok(none());
+    }
+    let mut scales: Vec<Option<i32>> = points.iter().map(|&(_, _, s, _)| s).collect();
+    scales.sort_unstable();
+    scales.dedup();
+    // the coincident vertex pairs (lower index first); lookup-only hash grids feed this
+    // deterministic `BTreeSet` so pair discovery order never affects downstream output.
+    let mut close: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
+    if scales.len() == 1 {
+        // Every vertex shares one tolerance scale: cache each vertex's cell once and probe
+        // `(0, 0, 0)` with `j > i` plus only the 13 lexicographically positive neighbor
+        // offsets so every pair of adjacent cells is checked once instead of twice.
+        const FORWARD_OFFSETS: [[i64; 3]; 13] = [
+            [0, 0, 1],
+            [0, 1, -1],
+            [0, 1, 0],
+            [0, 1, 1],
+            [1, -1, -1],
+            [1, -1, 0],
+            [1, -1, 1],
+            [1, 0, -1],
+            [1, 0, 0],
+            [1, 0, 1],
+            [1, 1, -1],
+            [1, 1, 0],
+            [1, 1, 1],
+        ];
+        if let Some(&own) = scales.first() {
+            let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+            let mut cells: Vec<[i64; 3]> = Vec::new();
+            for (i, &(p, _, _, _)) in points.iter().enumerate() {
+                let cell = grid_cell(own, p);
+                cells.push(cell);
+                grid.entry(cell).or_default().push(i);
+            }
+            for (i, (&(p, tp, _, v), &cell)) in points.iter().zip(&cells).enumerate() {
+                k.check_cancelled(OP)?;
+                if let Some(bucket) = grid.get(&cell) {
+                    for &j in bucket {
+                        if j <= i {
+                            continue;
+                        }
                         let Some(&(q, tq, _, w)) = points.get(j) else {
                             continue;
                         };
-                        if j == i {
-                            continue;
-                        }
                         let Some(d) = norm_up(q.x - p.x, q.y - p.y, q.z - p.z) else {
                             continue;
                         };
                         if d <= tp.min(tq) {
                             close.insert((v.min(w), v.max(w)));
+                        }
+                    }
+                }
+                if own.is_some() {
+                    let [cx, cy, cz] = cell;
+                    for [dx, dy, dz] in FORWARD_OFFSETS {
+                        let key = [
+                            cx.saturating_add(dx),
+                            cy.saturating_add(dy),
+                            cz.saturating_add(dz),
+                        ];
+                        if let Some(bucket) = grid.get(&key) {
+                            for &j in bucket {
+                                let Some(&(q, tq, _, w)) = points.get(j) else {
+                                    continue;
+                                };
+                                let Some(d) = norm_up(q.x - p.x, q.y - p.y, q.z - p.z) else {
+                                    continue;
+                                };
+                                if d <= tp.min(tq) {
+                                    close.insert((v.min(w), v.max(w)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // each scale's grid holds the vertices of that scale and of every coarser one
+        let mut grids: Vec<HashMap<[i64; 3], Vec<usize>>> =
+            (0..scales.len()).map(|_| HashMap::new()).collect();
+        for (i, &(p, _, own, _)) in points.iter().enumerate() {
+            for (&s, grid) in scales.iter().zip(grids.iter_mut()) {
+                if s > own {
+                    break;
+                }
+                grid.entry(grid_cell(s, p)).or_default().push(i);
+            }
+        }
+        for (i, &(p, tp, own, v)) in points.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let Ok(scale_idx) = scales.binary_search(&own) else {
+                continue;
+            };
+            let Some(grid) = grids.get(scale_idx) else {
+                continue;
+            };
+            let [cx, cy, cz] = grid_cell(own, p);
+            let reach: i64 = i64::from(own.is_some());
+            for dx in -reach..=reach {
+                for dy in -reach..=reach {
+                    for dz in -reach..=reach {
+                        let key = [
+                            cx.saturating_add(dx),
+                            cy.saturating_add(dy),
+                            cz.saturating_add(dz),
+                        ];
+                        for &j in grid.get(&key).into_iter().flatten() {
+                            if j == i {
+                                continue;
+                            }
+                            let Some(&(q, tq, _, w)) = points.get(j) else {
+                                continue;
+                            };
+                            let Some(d) = norm_up(q.x - p.x, q.y - p.y, q.z - p.z) else {
+                                continue;
+                            };
+                            if d <= tp.min(tq) {
+                                close.insert((v.min(w), v.max(w)));
+                            }
                         }
                     }
                 }
@@ -713,7 +821,8 @@ fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
                 if ve == v || wf == w || !coincide(ve, wf) {
                     continue;
                 }
-                let (Some(x), Some(y)) = (copy_of(b, e)?, copy_of(b, f)?) else {
+                let (Some(x), Some(y)) = (copy_of(k, b, e, cracks)?, copy_of(k, b, f, cracks)?)
+                else {
                     continue;
                 };
                 if x.kind != y.kind || x.faces.iter().any(|g| y.faces.contains(g)) {
@@ -849,12 +958,15 @@ fn join_root(
     v
 }
 
-/// The shell of an edge's first face use, its faces (each once) and whether it is a crack
-/// edge (a face on both sides of it: more than two of its uses on one face), as
-/// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy.
+/// The shell of an edge's first face use, its faces (each once) and whether it is kept apart, as
+/// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. An edge with a face on
+/// both of its sides is, where `cracks` leaves them, and always where that face's surface closes
+/// on itself in a direction or gives no answer.
 fn edge_faces(
+    k: &Kernel,
     b: &Brep,
     e: EdgeId,
+    cracks: Cracks,
 ) -> Result<(
     Option<crate::topology::ShellId>,
     Vec<crate::topology::FaceId>,
@@ -875,18 +987,55 @@ fn edge_faces(
             shell = eu1::faceuse_shell(b, fu)?;
         }
     }
-    // each face of a manifold edge holds two of its uses (an edge use and its mate)
-    let uses = faces.len();
     faces.sort_unstable();
+    // each side of the edge a face lies on holds two of its uses (an edge use and its mate)
+    let mut apart = false;
+    for uses in faces.chunk_by(|x, y| x == y) {
+        if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
+            apart = apart || cracks == Cracks::Left || closes_on_itself(k, b, f)?;
+        }
+    }
     faces.dedup();
-    let crack = uses > 2 * faces.len();
-    Ok((shell, faces, crack))
+    Ok((shell, faces, apart))
+}
+
+/// Whether the surface of `f` is closed in either direction within the B-rep tolerance; `true`
+/// for a surface that gives no answer.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; a cancelled surface query.
+fn closes_on_itself(k: &Kernel, b: &Brep, f: crate::topology::FaceId) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(true);
+    };
+    if matches!(
+        surface.kind(),
+        crate::surface::surface::SurfaceKind::Plane(_)
+    ) {
+        return Ok(false);
+    }
+    let tol = Some(b.tolerance());
+    let closed = || -> Result<bool> {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        Ok(surface
+            .is_closed(k, &domain, SurfParamType::U, tol, false)?
+            .0
+            || surface
+                .is_closed(k, &domain, SurfParamType::V, tol, false)?
+                .0)
+    };
+    match closed() {
+        Err(e) if e.is_cancelled() => Err(e),
+        answer => Ok(answer.unwrap_or(true)),
+    }
 }
 
 /// An edge as [`split_end_joins`] compares it with another: its faces and curve kind, `None`
-/// for a wire edge, an edge without a curve, or a crack edge, as [`TouchingEdge::may_copy`]
+/// for a wire edge, an edge without a curve or one kept apart, as [`TouchingEdge::may_copy`]
 /// refuses them.
-fn copy_of(b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
+fn copy_of(k: &Kernel, b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<TouchingEdge>> {
     let Some(curve) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
     };
@@ -894,21 +1043,25 @@ fn copy_of(b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
     let Some(start) = crate::topology::edge::start_vertex(b, e)? else {
         return Ok(None);
     };
-    let (shell, faces, crack) = edge_faces(b, e)?;
-    Ok((shell.is_some() && !crack).then_some(TouchingEdge {
+    let (shell, faces, apart) = edge_faces(k, b, e, cracks)?;
+    Ok((shell.is_some() && !apart).then_some(TouchingEdge {
         edge: e,
         start,
         ends: (0, 0),
         shell,
         faces,
-        crack,
+        apart,
         kind,
     }))
 }
 
 /// [`glue_self_touching_edges`] of the copies that share their two vertices: the pairs glued,
 /// `(surviving, deleted)`, all of them or none ([`glue_all_or_none`]).
-fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId, EdgeId)>> {
+fn glue_copies_sharing_ends(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cracks: Cracks,
+) -> Result<Vec<(EdgeId, EdgeId)>> {
     use std::collections::BTreeMap;
 
     use crate::topology::brep::p7::glue_edges_general;
@@ -941,7 +1094,7 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             ends,
             shell: None,
             faces: Vec::new(),
-            crack: false,
+            apart: false,
             kind: None,
         });
     }
@@ -956,7 +1109,7 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             continue;
         };
         touch.kind = Some(core::mem::discriminant(curve.kind()));
-        (touch.shell, touch.faces, touch.crack) = edge_faces(b, touch.edge)?;
+        (touch.shell, touch.faces, touch.apart) = edge_faces(k, b, touch.edge, cracks)?;
     }
     // Whether the two edges' curves are proved within `tol` of each other.
     let coincide = |b: &Brep, x: EdgeId, y: EdgeId| -> Result<bool> {
@@ -1315,8 +1468,12 @@ fn merge_boolean_with_driver_in(
     // (not upstream) counted, for tests of how many booleans an operation runs
     k.work_counters.add_boolean();
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
-    glue_self_touching_edges(k, &mut brep1)?;
-    glue_self_touching_edges(k, &mut brep2)?;
+    let cracks = match operation {
+        BooleanOperation::Difference | BooleanOperation::Intersection => Cracks::Glued,
+        _ => Cracks::Left,
+    };
+    glue_self_touching_edges(k, &mut brep1, cracks)?;
+    glue_self_touching_edges(k, &mut brep2, cracks)?;
     let primary_orig_slots = u32::try_from(brep1.faces().slot_count()).unwrap_or(u32::MAX);
     let other_orig_slots = u32::try_from(brep2.faces().slot_count()).unwrap_or(u32::MAX);
     let mut primary = Some(brep1);
@@ -2886,7 +3043,7 @@ mod tests {
 
     /// A [`TouchingEdge`] for [`copy_pairs`]: edge `e` between vertices 1 and 2 on `faces`
     /// in shell 0, a line.
-    fn touching(e: u32, faces: &[u32], crack: bool) -> TouchingEdge {
+    fn touching(e: u32, faces: &[u32]) -> TouchingEdge {
         use crate::topology::{FaceId, ShellId, VertexId};
         let line = segment([0.0; 3], [1.0, 0.0, 0.0]);
         TouchingEdge {
@@ -2895,7 +3052,7 @@ mod tests {
             ends: (1, 2),
             shell: Some(ShellId::from_index(0)),
             faces: faces.iter().map(|&f| FaceId::from_index(f)).collect(),
-            crack,
+            apart: false,
             kind: Some(core::mem::discriminant(line.kind())),
         }
     }
@@ -2993,34 +3150,44 @@ mod tests {
     }
 
     /// Three coincident edges in one bucket: the copies are checked against every face
-    /// already glued, not only the first edge's, so no face ends up on both sides of the
-    /// glued edge. Crack edges (a face on both sides) are never glued; true copies on distinct
-    /// faces all glue into the first; unproved geometry glues nothing.
+    /// already glued, not only the first edge's, so no two copies of one face are glued into one
+    /// edge. True copies on distinct faces all glue into the first, one with a face on both of
+    /// its sides too (#38620); unproved geometry glues nothing.
     #[test]
     fn copies_are_checked_against_every_face_already_glued() {
         // two copies on face 5 and a first edge on faces 1, 2: only one copy on face 5 joins
         let t = [
-            touching(0, &[1, 2], false),
-            touching(1, &[5, 6], false),
-            touching(2, &[5, 7], false),
+            touching(0, &[1, 2]),
+            touching(1, &[5, 6]),
+            touching(2, &[5, 7]),
         ];
         assert_eq!(glued(&t, true), vec![(0, 1)]);
         // three copies on distinct faces all glue into the first
         let t = [
-            touching(0, &[1, 2], false),
-            touching(1, &[3, 4], false),
-            touching(2, &[5, 6], false),
+            touching(0, &[1, 2]),
+            touching(1, &[3, 4]),
+            touching(2, &[5, 6]),
         ];
         assert_eq!(glued(&t, true), vec![(0, 1), (0, 2)]);
-        // a crack edge (face 5 on both sides) is not glued, as first or as copy
-        let t = [touching(0, &[5], true), touching(1, &[3, 4], false)];
+        // a copy with face 5 on both of its sides glues to one on two others, as first or as
+        // copy: the tip of a notch in the bottom face and the notch's two walls
+        let t = [touching(0, &[5]), touching(1, &[3, 4])];
+        assert_eq!(glued(&t, true), vec![(0, 1)]);
+        let t = [touching(0, &[3, 4]), touching(1, &[5])];
+        assert_eq!(glued(&t, true), vec![(0, 1)]);
+        // but not one kept apart
+        let mut t = [touching(0, &[5]), touching(1, &[3, 4])];
+        t[0].apart = true;
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
-        let t = [touching(0, &[3, 4], false), touching(1, &[5], true)];
+        t.reverse();
+        assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
+        // nor to a copy that has face 5 as well
+        let t = [touching(0, &[5]), touching(1, &[5, 3])];
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
         // a shared face with the first edge, or no coincidence proof: nothing
-        let t = [touching(0, &[1, 2], false), touching(1, &[2, 3], false)];
+        let t = [touching(0, &[1, 2]), touching(1, &[2, 3])];
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
-        let t = [touching(0, &[1, 2], false), touching(1, &[3, 4], false)];
+        let t = [touching(0, &[1, 2]), touching(1, &[3, 4])];
         assert_eq!(glued(&t, false), Vec::<(u32, u32)>::new());
     }
 
@@ -3618,5 +3785,67 @@ mod tests {
             .flat_map(|i| (0..12_u32).map(move |ei| 100_000 + i64::from(i) * 100 + i64::from(ei)))
             .collect();
         assert_eq!(edge_tags, expected_edges);
+    }
+
+    #[test]
+    fn split_end_joins_single_and_multi_scale_match_exact_pairs() {
+        use crate::math::Vec3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::vertex;
+
+        let mut k = Kernel::default();
+        // Two boxes touching along the shared edge (x=10, y=10, z in [0,10]):
+        // vertices along that edge coincide while living on separate shells.
+        let a = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let b = create_box(&mut k, Vec3::new(10.0, 10.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let combined = combine_disjoint_breps(&mut k, vec![a, b]).unwrap();
+
+        // Case 1: Single tolerance scale across all vertices (exercises the 14-cell half grid).
+        let single = split_end_joins(&k, &combined, Cracks::Left).unwrap();
+        assert_eq!(single.vertices.len(), 2);
+        assert_eq!(single.edges.len(), 1);
+        for &(keep, drop) in &single.vertices {
+            let p = combined.vertex(keep).unwrap().point;
+            let q = combined.vertex(drop).unwrap().point;
+            assert!((p - q).length() <= 1e-6);
+        }
+
+        // Case 2: Perturb one shared vertex slightly across a cell boundary within tol and mix
+        // tolerances (zero, tight 1e-6, and coarse 1e-2) so multi-scale grid runs.
+        let mut multi_b = combined;
+        let v_list = multi_b.vertex_list().to_vec();
+        let (keep0, drop0) = single.vertices[0];
+        multi_b.vertex_mut(drop0).unwrap().point += Vec3::new(2.0e-7, -2.0e-7, 1.0e-7);
+        for (idx, &v) in v_list.iter().enumerate() {
+            if v == keep0 || v == drop0 {
+                continue;
+            }
+            if idx % 3 == 0 {
+                multi_b.vertex_mut(v).unwrap().tolerance = 1.0e-2;
+            } else if idx % 3 == 1 && !single.vertices.iter().any(|&(a, b)| a == v || b == v) {
+                multi_b.vertex_mut(v).unwrap().tolerance = 0.0;
+            }
+        }
+        let multi = split_end_joins(&k, &multi_b, Cracks::Left).unwrap();
+        assert_eq!(multi.vertices, single.vertices);
+        assert_eq!(multi.edges, single.edges);
+        // Sanity check: every joined vertex pair still has live incident edges.
+        for &(keep, drop) in &multi.vertices {
+            assert!(!vertex::edges(&multi_b, keep, None).unwrap().is_empty());
+            assert!(!vertex::edges(&multi_b, drop, None).unwrap().is_empty());
+        }
+
+        // Case 3: Singleton vertex polls cancellation / fuel once before returning no joins,
+        // while an empty B-rep stays poll-free.
+        let empty_b = Brep::default();
+        let mut one_v_b = Brep::default();
+        let _ = one_v_b.add_vertex(Vec3::ZERO);
+        let mut k_zero_fuel = Kernel::default();
+        k_zero_fuel.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
+        assert!(split_end_joins(&k_zero_fuel, &empty_b, Cracks::Left).is_ok());
+        assert!(matches!(
+            split_end_joins(&k_zero_fuel, &one_v_b, Cracks::Left),
+            Err(SolidError::OutOfFuel { .. })
+        ));
     }
 }

@@ -1,6 +1,6 @@
 //! Sketch dimensions drawn as dimensions: extension lines from the measured geometry, a
 //! dimension line (or arc) with arrowheads, and the value centred on it; radius and diameter
-//! leaders with R / Ø, angles as an arc between the two lines, arc lengths with the arc mark,
+//! leaders with R / ⌀, angles as an arc between the two lines, arc lengths with the arc mark,
 //! driven (reference) dimensions in parentheses in a muted colour. The geometry comes from
 //! `solidcraft_sketch::dim_layout`.
 //!
@@ -24,6 +24,7 @@ use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
     ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
 };
@@ -869,7 +870,7 @@ pub(crate) fn toggle_radial_placement(app: &mut SolveApp) -> bool {
     true
 }
 
-/// Unmistakable `"R"` or `"Ø"` indicator for the editor when editing or placing a radial or
+/// Unmistakable `"R"` or `"⌀"` indicator for the editor when editing or placing a radial or
 /// linear-diameter dimension; `None` for lengths, angles, or ellipse half-axes.
 pub(super) fn radial_prefix(app: &SolveApp, e: &Edit) -> Option<&'static str> {
     if e.sheet.is_some() {
@@ -881,7 +882,7 @@ pub(super) fn radial_prefix(app: &SolveApp, e: &Edit) -> Option<&'static str> {
         })?;
         match c.kind {
             ConstraintKind::Radius { .. } if !matches!(shown_frame(half_axes, sk, &c.kind, None), Some(DimFrame::HalfAxis { .. })) => Some("R"),
-            ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => Some("Ø"),
+            ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => Some(DIAMETER_SIGN),
             _ => None,
         }
     };
@@ -1651,7 +1652,7 @@ fn freed(app: &SolveApp, constraint: &str) -> Option<(String, String)> {
 /// (`sketch.toggle_driven`), then takes the value (`parameters.change`), in one undo step. When
 /// the value is refused the design goes back to the checkpoint taken first, so it stays driven.
 fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<serde_json::Value, String> {
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let result = app
         .run("sketch.toggle_driven", json!({"constraint": constraint, "driven": false}))
@@ -1667,7 +1668,7 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        start.fold(&mut app.session.undo);
     }
     result
 }
@@ -1705,7 +1706,7 @@ fn dimension_value_or_definition(
 /// alone, unless it is the expression the dimension already has. One undo step takes both back;
 /// when either is refused the design goes back to the checkpoint taken first.
 fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
     let unchanged = e.driven.is_none() && app.session.doc.param(&e.param).is_some_and(|p| p.expr.trim() == e.expr.trim());
     let result = app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err)).and_then(|_| {
@@ -1720,7 +1721,7 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
     let forget = result.is_ok();
     let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
     if forget {
-        app.session.undo.truncate(depth + 1);
+        start.fold(&mut app.session.undo);
     }
     result
 }
@@ -1842,7 +1843,8 @@ pub(crate) enum Dragged {
 #[derive(Clone, Debug)]
 struct Drag {
     items: Vec<(Dragged, Vec2)>,
-    depth: usize,
+    /// The undo history before the drag, whose steps fold into one.
+    start: crate::undo_merge::GestureStart,
     press: Vec2,
     /// How far a drawing's objects have moved (`drawing.object.move` goes by steps); in a preview
     /// drag, the pointer's whole way.
@@ -2179,12 +2181,12 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
     if items.is_empty() {
         return;
     }
-    let depth = app.session.undo.len();
+    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
     let owned = undo_top(app);
     DRAG.with(|g| {
         *g.borrow_mut() = Some(Drag {
             items,
-            depth,
+            start,
             press,
             moved: Vec2::ZERO,
             preview,
@@ -2316,7 +2318,7 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         }
     });
     // Each step keeps the design as it was before it: the first, from before the drag, undoes it all.
-    app.session.undo.truncate(drag.depth + 1);
+    drag.start.fold(&mut app.session.undo);
 }
 
 /// Start dragging the text of the annotation plane dimension under `press` in the model view, or
@@ -2429,7 +2431,7 @@ pub(crate) fn finish_drag_with(app: &mut SolveApp, command: &str, params: &serde
     let done = app.session.execute(command, params).map(|_| ()).map_err(|e| e.to_string());
     match fold {
         Some((design, keep)) => fold_above(app, design, keep),
-        None => app.session.undo.truncate(drag.depth + 1),
+        None => drag.start.fold(&mut app.session.undo),
     }
     done
 }
@@ -2513,7 +2515,7 @@ pub fn frame_label(frame: &DimFrame, k: &ConstraintKind, expr: Option<&str>, dri
     label_marked(k, !matches!(frame, DimFrame::HalfAxis { .. }), expr, driven, units, decimals, angle_decimals)
 }
 
-/// The text shown for a dimension: the value (R / Ø for radius and diameter, degrees for
+/// The text shown for a dimension: the value (R / ⌀ for radius and diameter, degrees for
 /// angles), "fx: value" when an expression drives it, in parentheses when driven.
 pub fn label(k: &ConstraintKind, expr: Option<&str>, driven: bool, units: &str, decimals: u8, angle_decimals: u8) -> String {
     label_marked(k, true, expr, driven, units, decimals, angle_decimals)
@@ -2538,7 +2540,7 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
     };
     let num = match k {
         ConstraintKind::Radius { .. } if radius_mark => format!("R{num}"),
-        ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => format!("Ø{num}"),
+        ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => format!("{DIAMETER_SIGN}{num}"),
         _ => num,
     };
     let plain = expr.is_none_or(|e| {
@@ -5262,7 +5264,7 @@ mod tests {
         assert_eq!(frame_label(&half_axis, &minor, None, false, "mm", 2, 1), "8.00 mm");
         assert_eq!(frame_label(&half_axis, &minor, Some("width / 2"), true, "mm", 2, 1), "(fx: 8.00 mm)");
         let diameter = ConstraintKind::Diameter { c: 0, value: 0.001 * 25.4 };
-        assert_eq!(label(&diameter, None, false, "in", 2, 1), "Ø0.001 in");
+        assert_eq!(label(&diameter, None, false, "in", 2, 1), "⌀0.001 in");
         assert_eq!(crate::prefs::length_number(25.4 * (1.0 + 1e-12), "in", 2), "1.000");
         assert_eq!(crate::prefs::length_number(25.4, "in", 5), "1.00000");
         assert_eq!(crate::prefs::length_number(25.4, "cm", 2), "2.54");
@@ -5306,7 +5308,7 @@ mod tests {
         assert_eq!(label(&ConstraintKind::Length { l: 0, value: 25.5 }, Some("25,5 mm"), false, "mm", 2, 1), "25.50 mm");
         assert_eq!(label(&k, None, true, "mm", 2, 1), "(25.00 mm)");
         assert_eq!(label(&ConstraintKind::Radius { c: 0, value: 5.0 }, Some("5 mm"), false, "mm", 2, 1), "R5.00 mm");
-        assert_eq!(label(&ConstraintKind::Diameter { c: 0, value: 10.0 }, Some("10"), false, "mm", 2, 1), "Ø10.00 mm");
+        assert_eq!(label(&ConstraintKind::Diameter { c: 0, value: 10.0 }, Some("10"), false, "mm", 2, 1), "⌀10.00 mm");
         let a = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_4, flip: false };
         assert_eq!(label(&a, Some("45 deg"), false, "mm", 2, 1), "45.0°");
         // The angle label follows Angle decimals, as the Preferences sample does (#18231).

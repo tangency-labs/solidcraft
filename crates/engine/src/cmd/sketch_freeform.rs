@@ -132,6 +132,39 @@ fn record_crossings(a: &RecordCurve, b: &RecordCurve, cmd: &str) -> Result<Vec<V
     Ok(hits.into_iter().map(|hit| Vec2::new(hit.on_a[0], hit.on_a[1])).collect())
 }
 
+/// Where curves `a` and `b`, at least one of them free-form, meet away from their ends. None when
+/// neither is free-form or the crossings can't be found.
+pub(super) fn inner_crossings(sk: &Sketch, a: usize, b: usize) -> Vec<Vec2> {
+    let cmd = "sketch.offset";
+    let infinite = |c: usize| sk.curves.get(c).is_some_and(|c| c.infinite);
+    let mut budget = 100_000usize;
+    let mut find = || -> Result<Vec<Vec2>> {
+        match (sk.shape(a), sk.shape(b)) {
+            (Some(_), Some(_)) => Ok(Vec::new()),
+            (Some(shape), None) => support_hits(&Geometry::new(sk, b, cmd)?, &shape, infinite(a), &mut budget, cmd),
+            (None, Some(shape)) => support_hits(&Geometry::new(sk, a, cmd)?, &shape, infinite(b), &mut budget, cmd),
+            (None, None) => {
+                let others = Geometry::new(sk, b, cmd)?.records(cmd)?;
+                let mut hits = Vec::new();
+                for one in Geometry::new(sk, a, cmd)?.records(cmd)? {
+                    for other in &others {
+                        // Out of work: the crossings found so far are still crossings.
+                        let Some(left) = budget.checked_sub(100) else { return Ok(hits) };
+                        budget = left;
+                        hits.extend(record_crossings(&one, other, cmd)?);
+                    }
+                }
+                Ok(hits)
+            }
+        }
+    };
+    let mut hits = find().unwrap_or_default();
+    let ends: Vec<Vec2> =
+        [a, b].into_iter().filter_map(|c| sk.curves.get(c)?.kind.ends()).flat_map(|(p, q)| [p, q]).filter_map(|p| sk.point(p)).collect();
+    hits.retain(|q| ends.iter().all(|e| e.dist(*q) > 1e-4));
+    hits
+}
+
 /// Where other curves meet the target. Intersect the same supports in either target order.
 fn cuts(sk: &Sketch, ci: usize, geo: &Geometry, cmd: &str) -> Result<Vec<Boundary>> {
     let mut out = Vec::new();
@@ -499,7 +532,8 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
             sk.remove_curves(&[ci]);
             return Ok(json!({"deleted": true}));
         }
-        return Err(bad(cmd, "nothing to break at there"));
+        // An empty `points` says nothing about what crosses the curve or is on it.
+        return Err(if points.is_some() { bad(cmd, "nothing to break at there") } else { super::sketch_modify::no_break_place(cmd, closed) });
     }
     let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let ends = curve.kind.ends();

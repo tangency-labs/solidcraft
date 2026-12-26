@@ -265,6 +265,8 @@ fn a_pcurve_support_may_extend_past_its_edge_interval() {
 /// (`EFF_ZERO (1 + |t|)`, the scaled zero of its end knots) goes round: the kernel takes knots
 /// that close as one, so the span is empty and its control point bears on no parameter of the
 /// curve's domain. It is dropped, so no knot of the record repeats more than degree + 1 times.
+/// What is left ends at knot 1, short of its edge's end `1 + d`, so its end knots are moved to the
+/// edge's end: a pcurve that does not cover its edge cannot be read over the edge's interval.
 /// The span is the one a STEP import cut onto the parameter it computed for a vertex at a knot
 /// of a circle's form (NIST `nist_ftc_09_asme1_rd.stp` #5384: edge end `2 + 1.2785e-12` on the
 /// form's knot 2; solidcore#3387).
@@ -299,7 +301,7 @@ fn a_pcurve_span_shorter_than_the_kernels_knot_zero_goes_round() {
     assert_eq!(
         *pcurve,
         Curve2::Spline {
-            knots: vec![0.0, 0.0, 1.0, 1.0],
+            knots: vec![0.0, 0.0, 1.0 + d, 1.0 + d],
             points: vec![[0.0, 0.0], [1.0, 0.0]],
         }
     );
@@ -1100,6 +1102,39 @@ fn lumps_and_solids_touching_along_an_edge_go_round() {
     named.dedup();
     assert_eq!(named.len(), kernel_edges, "every kernel edge is named");
     round_trip(&mut k, "touching", &mut touching);
+}
+
+/// Two closed cavities in a block that share an edge, part of one, or only a corner: the
+/// material keeps one boundary round both where they share an edge, and the record gives each
+/// cavity its own shell and void, with its own copy of what they share. The block is
+/// 30 x 25 x 20 and each cavity 5 x 10 x 6: 15000 - 2 * 300 = 14400.
+#[test]
+fn cavities_touching_go_round() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let cut = |k: &mut Kernel, b: Brep, o: [f64; 3]| {
+        let tool = primitives::create_box(k, Vec3::new(o[0], o[1], o[2]), 5.0, 10.0, 6.0).unwrap();
+        boolean_difference(k, b, tool).unwrap()
+    };
+    // the whole edge, its far half shifted along it, and a corner alone
+    for (name, first_y, second_y) in [
+        ("edge", 5.0, 5.0),
+        ("part", 5.0, 11.0),
+        ("corner", 2.0, 12.0),
+    ] {
+        let mut k = kernel();
+        let block =
+            primitives::create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 30.0, 25.0, 20.0).unwrap();
+        let one = cut(&mut k, block, [5.0, first_y, 2.0]);
+        let mut two = cut(&mut k, one, [10.0, second_y, 8.0]);
+        assert!((volume(&k, &mut two) - 14_400.0).abs() < 1e-8, "{name}");
+        let (r, _) = round_trip(&mut k, name, &mut two);
+        assert_eq!(
+            (r.regions.len(), r.shells.len(), r.faces.len()),
+            (4, 3, 18),
+            "{name}"
+        );
+        assert_eq!(r.regions.iter().filter(|g| g.void).count(), 2, "{name}");
+    }
 }
 
 /// An analytic body's record: its curved faces are labels on their NURBS forms, its circles

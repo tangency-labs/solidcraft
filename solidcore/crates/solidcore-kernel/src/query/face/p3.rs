@@ -118,6 +118,8 @@
 //! - **Loops.** The trimmed-face search (WR-588) takes its cells from an explicit
 //!   stack, not recursion, bounded at `FACE_EXTREME_MAX_DEPTH` (16 halvings) and
 //!   `FACE_EXTREME_MAX_CELLS` (4096 cells); a cell past either counts with its own bound.
+//!   Not the fork's (#37200): a B-spline face's cells left at the cell limit are searched on,
+//!   the one with the greatest bound first, up to as many again ([`greatest_first`]).
 //!   Not the fork's (#21660): on a surface open both ways the search starts from the box of
 //!   the face's UV trims, not the surface's whole domain; a cell no trim box meets whose
 //!   middle is outside the face is set aside; a surface without a subpatch (an offset) is
@@ -156,6 +158,8 @@
 //!   interval, and stops after [`MAX_UV_STEP_OFF_ROUNDS`] rounds when the curve
 //!   derivative vanishes and the step-off never clamps). The bisector tries at most 6
 //!   angles per edge use. No recursion.
+
+mod greatest_first;
 
 use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
@@ -485,6 +489,52 @@ pub fn check_face_coordinates(
         let uv_domain = face.uv_domain;
         if surface_bounding_box(k, b, f, s, &uv_domain).is_ok_and(|e| box_beyond(&e)) {
             return refuse();
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a single loop use whose vertices or loose edge boxes reach a coordinate beyond
+/// [`crate::limits::MAX_COORDINATE_MAGNITUDE`] (`1e150`, HANG-29), matching the per-entity
+/// checks of [`check_face_coordinates`] for incremental face caches.
+pub(crate) fn check_loopuse_coordinates(
+    k: &Kernel,
+    b: &Brep,
+    lu: crate::topology::LoopuseId,
+    operation: &'static str,
+) -> Result<()> {
+    use crate::limits::exceeds_coordinate_bound as beyond;
+    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
+    let box_beyond = |e: &Extent3d| {
+        (0..3).any(|i| {
+            let (lo, hi) = (e.min_at(i), e.max_at(i));
+            lo <= hi && (beyond(lo) || beyond(hi))
+        })
+    };
+    let refuse = || {
+        Err(SolidError::invalid_input(
+            operation,
+            "face geometry coordinate above 1e150 (HANG-29)",
+        ))
+    };
+    for v in loopuse::vertices(b, lu, None)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
+        if b.vertex(v).is_ok_and(|v| point_beyond(v.point)) {
+            return refuse();
+        }
+    }
+    for e in loopuse::edges(b, lu, None)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(boxes) = qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
+            if boxes.normal.as_ref().is_some_and(box_beyond) {
+                return refuse();
+            }
         }
     }
     Ok(())
@@ -2681,7 +2731,8 @@ fn net_cell(net: &NetSurface, cell: &Extent2d, dir: Vec3) -> Result<Option<NetCe
 ///
 /// otherwise the cell is divided ([`cell_division`]: at the knots inside it, a way within
 /// one span left whole while the other has a knot inside, else at its middles; WR-651).
-/// A cell left at [`FACE_EXTREME_MAX_DEPTH`] or past [`FACE_EXTREME_MAX_CELLS`] counts
+/// A B-spline face's cells left at [`FACE_EXTREME_MAX_CELLS`] go to [`greatest_first::settle`]
+/// (#37200). Any other cell left at [`FACE_EXTREME_MAX_DEPTH`] or past that limit counts
 /// with its own bound (its enclosure's, else [`unsolved_cell_top`]). The cells are an explicit stack (no recursion), taken last
 /// first, as the fork's.
 ///
@@ -2961,6 +3012,24 @@ fn face_directed_max_with<'b>(
             divided += 1;
             divided > limits.max_cells
         };
+        // Not the fork's (#37200): at the cell limit the cells left, this one among them, are
+        // still to be cut finer where it matters most.
+        if let (true, Some(rounding), true) =
+            (divided > limits.max_cells, rounding, patch.is_some())
+        {
+            cells.push((cell, depth));
+            let search = greatest_first::Search {
+                face: f,
+                surface,
+                dir,
+                zone_tol,
+                rounding,
+                limits,
+            };
+            let left = std::mem::take(&mut cells);
+            best = greatest_first::settle(k, lb, &search, left, best, &mut set_aside, solve)?;
+            break;
+        }
         if exhausted {
             // The cell's own bound, never below `best`: no point of the cell lies above it
             // (#16249: its `-BIG_DOUBLE` threw away the box so far). Not the solver's
@@ -3243,6 +3312,16 @@ impl<O: LoopObject + PartialEq> CurveOnClassifyObjects<O> for LoopObjectCurves<'
 
     fn loop_id(&self, tgt_loop: O) -> Option<LoopId> {
         tgt_loop.as_loop()
+    }
+
+    fn direct_brep_boundary(&self) -> bool {
+        let v0 = EntityRef::Vertex(crate::topology::VertexId::from_index(0));
+        let e0 = EdgeId::from_index(0);
+        let v_ok =
+            O::from_topology(v0).is_some_and(|h| h != self.face && h.as_topology() == Some(v0));
+        let e_ok =
+            O::from_edge_curve(e0).is_some_and(|h| h != self.face && h.as_edge_curve() == Some(e0));
+        v_ok && e_ok
     }
 }
 
@@ -4166,6 +4245,30 @@ fn lies_on(
     Ok(ignored(drop)?.is_some_and(|d| d.success))
 }
 
+/// Not upstream (#29866): whether `curve` has a corner at `t`, its directions from the left
+/// and from the right apart by more than rounding. A direction that cannot be read counts as
+/// a corner, as it says nothing sure.
+///
+/// # Errors
+///
+/// The kernel's cancellation and unported evaluators.
+fn turns_at(k: &Kernel, curve: &Curve, t: f64) -> Result<bool> {
+    let mut directions = [Vec3::UNDEF; 2];
+    for (direction, from_left) in directions.iter_mut().zip([true, false]) {
+        let read = curve
+            .evaluate(k, t, 1, from_left, true)
+            .and_then(|e| pv(&e, OP_SECTOR))
+            .and_then(|at| at[1].unitize());
+        *direction = match read {
+            Ok(d) => d,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(true),
+        };
+    }
+    let [left, right] = directions;
+    Ok(left.distance(right) > EFF_ZERO_SQRT)
+}
+
 /// `SmFace::SectorClassifyCurveOn`: classifies the interval of a curve on face `f`
 /// that crosses the face boundary at an edge (both edge uses the same) or a vertex
 /// (two neighbouring edge uses of a loop) as inside or outside the face sector the
@@ -4536,12 +4639,41 @@ pub fn sector_classify_curve_on(
             inside = false;
         }
 
-        // were mostly done - unless on the first pass, or if any of the angles between
-        // tangents are less than 10 degrees, or if the dMinDist is less than tolerance
+        // were mostly done - unless on the first pass (away from a common point), or if any
+        // of the angles between tangents are less than 10 degrees, or if the dMinDist is
+        // less than tolerance
         let tol_factor = 20.0; // 2.0 is too small [B606 x-hatch] (But 50 is too big: prog_test)
         let ten_deg = 10.0 * PI / 180.0;
         let two_deg = 2.0 * PI / 180.0;
-        if count == 0
+        // Not upstream (#29866): where the edge uses and the curve leave one point, their
+        // tangents there bound the sector and place the curve in it exactly. Upstream
+        // stepped on from that first reading whatever the angles, up to samples 20
+        // tolerances apart: past a small circle's half turn, or off the end of a short
+        // edge onto a cone's apex, where the samples say nothing about the crossing. A
+        // block's underside cut a cone 1.05e-4 under its apex in a circle 1.575e-4 wide;
+        // the step of 1.6e-4 put the circle's end in the other sector, and the tip lost its
+        // seam. One point is judged at the default tolerance where the curve's is looser: a
+        // tolerance as wide as the face calls points across the whole face one, and the
+        // tangents at them bound no sector.
+        let one_point = curve_zone_tol_3d.min(crate::geom::tol::ZONE_TOL_3D) / 1000.0;
+        // A curve that turns there has two tangents, and the one read may be that of the
+        // span past the crossing (for a use that ends there): such a reading is stepped off,
+        // as upstream.
+        // The curve has to leave along the face too: across it, its tangent has no direction in
+        // the face to place (#40957: a chamfer 1e-4 larger than the step beside its edge, whose
+        // short end runs square to the step's face from its corner).
+        let along_face = match (tan1.cross(bin1).unitize(), curve_pv[1].unitize()) {
+            (Ok(normal), Ok(t)) => normal.dot(t).abs() < det::sin(ten_deg),
+            _ => false,
+        };
+        let at_crossing = count == 0
+            && !input.on_singularity
+            && first_max_dist < one_point
+            && along_face
+            && !turns_at(k, cp_curve, curve_param)?
+            && !turns_at(k, &eu1_curve, eu1_in.param)?
+            && !turns_at(k, &eu2_curve, eu2_in.param)?;
+        if (count == 0 && !at_crossing)
             || ang_eu1_eu2 < ten_deg
             || ang_eu1_curve < ten_deg
             || ang_eu2_curve < ten_deg
@@ -5161,6 +5293,83 @@ mod tests {
         let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
         let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, corners);
         calculate_tight_bounding_box(&k, &b, f).unwrap().max().z
+    }
+
+    /// #37200: a face that touches a plane along slanted trims is boxed to that plane. Over the
+    /// triangle with barycentric coordinates `a, b, c` the height field is
+    /// `27 (27 a b c)^2`: 27 at the triangle's centre, where `a b c` is greatest (1/27), and zero
+    /// with its slope along every side, never below. Its control points pass the plane in
+    /// every cell on a side, so the search reaches its cell limit, and the cells it had left
+    /// counted with bounds far below the plane.
+    #[test]
+    fn a_face_that_touches_a_plane_along_slanted_trims_is_boxed_to_it() {
+        const N: usize = 6;
+        // Polynomials in u and v, `[i][j]` the factor of `u^i v^j`.
+        type Poly = [[f64; N + 1]; N + 1];
+        let corners = [(0.1, 0.1), (0.9, 0.2), (0.4, 0.9)];
+        let times = |a: &Poly, b: &Poly| {
+            let mut out: Poly = [[0.0; N + 1]; N + 1];
+            for (i, j, k, l) in
+                (0..=N)
+                    .flat_map(|i| (0..=N).map(move |j| (i, j)))
+                    .flat_map(|(i, j)| {
+                        (0..=N - i).flat_map(move |k| (0..=N - j).map(move |l| (i, j, k, l)))
+                    })
+            {
+                out[i + k][j + l] += a[i][j] * b[k][l];
+            }
+            out
+        };
+        let mut root: Poly = [[0.0; N + 1]; N + 1];
+        root[0][0] = 27.0;
+        for i in 0..3 {
+            let ((x0, y0), (x1, y1), (x2, y2)) =
+                (corners[i], corners[(i + 1) % 3], corners[(i + 2) % 3]);
+            // zero along the side from corner 0 to corner 1, one at corner 2
+            let at = |x: f64, y: f64| (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+            let mut side: Poly = [[0.0; N + 1]; N + 1];
+            side[0][0] = at(0.0, 0.0) / at(x2, y2);
+            side[1][0] = -(y1 - y0) / at(x2, y2);
+            side[0][1] = (x1 - x0) / at(x2, y2);
+            root = times(&root, &side);
+        }
+        let height = times(&root, &root);
+        // Bernstein's coefficients of `u^a` over degree N are `C(i, a) / C(N, a)`.
+        let choose = |n: usize, k: usize| {
+            (0..k).fold(1.0, |c, t| c * (n as f64 - t as f64) / (t as f64 + 1.0))
+        };
+        let net: Vec<Vec<CPoint>> = (0..=N)
+            .map(|i| {
+                (0..=N)
+                    .map(|j| {
+                        let mut z = 0.0;
+                        for (a, row) in height.iter().enumerate() {
+                            for (b, c) in row.iter().enumerate() {
+                                z += c * choose(i, a) / choose(N, a) * choose(j, b) / choose(N, b);
+                            }
+                        }
+                        let (x, y) = (20.0 * i as f64 / N as f64, 20.0 * j as f64 / N as f64);
+                        CPoint::new(x, y, 27.0 * z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots: Vec<f64> = [0.0, 1.0].into_iter().flat_map(|t| [t; N + 1]).collect();
+        let nurb = NurbSurface::new(net, N, N, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let mut k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, &corners);
+        let bx = calculate_tight_bounding_box(&k, &b, f).unwrap();
+        // The search ends within the zone tolerance.
+        let tol = zone_tol3d(&k, b.face(f).unwrap().tolerance);
+        assert!(tol <= 1e-4, "the face's tolerance {tol}");
+        assert!(
+            bx.min().z <= 1e-9 && bx.min().z >= -tol - 1e-6,
+            "z min {}",
+            bx.min().z
+        );
+        assert!((bx.max().z - 27.0).abs() <= 1e-6, "z max {}", bx.max().z);
     }
 
     /// #16356's ridge: `g` rises to 1.2791354208441552 at v = 0.20863 (exact in rationals),
@@ -6582,6 +6791,113 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// [`sector_classify_curve_on`] at the corner (1, 0) of the square for a curve of the
+    /// default tolerance over `interval`, the square's bottom and right
+    /// edges, the ones that meet there, on `edges` where given, over their intervals.
+    fn classify_at_corner(
+        curve: &Curve,
+        interval: Extent1d,
+        orientation: OrientType,
+        edges: Option<[(Curve, Extent1d); 2]>,
+    ) -> SectorClass {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square_with_vertexuses(&mut b);
+        let (mut bottom_param, mut right_param) = (1.0, 0.0);
+        if let Some(edges) = edges {
+            (bottom_param, right_param) = (edges[0].1.max(), edges[1].1.min());
+            for (i, (edge_curve, interval)) in (0..).zip(edges) {
+                let edge = eu_edge(&b, EdgeuseId::from_index(i), OP_SECTOR).unwrap();
+                let edge = b.edge_mut(edge).unwrap();
+                edge.curve = Some(edge_curve);
+                edge.interval = interval;
+            }
+        }
+        let input = SectorClassifyInput {
+            eu1: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(1),
+                param: right_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Same,
+            },
+            eu2: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(0),
+                param: bottom_param,
+                zone_tol_3d: 1e-5,
+                orientation: OrientType::Opposite,
+            },
+            curve,
+            curve_interval: interval,
+            curve_orientation: orientation,
+            curve_zone_tol_3d: 1e-5,
+            on_singularity: false,
+            singularity_uv: Point2::new(0.0, 0.0),
+            uv_space_okay: true,
+        };
+        sector_classify_curve_on(&k, &mut b, f, &input).unwrap()
+    }
+
+    /// #29866: a curve with a corner at the crossing has two directions there, and the span
+    /// that counts is the one its interval runs along. The curve goes through the square's
+    /// corner (1, 0): one leg runs up and left into the square (3, 4 and 5 long), the other
+    /// comes from below left, so that its direction runs up and right, out of the square.
+    #[test]
+    fn a_curve_that_turns_at_the_crossing_is_classified_by_its_own_span() {
+        let (into, away, at) = ((0.7, 0.4), (0.7, -0.4), (1.0, 0.0));
+        // (points, whether the leg into the square is the first span)
+        for (points, first) in [([away, at, into], false), ([into, at, away], true)] {
+            let curve = polyline(&points);
+            for (span, inside) in [(first, true), (!first, false)] {
+                let (interval, orientation) = if span {
+                    (Extent1d::from_raw(0.0, 0.5), OrientType::Opposite)
+                } else {
+                    (Extent1d::from_raw(0.5, 1.0), OrientType::Same)
+                };
+                let r = classify_at_corner(&curve, interval, orientation, None);
+                assert_eq!(r.inside, inside, "{points:?}, first span: {span}");
+            }
+        }
+    }
+
+    /// The same for an edge that turns at the crossing. The face's corner at (1, 0) opens
+    /// 233 degrees, from the second edge, down and right, to the first, which comes along the
+    /// bottom; the first edge's curve goes on straight down. Read from there, that edge would
+    /// leave the corner straight up, and the curve, at 127 degrees, would lie past it.
+    #[test]
+    fn an_edge_that_turns_at_the_crossing_bounds_the_sector_by_its_own_span() {
+        let first = polyline(&[(0.0, 0.0), (1.0, 0.0), (1.0, -1.0)]);
+        let second = polyline(&[(1.0, 0.0), (1.6, -0.8)]);
+        let curve = polyline(&[(1.0, 0.0), (0.4, 0.8)]);
+        let unit = Extent1d::from_raw(0.0, 1.0);
+        let edges = [(first, unit), (second, unit)];
+        let r = classify_at_corner(
+            &curve,
+            curve.natural_interval(),
+            OrientType::Same,
+            Some(edges),
+        );
+        assert!(r.inside, "{r:?}");
+    }
+
+    /// #40957: a short curve that leaves the corner (1, 0) square to the face, a hair longer than
+    /// the tolerances. Its tangent has no part in the face, so the tangents at the corner do not
+    /// settle where it lies: it is stepped along, runs out, and is marked as doubtful.
+    #[test]
+    fn a_short_curve_that_leaves_across_the_face_is_not_settled_at_the_corner() {
+        for up in [1.0, -1.0] {
+            // (a spline, as a cut's curve is: a line among lines is read at the corner alone)
+            let long = 1.1e-4;
+            let points = vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, up * long, NOW),
+            ];
+            let net = NurbCurve::new(points, 1, vec![0.0, 0.0, long, long]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(net, 3, false));
+            let r = classify_at_corner(&curve, curve.natural_interval(), OrientType::Same, None);
+            assert!(r.possible_problem, "up {up}: {r:?}");
+        }
     }
 
     /// A curve that runs 2.5e-5 inside the bottom edge and then leaves the face: outside, with no

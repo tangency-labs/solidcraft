@@ -982,6 +982,265 @@ fn an_edge_on_the_start_cap_is_found_when_the_extrude_becomes_symmetric() {
     }
 }
 
+/// #22522: a projected edge keeps its curve where a later edit makes a cut touch the round side
+/// it lies on. The block's round side is highest at y = 28.5; the slope cut's corner is moved
+/// from beyond it to exactly that height, so the tool touches the side along one line and the
+/// kernel leaves a vertex there: the edge between the round side and the slope becomes two. The
+/// saved name then found neither piece, the sketch failed with "projected edge … is lost", and
+/// everything built on it failed too. The two pieces are still that one edge, so the sketch keeps
+/// its curve, with its id and its points, however the edge is seen: as an arc, a spline or a line.
+#[test]
+fn a_projected_edge_keeps_its_curve_where_a_cut_put_a_vertex_on_it() {
+    let (radius, half, top, low, rise) = (105., 33., 28.5, 0.5, 1.467_417_819_925_146_2);
+    let centre = Vec2::new(0., top - radius);
+    let corner = centre.y + f64::sqrt(radius * radius - half * half);
+    let point = |id: &str, x: f64, y: f64| serde_json::json!({"fixed": false, "id": id, "pos": [x, y]});
+    let line = |id: &str, a: usize, b: usize| serde_json::json!({"a": a, "b": b, "construction": false, "id": id, "type": "line"});
+    let extrude = |id: u64, name: &str, sketch: u64, curves: &[&str], extent: serde_json::Value, operation: &str, body: &str| {
+        serde_json::json!({
+            "id": id, "name": name, "type": "extrude", "body_names": [body], "extent": extent, "operation": operation,
+            "profiles": {"loops": [curves], "type": "curves"}, "sketch": sketch
+        })
+    };
+    let block = |end: f64| {
+        let doc = Document {
+            features: serde_json::from_value(serde_json::json!([
+                {
+                    "id": 1, "name": "Plan", "type": "sketch", "plane": {"name": "XY", "type": "origin"},
+                    "sketch": {
+                        "points": [
+                            {"fixed": true, "id": "origin", "pos": [0., 0.]},
+                            point("p1", -half, corner), point("p2", -half, 0.), point("p3", half, 0.), point("p4", half, corner),
+                            point("p5", centre.x, centre.y)
+                        ],
+                        "curves": [
+                            line("l1", 1, 2), line("l2", 2, 3), line("l3", 3, 4),
+                            {"a": 4, "b": 1, "c": 5, "construction": false, "id": "a1", "type": "arc"}
+                        ],
+                        "constraints": [], "counters": {"a": 1, "k": 0, "l": 3, "p": 5}
+                    }
+                },
+                extrude(2, "Block", 1, &["l1", "l2", "l3", "a1"], serde_json::json!({"convention": "total_distance", "direction": "positive", "distance": "60"}), "new_body", "Body1"),
+                {
+                    "id": 3, "name": "Side", "type": "sketch", "plane": {"name": "YZ", "type": "origin"},
+                    "sketch": {
+                        "points": [
+                            {"fixed": true, "id": "origin", "pos": [0., 0.]},
+                            point("p1", low, 0.), point("p2", end, rise * (end - low) / (top - low)), point("p3", end, 0.)
+                        ],
+                        "curves": [line("l1", 1, 2), line("l2", 2, 3), line("l3", 3, 1)],
+                        "constraints": [], "counters": {"k": 0, "l": 3, "p": 3}
+                    }
+                },
+                extrude(4, "Slope", 3, &["l1", "l2", "l3"], serde_json::json!({"distance": "0", "convention": "total_distance", "direction": "symmetric", "through_all": true}), "cut", "Body1"),
+            ]))
+            .unwrap(),
+            ..Document::default()
+        };
+        crate::format::read(&doc.to_json()).unwrap()
+    };
+    let evaluate = |doc: &Document| {
+        let mut model = crate::Model::new();
+        model.evaluate(doc);
+        model
+    };
+    // The edge between the round side and the slope, clear of its middle where the cut will touch.
+    let x = 10.;
+    let y = centre.y + f64::sqrt(radius * radius - x * x);
+    let pick = Vec3::new(x, y, rise * (y - low) / (top - low));
+    let whole = block(top + 5.);
+    let state = evaluate(&whole).state();
+    // On the ground plane the edge is an arc of the round side, from the front a slanted circle's
+    // arc (a weighted spline), and from the side a line it folds back over.
+    let mut saved = Vec::new();
+    for plane in [Plane::XY, Plane::XZ, Plane::YZ] {
+        let source = LinkSource::Edge { body: "Body1".into(), at: pick };
+        let resolved = crate::project::resolve(&whole, &BTreeMap::new(), &state, &plane, LinkKind::Project, &source).unwrap();
+        let name = crate::project::resolved_edge_name(&state, &resolved).unwrap();
+        assert!(!name.contains('~'), "the edge is whole: {name}");
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link(LinkKind::Project, resolved.source.clone(), &resolved.geom).unwrap();
+        sketch.links.iter_mut().find(|l| l.id == link).unwrap().edge_name = Some(name.clone());
+        saved.push((plane, sketch, link, name));
+    }
+    let kinds: Vec<_> = saved.iter().map(|(_, sketch, link, _)| sketch.curve_link_geom(sketch.link_curves(link)[0]).unwrap()).collect();
+    assert!(matches!(kinds[..], [LinkGeom::Arc { .. }, LinkGeom::Spline { .. }, LinkGeom::Line(..)]), "{kinds:?}");
+
+    // The edit: the slope's corner moves onto the round side's highest line.
+    let touching = block(top);
+    let state = evaluate(&touching).state();
+    let points = |g: &LinkGeom| match g {
+        LinkGeom::Line(a, b) => vec![*a, *b],
+        LinkGeom::Arc { c, a, b } => vec![*c, *a, *b],
+        LinkGeom::Spline { pts, nurbs, .. } => {
+            let weights = nurbs.iter().flat_map(|n| &n.weights).map(|w| Vec2::new(*w, 0.));
+            pts.iter().copied().chain(weights).collect()
+        }
+        other => panic!("{other:?}"),
+    };
+    for ((plane, before, link, name), was) in saved.iter().zip(&kinds) {
+        let split = crate::naming::edge_names(state.body("Body1").unwrap()).iter().filter(|n| n.starts_with(&format!("{name}~"))).count();
+        assert_eq!(split, 2, "the cut put a vertex on the edge");
+        let mut after = before.clone();
+        let placed = crate::project::Placed { component: 0, raw: &state };
+        let warnings = crate::project::refresh_sketch_links(&touching, &BTreeMap::new(), placed, &state, plane, &mut after, None, None, None)
+            .expect("the edge is found");
+        assert_eq!(warnings, Vec::<String>::new(), "nothing about the curve changed: {was:?}");
+        let now = after.link(link).unwrap();
+        assert!(!now.lost && now.edge_name.as_deref() == Some(name.as_str()), "the whole edge's name is kept");
+        let curves = |sketch: &Sketch| sketch.link_curves(link).iter().map(|i| sketch.curves[*i].id.clone()).collect::<Vec<_>>();
+        assert_eq!(curves(&after), curves(before), "the curve keeps its id");
+        let is = after.curve_link_geom(after.link_curves(link)[0]).unwrap();
+        assert_eq!(std::mem::discriminant(&is), std::mem::discriminant(was), "{was:?} -> {is:?}");
+        let (is, was) = (points(&is), points(was));
+        // The pieces end within the body's tolerance of the vertex, so the whole does as well.
+        assert!(is.len() == was.len() && is.iter().zip(&was).all(|(p, q)| p.dist(*q) < 1e-5), "{was:?} -> {is:?}");
+    }
+}
+
+/// #22522: the pieces of a split edge are read as one curve only where they are one: end to end
+/// on the same line, circle or spline, in whatever order and direction the body lists them.
+#[test]
+fn the_pieces_of_a_split_edge_join_only_into_the_curve_they_lie_on() {
+    use crate::project::joined_pieces;
+    let v = Vec2::new;
+    let on = |degrees: f64| v(1., 2.) + v(degrees.to_radians().det_cos(), degrees.to_radians().det_sin()) * 40.;
+    let arc = |from: f64, to: f64| LinkGeom::Arc { c: v(1., 2.), a: on(from), b: on(to) };
+    let line = |a: f64, b: f64| LinkGeom::Line(v(a, 2. * a), v(b, 2. * b));
+    let same = |got: Option<LinkGeom>, want: LinkGeom| match (got, want) {
+        (Some(LinkGeom::Line(a, b)), LinkGeom::Line(p, q)) => a.dist(p) < 1e-9 && b.dist(q) < 1e-9,
+        (Some(LinkGeom::Arc { c, a, b }), LinkGeom::Arc { c: o, a: p, b: q }) => c.dist(o) < 1e-9 && a.dist(p) < 1e-9 && b.dist(q) < 1e-9,
+        (Some(LinkGeom::Circle(c, r)), LinkGeom::Circle(o, q)) => c.dist(o) < 1e-9 && (r - q).abs() < 1e-9,
+        _ => false,
+    };
+    // Arcs in any order, also past half a turn and through the angle where the turn starts again.
+    assert!(same(joined_pieces(&[arc(170., 200.), arc(20., 90.), arc(90., 170.)]), arc(20., 200.)));
+    assert!(same(joined_pieces(&[arc(10., 250.), arc(300., 10.), arc(250., 280.)]), arc(300., 280.)));
+    assert!(same(joined_pieces(&[arc(10., 250.), arc(250., 10.)]), LinkGeom::Circle(v(1., 2.), 40.)), "a closed chain is the circle");
+    // A line's pieces run whichever way; the line keeps the first one's direction.
+    assert!(same(joined_pieces(&[line(3., 5.), line(3., -4.), line(9., 5.)]), line(-4., 9.)));
+    // An arc seen edge on folds back over its own end.
+    assert!(same(joined_pieces(&[line(0., 5.), line(5., 2.)]), line(0., 5.)));
+    // Not one curve: a gap, another circle, a bend, a parallel line, and unlike kinds.
+    assert_eq!(joined_pieces(&[arc(20., 90.), arc(91., 170.)]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), line(5.1, 9.)]), None);
+    assert_eq!(joined_pieces(&[arc(20., 90.), LinkGeom::Arc { c: v(1., 2.01), a: on(90.), b: on(170.) }]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), LinkGeom::Line(v(5., 10.), v(9., 18.1))]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), LinkGeom::Line(v(5., 10.01), v(9., 18.01))]), None);
+    assert_eq!(joined_pieces(&[line(0., 5.), arc(20., 90.)]), None);
+    assert_eq!(joined_pieces(&[]), None);
+    // A spline cut in three at its knots comes back on the control points it had; without its
+    // middle it does not.
+    let knots = vec![0., 0., 0., 0., 0.4, 0.7, 1., 1., 1., 1.];
+    let whole = solidcraft_kernel::projection::PlanarSpline {
+        degree: 3,
+        knots: knots.clone(),
+        points: vec![v(0., 0.), v(5., 18.), v(25., -5.), v(40., 9.), v(45., 20.), v(50., 1.)],
+        weights: vec![1., 0.8, 1.4, 0.9, 1.1, 1.],
+    };
+    let piece = |s: &solidcraft_kernel::projection::PlanarSpline| LinkGeom::Spline {
+        pts: s.points.clone(),
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(solidcraft_sketch::Nurbs { knots: s.knots.clone(), weights: s.weights.clone() }),
+    };
+    let nurbs = solidcraft_sketch::Nurbs { knots, weights: whole.weights.clone() };
+    let at = |t: f64| solidcraft_sketch::spline_point_mode(&whole.points, true, 3, false, Some(&nurbs), t);
+    let cut = solidcraft_kernel::projection::split_spline_at(&whole, &[at(0.4), at(0.7)], 1e-3).unwrap().unwrap();
+    let [first, middle, last] = cut.iter().map(piece).collect::<Vec<_>>().try_into().unwrap();
+    let Some(LinkGeom::Spline { pts, degree: 3, nurbs: Some(joined), .. }) = joined_pieces(&[last.clone(), first.clone(), middle]) else {
+        panic!("one spline")
+    };
+    assert_eq!(pts.len(), whole.points.len(), "no joint is left: {pts:?}");
+    for i in 0..=64 {
+        let t = f64::from(i) / 64.;
+        let p = solidcraft_sketch::spline_point_mode(&pts, true, 3, false, Some(&joined), t);
+        assert!(p.dist(at(t)) < 1e-7, "t = {t}: {p:?} against {:?}", at(t));
+    }
+    assert_eq!(joined_pieces(&[first, last]), None);
+}
+
+/// #36831 review: a piece of a split arc can be shorter than the gap its ends are compared within
+/// (0.014 µm here, against 0.02 µm). Its start then lies on its own end too, and the half circle it
+/// belongs to was read as closed, a whole circle in the sketch. The pieces are one arc in any order,
+/// the short one first, last or between the others, and one circle only where they go all round. Two
+/// short pieces side by side (5 nm each on a circle of radius 100) lie on each other's ends as well.
+#[test]
+fn a_short_piece_never_closes_the_open_arc_it_belongs_to() {
+    use crate::project::joined_pieces;
+    let on = |degrees: f64| Vec2::new(degrees.to_radians().det_cos(), degrees.to_radians().det_sin()) * 40.;
+    let c = Vec2::new(0., 0.);
+    let arc = |from: f64, to: f64| LinkGeom::Arc { c, a: on(from), b: on(to) };
+    let short = 0.00002;
+    assert!(on(0.).dist(on(short)) < 2e-5, "within the gap");
+    for (pieces, from, to) in [
+        ([arc(0., short), arc(short, 90.), arc(90., 180.)], 0., 180.),
+        ([arc(0., 90.), arc(90., 180. - short), arc(180. - short, 180.)], 0., 180.),
+        ([arc(0., 90.), arc(90., 90. + short), arc(90. + short, 180.)], 0., 180.),
+    ] {
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let shuffled = order.map(|i| pieces[i].clone());
+            let Some(LinkGeom::Arc { a, b, .. }) = joined_pieces(&shuffled) else {
+                panic!("{order:?} of {pieces:?}: {:?}", joined_pieces(&shuffled))
+            };
+            assert!(a.dist(on(from)) < 1e-9 && b.dist(on(to)) < 1e-9, "{order:?} of {pieces:?}: {a:?} to {b:?}");
+        }
+    }
+    let round = joined_pieces(&[arc(10., 10. + short), arc(10. + short, 10.)]);
+    assert!(matches!(round, Some(LinkGeom::Circle(_, r)) if (r - 40.).abs() < 1e-9), "{round:?}");
+    let wide = |radians: f64| Vec2::new(radians.det_cos(), radians.det_sin()) * 100.;
+    let cuts = [0., 5e-8, 1e-7, std::f64::consts::PI].map(wide);
+    let pieces = [0, 1, 2].map(|i| LinkGeom::Arc { c, a: cuts[i], b: cuts[i + 1] });
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let joined = joined_pieces(&order.map(|i| pieces[i].clone()));
+        let half = matches!(joined, Some(LinkGeom::Arc { a, b, .. }) if a.dist(cuts[0]) < 1e-9 && b.dist(cuts[3]) < 1e-9);
+        assert!(half, "two short pieces first, {order:?}: {joined:?}");
+    }
+    // with the other half they go all round
+    let whole = [pieces[2].clone(), LinkGeom::Arc { c, a: cuts[3], b: cuts[0] }, pieces[1].clone(), pieces[0].clone()];
+    let round = joined_pieces(&whole);
+    assert!(matches!(round, Some(LinkGeom::Circle(_, r)) if (r - 100.).abs() < 1e-9), "{round:?}");
+}
+
+/// #36831 review: two splines that only meet at the vertex, at a corner, are not the pieces of one.
+/// Joined end to end they make a valid curve with the corner in it, which the sketch would have
+/// taken for the lost edge. A circle's arc seen at a slant and cut at its quarter is one: as a
+/// quadratic it has a knot of its own there with a copy for each degree, as a corner would, and
+/// yet runs straight on.
+#[test]
+fn splines_that_meet_at_a_corner_are_not_the_pieces_of_one_edge() {
+    use crate::project::joined_pieces;
+    let spline = |degree: u8, points: &[[f64; 2]], weights: &[f64]| LinkGeom::Spline {
+        pts: points.iter().map(|&[x, y]| Vec2::new(x, y)).collect(),
+        control: true,
+        degree,
+        periodic: false,
+        nurbs: Some(solidcraft_sketch::Nurbs {
+            knots: [0., 1.].iter().flat_map(|&t| std::iter::repeat_n(t, usize::from(degree) + 1)).collect(),
+            weights: weights.to_vec(),
+        }),
+    };
+    let first = spline(3, &[[0., 0.], [1., 1.], [2., 1.], [3., 0.]], &[]);
+    let turned = spline(3, &[[3., 0.], [3., 1.], [4., 2.], [5., 2.]], &[]);
+    assert_eq!(joined_pieces(&[first.clone(), turned.clone()]), None, "a corner of 135°");
+    assert_eq!(joined_pieces(&[turned, first.clone()]), None, "in either order");
+    assert_eq!(joined_pieces(&[first, spline(3, &[[3., 0.], [2., 1.], [1., 3.], [0., 4.]], &[])]), None, "straight back");
+    // A corner of 90° whose legs are shorter than the gap between two pieces, the next ones along one line.
+    let fine = [spline(3, &[[-1., -1.], [-0.5, 0.], [-1e-6, 1e-6], [0., 0.]], &[]), spline(3, &[[0., 0.], [1e-6, 1e-6], [0.5, 0.], [1., -1.]], &[])];
+    assert_eq!(joined_pieces(&fine), None, "a corner in the last micrometre");
+    // Two quarters of the ellipse 40 by 20, from its right end over its top to its left end.
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let quarters =
+        [spline(2, &[[40., 0.], [40., 20.], [0., 20.]], &[1., half, 1.]), spline(2, &[[0., 20.], [-40., 20.], [-40., 0.]], &[1., half, 1.])];
+    let Some(LinkGeom::Spline { pts, degree: 2, nurbs: Some(nurbs), .. }) = joined_pieces(&quarters) else { panic!("one half of the ellipse") };
+    for i in 0..=64 {
+        let p = solidcraft_sketch::spline_point_mode(&pts, true, 2, false, Some(&nurbs), f64::from(i) / 64.);
+        let (x, y) = (p.x / 40., p.y / 20.);
+        assert!((x * x + y * y - 1.).abs() < 1e-9 && y > -1e-9, "{p:?} is off the ellipse");
+    }
+}
+
 /// #13464: a mesh's flat patch outline drops a corner part way along a side, even when single
 /// precision has moved it off the line (as an STL's corners are), and when the loop starts there.
 #[test]
@@ -1019,6 +1278,187 @@ fn a_small_mesh_patch_far_from_the_origin_keeps_its_corners() {
     let loops = crate::project3d::flat_outline(&mesh, Vec3::new(x + 0.5, 0.5, 0.0));
     assert_eq!(loops.len(), 1, "{loops:?}");
     assert_eq!(loops.first().map(Vec::len), Some(5), "four corners and the first again: {loops:?}");
+}
+
+/// A ring about Z from z = 0 to 10.1, its bore of radius 100 and its rim of radius 110, and the
+/// sheet y = 60 across it. The sheet meets the bore where x² + 60² = 100², in the two upright
+/// lines at x = ±80. It meets the ring's top in two lines along X instead.
+fn ring_and_sheet() -> ModelState {
+    use solidcraft_kernel::{BoolOp, boolean, cylinder, extrude_sheet};
+    let disc = cylinder(Vec3::ZERO, Vec3::Z, 110., 10.1).unwrap();
+    let bore = cylinder(Vec3::new(0., 0., -1.), Vec3::Z, 100., 13.).unwrap();
+    let across = cad_values::Seg2::Line { a: Vec2::new(-150., 60.), b: Vec2::new(150., 60.) };
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Ring".into(), boolean(&disc, &bore, BoolOp::Cut).unwrap().unwrap(), 1));
+    state.bodies.push(ModelBody::new("Sheet".into(), extrude_sheet(&Plane::XY, &[vec![across]], -5., 15.).unwrap(), 2));
+    state
+}
+
+/// The lines where the face picked at `at` on `body` meets the sheet of [`ring_and_sheet`], each its
+/// two ends, read from its exact curve and equal to the points drawn for it.
+fn meets_sheet(state: &ModelState, body: &str, at: Vec3) -> crate::Result<Vec<[Vec3; 2]>> {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let face = LinkSource::Face { body: body.into(), at };
+    let source = LinkSource::Intersection { a: Box::new(face), b: Box::new(LinkSource::Body { body: "Sheet".into() }) };
+    let found = crate::project::resolve(&Document::default(), &BTreeMap::new(), state, &Plane::XY, LinkKind::Include, &source)?;
+    assert_eq!(found.wires.len(), found.exact.len());
+    let line = |(drawn, exact): (&Vec<Vec3>, &Vec<solidcraft_sketch::WireCurve>)| {
+        let ([from, to], [piece]) = (drawn.as_slice(), exact.as_slice()) else { panic!("one straight piece: {drawn:?}") };
+        let curve = solidcraft_kernel::record_curve(&piece.curve).unwrap();
+        let [t0, t1] = piece.interval;
+        let on = |t: f64| curve.point(t).unwrap();
+        let ends = [on(t0), on(t1)];
+        assert!(ends[0].dist(*from) < 1e-6 && ends[1].dist(*to) < 1e-6, "drawn as it is: {ends:?} {drawn:?}");
+        for k in 1..8 {
+            let p = on(t0 + (t1 - t0) * f64::from(k) / 8.);
+            assert!(((p - ends[0]).len() + (ends[1] - p).len() - ends[0].dist(ends[1])).abs() < 1e-6, "straight: {p:?} of {ends:?}");
+        }
+        ends
+    };
+    Ok(found.wires.iter().zip(&found.exact).map(line).collect())
+}
+
+/// Whether `lines` are `want` and no others, in either order and direction.
+fn are_lines(lines: &[[Vec3; 2]], want: [[Vec3; 2]; 2]) -> bool {
+    let same = |[a, b]: [Vec3; 2], [c, d]: [Vec3; 2]| a.dist(c) + b.dist(d) < 1e-6 || a.dist(d) + b.dist(c) < 1e-6;
+    lines.len() == 2 && want.iter().all(|w| lines.iter().filter(|l| same(**l, *w)).count() == 1)
+}
+
+/// The upright lines at ±`x` over the ring's whole height: a round wall's crossing.
+fn upright(x: f64) -> [[Vec3; 2]; 2] {
+    [x, -x].map(|x| [Vec3::new(x, 60., 0.), Vec3::new(x, 60., 10.1)])
+}
+
+/// Where the sheet meets the ring's rim: x² + 60² = 110².
+fn rim_x() -> f64 {
+    f64::from(110 * 110 - 60 * 60).sqrt()
+}
+
+/// Points of the circle x² + y² = 100² off the sheet y = 60, x and y a Pythagorean pair: exact to
+/// rounding, all round the upper half, so they fall at the middle and at the ends of facets alike.
+fn round_the_bore() -> Vec<[f64; 2]> {
+    let pairs = [(3., 4., 5.), (5., 12., 13.), (8., 15., 17.), (7., 24., 25.), (20., 21., 29.), (12., 35., 37.), (9., 40., 41.), (28., 45., 53.)];
+    let around = |(a, b, c): (f64, f64, f64)| [[a, b], [b, a], [-a, b], [-b, a]].map(|[x, y]| [100. * x / c, 100. * y / c]);
+    pairs.into_iter().flat_map(around).filter(|[_, y]| (y - 60.).abs() > 1.).collect()
+}
+
+/// #40364: a point picked half way up the bore of a ring 20 thick lies 0.1 below its top once the
+/// ring is 10.1 thick. It is still on the bore: x² + y² = 100². The bore's display triangles
+/// leave it by more than 0.1 between their corners, so the top's triangles were nearer.
+#[test]
+fn an_intersection_side_picked_on_a_bore_near_its_edge_is_the_bore() {
+    let state = ring_and_sheet();
+    let wrong: Vec<_> = round_the_bore()
+        .into_iter()
+        .filter(|[x, y]| !are_lines(&meets_sheet(&state, "Ring", Vec3::new(*x, *y, 10.)).unwrap(), upright(80.)))
+        .collect();
+    assert!(wrong.is_empty(), "not the bore for the picks {wrong:?}");
+}
+
+/// #40364: a pick whose body is gone is on the body its point lies on, here half way up the bore.
+/// A block inside the bore has an upright edge 0.05 from the point, nearer than the bore's display
+/// triangles are between their corners.
+#[test]
+fn an_intersection_side_whose_body_is_gone_is_on_the_body_at_its_point() {
+    let ring = ring_and_sheet();
+    let wrong: Vec<_> = round_the_bore()
+        .into_iter()
+        .filter(|[x, y]| {
+            // The block's far corner is the point moved 0.05 towards the axis: 100 · 0.9995 = 99.95.
+            let (from, to) = (Vec3::ZERO, Vec3::new(x * 0.9995, y * 0.9995, 10.1));
+            let mut state = ring.clone();
+            state.bodies.insert(0, ModelBody::new("Block".into(), solidcraft_kernel::box_solid(from, to).unwrap(), 3));
+            !are_lines(&meets_sheet(&state, "Gone", Vec3::new(*x, *y, 5.)).unwrap(), upright(80.))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "not the ring's bore for the picks {wrong:?}");
+}
+
+/// A click on a curved face saves a point of its display triangles. On the ring's rim that is up to
+/// a thousandth of the ring's size, 0.31, inside the material: here 0.13, and 0.02 below the top. It
+/// is off every face, and the triangles of the flat top lie in the top, so it is on the rim.
+#[test]
+fn an_intersection_side_clicked_on_the_rims_triangles_is_the_rim() {
+    let state = ring_and_sheet();
+    let k = (110. - 0.13) / 100.;
+    let clicked = |[x, y]: [f64; 2]| Vec3::new(x * k, y * k, 10.08);
+    let wrong: Vec<_> =
+        round_the_bore().into_iter().filter(|p| !are_lines(&meets_sheet(&state, "Ring", clicked(*p)).unwrap(), upright(rim_x()))).collect();
+    assert!(wrong.is_empty(), "not the rim for the picks {wrong:?}");
+}
+
+/// A point on the ring's flat top is on the top, however near the bore: here 0.02 from it.
+#[test]
+fn an_intersection_side_picked_on_a_flat_face_beside_a_bore_is_the_flat_face() {
+    let state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    for [x, y] in round_the_bore() {
+        let at = Vec3::new(x * 1.0002, y * 1.0002, 10.1);
+        let lines = meets_sheet(&state, "Ring", at).unwrap();
+        assert!(are_lines(&lines, along), "not the top for the pick {at:?}: {lines:?}");
+    }
+}
+
+/// A point far from the body it was picked on, as after a move, still finds the nearest face: from
+/// (0, 40000, 5), over a hundred times the ring's size away, that is the rim.
+#[test]
+fn an_intersection_side_far_from_its_body_is_the_nearest_face() {
+    let state = ring_and_sheet();
+    let lines = meets_sheet(&state, "Ring", Vec3::new(0., 40_000., 5.)).unwrap();
+    assert!(are_lines(&lines, upright(rim_x())), "{lines:?}");
+}
+
+/// With the picked body gone, a body far away does not change which face is nearest: (0, 100.5, 10.6)
+/// is 0.5 above the ring's top and √(0.5² + 0.5²) from its bore, both more than the 0.31 the ring's
+/// display triangles may leave it by. The box is 2000 wide, so its own may leave it by 3.4.
+#[test]
+fn an_intersection_side_whose_body_is_gone_ignores_the_size_of_a_far_body() {
+    let mut state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    let top = |state: &ModelState| meets_sheet(state, "Gone", Vec3::new(0., 100.5, 10.6)).unwrap();
+    assert!(are_lines(&top(&state), along), "without the box: {:?}", top(&state));
+    let far = solidcraft_kernel::box_solid(Vec3::new(10_000., 0., 0.), Vec3::new(12_000., 2_000., 2_000.)).unwrap();
+    state.bodies.push(ModelBody::new("Far".into(), far, 3));
+    assert!(state.bodies[2].display_tol() > 1. && state.bodies[0].display_tol() < 0.4, "the box's triangles are coarser");
+    assert!(are_lines(&top(&state), along), "with the box: {:?}", top(&state));
+}
+
+/// A pick 2 mm above the ring, as left by a ring that got thinner, is on the top, 2 mm away, where the
+/// bore and the rim are √(2² + 5²) away. All faces are measured in one pass: a kernel call for each
+/// took 19 times as long on a plate with 1600 holes.
+#[test]
+fn an_intersection_side_off_its_body_measures_no_face_alone() {
+    let state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    let (lines, work) = crate::eval::cost_tests::measure(|| meets_sheet(&state, "Ring", Vec3::new(0., 105., 12.1)).unwrap());
+    assert!(are_lines(&lines, along), "{lines:?}");
+    assert_eq!(work.faces_alone, 0, "faces measured in a call of their own");
+}
+
+/// Work that was stopped chooses no face, even for a point that lies on one: some body may not
+/// have been measured.
+#[test]
+fn a_stopped_search_for_a_picked_face_is_stopped() {
+    let state = ring_and_sheet();
+    let bodies: Vec<_> = state.bodies.iter().collect();
+    let pick = || crate::project3d::picked_face(&bodies, Vec3::new(60., 80., 5.));
+    assert!(pick().unwrap().is_some_and(|(b, _)| b.name == "Ring"));
+    let stop = crate::kernel::Stop::new();
+    stop.stop();
+    let stopped = stop.within(pick).map(|found| found.map(|(_, face)| face));
+    assert!(matches!(stopped, Err(crate::DocError::Kernel(crate::kernel::KernelError::Stopped(_)))), "{stopped:?}");
+}
+
+/// A face pick on a mesh body, which holds no exact face, is refused as one, not as a lost face.
+#[test]
+fn an_intersection_side_on_a_mesh_body_is_refused_as_a_mesh() {
+    let mut state = ring_and_sheet();
+    let corners = [Vec3::ZERO, Vec3::new(200., 0., 0.), Vec3::new(0., 200., 0.), Vec3::new(0., 0., 50.)];
+    let sides = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    let mesh = solidcraft_kernel::mesh_body(&corners, &sides).unwrap();
+    state.bodies.push(ModelBody::new("Mesh".into(), mesh, 3));
+    let refused = meets_sheet(&state, "Mesh", Vec3::new(50., 50., 0.)).unwrap_err().to_string();
+    assert!(refused.contains("mesh") && !refused.contains("no longer exists"), "{refused}");
 }
 
 /// A ring turned from a rectangle on YZ about Z: each side of the rectangle makes one round face.
@@ -1507,6 +1947,7 @@ fn a_projected_plane_of_another_component_lands_where_the_two_planes_meet() {
                     a: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None, body: None }),
                     b: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None, body: None }),
                     old_frame: false,
+                    other_bisector: false,
                 },
             },
             Some("Mid"),

@@ -148,10 +148,12 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
   dimension of the profile, the **Anchor**, **Mirror** or **Angle** keeps them and moves the
   member to keep them (Bottom Middle with Offset B `50 mm` on a 40 mm tube, then a height of
   60 mm: the tube's bottom stays 50 mm from its line; Anchor **Top Middle** then puts its top
-  there). They are saved as the member's `locate` (the point of the section on the line), so
-  **Edit Feature** shows a member made with `locate` as the offsets from its anchor, and a
-  member placed by its anchor alone with both offsets empty (OK then adds no `locate`). Offsets that
-  cannot be applied (the point on the line would be past the largest profile, 10000 mm, or the
+  there). They are saved as the member's `offset`, measured from the anchor, so the member also
+  keeps them when a parameter changes the size of its section later. **Edit Feature** shows a member
+  made with `locate` as the offsets from its anchor too; it keeps its `locate` until you type an
+  offset or change its **Anchor** or the size of its profile. A member placed by its anchor alone has both offsets
+  empty. Offsets that
+  cannot be applied (more than 20000 mm, or the
   section cannot be laid out) are refused at **OK**, naming Offset A and Offset B; a value that
   is not a length yet leaves the section where it was until it is one.
 - **Hot points**: while the dialog is open, the view draws the section at the start of the first
@@ -276,7 +278,8 @@ projected lines or arcs), and the corner points when Corner Overrides is active 
 override is one row, **Corner 1**, **Corner 2**… in pick order: its type, its **Flip** (greyed for
 None and Mitre) and a bin that removes it, with a **Gap** row and a **Coped** row under it (Coped
 greyed but for a Butt or Auto corner; left alone it follows the frame's Coped, and it is saved only
-where it differs). The arrow on the Corner
+where it differs). With two or more corners picked, **All n corners** rows above them give
+them all one type, Gap and Coped at once (the type shows a dash while they differ). The arrow on the Corner
 Overrides line folds the rows away; picking another corner opens them again. Pointing at an overridden corner in the view lights
 its row (or the Corner Overrides line while the rows are folded).
 
@@ -588,6 +591,10 @@ placement axes, expressions and hole-pattern limits.
   with the section when its size changes; a located point does not, so a member stays attached at
   the same point of its section (`[0, 0]` keeps an angle's heel on the line whatever its leg
   lengths). Edit Feature keeps it.
+- `offset`: `[a, b]`, how far the profile is moved from its `anchor`, in mm along its own axes as
+  drawn (Offset A and Offset B). It is measured from the anchor at every rebuild: a beam whose top is
+  30 mm below its line (`"anchor": "top", "offset": [0, -30]`) stays there when its height changes.
+  Give `locate` or `offset`, not both.
 - **Orientation**: the profile's y points up (world +Z) as far as the line allows and its x is
   square to the line and to y (x × y runs along the line, so on a line along +X the profile's x is
   world +Y); a vertical member's x is world +X. `angle` (an angle expression) turns the profile
@@ -608,10 +615,10 @@ placement axes, expressions and hole-pattern limits.
   A continuous member uses `names: {"$path": "Main hoop"}` so its name survives reversing
   the path or changing the first selected segment.
 
-- `groups` (`[{lines, anchor?, locate?, angle?, mirror?, body_name?}]`): several groups of lines
+- `groups` (`[{lines, anchor?, locate?, offset?, angle?, mirror?, body_name?}]`): several groups of lines
   in the feature's one profile, each placed and named its own way. Each group lists its lines, and
-  no line is in two groups. With `groups`, give `lines`, `anchor`, `locate`, `angle`, `mirror` and
-  `body_name` in each group, not beside them. A feature with one group saves as before, so designs without
+  no line is in two groups. With `groups`, give `lines`, `anchor`, `locate`, `offset`, `angle`, `mirror`
+  and `body_name` in each group, not beside them. A feature with one group saves as before, so designs without
   groups don't change. `corner`, `corners`, `flip`, `fit_ends`, `coped` and `gap` stay beside the
   groups and finish the whole frame (a `corners` entry may list lines of different groups); with
   them every group has the same `mirror`.
@@ -724,8 +731,16 @@ centre of its profile's bounding box, so it stays where it is.
   may be a straight edge, a sketch line or an axis; a line along the member, or a curve, is refused.
 - A side can lie parallel to a line in two ways, 180° apart. The command takes the one nearest the
   member's current turn; to get the other, type the angle yourself and add 180.
+- **Line 1** and **Line 2** move the turned member square to its own line, without tilting it, until its outside just
+  touches both, seen along the member. It stays on the side of each line its centre is on. With only one of them
+  picked, the Parallel To line is the second; with no Parallel To either, the member moves straight to the one line.
+  The outside is the profile's real outline, rounded corners included. Lines that are parallel, run along the member
+  or pass through its centre are refused.
+- The move is worked out once and stored as **Move Across** and **Move Up**, along the profile's x and y as they lie
+  before this turn; the lines are not stored. Edit the two lengths, or set them to 0 to put the member back on its
+  line. Its corners, trims, end caps and connectors follow it.
 - Each OK adds one **Rotate** step to the timeline after the Frame Member. A later step for the
-  same member wins over an earlier one. A step whose angle does not evaluate reports its error
+  same member wins over an earlier one, its move included. A step whose angle or move does not evaluate reports its error
   alone, and the member stays as the steps before it left it.
 - Names don't change: the member keeps its body name, and its end caps and other references follow.
 - Members inside components are not supported yet: the command refuses a member in another
@@ -738,7 +753,8 @@ centre of its profile's bounding box, so it stays where it is.
 
 `face` is a pick as the view makes it (a world point on the face, its body and face index);
 `parallel_to` is a `{sketch, curve}` line or an edge or axis pick. Give `angle` or `parallel_to`;
-when both are given, `parallel_to` wins. **Edit Feature** reopens the step with its angle.
+when both are given, `parallel_to` wins. `line_1` and `line_2` take the same picks as `parallel_to`; without them
+`move_across` and `move_up` give the move (default 0). **Edit Feature** reopens the step with its angle and move.
 
 ## Trim/Extend
 

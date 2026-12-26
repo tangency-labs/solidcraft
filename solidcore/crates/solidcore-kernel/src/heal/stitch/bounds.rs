@@ -1774,6 +1774,63 @@ fn centred(
     Ok((upper, used))
 }
 
+/// Cells [`proved_apart`] encloses for one point before it gives the point up.
+const APART_BUDGET: usize = 256;
+
+/// Whether `first` over `a` is proved to leave `second` over `b` by more than `tol`: one of three
+/// points of `first` lies farther than `tol` from every point of `second`. `true` is a proof
+/// (every distance is a lower bound over a box of `second`), so every pairing of the two curves'
+/// points has a pair farther apart than `tol`, and no bound of [`curves`] over all of both, under
+/// any correspondence, is `tol` or less. `false` says nothing.
+///
+/// The cells of `second` that may come within `tol` of the point are halved, level by level. A
+/// cell wholly within `tol` of it ends the search for that point at once, so two curves that do
+/// lie together cost a few boxes, where the largest gap of two that do not is found by
+/// [`curves`] with thousands.
+pub(crate) fn proved_apart(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let ar = checked_range(a)?;
+    let br = checked_range(b)?;
+    let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
+    'point: for s in [0.5, 0.25, 0.75] {
+        let along = |r: [f64; 2], clip: Ivl| (r[0] + (r[1] - r[0]) * s).max(clip.lo).min(clip.hi);
+        let p = p_curve.enclosure(Ivl::from(along(a, ar)))?;
+        // The point of `second` at the same share of its range is within `tol`: no proof here.
+        let paired = q_curve.enclosure(Ivl::from(along(b, br)))?;
+        if norm(difference(p, paired))? <= tol {
+            continue;
+        }
+        let mut used = 0_usize;
+        let mut cells = vec![(br.lo, br.hi)];
+        while !cells.is_empty() {
+            used += cells.len();
+            if used > APART_BUDGET {
+                continue 'point;
+            }
+            let mut near = Vec::new();
+            for (lo, hi) in cells {
+                let gap = difference(p, q_curve.enclosure(Ivl::new(lo, hi))?);
+                if norm_lower(gap)? > tol {
+                    continue;
+                }
+                let m = 0.5 * (lo + hi);
+                if norm(gap)? <= tol || !(lo < m && m < hi) {
+                    continue 'point;
+                }
+                near.extend([(lo, m), (m, hi)]);
+            }
+            cells = near;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
     curves_within(first, a, second, b, f64::NEG_INFINITY)
