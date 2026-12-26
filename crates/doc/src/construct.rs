@@ -575,7 +575,7 @@ pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
 pub(crate) fn pattern_reference_edge(st: &ModelState, at: Vec3, name: Option<&str>) -> Result<(Vec3, Vec3)> {
     let (body, edge) = if let Some(name) = name {
         bodies(st)
-            .filter_map(|b| crate::naming::locate_edge(b, name, at).ok().map(|hit| (b, hit)))
+            .filter_map(|b| crate::name_lookup::locate_line_edge(b, name, at).ok().map(|hit| (b, hit)))
             .min_by(|(_, a), (_, b)| a.point.dist(at).total_cmp(&b.point.dist(at)))
             .map(|(body, hit)| (body, hit.edge))
             .ok_or_else(|| DocError::reselect(name))?
@@ -1364,7 +1364,7 @@ pub fn straight_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
     let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };
     let (_, d) = match g {
         GeoRef::Edge { at, name } => {
-            let (b, i, _) = edge_pick(st, *at, name)?;
+            let (b, i) = supporting_edge(st, *at, name)?;
             kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))?
         }
         GeoRef::Face { .. } => return Err(bad("pick a straight edge, line or axis")),
@@ -2128,7 +2128,9 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                 .map(|(b, ..)| b)
                 .or_else(|_| {
                     let (body, edge) = supporting_edge(ctx.st, *at, name)?;
-                    kernel::datum::edge_circle(&body.body, edge)?;
+                    if kernel::datum::edge_line(&body.body, edge).is_err() {
+                        kernel::datum::edge_circle(&body.body, edge)?;
+                    }
                     Ok::<_, DocError>(body)
                 })
                 .map(|b| vec![b.definition_name().to_string()])
@@ -2169,7 +2171,7 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
         AxisDef::ThroughFace { face } => line(ctx, face),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
-                let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+                let (b, i) = supporting_edge(ctx.st, *at, name)?;
                 kernel::datum::edge_line(&b.body, i).map_err(|e| worded(Asked::AxisEdge, e))
             }
             _ => line(ctx, edge),

@@ -273,7 +273,7 @@ fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Result<Option<&'
 fn find_edge(b: &ModelBody, k: usize, p: Vec3, name: Option<&str>, exact: bool) -> Result<(Vec3, Vec3, usize)> {
     let size = b.body.size().max(1e-9);
     let by_name = match name.filter(|n| !n.is_empty()) {
-        Some(n) => Some(crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge),
+        Some(n) => Some(crate::name_lookup::locate_line_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge),
         None => None,
     };
     let i = match by_name {
