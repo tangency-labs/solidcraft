@@ -11,6 +11,10 @@ use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
+/// Every command added after the viewport inventory needs a checked form
+/// definition for its modes or a reason why it never starts a tool.
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
 /// Rectangles: Shift forces a square (`SquareRectangle`). Shift does not snap to a midpoint here
@@ -533,6 +537,8 @@ pub(crate) fn center_arc_sweep(t: &Tool, end: Vec2) -> f64 {
 
 pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     crate::sketch_tools::with_clicked_tool(app, |app| click(app, proj, pos, shift));
+    // Its point took the held snap: the next one starts afresh.
+    crate::snap_cycle::release(app);
 }
 
 fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {

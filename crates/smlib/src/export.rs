@@ -43,6 +43,7 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
+use solidcore_record::brep::blend::BlendDefinition;
 
 use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
@@ -205,7 +206,7 @@ impl Brep {
     fn with_definitions(&self, record: &mut b::Brep, order: &Order) -> Res<()> {
         let definitions = crate::core::definition::definitions(self.core()).map_err(ExportError::Smlib)?;
         for (i, definition) in definitions.into_iter().enumerate() {
-            let Some(definition) = definition else { continue };
+            let Some(mut definition) = definition else { continue };
             let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
             let face = record.faces.get_mut(at).ok_or_else(|| invalid("a face the record does not have"))?;
             let net = face.nurbs.as_ref().unwrap_or(&face.surface);
@@ -213,6 +214,10 @@ impl Brep {
                 continue;
             }
             let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            if let BlendDefinition::Offset(offset) = &mut definition {
+                offset.bound = crate::core::call::ops("offset bound", || solidcore_ops::blend_definition::offset_bound_as_read(offset, &net))
+                    .map_err(ExportError::Smlib)?;
+            }
             face.surface = b::Surface::Blend { definition: Box::new(definition) };
             face.nurbs = Some(net);
         }
@@ -633,7 +638,15 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 let (o, d) = (v3(flat.f(EDGE_LINE_ORIGIN), lines, "line")?, v3(flat.f(EDGE_LINE_DIRECTION), lines, "line")?);
                 lines += 1;
                 // The C side maps a line's trims onto the line's STEP parameter, the record's.
-                (b::Curve::Line { start: o, end: [o[0] + d[0], o[1] + d[1], o[2] + d[2]] }, None, r, Some([1.0, 0.0]))
+                // Its second point lies as far on as the edge needs to keep its direction: one
+                // direction from the first, and further only where rounding would move the edge's end.
+                let n = cad_geom::forms::line_reach(o, d, r);
+                (
+                    b::Curve::Line { start: o, end: [o[0] + d[0] * n, o[1] + d[1] * n, o[2] + d[2] * n] },
+                    None,
+                    [r[0] / n, r[1] / n],
+                    Some([1.0 / n, 0.0]),
+                )
             }
             CURVE_CIRCLE => {
                 let f = conic_frame(

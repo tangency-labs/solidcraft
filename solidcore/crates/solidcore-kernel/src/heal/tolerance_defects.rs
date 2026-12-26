@@ -1831,9 +1831,10 @@ pub(super) struct EditCheckScope<'a> {
     pub(super) cut: bool,
 }
 
-/// Runs `edit` inside a `Brep::with_rollback` transaction, also rolling back `env`'s records and
-/// attributes on refusal or soft error, and rejecting any edit that grows a watched tolerance or
-/// introduces a new local SMLib check failure on the surviving affected faces and edges.
+/// Runs `edit` so that a refusal or a soft error leaves nothing of it, in `b` or in `env`'s
+/// records and attributes, and rejects any edit that grows a watched tolerance or introduces a
+/// new local SMLib check failure on the surviving affected faces and edges. What it copies to
+/// put back is what the edit and its checks write ([`Brep::with_undo_log`]), not the body.
 pub(super) fn try_certified_edit<T>(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1846,41 +1847,47 @@ pub(super) fn try_certified_edit<T>(
     ) -> Result<std::result::Result<T, Refusal>>,
 ) -> Result<std::result::Result<T, Refusal>> {
     let tols = snapshot_tolerances(b, scope.watched_edges, scope.extra_vertices)?;
-    let saved_records = env.records.clone();
     let saved_attributes = env.attributes.clone();
-    let out = b.with_rollback(
-        |b| {
-            let before = local_check(k, b, scope.check_faces, scope.check_edges)?;
-            let res = match edit(k, b, env)? {
-                Ok(v) => v,
-                Err(why) => return Ok(Err(why)),
-            };
-            let mut rebind_edges = scope.check_edges.to_vec();
-            rebind_edges.extend(face_incident_edges(b, scope.check_faces)?);
-            rebind_affected_edges(b, env, &rebind_edges)?;
-            if tolerances_grew(b, &tols) {
-                return Ok(Err(Refusal::TrimWouldGrow { cut: scope.cut }));
-            }
-            let after = match local_check(k, b, scope.check_faces, scope.check_edges) {
-                Ok(c) => c,
-                Err(e) if is_fatal_error(&e) => return Err(e),
-                Err(_) => return Ok(Err(Refusal::CheckRegressed { cut: scope.cut })),
-            };
-            let regressed = match (before.as_ref(), after.as_ref()) {
-                (Some(before), Some(after)) => after.regressed_from(before),
-                _ => false,
-            };
-            if regressed {
-                return Ok(Err(Refusal::CheckRegressed { cut: scope.cut }));
-            }
-            Ok(Ok(res))
-        },
-        |r| matches!(r, Ok(Ok(_))),
-    );
-    if !matches!(out, Ok(Ok(_))) {
-        *env.records = saved_records;
+    let records = env.records.undo_point();
+    let tried = catch_unwind(AssertUnwindSafe(|| {
+        b.with_undo_log(
+            |b| {
+                let before = local_check(k, b, scope.check_faces, scope.check_edges)?;
+                let res = match edit(k, b, env)? {
+                    Ok(v) => v,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let mut rebind_edges = scope.check_edges.to_vec();
+                rebind_edges.extend(face_incident_edges(b, scope.check_faces)?);
+                rebind_affected_edges(b, env, &rebind_edges)?;
+                if tolerances_grew(b, &tols) {
+                    return Ok(Err(Refusal::TrimWouldGrow { cut: scope.cut }));
+                }
+                let after = match local_check(k, b, scope.check_faces, scope.check_edges) {
+                    Ok(c) => c,
+                    Err(e) if is_fatal_error(&e) => return Err(e),
+                    Err(_) => return Ok(Err(Refusal::CheckRegressed { cut: scope.cut })),
+                };
+                let regressed = match (before.as_ref(), after.as_ref()) {
+                    (Some(before), Some(after)) => after.regressed_from(before),
+                    _ => false,
+                };
+                if regressed {
+                    return Ok(Err(Refusal::CheckRegressed { cut: scope.cut }));
+                }
+                Ok(Ok(res))
+            },
+            |r| matches!(r, Ok(Ok(_))),
+        )
+    }));
+    let keep = matches!(tried, Ok((Ok(Ok(_)), _)));
+    let copied = env.records.settle_undo(records, keep);
+    if !keep {
         *env.attributes = saved_attributes;
     }
+    let (out, records) = tried.unwrap_or_else(|panic| resume_unwind(panic));
+    k.work_counters
+        .add_heal_undo_records(copied.saturating_add(records));
     out
 }
 
