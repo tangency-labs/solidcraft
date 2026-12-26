@@ -1,0 +1,1 @@
+| crates/look/icons/design/svg/model/joint_plate.svg | SolidCraft contributors | Original; canonical isometric projection, analytic tube ends and bolt holes | SolidCraft Brand and Interface Licence (LICENSE-BRAND) |

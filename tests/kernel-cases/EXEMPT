@@ -370,6 +370,7 @@ frame.export_cope_dxf             a cope's 1:1 DXF wrap template: crates/engine/
 frame.gusset                      support contact, placement and editing in engine frame_tests.rs and UI dialogs_frame_tests.rs
 frame.joint_plate                 plates, packers and refusals tested in crates/engine/src/cmd/frame_tests.rs
 frame.joint_plate.check           a joint plate's checks; tested in crates/engine/src/cmd/frame_tests.rs
+frame.joint_plate.joints          the joints in a face's plane; tested in crates/engine/src/cmd/frame_tests.rs
 frame.multi_trim                  sets one corner of a Frame Member; tested in crates/engine/src/cmd/frame_tests.rs
 frame.plate                       tested in crates/engine/src/cmd/frame_tests.rs and crates/ui-egui/src/dialogs_frame_tests.rs
 frame.profile.list                a listing of the profile library

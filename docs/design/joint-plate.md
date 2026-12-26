@@ -399,8 +399,10 @@ Eurocode set, in full:
   - p ≤ min(14t, 200);
   - staggered rows: gauge 1.2 d₀ with every pair ≥ 2.4 d₀ apart (note 5).
 - **Distance to a tube end:** e₁ is measured "to the adjacent end of any part" (1.5).
-- **Holes (EN 1090-2:2018):** clearances from Table 11; punching allowed when t ≤ 1.4 d₀
-  (6.6.3), with its note on fatigue, slip-resistant and lap joints above 8.8.
+- **Holes (EN 1090-2:2018):** clearances from Table 11; punching allowed when the nominal
+  thickness is no greater than the nominal hole diameter, t ≤ d₀ (6.6.3), with its note on
+  fatigue, slip-resistant and lap joints above 8.8. What EXC3 and EXC4 ask of punched holes
+  (reaming) is not confirmed: a punched plate in those classes gets a note to check it by hand.
 - **Setscrew engagement (EN 1993-1-8:2024 Table 5.10):** by bolt class and steel grade, M12–M36.
 - **Edge finish (ISO 8501-3):** grades P1–P3, with P3 needing a radius of at least 2 mm.
 - **Welds:** the fillet and flare rules in 6.5.
@@ -501,12 +503,19 @@ on rule values and lengths, not coordinates.
    run the recipe in `solidcraft_feature_frames::ops::frame_joint_plate` (the plate's choices in
    `solidcraft_feature_frames::joint_plate`, its geometry in `cad_geom::plate_layout`, the packers'
    hole subtraction through `solidcraft_kernel::planar_regions_boolean`). The values cross as
-   `solidcraft_feature_frames::joint_plate_data`.
+   `solidcraft_feature_frames::joint_plate_data`. The joints on a picked face come from
+   `joint_plate_find_joints`, and the checks take a staggered pair's spacing from
+   `joint_plate_stagger_pair`.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
-   the edges.
+   the edges: the chamfers at the layout's edge points (`outline_points`, and each hole's bore
+   point from `joint_plate_bore_point`), then each bevel tool (`BevelTool`, a loft or a revolve)
+   cut away.
 4. Builds the packer bodies.
-5. Cuts the member holes, limited to the members through participants.
-6. Stores the weld runs for display.
+5. Cuts the member holes, limited to the members through participants: each hole's axis and
+   depths come with the layout (`HoleCut`), and a setscrew's thread point from
+   `solidcraft_feature_frames::frames_route::joint_plate_bore_point` (its geometry
+   `cad_geom::plate_layout::bore_point`).
+6. Stores the weld runs for display (`ModelState.joint_welds`, from the layout's `Run`s).
 
 All kernel calls go through `guard`.
 
@@ -732,16 +741,16 @@ edition before a set ships as anything other than "draft".
 
 | Rule | Eurocode: EN 1993-1-8:2005 + EN 1090-2:2018 | US: AISC 360-22 + AWS D1.1 | Australia: AS 4100:2020 + AS/NZS 5131 |
 |---|---|---|---|
-| Clearance hole | +1 mm M12–M14, +2 mm M16–M24, +3 mm M27 up · 1090-2 6.6.1 T11 ✓ | M12→14, M16→18, M20→22, M22→24, M24→27, M27→30, M30→33, d+3 from M36 · T J3.3M ✓ | d+2 to M24, d+3 above · AS 4100:1998 14.3.5.2 ✓; since 2020 in AS/NZS 5131 6.7 ? |
-| Min edge distance | 1.2 d₀ · T3.3 ✓ | M12 18, M16 22, M20 26, M22 28, M24 30, M27 34, M30 38, M36 46, then 1.25 d · T J3.4M ✓ | 1.75 d sheared/hand flame-cut, 1.5 d machine-cut/sawn/planed, 1.25 d rolled · 9.5.2 ✓ |
+| Clearance hole | +1 mm M12–M14, +2 mm M16–M24, +3 mm M27 up · 1090-2 6.6.1 T11 ✓ | M12→14, M16→18, M20→22, M22→24, M24→27, M27→30, M30→33, d+3 from M36 · T J3.3M ✓; inch 1/2→9/16, 5/8→11/16, 3/4→13/16, 7/8→15/16, 1→1-1/8, d+1/8 from 1-1/8 · T J3.3 ✓ | d+2 to M24, d+3 above · AS 4100:1998 14.3.5.2 ✓; since 2020 in AS/NZS 5131 6.7 ? |
+| Min edge distance | 1.2 d₀ · T3.3 ✓ | M12 18, M16 22, M20 26, M22 28, M24 30, M27 34, M30 38, M36 46, then 1.25 d · T J3.4M ✓; inch 1/2→3/4, 5/8→7/8, 3/4→1, 7/8→1-1/8, 1→1-1/4, 1-1/8→1-1/2, 1-1/4→1-5/8, then 1.25 d · T J3.4 ✓ | 1.75 d sheared/hand flame-cut, 1.5 d machine-cut/sawn/planed, 1.25 d rolled · 9.5.2 ✓ |
 | Distance to a member's end | e₁ to "the adjacent end of any part" · 1.5 ✓ | edge rule applied to the tube end ? | edge rule applied to the tube end ? |
 | Max edge distance | 4t + 40 exposed; none otherwise · T3.3 ✓ | 12t ≤ 150 · J3.6 ✓ | 12t ≤ 150 · 1998 9.6.4 ✓ |
 | Min pitch | 2.2 d₀ along, 2.4 d₀ across · T3.3 ✓ | 2⅔ d (3 d preferred) · J3.4 ✓ | 2.5 d · 9.5.1 ✓ |
 | Max pitch | 14t ≤ 200 · T3.3 ✓ | 24t ≤ 300 painted; 14t ≤ 180 bare weathering · J3.6 ✓ | 15t ≤ 200 · 1998 9.6.3 ✓ |
 | Staggered rows | gauge 1.2 d₀ if every pair ≥ 2.4 d₀ · T3.3 note 5 ✓ | 2⅔ d between centres ✓ | 2.5 d between centres ✓ |
-| Punched holes | t ≤ 1.4 d₀; unreamed unsuited to fatigue, slip-resistant, lap joints above 8.8 · 1090-2:2018 6.6.3 ✓ | no thickness limit · M2.5 → RCSC 3.3 ✓ | AS/NZS 5131 6.7 ? |
+| Punched holes | t ≤ d₀; unreamed unsuited to fatigue, slip-resistant, lap joints above 8.8 · 1090-2:2018 6.6.3 ✓ | no thickness limit · M2.5 → RCSC 3.3 ✓ | AS/NZS 5131 6.7 ? |
 | Weld preparation | single bevel β 35–60°, root face 1–2, gap 2–4, t 3–10 · ISO 9692-1:2013 ref 1.9.1 ✓; plate flat on a tube face ? | BTC-P4: 45° (+10/−0), root face ≥ 3, no gap · D1.1:2025 Fig 5.2 ✓ | AS/NZS 1554.1 4.5, App E ? |
-| Fillet weld size | a ≥ 3 · 4.5.2 ✓; length ≥ max(30, 6a) · 4.5.1 ✓; no max | min leg 3/5/6/8 by thinner part · T J2.4 ✓; max t under 6, t − 2 from 6 · J2.2b ✓; length ≥ 4 × leg ✓ | min by table, ≤ thinner part · 9.6.3.2 ? |
+| Fillet weld size | a ≥ 3 · 4.5.2 ✓; length ≥ max(30, 6a) · 4.5.1 ✓; no max | min leg by thinner part: to 6 inclusive 3, over 6 to 13 5, over 13 to 19 6, over 19 8 · T J2.4 ✓; max t under 6, t − 2 from 6 · J2.2b ✓; length ≥ 4 × leg ✓ | min by table, ≤ thinner part · 9.6.3.2 ? |
 | Flare-bevel weld | a = depth into the groove, face line to root, no reinforcement · 4.3.6, 7.3.1(7), Fig 7.5 ✓; weld all round · 7.3.1(2) ✓ | 5/8 R (GMAW, FCAW-G), 5/16 R (SMAW, FCAW-S, SAW), R = 2t for HSS; R < 10: reinforcing fillet only · J2.1a, T J2.2 ✓; BTC-P10 ✓ | none found ? |
 | Sealing the lap | painted: seal by continuous welds · ISO 12944-3:2017 5.3 ✓. Galvanized: ≤ 10,000 mm² fully welded; ≤ 100,000 mm² 2 vents Ø12+ (or 2 × 25 mm gaps); ≤ 250,000 mm² 4; beyond, Ø20 corners plus more; or a 2.5 mm gap · GAA Design Manual T1, UK galvanizers on ISO 14713-2 ✓ (secondary) | (same) | (same) |
 | Edges for coating | P1–P3; P3 radius ≥ 2 · ISO 8501-3 T1 ✓ | by specification | P1–P3 · AS/NZS 5131 9.8.4 ✓; radius ? |
