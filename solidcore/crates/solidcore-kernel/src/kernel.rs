@@ -360,7 +360,30 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    /// Whether a face was kept short of a pole ([`Self::kept_short`]).
+    kept_short: KeptShort,
+    /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+}
+
+/// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
+/// in ([`crate::surface::sphere::Sphere::set_poles_in`]) grows the face up to it. That is the one
+/// place such a sphere is read otherwise: an operation that never came there does the same again
+/// with its poles taken in. A clone notes into the same record ([`ContactReadings`]).
+#[derive(Clone, Debug, Default)]
+pub struct KeptShort(Arc<AtomicBool>);
+
+impl KeptShort {
+    /// Notes that a face was kept short of a pole.
+    pub fn note(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a face was kept short of a pole.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
@@ -528,6 +551,18 @@ impl ContactReadings {
     #[must_use]
     pub fn with_poles(self, poles: PoleReadings) -> Self {
         Self { poles, ..self }
+    }
+
+    /// These readings, noting in `kept_short` the faces kept short of a pole.
+    #[must_use]
+    pub fn with_kept_short(self, kept_short: KeptShort) -> Self {
+        Self { kept_short, ..self }
+    }
+
+    /// Where the faces kept short of a pole are noted.
+    #[must_use]
+    pub const fn kept_short(&self) -> &KeptShort {
+        &self.kept_short
     }
 
     /// How points near poles are read.
