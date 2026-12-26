@@ -10268,6 +10268,112 @@ fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
     assert_eq!(classes, ["outside", "outside", "outside", "inside"], "{got}");
 }
 
+#[test]
+fn chained_outward_bends_keep_tear_corner_relief_on_bend_two() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({
+            "type": "edge",
+            "height": 50,
+            "angle": "90 deg",
+            "position": "inside",
+            "corner_relief_shape": "tear",
+            "bend_relief_shape": "tear",
+            "edges": [[50, 0, 2], [100, 40, 2], [50, 80, 2], [0, 40, 2]],
+            "then": [{"angle": "90 deg", "height": 30, "flip": true}]
+        }),
+    );
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap_or_default();
+    let shapes: Vec<Value> = saved["features"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f["type"] == "sheet_flange" && f.get("edges").is_some())
+        .map(|f| f["corner_relief_shape"].clone())
+        .collect();
+    assert_eq!(shapes, [json!("tear"), json!("tear")], "bend 2 must keep corner_relief_shape");
+    let sheet = &s.model.state().surface_sheets[0];
+    let torn_bends = sheet
+        .sheet
+        .joints
+        .iter()
+        .filter(|j| {
+            matches!(
+                &j.kind,
+                solidcraft_feature_sheet_metal::JointKind::Bend(b)
+                    if matches!(b.relief.0, solidcraft_feature_sheet_metal::Relief::Tear { .. })
+                        && matches!(b.relief.1, solidcraft_feature_sheet_metal::Relief::Tear { .. })
+            )
+        })
+        .count();
+    assert_eq!(torn_bends, 8, "all 8 bends (4 walls + 4 outward rims) should use Tear relief at their corners");
+    let v = volume(&mut s);
+    assert!((v - 72793.750).abs() < 0.05, "expected tray volume ~72793.750 mm³, got {v:.3}");
+}
+
+#[test]
+fn tear_tray_slightly_off_ninety_degrees_builds() {
+    for (wall_angle, rim_angle, near_ninety) in [
+        ("90 deg", "90.1 deg", false),
+        ("89.9 deg", "90 deg", false),
+        ("90 deg", "1.5708 rad", true),
+        ("1.570796 rad", "90 deg", true),
+        ("89.999 deg", "90 deg", true),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "S2",
+                "thickness": "2 mm",
+                "k_factor": 0.44,
+                "bend_radius": "2 mm",
+                "gap": "1 mm",
+                "active": true,
+                "corner_relief_shape": "tear"
+            }),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 80]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Sketch1"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type": "edge",
+                "height": 50,
+                "angle": wall_angle,
+                "position": "inside",
+                "edges": [[50, 0, 2], [100, 40, 2], [50, 80, 2], [0, 40, 2]],
+                "then": [{"angle": rim_angle, "height": 30, "flip": true}]
+            }),
+        );
+        assert!(no_errors_or_warnings(&s), "wall {wall_angle}, rim {rim_angle}: {:?}", s.model.results);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "wall {wall_angle}, rim {rim_angle}: {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "wall {wall_angle}, rim {rim_angle}: {m}");
+        if near_ninety {
+            let v = volume(&mut s);
+            assert!((v - 72793.750).abs() < 1.0, "wall {wall_angle}, rim {rim_angle}: got {v:.3} vs 72793.750");
+        }
+    }
+}
+
 /// A flange on top of a wall at a Corner Join keeps the join's gap from the wall beside, not the
 /// rule's (#34234). 100 x 80 base, default rule (2.5 mm sheet), walls 30 high turned in on y = 0
 /// and x = 100, the join between them, then a 15 high flange on a wall's top edge. The wall on
@@ -16681,6 +16787,23 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
+}
+
+/// A tray 0.70.0 saved under a sheet metal rule with Tear corner relief opens as it was saved and says it came
+/// out differently; Undo shows the rebuilt one, whose outward rim bends now keep the relief at the corners.
+#[test]
+fn a_saved_tray_with_tear_relief_opens_as_saved_and_says_it_rebuilds_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tray-tear-rule.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-tray-tear-rule-0.70.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    let kept = volume(&mut s);
+    assert!((kept - 72_684.137).abs() < 1e-2, "kept as it was saved: {kept} mm³");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - 72_793.750).abs() < 1e-2, "rebuilt with the relief: {rebuilt} mm³");
 }
 
 #[test]

@@ -305,6 +305,9 @@ impl FaceMeasures {
     }
 }
 
+/// How closely [`Body::rough_volume`] measures, as a share of the volume.
+pub(crate) const ROUGH: f64 = 1e-4;
+
 /// A solid body (one or more closed shells), or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -330,8 +333,9 @@ pub struct Body {
     /// Bounding-box diagonal of the vertices, measured when the body was made; 0 means "not
     /// measured, walk the geometry". Every kernel tolerance is a fraction of it.
     pub(crate) size: f64,
-    /// The last volume measured for this record and the tolerance it was measured at, shared by
-    /// clones because they share the record.
+    /// The volume measured for this record, shared by clones because they share the record, and
+    /// how closely: 0 in full ([`Body::measured_volume`]), else [`ROUGH`]'s bits
+    /// ([`Body::rough_volume`]), which a full one replaces.
     pub(crate) volume: Option<std::sync::Arc<std::sync::Mutex<Option<(u64, f64)>>>>,
     /// SMLib mass properties measured on first use and shared by clones because they share the
     /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
@@ -3810,8 +3814,9 @@ impl Body {
             slot.values.get_or_insert((volume, area, centroid));
             if let Some(cell) = &self.volume
                 && let Ok(mut vslot) = cell.lock()
+                && !matches!(*vslot, Some((0, _)))
             {
-                vslot.get_or_insert((0, volume));
+                *vslot = Some((0, volume));
             }
         }
     }
@@ -3925,7 +3930,7 @@ impl Body {
     pub(crate) fn measured_volume(&self) -> Result<f64> {
         if let Some(cell) = &self.volume
             && let Ok(cached) = cell.lock()
-            && let Some((_, volume)) = *cached
+            && let Some((0, volume)) = *cached
         {
             return Ok(volume);
         }
@@ -3936,6 +3941,20 @@ impl Body {
             *slot = Some((0, volume));
         }
         Ok(volume)
+    }
+
+    /// The body's volume to about [`ROUGH`] of it, for a check that needs no more: the one
+    /// measured already, else integrated that coarsely, once per record. `None` for a mesh, or
+    /// where the kernel cannot measure it.
+    pub(crate) fn rough_volume(&self) -> Option<f64> {
+        let cell = self.volume.as_ref()?;
+        if let Some((_, volume)) = *cell.lock().ok()? {
+            return Some(volume);
+        }
+        let volume = self.smlib().ok()?.volume(ROUGH).ok()?;
+        // (measured in full meanwhile, that one stays)
+        cell.lock().ok()?.get_or_insert((ROUGH.to_bits(), volume));
+        Some(volume)
     }
 
     /// The volume a check of this body compares: a faceted solid's exactly

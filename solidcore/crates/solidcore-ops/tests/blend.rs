@@ -20792,6 +20792,76 @@ fn a_part_with_a_dip_in_a_variable_round_shells() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A pocket cut down through the very point where a dip's ball touches the top face: its walls hold
+/// that point too, and moved into the part they cross the ball's zone, which they do not touch.
+/// Where the shell is refused with them taken as only touching it, it is made again with them cut
+/// there (the first two); one that builds without the cut (the last, a deeper dip) is made so.
+///
+/// The volume is the part's less its cavity's, the two built apart: the cavity is the box inside
+/// the walls, its edge rounded by the same balls grown smaller by the wall, less the pocket grown
+/// by the wall.
+#[test]
+fn a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    // the radius at both ends, in the middle, and where that is; the pocket's sides across y, its
+    // floor and its length; the wall
+    let cases = [
+        ([2.0, 1.99, 0.5], [0.0, 7.0, 15.0, 12.0], 0.3, 2300.81267),
+        ([2.0, 1.4, 0.62], [-0.2, 10.8, 15.0, 12.0], 0.55, 4230.43131),
+        (
+            [4.22, 4.02, 0.42655],
+            [-6.250_720_4, -1.810_363_8, 21.849_916_8, 7.0],
+            1.51,
+            10547.46390,
+        ),
+    ];
+    let mut failures = Vec::new();
+    let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
+    for (([ends, middle, at], [y0, y1, floor, long], wall, want), read_back) in each {
+        let case = format!("{middle}, wall {wall}, read back {read_back}");
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
+        let knots = [0.0, 0.0, at, 1.0, 1.0];
+        fillet_variable(&b, e, start, 1, &knots, &[ends, middle, ends]).unwrap();
+        let pocket = make_box([middle - 30.0, y0, floor], [long, y1 - y0, 15.0]).unwrap();
+        let b = boolean(b, pocket, BooleanOp::Subtract).unwrap().unwrap();
+        let b = if read_back {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            b
+        };
+        let before = b.check(CheckLevel::All).unwrap();
+        if !before.is_valid() {
+            failures.push(format!("{case}, before the shell:\n{}", before.text));
+        }
+        let order = b.own_order();
+        let bottom = b
+            .face_boxes(&order)
+            .unwrap()
+            .iter()
+            .position(|[_, high]| high[2] < 0.1)
+            .unwrap();
+        let shelled = solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&b, &order, &[bottom], -wall),
+            Result::is_ok,
+        );
+        if let Err(e) = shelled {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        let got = volume(&b);
+        if !report.is_valid() || !b.is_manifold_solid().unwrap() || (got - want).abs() > 2e-3 {
+            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A single round on a 20 mm cube's edge is taken off by `delete_fillet_chain` like a chain:
 /// the cube comes back. A plane of the cube is no fillet: `None`, no error.
 #[test]
@@ -39741,6 +39811,230 @@ mod pinched_floor {
             );
         }
     }
+}
+
+/// Regression for #33638: chamfering a corner whose chamfer plane (`x + y = 5`) cuts
+/// completely underneath a boss standing on the top face (`(0.5, 0.5, 10) + [1, 1, 5]`,
+/// where `x + y <= 3 < 5`) must not silently discard the detached boss (leaving `3875.0`
+/// and 7 faces). It must either refuse the operation or keep both solids (`3880.0`).
+/// Clean chamfers that do not undercut the boss (`d = 0.5`, `d = 0.9`) must still build
+/// a single valid solid with exact closed-form volume.
+#[test]
+fn issue_33638_chamfer_under_boss_does_not_silently_drop_boss() {
+    all_fixes();
+    let make_body = || {
+        built(|k| {
+            let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+            let boss = create_box(k, Vec3::new(0.5, 0.5, 10.0), 1.0, 1.0, 5.0)?;
+            boolean_union(k, block, boss)
+        })
+    };
+
+    let b = make_body();
+    assert!(rel(volume(&b), 4005.0) < 1e-9);
+    let edge = edge_at(&b, [0.0, 0.0, 5.0]);
+    let err = blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled)
+        .expect_err("chamfer undercutting boss must be refused rather than dropping the boss");
+    let chamfer_fit = match err {
+        Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::CutsThePart),
+            ..
+        } => size,
+        other => panic!("expected TooLarge(CutsThePart) refusal, got {other:?}"),
+    };
+    assert!(
+        (0.985..1.0).contains(&chamfer_fit),
+        "expected chamfer fit just below 1.0, got {chamfer_fit}"
+    );
+    // Applying the reported fitting distance builds a valid solid keeping the boss attached.
+    let b_fit = make_body();
+    let e_fit = edge_at(&b_fit, [0.0, 0.0, 5.0]);
+    blend(
+        &b_fit,
+        Blend::Chamfer,
+        &[e_fit],
+        &[chamfer_fit],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|e| panic!("reported chamfer fit {chamfer_fit} should build: {e}"));
+    assert!(b_fit.check(CheckLevel::All).unwrap().is_valid());
+    let want_fit = 4005.0 - 0.5 * chamfer_fit * chamfer_fit * 10.0;
+    assert!(rel(volume(&b_fit), want_fit) < 1e-6);
+
+    // Round of radius 6.0 also cuts completely underneath the boss (at (1.5, 1.5),
+    // distance to (6, 6) is sqrt(40.5) > 6.0) and must not silently drop it.
+    let b_round = make_body();
+    let edge_round = edge_at(&b_round, [0.0, 0.0, 5.0]);
+    let round_err = blend(
+        &b_round,
+        Blend::Round,
+        &[edge_round],
+        &[6.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect_err("round undercutting boss must be refused rather than dropping the boss");
+    let round_fit = match round_err {
+        Error::TooLarge {
+            size,
+            why: Some(solidcore_ops::RoomReason::CutsThePart),
+            ..
+        } => size,
+        other => panic!("expected TooLarge(CutsThePart) round refusal, got {other:?}"),
+    };
+    let want_round_open = 1.0 + std::f64::consts::FRAC_1_SQRT_2;
+    assert!(
+        (want_round_open - 0.02..want_round_open).contains(&round_fit),
+        "expected round fit just below {want_round_open}, got {round_fit}"
+    );
+    let b_rfit = make_body();
+    let e_rfit = edge_at(&b_rfit, [0.0, 0.0, 5.0]);
+    blend(
+        &b_rfit,
+        Blend::Round,
+        &[e_rfit],
+        &[round_fit],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|e| panic!("reported round fit {round_fit} should build: {e}"));
+    assert!(b_rfit.check(CheckLevel::All).unwrap().is_valid());
+
+    // Flush boss standing on the top face along y = 0 (outer-loop attachment, no inner loop):
+    // chamfering (0, 0, 5) by d = 5.0 cuts completely under it and must not silently drop it.
+    let flush = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+        let boss = create_box(k, Vec3::new(0.5, 0.0, 10.0), 1.0, 1.0, 5.0)?;
+        boolean_union(k, block, boss)
+    });
+    let flush_edge = edge_at(&flush, [0.0, 0.0, 5.0]);
+    assert!(
+        blend(
+            &flush,
+            Blend::Chamfer,
+            &[flush_edge],
+            &[5.0],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "chamfer undercutting flush boss must be refused rather than dropping it"
+    );
+
+    // Positive control: a shallow blind pocket completely inside the removed corner
+    // (0.5..1.5, 0.5..1.5, 8..10) is legitimately cut away by the d = 5.0 chamfer,
+    // leaving 4000 - 0.5 * 25 * 10 = 3875.0.
+    let pocketed = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+        let pocket = create_box(k, Vec3::new(0.5, 0.5, 8.0), 1.0, 1.0, 3.0)?;
+        boolean_difference(k, block, pocket)
+    });
+    let pocket_edge = edge_at(&pocketed, [0.0, 0.0, 5.0]);
+    blend(
+        &pocketed,
+        Blend::Chamfer,
+        &[pocket_edge],
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("blind pocket wholly inside removed corner should still chamfer cleanly");
+    assert!(pocketed.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(pocketed.solid_count().unwrap(), 1);
+    assert!(rel(volume(&pocketed), 3875.0) < 1e-6);
+
+    // Positive controls clearing the boss (x + y < 1.0):
+    // d = 0.5: 4005 - 0.5 * 0.25 * 10 = 4003.75
+    // d = 0.9: 4005 - 0.5 * 0.81 * 10 = 4000.95
+    for (d, want) in [(0.5, 4003.75), (0.9, 4000.95)] {
+        let b = make_body();
+        let edge = edge_at(&b, [0.0, 0.0, 5.0]);
+        blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d={d} should build: {e}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "d={d} invalid"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "d={d} solid count");
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-6, "d={d}: got {got}, want {want}");
+    }
+
+    // Concave (inside) blends add material: covering a small block on the floor of an L-bracket
+    // completely embeds it inside the new material rather than detaching it, so both round and
+    // chamfer must still build at their exact closed-form volumes.
+    let make_bracket = || {
+        built(|k| {
+            let floor = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 20.0, 5.0)?;
+            let wall = create_box(k, Vec3::new(0.0, 0.0, 5.0), 5.0, 20.0, 40.0)?;
+            let l = boolean_union(k, floor, wall)?;
+            let nub = create_box(k, Vec3::new(5.5, 8.0, 5.0), 1.0, 1.0, 1.0)?;
+            boolean_union(k, l, nub)
+        })
+    };
+    let want_round = 8000.0 + (1.0 - std::f64::consts::FRAC_PI_4) * 2000.0;
+    let b_l_round = make_bracket();
+    let e_in = edge_at(&b_l_round, [5.0, 3.0, 5.0]);
+    blend(
+        &b_l_round,
+        Blend::Round,
+        &[e_in],
+        &[10.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("concave round covering small floor block must build");
+    assert!(b_l_round.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b_l_round.solid_count().unwrap(), 1);
+    assert!(
+        rel(volume(&b_l_round), want_round) < 1e-6,
+        "concave round: got {}, want {want_round}",
+        volume(&b_l_round)
+    );
+
+    let b_l_chamfer = make_bracket();
+    let e_in = edge_at(&b_l_chamfer, [5.0, 3.0, 5.0]);
+    blend(
+        &b_l_chamfer,
+        Blend::Chamfer,
+        &[e_in],
+        &[8.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("concave chamfer covering small floor block must build");
+    assert!(b_l_chamfer.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b_l_chamfer.solid_count().unwrap(), 1);
+    assert!(
+        rel(volume(&b_l_chamfer), 8640.0) < 1e-6,
+        "concave chamfer: got {}, want 8640.0",
+        volume(&b_l_chamfer)
+    );
+
+    // Mixed concave + convex call in one blend: the concave inside chamfer covers the small
+    // floor block while the far convex edge (40, 10, 5) trims cleanly with no detached boss.
+    let b_mixed = make_bracket();
+    let e_in = edge_at(&b_mixed, [5.0, 3.0, 5.0]);
+    let e_out = edge_at(&b_mixed, [40.0, 10.0, 5.0]);
+    blend(
+        &b_mixed,
+        Blend::Chamfer,
+        &[e_in, e_out],
+        &[8.0, 2.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("mixed concave+convex chamfer must allow concave edge to cover floor block");
+    assert!(b_mixed.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b_mixed.solid_count().unwrap(), 1);
+    let want_mixed = 8640.0 - 0.5 * 4.0 * 20.0;
+    assert!(
+        rel(volume(&b_mixed), want_mixed) < 1e-6,
+        "mixed chamfer: got {}, want {want_mixed}",
+        volume(&b_mixed)
+    );
 }
 
 /// A slab whose end at x = 4 is an upright cylinder of `radius` round an axis `off` to the side,

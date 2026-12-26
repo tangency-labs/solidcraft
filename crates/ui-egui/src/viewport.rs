@@ -6778,7 +6778,7 @@ fn construction_axes_where(shown: &ShownSession<'_>, keep: impl Fn(u64, &str) ->
 
 /// How far an axis through `o` along `d` is drawn: across the model's box `bb` where it passes
 /// it (a little past it either side), at least the origin axes' length around `o`.
-fn axis_span(app: &SolveApp, bb: &solidcraft_engine::geom::Aabb3, o: Vec3, d: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn axis_span(app: &SolveApp, bb: &solidcraft_engine::geom::Aabb3, o: Vec3, d: Vec3) -> (Vec3, Vec3) {
     let h = origin_size(app.cam.half_height()) * AXIS_LEN;
     let (mut lo, mut hi) = (-h, h);
     if !bb.is_empty() {
@@ -8888,9 +8888,9 @@ pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<Sectio
 
 /// The section a Section Analysis dialog `d` would leave if OK were pressed now.
 fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcraft_engine::SectionState {
-    // A section joins those on show, or moves the one opened: until its plane is picked (or
-    // while it cannot be made) the planes on show stay as they are.
-    let Some((_, mut p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
+    // A replacement may preview its last complete plane while waiting for a valid pick.
+    // Without a preview the planes already on show stay as they are.
+    let Some((_, mut p)) = crate::dialogs::preview_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
         return app.session.section_state();
     };
     // Save also keeps the cut as a saved section of the design, which copies the whole design
@@ -10166,6 +10166,20 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .map(|s| (h.clone(), crate::dialogs_assembly::woken_pick(app, snaps, crate::dialogs_move::component_pick(app, h, s))))
         };
         let first = hits.iter().filter(|h| snap_allowed(app, snaps, h)).find_map(take);
+        // The origin axes have a wider hit area than their strokes. A first
+        // section click can already define a cut on a plane under that area.
+        // Select Other keeps all candidates, including the axis.
+        if matches!(&first, Some((Hit::Axis { feature: None, name }, _)) if matches!(name.as_str(), "X" | "Y" | "Z"))
+            && matches!(&d.kind, crate::dialogs::Kind::Section { placement, .. } if placement.target == 0)
+            && d.inputs.first().is_some_and(|input| input.items.is_empty())
+            && !d.extra.contains_key("plane")
+            && let Some(support) =
+                hits.iter().filter(|h| matches!(h, Hit::Plane { .. } | Hit::Face { .. }) && snap_allowed(app, snaps, h)).filter_map(take).find(
+                    |(_, sel)| matches!(crate::dialogs::section::reference(&app.session, sel), Some(crate::dialogs::section::Reference::Support(_))),
+                )
+        {
+            return (Some(support), false);
+        }
         // A profile a body's face hides is still the profiles input's pick (`Dialog::profile_behind`),
         // when its fill is shown: a profile with Show Profile off is not taken through the face.
         let shown_profile = |h: &Hit| matches!(h, Hit::Profile { sketch, .. } if profile_fill_shown(app, *sketch));
@@ -10400,6 +10414,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.refuse(app, why.to_string());
         }
     }
+    crate::dialogs::section::note_point(app, &mut d, hit, &sel);
     if let Some(input) = d.inputs.get_mut(target) {
         input.from_face.retain(|(x, ..)| x != &sel && input.items.contains(x));
         if let Some((kind, from)) = from_face.filter(|_| input.items.contains(&sel)) {
@@ -14409,7 +14424,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         {
                             d.prepare_add_pick(&app.session, &sel);
                         }
+                        let before = crate::dialogs_move::before_model_pick(app);
+                        let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
                         dialog_pick(app, &hit, sel);
+                        crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
                     // A member or plate with a row in the list: the row is marked, or taken out.
@@ -14755,6 +14773,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
                 } else if !pen_wheel {
                     crate::context_menu::open(app, p, held_mods);
+                    app.menu.move_point =
+                        app.viewport.hover.as_ref().and_then(|hit| crate::dialogs_move::snapped_point(app, hit, &proj, p)).map(|v| [v.x, v.y, v.z]);
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
