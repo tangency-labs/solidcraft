@@ -350,7 +350,7 @@ pub(crate) fn light(sc: &mut GpuScene, app: &SolveApp, sel: &Sel, fill: Color32,
         return;
     }
     mesh.edges.iter().for_each(|line| draw(line, 2.0));
-    crate::viewport::mesh_faces(&mesh, |_| true, |p, _| sc.trans_tri(p, [0.0; 3], fill));
+    crate::viewport::mesh_faces(&mesh, |_| true, |_, p, _| sc.trans_tri(p, [0.0; 3], fill));
 }
 
 /// Why the active input doesn't take what a section cuts: `None` when it does, or takes nothing of

@@ -36,7 +36,9 @@ pub struct CutFace {
     /// The plane it lies in, its normal towards the side the section hides.
     pub plane: Plane,
     region: Region2,
-    feature: u64,
+    /// The cut it is a face of, and which one there.
+    cut: Arc<Cut>,
+    index: usize,
     sheet: OnceLock<Result<ModelBody, String>>,
 }
 
@@ -46,10 +48,15 @@ impl CutFace {
         self.sheet
             .get_or_init(|| {
                 let body = kernel::patch_region(&self.plane, &self.region).map_err(|e| e.to_string())?;
-                Ok(ModelBody::new(String::new(), body, self.feature))
+                Ok(ModelBody::new(String::new(), body, self.cut.feature))
             })
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Whether both are one cut face, also when its cut was let go of and made again between them.
+    pub(crate) fn same(&self, other: &CutFace) -> bool {
+        self.index == other.index && self.cut.same(&other.cut)
     }
 
     /// The sheet, once it is made.
@@ -148,7 +155,9 @@ impl Cut {
             .ok_or("the section's plane must be finite")?;
         let others: Vec<(Vec3, Vec3)> = self.others.iter().map(|c| (c.origin, c.normal)).collect();
         let regions = kernel::plane_section_regions_within(&self.body, &plane, &others, SECTION_JOIN).map_err(|e| e.to_string())?;
-        Ok(regions.into_iter().map(|region| Arc::new(CutFace { plane, region, feature: self.feature, sheet: OnceLock::new() })).collect())
+        let cut = Arc::new(self.clone());
+        let face = |(index, region)| Arc::new(CutFace { plane, region, cut: cut.clone(), index, sheet: OnceLock::new() });
+        Ok(regions.into_iter().enumerate().map(face).collect())
     }
 }
 
@@ -331,7 +340,7 @@ impl Session {
     /// corners are the same where they are picked at the same point.
     pub fn same_cut_face(&self, a: &Sel, b: &Sel) -> bool {
         let faces = matches!((a, b), (Sel::CutFace { .. }, Sel::CutFace { .. }));
-        a == b || faces && matches!((self.cut_face_ready(a), self.cut_face_ready(b)), (Some(Ok(a)), Some(Ok(b))) if Arc::ptr_eq(&a, &b))
+        a == b || faces && matches!((self.cut_face_ready(a), self.cut_face_ready(b)), (Some(Ok(a)), Some(Ok(b))) if a.same(&b))
     }
 
     /// The section's plane a cut face picked at `point` lies in: for a slice, its wall there.
@@ -381,7 +390,7 @@ impl StandIns {
         let name = |i: usize| format!("{STAND_IN}{i}");
         let edge = matches!(sel, Sel::CutEdge { .. }).then(|| face.edge_at(point).ok_or_else(|| nothing("edge"))).transpose()?;
         let corner = matches!(sel, Sel::CutVertex { .. }).then(|| face.corner_at(point).ok_or_else(|| nothing("corner"))).transpose()?;
-        let at = match self.faces.iter().position(|f| Arc::ptr_eq(f, &face)) {
+        let at = match self.faces.iter().position(|f| f.same(&face)) {
             Some(at) => at,
             None => {
                 let mut sheet = face.sheet()?.clone();

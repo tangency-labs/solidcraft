@@ -244,6 +244,7 @@ pub use excellon::Drills;
 pub use excellon::read_excellon;
 pub use gerber::GerberLayer;
 pub use gerber::GerberOutline;
+pub use gerber::read_gerber_drills;
 pub use gerber::read_gerber_layer;
 pub use gerber::read_gerber_outline;
 pub use gerber_set::BOARD_EXTENSIONS;
@@ -254,6 +255,7 @@ pub use gerber_set::SetFile;
 pub use gerber_set::SetRole;
 pub use gerber_set::classify_set;
 pub use gerber_set::is_zip_path;
+pub use gerber_set::read_drill_file;
 pub use gerber_set::read_gerber_set;
 pub use gerber_set::zip_entries;
 pub use legacy_dir::APP_ID;
@@ -5733,7 +5735,7 @@ mod tests {
 
         let (obj_bytes, notes) = export_with_parts_noted(&st, &[], &[], Format::OBJ, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
         assert_no_defect_notes(&notes, "standard-obj");
-        let (raw_objs, raw_notes) = read_obj(&obj_bytes, "t").unwrap();
+        let (raw_objs, raw_notes) = read_obj(&obj_bytes, "t", &mut |_| Err(String::new())).unwrap();
         assert!(raw_notes.is_empty(), "{raw_notes:?}");
         assert_eq!(raw_objs.len(), 1);
         assert_mesh_closed(&raw_objs[0].positions, &raw_objs[0].triangles, false, "standard-obj-raw");
@@ -5913,7 +5915,7 @@ mod tests {
         });
         assert_eq!(obj_meshes, 1);
         assert_no_defect_notes(&obj_notes, "pat-6-obj");
-        let (objs, _) = read_obj(&obj_bytes, "t").unwrap();
+        let (objs, _) = read_obj(&obj_bytes, "t", &mut |_| Err(String::new())).unwrap();
         assert_eq!(objs.len(), 6);
         for o in &objs {
             assert_eq!(o.triangles.len(), solo_tris);
