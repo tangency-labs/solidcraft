@@ -6999,6 +6999,13 @@ mod tests {
         out
     }
 
+    /// Faces, edges, vertices, shells and free edges of body `name`.
+    fn topology(s: &Session, name: &str) -> [usize; 5] {
+        let st = s.world_state().unwrap();
+        let b = &st.body(name).unwrap().body;
+        [b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count(), b.open_edge_count().unwrap()]
+    }
+
     fn total_area(s: &Session) -> f64 {
         s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum()
     }
@@ -7252,6 +7259,49 @@ mod tests {
         let segment = 625.0 * 0.8_f64.det_acos() - 20.0 * 15.0;
         let want = 625.0 * std::f64::consts::PI - segment + 1200.0;
         assert!((total_area(&s) - want).abs() < 1e-3, "{} for {want}", total_area(&s));
+    }
+
+    /// `trim-past-the-base-0.73.0.sc`, written by the 0.73.0 release CLI: a wall 120 wide over a floor
+    /// 100 x 60 (3000 + 120 x 33), a sheet 20 high beside one 12 high (1280), and a wall 60 wide over a
+    /// disc of radius 25, 20 from its centre. The release built them and said nothing. They open as
+    /// they were saved, the rebuild finds nothing different, and rebuilt from the design alone or
+    /// computed anew they are the same bodies, now with what stays open named.
+    #[test]
+    fn trims_past_the_base_saved_by_0_73_0_are_built_the_same_and_named() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trim-past-the-base-0.73.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let segment = 625.0 * 0.8_f64.det_acos() - 20.0 * 15.0;
+        let disc = 625.0 * std::f64::consts::PI - segment + 1200.0;
+        let as_saved = |s: &Session, when: &str| {
+            assert_eq!(s.world_state().unwrap().bodies.len(), 3, "{when}");
+            for (name, mm2) in [("Base", 6960.0), ("SheetA", 1280.0), ("Disc", disc)] {
+                assert!((area(s, name) - mm2).abs() < 1e-3, "{when}: {name}: {}", area(s, name));
+                let [faces, _, _, shells, _] = topology(s, name);
+                assert_eq!((faces, shells), (2, 1), "{when}: {name}");
+            }
+        };
+        let named = |s: &Session, when: &str| {
+            for (feature, count, body, past) in
+                [("Past a floor", 2, "Wall", "Base"), ("Above a lower sheet", 1, "SheetA", "Low"), ("Past a disc", 2, "Chord", "Disc")]
+            {
+                let result = s.model.result(s.doc.find_feature(feature).unwrap().id).unwrap();
+                let said = result.warning.as_deref().unwrap_or_else(|| panic!("{when}: {feature}: {:?}", result.error));
+                let [(n, b, p, _)] = &sides_past(said)[..] else { panic!("{when}: {said}") };
+                assert_eq!((*n, b.as_str(), p.as_str()), (count, body, past), "{when}: {said}");
+            }
+        };
+        as_saved(&s, "opened");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("failed"), "{said}");
+        as_saved(&s, "rechecked");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        as_saved(&cold, "rebuilt from the design alone");
+        named(&cold, "rebuilt from the design alone");
+        let r = run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(r["errors"], json!(0), "{r}");
+        as_saved(&s, "computed anew");
+        named(&s, "computed anew");
     }
 
     /// Trims that leave no gap, or one nobody asked to close, say nothing. The corner of #37038 closed
