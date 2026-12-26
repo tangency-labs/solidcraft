@@ -12071,6 +12071,29 @@ fn plate_and_wall(profile: &[(f64, f64)]) -> Body {
         .unwrap()
 }
 
+/// The round below, whose end carries the slanted wall face W on over its cap: the clean-up after
+/// the round merges the two, and W keeps the body's tolerance, as every flat face does (one kept
+/// the cap's, the tolerance the round is fitted at, 4e-5; tangency-labs/solidcore#3771).
+#[test]
+fn a_wall_face_a_round_s_end_carries_on_keeps_its_tolerance() {
+    rig_fixes();
+    for z in [5.0, 0.0] {
+        let b = plate_and_wall(&[(29.5, -4.0), (129.5, -4.0), (129.5, -40.0), (10.0, -40.0)]);
+        let e = nearest_edge(&b, [80.0, -4.0, z]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        assert_eq!(b.counts().unwrap(), [12, 28, 18], "z = {z}");
+        let (_, brep) = kernel_copy(&b);
+        let flat: Vec<f64> = brep
+            .face_list()
+            .iter()
+            .map(|&f| brep.face(f).unwrap())
+            .filter(|f| matches!(f.surface.as_ref().unwrap().kind(), SurfaceKind::Plane(_)))
+            .map(|f| f.tolerance)
+            .collect();
+        assert_eq!(flat, [brep.tolerance(); 11], "z = {z}");
+    }
+}
+
 /// A round of 2 on the concave edge E between the plate's face y = -4 and the wall's face
 /// z = 5 (#17617). E runs from x = 129.5, where the wall's end is square, to V = (29.5, -4, 5),
 /// the plate's end, where the wall's end face W slants out past the plate (the plane through
