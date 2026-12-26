@@ -70,8 +70,6 @@ pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, 
 const MAX_WINDOW: usize = 64;
 /// Representations and items looked at, in all, for parts that came in as exact and mesh bodies.
 const MAX_NOTE_WORK: usize = 1 << 22;
-/// Most states of a part a note names.
-const MAX_STATES_NAMED: usize = 4;
 /// Work limit for the extra representation walks used to find template products and
 /// items that are converted exactly once. On reaching it, use the ordinary import walk.
 const MAX_CLOSURE_WORK: usize = 1 << 16;
@@ -1480,45 +1478,31 @@ impl Reader {
         out
     }
 
-    /// Say which state of a part came in and which were left out. Their shapes differ, so a design
-    /// may need another one.
+    /// Say where a part came in as another state than the one the file calls its main one, and where
+    /// the file calls none so. A part that came in as its main state needs no note: the import
+    /// lists its other states ([`Self::representations`]).
     fn note_states(&mut self) {
-        let came_in = self.states_in();
-        let aside: HashSet<u64> = self.set_aside.values().copied().collect();
-        let names = |states: &[&state::State]| {
-            let name = |s: &&state::State| if s.name.is_empty() { format!("#{}", s.definition) } else { format!("'{}'", s.name) };
-            let mut names: Vec<String> = states.iter().take(MAX_STATES_NAMED).map(name).collect();
-            if states.len() > names.len() {
-                names.push(format!("{} more", states.len() - names.len()));
-            }
-            names.join(", ")
-        };
+        let came = self.states_in();
+        let name = |s: &state::State| if s.name.is_empty() { format!("#{}", s.definition) } else { format!("'{}'", s.name) };
         let mut notes = Vec::new();
         for states in &self.states {
-            let came: Vec<&state::State> = states.iter().filter(|s| came_in.contains(&s.definition)).collect();
-            let left: Vec<&state::State> = states.iter().filter(|s| aside.contains(&s.definition)).collect();
-            let Some(first) = came.first() else { continue };
-            let instead = came.iter().all(|s| !s.used);
-            if left.is_empty() && !instead {
-                continue;
+            // The states used come first.
+            let (Some(best), Some(first)) = (states.first(), states.iter().find(|s| came.contains(&s.definition))) else { continue };
+            let part = self.product_name(first.definition);
+            let main: Vec<&state::State> = states.iter().filter(|s| !s.alternative).collect();
+            if !first.used {
+                notes.push(format!("part '{part}': its state {} could not be read, so {} was imported instead", name(best), name(first)));
+            } else if first.placed {
+                if let [main] = main.as_slice()
+                    && !main.used
+                {
+                    let (placed, main) = (name(first), name(main));
+                    notes.push(format!("part '{part}': its assembly places the state {placed}, so its main state {main} was not imported"));
+                }
+            } else if first.alternative || main.iter().any(|s| !s.used) {
+                let first = name(first);
+                notes.push(format!("part '{part}': the file does not say which of its states is the main one; the first, {first}, was imported"));
             }
-            let (part, plural) = (self.product_name(first.definition), if came.len() == 1 { "" } else { "s" });
-            let mut note = format!("part '{part}' came in as its state{plural} {}", names(&came));
-            if instead {
-                let unread: Vec<&state::State> = states.iter().filter(|s| s.used).collect();
-                note.push_str(&format!(", because {} could not be read", names(&unread)));
-            } else if first.alternative || left.iter().any(|s| !s.alternative) {
-                // Not the one state the file calls the main one.
-                note.push_str(if first.placed {
-                    ", the one its assembly places"
-                } else {
-                    ", the first one: the file does not say which is the main one"
-                });
-            }
-            if !left.is_empty() {
-                note.push_str(&format!("; {} {} left out", names(&left), if left.len() == 1 { "was" } else { "were" }));
-            }
-            notes.push(note);
         }
         for note in notes {
             self.warn(note);

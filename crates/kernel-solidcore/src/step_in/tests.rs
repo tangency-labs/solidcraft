@@ -4632,7 +4632,6 @@ fn listed_states(imp: &StepImport) -> Vec<(&str, Option<usize>, bool)> {
 }
 
 const MACHINED_USED: [(&str, Option<usize>, bool); 2] = [("machined", Some(2), true), ("cast", Some(1), false)];
-const CAST_LEFT_OUT: &str = "part 'Block' came in as its state 'machined'; 'cast' was left out";
 
 /// #40823: a part the file gives machined and cast, two views of one part number and revision, comes
 /// in once, as its main state. The other is listed, with its place among the steps.
@@ -4646,11 +4645,11 @@ fn a_part_in_two_states_comes_in_as_its_main_one() {
         assert_eq!(read_from(&imp), [101], "{:?}", imp.warnings);
         assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 1000.0) < 1e-9);
         assert_eq!(listed_states(&imp), MACHINED_USED);
-        assert_eq!(imp.warnings, [CAST_LEFT_OUT]);
         // One part in the tree, with nothing missing from it.
         assert_eq!((imp.tree.len(), imp.tree[0].items.as_slice(), imp.tree[0].left_out.len()), (1, &[101][..], 0));
         assert!(imp.report.single_root && (imp.report.parts, imp.report.solids) == (1, 1), "{:?}", imp.report);
-        assert_eq!(imp.report.issues[0].kind, IssueKind::File);
+        // A file that follows the practice has no problem to report.
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     }
     // Without the mark and the step nothing says that they are states: two parts, as before.
     let imp = step_import(&block_in_two_states(&[])).unwrap();
@@ -4666,7 +4665,7 @@ fn the_first_state_comes_in_where_the_file_names_no_main_one() {
     for marks in [&[MACHINED_IS_ALTERNATIVE, CAST_IS_ALTERNATIVE][..], &[CAST_FIRST]] {
         let imp = step_import(&block_in_two_states(marks)).unwrap();
         assert_eq!(read_from(&imp), [101]);
-        let note = "part 'Block' came in as its state 'machined', the first one: the file does not say which is the main one; 'cast' was left out";
+        let note = "part 'Block': the file does not say which of its states is the main one; the first, 'machined', was imported";
         assert_eq!(imp.warnings, [note]);
     }
 }
@@ -4685,9 +4684,9 @@ fn every_state_an_assembly_places_comes_in() {
     };
     let one = cast_at(&text, 1);
     let both = cast_at(&one, 0);
-    let placed = "part 'Block' came in as its state 'cast', the one its assembly places; 'machined' was left out";
+    let placed = "part 'Block': its assembly places the state 'cast', so its main state 'machined' was not imported";
     let cases: [(&str, [u64; 2], [(&str, Option<usize>, bool); 2], &[&str]); 3] = [
-        (&text, [101, 101], MACHINED_USED, &[CAST_LEFT_OUT]),
+        (&text, [101, 101], MACHINED_USED, &[]),
         (&one, [101, 102], [("machined", Some(2), true), ("cast", Some(1), true)], &[]),
         (&both, [102, 102], [("cast", Some(1), true), ("machined", Some(2), false)], &[placed]),
     ];
@@ -4726,7 +4725,7 @@ fn another_state_stands_in_for_one_that_cannot_be_read() {
             let used = if item == 101 { "machined" } else { "cast" };
             assert_eq!(states(&imp), [used]);
             assert_eq!(listed(&imp), [("machined", false, item == 101), ("cast", false, item == 102), ("LOD_1", true, item == 770)]);
-            let instead = "part 'Block' came in as its state 'cast', because 'machined' could not be read".to_string();
+            let instead = "part 'Block': its state 'machined' could not be read, so 'cast' was imported instead".to_string();
             assert_eq!(imp.warnings.contains(&instead), item != 101, "{:?}", imp.warnings);
         }
     }

@@ -1166,7 +1166,7 @@ fn bom_rows(s: &mut Session) -> Vec<(String, u64)> {
 }
 
 /// #40823: a part the file gives machined and cast, as two views of one part number and revision,
-/// comes in machined, weighs once and is one row in the bill of materials. The reply names the
+/// comes in machined, weighs once and is one row in the bill of materials. The reply lists the
 /// casting and says that it comes first. Two parts the file does not tie together stay two.
 #[test]
 fn a_part_in_two_states_weighs_once() {
@@ -1175,7 +1175,6 @@ fn a_part_in_two_states_weighs_once() {
     let path = dir.join("block.step").to_string_lossy().to_string();
     let state = |name: &str, order: u64, status: &str| json!({"part": "Block", "name": "Block", "kind": "exact", "status": status, "state": {"name": name, "order": order}});
     let states = json!([state("Machined", 2, "used"), state("Cast", 1, "left_out")]);
-    let note = "part 'Block' came in as its state 'Machined'; 'Cast' was left out";
     let cases = [
         (as_states(&two_blocks(false, None), 0, 1), 1, 1000.0, &states),
         (as_states(&two_blocks(true, None), 1, 0), 1, 1000.0, &states),
@@ -1192,7 +1191,7 @@ fn a_part_in_two_states_weighs_once() {
             let reply = run(&mut s, command, json!({"path": path}));
             assert_eq!(&reply["representations"], representations, "{command}: {reply}");
             assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{command}: {reply}");
-            assert_eq!(reply["warnings"].to_string().contains(note), parts == 1, "{command}: {reply}");
+            assert!(!reply["warnings"].to_string().contains("state"), "{command}: {reply}");
             let (count, got, mass) = weighed(&mut s);
             assert_eq!(count, parts, "{command}: {reply}");
             assert!((got - volume).abs() < 1e-6 && (mass - volume * 0.00129).abs() < 1e-9, "{command}: {got} mm3, {mass} g");
