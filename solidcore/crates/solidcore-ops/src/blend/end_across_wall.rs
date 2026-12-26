@@ -104,6 +104,7 @@ pub(super) fn blend_ending_across_wall(
             },
             in_turn: InTurn::No,
             split,
+            square_only: false,
             pieces: Pieces::Either,
         },
     };

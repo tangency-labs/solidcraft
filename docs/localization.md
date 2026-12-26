@@ -1,7 +1,7 @@
 # UI localization
 
-SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
-Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
+SolidCraft embeds its translations and works offline. English, Arabic, Bosnian, Czech, Danish, German, Greek, English (UK), Spanish, Basque, Finnish, French, Galician, Hebrew, Hindi, Croatian, Italian,
+Japanese, Georgian, Korean, Latvian, Malay, Norwegian Bokmål, Dutch, Polish, Brazilian Portuguese, European Portuguese, Russian, Slovak, Serbian (Cyrillic and Latin script), Turkish, Ukrainian and Chinese are currently registered in `crates/ui-egui/src/i18n.rs`. Adding a language requires an
 embedded catalog and one registration there; the preferences selector and validation use the same
 registry.
 
@@ -92,7 +92,7 @@ that looks untranslated. Two guards catch that in the build:
 
 - `every_complete_catalog_carries_every_english_message` — adding a key to `en.json`
   without giving it to a complete catalog fails the tests. English is the source catalog,
-  Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian and Latvian carry
+  Arabic, Hebrew, Japanese and Chinese are delivered complete; Bosnian, Croatian, Serbian, Georgian, Greek, Latvian and Slovak carry
   every English message today but are not held to it, so a new label may follow later in them; Danish, German, Spanish, Basque, Finnish, Galician, Italian, Korean, Malay, Norwegian Bokmål, Polish, Brazilian Portuguese, European Portuguese, Russian, French, Ukrainian and
   Turkish are partial — their gaps fall back to English and are reported by `cargo xtask i18n` without
   failing the build. A new label needs en, ar, he, ja, zh, de and ko; Russian, French, Ukrainian and Malay may
@@ -147,6 +147,15 @@ every Serbian system language, `sr-Latn-RS` included, keeps Cyrillic. Command ID
 formats, units and user-provided names are not translated.
 
 The Georgian catalog (`ka`, shown as ქართული) uses ესკიზი (Sketch), სხეული (Body), ოპერაცია (timeline Feature), შეზღუდვა (Constraint), ზომა (Dimension), ამოწევა (Extrude), ბრუნვით აგება (Revolve), მომრგვალება (Fillet), ფასკა (Chamfer), მასივი (Pattern), შეერთება (Joint), წახნაგი (Face), წიბო (Edge) and წვერო (Vertex); a design is a პროექტი. The Browser panel is მოდელის ხე (model tree) and the timeline ქრონოლოგია, apart from the undo history (ისტორია). Georgian has no letter case, so capitalised English labels are written in ordinary Mkhedruli, never in Mtavruli; a count stays singular after its number, so counted labels are written as `კომპონენტი: {count}`. The catalog is written in Mkhedruli; where no Georgian system font is found, egui's built-in Hack draws it in its monospace design. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged. Written with Claude Code from the meaning of each English string; terminology and doubtful strings decided by a native Georgian speaker (@devius).
+
+The Greek catalog (`el`, shown as Ελληνικά) uses Σκίτσο (Sketch), Σώμα (Body), Έδρα (Face), Ακμή (Edge),
+Κορυφή (Vertex), Χαρακτηριστικό (timeline Feature), Περιορισμός (Constraint), Διάσταση (Dimension), Εξώθηση
+(Extrude), Περιστροφή προφίλ (Revolve), Στρογγύλεμα (Fillet), Λοξότμηση (Chamfer) and Συναρμολόγηση (Assembly); a design
+is a Μοντέλο and a drawing a Σχέδιο. Loft is Μετάβαση διατομών, Draft is Κλίση αποκαλούπωσης, Web is Δίκτυο
+νευρώσεων, a screw Boss is Υποδοχή βίδας while a raised shape in general is an έξαρμα. Commands and buttons are nouns
+(Αποθήκευση, Διαγραφή); instructions address the user in the polite plural. Greek nouns change with the number and
+messages have no plural selection, so a count follows a label (`Σώματα: {count}`). Quotes are «…». Headings in
+capitals carry no accents, except ribbon tab and group names: the app cases those itself, so they are written normally. Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
 The Finnish catalog (`fi`, shown as Suomi) uses Luonnos (Sketch), Kappale (Body), Piirre (timeline Feature), Rajoite (Constraint), Mitta (Dimension), Pyöristys (Fillet), Viiste (Chamfer), Pursotus (Extrude) and Pyöräytys (Revolve); a design is a malli and an AI model a tekoälymalli. Draft is Päästö, Flat Pattern is Levityskuva, Hem is Huulos, and Counterbore/Countersink are Upotus/Kartioupotus. Camera and view angles are Nyökkäys (pitch), Kääntö (yaw) and Kallistus (roll); a saved render shot is a Kuvakulma. Finnish puts a space before % (50 %). Command IDs, shortcuts, file formats, units and user-provided names stay unchanged.
 
