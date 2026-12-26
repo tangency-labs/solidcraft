@@ -3525,7 +3525,7 @@ pub fn loft_sheet_square_ends(
     }
     let shape = LoftShape::default();
     let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), &[], &shape)?;
-    let lofted = sheet_rows(&matched, all_closed, &[], crate::RailFit::default())?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, &[], crate::RailFit::default())?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let [a, b] = ends;
     let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] }, homogeneous_spacing)?;
@@ -3723,10 +3723,11 @@ fn sheet_matched(
 fn sheet_rows(
     matched: &[crate::loft_rails::Section],
     all_closed: bool,
+    reversed: bool,
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
 ) -> Result<Vec<Vec<solidcraft_geom::bspline::CurveN<4>>>> {
-    let lofted = crate::loft_rails::railed(matched, all_closed, rails, fit)?;
+    let lofted = crate::loft_rails::railed(matched, all_closed, reversed, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(invalid(format!(
@@ -3750,7 +3751,7 @@ pub fn loft_sheet_end_frames(
     if rails.len() > 2 {
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
-    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
     Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted, shape.homogeneous_spacing)?, reversed))
 }
 
@@ -3771,7 +3772,7 @@ fn lofted_sheet(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, shape.homogeneous_spacing)?)?, &[]);
     }
-    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed, shape.homogeneous_spacing)?;
     named_sheet(r, sources, &matched, all_closed, faced)
@@ -3842,7 +3843,7 @@ fn lofted_sheet_space(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[]);
     }
-    let lofted = crate::loft_rails::railed(&matched, all_closed, rails, fit)?;
+    let lofted = crate::loft_rails::railed(&matched, all_closed, reversed, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
@@ -5002,7 +5003,7 @@ pub fn loft_sheet_space_connected(
             crate::loft_rails::Section { plane: None, curves, numbers, segs: Vec::new(), pieces }
         })
         .collect();
-    let lofted = crate::loft_rails::railed(&lofted_sections, false, &[], crate::RailFit::default())?;
+    let lofted = crate::loft_rails::railed(&lofted_sections, false, false, &[], crate::RailFit::default())?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
@@ -8793,10 +8794,44 @@ mod tests {
         let seam = vec![vec![Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)]];
         for (along, want) in [(Vec3::new(1.0, 0.0, 0.0), None), (Vec3::new(1.0, 1.0, 2.0), Some(0)), (Vec3::new(1.0, -2.0, 2.0), None)] {
             for flip in [false, true] {
-                let first = solidcraft_kernel_api::FirstFace { along: Some(along), flip };
+                let first = solidcraft_kernel_api::FirstFace { along: Some(along), flip, sewn_from: None };
                 assert_eq!(crate::sewn_seam_changing_chamfer_side(&sewn, &seam, first).unwrap(), want, "{first:?}");
             }
         }
+    }
+
+    /// A chamfer's first distance along the surface it names (#32436): the box's top and front, one
+    /// surface, sewn to its right face, 2 and 1. Along the first surface the top and the front end 2
+    /// short of the right edge, their crease at (8, 0, 10), and the right face, square at the corner,
+    /// 1 in from its two edges at (10, 1, 9); along the second (9, 0, 10) and (10, 2, 8). `flip`
+    /// gives the other, and a direction beside it changes nothing: along (1, 1, 2) the seam would
+    /// change sides. Without the stitch's history it is refused, not chosen by up.
+    #[test]
+    fn a_chamfers_first_distance_is_along_the_surface_it_names() {
+        use solidcraft_kernel_api::FirstFace;
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (top, front, right) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0));
+        let sewn = stitch(&[&sewn_box_faces(&b, &[top, front]), &sewn_box_faces(&b, &[right])], 0.0).unwrap();
+        let seam = [Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)];
+        let two = crate::ChamferSide::Distance(1.0);
+        for along in [None, Some(Vec3::new(1.0, 0.0, 0.0)), Some(Vec3::new(1.0, 1.0, 2.0)), Some(Vec3::new(1.0, -2.0, 2.0))] {
+            for (surface, flip) in [(0, false), (0, true), (1, false), (1, true)] {
+                let first = FirstFace { along, flip, sewn_from: Some(surface) };
+                let made = crate::chamfer_sides_carrying_face(&sewn, &seam, 2.0, two, first).unwrap_or_else(|e| panic!("{first:?}: {e}"));
+                let want = if (surface == 0) != flip {
+                    [Vec3::new(8.0, 0.0, 10.0), Vec3::new(10.0, 1.0, 9.0)]
+                } else {
+                    [Vec3::new(9.0, 0.0, 10.0), Vec3::new(10.0, 2.0, 8.0)]
+                };
+                for p in want {
+                    let there = made.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) < 1e-6);
+                    assert!(there, "{first:?}: no corner at {p:?}");
+                }
+            }
+        }
+        let first = FirstFace { sewn_from: Some(0), ..FirstFace::default() };
+        let err = crate::chamfer_sides_carrying_face(&sewn.without_history(), &seam, 2.0, two, first).unwrap_err().to_string();
+        assert!(err.contains("which surface the chamfer's first distance is along"), "{err}");
     }
 
     /// The parts of a body rounded between two surfaces of any number of faces (#32028): the box's
