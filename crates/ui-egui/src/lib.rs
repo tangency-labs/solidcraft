@@ -7466,6 +7466,13 @@ impl SolveApp {
             && update::at_quit::settled(self)
     }
 
+    /// The person chose to quit and has been asked about unsaved changes: until the window closes,
+    /// also in the frames after what it waits for ([`SolveApp::ready_to_quit`]), nothing may change
+    /// a design any more. The browser app has no window of its own to close.
+    pub(crate) fn quit_under_way(&self) -> bool {
+        !cfg!(target_arch = "wasm32") && self.quit_requested && self.docs.quit_chosen && !self.close_forced
+    }
+
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
         // Form mode's jobs run first, whichever views draw the cage: a Finish or preview started
         // from the card in a tiled window lands there too. The view then draws the cage with the
@@ -7503,13 +7510,14 @@ impl SolveApp {
     fn control_waits(&self) -> bool {
         // A file loading (also when the person can go on working: an agent's open and the edit
         // after it go in that order), a ready file result waiting to land on the active tab, a
-        // save being written, an agent's design change computing, or the agent cursor acting one
-        // out: commands that change the design wait their turn (the window, inspection and
-        // screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
+        // save being written, a quit under way, an agent's design change computing, or the agent
+        // cursor acting one out: commands that change the design wait their turn (the window,
+        // inspection and screenshots still answer, #1989). `engine.script` runs directly, past `SolveApp::run`'s
         // guard, so without the save here it changed the design the save was taken up for (#6003).
         self.file_load.holds_tab(self.docs.current_tab(), self.session.path.as_deref())
             || self.file_picker.is_some()
             || self.insert_design_options.is_some()
+            || self.quit_under_way()
             || self.saving.is_some()
             || self.control_job.is_some()
             || self.chat_jobs.job.is_some()
@@ -7799,6 +7807,11 @@ impl SolveApp {
                     continue;
                 }
             };
+            // A chosen quit has asked about unsaved changes: one made now would be lost, in any tab.
+            if self.quit_under_way() && control_job::lost_by_a_quit(&req) {
+                let _ = req.reply.send(control_job::closing());
+                continue;
+            }
             // Another tab's design is not the one being checked: its requests go there as usual,
             // also while requests wait held for the checks — except a close that switches the
             // active tab (`then_activate`), which must wait in order behind held requests so an
