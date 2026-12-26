@@ -19361,6 +19361,39 @@ mod full_round_fallback {
         }
     }
 
+    /// The draft says which full rounds followed the walls (`draft_rounds_reporting`): the
+    /// review's rib with a corner off its plate, its round following, names the round's faces
+    /// and no wall; the same rib with its round kept names none, nor does the rib with a pocket
+    /// 8 deep in its top, whose round can't follow and which builds with it kept.
+    #[test]
+    fn the_draft_says_which_full_rounds_followed() {
+        all_fixes();
+        let walls = [[1.0, 5.0, 12.8], [1.0, -5.0, 12.8]];
+        let up = [0.0, 0.0, 1.0];
+        let report = |b: Body, rounds: bool| {
+            let o = order(&b);
+            let picked = picked(&b, &walls);
+            let followed = crate::offset::draft_rounds_reporting(
+                &b,
+                &o,
+                &picked,
+                ([0.0; 3], up, up, FIVE),
+                rounds,
+            )
+            .unwrap();
+            (picked, followed)
+        };
+        let plain = || rib_less(make_box([25.0, 15.0, -11.0], [6.0, 6.0, 12.0]).unwrap());
+        let (picked, followed) = report(plain(), true);
+        assert!(
+            !followed.is_empty() && followed.iter().all(|f| !picked.contains(f)),
+            "{followed:?} (the walls {picked:?})"
+        );
+        assert!(report(plain(), false).1.is_empty());
+        let pocket = rib_less(make_box([2.0, -3.0, 22.0], [6.0, 6.0, 10.0]).unwrap());
+        assert!(report(pocket, true).1.is_empty());
+    }
+
     /// A cancel and a spent work budget stop the draft there: the fallback would run the whole
     /// draft again, as long as it ran the first time (Bill: a long Parting Draft must stop when
     /// its budget is spent). Any other failure, a refusal or the kernel's own fault, runs it.

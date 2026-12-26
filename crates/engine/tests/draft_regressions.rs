@@ -281,6 +281,63 @@ fn a_hole_beside_a_round_that_follows_is_kept_or_the_draft_refused() {
     }
 }
 
+/// bherbruck's first part (review of tangency-labs/solidcraft#34515, 12-25 21:38Z): a rib R 8.95
+/// whose round begins 31.03 up, sketched and extruded 59.85 on a turned plane, with a pocket 3.37
+/// square whose floor lies on the line where the round begins, then its two walls drafted −5°
+/// (leaning out) about the rib's base. The draft built a valid body without a message, with the
+/// wall running on across the pocket to the round's old line: a flat lug, 47,038.6939 mm³
+/// against 47,036.6596 for the rib drafted first and cut after; 0.72.0 refuses it. And the same
+/// rib with the pocket below the line (its ceiling on it) drafted +5° (leaning in): a flat dent,
+/// 33,698.6748 against 33,702.9017. Now each is the rib drafted first and cut after, or the draft
+/// is refused.
+#[test]
+fn a_pocket_on_the_line_where_a_following_round_began_leaves_no_lug_or_dent() {
+    let turned = |origin: [f64; 3], x_dir: [f64; 3]| json!({"origin": origin, "x_dir": x_dir, "y_dir": [-0.41296605701249106, -0.33873067553807856, 0.8454114768590931]});
+    let rib = |s: &mut Session| {
+        let plane =
+            turned([-17.575658733605344, 28.386485308765415, -8.597030281792254], [-0.4403965525856941, 0.886791321216508, 0.14018569501099626]);
+        run(s, "sketch.create", json!({"plane": plane, "name": "K1"}));
+        run(s, "sketch.line", json!({"points": [[-8.95, 31.03], [-8.95, 0], [8.95, 0], [8.95, 31.03]]}));
+        run(s, "sketch.arc.three_point", json!({"start": [8.95, 31.03], "through": [0, 39.980000000000004], "end": [-8.95, 31.03]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "K1", "distance": 59.85, "operation": "new", "body_name": "A"}));
+    };
+    let pocket = |s: &mut Session, low: f64, high: f64| {
+        let plane =
+            turned([-29.40030617053123, 52.196832283428655, -4.833044370747004], [0.7971887557073243, 0.3144243662068782, 0.5153905370776718]);
+        run(s, "sketch.create", json!({"plane": plane, "name": "K2"}));
+        let (a, b) = (13.226733670099485, 16.597724659959685);
+        run(s, "sketch.line", json!({"points": [[a, low], [b, low], [b, high], [a, high]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "K2", "distance": 23.269999999999996, "operation": "cut", "targets": ["A"]}));
+    };
+    let draft = |angle: &str| {
+        json!({
+            "faces": [[-23.45303902281325, 33.92275570776845, 1.7614120724014057], [-15.569940731529325, 18.049191057992964, -0.747911868295426]],
+            "angle": angle,
+            "neutral": {"origin": [-17.575658733605344, 28.386485308765415, -8.597030281792254], "normal": [-0.41296605701249106, -0.33873067553807856, 0.8454114768590931]}
+        })
+    };
+    // (pocket from, to; the draft's angle; the rib drafted first and cut after; the lug or dent)
+    for (low, high, angle, right, wrong) in
+        [(31.03, 34.400990989860205, "-5 deg", 47036.6596, 47038.6939), (31.03 - 2.05, 31.03, "5 deg", 33702.9017, 33698.6748)]
+    {
+        let mut first = crate::session();
+        rib(&mut first);
+        run(&mut first, "solid.draft", draft(angle));
+        pocket(&mut first, low, high);
+        let want = volume(&first);
+        assert!((want - right).abs() < 1e-3, "{angle}: drafted first, then cut: {want}");
+        let mut s = crate::session();
+        rib(&mut s);
+        pocket(&mut s, low, high);
+        if s.execute("solid.draft", &draft(angle)).is_ok() {
+            let got = volume(&s);
+            assert!((got - want).abs() < 1e-3, "{angle}: {got} against {want} ({wrong} has the wall run on to the round's old line)");
+        }
+    }
+}
+
 /// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave
 /// without a message (#38852):
 ///
