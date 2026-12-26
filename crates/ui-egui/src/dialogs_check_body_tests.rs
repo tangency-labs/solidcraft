@@ -104,8 +104,11 @@ fn a_click_on_a_row_shows_what_it_names() {
 /// others as not checked; it never says Sound.
 #[test]
 fn a_cancelled_check_is_not_fully_checked() {
+    // More bodies than a click takes frames: without a worker the window checks one per frame.
+    const BODIES: usize = 24;
     let mut h = Harness::new();
-    for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+    let names: Vec<String> = (0..BODIES).map(|i| format!("Post {i}")).collect();
+    for (i, name) in names.iter().enumerate() {
         plain(&mut h, name, 20.0 * i as f64);
     }
     open(&mut h, &[]);
@@ -118,8 +121,11 @@ fn a_cancelled_check_is_not_fully_checked() {
     let r = report(&h);
     assert_eq!(r.answer(), Answer::NotFullyChecked);
     let missing: Vec<&str> = r.not_checked().iter().map(|r| r.body.as_str()).collect();
-    assert!(!missing.is_empty() && ["A", "B", "C"].ends_with(&missing), "{missing:?}");
-    assert_eq!(r.whole[0] + missing.len(), 3);
+    assert!(
+        !missing.is_empty() && missing.len() < BODIES && names.iter().map(String::as_str).skip(BODIES - missing.len()).eq(missing.iter().copied()),
+        "{missing:?}"
+    );
+    assert_eq!(r.whole[0] + missing.len(), BODIES);
     assert!(says(&h, "Not fully checked: the check was canceled") && !says(&h, "Sound"));
 
     // On a thread, cancelled at once: whatever the worker got done, nothing it left out is sound.
@@ -128,8 +134,8 @@ fn a_cancelled_check_is_not_fully_checked() {
     report(&h).run.as_ref().unwrap().progress.cancel();
     ended(&mut h);
     let r = report(&h);
-    assert_eq!(r.answered, 3);
-    assert_eq!(r.answer() == Answer::Sound, r.whole[0] == 3, "{r:?}");
+    assert_eq!(r.answered, BODIES);
+    assert_eq!(r.answer() == Answer::Sound, r.whole[0] == BODIES, "{r:?}");
 }
 
 /// With nothing picked the whole design is checked, a picked body alone when there is one, and
@@ -279,8 +285,16 @@ fn errors_come_first_and_a_long_list_is_cut() {
     let shown = shown_row(&h.app, &report(&h).groups[Group::Tiny as usize][0], true);
     assert_eq!((shown.label.as_str(), shown.value.as_str()), ("Edge 0, Block", "0.00042 mm long"));
 
-    press(&mut h, COPY);
-    let table = h.app.clipboard_text.clone().unwrap();
+    let at = scenario::rect_of(COPY).unwrap().center();
+    let (click, _) = crate::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+    crate::control::handle(&mut h.app, &h.ctx, &click);
+    let mut copied = Vec::new();
+    for _ in 0..8 {
+        h.frame();
+        copied.extend(h.output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None }));
+    }
+    assert_eq!(copied.len(), 1, "one click copies once");
+    let table = copied.remove(0);
     let lines: Vec<&str> = table.lines().collect();
     assert_eq!(lines.len(), 1 + 1 + 200 + 1);
     assert!(lines.iter().all(|l| l.split('\t').count() == 12));
