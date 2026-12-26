@@ -301,8 +301,8 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // default, the way the engine reads it.
         Mod::PatternRect { .. } => vec![
             SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true),
-            SelInput::new("Direction", AXES, false),
-            SelInput::new("Direction 2", AXES, false),
+            SelInput { accept: AXES, ..SelInput::direction("Direction") },
+            SelInput { accept: AXES, ..SelInput::direction("Direction 2") },
         ],
         // The centre is required: `sketch.pattern.circular` has no default for it.
         Mod::PatternCirc { .. } => {

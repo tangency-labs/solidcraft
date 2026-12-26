@@ -6247,11 +6247,43 @@ fn every_selection_field_label_is_translated() {
 fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
-    /// with its purpose's constructor (`SelInput::axis`) instead of adding it here.
-    const EXCEPTIONS: [&str; 1] = ["construct.plane.axis_point: Axis"];
+    /// with its purpose's constructor (`SelInput::axis`, `SelInput::direction`, `SelInput::plane`,
+    /// `SelInput::point`) instead of adding it here.
+    ///
+    /// Why they differ, and what has to come first:
+    /// - A line whose place counts as well is no direction: Axis Through Edge's Edge, Perpendicular
+    ///   Plane's Line, the two edges of Plane Through Two Edges, and the axis of Plane Through Axis
+    ///   and Point, which takes any sketch curve.
+    /// - The Line of Plane Square to Line and Rotate Member's Parallel To take any sketch curve too.
+    /// - Axis Perpendicular to Face takes a curved face, at the point picked beside it.
+    /// - Align Scan finds a direction or a plane through several points as well.
+    /// - A sketch pattern's directions are lines of the sketch being edited.
+    /// - Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
+    /// - Split Body's planes are several origin and construction planes, and no face.
+    /// - Section Analysis takes axes, edges and points as well, and works its plane out of them.
+    const EXCEPTIONS: [&str; 15] = [
+        "construct.axis.edge: Edge",
+        "construct.axis.normal_to_face: Face or plane",
+        "construct.plane.axis_point: Axis",
+        "construct.plane.perpendicular: Line",
+        "construct.plane.square_to_line: Line",
+        "construct.plane.two_edges: First edge",
+        "construct.plane.two_edges: Second edge",
+        "frame.rotate_member: ui.rotate_member.parallel_to",
+        "inspect.section: Plane",
+        "scan.align: Direction",
+        "scan.align: Primary plane",
+        "sketch.pattern.rectangular: Direction",
+        "sketch.pattern.rectangular: Direction 2",
+        "solid.living_hinge: Anchor",
+        "solid.split_body, keep one side: planes",
+    ];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
         Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Direction => Some(selection::DIRECTION_PICKS),
+        Purpose::Plane => Some(selection::PLANE_PICKS),
+        Purpose::Point => Some(selection::POINT_PICKS),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -6273,10 +6305,78 @@ fn fields_of_one_purpose_take_the_same_picks() {
     let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
     fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+    let mut angle = Dialog::for_command(&h.app, "construct.plane.at_angle").unwrap();
+    show_angle_pivot(&mut angle, true);
+    fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
+    fields.push(("solid.split_body, keep one side: planes".to_string(), split_trim::plane_input(true)));
+    let of = |purpose| {
+        let mut of: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == purpose).map(|(field, _)| field.as_str()).collect();
+        of.sort_unstable();
+        of
+    };
+    assert_eq!(
+        of(Purpose::Direction),
+        [
+            "construct.plane.square_to_line: Line",
+            "frame.rotate_member: ui.rotate_member.parallel_to",
+            "scan.align: Direction",
+            "sketch.pattern.rectangular: Direction",
+            "sketch.pattern.rectangular: Direction 2",
+            "solid.pattern.rectangular: Direction",
+            "solid.pattern.rectangular: Direction 2",
+            "solid.split_face: Direction",
+            "solid.sweep: Direction",
+            "surface.ruled: Direction",
+            "surface.sweep: Direction",
+        ],
+        "the fields for a direction"
+    );
+    assert_eq!(
+        of(Purpose::Plane),
+        [
+            "annotation.plane.add: ui.model_gdt.plane_on",
+            "construct.axis.two_planes: First plane",
+            "construct.axis.two_planes: Second plane",
+            "construct.plane.at_angle, axis direction only: Plane",
+            "construct.plane.at_angle: Plane",
+            "construct.plane.midplane: First plane",
+            "construct.plane.midplane: Second plane",
+            "construct.plane.offset: Plane",
+            "construct.plane.perpendicular: Plane",
+            "construct.plane.tangent: Reference plane",
+            "construct.point.edge_plane: Plane",
+            "construct.point.three_planes: First plane",
+            "construct.point.three_planes: Second plane",
+            "construct.point.three_planes: Third plane",
+            "mesh.section_stack: Plane",
+            "scan.align: Primary plane",
+            "sketch.create: Plane",
+            "solid.draft: Neutral plane",
+            "solid.mirror: Mirror Plane",
+            "solid.parting_draft: Parting plane",
+            "solid.replace_face: Target",
+            "surface.tspline: Plane",
+        ],
+        "the fields for a plane"
+    );
+    assert_eq!(
+        of(Purpose::Point),
+        [
+            "construct.plane.at_angle, axis direction only: Pivot",
+            "construct.plane.offset: Through point",
+            "solid.cell_grid: Anchor",
+            "solid.living_hinge: Anchor"
+        ],
+        "the fields for one point of the model"
+    );
 
+    let named = |label: &str| label == "Axis" || label.starts_with("Direction") || label.to_lowercase().contains("plane");
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
-        None => input.label == "Axis" || kinds(Purpose::Axis) == Some(input.accept),
+        None => {
+            named(input.label)
+                || [Purpose::Axis, Purpose::Direction, Purpose::Plane, Purpose::Point].into_iter().any(|p| kinds(p) == Some(input.accept))
+        }
     };
     let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
     assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");
