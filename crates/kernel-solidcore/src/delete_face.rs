@@ -1281,13 +1281,23 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
         if stopped() {
             return Err(refused());
         }
+        // Several rounds apart from each other, each in its own later round's corner: one after
+        // the other, as they come off when picked one at a time.
+        let one_by_one = |f, by| match guard("delete face", || later_round::heal_round_by_round(body, &rec, &del)) {
+            Ok(Some(healed)) => Ok(healed),
+            Err(e) if stopped() => Err(e),
+            _ => Err(corner_patch_refusal(&rec, by, f)),
+        };
         if let Some((f, by)) = patch {
             return match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
-                Some(healed) => Ok(healed),
+                Some(later_round::Through::Healed(healed)) => Ok(*healed),
+                // Not the extensions here: they can close over part of the round too (its top
+                // under another later round's corner, #38572).
+                Some(later_round::Through::PartLeft) => one_by_one(f, by),
                 None => match guard("delete face", || heal_extending_curved(body, &rec, &del)) {
                     Ok(Some(healed)) => without_slits(body, healed)?.ok_or_else(|| corner_patch_refusal(&rec, by, f)),
                     Err(e) if stopped() => Err(e),
-                    _ => Err(corner_patch_refusal(&rec, by, f)),
+                    _ => one_by_one(f, by),
                 },
             };
         }
