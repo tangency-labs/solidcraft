@@ -1520,9 +1520,9 @@ volume, the same edges on the round, and every such edge on S within its own tol
 - A curve from a closed form (a line, circle or ellipse, [ssi.md](ssi.md) §5) has no UV curves; its
   trims are made by dropping the 3D curve onto each surface (`Surface::drop_curve`,
   `intersect/surface_drop_lib`), which traces and fits a cubic within the drop tolerance. So an exact
-  edge can carry fitted trims. The exact pcurve of a plane section on a cylinder
-  (`surface_drop_lib/cylinder_section.rs`) replaces one class of them; sphere, cone and torus
-  sections are open.
+  edge can carry fitted trims. The exact pcurve of a plane section on a cylinder or a cone
+  (`surface_drop_lib/cylinder_section.rs`) replaces one class of them, on a cone only where the
+  body check takes the exact curve's shape ([ssi.md](ssi.md) §5); sphere and torus sections are open.
 - A traced SSI curve's UV curves are cubic Hermite interpolants, checked at samples and not certified
   ([ssi.md](ssi.md) §6.1); the imprint passes a copy of them to `MakeEdgeInFace`
   (`topology_intersector/p1.rs`, "Intersection trims").
