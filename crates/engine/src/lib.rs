@@ -67,6 +67,7 @@ pub mod ribbon;
 pub mod sample;
 pub mod schema;
 pub mod script_api;
+mod section_attachment;
 pub mod selection_context;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod slicer_files;
@@ -1274,6 +1275,7 @@ pub struct SectionState {
     pub folder: Option<Vec<u64>>,
     /// Slice thickness by plane id ([`Session::section_slices`]).
     pub slices: std::collections::BTreeMap<u64, f64>,
+    pub sources: std::collections::BTreeMap<u64, (u64, u64)>,
 }
 
 /// A joint drag's frame, drawn before the drag applies it (#6325): the transforms (in their
@@ -2196,6 +2198,8 @@ pub struct Session {
     /// The section's slices, by plane id: such a plane hides both sides and keeps only a slab
     /// that thick (mm) about it (`inspect.section`'s `slice`); see [`section_cuts`].
     pub section_slices: std::collections::BTreeMap<u64, f64>,
+    /// Attached display slot → (saved section identity, original slot), including hidden planes.
+    pub section_sources: std::collections::BTreeMap<u64, (u64, u64)>,
     /// Component identification colours are enabled when present; view state only.
     pub colored_components: Option<()>,
     /// Every face is coloured by the surface label the kernel stores it on (`inspect.surface_types`);
@@ -2527,6 +2531,7 @@ impl Session {
             hatch: self.section_hatch,
             folder: self.section_folder.clone(),
             slices: self.section_slices.clone(),
+            sources: self.section_sources.clone(),
         }
     }
 
@@ -2543,6 +2548,7 @@ impl Session {
 
     pub fn set_section_state(&mut self, state: SectionState) {
         let was_on = !self.section.is_empty();
+        self.section_sources = state.sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) =
             (state.planes, state.hidden, state.hatch, state.folder, state.slices);
         self.status_slot(crate::status_items::StatusId::Section, !self.section.is_empty());
@@ -2795,6 +2801,8 @@ impl CombPick {
 pub struct InspectState {
     // Retaining the snapshot makes document mutation change its copy-on-write identity.
     source: Arc<Document>,
+    // The moves on show when the attached cuts were placed: they change without the document.
+    moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub colored_components: Option<()>,
     pub surface_types: bool,
     pub section: SectionState,
@@ -2810,6 +2818,7 @@ impl Session {
     pub fn inspect(&self) -> InspectState {
         InspectState {
             source: self.doc.clone(),
+            moves: self.pending_moves.clone(),
             colored_components: self.colored_components,
             surface_types: self.surface_types,
             section: self.section_state(),
@@ -2828,8 +2837,12 @@ impl Session {
         self.surface_types = state.surface_types;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
-        let SectionState { planes, hidden, hatch, folder, slices } = state.section;
+        let SectionState { planes, hidden, hatch, folder, slices, sources } = state.section;
+        self.section_sources = sources;
         (self.section, self.section_hidden, self.section_hatch, self.section_folder, self.section_slices) = (planes, hidden, hatch, folder, slices);
+        if !current || state.moves != self.pending_moves {
+            self.sync_section_sources();
+        }
         self.analysis = state.analysis;
         // Requested analysis survives an edit; sampled world geometry does not.
         self.continuity = if current { state.continuity } else { Vec::new() };
@@ -3044,9 +3057,18 @@ impl Session {
     /// when the model cannot be taken (other features, another check mode or heal preference,
     /// faces it has by other numbers, or `SOLIDCRAFT_NO_MODEL_CACHE`).
     pub(crate) fn opened_from_another_build(
+        doc: Document,
+        saved: &solidcraft_doc::SavedModel,
+        validation: solidcraft_kernel::Validation,
+    ) -> std::result::Result<Self, Box<Document>> {
+        Self::from_other_build_cache(doc, saved, validation, solidcraft_doc::Model::adopt_from_another_build)
+    }
+
+    fn from_other_build_cache(
         mut doc: Document,
         saved: &solidcraft_doc::SavedModel,
         validation: solidcraft_kernel::Validation,
+        adopt: fn(&Document, &solidcraft_doc::SavedModel) -> solidcraft_doc::Result<solidcraft_doc::Model>,
     ) -> std::result::Result<Self, Box<Document>> {
         if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || doc.faces_renumbered {
             return Err(Box::new(doc));
@@ -3055,7 +3077,7 @@ impl Session {
         let visibility = doc.take_visibility();
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
-        let model = solidcraft_doc::Model::adopt_from_another_build(&doc, saved)
+        let model = adopt(&doc, saved)
             .map_err(|e| log::info!("another build's model is not taken: {e}"))
             .ok()
             .filter(|model| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects());
@@ -3314,6 +3336,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
             surface_types: false,
@@ -3358,6 +3381,7 @@ impl Session {
             count_usage: false,
         };
         session.sync_capture_position_state();
+        session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
         session
@@ -4939,6 +4963,7 @@ impl Session {
             }
         }
         cmd::motion::associative::refresh(self);
+        self.refresh_section_attachments();
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
         {
@@ -5811,7 +5836,19 @@ impl Session {
                 || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
+                || self.sections_only_change(&before.doc)
                 || self.cable_routes_only_change(&before.doc))
+    }
+
+    /// Editing the inspection must never ask the joint solver to move the inspected parts.
+    fn sections_only_change(&self, previous: &Document) -> bool {
+        if self.doc.saved_sections == previous.saved_sections {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        normalized.saved_sections.clone_from(&self.doc.saved_sections);
+        normalized.next_id = self.doc.next_id;
+        normalized == *self.doc
     }
 
     fn cable_routes_only_change(&self, previous: &Document) -> bool {
@@ -6881,6 +6918,11 @@ impl Session {
         if sectioned {
             before.section = Some(section_before);
         }
+        // Only what is shown moved (an exploded view, a move not captured yet): the attached cuts
+        // on show follow their supports. That changes neither the design nor its undo steps.
+        if r.is_ok() && !changed && self.pending_moves != before.pending_moves {
+            self.sync_section_sources();
+        }
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
@@ -7611,6 +7653,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
             surface_types: false,
@@ -7907,6 +7950,7 @@ impl Session {
             section_hidden: Vec::new(),
             section_folder: None,
             section_slices: Default::default(),
+            section_sources: Default::default(),
             section_hatch: true,
             colored_components: None,
             surface_types: false,
@@ -8853,6 +8897,7 @@ impl Session {
         self.row_failures = computed.row_failures;
         self.row_checks = computed.row_checks;
         self.kept_sketches = computed.kept_sketches;
+        self.sync_section_sources();
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
         self.noted_patterns = computed.noted_patterns;
@@ -8920,8 +8965,9 @@ impl Session {
     }
 
     /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
-    /// loft an older version made keeps how its sections are spaced, and unchanged connectors stay as
-    /// they were saved.
+    /// loft an older version made keeps how its sections are spaced, unchanged connectors stay as
+    /// they were saved, and a surface loft keeps whether it builds construction curves when `params`
+    /// leave that choice out.
     pub fn loft_handles_editing(
         &self,
         edited: Option<&str>,
@@ -9671,6 +9717,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        rounds_named_before: _,
+        renamed_faces: _,
         pieces_never_asked: _,
         joins_saved_as_one: _,
         weld_touches: _,

@@ -13,7 +13,13 @@ pub enum Plane {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SectionParams {
-    /// Required unless clearing. XY/XZ/YZ, construction name/id, or {origin?,normal}.
+    /// Follow the named construction plane (true), or place the given world cut relative to this support.
+    /// Requires a saved section. Omit to keep the cut fixed.
+    pub follow: Option<SectionReference>,
+    /// World X direction of the cut and pivot before storing them relative to the reference.
+    pub x_direction: Option<AxisDir>,
+    pub pivot: Option<Point3>,
+    /// XY/XZ/YZ, construction name/id, or {origin?,normal}. Defaults to the support frame with an explicit reference.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Plane")]
     pub plane: Option<Plane>,
@@ -63,6 +69,30 @@ pub struct SectionBoxParams {
     /// The box's highest corner [x, y, z], in the world (mm).
     pub max: Option<Point3>,
 }
+/// A one-time pick. A face or edge index is converted to persistent topology on save.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum SectionReference {
+    Named(bool),
+    Construction {
+        feature: u64,
+        #[serde(default)]
+        path: Vec<u64>,
+    },
+    Face {
+        body: String,
+        face: usize,
+    },
+    Edge {
+        body: String,
+        edge: usize,
+    },
+    Saved {
+        saved: u64,
+        plane: u64,
+    },
+}
+
 /// One plane's id or a list of them.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -115,6 +145,11 @@ pub struct SectionBox {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct SectionPlaneState {
+    /// Attached planes always report whether this is only their last known location.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     pub id: u64,
     pub origin: [f64; 3],
     pub normal: [f64; 3],
@@ -142,8 +177,9 @@ pub struct SectionSaveParams {
 pub struct SectionShowParams {
     /// The saved section, by name.
     pub section: String,
-    /// Add its planes to the section on show (a plane already there stays as it is) instead of
-    /// replacing the section.
+    /// Add instead of replacing. Coincident fixed cuts share a slot. An attached cut shares
+    /// a slot only with the same saved plane, since different supports can move apart.
+    /// Each distinct cut counts towards the limit, even when the planes coincide.
     pub add: Option<bool>,
 }
 
@@ -210,6 +246,7 @@ pub struct SectionDeleted {
 /// One saved section, as `inspect.section.list` gives it.
 #[derive(Serialize, JsonSchema)]
 pub struct SectionEntry {
+    pub id: u64,
     pub name: String,
     pub planes: Vec<SectionPlaneState>,
     /// The box it cuts to, when its planes are the three slices of one.

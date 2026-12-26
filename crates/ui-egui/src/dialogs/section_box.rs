@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::cmd::{BOX_SPACE_MM, box_around, box_holds_a_part};
+use solidcraft_engine::cmd::{BOX_SPACE_MM, box_around, box_holds_a_part, saved_section_box};
+use solidcraft_engine::doc::SavedSectionPlane;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::{SLICE_MIN_MM, SectionPlane, Session};
@@ -276,10 +277,21 @@ pub(super) fn open(s: &Session, d: &mut Dialog, b: &Aabb3) {
     }
 }
 
+/// The box the section on show is, if the window can open it as one: planes that follow a
+/// reference stay planes there, as a box would let go of what they follow.
+pub(super) fn on_show(s: &Session) -> Option<Aabb3> {
+    s.section_box().filter(|_| s.section_sources.is_empty())
+}
+
+/// The box the planes of a saved section are, as [`on_show`] tells it of the section on show.
+pub(super) fn of_saved(planes: &[SavedSectionPlane]) -> Option<Aabb3> {
+    saved_section_box(planes).filter(|_| planes.iter().all(|p| p.attachment.is_none()))
+}
+
 /// Whether the section has a plane the box does not take the place of: a box uses all six, so
 /// only the plane, or the box, the window was opened to edit makes room for it.
 fn blocked(s: &Session, edit: Option<u64>) -> bool {
-    let edits_a_box = edit.is_some() && s.section_box().is_some();
+    let edits_a_box = edit.is_some() && on_show(s).is_some();
     !edits_a_box && s.section.iter().chain(&s.section_hidden).any(|c: &SectionPlane| Some(c.id) != edit)
 }
 
