@@ -6829,7 +6829,7 @@
   "sketch.hint.break": "Romper: pulsa una curva donde debe dividirse",
   "sketch.hint.brush_3d": "Pasa el cursor sobre un cuerpo o un trazo para establecer la profundidad. Esc para terminar.",
   "sketch.hint.circle.center": "Círculo: pulsa el centro y luego un punto de la circunferencia",
-  "sketch.hint.constraint.fix": "Fijar: selecciona las entidades del boceto para fijarlas en su sitio",
+  "sketch.hint.constraint.fix": "Fijar: selecciona las entidades del boceto para fijarlas en su sitio, o arrastra un recuadro a su alrededor",
   "sketch.hint.constraint.generic": "Restricción: elige entidades del boceto; una arista o vértice del modelo se proyecta en el boceto",
   "sketch.hint.constraint.horizontal": "Horizontal: selecciona una línea, dos puntos, o un punto y una línea; mantén Shift pulsado para seleccionar el punto medio de una línea",
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertical: elige una línea, dos puntos, o un punto y una línea; mantén Shift para elegir el punto medio de una línea",

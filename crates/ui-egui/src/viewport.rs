@@ -15447,7 +15447,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.
     if app.viewport.pen_sketch_stroke.is_none()
-        && (hold_box || app.tool.is_none() && !ink_drag && !held)
+        && (hold_box || (app.tool.is_none() || crate::tools::takes_box(app)) && !ink_drag && !held)
         && !app.dialog.as_ref().is_some_and(crate::sketch_move_ui::placing_anchor)
         && primary_nav.is_none()
         && mode.is_none()
@@ -16249,6 +16249,10 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // A closed group is taken whole or not at all, as a click takes it.
         if app.dialog.is_none() {
             out = crate::sketch_group_tree::box_groups(&app.session, out, bx.crossing && !bx.is_lasso());
+        }
+        if app.dialog.is_none() && crate::tools::takes_box(app) {
+            crate::tools::fix_boxed(app, &out);
+            return;
         }
     } else {
         // With no dialog the marquee takes what a click takes: the bodies and the regions of the
@@ -30457,6 +30461,51 @@ mod tests {
         h.call("ui.set", json!({"lassoSelect": false}));
         h.step(&json!({"drag": loop_at(&[[15.0, 15.0], [85.0, 85.0]])})).unwrap();
         assert_eq!(curves(&h).len(), 4, "the window box takes all four lines inside it: {:?}", curves(&h));
+    }
+
+    /// #11663: while Fix/UnFix runs, a box or lasso fixes all it takes in one step, dimensions
+    /// passed over; drawn again it frees them. A click fixes one as before, and the selection stays.
+    #[test]
+    fn fix_takes_a_box_or_a_lasso_while_it_runs() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let line = |h: &mut crate::scenario::Harness, a: [f64; 2], b: [f64; 2]| {
+            let made = h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+            made["created"]["curves"][0].as_str().unwrap().to_string()
+        };
+        let low = line(&mut h, [25.0, 25.0], [75.0, 25.0]);
+        let high = line(&mut h, [25.0, 60.0], [75.0, 70.0]);
+        let far = line(&mut h, [120.0, 25.0], [120.0, 75.0]);
+        h.app.run("sketch.dimension", json!({"entities": [low], "value": 50})).unwrap();
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.camera", json!({"target":[70,50,0],"distance":230}));
+        let fixed = |h: &crate::scenario::Harness| {
+            let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+            [&low, &high, &far].map(|id| sketch.curve_locked(sketch.curve_index(id).unwrap()))
+        };
+        let path = |pts: &[[f64; 2]]| pts.iter().map(|p| json!({"world": [p[0], p[1], 0.0]})).collect::<Vec<_>>();
+        h.app.start("sketch.constraint.fix");
+        h.frames(2);
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"drag": path(&[[10.0, 10.0], [90.0, 90.0]])})).unwrap();
+        assert_eq!(fixed(&h), [true, true, false], "the box fixes the two lines in it");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "in one step");
+        assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.fix"), "the tool goes on");
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        h.step(&json!({"drag": path(&[[10.0, 10.0], [90.0, 90.0]])})).unwrap();
+        assert_eq!(fixed(&h), [false; 3], "the same box frees them");
+        h.step(&json!({"click": {"world": [50.0, 25.0, 0.0]}})).unwrap();
+        assert_eq!(fixed(&h), [true, false, false], "a click still fixes one");
+        h.call("ui.set", json!({"lassoSelect": true}));
+        let around_far = [[110.0, 15.0], [110.0, 85.0], [130.0, 85.0], [130.0, 15.0], [112.0, 15.0]];
+        h.step(&json!({"drag": path(&around_far), "steps": 6})).unwrap();
+        assert_eq!(fixed(&h), [true, false, true], "the lasso fixes the line in it");
+        // Other tools take no box: the same box that Fix took does nothing for Parallel.
+        h.call("ui.set", json!({"lassoSelect": false}));
+        h.app.start("sketch.constraint.parallel");
+        h.frames(2);
+        h.step(&json!({"drag": path(&[[10.0, 10.0], [90.0, 90.0]])})).unwrap();
+        assert_eq!((fixed(&h), h.app.session.selection.len()), ([true, false, true], 0));
     }
 
     /// #26394: the last move and the release in one frame (a quick flick, or input queued while

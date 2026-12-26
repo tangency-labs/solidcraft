@@ -6775,7 +6775,7 @@
   "sketch.hint.break": "Unterbrechen: Das abzutrennende Kurvenstück anklicken",
   "sketch.hint.brush_3d": "Den Zeiger über einen Körper oder Strich halten, um die Tiefe festzulegen. Esc beendet das Zeichnen.",
   "sketch.hint.circle.center": "Kreis – Mittelpunkt und Durchmesser: Mittelpunkt und dann einen Punkt auf dem Kreis anklicken",
-  "sketch.hint.constraint.fix": "Fixieren: Skizzenelemente auswählen, die an ihrer Position fixiert werden sollen",
+  "sketch.hint.constraint.fix": "Fixieren: Skizzenelemente auswählen, die an ihrer Position fixiert werden sollen, oder einen Rahmen um sie ziehen",
   "sketch.hint.constraint.generic": "Abhängigkeit: Skizzenelemente auswählen; eine ausgewählte Modellkante oder ein ausgewählter Eckpunkt wird in die Skizze projiziert",
   "sketch.hint.constraint.horizontal": "Horizontal: Linie, zwei Punkte oder einen Punkt und eine Linie wählen; Umschalt halten, um die Mitte einer Linie zu wählen",
   "sketch.hint.constraint.horizontal_vertical": "Horizontal/Vertikal: Eine Linie, zwei Punkte oder einen Punkt und eine Linie auswählen; Umschalt gedrückt halten, um einen Linienmittelpunkt auszuwählen",

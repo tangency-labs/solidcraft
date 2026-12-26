@@ -268,6 +268,7 @@ pub fn hint(id: &str) -> String {
         "sketch.constraint.vertical" => tr!("sketch.hint.constraint.vertical").into(),
         "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
         "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
+        "sketch.constraint.fix" => tr!("sketch.hint.constraint.fix").into(),
         _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
         _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
@@ -1673,6 +1674,34 @@ fn held_link(
 /// `result` (#30210).
 pub(crate) fn result_note(reply: &Value) -> Option<&str> {
     reply["note"].as_str().or_else(|| reply["result"]["note"].as_str())
+}
+
+/// Whether the running tool takes a box or lasso drawn in the sketch: Fix/UnFix, whose picks are
+/// any number of points and curves (#11663). The other tools' picks have roles or an order.
+pub(crate) fn takes_box(app: &SolveApp) -> bool {
+    app.session.active_sketch.is_some() && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.fix")
+}
+
+/// Fix the points and curves of a box or lasso drawn while Fix/UnFix runs, in one step; when all
+/// of them are fixed already they are freed, as a click frees one. Its dimensions and constraint
+/// icons can't be fixed and are passed over. The tool goes on.
+pub(crate) fn fix_boxed(app: &mut SolveApp, boxed: &[solidcraft_engine::Sel]) {
+    use solidcraft_engine::Sel::{SketchCurve, SketchPoint};
+    let entities: Vec<&str> = boxed
+        .iter()
+        .filter_map(|sel| match sel {
+            SketchCurve { id, sketch: None } | SketchPoint { id } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    if entities.is_empty() {
+        return;
+    }
+    if let Ok(reply) = app.run("sketch.constraint.fix", json!({ "entities": entities }))
+        && let Some(note) = result_note(&reply)
+    {
+        app.set_status(note, false);
+    }
 }
 
 fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
