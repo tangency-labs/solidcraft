@@ -299,6 +299,7 @@ fn schemas_and_the_key_check_agree() {
             "knots",
             "mid",
             "name",
+            "near",
             "overflow",
             "participants",
             "radii",

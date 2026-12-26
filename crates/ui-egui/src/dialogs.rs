@@ -2643,7 +2643,8 @@ impl Dialog {
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
     /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
-    /// too, so a face pick goes on to the next face, not to the snap (#29708).
+    /// too, so a face pick goes on to the next face, not to the snap (#29708), and so is a Fillet's
+    /// point near the round between two faces (#36419).
     fn advance(&mut self) {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
@@ -2651,7 +2652,7 @@ impl Dialog {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || ((index == 0 || index >= 3) && matches!(self.kind, Kind::Align { .. }))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
-                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
+                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap" | FILLET_NEAR)
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
@@ -7269,6 +7270,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             // A sheet too thin for the hardware, a size the table lacks: what to change, not a failure
             // of the design, so there is nothing to report.
             render_region(ui, [Field::content("hardware_refusal", Content::Error(&shown_error(&error)))])
+        } else if error.contains(solidcraft_engine::kernel::NO_ROUND_BETWEEN_FACES) {
+            // What to pick instead, not a failure of the design: nothing to report (#36419).
+            render_region(ui, [Field::content("faces_apart", Content::Error(tr!("ui.fillet_faces_apart")))])
         } else {
             // A fillet's refusal reads in plain words, or not at all where its Setback field already
             // says what is wrong; the kernel's own text stays in the hover text, Copy Details and the
@@ -7276,7 +7280,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             // the user whether to apply it (#10849).
             let setback_in_field = d.extra.get("setbacks").is_none();
             let single_radius = !matches!(d.extra.get("type").and_then(Value::as_str), Some("variable" | "spline" | "two_distance" | "full_round"));
-            let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) { fillet_plain_error(&error, setback_in_field) } else { None };
+            // Between faces that share no edge the kernel's own words say what helps (the least radius
+            // that fills the gap), and the advice about edges does not: they are shown as they are.
+            let plain = if matches!(d.kind, Kind::Fillet { chamfer: false, .. }) && !d.extra.contains_key(FACES_APART) {
+                fillet_plain_error(&error, setback_in_field)
+            } else {
+                None
+            };
             let repair_operand = dialog_commands(app, d).ok().and_then(|c| {
                 let names = crate::refused_part::operands(app, &c, &d.items());
                 let world = crate::open_meshing::session_world(&app.session);
@@ -9915,6 +9925,8 @@ pub(crate) struct ModeDrafts {
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
     fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
+    /// Whether these two faces, in this design, share no edge (`dense::fillet_faces_apart`).
+    faces_apart: Option<((String, usize, u64), [Sel; 2], bool)>,
 }
 
 impl ModeDrafts {
@@ -10763,6 +10775,21 @@ const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 /// (the command takes a point near any end), as `for_feature` keeps it in the dialog: where the
 /// body is shown, with the picks it belongs to (#34073).
 const KEPT_START: &str = "kept_start";
+
+/// The optional point near the one round to make between two faces that share no edge.
+pub(crate) const FILLET_NEAR: &str = "ui.fillet_near";
+
+/// `Dialog::extra` key: the two faces of a Fillet's Between faces share no edge, so the edge
+/// options do not apply. Editor state, never sent.
+pub(crate) const FACES_APART: &str = "faces_apart";
+
+/// The pick of [`FILLET_NEAR`]: a place on a face or an edge, or a point.
+pub(crate) fn fillet_near_input() -> SelInput {
+    SelInput::new(FILLET_NEAR, FACES | EDGES | selection::VERTICES | selection::SNAP_POINTS, false)
+        .places()
+        .tip("ui.fillet_near_tip")
+        .follows_control()
+}
 
 /// The picks a kept start belongs to, as `for_feature` filled them.
 fn kept_start_picks(picks: &[Sel]) -> Value {
@@ -12255,6 +12282,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if between {
                     let faces = p.as_object_mut().and_then(|m| m.remove("faces")).ok_or_else(|| tr!("ui.fillet_between_faces_pair").to_string())?;
                     p["between_faces"] = faces;
+                    if d.extra.contains_key(FACES_APART)
+                        && let Some(near) = object_point(&d.inputs, FILLET_NEAR)
+                    {
+                        p["near"] = near;
+                    }
                 }
                 if lone_edges || between {
                     p["tangent_chain"] = json!(false);
@@ -13708,7 +13740,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if matches!(d.kind, Kind::Fillet { chamfer: true, .. }) && k == "corner" {
                 continue;
             }
-            if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START) {
+            if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START || k == FACES_APART) {
                 continue;
             }
             if k == KEPT_MARGINS {
@@ -15742,6 +15774,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     FilletStyle::AcrossChamfer => {
                         d.extra.insert("between_faces".into(), json!(true));
                     }
+                    // Its point is filled in below, once the faces are picked.
+                    FilletStyle::AcrossGap { .. } => {
+                        d.extra.insert("between_faces".into(), json!(true));
+                        d.extra.insert(FACES_APART.into(), json!(true));
+                    }
                     FilletStyle::FullRound => {
                         d.extra.insert("type".into(), json!("full_round"));
                         dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
@@ -15774,6 +15811,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             }
                             FilletStyle::Constant
                             | FilletStyle::AcrossChamfer
+                            | FilletStyle::AcrossGap { .. }
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
                             | FilletStyle::Curvature
@@ -15854,6 +15892,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         input.items.push(sel);
                     }
                 }
+            }
+            // The point near the round between two faces, saved in the body's own frame, where the
+            // body is shown.
+            if let FeatureKind::Fillet { style: FilletStyle::AcrossGap { near: Some(near) }, .. } = &f.kind {
+                let frames = stored_frames(s);
+                let shown_on = d.picked_edges.iter().find_map(|pick| match pick {
+                    Sel::Face { body, .. } => Some(body.clone()),
+                    _ => None,
+                });
+                let point = shown_on.as_deref().map_or(near.0, |b| stored_on(&frames, b, near.0));
+                let mut input = fillet_near_input();
+                input.items.push(Sel::Vertex { body: String::new(), point });
+                d.inputs.push(input);
             }
             // Variable and Spline: the start was at an end of the first edge (with faces alone, the
             // first edge the first face rounds), at its last point with the ends swapped. The saved

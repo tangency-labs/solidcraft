@@ -216,15 +216,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
         // its edges, in their frame, and `near` near the round between two faces; a corner
         // setback's `vertex` is a corner of the body.
-        "solid.fillet" => &[
-            ("edges", Picks),
-            ("faces", Picks),
-            ("between_faces", Picks),
-            ("near", Plane),
-            ("start", Plane),
-            ("setbacks", Picks),
-            ("body", Body),
-        ],
+        "solid.fillet" => {
+            &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("near", Plane), ("start", Plane), ("setbacks", Picks), ("body", Body)]
+        }
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).

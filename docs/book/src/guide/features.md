@@ -483,9 +483,21 @@ of the same size, bevel the top front edge first and then round between the same
 
 The earlier Chamfer stays in the timeline. Fillet remembers both faces and the
 single four-sided bevel made by that Chamfer. Editing the fillet shows the two
-faces. Suppressing it restores the bevel. Fillet refuses other gaps, including
-an imported bevel with no Chamfer feature. You cannot pattern or mirror this
-fillet as a feature.
+faces. Suppressing it restores the bevel. An imported bevel with no Chamfer feature
+is not replaced. You cannot pattern or mirror this fillet as a feature.
+
+Two faces that share no edge at all, such as the walls of two round bosses on a plate, are
+for a round that fills the gap between them. The current geometry kernel cannot make that
+round yet. The dialog and the command say so, and the design stays as it is. With a kernel that can,
+the round takes one constant radius, and it is made in front and behind unless `near` gives
+a point near the one you want:
+
+```json
+{"command":"solid.fillet","params":{"between_faces":["F2:side","F3:side"],"radius":10,"near":[20,-15,15]}}
+```
+
+Parallel faces that face away from each other, such as the opposite walls of a box, are refused:
+no round can touch both.
 
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both

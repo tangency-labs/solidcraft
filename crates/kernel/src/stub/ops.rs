@@ -47,6 +47,11 @@ pub fn chamfer_vertices(_body: &Body, _vertices: &[Vec3], _distances: [f64; 3]) 
     refused("chamfer vertices")
 }
 
+/// Whether a kernel is asked for rounds between faces that share no edge: none in the stub build.
+pub fn asks_fillet_between_faces() -> bool {
+    false
+}
+
 /// Rounds of `radius` between the faces `side_a` and the faces `side_b` of `body`, which share no
 /// edge: the one near `near`, or every round that bounds the same filled gap.
 ///

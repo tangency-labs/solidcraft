@@ -226,6 +226,12 @@ pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
     }
 }
 
+/// Whether a kernel is asked for the rounds of [`fillet_between_faces`]: without one it refuses
+/// every pair of faces, so a caller has nothing to ask the user about the round.
+pub fn asks_fillet_between_faces() -> bool {
+    solidcraft_kernel_api::asked::active_for(OpKind::Fillet.name()).is_some()
+}
+
 /// Rounds of `radius` between the faces `side_a` and the faces `side_b` of `body` (indices in its
 /// face order), which share no edge: the one near `near`, or without it every round that bounds
 /// the same filled gap. Solidcore builds none, so the answer is the registered kernel's
