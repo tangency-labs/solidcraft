@@ -1,0 +1,1 @@
+offset: a moved face's rounds made again meet in the corner patch whose side edge and its continuation run at one speed (#29376)

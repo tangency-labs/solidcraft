@@ -119,6 +119,8 @@ mod issue_2878_spline_round_draft;
 mod issue_2905_gear_tooth;
 #[path = "../issue_2906_loft_cut_rim.rs"]
 mod issue_2906_loft_cut_rim;
+#[path = "../issue_29376_screw_end_rounds.rs"]
+mod issue_29376_screw_end_rounds;
 #[path = "../issue_2947_basin_mitre_creases.rs"]
 mod issue_2947_basin_mitre_creases;
 #[path = "../issue_2952_tee_equal.rs"]
