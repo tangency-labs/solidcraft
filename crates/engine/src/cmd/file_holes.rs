@@ -3,9 +3,11 @@
 //! of `inspect.holes`. The sizes are the file's own words; what the design did to the body since
 //! is only said, never worked into them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcraft_doc::{Feature, FeatureKind, FeatureResult, IDENTITY, Mat, ModelBody, ModelState};
+use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::import::BodyHoles;
 use solidcraft_kernel::api::record::step::holes::{HoleBottom, HoleCone, HoleFindingKind, HoleSize, HoleStep, HoleTaper, HoleTolerance, StatedHole};
 use solidcraft_kernel::{FaceSource, FaceSurface, affine};
@@ -17,6 +19,8 @@ use crate::schema::holes::{BodyFileHoles, FileHole, FileHoles, StatedBottom, Sta
 const MAX_HOLES: usize = 200_000;
 /// Most faces compared to tell whether a body's faces stayed where they were.
 const MAX_COMPARED: usize = 32;
+/// Most bodies compared to tell which of them a body took an imported solid's faces from.
+const MAX_HOLDERS: usize = 64;
 /// Most faces given out among the holes of a file's repeated part, joined to one body.
 const MAX_SHARED_FACES: usize = 2_000;
 /// A stated axis and a cylinder's are the same when they are this near (mm) and lean this little
@@ -55,6 +59,21 @@ impl Held<'_> {
         let frame = self.frame.as_ref().zip(between).and_then(|(own, between)| affine::then(own, between).ok());
         Held { frame, ..self.clone() }
     }
+
+    /// Whether the two are one hole of `body`: both at the same known place.
+    fn is_at(&self, other: &Held, body: &ModelBody) -> bool {
+        let one = |(a, b): (Axis, Axis)| is_one_axis(a, b) && affine::distance_along(a.0, a.1, b.0).abs() <= ON_AXIS_MM;
+        self.axis(body).zip(other.axis(body)).is_some_and(one)
+    }
+}
+
+/// A body that has holes before a feature and is still there after it.
+struct Holder<'a> {
+    body: &'a ModelBody,
+    had: Faces,
+    held: Vec<Held<'a>>,
+    region: Option<Aabb3>,
+    boxes: OnceCell<Option<Vec<Aabb3>>>,
 }
 
 /// A body a feature made or changed, with the faces it had before and has now.
@@ -77,6 +96,8 @@ impl Changed<'_> {
 struct Followed<'a> {
     /// The first body the file has of each solid with holes.
     solids: HashMap<Solid, &'a BodyHoles>,
+    /// The faces the file gives those holes.
+    faces: HashSet<(Solid, u64)>,
     /// By the body's name in the design's own state.
     on: HashMap<&'a str, Vec<Held<'a>>>,
     held: usize,
@@ -100,7 +121,7 @@ pub(super) fn file_holes<'a>(
     }
     let features: HashMap<u64, &Feature> = s.doc.features.iter().map(|f| (f.id, f)).collect();
     let mut out = FileHoles::default();
-    let mut followed = Followed { solids: HashMap::new(), on: HashMap::new(), held: 0, cut: false };
+    let mut followed = Followed { solids: HashMap::new(), faces: HashSet::new(), on: HashMap::new(), held: 0, cut: false };
     let mut before: Option<&ModelState> = None;
     for result in s.model.results.iter().filter(|r| !r.skipped) {
         let now: &ModelState = &result.state;
@@ -119,6 +140,7 @@ pub(super) fn file_holes<'a>(
         for entry in &holes.bodies {
             let of = (made_by.id, entry.item);
             followed.solids.entry(of).or_insert(entry);
+            followed.faces.extend(entry.holes.iter().flat_map(|hole| &hole.faces).map(|face| (of, *face)));
             if let Some(body) = names.get(&entry.index) {
                 entry.holes.iter().for_each(|hole| followed.give(body, Held { of, hole, frame: Some(IDENTITY) }));
             }
@@ -168,8 +190,8 @@ impl<'a> Followed<'a> {
     /// them up in another body, copied, deleted or (`scales`) scaled them. A move is in the
     /// body's own frame.
     fn follow(&mut self, before: &'a ModelState, now: &'a ModelState, scales: bool) {
-        let same_names = before.bodies.len() == now.bodies.len() && before.bodies.iter().zip(&now.bodies).all(|(a, b)| a.name == b.name);
-        if same_names && !scales {
+        let same = |(a, b): (&ModelBody, &ModelBody)| a.name == b.name && a.body.same_shape(&b.body);
+        if before.bodies.len() == now.bodies.len() && before.bodies.iter().zip(&now.bodies).all(same) {
             return;
         }
         let by_name = |state: &'a ModelState| state.bodies.iter().map(|b| (b.name.as_str(), b)).collect::<HashMap<&'a str, &'a ModelBody>>();
@@ -184,7 +206,9 @@ impl<'a> Followed<'a> {
             }
         }
         let mut pieces: BTreeMap<&str, Vec<Changed<'a>>> = BTreeMap::new();
-        let mut copies: Vec<Changed<'a>> = Vec::new();
+        // The bodies that have faces of holes they had not before, new ones and those that were
+        // there: a copy, a body that took up another that stays, one joined to its own copies.
+        let mut grown: Vec<Changed<'a>> = Vec::new();
         for body in now.bodies.iter().filter(|b| !was.contains_key(b.name.as_str())) {
             let made = Changed { body, had: Faces::new(), has: faces_of(body) };
             // Off a body that says so, or that changed while this one has faces where it had them.
@@ -196,12 +220,16 @@ impl<'a> Followed<'a> {
             let named = body.split_from.as_deref().filter(|from| self.on.contains_key(from));
             match named.or_else(|| before.bodies.iter().find(from).map(|b| b.name.as_str())) {
                 Some(from) => pieces.entry(from).or_default().push(made),
-                None => copies.push(made),
+                None => grown.push(made),
             }
         }
-        copies.retain(|copy| copy.has.keys().any(|solid| self.solids.contains_key(solid)));
-        // Who had the holes a copy has too.
-        let had = if copies.is_empty() { HashMap::new() } else { self.on.clone() };
+        grown.retain(|made| made.has.iter().any(|(of, faces)| faces.keys().any(|face| self.faces.contains(&(*of, *face)))));
+        for body in &now.bodies {
+            if let Some(a) = was.get(body.name.as_str()).filter(|a| !a.body.same_shape(&body.body) && self.gains(a, body)) {
+                grown.push(Changed { body, had: faces_of(a), has: faces_of(body) });
+            }
+        }
+        let holders = if grown.is_empty() { Vec::new() } else { self.holders(before, &is, &grown) };
         for (from, pieces) in pieces {
             if let Some(whole) = was.get(from) {
                 self.split(whole, is.get(from).copied(), pieces);
@@ -221,11 +249,30 @@ impl<'a> Followed<'a> {
                 }
             }
         }
-        for copy in copies {
-            if !self.on.contains_key(copy.body.name.as_str()) {
-                self.copied(&copy, before, &had);
+        for to in grown {
+            self.grown(&to, &holders);
+        }
+    }
+
+    /// Whether `b` has more faces of the files' holes than `a`, some face more often.
+    fn gains(&self, a: &ModelBody, b: &ModelBody) -> bool {
+        let mut more: HashMap<(Solid, u64), i64> = HashMap::new();
+        for (body, one) in [(a, -1), (b, 1)] {
+            for (of, face, _) in imported(body).filter(|(of, face, _)| self.faces.contains(&(*of, *face))) {
+                *more.entry((of, face)).or_default() += one;
             }
         }
+        more.values().any(|n| *n > 0)
+    }
+
+    /// The bodies of `before` still in `is` with holes of the solids `grown` have faces of.
+    fn holders(&self, before: &'a ModelState, is: &HashMap<&str, &ModelBody>, grown: &[Changed]) -> Vec<Holder<'a>> {
+        let solids: HashSet<Solid> = grown.iter().flat_map(|to| to.has.keys().copied()).collect();
+        let holder = |body: &'a ModelBody| {
+            let held: Vec<Held<'a>> = self.on.get(body.name.as_str())?.iter().filter(|held| solids.contains(&held.of)).cloned().collect();
+            (!held.is_empty()).then(|| Holder { body, had: faces_of(body), held, region: body.body.exact_bounds().ok(), boxes: OnceCell::new() })
+        };
+        before.bodies.iter().filter(|b| is.contains_key(b.name.as_str())).filter_map(holder).collect()
     }
 
     /// `whole` is now what `stays` of it and `pieces`: each has the holes it has faces of, and one
@@ -239,9 +286,13 @@ impl<'a> Followed<'a> {
         let mut frames: HashMap<(usize, Solid), Option<Mat>> = HashMap::new();
         for same in same_hole(&held) {
             let shares: Vec<Vec<Vec<usize>>> = pieces.iter().map(|piece| shares(piece.body, &piece.has, &same)).collect();
+            // Those whose place is not known are alike: as many as the pieces show are there.
+            let placed: Vec<bool> = same.iter().map(|held| held.axis(whole).is_some()).collect();
+            let shown = shares.iter().flat_map(|share| share.iter().zip(&placed)).filter(|(faces, placed)| !faces.is_empty() && !**placed).count();
+            let all_shown = shown >= placed.iter().filter(|placed| !**placed).count();
             for (i, held) in same.into_iter().enumerate() {
                 let has = |share: &Vec<Vec<usize>>| share.get(i).is_some_and(|faces| !faces.is_empty());
-                let nowhere = !shares.iter().any(has);
+                let nowhere = !shares.iter().any(has) && (placed.get(i) == Some(&true) || !all_shown);
                 for (n, (piece, share)) in pieces.iter().zip(&shares).enumerate() {
                     if has(share) || (nowhere && n == 0) {
                         let frame = frames.entry((n, held.of)).or_insert_with(|| match same_frame(piece.body) {
@@ -270,37 +321,127 @@ impl<'a> Followed<'a> {
         }
     }
 
-    /// `copy` is a new body with faces of imported solids: it has the holes those are of.
-    fn copied(&mut self, copy: &Changed<'a>, before: &'a ModelState, had: &HashMap<&'a str, Vec<Held<'a>>>) {
-        let mut solids: Vec<Solid> = copy.has.keys().copied().filter(|solid| self.solids.contains_key(solid)).collect();
+    /// `to` has faces of holes it had not before. Those that are where one of `holders` has them
+    /// are that one's holes, at their place. Any others are copies a feature made, with no place:
+    /// one for each further axis they are about. Copies in line with a hole are not told from its
+    /// own wall in parts, and stay with it.
+    fn grown(&mut self, to: &Changed<'a>, holders: &[Holder<'a>]) {
+        let name = to.body.name.as_str();
+        let own = holders.iter().find(|holder| holder.body.name == name);
+        let (region, boxes) = (to.body.body.exact_bounds().ok(), OnceCell::new());
+        let mut solids: Vec<Solid> = to.has.keys().copied().filter(|of| self.solids.contains_key(of)).collect();
         solids.sort_unstable();
         for of in solids {
-            let gained = copy.gained(of);
+            let Some(entry) = self.solids.get(&of).copied() else { continue };
+            let gained = to.gained(of);
             let here = |hole: &StatedHole| hole.faces.iter().any(|face| gained.binary_search(face).is_ok());
-            let holders = before.bodies.iter().filter_map(|b| Some((b, had.get(b.name.as_str())?)));
-            match holders.into_iter().find(|(_, held)| held.iter().any(|h| h.of == of)) {
-                Some((from, held)) => {
-                    let between = between(of, from, copy, &gained);
-                    for held in held.iter().filter(|h| h.of == of && here(h.hole)) {
-                        self.give(&copy.body.name, held.on_another(between.as_ref()));
+            if !entry.holes.iter().any(here) {
+                continue;
+            }
+            let had = by_hole(own.map_or(&[], |own| &own.held), of);
+            let mut has = by_hole(self.on.get(name).map_or(&[], Vec::as_slice), of);
+            let near = |holder: &&Holder| {
+                let beside = || holder.region.zip(region).is_some_and(|(a, b)| a.may_penetrate(&b, -ON_AXIS_MM));
+                holder.body.name != name && holder.had.contains_key(&of) && beside()
+            };
+            for holder in holders.iter().filter(near).take(MAX_HOLDERS) {
+                let Some(between) = between(of, holder.body, to, &gained) else { continue };
+                for held in holder.held.iter().filter(|held| held.of == of && here(held.hole) && holder.shows(held, to, &boxes)) {
+                    let held = held.on_another(Some(&between));
+                    let known = has.entry(held.hole.id).or_default();
+                    if held.axis(to.body).is_some() && !known.iter().any(|known| known.is_at(&held, to.body)) {
+                        known.push(held.clone());
+                        self.give(name, held);
                     }
                 }
-                None => {
-                    let Some(entry) = self.solids.get(&of).copied() else { continue };
-                    entry.holes.iter().filter(|h| here(h)).for_each(|hole| self.give(&copy.body.name, Held { of, hole, frame: None }));
+            }
+            for hole in entry.holes.iter().filter(|hole| here(hole)) {
+                let now = has.get(&hole.id).map_or(&[][..], Vec::as_slice);
+                let was = had.get(&hole.id).map_or(&[][..], Vec::as_slice);
+                let before = own.map_or(0, |own| unheld(own.body, &own.had, hole, of, was));
+                let more = unheld(to.body, &to.has, hole, of, now) - before;
+                // One with no axis to count by is there once.
+                let more = if now.is_empty() { more.max(1) } else { more };
+                for _ in 0..more {
+                    self.give(name, Held { of, hole, frame: None });
                 }
             }
         }
     }
 }
 
+impl Holder<'_> {
+    /// Whether a wall of `held` is on `to` where it is on this body, or `held` has no wall to
+    /// compare. `boxes`: those of the faces of `to`, read once.
+    fn shows(&self, held: &Held, to: &Changed, boxes: &OnceCell<Option<Vec<Aabb3>>>) -> bool {
+        let walls = |body: &ModelBody, faces: &Faces| -> Vec<(usize, Axis)> {
+            let of = faces.get(&held.of);
+            let own = held.hole.faces.iter().filter_map(|face| of?.get(face)).flatten();
+            own.take(MAX_SHARED_FACES).filter_map(|face| Some((*face, axis_of(body, *face)?))).collect()
+        };
+        let own = walls(self.body, &self.had);
+        if own.is_empty() {
+            return true;
+        }
+        let (Some(a), Some(b)) = (self.boxes.get_or_init(|| self.body.body.face_boxes()), boxes.get_or_init(|| to.body.body.face_boxes())) else {
+            return false;
+        };
+        let there = walls(to.body, &to.has);
+        own.iter().any(|(i, axis)| {
+            let same = |(j, other): &(usize, Axis)| {
+                is_one_axis(*axis, *other) && a.get(*i).zip(b.get(*j)).is_some_and(|(a, b)| a.may_penetrate(b, ON_AXIS_MM))
+            };
+            there.iter().any(same)
+        })
+    }
+}
+
+/// The holes of the solid `of` among `held`, by the file's number of the hole.
+fn by_hole<'a>(held: &[Held<'a>], of: Solid) -> HashMap<u64, Vec<Held<'a>>> {
+    let mut out: HashMap<u64, Vec<Held<'a>>> = HashMap::new();
+    for held in held.iter().filter(|held| held.of == of) {
+        out.entry(held.hole.id).or_default().push(held.clone());
+    }
+    out
+}
+
+/// How many more axes the walls of `hole`, of the solid `of`, are about on `body` than `held` has
+/// of it: an axis counts where none of them is known to be on it, and each held without a place
+/// takes one.
+fn unheld(body: &ModelBody, faces: &Faces, hole: &StatedHole, of: Solid, held: &[Held]) -> isize {
+    let Some(found) = faces.get(&of) else { return 0 };
+    let walls: Vec<usize> = hole.faces.iter().filter_map(|face| found.get(face)).flatten().copied().collect();
+    if walls.len() > MAX_SHARED_FACES {
+        return 0;
+    }
+    let (mut axes, mut known, mut taken): (Vec<Axis>, Vec<Axis>, isize) = (Vec::new(), Vec::new(), 0);
+    for held in held {
+        match held.axis(body) {
+            Some(axis) => known.push(axis),
+            None => taken += 1,
+        }
+    }
+    for axis in walls.into_iter().filter_map(|face| axis_of(body, face)) {
+        if !axes.iter().chain(&known).any(|other| is_one_axis(*other, axis)) {
+            axes.push(axis);
+        }
+    }
+    axes.len() as isize - taken
+}
+
+/// The faces `body` has of imported solids: the solid, the file's face and the body's.
+fn imported(body: &ModelBody) -> impl Iterator<Item = (Solid, u64, usize)> {
+    body.body.face_sources().unwrap_or_default().iter().enumerate().filter_map(|(i, source)| match source {
+        Some(FaceSource::Imported { item, face, producer: Some(import), .. }) => Some(((*import, *item), *face, i)),
+        _ => None,
+    })
+}
+
 /// The faces `body` has of imported solids.
 fn faces_of(body: &ModelBody) -> Faces {
     let mut faces = Faces::new();
-    for (i, source) in body.body.face_sources().unwrap_or_default().iter().enumerate() {
-        if let Some(FaceSource::Imported { item, face, producer: Some(import), .. }) = source {
-            faces.entry((*import, *item)).or_default().entry(*face).or_default().push(i);
-        }
+    for (of, face, i) in imported(body) {
+        faces.entry(of).or_default().entry(face).or_default().push(i);
     }
     faces
 }
@@ -362,11 +503,11 @@ fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Vec<Vec<usize>> {
     let mut about: Vec<(Option<Axis>, Vec<usize>)> = Vec::new();
     let mut rest = Vec::new();
     for face in all {
-        let Some((axis, _)) = wall(body, face) else {
+        let Some(axis) = axis_of(body, face) else {
             rest.push(face);
             continue;
         };
-        match about.iter_mut().find(|(a, _)| a.is_some_and(|a| affine::is_one_line(a, axis, ON_AXIS_MM, PARALLEL))) {
+        match about.iter_mut().find(|(a, _)| a.is_some_and(|a| is_one_axis(a, axis))) {
             Some((_, faces)) => faces.push(face),
             None => about.push((Some(axis), vec![face])),
         }
@@ -386,7 +527,7 @@ fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Vec<Vec<usize>> {
             open.push(i);
             continue;
         };
-        let there = about.iter().zip(&mut given).find(|((a, _), _)| a.is_some_and(|a| affine::is_one_line(a, stated, ON_AXIS_MM, PARALLEL)));
+        let there = about.iter().zip(&mut given).find(|((a, _), _)| a.is_some_and(|a| is_one_axis(a, stated)));
         if let Some(((_, found), given)) = there {
             faces.clone_from(found);
             *given = true;
@@ -402,13 +543,24 @@ fn shares(body: &ModelBody, faces: &Faces, same: &[Held]) -> Vec<Vec<usize>> {
     out
 }
 
+fn is_one_axis(a: Axis, b: Axis) -> bool {
+    affine::is_one_line(a, b, ON_AXIS_MM, PARALLEL)
+}
+
+/// The axis of face `face`, a cylinder or a cone.
+fn axis_of(body: &ModelBody, face: usize) -> Option<Axis> {
+    let (on, axis) = match solidcraft_kernel::face_surface(&body.body, face)? {
+        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
+        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
+        _ => return None,
+    };
+    Some((on.into(), axis.vec().into()))
+}
+
 /// The axis and the diameter of face `face`, a cylinder.
 fn wall(body: &ModelBody, face: usize) -> Option<(Axis, f64)> {
     match solidcraft_kernel::face_surface(&body.body, face)? {
-        FaceSurface::Cylinder { origin, axis, radius } => {
-            let axis = axis.vec();
-            Some((([origin.x, origin.y, origin.z], [axis.x, axis.y, axis.z]), 2.0 * radius))
-        }
+        FaceSurface::Cylinder { origin, axis, radius } => Some(((origin.into(), axis.vec().into()), 2.0 * radius)),
         _ => None,
     }
 }
@@ -436,7 +588,7 @@ fn on_body(body: &ModelBody, held: &Held, faces: Vec<usize>) -> FileHole {
     let mut place = held.axis(body);
     if let Some(stated) = place
         && !walls.is_empty()
-        && !walls.iter().any(|(axis, _)| affine::is_one_line(*axis, stated, ON_AXIS_MM, PARALLEL))
+        && !walls.iter().any(|(axis, _)| is_one_axis(*axis, stated))
     {
         let [x, y, z] = stated.0.map(round);
         let detail = format!("none of its cylinders on the body is on the axis the file states, through ({x}, {y}, {z})");
