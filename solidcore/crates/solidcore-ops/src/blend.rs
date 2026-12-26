@@ -12342,7 +12342,7 @@ fn chamfer_sides_tried(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    let executives = || {
+    let executives = |body: &Body, order: Option<&crate::Order>| {
         or_refused_at_the_wall(|| {
             chamfer_sides_by_executives(
                 body, order, edges, along, distance, second, contract, in_turn,
@@ -12350,7 +12350,7 @@ fn chamfer_sides_tried(
         })
     };
     // (not upstream) beside a round face, at the size asked wherever it fits
-    let sized = in_turn == InTurn::No && size_ok(distance);
+    let sized = in_turn == InTurn::No && sides_ok(edges, along, distance, second);
     let made = if sized {
         let asked = sized_cut::Asked {
             body,
@@ -12362,7 +12362,7 @@ fn chamfer_sides_tried(
         };
         sized_cut::at_the_size_asked(asked, executives)
     } else {
-        executives()
+        executives(body, order)
     };
     match made {
         Err(refused) if equal && in_turn == InTurn::No => {
@@ -12542,6 +12542,21 @@ fn side_size(distance: f64, second: ChamferSecond) -> ChamferSize {
     }
 }
 
+/// Whether a chamfer of `edges` by `distance` along `along` and by `second` is one: an edge at
+/// least, a face or direction for each, sizes that are sizes and an angle between 0 and 180 degrees.
+fn sides_ok(edges: &[usize], along: Along<'_>, distance: f64, second: ChamferSecond) -> bool {
+    let second_ok = match second {
+        ChamferSecond::Angle(a) => a.is_finite() && a > 0.0 && a < std::f64::consts::PI,
+        ChamferSecond::Distance(d) => size_ok(d),
+    };
+    let along_ok = match along {
+        Along::Faces(faces) => faces.len() == edges.len(),
+        Along::FacingEach(facing) => facing.len() == edges.len(),
+        Along::Facing(_) => true,
+    };
+    !edges.is_empty() && along_ok && size_ok(distance) && second_ok
+}
+
 /// [`chamfer_sides_impl`]'s one attempt.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_once(
@@ -12554,16 +12569,7 @@ fn chamfer_sides_once(
     contract: Contract,
     in_turn: InTurn,
 ) -> Result<()> {
-    let second_ok = match second {
-        ChamferSecond::Angle(a) => a.is_finite() && a > 0.0 && a < std::f64::consts::PI,
-        ChamferSecond::Distance(d) => size_ok(d),
-    };
-    let along_ok = match along {
-        Along::Faces(faces) => faces.len() == edges.len(),
-        Along::FacingEach(facing) => facing.len() == edges.len(),
-        Along::Facing(_) => true,
-    };
-    if edges.is_empty() || !along_ok || !size_ok(distance) || !second_ok {
+    if !sides_ok(edges, along, distance, second) {
         return Err(Error::Argument);
     }
     // (#24691) convex and concave edges that meet tangentially, folding back: in two turns, as

@@ -44,53 +44,44 @@ struct Planned {
     expect: Expect,
 }
 
-/// The chamfer `asked` as `executives` build it, or cut at its size: before them where they have no
-/// offsets for it, and after them where they refuse it or their chamfer lies elsewhere.
+/// The chamfer `asked` as `executives` build it on the body they are given, or cut at its size:
+/// before them where they have no offsets for it, and after them where they refuse it or their
+/// chamfer lies elsewhere.
 ///
 /// # Errors
 /// Those of `executives`; a cancel, a spent budget or a change of the body meanwhile as it comes.
 pub(super) fn at_the_size_asked(
     asked: Asked<'_>,
-    executives: impl FnOnce() -> Result<()>,
+    executives: impl Fn(&Body, Option<&crate::Order>) -> Result<()>,
 ) -> Result<()> {
     let Some(planned) = or_none(planned(asked))? else {
-        return executives();
+        return executives(asked.body, asked.order);
     };
+    let seen = planned.seen;
     if !planned.cut.held {
-        if cut_and_installed(
-            asked.body,
-            planned.snapshot,
-            planned.seen,
-            &planned.cut,
-            planned.expect,
-            asked.contract,
-        )? {
-            return Ok(());
-        }
-        return executives();
+        return match cut_to_size(planned, asked.contract)? {
+            Some(out) => install(asked.body, &out, seen),
+            None => executives(asked.body, asked.order),
+        };
     }
-    match executives() {
+    // on a copy, so that one result is installed, once, on the body the cut was planned on
+    let (made, order, now) = copied(asked)?;
+    if now != seen {
+        return Err(Error::ChangedMeanwhile);
+    }
+    match executives(&made, order.as_ref()) {
         Ok(()) => {
             // the executives' chamfer stands wherever it cannot be read again
             let (noted, code) = (note(), code_now());
-            let read = asked
-                .body
-                .copy_counted()
-                .and_then(|(made, seen)| Ok(elsewhere(&made, &planned.cut)?.then_some(seen)));
-            if let Some(seen) = or_none(read)? {
-                cut_and_installed(
-                    asked.body,
-                    planned.snapshot,
-                    seen,
-                    &planned.cut,
-                    planned.expect,
-                    asked.contract,
-                )?;
+            let read = elsewhere(&made, &planned.cut).map(|other| other.then_some(()));
+            let out = if or_none(read)?.is_some() {
+                cut_to_size(planned, asked.contract)?
             } else {
                 note_back(noted);
                 code_back(code);
-            }
-            Ok(())
+                None
+            };
+            install(asked.body, out.as_ref().unwrap_or(&made), seen)
         }
         Err(
             e @ (Error::Cancelled
@@ -98,25 +89,10 @@ pub(super) fn at_the_size_asked(
             | Error::ChangedMeanwhile
             | Error::Argument),
         ) => Err(e),
-        Err(refused) => {
-            let (noted, code) = (note(), code_now());
-            // the body as they left it, planned again
-            if let Some(again) = or_none(self::planned(asked))? {
-                if cut_and_installed(
-                    asked.body,
-                    again.snapshot,
-                    again.seen,
-                    &again.cut,
-                    again.expect,
-                    asked.contract,
-                )? {
-                    return Ok(());
-                }
-            }
-            note_back(noted);
-            code_back(code);
-            Err(refused)
-        }
+        Err(refused) => match cut_to_size(planned, asked.contract)? {
+            Some(out) => install(asked.body, &out, seen),
+            None => Err(refused),
+        },
     }
 }
 
@@ -126,6 +102,18 @@ fn or_none<T>(tried: Result<Option<T>>) -> Result<Option<T>> {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) => Ok(None),
         made => made,
+    }
+}
+
+/// A copy of the body `asked` is of, its order there, and how often the body had been opened to
+/// change when the copy was taken.
+fn copied(asked: Asked<'_>) -> Result<(Body, Option<crate::Order>, u64)> {
+    if let Some(o) = asked.order {
+        let (copy, mapped, seen) = asked.body.copy_counted_with_order(o)?;
+        Ok((copy, Some(mapped), seen))
+    } else {
+        let (copy, seen) = asked.body.copy_counted()?;
+        Ok((copy, None, seen))
     }
 }
 
@@ -148,13 +136,7 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
     if !candidate {
         return Ok(None);
     }
-    let (snapshot, order, seen) = if let Some(o) = asked.order {
-        let (copy, mapped, seen) = asked.body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = asked.body.copy_counted()?;
-        (copy, None, seen)
-    };
+    let (snapshot, order, seen) = copied(asked)?;
     let laid_out = with_body("chamfer_at_size", &snapshot, |k, b| {
         let list = order
             .as_ref()
@@ -193,33 +175,33 @@ fn elsewhere(made: &Body, cut: &SizedChamferCut) -> Result<bool> {
     Ok(true)
 }
 
-/// `body` given [`cut_from`]'s result where it is still as it was `seen`; false, `body` untouched,
-/// where the cut is not made.
+/// [`cut_from`]'s result on the body `planned` was planned on; `None` where the cut is not made.
 ///
 /// # Errors
-/// [`Error::ChangedMeanwhile`] where another call changed `body` meanwhile; a cancel and a spent
-/// budget.
-fn cut_and_installed(
-    body: &Body,
-    snapshot: Body,
-    seen: u64,
-    cut: &SizedChamferCut,
-    expect: Expect,
-    contract: Contract,
-) -> Result<bool> {
+/// A cancel and a spent budget.
+fn cut_to_size(planned: Planned, contract: Contract) -> Result<Option<Body>> {
     let (noted, code) = (note(), code_now());
     let made = solidcore::attempts::run_opt("ops.chamfer_sides.cut_to_size", || {
-        cut_from(snapshot, cut, expect, contract)
+        cut_from(planned.snapshot, &planned.cut, planned.expect, contract)
     });
-    let Some(out) = or_none(made)? else {
+    let out = or_none(made)?;
+    if out.is_none() {
         note_back(noted);
         code_back(code);
-        return Ok(false);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
     }
-    Ok(true)
+    Ok(out)
+}
+
+/// `body` given `made`, where it is still as it was `seen`.
+///
+/// # Errors
+/// [`Error::ChangedMeanwhile`], `body` untouched, where another call changed it since.
+fn install(body: &Body, made: &Body, seen: u64) -> Result<()> {
+    if body.take_from_unchanged(made, seen) {
+        Ok(())
+    } else {
+        Err(Error::ChangedMeanwhile)
+    }
 }
 
 /// `part` less the piece of it `cut`'s section holds beside the edge. `None` where that piece is
@@ -278,4 +260,81 @@ fn cut_from(
         Ok(Ok(()))
     })??;
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{at_the_size_asked, planned, Asked};
+    use crate::blend::{chamfer_sides, side_size, Along, ChamferSecond};
+    use crate::body::Contract;
+    use crate::{Body, BooleanOp, Error};
+
+    /// A shaft of radius 2.182 and length 5 with a flat whose plane is 0.973 from its axis, the
+    /// larger part kept, and the flat's edge on the side of +x: at x = sqrt(2.182² - 0.973²).
+    fn shaft() -> (Body, usize) {
+        let part = crate::boolean::boolean(
+            crate::make_cylinder([0.0, -0.973, 0.0], 2.182, 5.0).unwrap(),
+            crate::make_box([-5.0, 0.0, -1.0], [10.0, 5.0, 7.0]).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let edge = crate::pick::edges(&part, &[[1.953_047_618_5, 0.0, 2.5]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        (part, edge)
+    }
+
+    /// Another call's change of the body while the executives run is kept, and the chamfer refused
+    /// for it: the cut is of the body as it was before that change.
+    #[test]
+    fn a_change_while_a_sized_chamfer_is_built_is_not_undone() {
+        let (part, edge) = shaft();
+        let asked = Asked {
+            body: &part,
+            order: None,
+            edges: &[edge],
+            along: Along::Facing([0.0, 1.0, 0.0]),
+            size: side_size(0.359, ChamferSecond::Distance(0.4)),
+            contract: Contract::Closed,
+        };
+        let plan = planned(asked)
+            .unwrap()
+            .expect("a chamfer beside a round face");
+        assert!(plan.cut.held, "the executives are asked first");
+        let before = part.edits_now();
+        // (executives that build nothing: their chamfer is read as elsewhere, and the cut made)
+        let made = at_the_size_asked(asked, |_, _| {
+            crate::session::with_body("the other edit", &part, |_, _| Ok(()))
+        });
+        assert_eq!(made, Err(Error::ChangedMeanwhile));
+        assert_eq!(part.edits_now(), before + 1, "only the other edit was kept");
+        assert_eq!(
+            at_the_size_asked(asked, |_, _| Ok(())),
+            Ok(()),
+            "with no edit it is cut"
+        );
+    }
+
+    /// An angle outside 0 to 180 degrees is refused before anything is cut. 8.281822894658362
+    /// radians meets the round face where 1.9986375874787754, which fits, does.
+    #[test]
+    fn a_chamfer_beside_a_round_face_refuses_an_angle_that_is_none() {
+        let degree = std::f64::consts::PI / 180.0;
+        for angle in [8.281_822_894_658_362, 190.0 * degree, -10.0 * degree] {
+            let (part, edge) = shaft();
+            let faces = part.own_order().faces.len();
+            for first in 0..faces {
+                let before = part.edits_now();
+                let made =
+                    chamfer_sides(&part, &[edge], &[first], 0.359, ChamferSecond::Angle(angle));
+                assert_eq!(made, Err(Error::Argument), "{angle}, face {first}");
+                assert_eq!(
+                    part.edits_now(),
+                    before,
+                    "{angle}, face {first}: left alone"
+                );
+            }
+        }
+    }
 }
