@@ -2,8 +2,11 @@
 //! every assembly record that refers to them.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::Value;
+
+use crate::motion::ContactSide;
 use crate::{DocError, Document, FeatureKind, Result};
 
 /// What [`Document::remove_component_tree`] removed.
@@ -409,5 +412,38 @@ impl Document {
             self.remove_configuration_joints(&removed);
         }
         joints
+    }
+
+    /// Intended contacts and named selections keep a body by the name its placement shows it
+    /// under. After placements are deleted, those on a body that went (`gone`) are marked gone, so
+    /// a placement given the same name later is not taken for it, and those on a body that now has
+    /// another name (`moved`, old name to new) follow it.
+    pub fn follow_placed_bodies(&mut self, gone: &BTreeSet<String>, moved: &BTreeMap<String, String>) {
+        for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
+            let ContactSide::Body(name) = side else { continue };
+            if let Some(new) = moved.get(name.as_str()) {
+                name.clone_from(new);
+            } else if gone.contains(name.as_str()) {
+                *side = ContactSide::GoneBody(std::mem::take(name));
+            }
+        }
+        for item in self.named_selections.iter_mut().flat_map(|x| x.items.iter_mut()) {
+            let key = match item.get("type").and_then(Value::as_str) {
+                Some("body") => "name",
+                Some("face" | "edge") => "body",
+                _ => continue,
+            };
+            // An item already gone keeps the name it had, whichever body has it now.
+            if item.get("gone").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(item) = item.as_object_mut() else { continue };
+            let Some(name) = item.get(key).and_then(Value::as_str) else { continue };
+            if let Some(new) = moved.get(name) {
+                item.insert(key.into(), Value::from(new.as_str()));
+            } else if gone.contains(name) {
+                item.insert("gone".into(), Value::Bool(true));
+            }
+        }
     }
 }
