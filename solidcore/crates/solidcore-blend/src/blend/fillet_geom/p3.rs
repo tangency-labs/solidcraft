@@ -695,13 +695,16 @@ impl FilletBrep {
     /// the curve on one fillet joining the two points, where it is proved to lie on the other
     /// within `tol` ([`lifted_trim`]). `None` where it is not proved with either fillet first.
     ///
+    /// Also the edge where a fillet ends on a side face it all but touches along a line
+    /// (`side_face_intersection`), the side face taken as the second fillet.
+    ///
     /// # Errors
     ///
     /// A cancellation or an unported callee: any other failure to draw or prove the curve is no
     /// curve.
     ///
     /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
-    fn line_on_both_fillets(
+    pub(super) fn line_on_both_fillets(
         &self,
         k: &Kernel,
         [start, end]: [VertexId; 2],

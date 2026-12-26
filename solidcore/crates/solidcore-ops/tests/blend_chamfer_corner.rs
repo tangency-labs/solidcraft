@@ -1644,6 +1644,11 @@ fn bevelled_foot(tolerance: f64) -> Body {
     let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]);
     let b = cut(&b, [7.0, 7.0, 4.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
     let b = cut(&b, [7.0, 7.0, 4.612], [1.0, 1.0, 1.0], [1.0, -1.0, 0.0]);
+    held_at(&b, tolerance)
+}
+
+/// `b` with its edges and vertices held no finer than `tolerance`, as an imported part's are.
+fn held_at(b: &Body, tolerance: f64) -> Body {
     let (mut record, _) = b.to_record().unwrap();
     record.tolerance = tolerance;
     for e in &mut record.edges {
@@ -3789,5 +3794,125 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
             b.to_record().unwrap().0 == before,
             "{chamfer_corner:?} at {d}: changed"
         );
+    }
+}
+
+/// The 36 x 26 x 9 block with its bottom edge y = 26 chamfered `old`, then its upright edge
+/// (36, 26) rounded `r`.
+fn chamfered_then_rounded(old: f64, r: f64) -> Body {
+    let b = make_box([0.0; 3], [36.0, 26.0, 9.0]).unwrap();
+    let side = edge_at(&b, [18.0, 26.0, 0.0]);
+    blend(&b, Blend::Chamfer, &[side], &[old], &[], Corners::Filled).unwrap();
+    let upright = edge_at(&b, [36.0, 26.0, 5.0]);
+    blend(&b, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The bottom edge x = 36 of [`chamfered_then_rounded`] and the round's rim after it, chamfered
+/// `d`; `side` is -1 on the block's mirror image in x = 0. The rim's edge is picked at the angle
+/// whose cosine and sine are 0.96 and 0.28, short of the old chamfer.
+fn rim_chamfered(b: &Body, r: f64, d: f64, side: f64) -> Result<(), Error> {
+    let picks = [
+        [side * 36.0, 10.0, 0.0],
+        [side * (36.0 - 0.04 * r), 26.0 - 0.72 * r, 0.0],
+    ]
+    .map(|p| edge_at(b, p));
+    blend(b, Blend::Chamfer, &picks, &[d], &[], Corners::Filled).map(|_| ())
+}
+
+/// The volume of [`chamfered_then_rounded`] with its rim chamfered `d`, the old chamfer `d + e`,
+/// and how far off it the size's difference `e` may leave it.
+///
+/// `e = 0`: at the height `z < d` both strips stand `a = d - z` inside the block, and the round's
+/// strip is a circle of radius `r - a` about the round's own axis, so the section is
+/// `(36 - a)(26 - a) - q (r - a)^2`, `q = 1 - pi / 4`. Over `z` from 0 to `d` that is
+/// `936 d - 31 d^2 + d^3 / 3 - q (r^3 - (r - d)^3) / 3`; above it, `(936 - q r^2)(9 - d)`.
+///
+/// `e` moves the old chamfer's plane by `e` in y, over `x` from 0 to the round's axis at `36 - r`
+/// and heights 0 to `d`: `-(36 - r) d e`. What is left out: the strip's own width there, which
+/// grows with the height (`36 e^2`), and the stretch past the axis up to where the cone and the
+/// plane cross, at most `sqrt(2 |e| r)` wide and so at most `2 d |e| sqrt(2 |e| r)`.
+fn rim_chamfered_volume(r: f64, d: f64, e: f64) -> (f64, f64) {
+    let q = 1.0 - std::f64::consts::FRAC_PI_4;
+    let inner = r - d;
+    let below =
+        936.0 * d - 31.0 * d * d + d * d * d / 3.0 - q * (r * r * r - inner * inner * inner) / 3.0;
+    let above = (936.0 - q * r * r) * (9.0 - d);
+    let past_axis = 2.0 * d * e.abs() * (2.0 * e.abs() * r).sqrt();
+    (below + above - (36.0 - r) * d * e, past_axis + 36.0 * e * e)
+}
+
+/// A chamfer of 1 along a rim (the block's bottom edge and the round after it) that ends on an
+/// older chamfer of `1 + e`. The strip on the round is the cone of radius `r - 1 + z` at the height
+/// `z`; the older chamfer is the plane `r - 1 + z - e` from the round's axis. They cross at
+/// `cos(t) = 1 - e / (r - 1 + z)`, `t` the angle from the cone's line nearest the plane:
+/// `sqrt(2 e (r - 1 + z))` along the rim. For `e = 0` they touch along that line, and for `e < 0`
+/// they come no nearer than `|e|` in the section. A difference that small is within what the body's
+/// edges are held to (1e-5), and the size asked is built; before, `1 - 1e-6` was refused and 1 was
+/// not.
+#[test]
+fn a_rim_chamfer_ends_on_an_older_chamfer_of_all_but_its_own_size() {
+    all_fixes();
+    let mirror = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let steps = [1e-9, 1e-7, 1e-6, 1e-5];
+    let sizes = steps.iter().flat_map(|&e| [e, -e]).chain([0.0, 1e-4, 1e-3]);
+    for e in sizes {
+        for r in [4.0, 6.0] {
+            for side in [1.0, -1.0] {
+                let what = format!("older chamfer 1 + {e}, round {r}, side {side}");
+                let b = chamfered_then_rounded(1.0 + e, r);
+                if side < 0.0 {
+                    b.transform(&mirror).unwrap();
+                }
+                let made = rim_chamfered(&b, r, 1.0, side);
+                assert!(made.is_ok(), "{what}: {made:?}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                let v = b.volume(1e-12).unwrap();
+                let (want, off) = rim_chamfered_volume(r, 1.0, e);
+                // 2e-5: what the edges' tolerance leaves beside the line, a sliver
+                // `sqrt(2 r 5e-5)` wide and 5e-5 deep, and the measurement
+                assert!((v - want).abs() <= off + 2e-5, "{what}: {v} vs {want}");
+                assert_eq!(b.counts().unwrap()[0], 10, "{what}");
+            }
+        }
+    }
+}
+
+/// The same block held at 1e-3, as a STEP file of that accuracy is read: the older chamfer
+/// may then be off by as much, and the new one of 1 builds either way.
+#[test]
+fn a_rim_chamfer_ends_on_an_equal_chamfer_of_a_body_held_at_a_coarse_tolerance() {
+    all_fixes();
+    for old in [1.0 + 1e-3, 1.0, 1.0 - 1e-3] {
+        let b = held_at(&chamfered_then_rounded(old, 4.0), 1e-3);
+        let made = rim_chamfered(&b, 4.0, 1.0, 1.0);
+        assert!(made.is_ok(), "older chamfer {old}: {made:?}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{old}");
+        let v = b.volume(1e-10).unwrap();
+        let (want, off) = rim_chamfered_volume(4.0, 1.0, old - 1.0);
+        // the sliver of the test above at this tolerance: `sqrt(2 x 4 x 5e-3) = 0.2` wide, at
+        // most 5e-3 deep, over the strip's length of `sqrt 2`
+        assert!((v - want).abs() <= off + 1.5e-3, "{old}: {v} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], 10, "{old}");
+    }
+}
+
+/// Past the tolerance the strip has no end on a smaller old chamfer: its lower rail, the circle of
+/// radius `r - 1` about the round's axis, stays `1 - old` short of that chamfer's edge, which is
+/// `r - old` from the axis. It is refused, and the block is as it was.
+#[test]
+fn a_rim_chamfer_that_runs_past_a_smaller_older_chamfer_is_refused() {
+    all_fixes();
+    for old in [1.0 - 1e-3, 0.9, 0.5] {
+        let b = chamfered_then_rounded(old, 4.0);
+        let (before, _) = b.to_record().unwrap();
+        let made = rim_chamfered(&b, 4.0, 1.0, 1.0);
+        assert!(made.is_err(), "older chamfer {old}: {made:?}");
+        assert!(b.to_record().unwrap().0 == before, "{old}: changed");
     }
 }
