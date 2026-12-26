@@ -1,4 +1,5 @@
-//! The Section View tool (Drawing › Layout › Views › Section View, #19019): three clicks on the
+//! The Section View tool (Drawing › Layout › Views › Section View, #19019). Shift-clicking an
+//! existing straight line takes both ends at once. Drawing a new line takes three clicks on the
 //! sheet. The first, on or beside a view, starts the cutting line and picks that view; the line
 //! follows the pointer (Shift keeps it horizontal or vertical) and the second click ends it; the
 //! third click, on one side of the line, says where the section goes. The arrows then look away from
@@ -8,19 +9,20 @@
 //! ends, held square to its first part; a half line turns away from its arrows, so the turn gives
 //! them. Esc, like every tool's, puts the tool away; nothing is made until the last click.
 
+use cad_values::Seg2;
 use egui::Stroke;
 use serde_json::json;
 use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
 use solidcraft_engine::doc::ids;
-use solidcraft_engine::drawing_scene::SheetObject;
+use solidcraft_engine::drawing_scene::{self, SheetObject};
 use solidcraft_engine::geom::cell::Projection;
-use solidcraft_engine::geom::paper::ObjectKind;
+use solidcraft_engine::geom::paper::{Item, ObjectKind};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
-use crate::drawing_sheet_page::OnScreen;
+use crate::drawing_sheet_page::{HOVER_BAND, OnScreen};
 use crate::ui_kit;
 
 /// How far beside a view's boundary the line may start, in paper mm: a cutting line runs past the
@@ -137,13 +139,101 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
     }
 }
 
+/// The same projected stroke a dimension would read. A dash or a break may split a
+/// straight stroke, so take its two extremes, never the bounding box of a curve.
+fn straight_ends(path: &[Seg2]) -> Option<[Vec2; 2]> {
+    let super::edge_pick::Shape::Straight([a, b]) = super::edge_pick::shape_of(path) else { return None };
+    let length = a.dist(b);
+    (length.is_finite() && length >= LEAST_MM).then_some([a, b])
+}
+
+/// Compare only straight strokes long enough for a cut. Cull distant items before
+/// classifying their paths, without letting a nearer curve narrow the search.
+fn nearest_straight(items: &[Item], point: Vec2, mut band: f64) -> Option<([Vec2; 2], f64)> {
+    let mut best = None;
+    for item in items {
+        let Item::Stroke { path, .. } = item else { continue };
+        let Some((_, distance)) = drawing_scene::nearest_stroke(std::slice::from_ref(item), point, band) else { continue };
+        let Some(ends) = straight_ends(path) else { continue };
+        band = distance;
+        best = Some((ends, distance));
+    }
+    best
+}
+
+/// A model stroke (including a displayed hidden edge), sketch or centre annotation.
+/// Only the model picker can tell a projected edge from hatching and break marks.
+/// Look at the current sheet without drawing any missing views on the window thread.
+fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec2, band: f64) -> Option<(u64, [Vec2; 2])> {
+    if !point.is_finite() || !band.is_finite() || band <= 0.0 {
+        return None;
+    }
+    let shown = drawing_scene::extract(&mut app.session, sheet).ok()?;
+    let accepts = |id| parent.is_none_or(|wanted| id == wanted) && !shown.stale.contains(&id);
+    let mut best = None;
+    let mut near = band;
+    if let Some(hit) = drawing_scene::line_shown_at(&mut app.session, sheet, point, band).ok()?
+        && accepts(hit.view)
+        && let Some(ends) = straight_ends(&hit.path)
+    {
+        near = hit.distance_mm;
+        best = Some((hit.view, ends));
+    }
+    let drawing = app.session.drawing("drawing.inspect").ok()?;
+    for group in &shown.scene.groups {
+        let id = group.object;
+        if !matches!(group.kind, ObjectKind::Sketch | ObjectKind::CentreLine | ObjectKind::CentreMark) {
+            continue;
+        }
+        let Some((ends, distance)) = nearest_straight(&group.items, point, near) else { continue };
+        let owner = match group.kind {
+            ObjectKind::Sketch => {
+                let Some(sketch) = drawing.sheet_sketch(id).filter(|s| !s.format) else { continue };
+                if shown.stale_sketches.contains(&id) {
+                    continue;
+                }
+                // A sketch on the sheet has no view of its own.
+                sketch.owner.view().or(parent).or_else(|| view_near(&shown.objects, point))
+            }
+            // Automatic annotations carry the view's own id.
+            ObjectKind::CentreLine => Some(drawing.centre_lines.by_id(id).map_or(id, |line| line.view)),
+            ObjectKind::CentreMark => Some(drawing.centre_marks.by_id(id).map_or(id, |mark| mark.view)),
+            _ => continue,
+        };
+        if let Some(owner) = owner.filter(|&owner| accepts(owner) && drawing.view(owner).is_some_and(|view| view.sheet == sheet)) {
+            near = distance;
+            best = Some((owner, ends));
+        }
+    }
+    best
+}
+
 /// The tool on the sheet, the pointer at `point`: its preview, and what a click does.
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, objects: &[SheetObject], sheet: u64, point: Vec2, clicked: bool) {
     follow_sheet(app, sheet);
     let mut draft = app.drawing_workspace.section.unwrap_or_default();
     match (draft.start, draft.end) {
         (None, _) => {
-            if clicked {
+            // Shift takes a straight line under the pointer whole. Away from one the click starts
+            // the line there, as without Shift: it may be held already to keep the line level.
+            let picked = if painter.ctx().input(|input| input.modifiers.shift) {
+                let band = HOVER_BAND / super::edge_pick::at_scale(at);
+                existing_line(app, sheet, draft.parent, point, band)
+            } else {
+                None
+            };
+            if let Some((view, [mut a, mut b])) = picked {
+                // On a half section the end nearest the click is the turn.
+                // Prefer the original second end on a tie.
+                if draft.half && cad_geom::dimension::nearest_within([b.into(), a.into()], point.into(), f64::MAX) == Some(1) {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                preview(painter, at, SectionKind::Full, &[a, b], None);
+                if clicked {
+                    draft.start = Some((view, a));
+                    draft.end = Some(b);
+                }
+            } else if clicked {
                 match draft.parent.or_else(|| view_near(objects, point)) {
                     Some(view) => draft.start = Some((view, point)),
                     None => app.set_status(tr!("ui.drawing_section.pick_view"), true),
@@ -371,6 +461,60 @@ mod tests {
         assert_eq!(h.app.drawing_workspace.section.and_then(|d| d.end), None, "a line of no length isn't ended");
         follow_sheet(&mut h.app, sheet + 1);
         assert_eq!(h.app.drawing_workspace.section.map(|d| (d.start, d.sheet)), Some((None, Some(sheet + 1))));
+    }
+
+    #[test]
+    fn existing_section_line_uses_only_the_shown_pocket_edge_of_the_chosen_view() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":100,"width":50,"height":20,"body_name":"Block"})).unwrap();
+        // A recess in the back face. Its bottom edge is hidden in the front view.
+        let pocket = json!({"length":40,"width":10,"height":10,"corner":[30,40,5],"operation":"cut","targets":["Block"]});
+        h.app.run("solid.box", pocket).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let settings = json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150],"visual_style":"visible_hidden"});
+        let made = h.app.run("drawing.view.base", settings).unwrap();
+        let front = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let sheet = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
+        let point = Vec2::new(150.0, 145.0);
+        let settle = |h: &mut Harness| drawing_scene::line_at(&mut h.app.session, sheet, point, 0.25).unwrap();
+        assert!(settle(&mut h).is_some());
+        let (owner, [a, b]) = existing_line(&mut h.app, sheet, None, point, 0.25).unwrap();
+        assert_eq!(owner, front);
+        assert!((a.dist(b) - 40.0).abs() < 1e-6);
+        assert!((a.y - 145.0).abs() < 1e-6 && (b.y - 145.0).abs() < 1e-6);
+        assert!(existing_line(&mut h.app, sheet, Some(front + 1), point, 0.25).is_none());
+        assert!(existing_line(&mut h.app, sheet, Some(front), point + Vec2::new(0.0, 0.5), 0.25).is_none());
+        h.app.run("drawing.view.edit", json!({"view": made["view"], "set":{"visual_style":"visible"}})).unwrap();
+        assert!(settle(&mut h).is_none());
+        assert!(existing_line(&mut h.app, sheet, None, point, 0.25).is_none());
+    }
+
+    #[test]
+    fn a_short_sketch_stroke_cannot_hide_a_projected_edge_or_a_line_in_the_same_sketch() {
+        let (mut h, sheet, front, _) = front_view();
+        h.app.run("drawing.sketch.create", json!({"owner": ids::encode(sheet)})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[149.95,145.15],[150.05,145.15]], "infer": false})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[120,145.4],[180,145.4]], "infer": false})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        // At half scale the block's lower edge runs 50 mm along y = 145.
+        let point = Vec2::new(150.0, 145.15);
+        assert!(drawing_scene::line_at(&mut h.app.session, sheet, point, 0.3).unwrap().is_some());
+        for (y, expected_y, length) in [(145.15, 145.0, 50.0), (145.24, 145.4, 60.0)] {
+            let (owner, [a, b]) = existing_line(&mut h.app, sheet, Some(front), Vec2::new(150.0, y), 0.3).unwrap();
+            assert_eq!(owner, front);
+            assert!((a.y - expected_y).abs() < 1e-6 && (b.y - expected_y).abs() < 1e-6, "{y}: {a:?} {b:?}");
+            assert!((a.dist(b) - length).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_section_line_rejects_curves_and_short_strokes() {
+        let a = Vec2::ZERO;
+        let b = Vec2::new(5.0, 0.0);
+        assert_eq!(straight_ends(&[Seg2::Line { a, b }]), Some([a, b]));
+        assert_eq!(straight_ends(&[Seg2::Line { a, b: a }]), None);
+        assert_eq!(straight_ends(&[Seg2::Line { a, b: Vec2::new(0.1, 0.0) }]), None);
+        assert_eq!(straight_ends(&[Seg2::Arc { center: a, radius: 5.0, start: 0.0, sweep: std::f64::consts::PI }]), None);
     }
 
     /// The arrows look away from the clicked side in third angle and towards it in first, whichever
