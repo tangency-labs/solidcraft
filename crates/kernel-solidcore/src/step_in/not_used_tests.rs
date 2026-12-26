@@ -207,6 +207,33 @@ fn the_pmi_count_is_what_the_pmi_reader_reads_or_lists() {
     assert_eq!(find(&file(graphical)), [NotUsed { kind: NotUsedKind::Pmi, count: 2, records: Vec::new(), more_records: 0 }]);
 }
 
+/// One instance can be several PMI items, and the reader brings or lists each: a datum feature that
+/// is also a size, and one that is a hole too, which the hole's kind does not hide.
+#[test]
+fn an_instance_that_is_several_pmi_items_counts_as_each() {
+    let of = |records: &[&str], count: usize| NotUsed {
+        kind: NotUsedKind::Pmi,
+        count,
+        records: records.iter().map(|&r| r.into()).collect(),
+        more_records: 0,
+    };
+    let datum_size = "#1=(DATUM_FEATURE()DIMENSIONAL_SIZE($,'diameter')SHAPE_ASPECT('A','',$,.T.));\n";
+    let hole = "#2=(COUNTERBORE_HOLE_OCCURRENCE($)DATUM_FEATURE()SHAPE_ASPECT('B','',$,.T.));\n";
+    let target = "#3=(DATUM_FEATURE()DATUM_TARGET('1')SHAPE_ASPECT('C','',$,.T.));\n";
+    let position = "#4=(GEOMETRIC_TOLERANCE('','',$,$)GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE(())POSITION_TOLERANCE());\n";
+    assert_eq!(find(&file(datum_size)), [of(&["DATUM_FEATURE", "DIMENSIONAL_SIZE"], 2)]);
+    assert_eq!(find(&file(position)), [of(&["POSITION_TOLERANCE"], 1)]);
+    assert_eq!(counts(hole), [(NotUsedKind::HoleFeature, 1), (NotUsedKind::Pmi, 1)]);
+    for (data, count) in [(datum_size, 2), (hole, 1), (target, 2), (position, 1)] {
+        let text = block_with(&data.replace("#", "#900"));
+        let import = step_import(&text).unwrap();
+        let listed = import.not_used.iter().find(|n| n.kind == NotUsedKind::Pmi).map(|n| n.count);
+        let read = step_read_pmi(&text, &import.bodies).unwrap();
+        let items = read.pmi.datums.len() + read.pmi.tolerances.len() + read.pmi.dimensions.len() + read.not_read.len();
+        assert_eq!((listed, items), (Some(count), count), "{data}: {:?}", read.not_read);
+    }
+}
+
 /// A kept import still says what was not used.
 #[test]
 fn a_kept_import_keeps_what_was_not_used() {

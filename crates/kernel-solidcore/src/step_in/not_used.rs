@@ -620,11 +620,13 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
                 let name = r.name.as_str();
                 (*classes.entry(name).or_insert_with(|| class_of(name, &listed)), name)
             });
+            // It is each PMI item it has a record of, and one more thing when that has a kind too.
+            let before = found.len();
+            found.extend(pmi::items(e).map(|name| (Class::Main(NotUsedKind::Pmi, 0), name, id)));
+            let is_item = found.len() > before;
             match classed.min_by_key(|(class, _)| *class) {
-                Some((Class::Main(kind, at), name)) => (Class::Main(kind, at), name),
-                Some(_) if pmi::is_item(e) => (Class::Main(NotUsedKind::Pmi, 0), pmi_name(e)),
-                Some(classed) => classed,
-                None => continue,
+                Some((class, name)) if !is_item || class.main_kind().is_some() => (class, name),
+                _ => continue,
             }
         } else {
             let class = || if pmi::is_item(e) { Class::Main(NotUsedKind::Pmi, 0) } else { class_of(e.name(), &listed) };
@@ -765,13 +767,6 @@ fn versions(ex: &Exchange, id: u64) -> impl Iterator<Item = u64> + '_ {
     };
     let version = of(id);
     [Some(id), version, version.and_then(of)].into_iter().flatten()
-}
-
-/// The record of a complex PMI instance that says the most: not the general one of every
-/// tolerance or shape aspect.
-fn pmi_name(e: &Entity) -> &str {
-    let general = |name: &str| name == "SHAPE_ASPECT" || name.starts_with("GEOMETRIC_TOLERANCE");
-    e.records.iter().map(|r| r.name.as_str()).find(|name| !general(name)).unwrap_or(e.name())
 }
 
 /// Whether the camera `e` has a name.
