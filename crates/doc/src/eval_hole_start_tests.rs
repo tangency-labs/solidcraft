@@ -575,6 +575,35 @@ fn one_run_on_column_finds_the_nearest_overhang_across_bodies() {
     assert!(near.is_empty());
 }
 
+/// A hole whose rim just reaches the end of the round at a hub's foot (#41232). The round ends on
+/// the disc's top at radius 42.027. With the hole's centre at 47, the round is 4e-5 mm above the
+/// disc at the rim's nearest point: level with it to the tolerance, so nothing is left out of the
+/// tool there, as nothing is where the rim lies wholly past the round.
+#[test]
+fn a_hole_whose_rim_just_reaches_a_foot_rounds_end_is_drilled() {
+    for x in [46.5, 46.9, 46.99, 46.995, 47.0, 47.005, 47.01, 47.02, 47.1] {
+        let mut doc = Document::new("hub");
+        for json in [
+            serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "radius": "60", "height": "14"}),
+            serde_json::json!({"type": "cone", "base": [0, 0, 14], "radius": "35", "top_radius": "25", "height": "40", "operation": "join"}),
+            serde_json::json!({"type": "fillet", "edges": [[35.0, 0.0, 14.0]], "radius": "9"}),
+            serde_json::json!({"type": "hole", "position": [x, 0, 14], "direction": [0, 0, -1], "diameter": "10", "depth": "30"}),
+        ] {
+            doc.add_feature(feature(json), None).unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{x}: {:?}", model.results);
+        let state = model.state();
+        assert_eq!(state.bodies.len(), 1, "{x}");
+        // The disc, the cone frustum and the round's ring (its section turned about the axis, by
+        // Pappus) come to 274649.38; the hole takes pi 5^2 14 = 1099.56 of it. What the rim takes
+        // of the round is under 0.01 from 46.9 on, and at 46.5 stays with the part.
+        let volume = kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - 273_549.82).abs() < 0.02, "{x}: {volume}");
+    }
+}
+
 #[test]
 fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
     let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();

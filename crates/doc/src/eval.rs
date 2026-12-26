@@ -22992,8 +22992,15 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
             }
             let mut out = Vec::with_capacity(pieces.len());
             for p in pieces {
-                let low = kernel::transform_matrix(&p, frame)?.exact_bounds()?.min.z;
-                out.push((p, low));
+                let height = kernel::transform_matrix(&p, frame)?.exact_bounds()?;
+                // A piece wholly within `plane_limit` of the entry face is that face, as a body or
+                // a face that low is above: where the hole's rim just reaches the end of a round,
+                // the round is still level with the face to the tolerance, and the lens of it over
+                // the hole is thinner than its own edges' tolerance. Left out of the tool, its top
+                // and its bottom met in one edge, and the cut was refused (#41232).
+                if height.max.z > plane_limit {
+                    out.push((p, height.min.z));
+                }
             }
             Ok(out)
         };

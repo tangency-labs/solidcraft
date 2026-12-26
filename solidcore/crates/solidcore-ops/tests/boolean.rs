@@ -8322,6 +8322,61 @@ fn a_boss_overhanging_a_frustums_rim_by_exactly_the_tolerance_joins() {
     );
 }
 
+/// #41232: a disc with a cone on it, the 9 mm round at the cone's foot ending on the disc's top at
+/// radius 42.027 (35 + 9 tan((90° - a) / 2), a the cone's lean), and a Ø10 cylinder cut from below
+/// that stops level with that top, its rim from 0.037 mm inside the round's end to 0.017 mm outside
+/// it, on the round's seam and away from it. The rim's arc on the round ends on the round's own seam,
+/// where its trace stopped 1e-7 short of the seam and added that much as a span of its own, whose
+/// control points lie on one another ("Bad Repeated CPts"). The cylinder does not rise above the
+/// disc's top, so it removes its own section times the disc's thickness and no more.
+#[test]
+fn a_cylinder_level_with_a_rounds_end_cuts_where_its_rim_reaches_the_rounds_seam() {
+    all_fixes();
+    let rounded = |k: f64| {
+        let disc = solidcore_ops::make_cylinder([0.0; 3], 60.0 * k, 14.0 * k).unwrap();
+        let cone = make_cone([0.0, 0.0, 14.0 * k], 35.0 * k, 25.0 * k, 40.0 * k).unwrap();
+        let part = boolean(disc, cone, BooleanOp::Union).unwrap().unwrap();
+        let foot = common::edge_at(&part, [35.0 * k, 0.0, 14.0 * k]);
+        blend(
+            &part,
+            Blend::Round,
+            &[foot],
+            &[9.0 * k],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+    for (k, way, rows) in [
+        (
+            1.0,
+            [1.0, 0.0],
+            &[46.99, 46.995, 46.998, 47.0, 47.005, 47.01, 47.02][..],
+        ),
+        (1.0, [0.0, 1.0], &[46.99, 47.0, 47.01]),
+        (1.0, [-1.0, 0.0], &[47.0]),
+        (0.1, [1.0, 0.0], &[46.99, 47.0]),
+        (10.0, [1.0, 0.0], &[46.99, 47.0]),
+    ] {
+        for &x in rows {
+            let at = [x * k * way[0], x * k * way[1], -k];
+            let part = rounded(k);
+            let whole = volume(&part);
+            let tool = solidcore_ops::make_cylinder(at, 5.0 * k, 15.0 * k).unwrap();
+            let cut = boolean(part, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{k} {way:?} {x}: {e:?}"))
+                .unwrap();
+            let report = cut.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{k} {way:?} {x}: {}", report.text);
+            assert_eq!(cut.solid_count().unwrap(), 1, "{k} {way:?} {x}");
+            let want = whole - PI * 25.0 * 14.0 * k * k * k;
+            let got = volume(&cut);
+            assert!(near(got, want), "{k} {way:?} {x}: {got} vs {want}");
+        }
+    }
+}
+
 /// #22816 (stress corpus S7573): a frustum of the same radii with its top rim rounded by a variable
 /// radius, 0.14 at (1, 0, 3) rising linearly to 0.28 half way round and back (SolidCraft's
 /// `type: variable` with `mid: [[0.5, 0.28]]`), less a Ø0.2 hole 0.8 deep from the top whose

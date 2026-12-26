@@ -110,7 +110,7 @@ use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
-use crate::geom::tol::is_zero;
+use crate::geom::tol::{is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
@@ -2100,7 +2100,10 @@ impl<'s> SurfaceDropCurve<'s> {
                 // (end test, AddStartPoint). The port's id `Vec`s do not model that
                 // aliasing; the harness reports such a start list as -3 on both sides.
                 match trace_curve_base(self, k, start, &out.curves_3d) {
-                    Ok(()) => flush_curve(k, &mut self.base, out, Some(self.curve))?,
+                    Ok(()) => {
+                        self.join_point_spans(k)?;
+                        flush_curve(k, &mut self.base, out, Some(self.curve))?;
+                    }
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {}
                 }
@@ -2284,6 +2287,79 @@ impl<'s> SurfaceDropCurve<'s> {
             out.clipped = true;
         }
         Ok(out)
+    }
+
+    /// Not upstream (#41232): takes out of the traced points the inner end of a span that is a
+    /// point to `SmBSplineCurve::Test #15` ([`SurfaceDropCurve::span_is_a_point`]), where one
+    /// span over it and its neighbour still follows the curve
+    /// ([`SurfaceDropCurve::span_deviation`]). The first and last points stay, and a trace
+    /// without such a span is left as it is.
+    ///
+    /// A step that would leave the domain is clipped where the tangent line leaves it, so a
+    /// curve that bends as it reaches a seam takes shorter and shorter steps up to it. A hole
+    /// level with the end of a round, its rim over the round's seam, had its last step 1e-7
+    /// long, and the check refused the trim (`Bad Repeated CPts`).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for unknown ids; unported dependencies and cancellations. A span that
+    /// cannot be measured stays.
+    fn join_point_spans(&mut self, k: &Kernel) -> Result<()> {
+        let mut at = 0;
+        while let Some(&[a, b]) = self.base.curve_points.get(at..at + 2) {
+            let (first, last) = (*self.base.point(a)?, *self.base.point(b)?);
+            if self.span_is_a_point(k, &first, &last)? {
+                let before = at.checked_sub(1);
+                let before = before.and_then(|i| self.base.curve_points.get(i).copied());
+                let after = self.base.curve_points.get(at + 2).copied();
+                // its start goes into the span before it, or its end into the one after
+                if let Some(before) = before {
+                    if self.one_span_follows(k, before, b)? {
+                        self.base.curve_points.remove(at);
+                        at -= 1;
+                        continue;
+                    }
+                }
+                if let Some(after) = after {
+                    if self.one_span_follows(k, a, after)? {
+                        self.base.curve_points.remove(at + 1);
+                        continue;
+                    }
+                }
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether the span between two traced points, as [`flush_curve`] writes it, is a point to
+    /// `SmBSplineCurve::Test #15`: its four UV control points within `ZONE_TOL_3D / 10` of the
+    /// first on the surface.
+    fn span_is_a_point(&self, k: &Kernel, a: &TracePoint, b: &TracePoint) -> Result<bool> {
+        let tol = ZONE_TOL_3D / 10.0;
+        let (start, end) = (at(&a.surface[0], 0), at(&b.surface[0], 0));
+        if !start.closer_than(tol, end) {
+            return Ok(false);
+        }
+        let third = (b.curve_parameter - a.curve_parameter) / 3.0;
+        for uv in [
+            a.curve_uv[0] + a.curve_uv[1] * third,
+            b.curve_uv[0] - b.curve_uv[1] * third,
+        ] {
+            let image = ignored(self.base.surface.evaluate_point(k, uv))?;
+            if !image.is_some_and(|p| start.closer_than(tol, p)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether one span from the traced point `a` to `b` stays within the tolerance of the
+    /// dropped curve ([`SurfaceDropCurve::span_deviation`]).
+    fn one_span_follows(&self, k: &Kernel, a: TracePointId, b: TracePointId) -> Result<bool> {
+        let (a, b) = (self.base.point(a)?, self.base.point(b)?);
+        let step = b.curve_parameter - a.curve_parameter;
+        Ok(ignored(self.span_deviation(k, a, b, step))?.is_some_and(|(_, follows)| follows))
     }
 
     /// `SmSurfaceDropCurve::ComputeSpanDeviation`: the largest distance, at five inner
