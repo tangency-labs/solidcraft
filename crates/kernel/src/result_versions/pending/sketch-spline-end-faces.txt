@@ -1,0 +1,1 @@
+sketch: keep the profile between a line chain and two splines when their end tangents separate (#31524)

@@ -290,9 +290,12 @@ If a spline crossing divides the only hole in a profile into two holes, SolidCra
 the two holes. The outer loop must stay the same. Each hole must have the same two spline IDs
 as the initial hole.
 
-For an **Extrude** cut with one selected profile, SolidCraft can compare profiles before
-and after you move one of the two middle control points. The cubic splines must have
-the same endpoints and four control points each. For this method, **Thin Extrude** must be off.
+For **Extrude** with one selected profile, SolidCraft can compare profiles before
+and after you move one or more middle control points of cubic splines.
+If control points move in different groups, the outer loop of each selected
+profile must include splines of only one of these groups.
+The splines in each group must have the same endpoints. Each spline must have four control points.
+The endpoints must not move. For this method, **Thin Extrude** must be off.
 
 If a spline divides a profile between two full splines, SolidCraft can use the pieces together.
 The pieces must include the full length of each boundary spline and have the same holes as

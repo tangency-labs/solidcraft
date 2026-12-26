@@ -471,11 +471,24 @@ pub fn profile_selection_indices_lenient(ss: &SolvedSketch, selection: &ProfileS
     Ok((indices, notes))
 }
 
-// Only a move of an inner control of one of the cubics with common ends.
-// Neither moving an endpoint nor adding a divider is such an edit.
+// Cubic splines with the same two fixed ends, including stationary members.
+struct SplineGroup<'a> {
+    curves: BTreeSet<&'a str>,
+    ends: [cad_values::Vec2; 2],
+}
+
+impl SplineGroup<'_> {
+    fn single_end(&self, face: &Profile) -> Option<cad_values::Vec2> {
+        let mut ends = self.ends.into_iter().filter(|&p| face.region.outer.segs.iter().any(|s| s.start() == p));
+        let end = ends.next()?;
+        ends.next().is_none().then_some(end)
+    }
+}
+
 struct SplineMove<'a> {
-    moved: &'a str,
-    group: BTreeSet<&'a str>,
+    moved: BTreeSet<&'a str>,
+    groups: Vec<SplineGroup<'a>>,
+    by_curve: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> SplineMove<'a> {
@@ -484,70 +497,149 @@ impl<'a> SplineMove<'a> {
         if before.points.len() != after.points.len() || before.curves != after.curves {
             return None;
         }
-        let mut changed = before.points.iter().zip(&after.points).enumerate().filter(|(_, (a, b))| a.pos != b.pos);
-        let (point, _) = changed.next()?;
-        if changed.next().is_some() {
-            return None;
-        }
-        let cubics = after.curves.iter().filter_map(|curve| {
-            let CurveKind::Spline { pts, control: true, degree: 3, periodic: false, .. } = &curve.kind else { return None };
-            let &[a, u, v, b] = pts.as_slice() else { return None };
-            if curve.construction || curve.centerline || curve.link.is_some() {
+        let mut changed = BTreeSet::new();
+        for (i, (a, b)) in before.points.iter().zip(&after.points).enumerate() {
+            if a.id != b.id {
                 return None;
             }
-            Some((curve.id.as_str(), [after.point(a)?, after.point(b)?], u == point || v == point))
-        });
-        let (moved, [a, b], _) = cubics.clone().find(|(_, _, changed)| *changed)?;
-        let group: BTreeSet<_> = cubics.filter(|(_, ends, _)| *ends == [a, b] || *ends == [b, a]).map(|(id, _, _)| id).collect();
-        (group.len() > 1).then_some(Self { moved, group })
+            if a.pos != b.pos {
+                changed.insert(i);
+            }
+        }
+        if changed.is_empty() {
+            return None;
+        }
+        // A move can also include free points and construction geometry.
+        // Only points used by drawn curves can change a profile.
+        let drawn = after.curves.iter().filter(|curve| !curve.construction && !curve.centerline && !curve.infinite);
+        let cubic = |curve: &solidcraft_sketch::Curve| {
+            let CurveKind::Spline { pts, control: true, degree: 3, periodic: false, .. } = &curve.kind else { return None };
+            let &[a, u, v, b] = pts.as_slice() else { return None };
+            if curve.link.is_some() || changed.contains(&a) || changed.contains(&b) {
+                return None;
+            }
+            Some(([after.point(a)?, after.point(b)?], [u, v]))
+        };
+        let moved_control = |inner: &[usize; 2]| inner.iter().any(|i| changed.contains(i));
+        if !drawn.clone().filter_map(cubic).any(|(_, inner)| moved_control(&inner)) {
+            return None;
+        }
+        let mut by_ends = BTreeMap::new();
+        let mut moved = BTreeSet::new();
+        for curve in drawn {
+            let changed_curve = if let Some((ends, inner)) = cubic(curve) {
+                let key = solidcraft_sketch::spline_end_key(ends);
+                let group = by_ends.entry(key).or_insert_with(|| SplineGroup { curves: BTreeSet::new(), ends });
+                group.curves.insert(curve.id.as_str());
+                moved_control(&inner)
+            } else {
+                // A moving curve outside the group matters only if it bounds the picked region.
+                match &curve.kind {
+                    CurveKind::Line { a, b } => changed.contains(a) || changed.contains(b),
+                    CurveKind::Circle { c, .. } => changed.contains(c),
+                    _ => curve.kind.point_ids().iter().any(|i| changed.contains(i)),
+                }
+            };
+            if changed_curve {
+                moved.insert(curve.id.as_str());
+            }
+        }
+        let groups: Vec<_> = by_ends.into_values().filter(|g| g.curves.len() > 1 && !g.curves.is_disjoint(&moved)).collect();
+        let by_curve = groups.iter().enumerate().flat_map(|(i, g)| g.curves.iter().map(move |&id| (id, i))).collect();
+        (!groups.is_empty()).then_some(Self { moved, groups, by_curve })
+    }
+
+    // Each extrusion follows its own group. A face on two moving groups has no unique pair of ends.
+    fn group_for(&self, face: &Profile) -> Option<&SplineGroup<'a>> {
+        let mut groups = face.outer_curves.iter().filter_map(|id| self.by_curve.get(id.as_str()));
+        let &index = groups.next()?;
+        if groups.any(|&other| other != index) {
+            return None;
+        }
+        self.groups.get(index)
     }
 
     fn follow(
         &self,
         before: &SolvedSketch,
-        after: &SolvedSketch,
+        after: &'a SolvedSketch,
         pick: &ProfileSel,
         initial: impl FnOnce() -> Option<(&'a SolvedSketch, &'a ProfileSel)>,
-    ) -> Option<ProfileSel> {
-        // Use the face that actually made the cut. For an older file the
+        from_start: &OnceCell<Option<Self>>,
+    ) -> Option<Result<ProfileSel>> {
+        // Use the face that actually made the extrusion. For an older file the
         // strict span count can name the neighbour instead.
-        let (before, indices) = match profile_selection_indices_lenient(before, pick) {
-            Ok((indices, _)) => (before, indices),
-            Err(_) => {
-                let (start, original) = initial()?;
-                let (indices, _) = profile_selection_indices_lenient(start, original).ok()?;
-                if start.sketch == after.sketch && indices.len() == 1 && profile_selection_indices_lenient(after, original).ok()?.0 == indices {
-                    return Some(original.clone());
-                }
-                let change = SplineMove::between(&start.sketch, &after.sketch)?;
-                if change.moved != self.moved {
-                    return None;
-                }
-                (start, indices)
+        let previous = profile_selection_indices_lenient(before, pick).ok();
+        // During a drag an end lens can disappear or merge into a whole
+        // lens. Only the start of the edit still tells us which end it had.
+        if let Some((start, original)) = initial()
+            && (previous.is_none() || (pick != original && matches!(pick, ProfileSel::WholeBoundaries { .. })))
+            && let Ok((indices, _)) = profile_selection_indices_lenient(start, original)
+            && let &[index] = indices.as_slice()
+            && let Some(old) = start.profiles.get(index)
+            && let Some(group) = self.group_for(old)
+            && (previous.is_none() || (old.outer_curves.iter().all(|id| group.curves.contains(id.as_str())) && group.single_end(old).is_some()))
+        {
+            // A different region can change this one's index. Check for an exact return
+            // first, since only another group may still differ from the start.
+            if start.sketch.curves == after.sketch.curves
+                && let Ok((restored, _)) = profile_selection_indices_lenient(after, original)
+                && let &[current] = restored.as_slice()
+                && let Some(now) = after.profiles.get(current)
+                && old.outer_curves == now.outer_curves
+                && old.hole_curves == now.hole_curves
+                && old.region == now.region
+            {
+                return Some(Ok(original.clone()));
             }
-        };
+            if let Some(change) = from_start.get_or_init(|| Self::between(&start.sketch, &after.sketch))
+                && change.group_for(old).is_some_and(|initial| initial.curves == group.curves)
+            {
+                return change.follow_from(start, old, group, after, pick);
+            }
+        }
+        let (indices, _) = previous?;
         let &[index] = indices.as_slice() else { return None };
         let old = before.profiles.get(index)?;
+        self.follow_from(before, old, self.group_for(old)?, after, pick)
+    }
+
+    fn follow_from(
+        &self,
+        before: &SolvedSketch,
+        old: &Profile,
+        group: &SplineGroup<'_>,
+        after: &SolvedSketch,
+        pick: &ProfileSel,
+    ) -> Option<Result<ProfileSel>> {
         let sides = spline_sides(&before.sketch, old)?;
-        let holes = old.source_holes()?;
-        if !sides.keys().any(|id| self.group.contains(id.as_str()))
-            || sides.keys().chain(holes.iter().flatten()).any(|id| is_offset_output(&before.sketch, id))
-        {
+        let holes = old.source_holes();
+        let member = |id: &str| group.curves.contains(id);
+        let moved_boundary = |id: &String| !member(id) && self.moved.contains(id.as_str());
+        if sides.keys().any(|id| moved_boundary(id) || is_offset_output(&before.sketch, id)) {
             return None;
         }
-        let current = profile_selection_indices_lenient(after, pick).ok();
+        let current = profile_selection_indices_lenient(after, pick).ok().map(|(indices, _)| indices);
         // Keep a split lens together. A move of another spline can split
         // the picked region without changing either of its two sides.
-        let anchored = sides.keys().any(|id| !self.group.contains(id.as_str()));
-        if !anchored && current.as_ref().is_some_and(|(v, _)| v.len() > 1) {
+        let anchored = sides.keys().any(|id| !member(id));
+        if !anchored && current.as_ref().is_some_and(|v| v.len() > 1) {
             return None;
         }
+        // Moving both splines can move the entire lens off its old position.
+        // An end lens still has the same two sides and one fixed vertex.
+        let lens = if !anchored && sides.len() == 2 { group.single_end(old) } else { None };
         let mut matches = after.profiles.iter().enumerate().filter(|(_, face)| {
-            if face.source_holes() != Some(holes) || !face.outer_curves.iter().any(|id| self.group.contains(id.as_str())) {
+            if face.source_holes() != holes || !face.outer_curves.iter().any(|id| member(id)) {
                 return false;
             }
             let Some(now) = spline_sides(&after.sketch, face) else { return false };
             if now == sides {
+                if let Some(end) = lens
+                    && let Some(now) = group.single_end(face)
+                {
+                    return now == end;
+                }
                 // Both the click and the old probe can fall outside a
                 // moving lens. Require a unique overlap on the same sides.
                 return face.contains_probe_of(old) || old.contains_probe_of(face);
@@ -556,20 +648,47 @@ impl<'a> SplineMove<'a> {
             // remaining curves must still bound the face on the same side.
             anchored
                 && sides.iter().all(|(id, side)| {
-                    if self.group.contains(id.as_str()) {
-                        id == self.moved || now.get(id).is_none_or(|s| s == side)
-                    } else {
-                        now.get(id) == Some(side)
-                    }
+                    if member(id) { self.moved.contains(id.as_str()) || now.get(id).is_none_or(|s| s == side) } else { now.get(id) == Some(side) }
                 })
-                && now.keys().all(|id| sides.contains_key(id) || self.group.contains(id.as_str()))
+                && now.keys().all(|id| sides.contains_key(id) || member(id))
                 && face.contains_probe_of(old)
                 && old.contains_probe_of(face)
         });
-        let (found, _) = matches.next()?;
-        if matches.next().is_some() || current.is_some_and(|(v, _)| v == [found]) {
-            return None;
+        // An offset hole keeps its own association. It cannot prove a match,
+        // but the outer splines alone can prove a switch to the other end.
+        let has_offset_hole = holes.unwrap_or_default().iter().flatten().any(|id| is_offset_output(&before.sketch, id));
+        if let Some(holes) = holes
+            && !has_offset_hole
+            && !holes.iter().flatten().any(moved_boundary)
+            && let Some((found, _)) = matches.next()
+            && matches.next().is_none()
+        {
+            if current.as_deref() == Some(&[found]) {
+                return None;
+            }
+            if let Some(new) = Self::recapture(after, found, pick, holes) {
+                return Some(Ok(new));
+            }
         }
+        // The stored spans can still resolve, even exactly, to a different
+        // lens. Reject a pick that lost every fixed side or switched ends.
+        let indices = current?;
+        let lost_sides = anchored
+            && !has_offset_hole
+            && !indices.is_empty()
+            && !indices.iter().filter_map(|&i| after.profiles.get(i)).any(|p| p.outer_curves.iter().any(|id| !member(id) && sides.contains_key(id)));
+        let switched = match (lens, indices.as_slice()) {
+            (Some(end), &[i]) => {
+                let face = after.profiles.get(i)?;
+                group.single_end(face).is_some_and(|now| now != end)
+                    && spline_sides(&after.sketch, face).is_some_and(|now| now.keys().eq(sides.keys()))
+            }
+            _ => false,
+        };
+        (lost_sides || switched).then(|| Err(DocError::reselect(&before.name)))
+    }
+
+    fn recapture(after: &SolvedSketch, found: usize, pick: &ProfileSel, holes: &[Vec<String>]) -> Option<ProfileSel> {
         let captured = capture_profile_selection(after, &[found]).ok()?;
         // A curve list names only the outside. Never discard the IDs
         // needed to detect a missing hole on a subsequent rebuild.
@@ -586,19 +705,20 @@ impl<'a> SplineMove<'a> {
 }
 
 impl crate::Document {
-    /// Keep a cut on the same region while both solved sketches are available.
-    /// Use the ordinary stored reference so a cold rebuild makes the same cut.
-    pub fn follow_spline_cuts(
+    /// Keep an extrusion on the same region while both solved sketches are available.
+    /// Store the ordinary reference so a cold rebuild uses the same profile.
+    pub fn follow_spline_extrusions(
         &mut self,
         before: &SolvedSketch,
         sketch: &solidcraft_sketch::Sketch,
         initial: Option<(&SolvedSketch, &crate::Document)>,
         worked: impl Fn(u64) -> bool,
-    ) {
-        let Some(change) = SplineMove::between(&before.sketch, sketch) else { return };
+    ) -> Result<()> {
+        let Some(change) = SplineMove::between(&before.sketch, sketch) else { return Ok(()) };
         let after = OnceCell::new();
-        for feature in &mut self.features {
-            let crate::FeatureKind::Extrude { sketch: id, profiles, operation: crate::Operation::Cut, thin: None, .. } = &mut feature.kind else {
+        let from_start = OnceCell::new();
+        for (index, feature) in self.features.iter_mut().enumerate() {
+            let crate::FeatureKind::Extrude { sketch: id, profiles, thin: None, .. } = &mut feature.kind else {
                 continue;
             };
             let single = |profiles: &ProfileSel| match profiles {
@@ -622,21 +742,21 @@ impl crate::Document {
                     profiles: found.profiles,
                 })
             }) else {
-                return;
+                return Ok(());
             };
             let original = || {
                 let (start, doc) = initial?;
-                let crate::FeatureKind::Extrude { sketch, profiles, operation: crate::Operation::Cut, thin: None, .. } =
-                    &doc.feature(feature.id)?.kind
-                else {
+                let saved = doc.features.get(index).filter(|f| f.id == feature.id).or_else(|| doc.feature(feature.id))?;
+                let crate::FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &saved.kind else {
                     return None;
                 };
                 (sketch == id && single(profiles)).then_some((start, profiles))
             };
-            if let Some(new) = change.follow(before, ss, profiles, original) {
-                *profiles = new;
+            if let Some(new) = change.follow(before, ss, profiles, original, &from_start) {
+                *profiles = new.map_err(|e| e.in_feature(&feature.name))?;
             }
         }
+        Ok(())
     }
 }
 

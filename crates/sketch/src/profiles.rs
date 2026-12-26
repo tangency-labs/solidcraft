@@ -2673,6 +2673,14 @@ fn pair_key(i: usize, j: usize) -> (usize, usize) {
     (i.min(j), i.max(j))
 }
 
+/// The same key for splines with the same two endpoints in either direction.
+/// Profile search and edits compare the positions, including coincident points with different IDs.
+pub fn spline_end_key(ends: [Vec2; 2]) -> impl Ord {
+    let bits = |v: f64| if v == 0. { 0 } else { v.to_bits() };
+    let [a, b] = ends.map(|p| (bits(p.x), bits(p.y)));
+    (a.min(b), a.max(b))
+}
+
 // Group single cubic splines by their two ends. An intersection of the
 // original curves is a shared vertex. Their chords need no further cuts
 // against each other, even if they cross near a common tangent (#31524).
@@ -2691,10 +2699,7 @@ fn paired_cubics(
         }
         let Some((u, v)) = c.kind.ends() else { continue };
         let (Some(p), Some(q)) = (sk.point(u), sk.point(v)) else { continue };
-        let bits = |v: f64| if v == 0. { 0 } else { v.to_bits() };
-        let key = |p: Vec2| (bits(p.x), bits(p.y));
-        let (a, b) = (key(p), key(q));
-        groups.entry((a.min(b), a.max(b))).or_insert_with(Vec::new).push(ci);
+        groups.entry(spline_end_key([p, q])).or_insert_with(Vec::new).push(ci);
     }
     let mut pairs = std::collections::HashMap::new();
     let mut remaining = MAX_EDGES;
@@ -3948,6 +3953,48 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, spline_candidat
         }
     }
     if solidcraft_kernel::HAS_KERNEL && !incomplete && !cubics.is_empty() && retraced.is_empty() {
+        // A path of unused lines between the ends of a cubic closes a
+        // face. If the remaining faces reach only one common end, a
+        // crossing between the chords can have lost the opposite face.
+        if cubics.keys().any(|i| !paired_curves.contains(i)) && edges.iter().any(|e| e.analytic) {
+            let used: HashSet<_> = loops.iter().flat_map(|lp| lp.ids.iter().chain(lp.alternates.iter().flatten())).collect();
+            let mut paths: Vec<_> = (0..n).collect();
+            let mut ends = std::collections::HashMap::<_, [Option<usize>; 2]>::new();
+            for (e, &live) in edges.iter().zip(&alive) {
+                if !live {
+                    continue;
+                }
+                if let Some(seg) = cubics.get(&e.curve) {
+                    if paired_curves.contains(&e.curve) {
+                        continue;
+                    }
+                    let nodes = ends.entry(e.curve).or_default();
+                    if e.seg.start() == seg.start() {
+                        nodes[0] = Some(e.u);
+                    }
+                    if e.seg.end() == seg.end() {
+                        nodes[1] = Some(e.v);
+                    }
+                } else if e.analytic && matches!(sk.curves.get(e.curve).map(|c| &c.kind), Some(CurveKind::Line { .. })) && !used.contains(&e.id) {
+                    union(&mut paths, e.u, e.v);
+                }
+            }
+            let mut covered = HashSet::new();
+            for &(h, _) in loops.iter().flat_map(|lp| &lp.outer_edges) {
+                if let Some(e) = edges.get(h / 2) {
+                    covered.extend([e.u, e.v]);
+                }
+            }
+            for (ci, nodes) in ends {
+                if let [Some(a), Some(b)] = nodes
+                    && a != b
+                    && covered.contains(&a) != covered.contains(&b)
+                    && find(&mut paths, a) == find(&mut paths, b)
+                {
+                    retraced.insert(ci);
+                }
+            }
+        }
         // A cubic with a second route between its ends is not a bridge.
         // Its two half-edges cannot belong to the same face. Different
         // stretches of the same curve can, so compare edges, not IDs.

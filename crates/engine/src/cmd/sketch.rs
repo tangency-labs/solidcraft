@@ -618,9 +618,9 @@ pub(super) fn edit_solved<T>(
     if let Some(before) = s.model.state().sketch(id) {
         let entry = s.sketch_entry.as_ref().filter(|e| e.sketch == id);
         let initial = entry.and_then(|e| e.initial_sketch.as_ref()).map(|(ss, doc)| (ss.as_ref(), doc.as_ref()));
-        doc.follow_spline_cuts(before, &sk, initial, |feature| {
+        doc.follow_spline_extrusions(before, &sk, initial, |feature| {
             entry.map_or_else(|| s.model.result(feature).is_some_and(|r| !r.skipped && r.error.is_none()), |e| e.working_features.contains(&feature))
-        });
+        })?;
     }
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
