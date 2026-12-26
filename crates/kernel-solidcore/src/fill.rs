@@ -33,7 +33,7 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_record_edge;
 use crate::{KernelError, Result};
-use solidcore_nurbs::loop_dome::{dome_loop, opens_inward};
+use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
@@ -748,7 +748,7 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
             if let (Some(Err(_)), Some(s)) = (&fill, sheet) {
                 // The dome is fitted from the loop's first side on, so a loop it just misses is often
                 // followed from another start or the other way round: those are tried before the loop
-                // is refused.
+                // is refused. The finer grids for an inward corner ran from the first start only.
                 let n = chain.len();
                 dome = (1..2 * n).find_map(|turn| {
                     let (start, back) = (turn / 2, turn % 2 == 1);
@@ -756,7 +756,7 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
                         false => point((start + k) % n, t),
                         true => point((start + n - 1 - k) % n, 1.0 - t),
                     };
-                    let mut dome = dome_loop(n, &mut turned, tol, crown, s.contact).ok()?;
+                    let mut dome = dome_loop_again(n, &mut turned, tol, crown, s.contact).ok()?;
                     dome.counter_clockwise ^= back;
                     Some(dome)
                 });

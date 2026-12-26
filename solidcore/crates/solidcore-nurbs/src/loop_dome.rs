@@ -165,6 +165,34 @@ pub fn dome_loop(
     crown: f64,
     contact: usize,
 ) -> SplineResult<LoopDome> {
+    dome(sides, point, tol, crown, contact, &CORNER_SPANS)
+}
+
+/// [`dome_loop`] for a loop it has refused, given from another of its corners or the other way
+/// round: the same grids without the finer ones an inward corner takes. Those are most of the
+/// work and have been tried, on the same box, so a refusal does not pay for them at every start.
+///
+/// # Errors
+/// As [`dome_loop`].
+pub fn dome_loop_again(
+    sides: usize,
+    point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
+    tol: f64,
+    crown: f64,
+    contact: usize,
+) -> SplineResult<LoopDome> {
+    dome(sides, point, tol, crown, contact, &[])
+}
+
+/// [`dome_loop`] with the grids `corner_spans` for a loop with an inward corner.
+fn dome(
+    sides: usize,
+    point: &mut dyn FnMut(usize, f64) -> Option<Vec3>,
+    tol: f64,
+    crown: f64,
+    contact: usize,
+    corner_spans: &[usize],
+) -> SplineResult<LoopDome> {
     if sides == 0 || sides.saturating_mul(FRAME_POINTS) > MAX_LOOP_POINTS / 2 {
         return Err(SplineError::TooLarge(format!("a loop of {sides} sides")));
     }
@@ -229,7 +257,7 @@ pub fn dome_loop(
         )));
     };
     let power = corner_power(contact, corner);
-    for spans in CORNER_SPANS {
+    for &spans in corner_spans {
         let level = Level {
             power: Some(power),
             ..level(spans, 1e3)
