@@ -1,6 +1,5 @@
 {
   "en": {
-    "radial.customize": "Customize…",
     "radial.title": "Customize radial context menu",
     "radial.context": "Menu",
     "radial.model": "Model",
@@ -16,11 +15,9 @@
     "radial.limit": "Up to eight tools. Model and sketch menus are saved separately."
   },
   "en-GB": {
-    "radial.customize": "Customise…",
     "radial.title": "Customise radial context menu"
   },
   "ar": {
-    "radial.customize": "تخصيص…",
     "radial.title": "تخصيص قائمة السياق الدائرية",
     "radial.context": "القائمة",
     "radial.model": "النموذج",
@@ -36,7 +33,6 @@
     "radial.limit": "ثماني أدوات كحد أقصى. تُحفظ قائمتا النموذج والرسم التخطيطي بشكل منفصل."
   },
   "he": {
-    "radial.customize": "התאמה אישית…",
     "radial.title": "התאמה אישית של תפריט ההקשר המעגלי",
     "radial.context": "תפריט",
     "radial.model": "מודל",
@@ -52,7 +48,6 @@
     "radial.limit": "עד שמונה כלים. תפריטי המודל והסקיצה נשמרים בנפרד."
   },
   "ja": {
-    "radial.customize": "カスタマイズ…",
     "radial.title": "円形コンテキストメニューをカスタマイズ",
     "radial.context": "メニュー",
     "radial.model": "モデル",
@@ -68,7 +63,6 @@
     "radial.limit": "最大8個のツール。モデル用とスケッチ用のメニューは個別に保存されます。"
   },
   "vi": {
-    "radial.customize": "Tùy chỉnh…",
     "radial.title": "Tùy chỉnh menu ngữ cảnh hình tròn",
     "radial.context": "Menu",
     "radial.model": "Mô hình",
@@ -84,7 +78,6 @@
     "radial.limit": "Tối đa tám công cụ. Menu mô hình và phác thảo được lưu riêng."
   },
   "zh": {
-    "radial.customize": "自定义…",
     "radial.title": "自定义环形上下文菜单",
     "radial.context": "菜单",
     "radial.model": "模型",
@@ -100,7 +93,6 @@
     "radial.limit": "最多八个工具。模型菜单和草图菜单分别保存。"
   },
   "de": {
-    "radial.customize": "Anpassen…",
     "radial.title": "Radiales Kontextmenü anpassen",
     "radial.context": "Menü",
     "radial.model": "Modell",
@@ -116,7 +108,6 @@
     "radial.limit": "Bis zu acht Werkzeuge. Modell- und Skizzenmenüs werden getrennt gespeichert."
   },
   "ko": {
-    "radial.customize": "사용자 지정…",
     "radial.title": "원형 상황에 맞는 메뉴 사용자 지정",
     "radial.context": "메뉴",
     "radial.model": "모델",
@@ -132,7 +123,6 @@
     "radial.limit": "최대 8개 도구. 모델 메뉴와 스케치 메뉴는 별도로 저장됩니다."
   },
   "fi": {
-    "radial.customize": "Mukauta…",
     "radial.title": "Mukauta säteittäisvalikkoa",
     "radial.context": "Valikko",
     "radial.model": "Malli",

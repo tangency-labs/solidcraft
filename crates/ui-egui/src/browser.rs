@@ -1624,7 +1624,7 @@ pub(crate) fn present(
         .shrink(shrink)
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
-        .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
+        .keyboard(app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none())
         // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
         // view: a row clicked into it is not opened, which would drop the form. The arrows still
         // move through the rows.
@@ -5384,7 +5384,8 @@ struct Entry {
     target: Option<Target>,
     /// Bodies lit when the row is hovered.
     bodies: Vec<String>,
-    /// A body whose import found flaws in its part: the row's warning mark says what they are.
+    /// A body whose import found flaws in its part: the row's tooltip says what they are, and its
+    /// warning mark that some remain.
     defect: Option<crate::ui_kit::StatusTip>,
 }
 
@@ -6123,7 +6124,7 @@ fn entry_row(
             badges,
             mark,
             emphasis,
-            status: e.defect.as_ref().map(|_| Status::Warning),
+            status: e.defect.as_ref().and_then(|tip| tip.warning.as_ref()).map(|_| Status::Warning),
             status_tip: e.defect.as_ref(),
             ..Default::default()
         },
@@ -6687,12 +6688,24 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
 /// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    app.session.has_uncaptured_positions() && changes_or_writes(what) && app.tree.capture_prompt.is_none()
+}
+
+/// [`needs_capture`] with a dragged part's release still computing applied first: the design does
+/// not have its move yet, and a file saved without the question would not hold it.
+pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
+    if changes_or_writes(what) {
+        crate::joint_drag::land(app);
+    }
+    needs_capture(app, what)
+}
+
+fn changes_or_writes(what: &str) -> bool {
     let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
-    app.session.has_uncaptured_positions()
-        && !reads
+    !reads
         && !matches!(
             what,
             "component.capture_position"
@@ -6716,7 +6729,6 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "edit.undo"
                 | "edit.redo"
         )
-        && app.tree.capture_prompt.is_none()
 }
 
 /// Answer the Capture Position question: `capture`, `revert` or `cancel`. The waiting command
