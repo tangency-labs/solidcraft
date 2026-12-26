@@ -2693,12 +2693,19 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
     Ok(())
 }
 
+/// How many times as wide a strip is at another place than where it closes to a point
+/// ([`offset_closes`]). The strip past the edge of a round's offset is as wide as the round inside the
+/// wall is there, so it closes where that is a small part of what it is elsewhere: a radius of 1.0075
+/// and one of 4.46 under a wall of 1 are 460 times apart, one of 3.102 and one of 3.119 under 0.729
+/// hardly at all.
+const CLOSES_AGAINST: f64 = 10.0;
+
 /// (not upstream) Whether the strip of `surface`, an offset, between its iso line at `knot` and
 /// the one at `end` (of v if `v`, else of u) closes to a point at one of the knots along it: is no
 /// wider there than the tolerance of `SmBSplineSurface` test #2 ([`fails_internal_pole_test`]), and
-/// ten times as wide at another. A net of the offset has a row through each of those points, so one
-/// point there is a pole of it. A strip as thin all along is none: the trim's own knot snapping takes
-/// it off.
+/// more than [`CLOSES_AGAINST`] times as wide at another. A net of the offset has a row through each
+/// of those points, so one point there is a pole of it. A strip as thin all along is none: the trim's
+/// own knot snapping takes it off.
 ///
 /// # Errors
 ///
@@ -2735,7 +2742,7 @@ fn offset_closes(k: &Kernel, surface: &Surface, v: bool, knot: f64, end: f64) ->
             widest = widest.max(wide);
         }
     }
-    Ok(thinnest < ZONE_TOL_3D / 10.0 && widest >= ZONE_TOL_3D)
+    Ok(thinnest < ZONE_TOL_3D / 10.0 && widest > CLOSES_AGAINST * thinnest)
 }
 
 /// (not upstream) Where a surface trimmed a hair past its interior `knot` ends instead: `tol`

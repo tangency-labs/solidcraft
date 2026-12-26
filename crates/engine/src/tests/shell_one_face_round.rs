@@ -78,38 +78,14 @@ fn a_round_with_a_hair_thin_all_along_past_its_edge_is_hollowed() {
     );
 }
 
-/// A post of radius 10 with a boss of 5 on its side, rounded by 4 where they meet and by 1.5 at the
-/// post's ends, in a wall of 1 open at the boss. The hollow is the same part made 1 smaller: 9 and 4,
-/// rounded by 5 and 0.5, out to the boss's end.
+/// A post with a boss on its side, all its rounds of one radius each, open at the boss's end. No face
+/// of the part or of the hollow comes or goes up to this wall, so the wall's volume is a cubic in its
+/// thickness that starts at 0. Walls of 0.25, 0.5 and 0.75 take 498.72032, 977.70059 and 1437.13724,
+/// so one of 1 takes 4 x 1437.13724 - 6 x 977.70059 + 4 x 498.72032 = 1877.2267.
 #[test]
 fn a_rounded_post_with_a_boss_is_hollowed() {
-    let post = |wall: f64| {
-        format!(
-            r#"["solid.cylinder", {{"base": [0, 0, {wall}], "axis": [0, 0, 1], "radius": {}, "height": {}, "body_name": "A"}}],
-            ["solid.cylinder", {{"base": [0, 0, 10], "axis": [0, -1, 0], "radius": {}, "height": 20, "operation": "join", "targets": ["A"]}}],
-            ["solid.fillet", {{"edges": [[0, {}, {}]], "radius": {}}}],
-            ["solid.fillet", {{"edges": [[{x}, {y}, {}], [{x}, {y}, {wall}]], "radius": {}}}]"#,
-            10.0 - wall,
-            20.0 - 2.0 * wall,
-            5.0 - wall,
-            wall - 10.0,
-            15.0 - wall,
-            4.0 + wall,
-            20.0 - wall,
-            1.5 - wall,
-            x = -0.8 * (10.0 - wall),
-            y = 0.6 * (10.0 - wall),
-        )
-    };
-    let made = |commands: &str| {
-        let mut s = Session::default();
-        for (name, params) in serde_json::from_str::<Vec<(String, Value)>>(&format!("[{commands}]")).unwrap() {
-            s.execute(&name, &params).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        }
-        volume(&mut s)
-    };
-    let want = made(&post(0.0)) - made(&post(1.0));
-    assert!((want - 1877.2266).abs() < 0.01, "{want}");
-    let shell = r#"["solid.shell", {"faces": [[0, -20, 10]], "thickness": 1}]"#;
-    hollowed(&format!("[{}, {shell}]", post(0.0)), want);
+    hollowed(
+        r#"[["solid.cylinder", {"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 20, "body_name": "A"}], ["solid.cylinder", {"base": [0, 0, 10], "axis": [0, -1, 0], "radius": 5, "height": 20, "body_name": "A", "operation": "join", "targets": ["A"]}], ["solid.fillet", {"edges": [[0, -10, 15]], "radius": 4}], ["solid.fillet", {"edges": [[-8, 6, 20], [-8, 6, 0]], "radius": 1.5}], ["solid.shell", {"faces": [[0, -20, 10]], "thickness": 1}]]"#,
+        1877.2267,
+    );
 }
