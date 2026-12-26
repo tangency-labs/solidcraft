@@ -5687,3 +5687,151 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
     let want = above + below;
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
 }
+
+/// A wall whose inner side is upright at `x` = 89 above z = 8 and leans away from the spoke by 3
+/// below it, from z = 0 to 30, with a spoke |y| <= 8, z from 4 to 16, joined to that side: the
+/// wall flat, or turned about z as a wheel's rim, or a hub with the spoke outside it.
+#[derive(Clone, Copy, Debug)]
+enum Wall {
+    Flat,
+    Rim,
+    Hub,
+}
+
+fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
+    use solidcore_ops::sweep::{extrude, revolve, Curve as Seg, DraftCorner};
+    let section: &[(f64, f64)] = match wall {
+        Wall::Hub => &[
+            (0.0, 0.0),
+            (86.0, 0.0),
+            (89.0, 8.0),
+            (89.0, 30.0),
+            (0.0, 30.0),
+        ],
+        _ => &[
+            (92.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 30.0),
+            (89.0, 30.0),
+            (89.0, 8.0),
+        ],
+    };
+    // flat: the section run along y; turned: from the side away from the spoke, its seam there
+    let at = |(x, z): (f64, f64)| match wall {
+        Wall::Flat => [x, -40.0, z],
+        _ => [-x, 0.0, z],
+    };
+    let sides: Vec<Seg> = (0..section.len())
+        .map(|i| Seg::Line {
+            start: at(section[i]),
+            end: at(section[(i + 1) % section.len()]),
+        })
+        .collect();
+    let body = match wall {
+        Wall::Flat => {
+            extrude(&sides, [0.0, 1.0, 0.0], 80.0, 0.0, DraftCorner::Round, true).unwrap()
+        }
+        _ => {
+            let turn = std::f64::consts::TAU;
+            revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap()
+        }
+    };
+    let (from, to) = match wall {
+        Wall::Hub => (0.0, 120.0),
+        _ => (0.0, 90.0),
+    };
+    let spoke = make_box([from, -8.0, 4.0], [to - from, 16.0, 12.0]).unwrap();
+    with_tool(body, spoke, BooleanOp::Union)
+}
+
+/// The area a round of radius `r` fills between the spoke's side y = 8 and the upright wall.
+/// Flat: (1 - pi / 4) r^2. Turned, the wall is the circle of radius 89, touched by the round's
+/// centre circle at q = 89 - r (rim) or 89 + r (hub) from the axis, at height 8 + r: the
+/// quadrilateral of the corner, the two contacts and the centre, less the round's sector, with
+/// the wall's segment between corner and contact added (rim) or taken off (hub).
+fn spoke_round_section(wall: Wall, r: f64) -> f64 {
+    let (big, w) = (89.0_f64, 8.0_f64);
+    let (q, side) = match wall {
+        Wall::Flat => return (1.0 - std::f64::consts::FRAC_PI_4) * r * r,
+        Wall::Rim => (big - r, 1.0),
+        Wall::Hub => (big + r, -1.0),
+    };
+    let centre = ((q * q - (w + r) * (w + r)).sqrt(), w + r);
+    let corner = ((big * big - w * w).sqrt(), w);
+    let on_spoke = (centre.0, w);
+    let on_wall = (centre.0 * big / q, centre.1 * big / q);
+    let ring = [corner, on_spoke, centre, on_wall];
+    let twice: f64 = (0..4)
+        .map(|i| (ring[i], ring[(i + 1) % 4]))
+        .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
+        .sum();
+    let to_wall = ((on_wall.0 - centre.0) / r, (on_wall.1 - centre.1) / r);
+    // from the spoke's contact, straight below the centre
+    let sector = r * r * (-to_wall.1).acos() / 2.0;
+    let turned = on_wall.1.atan2(on_wall.0) - corner.1.atan2(corner.0);
+    twice.abs() / 2.0 - sector + side * big * big * (turned - turned.sin()) / 2.0
+}
+
+/// tangency-labs/solidcraft#40916: the spoke's upright edge against the wall, from the kink
+/// z = 8 up to its top z = 16, rounded at `r`: what the round adds.
+fn spoke_round_adds(wall: Wall, y: f64, r: f64) -> f64 {
+    let b = spoke_on_a_kinked_wall(wall);
+    let before = b.volume(1e-12).unwrap();
+    let x = match wall {
+        Wall::Flat => 89.0,
+        _ => (89.0_f64 * 89.0 - 64.0).sqrt(),
+    };
+    let e = edge_at(&b, [x, y, 12.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{wall:?} R{r}: {e:?}"));
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "{wall:?} R{r}"
+    );
+    b.volume(1e-12).unwrap() - before
+}
+
+/// The leaning wall, carried on up past the kink, comes 3 in for every 8 of height, so it takes
+/// the round's edge back by 8 / 3 of the round's reach along the spoke. On the flat wall that
+/// reach is r: up to R3 (8 / 3 of 3 is the edge's whole 8) the round ends on that wall, and adds
+/// 8 A - 8 / 3 r^3 (5 / 6 - pi / 4), the second term the first moment of its section A about the
+/// wall. From R3 on, nothing of the edge was left and the round was refused; it ends square to
+/// its edge at the kink, and adds 8 A.
+#[test]
+fn a_spoke_s_round_ends_square_at_a_flat_wall_s_kink_that_would_take_its_edge() {
+    all_fixes();
+    for (r, square) in [
+        (1.0, false),
+        (2.9, false),
+        (3.0, true),
+        (3.1, true),
+        (6.0, true),
+    ] {
+        let whole = 8.0 * spoke_round_section(Wall::Flat, r);
+        let moment = r * r * r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4);
+        let want = whole - if square { 0.0 } else { 8.0 / 3.0 * moment };
+        for y in [8.0, -8.0] {
+            let got = spoke_round_adds(Wall::Flat, y, r);
+            assert!((got - want).abs() < 1e-7, "R{r}: {got} vs {want}");
+        }
+    }
+}
+
+/// The same on a wheel's rim and on a hub (tangency-labs/solidcraft#40916), whose leaning wall
+/// is a cone: refused before at each of these radii, and square at the kink now.
+#[test]
+fn a_spoke_s_round_ends_square_at_a_rim_s_or_hub_s_kink_that_would_take_its_edge() {
+    all_fixes();
+    for (wall, radii) in [
+        (Wall::Rim, &[2.8, 3.0, 4.0, 6.0][..]),
+        (Wall::Hub, &[4.0, 6.0][..]),
+    ] {
+        for &r in radii {
+            let want = 8.0 * spoke_round_section(wall, r);
+            for y in [8.0, -8.0] {
+                let got = spoke_round_adds(wall, y, r);
+                assert!((got - want).abs() < 1e-6, "{wall:?} R{r}: {got} vs {want}");
+            }
+        }
+    }
+}
