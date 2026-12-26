@@ -621,19 +621,26 @@ fn fold_factors_beyond(
 /// (each end along the side's `run`) and off the face there into the air: a run off the face
 /// that leaves it across the face's boundary at such an end (that vertex, or an edge from it)
 /// and whose middle lies outside the body's material. A run off the face elsewhere (the rail
-/// continued past the part's far side) is none of this end's.
+/// continued past the part's far side) is none of this end's. Nor is a round's (`round`) past a
+/// far end where the end face `g` runs on smoothly ([`runs_on_smoothly_at`]): the wall beyond ends
+/// the round there, whether or not the rail meets `g`'s own surface (#38050). A chamfer's is: the
+/// corner's End does not close a chamfer across that smooth edge (its result is an open body), and
+/// the overflow, trimmed at the creases, does.
 fn rail_leaves_face_into_air_past(
     k: &Kernel,
     target: &mut Brep,
     curve: &Curve,
     intervals: &[CurveInterval<FilletClassObject>],
     run: &[(EdgeId, VertexId)],
+    g: FaceId,
+    round: bool,
+    tangency_tol: f64,
 ) -> Result<bool> {
     for ivl in intervals {
         if ivl.mid.point_class() != PointClassType::Unknown {
             continue;
         }
-        let mut at_far_end = false;
+        let mut far_ends: Vec<VertexId> = Vec::new();
         for pc in [&ivl.start, &ivl.end] {
             let ends = match pc.object().map(FilletClassObject::target_entity) {
                 Some(Ok(EntityRef::Edge(e))) => {
@@ -650,20 +657,55 @@ fn rail_leaves_face_into_air_past(
                 Some(Ok(EntityRef::Vertex(v))) => [Some(v), None],
                 _ => [None, None],
             };
-            at_far_end |= ends
-                .into_iter()
-                .flatten()
-                .any(|v| run.iter().any(|&(_, far)| far == v));
+            far_ends.extend(
+                ends.into_iter()
+                    .flatten()
+                    .filter(|v| run.iter().any(|(_, far)| far == v)),
+            );
         }
-        if !at_far_end {
+        if far_ends.is_empty() {
             continue;
         }
         let at = curve.evaluate_point(k, 0.5 * (ivl.interval.min() + ivl.interval.max()))?;
-        if !crate::blend::fillet_overflow::in_material(k, target, at)?.0 {
-            return Ok(true);
+        if crate::blend::fillet_overflow::in_material(k, target, at)?.0 {
+            continue;
+        }
+        for far in far_ends {
+            if !(round && runs_on_smoothly_at(k, target, run, far, g, tangency_tol)?) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+/// Whether end face `g` runs on smoothly at vertex `at`, the far end of the side's `run`: every
+/// other edge of `g` there joins it to one face tangent to it, as the half cylinder at a slot's
+/// end runs on into the slot's flat wall. Such a continuation belongs to the corner's global
+/// merge, as in [`boundary_requires_cut`].
+fn runs_on_smoothly_at(
+    k: &Kernel,
+    target: &mut Brep,
+    run: &[(EdgeId, VertexId)],
+    at: VertexId,
+    g: FaceId,
+    tangency_tol: f64,
+) -> Result<bool> {
+    let mut smooth = false;
+    for e in vertex::edges(target, at, None)? {
+        if run.iter().any(|(r, _)| *r == e) {
+            continue;
+        }
+        let faces = edge::faces(target, e, None)?;
+        if !faces.contains(&g) {
+            continue;
+        }
+        if faces.len() != 2 || !test_manifold_tangent_rollover(k, target, e, tangency_tol)?.0 {
+            return Ok(false);
+        }
+        smooth = true;
+    }
+    Ok(smooth)
 }
 
 /// Not the fork's (SolidCraft #27668): a rail of a convex blend that runs off its face past
@@ -1119,11 +1161,20 @@ impl FilletSolver {
                             // running out through the part's rim past the narrow tooth there)
                             // has no end section for the End to cap: it overflows its face as a
                             // run off it between the edge's ends does, and is built as a cliff
-                            // overflow, trimmed at its creases.
+                            // overflow, trimmed at its creases. Where the end face runs on
+                            // smoothly past the side's end, a round's End is capped by the face
+                            // beyond too, and nothing overflows (#38050).
                             if crossing.is_none()
                                 && !concave
                                 && rail_leaves_face_into_air_past(
-                                    k, target, &curve, &intervals, &run,
+                                    k,
+                                    target,
+                                    &curve,
+                                    &intervals,
+                                    &run,
+                                    g,
+                                    solver.solver().chamfer.is_none(),
+                                    tangency_tol,
                                 )?
                             {
                                 fit = false;

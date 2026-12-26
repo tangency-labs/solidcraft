@@ -1,1 +1,0 @@
-offset: Edit Face moves an edge of its face alone after the face's control net changed, which was refused before (#37180)

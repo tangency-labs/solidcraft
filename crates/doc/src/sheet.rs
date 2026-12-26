@@ -22,7 +22,7 @@ use crate::{DocError, Document, Result};
 #[path = "sheet_face_names.rs"]
 mod face_names;
 pub use crate::sheet_surface_convert::bend_edge_names;
-pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, fold_cap_roles, ranked};
+pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, carried_joined, fold_cap_roles, ranked};
 
 /// The most work one sheet's flat may take (see [`FlatWork`]).
 const MAX_FLAT_WORK: usize = 500_000_000;
@@ -876,9 +876,24 @@ impl BendInfo {
             self.index,
             if self.up { "UP" } else { "DOWN" },
             compact_number(display.of(self.angle_deg), 3),
-            compact_number(self.radius * scale, digits)
+            radius_text(self.radius * scale, digits)
         )
     }
+}
+
+/// A bend radius as a note shows it: at most `digits` decimals, but never `0` for a radius above
+/// zero: one that would round away (0.4 mm in a metre design) keeps two significant figures.
+fn radius_text(radius: f64, digits: usize) -> String {
+    let text = compact_number(radius, digits);
+    if text != "0" || !radius.is_finite() || radius <= 0.0 {
+        return text;
+    }
+    // 0.0004 shows its first figure at the fourth decimal; a second needs the fifth.
+    let mut decimals = digits;
+    while decimals < 20 && compact_number(radius, decimals) == "0" {
+        decimals += 1;
+    }
+    compact_number(radius, (decimals + 1).min(20))
 }
 
 /// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
@@ -1458,6 +1473,31 @@ mod tests {
 
     /// The included angle is what a bend leaves between its sides: 180° less the bend angle, so a
     /// 90° bend reads the same both ways. The bend's other numbers do not enter.
+    #[test]
+    fn a_bend_note_never_rounds_a_real_radius_to_zero() {
+        let bend = |radius: f64| BendInfo {
+            index: 1,
+            angle_deg: 90.0,
+            radius,
+            up: true,
+            allowance: 0.0,
+            k_factor: None,
+            length: 100.0,
+            start: Vec2::ZERO,
+            end: Vec2::new(100.0, 0.0),
+        };
+        // 0.4 mm in a metre design, 0.004 mm in inches, and radii the decimals already show.
+        for (radius, scale, digits, text) in [
+            (0.4, 0.001, 3, "B1 UP 90° R0.0004"),
+            (0.1, 1.0 / 25.4, 4, "B1 UP 90° R0.0039"),
+            (2.5, 1.0, 3, "B1 UP 90° R2.5"),
+            (1.0, 1.0 / 25.4, 4, "B1 UP 90° R0.0394"),
+            (0.0, 0.001, 3, "B1 UP 90° R0"),
+        ] {
+            assert_eq!(bend(radius).note(AngleDisplay::Bend, scale, digits), text, "radius {radius} scale {scale}");
+        }
+    }
+
     #[test]
     fn the_included_angle_is_180_less_the_bend_angle() {
         // 180 − 58 = 122, 180 − 90 = 90, 180 − 120 = 60.

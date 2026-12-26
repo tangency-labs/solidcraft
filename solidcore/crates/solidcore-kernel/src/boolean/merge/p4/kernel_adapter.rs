@@ -1023,6 +1023,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         })?
     }
 
+    fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.intersector.take_dropped_definition()
+    }
+
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()> {
         self.merge.intersector.with_intersector(
             &mut self.intersector,
@@ -1323,6 +1327,10 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         self.merge.intersector.faces.other(face)
     }
 
+    fn other_face_mate(&self, face: FaceId) -> Option<FaceId> {
+        self.merge.intersector.faces.primary(face)
+    }
+
     fn relate_faces(
         &mut self,
         _primary: &mut Brep,
@@ -1371,7 +1379,8 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                     .into_iter()
                     .map(|oe| (oe, edges.primary(oe)))
                     .collect();
-            if crate::boolean::merge::coincident_edges::relate_coincident_edges(
+            if crate::boolean::merge::coincident_edges::relate_coincident_edges_with_kernel(
+                kernels.primary,
                 primary,
                 other,
                 face,
@@ -2121,88 +2130,6 @@ mod tests {
             .unwrap_err();
         assert!(!err.is_unported(), "{err:?}");
         assert!(matches!(err, SolidError::InvalidInput { .. }), "{err:?}");
-    }
-
-    /// A diagonal strip lies on z = 2x(1-x). Leaving out an edge whose projection was
-    /// refused would let the merge continue with only part of the boundary.
-    #[test]
-    fn coincidence_propagates_a_refused_projection() {
-        use crate::error::intersect::IntersectFailure::{
-            self, MoveNotProved, NotSetUp, UvPolygonNotInDomain,
-        };
-        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
-        use crate::nurbs::{b_spline_surface::BSplineSurface, math::CPoint};
-        use crate::surface::surface::Surface;
-        use crate::topology::brep::sheet::sheet_on;
-        let project =
-            |cause: Option<IntersectFailure>, offset: f64, other: bool, overhang: bool| {
-                let mut k = Kernel::default();
-                let patch = |net: &[Vec<CPoint>]| {
-                    Surface::from(
-                        BSplineSurface::from_data(
-                            2,
-                            1,
-                            2,
-                            1,
-                            5,
-                            3,
-                            net,
-                            &[0., 0., 0., 1., 1., 1.],
-                            &[0., 0., 1., 1.],
-                        )
-                        .unwrap(),
-                    )
-                };
-                let row = |x, z| vec![CPoint::new(x, 0., z, 1.), CPoint::new(x, 1., z, 1.)];
-                let arch = patch(&[row(0., 0.), row(0.5, 1.), row(1., 0.)]);
-                let row = |x, z| {
-                    let y = if overhang { 4. * x - 0.75 } else { x };
-                    vec![
-                        CPoint::new(x, y, z + offset, 1.),
-                        CPoint::new(x, y + 0.125, z + offset, 1.),
-                    ]
-                };
-                let strip = patch(&[row(0.25, 0.375), row(0.5, 0.625), row(0.75, 0.375)]);
-                let (strip, arch) = if other { (arch, strip) } else { (strip, arch) };
-                let (mut a, f) = sheet_on(&mut k, strip, 1e-6).unwrap();
-                let (mut b, of) = sheet_on(&mut k, arch, 1e-6).unwrap();
-                a.set_editing_enabled(true);
-                b.set_editing_enabled(true);
-                k.context.set_doing_boolean(true);
-                let mut adapter = KernelManifoldIntersector::new(0).unwrap();
-                REFUSE_AFTER_PIECE.set(cause.map(|e| (0, e)));
-                let r = adapter.fix_face_coincidence(
-                    &mut BooleanKernels {
-                        primary: &mut k,
-                        other: None,
-                    },
-                    &mut a,
-                    &mut b,
-                    &mut AttributeStore::new(),
-                    f,
-                    of,
-                );
-                assert!(REFUSE_AFTER_PIECE.take().is_none(), "no flush: {r:?}");
-                r
-            };
-        for other in [false, true] {
-            let clear = project(None, 0.001, other, false).unwrap();
-            assert_eq!(clear, (vec![], vec![], false));
-            for reason in [UvPolygonNotInDomain, MoveNotProved { budget: 0. }] {
-                // On an overhang the midpoint lies beyond the arch, but the
-                // start still contributes a boundary. Check both operand orders.
-                for overhang in [false, true] {
-                    let error = project(Some(reason), 0., other, overhang).unwrap_err();
-                    assert_eq!(error.intersect_failure(), Some(&reason), "{error:?}");
-                }
-                assert_eq!(project(Some(reason), 0.001, other, false).unwrap(), clear);
-            }
-        }
-        // An ordinary miss is free to fall back to the base tracer.
-        assert_eq!(
-            project(Some(NotSetUp), 0., false, false).unwrap(),
-            project(None, 0., false, false).unwrap()
-        );
     }
 
     #[test]

@@ -136,6 +136,12 @@ pub fn insert_knot_with(
             return Err(SegmentError::Input("knots must span a range a float holds"));
         }
     }
+    let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(n)) else {
+        return Err(SegmentError::Knot(u));
+    };
+    if !(lo <= u && u <= hi) {
+        return Err(SegmentError::Knot(u));
+    }
     let k = crate::find_span(knots, p, n, u).ok_or(SegmentError::Knot(u))?;
     let kn = |i: usize| knots.get(i).copied().unwrap_or(0.0);
     let pt = |i: usize| ctrl.get(i).copied().unwrap_or([0.0; 4]);
@@ -354,5 +360,57 @@ mod unsupported_knot_tests {
         let (mut knots, mut points) = (vec![0., 0., 1., 1., 2., 2.], vec![1, 2, 3, 4]);
         assert!(!drop_unsupported_knots(1, &mut knots, &mut points));
         assert_eq!((knots.len(), points.len()), (6, 4));
+    }
+
+    #[test]
+    fn insert_knot_rejects_domain_rounding_slack_outside_domain() {
+        let p = 2;
+        let ctrl3 = [
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 2.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0, 1.0],
+        ];
+        let ctrl5 = [
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0, 1.0],
+            [3.0, 1.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0, 1.0],
+        ];
+        let cases: &[(&[f64], &[[f64; 4]])] = &[
+            (&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &ctrl3),
+            (&[-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &ctrl5),
+        ];
+        for &(knots, ctrl) in cases {
+            let n = ctrl.len();
+            let (lo, hi) = (knots[p], knots[n]);
+            let slack = lo.abs().max(hi.abs()).max(1.0) * f64::EPSILON;
+            for u in [lo - slack, lo - 4.0 * slack, hi + slack, hi + 4.0 * slack] {
+                assert!(crate::find_span(knots, p, n, u).is_some());
+                assert_eq!(
+                    super::insert_knot(p, knots, ctrl, u),
+                    Err(super::SegmentError::Knot(u))
+                );
+                assert!(super::insert_guide_knot(p, knots, ctrl, u).is_err());
+                assert_eq!(
+                    super::insert_knot_with(p, knots, ctrl, u, super::guide_factors),
+                    Err(super::SegmentError::Knot(u))
+                );
+            }
+            for u in [lo, hi] {
+                let (nk, nq) = super::insert_knot(p, knots, ctrl, u).unwrap();
+                assert!(
+                    nk.windows(2).all(|w| w[0] <= w[1]),
+                    "non-monotonic knots: {nk:?}"
+                );
+                assert_eq!(nq.len(), n + 1);
+                let (gk, gq) = super::insert_guide_knot(p, knots, ctrl, u).unwrap();
+                assert!(
+                    gk.windows(2).all(|w| w[0] <= w[1]),
+                    "non-monotonic guide knots: {gk:?}"
+                );
+                assert_eq!(gq.len(), n + 1);
+            }
+        }
     }
 }

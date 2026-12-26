@@ -1,5 +1,6 @@
 //! SprutCAM's OSD: a recorded OpenGL drawing. Its triangles come in as mesh bodies, in
-//! millimetres, one body for each colour of each drawing when the parts fit the body limit.
+//! millimetres, one body for each colour of each drawing when the parts fit the body limit. An
+//! export writes each body as a drawing: its triangles with their normals and colours.
 //!
 //! After a preamble of 170 bytes the file is a row of records, each an opcode and its values:
 //!
@@ -17,23 +18,42 @@ use cad_geom::retained_triangle::triangle_unit_normal;
 use cad_values::Vec3;
 use solidcraft_doc::{Mat, apply_point, apply_vector, exact_placement, rotation_deviation};
 
-use super::{FormatReader, FormatSpec, ImportSpec, ImportTarget, Imported, ReadOptions, Role, SourceFile};
-use crate::{IoError, MeshObject, Result};
+use super::{
+    ExportScope, ExportSpec, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, ReadOptions, Role, SourceFile, WriteKind,
+    WriteRequest,
+};
+use crate::{IoError, Mesh, MeshFailures, MeshObject, MeshOptions, Placed, Result};
 
 pub static FORMAT: FormatSpec = FormatSpec {
     id: "osd",
     label: "SprutCAM OSD",
     extensions: &["osd"],
     role: Role::Artifact,
-    writes: &[],
+    writes: &[&KIND],
     import: Some(ImportSpec { target: ImportTarget::Mesh, options: &[], native_only: false, also_as: &[], also_takes: &[], reader: Some(&Reader) }),
-    export: None,
+    export: Some(ExportSpec { command: "file.export", format: None, options: &[], scope: ExportScope::Bodies, lossless: false }),
+};
+
+pub(super) static KIND: WriteKind = WriteKind {
+    names: &["osd"],
+    reply: "Osd",
+    label: "SprutCAM OSD",
+    extension: "osd",
+    takes: &["flat_faces", "visible_only"],
+    thumbnail: false,
+    writer: &Writer,
+    cadmpeg: None,
 };
 
 /// How a file starts, by the program that wrote it.
 const SIGNATURES: [&[u8]; 2] = [b"+SprutCAM: OpenGL stream file (version 2.00)", b"+ The CAM: OpenGL stream file (version 2.00)"];
 /// Where the first record is, the placement.
 const PREAMBLE: usize = 170;
+/// Where the preamble has its marks of version 2.00, and what they are.
+const VERSION: std::ops::Range<usize> = 101..106;
+const VERSION_MARKS: [u8; 5] = [2, 0, 0, 0, 6];
+/// Where the preamble has the corners of the box around the model, as six 64-bit floats.
+const EXTENT: std::ops::Range<usize> = 106..154;
 const MAX_TRIANGLES: usize = 5_000_000;
 /// More colours than this in one drawing are shades of a picture, not parts: it stays one body.
 const MAX_COLORS: usize = 256;
@@ -276,7 +296,7 @@ fn drawings(bytes: &[u8]) -> Result<Drawings> {
     if !Reader.detects(bytes) {
         return Err(invalid("it is no SprutCAM drawing of version 2.00"));
     }
-    if bytes.get(101..106) != Some(&[2, 0, 0, 0, 6]) || bytes.get(PREAMBLE) != Some(&7) {
+    if bytes.get(VERSION) != Some(&VERSION_MARKS) || bytes.get(PREAMBLE) != Some(&7) {
         return Err(invalid("it does not start as version 2.00 does"));
     }
     let mut r = Records { bytes, at: PREAMBLE + 1 };
@@ -370,6 +390,116 @@ fn drawings(bytes: &[u8]) -> Result<Drawings> {
         ranges.push(0..triangles.len());
     }
     Ok(Drawings { placement, triangles, ranges })
+}
+
+struct Writer;
+
+impl FormatWriter for Writer {
+    fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
+        let sel = what.selected()?;
+        let (items, mut notes) = crate::per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| painted(b, body, what.quality))?;
+        let mut stream = Stream::new();
+        for (b, triangles) in &items {
+            if triangles.is_empty() {
+                notes.push(format!("{}: every triangle collapsed at 32-bit float precision, so it was left out", b.name));
+            } else {
+                stream.drawing(triangles);
+            }
+        }
+        stream.finish().map(|bytes| (bytes, notes))
+    }
+}
+
+/// What a body without a colour is drawn in: the file has no way to say it has none.
+const NO_COLOR: [f32; 3] = [0.7; 3];
+
+/// A triangle to write: its colour, and the normal and place of each corner.
+type Painted = ([f32; 3], [([f32; 3], [f32; 3]); 3]);
+
+/// The triangles of `b`, joined where its faces meet, in the colours of its faces and without
+/// those that collapse in the file's 32-bit floats.
+fn painted(b: &solidcraft_doc::ModelBody, body: &Placed, quality: MeshOptions) -> Result<(Vec<Painted>, Vec<String>)> {
+    let (mesh, mut notes) = crate::body_mesh(b, body, quality)?;
+    let (positions, welded, origin) = crate::weld_for_3mf(b, &mesh, false, &mut notes)?;
+    let own = b.body.color().unwrap_or(NO_COLOR);
+    let faces: HashMap<usize, [f32; 3]> = b.body.paint().into_iter().flat_map(|p| &p.faces).map(|f| (f.face, f.color)).collect();
+    let near = crate::weld_eps(&b.body);
+    let Mesh { triangles: source, tri_face, .. } = &mesh;
+    let painted = welded.iter().zip(&origin).filter_map(|(t, from)| {
+        let from = *from as usize;
+        let [a, b, c] = t.map(|i| positions.get(i as usize).copied());
+        let at = [a?, b?, c?];
+        // Adding 0 makes -0 and 0 one number.
+        let [a, b, c] = at.map(|p| p.to_f32().map(|x| x + 0.0));
+        if a == b || b == c || c == a {
+            return None;
+        }
+        let smooth = source.get(from).and_then(|s| crate::corner_normals(&mesh, *s, at, near));
+        let [na, nb, nc] = smooth.or_else(|| triangle_unit_normal(at).map(|n| [n; 3]))?.map(|n| n.to_f32().map(|x| x + 0.0));
+        let color = tri_face.get(from).and_then(|f| faces.get(&(*f as usize))).copied().unwrap_or(own);
+        Some((color, [(na, a), (nb, b), (nc, c)]))
+    });
+    Ok((painted.collect(), notes))
+}
+
+/// An OSD file being written.
+struct Stream {
+    bytes: Vec<u8>,
+    low: [f32; 3],
+    high: [f32; 3],
+}
+
+impl Stream {
+    /// The preamble, and the placement of a model that is where the design has it.
+    fn new() -> Self {
+        let mut bytes = SIGNATURES[0].to_vec();
+        bytes.resize(VERSION.start, 0);
+        bytes.extend(VERSION_MARKS);
+        bytes.resize(PREAMBLE, 0);
+        bytes.push(7);
+        bytes.extend(solidcraft_doc::IDENTITY.iter().flatten().flat_map(|x| x.to_le_bytes()));
+        Self { bytes, low: [f32::INFINITY; 3], high: [f32::NEG_INFINITY; 3] }
+    }
+
+    fn triple(&mut self, op: u8, v: [f32; 3]) {
+        self.bytes.push(op);
+        self.bytes.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+    }
+
+    /// One drawing: its fill, a primitive for each run of one colour, and an outline without lines.
+    fn drawing(&mut self, triangles: &[Painted]) {
+        self.bytes.extend([5, 1]);
+        for run in triangles.chunk_by(|a, b| a.0 == b.0) {
+            let Some((color, _)) = run.first() else { continue };
+            self.triple(4, *color);
+            self.bytes.push(0);
+            self.bytes.extend(Primitive::TRIANGLES.to_le_bytes());
+            let mut last = None;
+            for (normal, at) in run.iter().flat_map(|(_, corners)| corners) {
+                if last != Some(normal) {
+                    self.triple(2, *normal);
+                    last = Some(normal);
+                }
+                self.triple(3, *at);
+                for ((low, high), x) in self.low.iter_mut().zip(&mut self.high).zip(at) {
+                    (*low, *high) = (low.min(*x), high.max(*x));
+                }
+            }
+            self.bytes.push(1);
+        }
+        self.bytes.extend([5, 0]);
+    }
+
+    /// The file, with the box around what was drawn.
+    fn finish(mut self) -> Result<Vec<u8>> {
+        let extent = [self.low, self.high];
+        if !extent.iter().flatten().all(|x| x.is_finite()) {
+            return Err(IoError::Invalid("the OSD export has no triangles at 32-bit float precision".into()));
+        }
+        let extent: Vec<u8> = extent.iter().flatten().flat_map(|x| f64::from(*x).to_le_bytes()).collect();
+        self.bytes.splice(EXTENT, extent);
+        Ok(self.bytes)
+    }
 }
 
 #[cfg(test)]

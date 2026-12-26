@@ -289,7 +289,7 @@ fn strength(s: &Session, o: &Value, name: &str, curve: &NetworkCurve) -> Result<
         return Err(bad(cmd, format!("{name}: `strength` applies to a curve on a body's edges with g1 or g2")));
     }
     let e = expr(o, "strength").ok_or_else(|| bad(cmd, format!("{name}.strength {}", expr_problem(o.get("strength")))))?;
-    let v = s.doc.eval(&e, Kind::Unitless).map_err(|err| bad(cmd, format!("{name}.strength: {err}")))?;
+    let v = crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless).map_err(|err| bad(cmd, format!("{name}.strength: {err}")))?;
     if !(MIN_TANGENT_STRENGTH..=MAX_TANGENT_STRENGTH).contains(&v) {
         return Err(bad(cmd, format!("{name}.strength must be from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH}, not {v}")));
     }

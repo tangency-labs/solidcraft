@@ -14,20 +14,59 @@
 //!
 //! The surface is `S(s, t) = Σ wₖ Pₖ Bₖ(s, t) / Σ wₖ Bₖ(s, t)` with `Bₖ(s, t) = N[sₖ](s) ·
 //! N[tₖ](t)`, the univariate B-splines of the vertex's local knot vectors (2003, eq. 2–3).
-//! Near the boundary the outermost `(p−1)/2` index lines each way form a frame that must be
-//! complete lines; the domain is the rectangle inside it.
+//!
+//! # Frames, side by side
+//!
+//! Each side of the index rectangle has its own count of frame lines ([`TSpline::frames`], in
+//! the order S0, S1, T0, T1): the outermost lines beyond the domain, which must be complete
+//! lines. A *sheet side* has `(p−1)/2` of them, `p` the degree across it, so its rays repeat the
+//! outermost line and the blending functions there end clamped (2003 §3). A side with none is a
+//! side the domain reaches: the side to be *joined* to another chart, whose lines the rays read
+//! on into. On a T-spline of one chart made by
+//! [`TSpline::with_frames`] such a side has no neighbour, so there its rays repeat that side's own
+//! line: above degree 1 the functions at such a side then do not sum to one, and the surface's
+//! denominator vanishes on the side itself. In an atlas the join gives the rays their knots (each
+//! chart read on its extended chart, below). [`TSpline::new`] and the editor's cages have every
+//! side a sheet side; [`TSpline::with_frames`] takes the counts. The domain is the rectangle inside
+//! the frames: from line `f[S0]` to line `ns − 1 − f[S1]` along s, and the same along t. With
+//! `(p−1)/2` on every side every function computes the same numbers in the same order as before
+//! the counts were per side, so designs saved before keep their T-splines bit for
+//! bit.
+//!
+//! # Atlases
+//!
+//! A cage of several charts glued side to side, or of one chart joined to itself, is an atlas
+//! ([`TSpline::from_charts`]; the notes are in the `atlas` module): each chart is a T-mesh with its
+//! frames, a joined side having none, and each chart's surface is read on its extended chart, where
+//! the rays run on through the joins by knot intervals. A plain T-spline is the one-chart case and
+//! keeps no atlas, so everything here computes what it did before atlases. An interior chart corner
+//! where 3, or 5 or more, charts meet is a star point: its squares are Fan and Peters' faces (the
+//! `star` module), fitted into the atlas by the `star_atlas` module (rule (Z), the faces, the rings
+//! that edits keep whole, the n-gon start [`TSpline::polygon_cage`]).
 //!
 //! Moved from SolidCraft's `crates/geom` (#32743). The basis, the knot insertion into one
 //! blending function and its Bernstein form were this crate's already ([`crate::basis`],
 //! [`crate::parameter_line`]); the T-mesh, the surface, its refinement and its Bézier
 //! extraction are unchanged.
 
+mod atlas;
+pub mod atlas_layout;
+pub mod attach;
 mod cage;
+pub mod correspondence;
 mod extract;
+mod flat_sign;
 mod mesh;
 mod refine;
+pub mod sheet;
+pub mod star;
+mod star_atlas;
+pub mod start;
+pub mod unfold;
+mod weight;
 
-pub use cage::CageSquare;
+pub use atlas::{AddedLine, ChartDef, Join, MAX_CHARTS, MAX_POINTS, MAX_VALENCE};
+pub use cage::{CageSquare, RowCut};
 pub use extract::{BezierPatch, Tensor};
 pub use mesh::Extension;
 pub use mesh::IndexRect;
@@ -36,12 +75,14 @@ pub use mesh::TMesh;
 pub use mesh::MAX_GRID_POINTS;
 pub use mesh::MAX_INDEX_LINES;
 pub use refine::Cut;
+pub use star_atlas::{SheetSide, SplitReport, StarPoint};
+pub use weight::{Reweighted, WeightChange, WeightRange, MAX_WEIGHT, MIN_WEIGHT};
 
 /// Why a T-spline could not be built or used: the categories of the parameter-line maths it
 /// shares its knot insertion with.
 pub use crate::parameter_line::Error as SplineError;
 
-use crate::basis::{local_basis, Side};
+use crate::basis::{local_basis, Side as Limit};
 use crate::MAX_SPLINE_DEGREE;
 use cad_geom::bezier::HPoint;
 use cad_geom::prelude::*;
@@ -69,6 +110,77 @@ impl Dir {
             Dir::T => t,
         }
     }
+}
+
+/// A side of a T-spline's parameter rectangle `[s₀, s₁] × [t₀, t₁]`, and of its index rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    /// `s = s₀`.
+    S0,
+    /// `s = s₁`.
+    S1,
+    /// `t = t₀`.
+    T0,
+    /// `t = t₁`.
+    T1,
+}
+
+impl Side {
+    /// The four sides, in the order of [`TSpline::frames`].
+    pub const ALL: [Side; 4] = [Side::S0, Side::S1, Side::T0, Side::T1];
+
+    /// The side's place in [`Side::ALL`] and in a frame count list.
+    pub fn index(self) -> usize {
+        match self {
+            Side::S0 => 0,
+            Side::S1 => 1,
+            Side::T0 => 2,
+            Side::T1 => 3,
+        }
+    }
+
+    /// The parameter that changes across the side: s for [`Side::S0`] and [`Side::S1`].
+    pub fn across(self) -> Dir {
+        match self {
+            Side::S0 | Side::S1 => Dir::S,
+            Side::T0 | Side::T1 => Dir::T,
+        }
+    }
+
+    /// The parameter that runs along the side: t for [`Side::S0`] and [`Side::S1`].
+    pub fn along(self) -> Dir {
+        match self {
+            Side::S0 | Side::S1 => Dir::T,
+            Side::T0 | Side::T1 => Dir::S,
+        }
+    }
+
+    /// At the high end of its parameter: `s₁` or `t₁`.
+    pub fn is_high(self) -> bool {
+        matches!(self, Side::S1 | Side::T1)
+    }
+
+    /// The side across the rectangle.
+    pub fn opposite(self) -> Side {
+        match self {
+            Side::S0 => Side::S1,
+            Side::S1 => Side::S0,
+            Side::T0 => Side::T1,
+            Side::T1 => Side::T0,
+        }
+    }
+}
+
+/// The frame lines of a sheet side, per side: `(p−1)/2` for the degree `p`
+/// across it. A cage whose every side is a sheet side has these.
+pub fn sheet_frames(degree: [usize; 2]) -> [usize; 4] {
+    let [hs, ht] = degree.map(|p| p.saturating_sub(1) / 2);
+    [hs, hs, ht, ht]
+}
+
+/// The frame count of `side` in `frames`.
+fn frame_of(frames: [usize; 4], side: Side) -> usize {
+    frames.get(side.index()).copied().unwrap_or(0)
 }
 
 /// Homogeneous control points from finite points and positive weights, one each.
@@ -111,23 +223,98 @@ impl Blend {
     }
 }
 
-/// The number of frame lines outside the domain on each side, `(p−1)/2` per direction.
-fn frame(degree: [usize; 2]) -> [usize; 2] {
-    degree.map(|p| p.saturating_sub(1) / 2)
-}
-
 /// A T-spline surface of odd bi-degree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TSpline {
+    /// Its T-mesh; an atlas's chart 0.
     mesh: TMesh,
     degree: [usize; 2],
+    /// One control point per vertex; an atlas's sheet-wide points.
     ctrl: Vec<HPoint>,
+    /// One blending function per control point; an atlas's as each point's first chart reads it.
     blends: Vec<Blend>,
+    /// The charts and joins of an atlas with what is derived from them (the `atlas` module);
+    /// `None` for a plain T-spline.
+    atlas: Option<Box<atlas::Atlas>>,
+}
+
+/// The degree's own checks: odd, from 1 to [`MAX_SPLINE_DEGREE`].
+fn check_degree(degree: [usize; 2]) -> SplineResult<()> {
+    for p in degree {
+        if p == 0 || p > MAX_SPLINE_DEGREE {
+            return Err(SplineError::Unsupported(format!(
+                "degree {p} (1 to {MAX_SPLINE_DEGREE})"
+            )));
+        }
+        if p % 2 == 0 {
+            return Err(SplineError::Unsupported(format!(
+                "even degree {p} (T-splines here have odd degrees)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A chart's own checks, its frame counts then set on its grid (module notes): each count a sheet
+/// side's or 0, the lines of each side's frame and the side's own line complete, and the domain
+/// inside the frames not empty.
+fn check_chart(mesh: &mut TMesh, degree: [usize; 2], frames: [usize; 4]) -> SplineResult<()> {
+    let sheet = sheet_frames(degree);
+    if let Some(side) = Side::ALL.into_iter().find(|&x| {
+        let f = frame_of(frames, x);
+        f != 0 && f != frame_of(sheet, x)
+    }) {
+        return invalid(format!(
+            "side {side:?} has {} frame lines: a sheet side has (p−1)/2 and a joined side none",
+            frame_of(frames, side)
+        ));
+    }
+    mesh.grid.frames = frames;
+    let g = &mesh.grid;
+    let (ns, nt) = (g.ns(), g.nt());
+    let [s0, s1, t0, t1] = frames;
+    if ns < s0 + s1 + 2 || nt < t0 + t1 + 2 {
+        return invalid("too few index lines for the degree");
+    }
+    let full_col = |i: usize| (0..nt - 1).all(|j| g.v(i, j));
+    let full_row = |j: usize| (0..ns - 1).all(|i| g.h(i, j));
+    if (0..=s0).any(|k| !full_col(k))
+        || (0..=s1).any(|k| !full_col(ns - 1 - k))
+        || (0..=t0).any(|k| !full_row(k))
+        || (0..=t1).any(|k| !full_row(nt - 1 - k))
+    {
+        return invalid("the outermost (p−1)/2 index lines must be complete");
+    }
+    if !(g.s.get(s0) < g.s.get(ns - 1 - s1)) || !(g.t.get(t0) < g.t.get(nt - 1 - t1)) {
+        return invalid("the T-spline's domain is empty");
+    }
+    Ok(())
+}
+
+/// The domain of a grid with its frames set: from line `f[S0]` to line `ns − 1 − f[S1]` along s and
+/// likewise along t.
+fn grid_domain(g: &mesh::Grid) -> [[f64; 2]; 2] {
+    let [s0, s1, t0, t1] = g.frames;
+    let at = |k: &[f64], i: usize| k.get(i).copied().unwrap_or(0.0);
+    [
+        [at(&g.s, s0), at(&g.s, g.ns() - 1 - s1)],
+        [at(&g.t, t0), at(&g.t, g.nt() - 1 - t1)],
+    ]
+}
+
+/// Which side of the knots to evaluate on, after checking `(s, t)` lies in `domain`.
+fn sides_in(domain: [[f64; 2]; 2], s: f64, t: f64) -> SplineResult<[Limit; 2]> {
+    let [ds, dt] = domain;
+    if !(s >= ds[0] && s <= ds[1] && t >= dt[0] && t <= dt[1]) {
+        return invalid(format!("({s}, {t}) is outside the T-spline's domain"));
+    }
+    let side = |x: f64, hi: f64| if x >= hi { Limit::Left } else { Limit::Right };
+    Ok([side(s, ds[1]), side(t, dt[1])])
 }
 
 impl TSpline {
     /// A T-spline from a mesh, a bi-degree and one point and positive weight per vertex (in
-    /// [`TMesh::vertices`] order).
+    /// [`TMesh::vertices`] order), every side a sheet side ([`sheet_frames`]).
     pub fn new(
         mesh: TMesh,
         degree: [usize; 2],
@@ -137,40 +324,28 @@ impl TSpline {
         TSpline::from_homogeneous(mesh, degree, weighted_points(points, weights)?)
     }
 
-    /// A T-spline from homogeneous control points (`(x·w, y·w, z·w, w)`, `w > 0`).
+    /// A T-spline from homogeneous control points (`(x·w, y·w, z·w, w)`, `w > 0`), every side a
+    /// sheet side ([`sheet_frames`]).
     pub fn from_homogeneous(
         mesh: TMesh,
         degree: [usize; 2],
         ctrl: Vec<HPoint>,
     ) -> SplineResult<TSpline> {
-        for p in degree {
-            if p == 0 || p > MAX_SPLINE_DEGREE {
-                return Err(SplineError::Unsupported(format!(
-                    "degree {p} (1 to {MAX_SPLINE_DEGREE})"
-                )));
-            }
-            if p % 2 == 0 {
-                return Err(SplineError::Unsupported(format!(
-                    "even degree {p} (T-splines here have odd degrees)"
-                )));
-            }
-        }
-        let g = &mesh.grid;
-        let (ns, nt) = (g.ns(), g.nt());
-        let [cs, ct] = frame(degree);
-        if ns < 2 * cs + 2 || nt < 2 * ct + 2 {
-            return invalid("too few index lines for the degree");
-        }
-        let full_col = |i: usize| (0..nt - 1).all(|j| g.v(i, j));
-        let full_row = |j: usize| (0..ns - 1).all(|i| g.h(i, j));
-        if (0..=cs).any(|k| !full_col(k) || !full_col(ns - 1 - k))
-            || (0..=ct).any(|k| !full_row(k) || !full_row(nt - 1 - k))
-        {
-            return invalid("the outermost (p−1)/2 index lines must be complete");
-        }
-        if !(g.s.get(cs) < g.s.get(ns - 1 - cs)) || !(g.t.get(ct) < g.t.get(nt - 1 - ct)) {
-            return invalid("the T-spline's domain is empty");
-        }
+        TSpline::with_frames(mesh, degree, sheet_frames(degree), ctrl)
+    }
+
+    /// A T-spline from homogeneous control points with its own frame count on each side
+    /// (S0, S1, T0, T1; see the module notes): `(p−1)/2` on a sheet side, `p` the degree across
+    /// it, or 0 on a side the domain reaches. The lines of each side's frame and the side's own
+    /// line must be complete, and the domain inside the frames must not be empty.
+    pub fn with_frames(
+        mut mesh: TMesh,
+        degree: [usize; 2],
+        frames: [usize; 4],
+        ctrl: Vec<HPoint>,
+    ) -> SplineResult<TSpline> {
+        check_degree(degree)?;
+        check_chart(&mut mesh, degree, frames)?;
         if ctrl.len() != mesh.vertices().len() {
             return invalid(format!(
                 "{} control points for {} vertices",
@@ -184,6 +359,7 @@ impl TSpline {
         {
             return invalid("control points must be finite with positive weights");
         }
+        let g = &mesh.grid;
         let mut blends = Vec::with_capacity(ctrl.len());
         for &(i, j) in mesh.vertices() {
             let s = g.local_knots(i, j, Dir::S, degree[0]);
@@ -210,9 +386,11 @@ impl TSpline {
             degree,
             ctrl,
             blends,
+            atlas: None,
         })
     }
 
+    /// Its T-mesh: an atlas's chart 0 ([`TSpline::chart_mesh`]).
     pub fn mesh(&self) -> &TMesh {
         &self.mesh
     }
@@ -241,34 +419,36 @@ impl TSpline {
             .map(|b| (b.sv.as_slice(), b.tv.as_slice()))
     }
 
-    /// The parameter domain `[[s₀, s₁], [t₀, t₁]]`.
-    pub fn domain(&self) -> [[f64; 2]; 2] {
-        let g = &self.mesh.grid;
-        let [cs, ct] = frame(self.degree);
-        let at = |k: &[f64], i: usize| k.get(i).copied().unwrap_or(0.0);
-        [
-            [at(&g.s, cs), at(&g.s, g.ns() - 1 - cs)],
-            [at(&g.t, ct), at(&g.t, g.nt() - 1 - ct)],
-        ]
+    /// The frame lines beyond the domain on each side, S0, S1, T0, T1 (module notes): `(p−1)/2`
+    /// on a sheet side, 0 on a side the domain reaches. An atlas's chart 0's
+    /// ([`TSpline::chart_frames`]).
+    pub fn frames(&self) -> [usize; 4] {
+        self.mesh.grid.frames
     }
 
-    /// Analysis-suitable (no s-extension meets a t-extension; Scott et al. 2012, §2).
+    /// The parameter domain `[[s₀, s₁], [t₀, t₁]]`: the rectangle inside the frames, from line
+    /// `f[S0]` to line `ns − 1 − f[S1]` along s and likewise along t. An atlas's chart 0's
+    /// ([`TSpline::chart_domain`]).
+    pub fn domain(&self) -> [[f64; 2]; 2] {
+        grid_domain(&self.mesh.grid)
+    }
+
+    /// Analysis-suitable (no s-extension meets a t-extension; Scott et al. 2012, §2). An atlas is
+    /// read on its charts' extended charts (the `atlas` module notes).
     pub fn is_analysis_suitable(&self) -> bool {
-        self.mesh.is_analysis_suitable(self.degree)
+        match self.atlas.as_deref() {
+            Some(a) => a.suitable(),
+            None => self.mesh.is_analysis_suitable(self.degree),
+        }
     }
 
     /// Which side of the knots to evaluate on, after checking `(s, t)` lies in the domain.
-    fn sides(&self, s: f64, t: f64) -> SplineResult<[Side; 2]> {
-        let [ds, dt] = self.domain();
-        if !(s >= ds[0] && s <= ds[1] && t >= dt[0] && t <= dt[1]) {
-            return invalid(format!("({s}, {t}) is outside the T-spline's domain"));
-        }
-        let side = |x: f64, hi: f64| if x >= hi { Side::Left } else { Side::Right };
-        Ok([side(s, ds[1]), side(t, dt[1])])
+    fn sides(&self, s: f64, t: f64) -> SplineResult<[Limit; 2]> {
+        sides_in(self.domain(), s, t)
     }
 
     /// Blending function `k` at `(s, t)`, with its first derivatives `[B, ∂B/∂s, ∂B/∂t]`.
-    fn blend_at(b: &Blend, s: f64, t: f64, sides: [Side; 2], n: usize) -> [f64; 3] {
+    fn blend_at(b: &Blend, s: f64, t: f64, sides: [Limit; 2], n: usize) -> [f64; 3] {
         let [[s0, s1], [t0, t1]] = b.support();
         if s < s0 || s > s1 || t < t0 || t > t1 {
             return [0.0; 3];
@@ -286,8 +466,12 @@ impl TSpline {
         [n0 * m0, n1 * m0, n0 * m1]
     }
 
-    /// The value of vertex `k`'s blending function `Bₖ(s, t)` (no weight).
+    /// The value of vertex `k`'s blending function `Bₖ(s, t)` (no weight). An atlas's point `k`'s
+    /// on chart 0.
     pub fn blending(&self, k: usize, s: f64, t: f64) -> SplineResult<f64> {
+        if let Some(a) = self.atlas.as_deref() {
+            return a.blending(0, k, self.ctrl.len(), s, t);
+        }
         let sides = self.sides(s, t)?;
         let b = self
             .blends
@@ -296,9 +480,17 @@ impl TSpline {
         Ok(Self::blend_at(b, s, t, sides, 0)[0])
     }
 
-    /// Homogeneous sums `[A, ∂A/∂s, ∂A/∂t]` at `(s, t)`.
+    /// Homogeneous sums `[A, ∂A/∂s, ∂A/∂t]` at `(s, t)`; an atlas's on chart 0.
     fn sums(&self, s: f64, t: f64, n: usize) -> SplineResult<[HPoint; 3]> {
+        if self.atlas.is_some() {
+            return self.sums_in(0, s, t, n);
+        }
         let sides = self.sides(s, t)?;
+        Ok(self.sums_with(s, t, sides, n))
+    }
+
+    /// The homogeneous sums at `(s, t)` read on the given sides of the knots.
+    fn sums_with(&self, s: f64, t: f64, sides: [Limit; 2], n: usize) -> [HPoint; 3] {
         let mut acc = [HPoint::ZERO; 3];
         for (b, c) in self.blends.iter().zip(&self.ctrl) {
             let v = Self::blend_at(b, s, t, sides, n);
@@ -308,10 +500,10 @@ impl TSpline {
                 }
             }
         }
-        Ok(acc)
+        acc
     }
 
-    /// The point at `(s, t)`.
+    /// The point at `(s, t)`; an atlas's on chart 0 ([`TSpline::eval_in`]).
     pub fn eval(&self, s: f64, t: f64) -> SplineResult<Vec3> {
         let [a, _, _] = self.sums(s, t, 0)?;
         a.project().ok_or_else(|| {

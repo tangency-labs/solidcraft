@@ -7,7 +7,8 @@
 //! move ends a sheet on the plane of a face that closes its wall at a slant (a bevelled top, a
 //! cut end): a side's target is a line, whatever the angle the walls meet at. Which sides lie
 //! along a wall's edge seen on the halfway plane is [`sides_along`]; which already lie on a
-//! line is [`sides_on_line`]; what a move did, or why it was not made, is [`EdgeMove`].
+//! line is [`sides_on_line`]; what a move did, or why it was not made, is [`EdgeMove`]. Two sides
+//! moved onto one line leave a slit in the outline: [`without_slits`] is the outline without it.
 //!
 //! Where a flat wall meets a round one the joint is curved: the halfway plane meets the halfway
 //! cylinder in a circle (the plane square to the axis: a tube standing on a plate, a ring round a
@@ -38,6 +39,7 @@ use crate::nurbs::math::gamma;
 use crate::prism::profile::{Area, Loop2, Region2, Seg2};
 use crate::surface::face_pair::OutwardPlane;
 use crate::surface::mid_sheet::{in_frame, Frame};
+use std::collections::VecDeque;
 use std::f64::consts::TAU;
 
 const MEET: &str = "surface::mid_joint::planes_meeting";
@@ -45,6 +47,9 @@ const MEET: &str = "surface::mid_joint::planes_meeting";
 pub const MOVE: &str = "surface::mid_joint::move_edge_onto_line";
 /// [`sides_along`]'s (and [`sides_on_line`]'s) name in its refusals.
 pub const SIDES: &str = "surface::mid_joint::sides_along";
+
+/// [`without_slits`]'s name in its refusals.
+pub const SLITS: &str = "surface::mid_joint::without_slits";
 
 /// The most corners a polygon may have.
 pub const MAX_CORNERS: usize = 100_000;
@@ -429,6 +434,114 @@ pub fn move_edge_onto_line(
         return Ok(EdgeMove::Crosses { side });
     }
     Ok(EdgeMove::Moved(moved))
+}
+
+/// `polygon` without its slits, or `None` when it has none. Moving both sides of a notch onto one
+/// line (a rib that starts at a plate's edge and stops short: both its foot's edges move onto its
+/// halfway plane) leaves the outline running in along the line and straight back out: a slit of no
+/// width, where a planar face would have two edges on top of one another. A corner where the
+/// outline turns straight back on itself (the sides either side of it opposite within the angular
+/// tolerance, the end of the shorter within the zone tolerance of the longer) is the tip of one,
+/// and is left out, until none is left: a slit that bends or branches goes tip by tip. The corner a
+/// slit opened at goes with it where the side runs straight on through it (within the same
+/// tolerances), so that side is one edge again; any other corner stays, on a straight side too. The
+/// area is the same without them. An outline that is nothing but slits is no sheet: `None`, as it
+/// is. A slit leading in to a closed ring has no tip, and stays.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners, or a
+/// corner that is not finite.
+pub fn without_slits(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Vec<Point3>>> {
+    corner_count(SLITS, polygon.len())?;
+    if !polygon.iter().all(|p| finite(*p)) {
+        return Err(SolidError::InvalidInput {
+            operation: SLITS,
+            reason: "corners must be finite",
+        });
+    }
+    let zone = kernel.tolerances.zone_tol_3d;
+    let sine = det::sin(kernel.tolerances.ang_tol_rad());
+    let same = |a: Point3, b: Point3| (b - a).length() <= zone;
+    // Whether `a`, `b` and `c` lie on one line, and there whether `a` and `c` are to the same side
+    // of `b` (the outline turns straight back at it) or either side of it (it runs straight on).
+    let in_line = |a: Point3, b: Point3, c: Point3| {
+        let (Some((la, ua)), Some((lc, uc))) =
+            ((a - b).length_and_unit(), (c - b).length_and_unit())
+        else {
+            return None;
+        };
+        let across = ua.cross(uc).length();
+        (across <= sine && across * la.min(lc) <= zone).then(|| ua.dot(uc) > 0.0)
+    };
+    let tip = |a: Point3, b: Point3, c: Point3| in_line(a, b, c) == Some(true);
+    let mut found = false;
+    // The corners kept, each with whether a tip beside it was left out: where a slit opened.
+    let mut kept: VecDeque<(Point3, bool)> = VecDeque::new();
+    // Each corner is added once and left out at most once.
+    for corner in polygon {
+        let mut opened = false;
+        while let Some((b, _)) = kept.back().copied() {
+            if same(b, *corner) {
+                // The one kept is the one before it, and `corner` is dropped below.
+                break;
+            }
+            let before_it = kept.len().checked_sub(2).and_then(|i| kept.get(i)).copied();
+            if !before_it.is_some_and(|(a, _)| tip(a, b, *corner)) {
+                break;
+            }
+            kept.pop_back();
+            if let Some(b) = kept.back_mut() {
+                b.1 = true;
+            }
+            (found, opened) = (true, true);
+        }
+        if !kept.back().is_some_and(|(b, _)| same(*b, *corner)) {
+            kept.push_back((*corner, opened));
+        }
+    }
+    // Where the outline closes: its last corner, then its first.
+    while let (Some((first, _)), Some((last, opened))) =
+        (kept.front().copied(), kept.back().copied())
+    {
+        if kept.len() < 3 {
+            break;
+        }
+        let second = kept.get(1).copied();
+        let before_last = kept.get(kept.len() - 2).copied();
+        if same(last, first) {
+            // One corner: a slit opened at it if one did at either.
+            kept.pop_back();
+            if let Some(corner) = kept.front_mut() {
+                corner.1 |= opened;
+            }
+            continue;
+        }
+        if before_last.is_some_and(|(a, _)| tip(a, last, first)) {
+            kept.pop_back();
+        } else if second.is_some_and(|(c, _)| tip(last, first, c)) {
+            kept.pop_front();
+        } else {
+            break;
+        }
+        found = true;
+        if let Some(corner) = kept.front_mut() {
+            corner.1 = true;
+        }
+        if let Some(corner) = kept.back_mut() {
+            corner.1 = true;
+        }
+    }
+    // A corner left out here lies between its neighbours: the ones after it are held against it as
+    // well as against the one before it.
+    let n = kept.len();
+    let whole: Vec<Point3> = (0..n)
+        .filter_map(|i| {
+            let (corner, opened) = *kept.get(i)?;
+            let (a, c) = (kept.get(before(i, n))?.0, kept.get(next(i, n))?.0);
+            (!opened || in_line(a, corner, c) != Some(false)).then_some(corner)
+        })
+        .collect();
+    Ok((found && whole.len() >= 3).then_some(whole))
 }
 
 /// The first side of `polygon` (a planar outline, its plane spanned by the unit vectors `u` and
@@ -1379,7 +1492,7 @@ fn same_walls(a: &[WallOn], b: &[WallOn], zone: f64, sine: f64) -> bool {
         // are matched to, for a wall of `b` not matched yet; `came` is the wall of `a` each wall
         // of `b` was reached from.
         let mut came: Vec<Option<usize>> = vec![None; b.len()];
-        let mut queue = std::collections::VecDeque::from([start]);
+        let mut queue = VecDeque::from([start]);
         let mut free = None;
         'search: while let Some(i) = queue.pop_front() {
             for (j, from) in came.iter_mut().enumerate() {
@@ -1734,6 +1847,115 @@ mod tests {
             sum += corners[i].cross(corners[(i + 1) % corners.len()]);
         }
         sum.length() * 0.5
+    }
+
+    #[test]
+    fn a_slit_in_an_outline_is_left_out_tip_by_tip() {
+        let k = kernel();
+        let p = |x: f64, y: f64| v(x, y, 2.0);
+        let at = |c: &[(f64, f64)]| c.iter().map(|(x, y)| p(*x, *y)).collect::<Vec<_>>();
+        let plate = at(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)]);
+        assert_eq!(without_slits(&k, &plate).unwrap(), None);
+        // A rib 40 long from the edge y = 0, its end closed up on its line: the 100 x 60 plate as
+        // it is without the rib.
+        let one = at(&[
+            (0.0, 0.0),
+            (50.0, 0.0),
+            (50.0, 40.0),
+            (50.0, 40.0),
+            (50.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 60.0),
+            (0.0, 60.0),
+        ]);
+        // Bent at y = 40, and branched there: one arm to x = 80, one to x = 20.
+        let bent = at(&[
+            (0.0, 0.0),
+            (50.0, 0.0),
+            (50.0, 40.0),
+            (80.0, 40.0),
+            (50.0, 40.0),
+            (50.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 60.0),
+            (0.0, 60.0),
+        ]);
+        let branched = at(&[
+            (0.0, 0.0),
+            (50.0, 0.0),
+            (50.0, 40.0),
+            (20.0, 40.0),
+            (50.0, 40.0),
+            (80.0, 40.0),
+            (50.0, 40.0),
+            (50.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 60.0),
+            (0.0, 60.0),
+        ]);
+        for slit in [one, bent, branched] {
+            assert!((area(&slit) - 6000.0).abs() < 1e-9);
+            // Whichever corner the outline starts at, the way round it runs too.
+            for start in 0..slit.len() {
+                let mut turned = slit.clone();
+                turned.rotate_left(start);
+                for back in [false, true] {
+                    if back {
+                        turned.reverse();
+                    }
+                    let whole = without_slits(&k, &turned).unwrap().unwrap();
+                    assert_eq!(whole.len(), 4, "from {start}: {whole:?}");
+                    assert!(plate.iter().all(|c| whole.contains(c)), "{whole:?}");
+                    assert!(
+                        (area(&whole) - 6000.0).abs() < 1e-9,
+                        "from {start}: {whole:?}"
+                    );
+                }
+            }
+        }
+        // Two slits from one side, one from a corner of it, and a corner at x = 80 where no slit
+        // opens: the side keeps that one alone, and the outline the corner at its end.
+        let more = at(&[
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 30.0),
+            (20.0, 0.0),
+            (50.0, 0.0),
+            (50.0, 40.0),
+            (50.0, 0.0),
+            (80.0, 0.0),
+            (100.0, 0.0),
+            (70.0, 30.0),
+            (100.0, 0.0),
+            (100.0, 60.0),
+            (0.0, 60.0),
+        ]);
+        for start in 0..more.len() {
+            let mut turned = more.clone();
+            turned.rotate_left(start);
+            let whole = without_slits(&k, &turned).unwrap().unwrap();
+            assert_eq!(whole.len(), 5, "from {start}: {whole:?}");
+            assert!(whole.contains(&p(80.0, 0.0)), "from {start}: {whole:?}");
+            assert!(plate.iter().all(|c| whole.contains(c)), "{whole:?}");
+        }
+        // A notch a thousandth wide is a notch, and a spike as thin is a spike: both stay.
+        let notch = at(&[
+            (0.0, 0.0),
+            (50.0, 0.0),
+            (50.0, 40.0),
+            (50.001, 40.0),
+            (50.001, 0.0),
+            (100.0, 0.0),
+            (100.0, 60.0),
+        ]);
+        assert_eq!(without_slits(&k, &notch).unwrap(), None);
+        let spike = at(&[(0.0, 0.0), (100.0, 0.0), (0.0, 0.001)]);
+        assert_eq!(without_slits(&k, &spike).unwrap(), None);
+        // Nothing but a slit is no sheet; too few corners, or one that is no number, is refused.
+        let flat = at(&[(0.0, 0.0), (50.0, 0.0), (20.0, 0.0)]);
+        assert_eq!(without_slits(&k, &flat).unwrap(), None);
+        assert!(without_slits(&k, &plate[..2]).is_err());
+        assert!(without_slits(&k, &[p(0.0, 0.0), p(1.0, f64::NAN), p(0.0, 1.0)]).is_err());
     }
 
     #[test]

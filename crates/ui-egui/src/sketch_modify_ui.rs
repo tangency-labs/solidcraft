@@ -200,6 +200,7 @@ impl Mod {
             self,
             Self::Mirror
                 | Self::Move { .. }
+                | Self::Scale { .. }
                 | Self::PatternRect { .. }
                 | Self::PatternCirc { .. }
                 | Self::Offset { .. }
@@ -283,11 +284,12 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // AXES is the mask that takes a straight sketch curve (`selection::SelInput::accepts`).
         Mod::Mirror => vec![SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true), SelInput::new("Mirror line", AXES, false)],
         // From and To (#21235): with both picked, the entities move by To - From (Point to Point).
+        // Several To points make a copy at each (#36933), as Move/Copy of bodies does.
         Mod::Move { .. } => vec![
             SelInput::new("Entities", CURVES | SKETCH_POINTS | PROFILES, true),
             SelInput::new("Center", SKETCH_POINTS, false),
             SelInput::new("From", SKETCH_POINTS, false),
-            SelInput::new("To", SKETCH_POINTS, false),
+            SelInput::new("To", SKETCH_POINTS, true),
         ],
         // Center: the point Scale and Angle work about (#11718); empty, the middle of the picks' box.
         Mod::Transform { .. } => {
@@ -309,9 +311,10 @@ fn inputs(k: &Mod) -> Vec<SelInput> {
         // point (#1824), for both.
         Mod::Corner { .. } => vec![SelInput::new("Corners", SKETCH_POINTS | CURVES, true)],
         Mod::Equation { .. } => Vec::new(),
-        Mod::Divide { .. } | Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES, true)],
+        Mod::Divide { .. } => vec![SelInput::new("Curves", CURVES, true)],
+        Mod::Group { editing: true, .. } => vec![SelInput::new("Curves", CURVES | PROFILES, true)],
         // The origin is optional: without it the group's origin goes at its curves' box centre.
-        Mod::Group { .. } => vec![SelInput::new("Curves", CURVES, true), SelInput::new("ui.group_origin", SKETCH_POINTS, false)],
+        Mod::Group { .. } => vec![SelInput::new("Curves", CURVES | PROFILES, true), SelInput::new("ui.group_origin", SKETCH_POINTS, false)],
     }
 }
 
@@ -1234,6 +1237,33 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     }
 }
 
+/// Where Fillet's radius and Chamfer's distance have their drag arrow (#38923): the first picked
+/// corner, pointing into it halfway between its two sides. `None` while the picks make no corner,
+/// or where the sides run straight on into each other.
+pub(crate) fn corner_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    let Kind::SketchModify(Mod::Corner { chamfer, .. }) = &d.kind else { return None };
+    let state = crate::open_meshing::session_world(&app.session);
+    let solved = state.sketch(app.session.active_sketch?)?;
+    let sk = &solved.sketch;
+    let picked = match corner_ids(app, &d.inputs, 0).into_iter().next() {
+        Some(point) => PickedCorner::Point(point),
+        None => picked_corners(app, &curve_ids(&app.session, &d.inputs, 0), !*chamfer).ok()?.into_iter().next()?,
+    };
+    let (point, sides) = match picked {
+        PickedCorner::Point(id) => {
+            let point = sk.resolve_point(&id)?;
+            (point, crate::sketch_tools::corner_curves(sk, point, !*chamfer)?)
+        }
+        PickedCorner::Lines(a, b) => {
+            let sides = (sk.curve_index(&a)?, sk.curve_index(&b)?);
+            let ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends());
+            let ((a0, a1), (b0, b1)) = (ends(sides.0)?, ends(sides.1)?);
+            ([a0, a1].into_iter().find(|p| [b0, b1].contains(p))?, sides)
+        }
+    };
+    Some((solved.plane.to_world(sk.point(point)?), solved.plane.dir_to_world(sk.corner_bisector(point, sides)?)))
+}
+
 /// The rectangular pattern's first direction in the sketch: the picked one, or the sketch's x axis.
 fn pattern_dir(app: &SolveApp, d: &Dialog) -> Option<Vec2> {
     match d.inputs.get(1).and_then(|i| i.items.first()) {
@@ -1296,11 +1326,37 @@ pub(crate) fn point_to_point(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec2
     Some(at(3)? - at(2)?)
 }
 
+/// The Move window's Point to Point with more than one To point, which copies the entities to each
+/// (#36933). The 3D window has no From and To.
+pub(crate) fn several_destinations(inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
+    !crate::sketch_move_ui::enabled(extra) && !items(inputs, 2).is_empty() && items(inputs, 3).len() > 1
+}
+
+/// Set in the Move window's `extra` while Create Copy is ticked only because To has several points.
+const COPY_FOR_POINTS: &str = "copy_for_points";
+
 /// Keep the Move window's X and Y on To minus From while both are picked, so the rows, the value
 /// box and the preview show the step OK will make.
 pub fn refresh_move(app: &mut SolveApp) {
+    if app.applying.is_some() {
+        return;
+    }
+    if let Some(d) = app.dialog.as_mut()
+        && let Kind::SketchModify(Mod::Move { copy, .. }) = &mut d.kind
+    {
+        // Several To points copy to each: Create Copy ticks itself, and is as the user left it
+        // again when one or none is left.
+        if several_destinations(&d.inputs, &d.extra) {
+            if !*copy {
+                *copy = true;
+                d.extra.insert(COPY_FOR_POINTS.into(), json!(true));
+            }
+        } else if d.extra.remove(COPY_FOR_POINTS).is_some() {
+            *copy = false;
+        }
+    }
     let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Move { .. }))) else { return };
-    if app.applying.is_some() || crate::sketch_move_ui::enabled(&d.extra) {
+    if crate::sketch_move_ui::enabled(&d.extra) {
         return;
     }
     let Some(step) = point_to_point(app, &d.inputs) else { return };
@@ -1372,6 +1428,62 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
             _ => {
                 if let Some(id) = point_id(session, x) {
                     out.push(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sketch curve ids of the active sketch picked in input `i`, expanding picked profiles (such as
+/// text letters) to their outer curves and expanding any selected text curve to all curves of its
+/// text link so Group Properties never drops counter loops.
+fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
+    let session = &app.session;
+    let mut out = Vec::new();
+    for x in items(inputs, i) {
+        if from_other_sketch(session, x) {
+            continue;
+        }
+        match x {
+            Sel::SketchCurve { id, .. } => {
+                if !out.contains(id) {
+                    out.push(id.clone());
+                }
+            }
+            Sel::Profile { sketch, index } => {
+                if let Some(ids) =
+                    crate::open_meshing::session_world(session).sketch(*sketch).and_then(|ss| ss.profiles.get(*index)).map(|p| &p.outer_curves)
+                {
+                    for id in ids {
+                        if !out.contains(id) {
+                            out.push(id.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(sid) = session.active_sketch
+        && let Ok(sk) = session.doc.sketch(sid)
+    {
+        let mut links: Vec<String> = Vec::new();
+        for id in &out {
+            if let Some(ci) = sk.curve_index(id)
+                && sk.is_text_curve(ci)
+                && let Some(link) = sk.curves[ci].link.as_ref()
+                && !links.contains(link)
+            {
+                links.push(link.clone());
+            }
+        }
+        for link in links {
+            for ci in sk.link_curves(&link) {
+                if let Some(cid) = sk.curves.get(ci).map(|c| &c.id)
+                    && !out.contains(cid)
+                {
+                    out.push(cid.clone());
                 }
             }
         }
@@ -1637,6 +1749,30 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     if inputs.iter().flat_map(|input| &input.items).any(|sel| from_other_sketch(&app.session, sel)) {
         return Err("Select curves of the sketch being edited".into());
     }
+    if let Mod::Move { x, y, z, angle, three_d, .. } = k
+        && several_destinations(inputs, extra)
+    {
+        // One copy at each To point, each moved from From to it; the original stays (#36933).
+        let one = Mod::Move { x: x.clone(), y: y.clone(), z: z.clone(), angle: angle.clone(), copy: true, three_d: *three_d };
+        let mut each = inputs.to_vec();
+        let mut out = Vec::new();
+        let turn = value(app, angle, ValueKind::Angle, "Angle")?;
+        let rise = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
+        for to in items(inputs, 3) {
+            if let Some(input) = each.get_mut(3) {
+                input.items = vec![to.clone()];
+            }
+            // A To point where From is: the original stays there already, so it gets no copy.
+            if point_to_point(app, &each).is_some_and(|step| step.x.abs() < 1e-9 && step.y.abs() < 1e-9) && turn.abs() < 1e-9 && rise.abs() < 1e-9 {
+                continue;
+            }
+            out.extend(commands(app, &one, &each, extra)?);
+        }
+        if out.is_empty() {
+            return Err("Type a distance or an angle to move by".into());
+        }
+        return Ok(out);
+    }
     let (cmd, mut params) = match k {
         Mod::Scale { factor: text } => {
             let entities = entity_ids(app, inputs, 0);
@@ -1843,7 +1979,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.pattern.rectangular", p)
         }
         Mod::Group { name, free, show, editing } => {
-            let curves = curve_ids(&app.session, inputs, 0);
+            let curves = group_curve_ids(app, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the sketch curves of the group first".into());
             }
