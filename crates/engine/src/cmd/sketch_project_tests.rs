@@ -11157,7 +11157,8 @@ fn a_projection_follows_a_source_reversed_and_refined_over_several_edits() {
     }
 }
 
-/// A frozen projection keeps its geometry and the way it runs when its source is reversed.
+/// A frozen projection keeps its geometry and the way it runs when its source is reversed. All that
+/// the sketch stores besides is that the source runs the other way now.
 #[test]
 fn a_frozen_projection_is_not_turned_with_its_source() {
     let mut s = Session::default();
@@ -11168,7 +11169,11 @@ fn a_frozen_projection_is_not_turned_with_its_source() {
     run(&mut s, "sketch.finish", json!({}));
     let before = s.doc.sketch(lower).unwrap().clone();
     edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
-    assert_eq!(s.doc.sketch(lower).unwrap(), &before);
+    let mut after = s.doc.sketch(lower).unwrap().clone();
+    assert_eq!(after.links[0].source_runs.take(), Some(solidcraft_sketch::SourceRuns::OtherWay));
+    assert_eq!(after, before);
+    edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+    assert_eq!(s.doc.sketch(lower).unwrap(), &before, "reversed twice");
 }
 
 /// `reversed-source-refined-0.73.0.sc`, saved by the 0.73.0 release: a spline from (-30, 0) over
@@ -11244,6 +11249,84 @@ fn a_piece_stays_on_its_part_when_its_source_is_reversed_and_then_moved() {
     }
 }
 
+/// Flipping the plane of the source's sketch or of the one with the piece mirrors the piece, and it
+/// is still that stretch when the source then gets a point more: at each step the mirror image of
+/// the piece in a design where nothing was flipped. So is a line on the start of the projection.
+#[test]
+fn a_piece_stays_on_its_part_when_a_plane_is_flipped() {
+    let cases = [
+        ("hill", json!({"points": [[-30, 0], [-20, 16], [30, 0]]}), -10.0, [-30.0, 0.0], [0, 14]),
+        ("ring", json!({"points": [[20, 0], [5, 12], [-20, 0], [0, -10]], "periodic": true}), 0.0, [20.0, 0.0], [-14, -7]),
+        ("arch", json!({"points": [[-30, 0], [0, 14], [30, 0]]}), -10.0, [-30.0, 0.0], [-15, 9]),
+    ];
+    for (what, points, x, away, more) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
+        run(&mut s, "sketch.spline.fit_point", points);
+        run(&mut s, "sketch.finish", json!({}));
+        let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [-40, -30]], "ids": ["hang"], "infer": false}));
+        rail(&mut s, "cut", x);
+        let r = run(&mut s, "sketch.trim", json!({"curve": "s1", "at": away}));
+        let piece = ids(&r["result"]["pieces"])[0].clone();
+        run(&mut s, "sketch.delete", json!({"entities": ["cut"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for flipped in ["Station", "Target"] {
+            let mut stays = Session::new((*s.doc).clone());
+            let mut goes = Session::new((*s.doc).clone());
+            run(&mut goes, "sketch.redefine", json!({"sketch": flipped, "plane": "XY", "flip": "y"}));
+            for step in ["flipped", "flipped, then refined"] {
+                if step != "flipped" {
+                    for s in [&mut stays, &mut goes] {
+                        edit_spline(s, "Station", "sketch.spline.insert_point", json!({"at": more}));
+                    }
+                }
+                assert_eq!((said(&stays), said(&goes)), (Vec::new(), Vec::new()), "{what}, {flipped}, {step}");
+                let of = |p: cad_values::Vec2| cad_values::Vec2::new(-p.x, p.y);
+                let [was, now] = [&stays, &goes].map(|s| along_piece(&evaluated(s, target), &piece));
+                let miss = now.iter().zip(&was).map(|(p, q)| p.dist(of(*q))).fold(0.0, f64::max);
+                assert!(miss < 1e-5, "{what}, {flipped}, {step}: {miss} off");
+                assert!(hangs_at(&goes, "Target").dist(of(hangs_at(&stays, "Target"))) < 1e-9, "{what}, {flipped}, {step}");
+            }
+        }
+    }
+}
+
+/// A piece of a frozen projection stays where it is when the source is reversed, and when the
+/// projection is resumed, with a point more on the source or not.
+#[test]
+fn a_piece_of_a_frozen_projection_stays_when_it_is_resumed_after_a_reversal() {
+    for refined in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [-20, 16], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+        rail(&mut s, "cut", -10.0);
+        let r = run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-30, 0]}));
+        let piece = ids(&r["result"]["pieces"])[0].clone();
+        run(&mut s, "sketch.delete", json!({"entities": ["cut"]}));
+        run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = along_piece(&evaluated(&s, target), &piece);
+        let near = |s: &Session, within: f64, step: &str| {
+            assert_eq!(said(s), Vec::<String>::new(), "{refined}, {step}");
+            let miss = along_piece(&evaluated(s, target), &piece).iter().zip(&before).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+            assert!(miss < within, "{refined}, {step}: {miss} off");
+        };
+        edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+        if refined {
+            edit_spline(&mut s, "Station", "sketch.spline.insert_point", json!({"at": [0, 14]}));
+        }
+        near(&s, 1e-9, "reversed");
+        run(&mut s, "sketch.resume_link", json!({"sketch": target, "links": ["j1"]}));
+        // The point more changes the shape and the length a little.
+        near(&s, if refined { 3.0 } else { 1e-5 }, "resumed");
+    }
+}
+
 /// Repair Link names the pieces that the new source has no place for: one cut from a projected
 /// spline can't follow a line. It names none where the new source is a spline.
 #[test]
@@ -11269,4 +11352,322 @@ fn repair_link_names_the_pieces_it_released() {
     let r = run(&mut s, "sketch.repair_link", json!({"link": "j1", "ref": {"sketch": "Station", "curve": "straight"}}));
     assert_eq!(r["released"], json!([piece]), "{r}");
     assert_eq!(from(&s), None);
+}
+
+/// Sketch `name` on XY with a spline by fit points `points`.
+fn drawn_on_xy(s: &mut Session, name: &str, points: Value, periodic: bool) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.spline.fit_point", json!({"points": points, "periodic": periodic}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Sketch `name` on XY with the projection of `s1` of `from`, the line `hang` from its point `on`,
+/// and, with `divided`, the three points that divide it into quarters.
+fn hung_on(s: &mut Session, name: &str, from: &str, on: &str, divided: bool) -> u64 {
+    let id = run(s, "sketch.create", json!({"plane": "XY", "name": name}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.project", json!({"refs": [{"sketch": from, "curve": "s1"}]}));
+    run(s, "sketch.line", json!({"points": [on, [-40, -30]], "ids": ["hang"], "infer": false}));
+    if divided {
+        run(s, "sketch.point.divide", json!({"curve": "s1", "segments": 4}));
+    }
+    run(s, "sketch.finish", json!({}));
+    id
+}
+
+/// Where the points at a share of a curve's length are in sketch `name`, as evaluated, in the order
+/// they were made.
+fn shares_at(s: &Session, name: &str) -> Vec<cad_values::Vec2> {
+    let sketch = &s.model.state().sketches.iter().find(|k| k.name == name).unwrap().sketch;
+    let held = sketch.constraints.iter().filter_map(|k| match k.kind {
+        solidcraft_sketch::ConstraintKind::PointAlong { p, .. } => Some(sketch.points[p].pos),
+        _ => None,
+    });
+    held.collect()
+}
+
+/// Flipping the plane of the source, or of the sketch with the projection, mirrors what that shows
+/// without reversing anything. A line on the projection and the points that divide it go along, and
+/// stay on their ends when the source then gets a point more. 0.73.0 let the line jump to the other
+/// end and lost the points. The line is on the start of an open spline and on the second point of a
+/// closed one, which a flip makes turn the other way.
+#[test]
+fn a_flipped_plane_is_not_taken_for_a_reversed_source() {
+    let v = cad_values::Vec2::new;
+    let cases = [
+        ("open", json!([[10, 0], [20, 16], [70, 0]]), false, "p1", v(-10.0, 0.0), [40, 14]),
+        ("closed", json!([[70, 0], [55, 12], [10, 0], [50, -10]]), true, "p2", v(-55.0, 12.0), [24, -7]),
+        // Its own mirror image, so that nothing in the reading tells it from a reversed one.
+        ("symmetric", json!([[-30, 0], [0, 14], [30, 0]]), false, "p1", v(30.0, 0.0), [-15, 9]),
+    ];
+    for (what, points, periodic, on, at, more) in cases {
+        for flipped in ["A", "B"] {
+            let mut s = Session::default();
+            drawn_on_xy(&mut s, "A", points.clone(), periodic);
+            hung_on(&mut s, "B", "A", on, true);
+            let before = shares_at(&s, "B");
+            assert_eq!(before.len(), 3, "{what}");
+            let check = |s: &Session, step: &str| {
+                assert_eq!(said(s), Vec::<String>::new(), "{what}, {flipped}, {step}");
+                let is = hangs_at(s, "B");
+                assert!(is.dist(at) < 1e-9, "{what}, {flipped}, {step}: at {is:?}");
+                let now = shares_at(s, "B");
+                let mirrored = now.len() == before.len() && now.iter().zip(&before).all(|(p, q)| p.dist(v(-q.x, q.y)) < 3.0);
+                assert!(mirrored, "{what}, {flipped}, {step}: {before:?} went to {now:?}");
+            };
+            run(&mut s, "sketch.redefine", json!({"sketch": flipped, "plane": "XY", "flip": "y"}));
+            check(&s, "flipped");
+            edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": more}));
+            check(&s, "flipped, then refined");
+            let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check(&opened, "saved and opened");
+        }
+    }
+}
+
+/// An arch that is its own mirror image, mirrored, and an S turned half round, then refined, have
+/// the points they have when they are reversed. In a design of this release the line goes along to
+/// the other side. In one of an older release, which may have reversed the source and left the
+/// projection, the line stays where it was and the sketch warns, until it is edited.
+#[test]
+fn a_curve_like_its_own_image_is_guessed_at_only_in_an_older_design() {
+    let v = cad_values::Vec2::new;
+    let cases = [
+        ("arch", json!([[-30, 0], [0, 14], [30, 0]]), "sketch.redefine", json!({"sketch": "A", "plane": "XY", "flip": "y"})),
+        ("S", json!([[-30, 0], [-15, 10], [0, 0], [15, -10], [30, 0]]), "sketch.move", json!({"angle": 180})),
+    ];
+    for (what, points, command, params) in cases {
+        for older in [false, true] {
+            let mut s = Session::default();
+            drawn_on_xy(&mut s, "A", points.clone(), false);
+            let lower = hung_on(&mut s, "B", "A", "p1", false);
+            if older {
+                let mut doc = (*s.doc).clone();
+                doc.sketch_mut(lower).unwrap().doubt_link_directions();
+                s = Session::new(doc);
+            }
+            if command == "sketch.move" {
+                edit_spline(&mut s, "A", command, params.clone());
+            } else {
+                run(&mut s, command, params.clone());
+            }
+            let is = hangs_at(&s, "B");
+            assert!(is.dist(v(30.0, 0.0)) < 1e-9 && said(&s).is_empty(), "{what}, {older}: at {is:?}, {:?}", said(&s));
+            edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [-8, if what == "S" { 7 } else { 13 }]}));
+            let (is, says) = (hangs_at(&s, "B"), said(&s));
+            assert!(is.dist(v(if older { -30.0 } else { 30.0 }, 0.0)) < 1e-9, "{what}, {older}: at {is:?}");
+            assert_eq!(says.len(), usize::from(older), "{what}, {older}: {says:?}");
+            assert!(says.iter().all(|w| w.contains("reversed, mirrored or turned round")), "{says:?}");
+            run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+            run(&mut s, "sketch.point", json!({"point": [0, -40]}));
+            run(&mut s, "sketch.finish", json!({}));
+            assert_eq!((said(&s), hangs_at(&s, "B")), (Vec::new(), is), "{what}, {older}: edited");
+        }
+    }
+}
+
+/// The projections of a design that 0.73.0 saved are marked: nothing says whether their source was
+/// reversed since. The mark is saved, and goes when the sketch is stored again. A design made here
+/// has none, also opened again.
+#[test]
+fn a_projection_saved_by_0_73_0_is_marked_until_its_sketch_is_edited() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reversed-source-refined-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let marks = |s: &Session| {
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let of = |doc: &solidcraft_doc::Document| -> Vec<_> {
+            doc.features.iter().filter_map(|f| doc.sketch(f.id).ok()).flat_map(|sketch| sketch.links.iter().map(|l| l.source_runs)).collect()
+        };
+        assert_eq!(of(&doc), of(&s.doc), "saved and opened");
+        of(&doc)
+    };
+    assert_eq!(marks(&s), [Some(solidcraft_sketch::SourceRuns::Unknown)]);
+    run(&mut s, "sketch.edit", json!({"sketch": "Lower"}));
+    run(&mut s, "sketch.point", json!({"point": [0, -40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(marks(&s), [None]);
+
+    let mut s = Session::default();
+    drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
+    hung_on(&mut s, "B", "A", "p1", false);
+    assert_eq!(marks(&s), [None]);
+}
+
+/// Repair Link to a spline drawn the other way turns the projection, and with it what is projected
+/// from that: a line on the end of each is at the same place, now and after the new source is
+/// refined. In 0.73.0 both lines jumped to the other end.
+#[test]
+fn repair_link_turns_what_follows_the_repaired_projection() {
+    let mut s = Session::default();
+    drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
+    drawn_on_xy(&mut s, "A2", json!([[70, 40], [20, 56], [10, 40]]), false);
+    hung_on(&mut s, "B", "A", "p1", true);
+    hung_on(&mut s, "C", "B", "p1", true);
+    let shares = shares_at(&s, "C");
+    run(&mut s, "sketch.edit", json!({"sketch": "B"}));
+    run(&mut s, "sketch.repair_link", json!({"link": "j1", "ref": {"sketch": "A2", "curve": "s1"}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let check = |s: &Session, step: &str| {
+        assert_eq!(said(s), Vec::<String>::new(), "{step}");
+        for name in ["B", "C"] {
+            let is = hangs_at(s, name);
+            assert!(is.dist(cad_values::Vec2::new(10.0, 40.0)) < 1e-9, "{step}: in {name} at {is:?}");
+            let now = shares_at(s, name);
+            let up = now.len() == 3 && now.iter().zip(&shares).all(|(p, q)| p.dist(*q + cad_values::Vec2::new(0.0, 40.0)) < 3.0);
+            assert!(up, "{step}: in {name} {shares:?} went to {now:?}");
+        }
+    };
+    check(&s, "repaired");
+    edit_spline(&mut s, "A2", "sketch.spline.insert_point", json!({"at": [40, 54]}));
+    check(&s, "repaired, then refined");
+}
+
+/// `B` has a frozen projection of `A` and `C` one of `B`. Reversing `A`, refined after it or not,
+/// moves neither. Resuming the frozen one, or reading it once with Update References, turns both
+/// copies: the lines on their ends stay, and go along when `A` moves.
+#[test]
+fn a_frozen_projection_resumed_after_its_source_was_reversed_keeps_its_ends() {
+    for refined in [false, true] {
+        for resumed in [true, false] {
+            let mut s = Session::default();
+            drawn_on_xy(&mut s, "A", json!([[10, 0], [20, 16], [70, 0]]), false);
+            let b = hung_on(&mut s, "B", "A", "p1", false);
+            run(&mut s, "sketch.freeze_link", json!({"sketch": b, "links": ["j1"]}));
+            hung_on(&mut s, "C", "B", "p1", false);
+            let check = |s: &Session, x: f64, step: &str| {
+                assert_eq!(said(s), Vec::<String>::new(), "{refined}, {resumed}, {step}");
+                for name in ["B", "C"] {
+                    let is = hangs_at(s, name);
+                    assert!(is.dist(cad_values::Vec2::new(x, 0.0)) < 1e-9, "{refined}, {resumed}, {step}: in {name} at {is:?}");
+                }
+            };
+            edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+            if refined {
+                edit_spline(&mut s, "A", "sketch.spline.insert_point", json!({"at": [40, 14]}));
+            }
+            check(&s, 10.0, "reversed");
+            let read = |s: &mut Session| {
+                if resumed {
+                    run(s, "sketch.resume_link", json!({"sketch": b, "links": ["j1"]}));
+                } else {
+                    run(s, "sketch.update_references", json!({"sketch": b, "reproject": true}));
+                }
+            };
+            read(&mut s);
+            check(&s, 10.0, "read");
+            edit_spline(&mut s, "A", "sketch.move", json!({"translate": [1, 0]}));
+            if !resumed {
+                check(&s, 10.0, "moved, still frozen");
+                read(&mut s);
+            }
+            check(&s, 11.0, "moved");
+        }
+    }
+}
+
+/// An offset on a face keeps to a side of the curve it is from. A frozen projection doesn't turn
+/// when its source is reversed, so an offset from it stays where it is, as one from a live
+/// projection does. 0.73.0 put it on the other side, 6 mm away.
+#[test]
+fn an_offset_on_a_face_from_a_frozen_projection_stays_on_its_side() {
+    for frozen in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": "200 mm", "width": "120 mm", "height": "10 mm", "center": [0, 0, -5]}));
+        drawn_on_xy(&mut s, "A", json!([[-30, 0], [-20, 16], [30, 0]]), false);
+        let b = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "curve": "s1"}]}));
+        if frozen {
+            run(&mut s, "sketch.freeze_link", json!({"links": ["j1"]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "D"}));
+        run(&mut s, "surface.offset_curve", json!({"face": [0, -30, 0], "from": {"sketch": "B", "curve": "s1"}, "distance": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        let top = |s: &Session| {
+            assert_eq!(said(s), Vec::<String>::new(), "{frozen}");
+            let sketch = &s.model.state().sketches.iter().find(|k| k.name == "D").unwrap().sketch;
+            sketch.wires[0].pts.iter().fold(f64::MIN, |top, p| top.max(p.y))
+        };
+        let made = top(&s);
+        edit_spline(&mut s, "A", "sketch.spline.reverse", json!({}));
+        assert!((top(&s) - made).abs() < 0.1, "{frozen}: from {made} to {}", top(&s));
+        if frozen {
+            run(&mut s, "sketch.resume_link", json!({"sketch": b, "links": ["j1"]}));
+            assert!((top(&s) - made).abs() < 0.1, "resumed: from {made} to {}", top(&s));
+        }
+    }
+}
+
+/// A loft's connector is on a section's curve at a share from its start, 0.2 here on both sections.
+/// Reversing the curve leaves it where it is, at 0.8, so the loft keeps its shape: of a curve drawn
+/// in the section, and of one projected into it. In 0.73.0 the first twisted the loft and the second
+/// failed it.
+#[test]
+fn a_loft_connector_stays_in_place_when_its_curve_is_reversed() {
+    let spline = json!([[-30, 0], [-20, 16], [30, 0]]);
+    for projected in [false, true] {
+        let mut s = Session::default();
+        if projected {
+            drawn_on_xy(&mut s, "Station", spline.clone(), false);
+        }
+        for (name, offset) in [("Low", 0), ("High", 40)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+            if projected && name == "Low" {
+                run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+            } else {
+                run(&mut s, "sketch.spline.fit_point", json!({"points": spline}));
+            }
+            run(&mut s, "sketch.line", json!({"points": ["s1.start", [-30, -30], [30, -30], "s1.end"], "infer": false}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let point = json!({"curve": "s1", "at": 0.2});
+        let loft = json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "connectors": [[point, point]], "name": "Loft"});
+        run(&mut s, "solid.loft", loft);
+        let shares = |s: &Session| -> Vec<f64> {
+            let Some(solidcraft_doc::FeatureKind::Loft { connectors, .. }) = s.doc.features.last().map(|f| &f.kind) else { panic!("no loft") };
+            connectors[0].points.iter().map(|p| p.at).collect()
+        };
+        let area = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().area;
+        assert_eq!(shares(&s), [0.2, 0.2]);
+        let source = if projected { "Station" } else { "Low" };
+        edit_spline(&mut s, source, "sketch.spline.reverse", json!({}));
+        assert_eq!(shares(&s), [0.8, 0.2], "{projected}");
+        has_areas(&s, &[area], "reversed");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shares(&s), [0.2, 0.2], "{projected}, undone");
+        has_areas(&s, &[area], "undone");
+    }
+}
+
+/// The share from the start on a closed control point spline of five points and degree 3, whose
+/// start moves by two of its five pieces when it is reversed: a connector at 0.1 is at 0.3 then, and
+/// one at 0.7 at 0.7.
+#[test]
+fn a_loft_connector_stays_in_place_on_a_reversed_closed_control_point_spline() {
+    let mut s = Session::default();
+    for (name, offset) in [("Low", 0), ("High", 40)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+        run(
+            &mut s,
+            "sketch.spline.control_point",
+            json!({"points": [[20, 0], [12, 18], [-10, 9], [-20, -4], [3, -12]], "periodic": true, "degree": 3}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let on = |at: f64| json!([{"curve": "s1", "at": at}, {"curve": "s1", "at": at}]);
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "connectors": [on(0.1), on(0.7)], "name": "Loft"}));
+    let place = |s: &Session, connector: usize| {
+        let Some(solidcraft_doc::FeatureKind::Loft { connectors, .. }) = s.doc.features.last().map(|f| &f.kind) else { panic!("no loft") };
+        let at = connectors[connector].points[0].at;
+        let sketch = &s.model.state().sketches.iter().find(|k| k.name == "Low").unwrap().sketch;
+        let pieces = sketch.exact_segs(0).unwrap_or_else(|| sketch.segs(0));
+        solidcraft_kernel::profile_curve_point(&pieces, at).unwrap()
+    };
+    let before = [place(&s, 0), place(&s, 1)];
+    edit_spline(&mut s, "Low", "sketch.spline.reverse", json!({}));
+    assert_eq!(said(&s), Vec::<String>::new());
+    for (connector, was) in before.into_iter().enumerate() {
+        let is = place(&s, connector);
+        assert!(is.dist(was) < 1e-9, "connector {connector} went from {was:?} to {is:?}");
+    }
 }

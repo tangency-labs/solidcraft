@@ -2092,56 +2092,59 @@ pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
     }
 }
 
-/// Curve `curve` of sketch `sketch` now runs the other way along the same path: what other sketches
-/// take from it keeps its place. A curve that follows this one (projected, included or offset from
-/// it) turns round with it, and so do the ones that follow that:
+/// Every sketch of `doc` that can take curves from another one, by id: its sketches and those of its
+/// annotation planes.
+fn readers(doc: &Document) -> impl Iterator<Item = (u64, &Sketch)> {
+    let drawn = doc.features.iter().filter_map(|f| match &f.kind {
+        crate::FeatureKind::Sketch { sketch, .. } => Some((f.id, sketch)),
+        _ => None,
+    });
+    drawn.chain(doc.annotations.planes.iter().map(|plane| (plane.id, &plane.sketch)))
+}
+
+/// Curve `curve` of sketch `sketch` now runs the other way along the same path: what is taken from
+/// it keeps its place. A curve of another sketch that follows this one (projected, included or offset
+/// from it) turns round with it, and so do the ones that follow that:
 /// - the copy that a sketch stores of a curve projected from it is turned, with all that is held on
-///   it ([`solidcraft_sketch::Sketch::turn_link_curves`]). A frozen link keeps its copy as it is,
-///   and so does what is projected from that;
-/// - an offset curve on a face keeps to a side, left or right along the curve, so that is swapped.
+///   it ([`Sketch::follow_reversed_source`]). A frozen link keeps its copy as it is until it is
+///   resumed, and what is taken from that copy keeps to it;
+/// - an offset curve on a face keeps to a side, left or right along the curve, so that is swapped;
+/// - a loft connector's point is at a fraction of the curve from its start, so it gets the rest from
+///   the other end ([`Document::turn_loft_connectors`]).
 pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
     let mut turned = std::collections::BTreeSet::from([(sketch, curve.to_string())]);
-    // With each curve, whether its copy turns: not one behind a frozen link.
-    let mut pending = vec![((sketch, curve.to_string()), true)];
-    let mut swapped = Vec::new();
-    let mut copies = Vec::new();
-    while let Some((source, live)) = pending.pop() {
+    let mut pending = vec![(sketch, curve.to_string())];
+    let (mut swapped, mut links) = (Vec::new(), Vec::new());
+    while let Some(source) = pending.pop() {
         let is_source = |sketch: u64, curve: &str| sketch == source.0 && curve == source.1;
-        for feature in &doc.features {
-            let crate::FeatureKind::Sketch { sketch: reader, .. } = &feature.kind else { continue };
+        for (id, reader) in readers(doc) {
             for link in &reader.links {
-                let follows = match &link.source {
-                    LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. } => is_source(*sketch, curve),
-                    LinkSource::FaceOffset { from, .. } => {
-                        let from_it = matches!(from.as_ref(), LinkSource::SketchCurve { sketch, curve } if is_source(*sketch, curve));
-                        if from_it {
-                            swapped.push((feature.id, link.id.clone()));
-                        }
-                        from_it
+                match &link.source {
+                    LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. } if is_source(*sketch, curve) => {}
+                    LinkSource::FaceOffset { from, .. } if matches!(from.as_ref(), LinkSource::SketchCurve { sketch, curve } if is_source(*sketch, curve)) =>
+                    {
+                        swapped.push((id, link.id.clone()));
                     }
-                    _ => false,
-                };
-                if !follows {
-                    continue;
+                    _ => continue,
                 }
-                let live = live && !link.frozen;
-                if live && matches!(link.source, LinkSource::SketchCurve { .. }) {
-                    copies.push((feature.id, link.id.clone()));
+                links.push((id, link.id.clone()));
+                if link.frozen {
+                    continue;
                 }
                 let curves = reader.link_curves(&link.id).into_iter().filter_map(|c| reader.curves.get(c)).map(|c| &c.id);
                 let wires = reader.link_wires(&link.id).into_iter().filter_map(|w| reader.wires.get(w)).map(|w| &w.id);
-                for id in curves.chain(wires) {
-                    let made = (feature.id, id.clone());
+                for made in curves.chain(wires) {
+                    let made = (id, made.clone());
                     if turned.insert(made.clone()) {
-                        pending.push((made, live));
+                        pending.push(made);
                     }
                 }
             }
         }
     }
-    for (id, link) in copies {
+    for (id, link) in links {
         if let Ok(reader) = doc.sketch_mut(id) {
-            reader.turn_link_curves(&link);
+            reader.follow_reversed_source(&link);
         }
     }
     for (id, link) in swapped {
@@ -2153,6 +2156,33 @@ pub fn turn_followers(doc: &mut Document, sketch: u64, curve: &str) {
             };
         }
     }
+    doc.turn_loft_connectors(&turned);
+}
+
+/// Whether the curve of another sketch that `source` names runs as it was drawn, through however
+/// many sketches it is projected: only Reverse turns such a curve, and that turns every copy of it
+/// ([`turn_followers`]). A curve that is read from the model (a projected edge, a section) can come
+/// back the other way with any change of the model.
+fn runs_as_drawn(doc: &Document, source: &LinkSource) -> bool {
+    let mut source = source;
+    for _ in 0..=doc.features.len() {
+        let (LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. }) = source else {
+            let LinkSource::FaceOffset { from, .. } = source else { return false };
+            source = from;
+            continue;
+        };
+        let Ok(sketch) = doc.sketch(*sketch) else { return false };
+        let link = match sketch.curve_index(curve) {
+            Some(ci) => sketch.curves.get(ci).and_then(|c| c.link.as_ref()),
+            None => sketch.wire_index(curve).and_then(|wi| sketch.wires.get(wi)).and_then(|w| w.link.as_ref()),
+        };
+        // A frozen one isn't read, so it stays as it is.
+        match link.and_then(|id| sketch.link(id)) {
+            Some(link) if !link.frozen => source = &link.source,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// A helix a [`LinkSource::Helix`] gives in `st`: the source as found again (the face's point
@@ -4178,6 +4208,8 @@ pub(crate) fn refresh_sketch_links_with(
     let mut lost_by_name = Vec::new();
     let links = sk.links.clone();
     let sketch_plane = plane;
+    // What the rest of the design names of this sketch: the same for every link of it.
+    let named_outside = std::cell::OnceCell::new();
     for l in &links {
         if l.frozen {
             continue;
@@ -4445,7 +4477,10 @@ pub(crate) fn refresh_sketch_links_with(
                         && let Some(id) = sketch_id
                         && sk.link_spline_changes(&l.id, &geom)
                     {
-                        sk.named_outside = doc.named_outside(id);
+                        sk.named_outside = named_outside.get_or_init(|| doc.named_outside(id)).clone();
+                        if !runs_as_drawn(doc, &l.source) {
+                            sk.doubt_link_direction(&l.id);
+                        }
                     }
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
@@ -4515,6 +4550,13 @@ pub(crate) fn refresh_sketch_links_with(
                         }
                         if !update.released.is_empty() {
                             warn.push(crate::format::released_pieces_note(&update.released));
+                        }
+                        if update.direction_guessed {
+                            warn.push(format!(
+                                "projected {}: the curve was reversed, mirrored or turned round since this sketch was last edited, and the design \
+                                 doesn't say which; it is taken as reversed, so what is on its ends stayed in place: check it",
+                                l.source.describe_with(&|id| doc.feature_label(id))
+                            ));
                         }
                         if update.rebuilt && !update.dropped.is_empty() {
                             warn.push(format!(

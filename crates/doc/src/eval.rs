@@ -5812,6 +5812,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if let Some(ids) = steps.projection_ids.get(&f.id) {
         ("projection-ids-named", ids).hash(&mut h);
     }
+    // A refined projection of a spline that an older build may have reversed is told by its shape
+    // which way it runs: another result than the same sketch without that doubt.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && crate::projected_ids::direction_unknown(doc, sketch)
+    {
+        "projection-direction-unknown".hash(&mut h);
+    }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such
     // a plane rebuilds once, so a design saved before opens showing its saved model and says what
@@ -6520,6 +6527,8 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
         if let solidcraft_sketch::LinkSource::Text { color, .. } = &mut link.source {
             *color = None;
         }
+        // Hashed only where it changes the result ([`crate::projected_ids::direction_unknown`]).
+        link.source_runs = None;
     }
     sk.view.no_plane_chosen = false;
 }

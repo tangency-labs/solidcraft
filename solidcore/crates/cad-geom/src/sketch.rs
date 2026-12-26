@@ -5,7 +5,7 @@
 //! One implementation: the applications' maths crate calls these for the same operations, and the
 //! code moved here unchanged, operation for operation, so results are bit-identical.
 
-use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE};
 
 /// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
 pub const DIRECTION_EPS: f64 = 1e-9;
@@ -584,7 +584,11 @@ fn edge_dir(first: Vec2, edge: Vec2) -> Vec2 {
 
 /// The side of the edge line a value sits on: `-1.0` where it is below, `1.0` on it or above.
 fn sign(x: f64) -> f64 {
-    if x < 0.0 { -1.0 } else { 1.0 }
+    if x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 /// The third corner of a three-point rectangle whose Width box holds a typed value (#29733):
@@ -783,7 +787,11 @@ pub fn loop_ends_onto_line(
                 (Seg2::Arc { .. }, Seg2::Arc { .. }) => return None,
                 (Seg2::Arc { center, radius, .. }, _) | (_, Seg2::Arc { center, radius, .. }) => {
                     let [q0, q1] = line_meets_circle(origin, d, center, radius)?;
-                    if q0.dist(p) <= q1.dist(p) { q0 } else { q1 }
+                    if q0.dist(p) <= q1.dist(p) {
+                        q0
+                    } else {
+                        q1
+                    }
                 }
                 _ => origin + d * d.dot(p - origin),
             };
@@ -836,7 +844,11 @@ pub fn loop_corners_onto_lines(
                 (Seg2::Arc { .. }, Seg2::Arc { .. }) => return None,
                 (Seg2::Arc { center, radius, .. }, _) | (_, Seg2::Arc { center, radius, .. }) => {
                     let [q0, q1] = line_meets_circle(a, d, center, radius)?;
-                    if q0.dist(p) <= q1.dist(p) { q0 } else { q1 }
+                    if q0.dist(p) <= q1.dist(p) {
+                        q0
+                    } else {
+                        q1
+                    }
                 }
                 _ => a + d * d.dot(p - a),
             };
@@ -1222,50 +1234,101 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
         .collect()
 }
 
+/// Which way a curve runs in a second reading of it ([`which_way`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// As it did.
+    Same,
+    /// The other way: it was reversed.
+    Other,
+    /// Its shape fits both ways as well: one that is its own mirror image, read as a mirror image
+    /// or from its other end, or one that is the same after half a turn.
+    Either,
+}
+
 /// How far apart, as a part of a curve's size, the same places of it can be when they are measured
 /// along it with other knots: lengths are taken over chords, 64 to a piece, which for a piece that
 /// turns by a right angle or two is within a few hundred-thousandths of the length.
 const IN_PLACE: f64 = 1e-4;
 
+/// Two shapes that miss each other by more than this part of their size are of different curves,
+/// and one says nothing about the other. A point more on a spline of three moves it by a few
+/// hundredths.
+const SAME_SHAPE: f64 = 0.1;
+
 /// The golden ratio's fractional part. Its multiples, less their whole parts, fall evenly between
 /// 0 and 1 and in step with nothing.
 const GOLDEN: f64 = 0.618_033_988_749_894_9;
 
-/// Whether an open curve with its ends at `ends` was turned half round about the middle between
-/// them, rather than read from its other end. Both put each end where the other was, so the curve
-/// in between tells: `old` and `new` give the point at a share of its length, from 0 to 1, before
-/// and after. The new points are clearly nearer to where the turn takes the old ones than to the
-/// old ones themselves. A curve that is the same after half a turn did not move, to within
-/// [`IN_PLACE`] of its size, and counts as read from its other end. So does one whose shape differs
-/// from its own half turn only over less than about a twentieth of its length, which can fall
-/// between the shares that are read. `false` where a point is missing.
+/// Which way a curve runs in a new reading against an old one, by its shape alone: `old`, `new` and
+/// `back`, the new one reversed, give the point at a share of the length, from 0 to 1. The old
+/// points are moved, turned, scaled and, if need be, mirrored to lie as near as they can to those of
+/// `new` at the same shares, and to those of `back`; what fits up to rounding, or misses by less
+/// than twice the least, fits. A curve that fits its own mirror image from the other end was turned
+/// rather than mirrored and reversed, so where turning alone does it only one way, that is
+/// [`Way::Same`]. `None` where no way fits ([`SAME_SHAPE`]) or a point is missing.
 ///
 /// The 32 shares are 16 out of step with any even spacing, so that a curve that repeats itself
-/// can't have the same point at all of them, and what each leaves to 1: taken both ways, a small
-/// change to a curve that is the same after half a turn counts as much for a turn as against it.
-pub fn turned_half_round(
-    [a, b]: [Vec2; 2],
+/// can't have the same point at all of them, and what each leaves to 1, so both ways are judged by
+/// the same points.
+pub fn which_way(
     old: impl Fn(f64) -> Option<Vec2>,
     new: impl Fn(f64) -> Option<Vec2>,
-) -> bool {
-    if a == b {
-        return false;
+    back: impl Fn(f64) -> Option<Vec2>,
+) -> Option<Way> {
+    let shares = (1..=16u32)
+        .map(|k| (f64::from(k) * GOLDEN).fract())
+        .flat_map(|share| [share, 1.0 - share]);
+    let read: Vec<[Vec2; 3]> = shares
+        .map(|share| Some([old(share)?, new(share)?, back(share)?]))
+        .collect::<Option<_>>()?;
+    let [turned, mirrored] = misses(read.iter().map(|[was, now, _]| (*was, *now)))?;
+    let [turned_back, mirrored_back] = misses(read.iter().map(|[was, _, far]| (*was, *far)))?;
+    let least = turned.min(mirrored).min(turned_back).min(mirrored_back);
+    if least.is_nan() || least > SAME_SHAPE {
+        return None;
     }
-    let (mut turned, mut in_place, mut size) = (0.0, 0.0, len2d(b - a));
-    for k in 1..=16u32 {
-        let share = (f64::from(k) * GOLDEN).fract() * 0.5;
-        let far = 1.0 - share;
-        let (Some(was), Some(was_far)) = (old(share), old(far)) else {
-            return false;
-        };
-        let (Some(now), Some(now_far)) = (new(share), new(far)) else {
-            return false;
-        };
-        turned += len2d(now - (a + b - was)) + len2d(now_far - (a + b - was_far));
-        in_place += len2d(now_far - was) + len2d(now - was_far);
-        size += len2d(was - a) + len2d(was_far - a);
+    let fits = |miss: f64| miss <= IN_PLACE.max(2.0 * least);
+    Some(
+        match (
+            fits(turned) || fits(mirrored),
+            fits(turned_back) || fits(mirrored_back),
+        ) {
+            (_, false) => Way::Same,
+            (false, true) => Way::Other,
+            (true, true) if fits(turned) && !fits(turned_back) => Way::Same,
+            (true, true) => Way::Either,
+        },
+    )
+}
+
+/// How far the first points of `pairs` stay from the second ones, as a part of their size, when they
+/// are moved, scaled and turned to lie as near as they can, and when they are mirrored too. `None`
+/// for points that are all in one place.
+fn misses(pairs: impl Iterator<Item = (Vec2, Vec2)> + Clone) -> Option<[f64; 2]> {
+    let count = pairs.clone().count() as f64;
+    let zero = Vec2::new(0.0, 0.0);
+    let (p, q) = pairs
+        .clone()
+        .fold((zero, zero), |(p, q), (a, b)| (p + a, q + b));
+    let (p, q) = (p / count, q / count);
+    let (mut size, mut to) = (0.0, 0.0);
+    let (mut turn, mut mirror) = (zero, zero);
+    for (a, b) in pairs {
+        let (a, b) = (a - p, b - q);
+        size += a.x * a.x + a.y * a.y;
+        to += b.x * b.x + b.y * b.y;
+        turn += Vec2::new(a.x * b.x + a.y * b.y, a.x * b.y - a.y * b.x);
+        mirror += Vec2::new(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
     }
-    in_place > IN_PLACE * size && turned < in_place * 0.5
+    let both = size * to;
+    (both > 0.0 && both.is_finite()).then(|| {
+        [turn, mirror].map(|sum| {
+            (1.0 - (sum.x * sum.x + sum.y * sum.y) / both)
+                .max(0.0)
+                .sqrt()
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1394,11 +1457,9 @@ mod tests {
                 assert_eq!(bends.len(), 31);
                 let turned: f64 = bends.iter().map(|b| b.1).sum();
                 assert!((turned + FRAC_PI_2 * 31.0 / 32.0).abs() < 1e-12, "{turned}");
-                assert!(
-                    bends
-                        .iter()
-                        .all(|(p, _)| (len2d(*p - v(3.0, 3.0)) - 2.0).abs() < 1e-12)
-                );
+                assert!(bends
+                    .iter()
+                    .all(|(p, _)| (len2d(*p - v(3.0, 3.0)) - 2.0).abs() < 1e-12));
             }
         }
     }
@@ -2099,52 +2160,100 @@ mod tests {
         points.last().copied()
     }
 
-    /// Two teeth on each side of the origin, all upwards, with corners at every eighth of the
-    /// length: the points at a quarter, half and three quarters are on the axis, where half a turn
-    /// takes them to each other as reading from the other end does. The teeth tell. Teeth up on the
-    /// left and down on the right are the same after half a turn, and a corner a hair off makes no
-    /// turn of that.
+    fn way(old: &[Vec2], new: &[Vec2]) -> Option<Way> {
+        which_way(
+            |s| along_lines(old, s),
+            |s| along_lines(new, s),
+            |s| along_lines(new, 1.0 - s),
+        )
+    }
+
+    fn back(p: &[Vec2]) -> Vec<Vec2> {
+        p.iter().rev().copied().collect()
+    }
+
+    /// A curve that is like none of its images: moved, turned by any angle, scaled, mirrored, or
+    /// more than one of these, it runs as it did, and read from its other end the other way.
     #[test]
-    fn half_a_turn_is_told_from_reading_from_the_other_end() {
+    fn a_shape_tells_which_way_a_curve_runs() {
         let v = Vec2::new;
-        let teeth = |right: f64| -> Vec<Vec2> {
-            (-4..=4i32)
-                .map(|i| {
-                    let up = if i % 2 == 0 { 0.0 } else { 7.5 };
-                    v(f64::from(i) * 10.0, if i > 0 { up * right } else { up })
-                })
-                .collect()
-        };
-        let back = |p: &[Vec2]| p.iter().rev().copied().collect::<Vec<_>>();
-        let half_turn = |p: &[Vec2]| p.iter().map(|q| v(-q.x, -q.y)).collect::<Vec<_>>();
-        let told = |old: &[Vec2], new: &[Vec2]| {
-            turned_half_round(
-                [v(-40.0, 0.0), v(40.0, 0.0)],
-                |s| along_lines(old, s),
-                |s| along_lines(new, s),
-            )
-        };
-        let up = teeth(1.0);
-        assert!(told(&up, &half_turn(&up)));
-        assert!(!told(&up, &back(&up)));
-        let same = teeth(-1.0);
-        assert!(!told(&same, &half_turn(&same)) && !told(&same, &back(&same)));
+        let hook = [
+            v(10.0, 0.0),
+            v(20.0, 16.0),
+            v(45.0, 12.0),
+            v(70.0, 0.0),
+            v(72.0, -9.0),
+        ];
+        for degrees in [0.0, 35.0, 90.0, 180.0, 270.0] {
+            for (across, scale) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, 0.01), (1.0, 100.0)] {
+                let x = from_angle(f64::to_radians(degrees));
+                let there: Vec<Vec2> = hook
+                    .iter()
+                    .map(|p| (x * p.x + perp(x) * (p.y * across)) * scale + v(300.0, -40.0))
+                    .collect();
+                let what = format!("{degrees} {across} {scale}");
+                assert_eq!(way(&hook, &there), Some(Way::Same), "{what}");
+                assert_eq!(way(&hook, &back(&there)), Some(Way::Other), "{what}");
+            }
+        }
+        // With one corner more, which bends it a little.
+        let mut more = hook.to_vec();
+        more.insert(2, v(32.0, 15.0));
+        assert_eq!(way(&hook, &more), Some(Way::Same));
+        assert_eq!(way(&hook, &back(&more)), Some(Way::Other));
+    }
+
+    /// An arch that is its own mirror image, and teeth up on the left and down on the right, which
+    /// are the same after half a turn: from its other end each reads as an image of itself, so that
+    /// is either way. The arch turned by any angle runs as it did.
+    #[test]
+    fn a_shape_like_its_own_image_may_run_either_way() {
+        let v = Vec2::new;
+        let arch = [
+            v(-30.0, 0.0),
+            v(-18.0, 11.0),
+            v(0.0, 14.0),
+            v(18.0, 11.0),
+            v(30.0, 0.0),
+        ];
+        let mirrored = arch.map(|p| v(-p.x, p.y));
+        assert_eq!(way(&arch, &mirrored), Some(Way::Either));
+        assert_eq!(way(&arch, &back(&arch)), Some(Way::Either));
+        for turned in [
+            arch.map(|p| v(-p.x, -p.y)),
+            arch.map(|p| v(-p.y, p.x)),
+            arch,
+        ] {
+            assert_eq!(way(&arch, &turned), Some(Way::Same));
+        }
+        let teeth: Vec<Vec2> = (-4..=4i32)
+            .map(|i| {
+                let up = if i % 2 == 0 { 0.0 } else { 7.5 };
+                v(f64::from(i) * 10.0, if i > 0 { -up } else { up })
+            })
+            .collect();
+        let half_turn: Vec<Vec2> = teeth.iter().map(|p| v(-p.x, -p.y)).collect();
+        assert_eq!(way(&teeth, &half_turn), Some(Way::Either));
+        assert_eq!(way(&teeth, &back(&teeth)), Some(Way::Either));
+        // A corner a hair off tells nothing more.
         for corner in 1..8 {
-            let mut moved = back(&same);
+            let mut moved = back(&teeth);
             if let Some(p) = moved.get_mut(corner) {
                 p.y += 0.3;
             }
-            assert!(!told(&same, &moved), "{corner}");
+            assert_eq!(way(&teeth, &moved), Some(Way::Either), "{corner}");
         }
-        assert!(!turned_half_round(
-            [v(1.0, 1.0); 2],
-            |_| Some(v(0.0, 0.0)),
-            |_| Some(v(2.0, 2.0))
-        ));
-        assert!(!turned_half_round(
-            [v(0.0, 0.0), v(1.0, 0.0)],
-            |_| None,
-            |_| Some(v(0.0, 0.0))
-        ));
+    }
+
+    /// Another curve, one that is all in one place, and one without a point say nothing.
+    #[test]
+    fn another_shape_says_nothing_of_the_way() {
+        let v = Vec2::new;
+        let arch = [v(-30.0, 0.0), v(0.0, 14.0), v(30.0, 0.0)];
+        let zigzag = [v(0.0, 0.0), v(9.0, 40.0), v(18.0, 0.0), v(27.0, 40.0)];
+        assert_eq!(way(&arch, &zigzag), None);
+        assert_eq!(way(&arch, &[v(1.0, 1.0); 3]), None);
+        let along = |s| along_lines(&arch, s);
+        assert_eq!(which_way(|_| None, along, along), None);
     }
 }
