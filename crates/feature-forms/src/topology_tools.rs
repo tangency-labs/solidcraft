@@ -350,7 +350,7 @@ impl Cage {
             return Err(bad(&format!("there is no point {missing} to weld")));
         }
         let picked: BTreeSet<_> = among.iter().copied().collect();
-        let groups = self.groups_within(distance, |id| picked.is_empty() || picked.contains(&id), |_, _| true, &super::edit::named)?;
+        let groups = self.groups_within(distance, |id| picked.is_empty() || picked.contains(&id), None, &super::edit::named)?;
         if groups.is_empty() {
             let which = if picked.is_empty() { "two points" } else { "two of the picked points" };
             return Err(bad(&format!("no {which} on open rims, other than points of one face, lie within {distance} mm of each other")));
@@ -372,7 +372,7 @@ impl Cage {
             }
             format!("{} of the other Form", super::edit::named(&ids.iter().map(|id| id.saturating_sub(own)).collect::<Vec<_>>()))
         };
-        let groups = union.groups_within(distance, |_| true, |a, b| (a < own) != (b < own), &name)?;
+        let groups = union.groups_within(distance, |_| true, Some(own), &name)?;
         if groups.is_empty() {
             return Err(bad(&format!("no rim point of the other Form lies within {distance} mm of a rim point of this Form")));
         }
@@ -380,14 +380,15 @@ impl Cage {
         Ok((cage, map, WeldCount::of(&groups)))
     }
     /// The groups of rim points for a weld within `distance`: the points `allowed` takes, joined
-    /// by every pair at most `distance` apart that `pairs` takes and that are not points of one
-    /// face, and by chains of such pairs. Each group is sorted, the groups by their lowest point.
+    /// by every pair at most `distance` apart that are not points of one face, and by chains of
+    /// such pairs. With `own`, only a point below that number pairs with one from it on. Each
+    /// group is sorted, the groups by their lowest point.
     /// Refused where a chain joins two points of one face; `name` names points for that.
     fn groups_within(
         &self,
         distance: f64,
         allowed: impl Fn(usize) -> bool,
-        pairs: impl Fn(usize, usize) -> bool,
+        own: Option<usize>,
         name: &dyn Fn(&[usize]) -> String,
     ) -> Result<Vec<Vec<usize>>> {
         if !distance.is_finite() || distance <= 0.0 || distance > 10_000.0 {
@@ -408,8 +409,9 @@ impl Cage {
         // Work limits, so that a distance far too large answers quickly. Points in one cube whose
         // diagonal is the distance lie within it of each other; where two of them may pair, all of
         // them join into one, and more than 64 joined points leave no valid weld: they share a
-        // face or give one point more than 64 edges. The same holds for any group. And at most a
-        // million pairs that may join are looked at.
+        // face or give one point more than 64 edges. The same holds for any group. And at most 20
+        // million pairs are measured, and a million of those within the distance looked at.
+        const MAX_MEASURED_PAIRS: usize = 20_000_000;
         const MAX_CLOSE_PAIRS: usize = 1_000_000;
         const MAX_GROUP: usize = 64;
         let crowded = || bad(&format!("too many points lie within {distance} mm of one another; set a smaller distance"));
@@ -417,16 +419,20 @@ impl Cage {
         for (&id, &p) in rim.iter().zip(&points) {
             let (count, first, mixed) = crowd.entry(cad_geom::close_points::cell(p, reach / 3f64.sqrt())).or_insert((0, id, false));
             *count += 1;
-            *mixed |= pairs(*first, id);
+            // The ids ascend, so this Form's points come first.
+            *mixed |= own.is_none_or(|n| *first < n && n <= id);
             if *count > MAX_GROUP && *mixed {
                 return Err(crowded());
             }
         }
+        let split = own.map(|n| rim.partition_point(|&id| id < n));
+        if cad_geom::close_points::pairs_measured(&points, reach, split) > MAX_MEASURED_PAIRS {
+            return Err(crowded());
+        }
         let mut close = 0_usize;
-        let first = cad_geom::close_points::groups_within(&points, reach, |i, j| {
-            let Some((&a, &b)) = rim.get(i).zip(rim.get(j)).filter(|&(&a, &b)| pairs(a, b)) else { return false };
+        let first = cad_geom::close_points::groups_within(&points, reach, split, |i, j| {
             close += 1;
-            close <= MAX_CLOSE_PAIRS && !on_one_face(a, b)
+            close <= MAX_CLOSE_PAIRS && rim.get(i).zip(rim.get(j)).is_some_and(|(&a, &b)| !on_one_face(a, b))
         });
         if close > MAX_CLOSE_PAIRS {
             return Err(crowded());
@@ -454,16 +460,15 @@ impl Cage {
     /// The weld of the groups [`Cage::groups_within`] found, refused in words where it would not
     /// leave a valid cage or would put two points of one face at the same place.
     fn weld_groups_within(&self, groups: &[Vec<usize>], distance: f64) -> Result<(Self, BTreeMap<usize, usize>)> {
-        let weld = || {
-            self.validate()?;
-            let centred = |group: &Vec<usize>| {
+        let centred: Vec<_> = groups
+            .iter()
+            .map(|group| {
                 let set = self.weld_selection(group)?;
                 let centre = self.weld_centre(&set)?;
                 Ok((set, centre))
-            };
-            self.weld_groups_with_map(&groups.iter().map(centred).collect::<Result<Vec<_>>>()?)
-        };
-        let (cage, map) = weld().map_err(|error| {
+            })
+            .collect::<Result<_>>()?;
+        let (cage, map) = self.weld_groups_with_map(&centred).map_err(|error| {
             bad(&format!(
                 "welding the points within {distance} mm would not leave a valid cage ({}); the faces on both sides of a seam must run the same \
                  way round and meet along whole edges",

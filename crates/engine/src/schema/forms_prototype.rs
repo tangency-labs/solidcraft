@@ -687,7 +687,8 @@ pub struct Topology {
     #[serde(default = "full_blend")]
     pub blend: f64,
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
-    /// (only the picked `vertices` when there are any), instead of the picked points into one.
+    /// (only the picked `vertices` when there are any and, with symmetry on, their copies), instead
+    /// of the picked points into one.
     pub within: Option<f64>,
 }
 fn full_blend() -> f64 {
