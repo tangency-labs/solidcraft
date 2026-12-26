@@ -576,20 +576,22 @@ modeled cylinder, and the sharp edges that are not picked are cut open. A modele
 bend or a roll as in Convert, its inside radius measured in the body's own thickness. Round walls
 that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
 is still the rule's: the rule's thickness, taken into the material from the surface side, and
-the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
+the rule's bend radius, whatever the body's (but see `keep_radii` below), and the feature's
+warning says where they differ.
 To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.
 
-A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
-thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
-R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
-flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
-option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
-`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
-`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
-`new_rule` does not count.
+A rule has one bend radius, so by default every bend takes it. Take a part 1.5 mm thick with
+three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of R1.5 (of two
+radii that as many bends have, the smaller), all four bends of the sheet and of its flat pattern
+are R1.5, and the warning says where the body differs. With `keep_radii` (Keep Modeled Radii in
+the dialog), each modeled bend keeps its own inside radius instead: the fourth bend stays R2.6 and
+unfolds by R2.6, with the rule's K-factor. A sharp edge picked as a bend has no radius to keep and
+takes the rule's. `sheet.measure_body` lists the radius of each modeled bend in `bend_radii_mm`,
+so a script can check for a mix. It takes no `skip`, so the list can include bends on faces that
+`sheet.recognize` leaves out with `skip`, which `new_rule` does not count.
 
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}

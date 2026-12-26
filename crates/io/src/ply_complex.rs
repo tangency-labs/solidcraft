@@ -56,6 +56,10 @@ fn too_many() -> IoError {
     invalid(format!("more than {MAX_COLUMNS} properties"))
 }
 
+fn too_many_cells() -> IoError {
+    invalid(format!("more than {MAX_CELLS} edges or triangles"))
+}
+
 /// An index into `n` vertices, or `None` for anything else.
 fn index(v: f64, n: usize) -> Option<u32> {
     (v >= 0.0 && v < n as f64 && v.fract() == 0.0).then(|| u32::try_from(v as u64).ok()).flatten()
@@ -87,6 +91,8 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
     let (mut segments, mut triangles) = (Vec::new(), Vec::new());
     let mut row = vec![0.0f64; e_max(&h.elements)];
     let mut list: Vec<f64> = Vec::new();
+    // More edges or triangles than fit, before the vertices say whether they stay.
+    let mut over = false;
     for e in &h.elements {
         if e.count > body {
             return Err(invalid(format!("the file is too short for its {} {}", e.count, e.name)));
@@ -155,6 +161,9 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
                     }
                 }
             }
+            if over && xyz.is_none() {
+                continue;
+            }
             let v = |i: usize| row.get(i).copied().unwrap_or(0.0);
             // How many elements this row stands for: a vertex kept, a segment, a fan's triangles.
             let copies = if let Some([x, y, z]) = xyz {
@@ -208,9 +217,17 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
                 }
             }
             if segments.len() / 2 > MAX_CELLS || triangles.len() / 3 > MAX_CELLS {
-                return Err(invalid(format!("more than {MAX_CELLS} edges or triangles")));
+                if thin.spacing.is_none() {
+                    return Err(too_many_cells());
+                }
+                over = true;
+                segments = Vec::new();
+                triangles = Vec::new();
             }
         }
+    }
+    if whole && over {
+        return Err(too_many_cells());
     }
     if !whole {
         // Also those read before the vertices.
