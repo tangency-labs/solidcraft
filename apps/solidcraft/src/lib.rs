@@ -313,8 +313,6 @@ impl eframe::App for App {
         #[cfg(unix)]
         if system_quit::requested() {
             self.solve.force_close();
-            // Nor about the background programs still at work (update::at_quit).
-            solidcraft_ui_egui::update::at_quit::system_quit(&mut self.solve);
         }
         #[cfg(target_os = "windows")]
         self.reconcile_gl_titlebar(ctx);
@@ -443,7 +441,7 @@ impl eframe::App for App {
         #[cfg(target_os = "windows")]
         {
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            if let Some(delay) = self.wheel_gestures.update(raw, now, solidcraft_ui_egui::prefs::BrowserScrollWheel::Automatic) {
+            if let Some(delay) = self.wheel_gestures.update(raw, now, self.solve.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
             }
         }

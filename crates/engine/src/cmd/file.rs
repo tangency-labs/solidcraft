@@ -2808,16 +2808,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
         linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
     }
-    // Read the file's model if we did not take the kept one or need the names of a join's pieces.
-    let need_stale = !kept_taken || opened.doc.pieces_named_before;
-    let read_ok = read_ok && (!need_stale || read_stale(&mut file.stale, &mut unread));
+    // Even a kept model can need the file's names for pieces of a join or faces of a round.
+    let needs_names = opened.doc.pieces_named_before || opened.doc.rounds_named_before;
+    let read_ok = read_ok && ((kept_taken && !needs_names) || read_stale(&mut file.stale, &mut unread));
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
     let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, kept.filter(|_| read_ok)) };
     let mut opened = opened.located_with(Some(path), checked.chain.clone());
-    // The pieces a join of an older design split a body into, named as that design has them. One
-    // taken as saved is looked at when its rebuild ends.
-    if !rebuild && opened.doc.pieces_named_before {
+    // The pieces a join of an older design split a body into, named as that design has them, and the
+    // faces of its rounds, named as today. One taken as saved is looked at when its rebuild ends.
+    if !rebuild && needs_names {
         linked.extend(super::piece_names::settle_pieces(&mut opened, file.stale.as_ref()));
     }
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
@@ -4285,8 +4285,9 @@ impl Session {
         if let Some(keep) = keep {
             keep.write(&opened);
         }
-        if opened.doc.pieces_named_before {
-            // Only its pieces' names are taken from an older build's model (#37253).
+        if opened.doc.pieces_named_before || opened.doc.rounds_named_before {
+            // Only the names of its pieces and of its rounds' faces are taken from an older build's
+            // model (#37253, #36528).
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
             warnings.extend(super::piece_names::settle_pieces(&mut opened, stale.as_ref()));
         }
@@ -4422,7 +4423,9 @@ impl Session {
         if unpinned || dropped || session.pinned_more_than_places(before.clone()) || session.needs_rolled_back_body_name_pinning() {
             session.pin_rolled_back_body_names();
         }
-        if !std::sync::Arc::ptr_eq(&before, &session.doc) && session.kept_as_saved().iter().any(|k| k.remove.is_none()) {
+        if !std::sync::Arc::ptr_eq(&before, &session.doc)
+            && session.kept_as_saved().iter().any(|k| super::kept_body::rebuilt_not_removed(&session.doc, k))
+        {
             session.names_in_file = Some((before, session.doc.clone()));
         }
         session.follow_design_token();
@@ -11265,6 +11268,59 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(stepped.model.recomputed, 0);
         assert_eq!(stepped.doc.feature(11), first.doc.feature(11));
         assert_eq!(volumes(&stepped), volumes(&first));
+    }
+
+    /// #36528: each way a design opens gives a step on an older build's name for a face beside a round
+    /// the name of today, whether its joins' pieces are still to be named too or, as in a design 0.73.0
+    /// saved, are not. The step copies the top of a 40 x 30 mm block less its round of 2: 38 x 30 mm^2.
+    /// Where only the pieces are still to be named, no round's name is looked at. Opening leaves
+    /// nothing to save.
+    #[test]
+    fn each_way_of_opening_gives_round_faces_their_names_of_today() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "Body1"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[40, 15, 10]], "radius": 2})).unwrap();
+        let copy = json!({"faces": [[20, 15, 10]], "distance": 0, "body": "Body1", "body_name": "Copy", "name": "Copied"});
+        s.execute("surface.offset", &copy).unwrap();
+        let validation = solidcraft_kernel::Validation::default();
+        for (rounds, pieces) in [(true, false), (true, true), (false, true)] {
+            let mut doc = (*s.doc).clone();
+            let copied = doc.features.iter_mut().find(|f| f.name == "Copied").unwrap();
+            assert_eq!(copied.face_names, ["F1:+z"]);
+            copied.face_names = vec!["F2:blend(F1:+x|F1:+z)#3".to_string()];
+            let named = if rounds { ["F1:+z".to_string()] } else { [copied.face_names[0].clone()] };
+            (doc.rounds_named_before, doc.pieces_named_before) = (rounds, pieces);
+            let bytes = solidcraft_io::write_design_container(&doc).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            for way in ["command", "stepped", "headless"] {
+                let path = dir.path().join(format!("{way}.sc"));
+                std::fs::write(&path, &bytes).unwrap();
+                let params = json!({"path": path});
+                // Opened again, it is the same: the file still has the older name.
+                for time in ["first", "again"] {
+                    let mut opened = Session::default();
+                    match way {
+                        "command" => drop(opened.execute("doc.open", &params).unwrap()),
+                        "stepped" => {
+                            let mut steps = super::open_steps::OpenSteps::start(&params, validation).unwrap().unwrap();
+                            while steps.step() {}
+                            steps.finish(&mut opened).unwrap();
+                        }
+                        _ => opened = Session::opened_container_at(&bytes, path.to_str().unwrap(), validation, true).unwrap().0,
+                    }
+                    let what = format!("{way}, {time}, rounds: {rounds}, pieces: {pieces}");
+                    let step = opened.doc.find_feature("Copied").unwrap();
+                    assert_eq!(step.face_names, named, "{what}");
+                    if rounds {
+                        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{what}");
+                        let area = solidcraft_kernel::measure(&opened.model.state().body("Copy").unwrap().body).unwrap().area;
+                        assert!((area - 38.0 * 30.0).abs() < 1e-6, "{what}: {area}");
+                    }
+                    assert!(!opened.doc.rounds_named_before && !opened.doc.pieces_named_before, "{what}");
+                    assert!(!opened.is_dirty() && opened.undo.is_empty(), "{what}");
+                }
+            }
+        }
     }
 
     #[test]

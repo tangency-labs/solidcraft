@@ -2332,6 +2332,189 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
     }
 }
 
+/// #34473's plate: a 20 mm plate with a 50° tip, its top edges rounded 5 mm ("Round").
+fn rounded_tip_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 105, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": [[-685.56, 952.4], [-535.56, 952.4], [-535.56, 1012.4], [-635.7117, 1012.4]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 20, "body_name": "Pad", "name": "Pad"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({
+            "edges": [[-610.56, 125, -952.4], [-535.56, 125, -982.4], [-585.6358, 125, -1012.4], [-660.6358, 125, -982.4]],
+            "radius": "5", "body": "Pad", "name": "Round"
+        }),
+    );
+    s
+}
+
+/// The volume of `body` after #34473's later round: the tip's vertical edge (at height `y`)
+/// rounded 4.8 mm with its tangent chain.
+fn round_the_tip(s: &mut Session, body: &str, y: f64) -> f64 {
+    let params = json!({"edges": [[-685.56, y, -952.4]], "radius": "4.8", "tangent_chain": true, "body": body, "name": "MitreFillet"});
+    s.execute("solid.fillet", &params).unwrap_or_else(|e| panic!("the tip of {body}: {e}"));
+    valid_volume(s, body)
+}
+
+/// #34473: a 20 mm plate with a 50° tip, its top edges rounded 5 mm, then the tip's vertical edge
+/// rounded 4.8 mm with its tangent chain (the vertical edge and the mitre where the two top rounds
+/// meet). The plate as the Round left it builds; the same plate moved by nothing, or mirrored, is
+/// refused ("SMLib's result is not a closed solid"). Neither changes the shape: a move by zero is
+/// the identity and a mirror image is congruent, so each takes the original's round and its volume.
+/// On the original the later round meets the Round's mitre and is made with the Round's edges
+/// again from the plate before them (the kernel's record of a body's rounds, `Body::rounds`);
+/// the move and the mirror leave the moved body no such record, so the round is made on the
+/// rounded plate alone, which SMLib leaves open.
+#[test]
+fn a_moved_or_mirrored_rounded_tip_takes_the_round_its_original_takes() {
+    let mut original = rounded_tip_plate();
+    let want = round_the_tip(&mut original, "Pad", 112.5);
+
+    let mut moved = rounded_tip_plate();
+    run(&mut moved, "solid.move", json!({"bodies": ["Pad"], "translate": [0, 0, 0]}));
+    let got = round_the_tip(&mut moved, "Pad", 112.5);
+    assert!((got - want).abs() <= 1e-6 * want, "moved by nothing: {got} vs {want}");
+
+    let mut mirrored = rounded_tip_plate();
+    run(&mut mirrored, "solid.mirror", json!({"bodies": ["Pad"], "plane": {"origin": [0, 105, 0], "normal": [0, 1, 0]}}));
+    let got = round_the_tip(&mut mirrored, "Pad (2)", 97.5);
+    assert!((got - want).abs() <= 1e-6 * want, "mirrored: {got} vs {want}");
+}
+
+/// #34473 saved and opened again: the copy taken from the file's saved model (nothing evaluated
+/// again) still takes the later round. The saved model keeps the rounds a move or a mirror carried
+/// as the body moved and the move's matrix, and reading moves them again; a model that kept only
+/// the rounds that made a body opened the copy without them, and the round was made on the
+/// rounded plate alone, which SMLib leaves open ("not a closed solid").
+#[test]
+fn a_reopened_moved_or_mirrored_rounded_tip_takes_the_round_its_original_takes() {
+    let mut original = rounded_tip_plate();
+    let want = round_the_tip(&mut original, "Pad", 112.5);
+    let reopened = |s: &Session| {
+        let saved = s.model.saved(&s.doc).expect("the model can be saved");
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let kept = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().geometry().expect("the file keeps its model");
+        let opened = Session::opened(solidcraft_io::read_design(&bytes).unwrap(), Some(&kept));
+        assert_eq!(opened.model.last_recomputed, 0, "taken from the file, not evaluated");
+        opened
+    };
+    for (what, command, params, body, y) in [
+        ("moved by nothing", "solid.move", json!({"bodies": ["Pad"], "translate": [0, 0, 0]}), "Pad", 112.5),
+        ("mirrored", "solid.mirror", json!({"bodies": ["Pad"], "plane": {"origin": [0, 105, 0], "normal": [0, 1, 0]}}), "Pad (2)", 97.5),
+    ] {
+        let mut s = rounded_tip_plate();
+        run(&mut s, command, params);
+        let mut opened = reopened(&s);
+        let got = round_the_tip(&mut opened, body, y);
+        assert!((got - want).abs() <= 1e-6 * want, "{what}, reopened: {got} vs {want}");
+    }
+}
+
+/// #34474 review: a 40 × 40 × 20 plate ("Plate") with a 20 × 20 pocket 12 deep, the pocket's
+/// rim edges at its inside corner `(10, 10, 20)` rounded 3 mm ("Rim"), which meet in a mitre.
+fn rounded_pocket_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Plate", "name": "Plate"}));
+    let pocket = json!({"corner": [10, 10, 8], "length": 20, "width": 20, "height": 20, "operation": "cut", "targets": ["Plate"], "name": "Pocket"});
+    run(&mut s, "solid.box", pocket);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 10, 20], [10, 20, 20]], "radius": "3", "body": "Plate", "name": "Rim"}));
+    s
+}
+
+/// The mitre seam where the Rim's two rounds meet, at the pocket's inside corner.
+const POCKET_SEAM: [f64; 3] = [9.121320343559642, 9.121320343559642, 19.121320343559642];
+
+/// #34474 review: the pocket's mitre seam picked alone, rounded 1 mm without its tangent chain.
+/// On the plate the Rim made it is refused, as in 0.69.0 and main (it has no round of its own).
+/// On a copy, moved (by nothing or by 10 mm) or mirrored, 0.69.0 and main kept no rounds on
+/// record and rounded the seam as an edge of its own: one closed solid of 27120.686664 mm³
+/// (27120.154840 before it; 0.69.0's command line, SMLib's check after each step, gives
+/// 27120.68666370885 for the moved copies and 27120.68666370884 for the mirrored one). The copy
+/// now carries the Rim's rounds; the seam is still between them alone, so it is taken with the
+/// rounds the copy was made by (none), as before.
+#[test]
+fn a_pocket_mitre_seam_picked_alone_on_a_moved_or_mirrored_copy_is_rounded_as_in_0_69_0() {
+    let seam = |s: &mut Session, body: &str, at: [f64; 3]| {
+        let params = json!({"edges": [at], "radius": "1", "tangent_chain": false, "body": body, "name": "Seam"});
+        s.execute("solid.fillet", &params)
+    };
+    let mut original = rounded_pocket_plate();
+    let refused = seam(&mut original, "Plate", POCKET_SEAM).expect_err("the seam on the original has no round of its own");
+    assert!(refused.to_string().contains("where earlier rounds meet (a mitre)"), "{refused}");
+
+    let [x, y, z] = POCKET_SEAM;
+    for (what, command, params, body, at) in [
+        ("moved by nothing", "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 0]}), "Plate", POCKET_SEAM),
+        ("moved by 10 mm", "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}), "Plate", [x + 10.0, y, z]),
+        (
+            "mirrored",
+            "solid.mirror",
+            json!({"bodies": ["Plate"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}),
+            "Plate (2)",
+            [100.0 - x, y, z],
+        ),
+    ] {
+        let mut s = rounded_pocket_plate();
+        run(&mut s, command, params);
+        seam(&mut s, body, at).unwrap_or_else(|e| panic!("{what}: the seam on the copy is rounded as 0.69.0 and main round it: {e}"));
+        let got = valid_volume(&mut s, body);
+        assert!((got - 27120.686664).abs() <= 1e-6, "{what}: {got} vs 0.69.0's and main's 27120.686664");
+    }
+}
+
+/// #34474 review: a prism on `points` ("A"), its top edges rounded `top` and its bottom edges
+/// `bottom` (none where `None`), mirrored in x = -60, then the copy's upright edge at
+/// (-120, 0, `at`) rounded `radius` with its tangent chain: what that round takes off the copy.
+fn taken_by_the_upright_round_of_a_mirrored_prism(points: [[f64; 2]; 4], height: f64, top: f64, bottom: Option<f64>, at: f64, radius: f64) -> f64 {
+    let rim = |z: f64| -> Vec<[f64; 3]> {
+        let next = points.iter().cycle().skip(1);
+        points.iter().zip(next).map(|(a, b)| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), z]).collect()
+    };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": height, "body_name": "A", "sketch": "S"}));
+    run(&mut s, "solid.fillet", json!({"edges": rim(height), "radius": top, "body": "A", "tangent_chain": true}));
+    if let Some(bottom) = bottom {
+        run(&mut s, "solid.fillet", json!({"edges": rim(0.0), "radius": bottom, "body": "A", "tangent_chain": true}));
+    }
+    run(&mut s, "solid.mirror", json!({"bodies": ["A"], "plane": {"origin": [-60, 0, 0], "normal": [1, 0, 0]}}));
+    let before = valid_volume(&mut s, "A (2)");
+    run(&mut s, "solid.fillet", json!({"edges": [[-120.0, 0.0, at]], "radius": radius, "body": "A (2)", "tangent_chain": true}));
+    before - valid_volume(&mut s, "A (2)")
+}
+
+/// #34474 review, first kind (11 of 12): top edges 4 mm, bottom edges 2 mm, then a 60° upright edge
+/// of the mirrored copy 2 mm. Blending it again with the rounds the mirror carried fails, as it does
+/// on the original ("Corner Edge Computation Failure"); the copy takes the round with the rounds made
+/// on it (none), as 0.72.0 and main do. By hand, with `K = √3 − π/3` what a unit round takes of a 60°
+/// corner's section: 24 mm of sharp corner `K · 4 · 24`, the 2 mm bottom rim `K · 2 · 2³/3`, and
+/// under the 4 mm top rim 6.912764154956 (the ball's centre runs up a quarter ellipse; the area it
+/// leaves, integrated over the rim's height): 76.311227467 mm³.
+#[test]
+fn a_mirrored_prism_takes_an_upright_round_its_carried_rounds_do_not_blend_with() {
+    let points = [[0.0, 0.0], [50.0, 0.0], [50.0, 34.64101615137754], [20.000000000000004, 34.64101615137754]];
+    let k = 3f64.sqrt() - std::f64::consts::PI / 3.0;
+    let want = k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912764154956;
+    let taken = taken_by_the_upright_round_of_a_mirrored_prism(points, 30.0, 4.0, Some(2.0), 13.5, 2.0);
+    assert!((taken - want).abs() < 1e-6, "{taken} vs {want}");
+}
+
+/// #34474 review, second kind (1 of 12): top edges 3 mm, then a 60° upright edge 3 mm, which the
+/// original takes; on the mirrored copy the blend with the carried rounds comes out open ("not a
+/// closed solid") and the round is made with the copy's own. By hand 17 mm of sharp corner and the
+/// 3 mm rim, whose corner is a sphere's: `K (9 · 17 + 2 · 3³/3) = K · 171` = 117.109906840 mm³.
+#[test]
+fn a_mirrored_prism_takes_the_upright_round_its_original_takes_where_the_blend_comes_out_open() {
+    let points = [[0.0, 0.0], [50.0, 0.0], [70.0, 34.64101615137754], [20.000000000000004, 34.64101615137754]];
+    let want = (3f64.sqrt() - std::f64::consts::PI / 3.0) * 171.0;
+    let taken = taken_by_the_upright_round_of_a_mirrored_prism(points, 20.0, 3.0, None, 9.0, 3.0);
+    assert!((taken - want).abs() < 1e-6, "{taken} vs {want}");
+}
+
 /// #35335: one fillet rounds the 1,024 upright edges of 256 studs; it took at most 1,000 edges.
 /// A 132 × 132 × 3 plate with 16 × 16 studs 4 × 4 × 3 on it, 8 apart, is 52272 + 256 × 48 =
 /// 64560 mm³. Each upright edge rounded with r = 0.5 takes off r²(1 − π/4) × 3, so the 1,024 take
