@@ -2569,8 +2569,9 @@ jobs:
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of
-  # the tests from it, and the doctests and the solids report (neither fits in an archive) in a job
-  # of their own. Every test the single job ran still runs once: `--partition count:i/6` cuts the
+  # the tests from it, and the `profile` feature's tests, which need a kernel built with it, in a job
+  # of their own. The doctests and the solids report (neither fits in an archive) run in the build job.
+  # Every test the single job ran still runs once: `--partition count:i/6` cuts the
   # archive's test list into six disjoint parts, and each shard prints its count in its summary.
   # `SolidCore checks (tests)` below is the one result the rest of the workflow reads.
   solidcore-tests-build:
