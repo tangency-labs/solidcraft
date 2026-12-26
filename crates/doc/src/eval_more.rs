@@ -2195,6 +2195,17 @@ fn no_free_edge(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>,
                             && mb.body.classify_point(p).is_ok_and(|class| class != kernel::PointClass::Outside)
                     })
             });
+            // A saved body's edge need not be one of the sheet's this version builds.
+            let saved = st.surface_sheets.iter().find(|sheet| {
+                sheet.shown_as_saved
+                    && st.body(&sheet.body).is_some_and(|mb| mb.body.classify_point(p).is_ok_and(|class| class != kernel::PointClass::Outside))
+            });
+            if let Some(sheet) = saved {
+                return DocError::Invalid(format!(
+                    "`{}` is shown as it was saved, and no free edge of the sheet this version of SolidCraft builds lies at ({:.3}, {:.3}, {:.3}): choose Use Rebuilt Body (timeline.use_rebuilt) first",
+                    sheet.body, p.x, p.y, p.z
+                ));
+            }
             let hint = if disconnected {
                 "the body includes a joined piece that is not connected to the sheet: pick a free edge on the sheet"
             } else {

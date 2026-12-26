@@ -1956,9 +1956,16 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     // (#18292). Designs that already have such a feature open and evaluate as before.
     let lost = before.surface_sheets.iter().find_map(|old| {
         let lost = old.altered_by.as_ref()?;
-        s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none()).then(|| (old.body.clone(), lost.clone()))
+        s.model.state().surface_sheets.iter().any(|now| now.body == old.body && now.altered_by.is_none()).then(|| (old, lost.clone()))
     });
-    if let Some((body, lost)) = lost {
+    if let Some((old, lost)) = lost {
+        let body = &old.body;
+        if old.shown_as_saved {
+            return Err(EngineError::Other(format!(
+                "`{body}` is shown as it was saved, and a sheet metal feature is built on the body this version of SolidCraft builds: \
+                 choose Use Rebuilt Body (timeline.use_rebuilt) first"
+            )));
+        }
         return Err(EngineError::Other(format!(
             "`{body}` is rebuilt from its sheet metal features, which would lose what {lost} changed (not supported yet): \
              add {lost} after the sheet metal features, or remove it"

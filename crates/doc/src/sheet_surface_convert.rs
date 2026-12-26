@@ -4611,6 +4611,10 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// Whether `altered_by` keeps the body as it was saved, where this version builds the sheet's
+    /// differently (see [`crate::kept_as_saved`]): `timeline.use_rebuilt` shows the sheet's again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_as_saved: bool,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
     /// in the body's frame, column-major. The perforation holes, which are not in the body, are
     /// scaled by it (see [`crate::sheet_surface_perforation`]).
@@ -5162,6 +5166,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            shown_as_saved: false,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5402,6 +5407,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            shown_as_saved: false,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5441,6 +5447,10 @@ impl SurfaceSheet {
     pub fn flat_matches_body(&self) -> Result<()> {
         match &self.altered_by {
             None => Ok(()),
+            Some(_) if self.shown_as_saved => Err(DocError::Invalid(format!(
+                "`{}` is shown as it was saved, and this version of SolidCraft builds it differently, so its flat pattern, DXF and bend table would not match it: choose Use Rebuilt Body (timeline.use_rebuilt) first",
+                self.body
+            ))),
             Some(feature) => Err(DocError::Invalid(format!(
                 "not supported yet: the flat pattern of `{}` can't include {feature}, which changed the body after its sheet metal features, so the flat pattern, DXF and bend table would not match the part; remove or suppress {feature}, or make that shape with sheet metal features",
                 self.body

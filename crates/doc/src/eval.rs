@@ -5259,6 +5259,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if !cfg!(feature = "mesh-convert") && matches!(f.kind, FeatureKind::MeshConvert { .. }) {
         ("mesh-convert", "off").hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Import { .. })
+        && doc.features.iter().any(|x| x.kind.is_sheet())
+        && crate::kept_as_saved(doc).iter().any(|kept| kept.base == f.id)
+    {
+        // Saved designs that keep a sheet metal body as it was saved, with the flat pattern of the
+        // rebuilt one still given for it, mark it once.
+        "sheet-kept-as-saved-has-no-flat".hash(&mut h);
+    }
     // An import whose checks healed its parts is the healed import ([`ImportDigests::heals`]).
     if let Some(digest) = steps.heal_digest(f.id) {
         digest.hash(&mut h);
@@ -14123,7 +14131,7 @@ impl Model {
                             }
                         }
                     }
-                    track_altered_sheets(&state, &mut next, f, &mut warning);
+                    track_altered_sheets(doc, &state, &mut next, f, &mut warning);
                     note_join_apart(doc, &state, &next, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
                 }
@@ -16389,8 +16397,9 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
 /// the body from its sheet (a sheet metal feature, or one that changes the sheet) clears the
 /// mark, and says that the change it drops is not kept. Features that move whole bodies or only
 /// mark their faces (a cosmetic thread, not a modelled one, which cuts material) leave the flat
-/// pattern as it was.
-fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature, warning: &mut Option<String>) {
+/// pattern as it was. The base feature that keeps a body as it was saved marks its sheet, which is
+/// the rebuilt body's.
+fn track_altered_sheets(doc: &Document, before: &ModelState, after: &mut ModelState, f: &Feature, warning: &mut Option<String>) {
     if matches!(
         f.kind,
         FeatureKind::Move { .. }
@@ -16404,6 +16413,18 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     ) {
         return;
     }
+    if matches!(f.kind, FeatureKind::Import { .. })
+        && !after.surface_sheets.is_empty()
+        && let Some(kept) = crate::kept_as_saved(doc).into_iter().find(|kept| kept.base == f.id)
+        && let Some(i) = after.surface_sheets.iter().position(|sk| sk.body == kept.rebuilt)
+        && let Some(sk) = after.surface_sheets.get_mut(i)
+    {
+        sk.body = kept.body;
+        sk.altered_by = Some(f.name.clone());
+        sk.shown_as_saved = true;
+        sk.parts.clear();
+        return;
+    }
     // Every feature comes here: a sheet is changed (copied, when another state shares it) only
     // when its mark is cleared.
     for i in 0..after.surface_sheets.len() {
@@ -16415,10 +16436,9 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
             && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {
-            append_warning(
-                warning,
-                format!("`{}` is rebuilt from its sheet metal features: what {lost} changed is not kept (not supported yet)", sk.body),
-            );
+            let lost =
+                if std::mem::take(&mut sk.shown_as_saved) { "the shape it was saved with".to_string() } else { format!("what {lost} changed") };
+            append_warning(warning, format!("`{}` is rebuilt from its sheet metal features: {lost} is not kept (not supported yet)", sk.body));
         }
     }
 }
