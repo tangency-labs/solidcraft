@@ -1092,6 +1092,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
     part.massless_bodies.retain(|b| property_bodies.contains(b));
+    part.body_masses.retain(|b, _| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
     // The host's root colour belongs to the assembly. Only marks on objects in the new file travel with it.

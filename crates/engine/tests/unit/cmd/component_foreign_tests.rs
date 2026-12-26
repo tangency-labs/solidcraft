@@ -476,13 +476,14 @@ fn a_copied_body_keeps_its_print_face_plastic_rule_and_edge_settings() {
 
 /// Bodies copied in another design paste made of what they were made of and looking as they
 /// looked there, as a copy in their own design does: their material (one that design defines
-/// comes along), their own look, else the look of the component they were in.
+/// comes along), the mass they are given, their own look, else the look of the component they were in.
 #[test]
 fn bodies_from_another_design_keep_their_material_and_look() {
     let mut source = design("Bracket");
     run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
     run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Brass"}));
     run(&mut source, "appearance.assign", json!({"bodies": ["Cube"], "color": "#abcdef"}));
+    run(&mut source, "body.mass", json!({"body": "Cube", "mass": 0.25}));
     let (part, at) = created(&mut source, "Part");
     run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Peg"}));
     run(&mut source, "material.create", json!({"name": "Alloy", "density_g_cm3": 20.0}));
@@ -499,6 +500,7 @@ fn bodies_from_another_design_keep_their_material_and_look() {
     assert_eq!(out["bodies"], json!(["Cube (2)", "Peg"]));
     assert_eq!(s.doc.body_material("Cube (2)"), "Brass");
     assert_eq!(s.doc.body_material("Peg"), "Alloy");
+    assert_eq!((s.doc.body_mass("Cube (2)"), s.doc.body_mass("Cube"), s.doc.body_mass("Peg")), (Some(0.25), None, None));
     assert_eq!(s.doc.user_material("Alloy").map(|m| m.density), Some(20.0));
     assert_eq!(s.doc.appearances.bodies.get("Cube (2)").map(|look| look.color), Some([0xab, 0xcd, 0xef]));
     assert_eq!(s.doc.appearances.bodies.get("Peg").map(|look| look.color), Some([0x12, 0x34, 0x56]));

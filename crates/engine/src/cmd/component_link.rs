@@ -1684,6 +1684,8 @@ struct SourceProperties {
     folder: Vec<String>,
     /// The design leaves this body out of the mass (`body.mass`), so the link does too (#37781).
     massless: bool,
+    /// The mass the design gives this body with `body.mass` (kg).
+    mass: Option<f64>,
 }
 
 struct LruNode<K, V> {
@@ -3808,7 +3810,8 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             };
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
-            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless }
+            let mass = part.doc.body_mass(key);
+            SourceProperties { material, definition, appearance, faces, threads: Vec::new(), hidden, hidden_at, folder, massless, mass }
         })
         .collect();
     let mut counts = std::collections::HashMap::new();
@@ -4312,6 +4315,33 @@ pub(super) fn keep_mass_set_here(s: &mut Session, bodies: &[String]) {
     }
 }
 
+/// Gives the linked body `name` what its source body says of its mass (left out, or a given mass),
+/// unless `body.mass` set it in this design, and records in `next` what the source says. Whether the
+/// body changed.
+fn inherit_mass(s: &mut Session, name: &str, source: &SourceProperties, next: &mut LinkedBodyProperties) -> bool {
+    let left_out_here = !s.doc.adds_mass(name);
+    let given_here = s.doc.body_masses.get(name).copied();
+    // An earlier version kept no record of a choice made here: a body that differs from what the
+    // link last took was set by hand, whatever the source says now.
+    next.mass_set_here |= left_out_here != next.massless.unwrap_or(false) || given_here != next.given_mass.and_then(|mass| mass.kg);
+    next.massless = Some(source.massless);
+    next.given_mass = Some(solidcraft_doc::LinkedMass { kg: source.mass });
+    if next.mass_set_here || (left_out_here == source.massless && given_here == source.mass) {
+        return false;
+    }
+    let doc = s.doc_mut();
+    if source.massless {
+        doc.massless_bodies.insert(name.to_string());
+    } else {
+        doc.massless_bodies.remove(name);
+    }
+    match source.mass {
+        Some(kg) => doc.body_masses.insert(name.to_string(), kg),
+        None => doc.body_masses.remove(name),
+    };
+    true
+}
+
 /// Every body the link feature `feature` made, a later feature's removals included, each with the
 /// slot of the linked body it came from. (Those still in the model when the feature has no result.)
 fn made_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
@@ -4523,9 +4553,9 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 /// to merge, and prunes only the copies the links hold, which are referenced by being held).
 /// It is set once this link has ended the same way.
 ///
-/// Without `take_mass` the bodies left out of the mass stay as they are, and a link without a record
-/// of them stays so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo
-/// step, so it must not change what the design weighs.
+/// Without `take_mass` the bodies keep the mass they have, and a link with no record of it stays
+/// so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo step, so it
+/// must not change what the design weighs.
 fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], take_mass: bool, settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
@@ -4608,23 +4638,8 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         let (faces, face_changed) = inherit_faces(s, name, source, old);
         next.faces = Some(faces);
         changed |= face_changed;
-        // Left out of the mass as the source body is, unless `body.mass` set it here. An earlier
-        // version kept no record of that: a body it left out was left out by hand, whatever the
-        // source says now.
         if take_mass {
-            let left_out_here = !s.doc.adds_mass(name);
-            let took = old.and_then(|old| old.massless).unwrap_or(false);
-            next.mass_set_here |= left_out_here != took;
-            if !next.mass_set_here && left_out_here != source.massless {
-                changed = true;
-                let doc = s.doc_mut();
-                if source.massless {
-                    doc.massless_bodies.insert(name.clone());
-                } else {
-                    doc.massless_bodies.remove(name);
-                }
-            }
-            next.massless = Some(source.massless);
+            changed |= inherit_mass(s, name, source, &mut next);
         }
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
@@ -4633,7 +4648,8 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
     // A body a later feature removed is not visited above: without this record, a link of an
     // earlier version would have its design evaluated at every update.
     for left in inherited.iter_mut().filter(|p| take_mass && p.faces.is_some()) {
-        left.massless = left.massless.or(Some(false));
+        left.massless.get_or_insert(false);
+        left.given_mass.get_or_insert_default();
     }
     if !appearance_changes.is_empty() {
         let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
@@ -8013,6 +8029,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
     doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
+    doc.body_masses.retain(|name, _| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
     doc.plastic.assigned.retain(|name, _| !stale.contains(name.as_str()));
     for g in doc.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {

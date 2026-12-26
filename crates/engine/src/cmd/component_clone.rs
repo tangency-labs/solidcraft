@@ -1657,6 +1657,9 @@ fn build_to(
         if !source.adds_mass(old) {
             scratch.doc_mut().massless_bodies.insert(new.clone());
         }
+        if let Some(mass) = source.body_masses.get(old) {
+            scratch.doc_mut().body_masses.insert(new.clone(), *mass);
+        }
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }

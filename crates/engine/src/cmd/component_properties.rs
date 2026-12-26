@@ -322,10 +322,33 @@ pub(super) const BODY_MASS_CONTRACT: crate::schema::TypedContract<crate::schema:
 /// tendon drawn along its route) keeps its material and look and weighs nothing.
 pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "body.mass";
-    let include = match p.get("include") {
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`include` must be true or false"))?,
-        None => return Err(bad(cmd, "give `include`: false leaves the bodies out of the mass, true counts them")),
+    let include = match p.get("include").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(cmd, "`include` must be true or false"))?),
+        None => None,
     };
+    // `mass`: absent keeps the given mass; null takes it off; a number gives it.
+    let mass: Option<Option<f64>> = match p.get("mass") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => match v.as_f64() {
+            Some(kg) if kg.is_finite() && kg > 0.0 && kg <= solidcraft_doc::Document::MAX_BODY_MASS => Some(Some(kg)),
+            _ => {
+                return Err(bad(
+                    cmd,
+                    format!("`mass` must be a mass in kg above 0 and at most {}, or null", solidcraft_doc::Document::MAX_BODY_MASS),
+                ));
+            }
+        },
+    };
+    if include.is_none() && mass.is_none() {
+        return Err(bad(cmd, "give `include` (false leaves the bodies out of the mass, true counts them), `mass` (kg, or null), or both"));
+    }
+    if include == Some(false) && matches!(mass, Some(Some(_))) {
+        return Err(bad(cmd, "a body left out of the mass (`include: false`) weighs nothing: it takes no `mass`"));
+    }
+    if matches!(mass, Some(Some(_))) && (p.get("bodies").is_some_and(|v| !v.is_null()) || p.get("component").is_some_and(|v| !v.is_null())) {
+        return Err(bad(cmd, "give a `mass` with one `body`: each body is given its own"));
+    }
     let state = s.model.state();
     // A `body` that is not a name is refused here, not read as missing (which would let a
     // `component` beside it set all of that component's bodies).
@@ -366,14 +389,35 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let doc = s.doc_mut();
     for b in &bodies {
-        if include {
-            doc.massless_bodies.remove(b);
-        } else {
-            doc.massless_bodies.insert(b.clone());
+        match include {
+            Some(true) => {
+                doc.massless_bodies.remove(b);
+            }
+            Some(false) => {
+                doc.massless_bodies.insert(b.clone());
+                doc.body_masses.remove(b);
+            }
+            None => {}
+        }
+        match mass {
+            Some(Some(kg)) => {
+                // A body given a mass weighs it, so it is in the mass.
+                doc.massless_bodies.remove(b);
+                doc.body_masses.insert(b.clone(), kg);
+            }
+            Some(None) => {
+                doc.body_masses.remove(b);
+            }
+            None => {}
         }
     }
     crate::cmd::component_link::keep_mass_set_here(s, &bodies);
-    Ok(json!({"bodies": bodies, "include": include}))
+    let first = bodies.first().map(String::as_str).unwrap_or_default();
+    let mut out = json!({"bodies": bodies, "include": s.doc.adds_mass(first)});
+    if let Some(kg) = s.doc.body_mass(first) {
+        out["mass"] = json!(kg);
+    }
+    Ok(out)
 }
 
 pub(super) const BODY_EDGE_LINES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyEdgeLinesParams> =
@@ -724,7 +768,8 @@ fn measure_together(
             body_volume = measured.volume;
         }
         let density = doc.density(&body.name);
-        let body_mass = body_volume * density / 1000.0;
+        // A body given a mass (`body.mass`) weighs that (kg, here in g); its inertia scales with it.
+        let body_mass = doc.body_mass(&body.name).map_or(body_volume * density / 1000.0, |kg| kg * 1000.0);
         let closed = measured.closed;
         // The body's spread with the exact mass, so the tensor agrees with the mass shown.
         let body_inertia = spread

@@ -909,8 +909,9 @@ impl CopiedModel {
 }
 
 /// What the copied bodies `names` of `session` are made of and look like, in a design holding
-/// nothing else: each one's material (a material the design defines with its definition) and its
-/// look, its own or else its component's. A pasted body is made of and looks like that.
+/// nothing else: each one's material (a material the design defines with its definition), the mass it
+/// is given (`body.mass`) and its look, its own or else its component's. A pasted body is made of,
+/// weighs and looks like that.
 fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     let mut doc = Document::new(&session.doc.name);
     let state = session.model.state();
@@ -922,6 +923,9 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
                 doc.user_materials.push(defined.clone());
             }
             doc.materials.insert(name.clone(), material.to_string());
+        }
+        if let Some(mass) = session.doc.body_mass(name) {
+            doc.body_masses.insert(name.clone(), mass);
         }
         let component = state.body(name).map(|body| session.doc.model_body_component(body)).filter(|c| *c != 0);
         let look = session.doc.appearances.bodies.get(name).or_else(|| component.and_then(|c| session.doc.appearances.components.get(&c)));
@@ -5965,6 +5969,12 @@ impl Session {
                     self.doc_mut().massless_bodies.insert(copy.clone());
                     changed = true;
                 }
+                if !self.doc.body_masses.contains_key(&copy)
+                    && let Some(mass) = self.doc.body_masses.get(&source).copied()
+                {
+                    self.doc_mut().body_masses.insert(copy.clone(), mass);
+                    changed = true;
+                }
                 if !self.doc.collision_shapes.contains_key(&copy)
                     && let Some(shape) = self.doc.collision_shapes.get(&source).copied()
                 {
@@ -9661,6 +9671,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         edgeless_bodies,
         triangle_edge_bodies,
         massless_bodies,
+        body_masses,
         user_materials,
         appearances,
         identification,
@@ -9741,6 +9752,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *edgeless_bodies == b.edgeless_bodies
         && *triangle_edge_bodies == b.triangle_edge_bodies
         && *massless_bodies == b.massless_bodies
+        && *body_masses == b.body_masses
         && *user_materials == b.user_materials
         && *appearances == b.appearances
         && *identification == b.identification

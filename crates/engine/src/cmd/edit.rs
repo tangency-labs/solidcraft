@@ -7074,6 +7074,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
         doc.massless_bodies = s.doc.massless_bodies.clone();
+        doc.body_masses = s.doc.body_masses.clone();
     }
     s.pending_moves = trial.pending_moves;
     // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).

@@ -475,8 +475,9 @@ type Weighed = Option<(f64, usize)>;
 type FaceOverrides<'a> = HashMap<&'a str, Vec<&'a crate::appearance::FaceLook>>;
 
 /// Whether `copy` is physically and visually the same part as `seed` for bill-of-materials
-/// counting: same material (and therefore density), same body and face appearance overrides, same
-/// body-offset volume scale, and same sheet perforations and press-in hardware.
+/// counting: same material (and therefore density), same mass given or left out (`body.mass`), same
+/// body and face appearance overrides, same body-offset volume scale, and same sheet perforations and
+/// press-in hardware.
 fn same_copy_as_seed<'a>(
     doc: &'a Document,
     creators: &crate::document::BodyCreators<'a>,
@@ -487,6 +488,9 @@ fn same_copy_as_seed<'a>(
 ) -> bool {
     // Material determines both the listed material name and `Document::density`.
     if doc.body_material_with(&copy.name, creators) != doc.body_material_with(&seed.name, creators) {
+        return false;
+    }
+    if doc.adds_mass(&copy.name) != doc.adds_mass(&seed.name) || doc.body_mass(&copy.name) != doc.body_mass(&seed.name) {
         return false;
     }
     if doc.appearances.bodies.get(&copy.name) != doc.appearances.bodies.get(&seed.name) {
@@ -563,7 +567,7 @@ fn its_own_mirror_image<'a>(doc: &Document, seeds: impl Iterator<Item = &'a Mode
 /// what one part is. A mirror image is the other hand of the part, so it counts only when the part is
 /// its own mirror image ([`its_own_mirror_image`]); an image of an image is the part's own hand again.
 /// Left as they are: a part whose bodies were copied unevenly or given a per-copy override (material,
-/// appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
+/// mass, appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
 /// bracket are two parts), copies the part's own features made (a part of several bodies), copies
 /// that joined another component, and components that place others.
 fn copied_parts<'a>(
@@ -1232,7 +1236,7 @@ impl<'a> Tree<'a> {
         body.volume()
             .map(|v| (v - holes) * scale)
             .filter(|v| if open { *v == 0.0 } else { *v >= 0.0 })
-            .map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+            .map(|v| (self.doc.body_mass(&body.name).map_or(v * self.doc.density(&body.name) / 1000.0, |kg| kg * 1000.0), 1))
     }
 }
 

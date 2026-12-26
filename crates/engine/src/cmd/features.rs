@@ -5824,6 +5824,14 @@ pub(super) fn copy_keeps_appearance_for(
             } else {
                 s.doc_mut().massless_bodies.insert(copy.clone());
             }
+            match s.doc.body_masses.get(&source).copied() {
+                Some(mass) => {
+                    s.doc_mut().body_masses.insert(copy.clone(), mass);
+                }
+                None => {
+                    s.doc_mut().body_masses.remove(&copy);
+                }
+            }
             if s.doc.edgeless_bodies.contains(&source) {
                 s.doc_mut().edgeless_bodies.insert(copy.clone());
             } else {

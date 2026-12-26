@@ -8342,17 +8342,29 @@ pub struct LinkedBodyProperties {
     /// when last read. None marks links saved before this was inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub massless: Option<bool>,
+    /// The mass the source design gave the body when last read. None marks links saved before
+    /// this was inherited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_mass: Option<LinkedMass>,
     /// Whether the body was set in this design with `body.mass`, also to what the source says:
     /// Update Links then leaves it as it is here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mass_set_here: bool,
 }
 
+/// The mass a linked design gives a body ([`Document::body_masses`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LinkedMass {
+    /// In kg; None when the design gives none, so the body weighs what its material says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kg: Option<f64>,
+}
+
 impl LinkedBodyProperties {
     /// Whether the link recorded all it inherits from the source body. One saved by an earlier
     /// version lacks a record, so its design has to be read again even when the file is the same.
     pub fn is_recorded(&self) -> bool {
-        self.faces.is_some() && self.massless.is_some()
+        self.faces.is_some() && self.massless.is_some() && self.given_mass.is_some()
     }
 
     pub fn fingerprint(material: &UserMaterial) -> Result<String> {
@@ -8607,6 +8619,12 @@ pub struct Document {
     /// weight or a physics export. Every other body weighs what its material says.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub massless_bodies: std::collections::BTreeSet<String>,
+    /// Bodies that weigh what they are given (kg, by body name), set with `body.mass`, in place of
+    /// their volume times their material's density: a bought part modelled as a block, or a part
+    /// whose mass is known. Its centre of mass is its shape's and its inertia scales with the
+    /// mass; it keeps its material and its look. Every other body weighs what its material says.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub body_masses: std::collections::BTreeMap<String, f64>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -9331,6 +9349,7 @@ impl Document {
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
             massless_bodies: Default::default(),
+            body_masses: Default::default(),
             kept_faces: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
@@ -9443,6 +9462,7 @@ impl Document {
         remap_body_set(&mut self.edgeless_bodies, pairs);
         remap_body_set(&mut self.triangle_edge_bodies, pairs);
         remap_body_set(&mut self.massless_bodies, pairs);
+        remap_body_map(&mut self.body_masses, pairs);
         if !self.print_faces.is_empty() {
             let mut moved = Vec::new();
             for &(old, new) in pairs {
@@ -9831,6 +9851,7 @@ impl Document {
             edgeless_bodies,
             triangle_edge_bodies,
             massless_bodies,
+            body_masses,
             user_materials,
             appearances,
             identification,
@@ -9926,6 +9947,7 @@ impl Document {
             && *edgeless_bodies == other.edgeless_bodies
             && *triangle_edge_bodies == other.triangle_edge_bodies
             && *massless_bodies == other.massless_bodies
+            && *body_masses == other.body_masses
             && *user_materials == other.user_materials
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
@@ -10409,6 +10431,15 @@ impl Document {
     /// false for one left out with `body.mass` ([`Self::massless_bodies`]).
     pub fn adds_mass(&self, body: &str) -> bool {
         !self.massless_bodies.contains(body)
+    }
+
+    /// The largest mass a body can be given (kg).
+    pub const MAX_BODY_MASS: f64 = 1e9;
+
+    /// The mass `body` is given with `body.mass` (kg), when it has a usable one
+    /// ([`Self::body_masses`]); `None` when it weighs what its material says.
+    pub fn body_mass(&self, body: &str) -> Option<f64> {
+        self.body_masses.get(body).copied().filter(|m| m.is_finite() && *m > 0.0 && *m <= Self::MAX_BODY_MASS)
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {

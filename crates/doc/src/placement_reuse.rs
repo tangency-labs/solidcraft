@@ -1381,6 +1381,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
+        body_masses: _,
         user_materials,
         appearances,
         identification,

@@ -128,6 +128,36 @@ fn a_body_pattern_of_a_placed_part_counts_each_copy_as_a_part() {
     }
 }
 
+/// A copy given its own mass, or left out of the mass (`body.mass`), is not one more of the first
+/// body: both masses count. Copies given the same mass are the same part again.
+#[test]
+fn a_patterned_copy_with_its_own_mass_is_not_one_more_of_the_part() {
+    let (mut s, bolt, component) = bolted();
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}),
+    );
+    let state = s.model.state();
+    let owners = s.doc.model_body_components(&state);
+    let own: Vec<String> = state.bodies.iter().zip(owners).filter(|(_, c)| *c == component).map(|(b, _)| b.name.clone()).collect();
+    assert_eq!(own.len(), 4, "{own:?}");
+    for name in &own {
+        run(&mut s, "body.mass", json!({"body": name, "mass": 1.0}));
+    }
+    let bolts = |s: &mut Session| {
+        let r = run(s, "assembly.bom", json!({"mass": true}));
+        let row = r["rows"].as_array().unwrap().iter().find(|row| row["part_number"] == "BOLT-M4").unwrap().clone();
+        (row["count"].as_u64().unwrap(), grams(&row).unwrap())
+    };
+    assert_eq!(bolts(&mut s), (2, 2000.0), "two bolts of 2 kg");
+    let copy = own.iter().find(|name| !["Head", "Shank"].contains(&name.as_str())).unwrap().clone();
+    run(&mut s, "body.mass", json!({"body": copy, "mass": 2.0}));
+    assert_eq!(bolts(&mut s), (1, 5000.0), "1 + 1 + 1 + 2 kg");
+    run(&mut s, "body.mass", json!({"body": copy, "include": false}));
+    assert_eq!(bolts(&mut s), (1, 3000.0), "the copy left out weighs nothing");
+}
+
 /// A mirror of a placed part's bodies through its placement is one more of the part, and a pattern of
 /// the part's bodies and of that mirror image counts each copy of a copy for the body first copied.
 #[test]

@@ -2820,8 +2820,17 @@ pub struct BodyMassParams {
     pub component: Option<IdOrName>,
     /// `false` leaves the bodies out of the mass: they add no mass, centre of mass or inertia to
     /// physical properties, the bill of materials' weight or a physics export, and are still
-    /// drawn and exported as geometry. `true` counts them again.
-    pub include: bool,
+    /// drawn and exported as geometry. `true` counts them again. Give this, `mass` or both.
+    #[serde(default)]
+    pub include: Option<bool>,
+    /// The mass the body weighs, in kg, in place of its volume times its material's density, in
+    /// physical properties, the bill of materials, the joint tools and every export: its centre
+    /// of mass stays its shape's and its inertia scales with the mass; it keeps its material and
+    /// look. One `body` only; `null` takes the given mass off (any bodies), so it weighs what its
+    /// material says again. Above 0, at most 1e9. A body of a linked design has the mass given in
+    /// that design until this command sets the body here.
+    #[serde(default)]
+    pub mass: Option<f64>,
 }
 
 /// What `body.mass` returns.
@@ -2831,6 +2840,9 @@ pub struct BodyMassResult {
     pub bodies: Vec<String>,
     /// Whether they now add their mass.
     pub include: bool,
+    /// The mass the body is now given, in kg; left out when it weighs what its material says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
