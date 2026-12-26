@@ -5305,6 +5305,8 @@ fn a_hole_position_of_expressions_follows_the_parameters() {
     assert!(s.execute("solid.hole", &json!({"position": ["40", "nope/2", "t"], "diameter": 3})).is_err());
 }
 
+mod notched_cone_raised_saved;
+
 /// #9088: an unreadable hole direction must not silently drill along the face normal.
 #[test]
 fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
