@@ -42,6 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use solidcore::blend::band_islands::BandSize;
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::join_gap;
 use solidcore::blend::blend_corner::mixed_saddle::{
@@ -144,7 +145,9 @@ mod room;
 mod round_into_wall;
 mod taken_whole;
 mod wall_carried_down;
-pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
+pub use band_features::{
+    chamfer::lost_beside as chamfer_lost_beside, lost_beside, with_bores_unread, BandFeatureKind,
+};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
@@ -4221,24 +4224,68 @@ fn blend_impl_tried(
             made,
         }))
     };
-    // a round over a hole or boss inside its band: refused where it would lose it
-    // ([`band_features`], solidcraft#33635-#33637, #36692)
+    // what is built, once the blend is known to cross no hole or boss or on a copy to be checked
+    let whole = |body: &Body, order: Option<&crate::Order>| {
+        match or_size_carried_past(|| {
+            held_or_one_offset(
+                body,
+                || build(body, order, sizes),
+                || round_the_rim(body, order, sizes),
+            )
+        }) {
+            // (not upstream) an equal chamfer refused by all of that: the half-space it takes
+            Err(refused)
+                if kind == Blend::Chamfer
+                    && setbacks.is_empty()
+                    && !any_swept(options.turn, edge_turns) =>
+            {
+                // one size for all, or one an edge (checked: the refusal is not of the arguments)
+                let each: Vec<f64> = (0..edges.len())
+                    .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
+                    .collect();
+                cut_where_refused(
+                    body,
+                    order,
+                    edges,
+                    &each,
+                    options.contract,
+                    options.judge,
+                    corners == Corners::Filled
+                        && edge_turns.is_empty()
+                        && options.chamfer_corner == ChamferCorner::Mitre,
+                    refused,
+                )
+                .map(|made| Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                })
+            }
+            made => made,
+        }
+    };
+    // a round or chamfer over a hole or boss inside its band: refused where it would lose it
+    // ([`band_features`], solidcraft#33635-#33637, #36692, #36808)
     let over = || {
-        if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
-            && setbacks.is_empty()
+        if setbacks.is_empty()
             && edge_turns.is_empty()
             && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
         {
             // the same split-rim retry as the plain path ([`or_with_swept_walls`], #32012): the
-            // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did
+            // guard leaves `edge_turns` and `setbacks` empty, so `build` passes what main did; and
+            // the plain path's second try of a chamfer held at every station (a round holds none)
+            let back = |before: &Body, rounded: &Body, made: &mut Blended| {
+                band_features::give_back(before, rounded, &mut made.made, options)
+            };
+            let back: &band_features::GiveBack<'_, Blended> = &back;
             band_features::round_over(
                 body,
                 order,
-                kind,
                 edges,
-                sizes,
-                options,
-                |copy, copy_order| build(copy, Some(copy_order), sizes),
+                kind == Blend::Chamfer,
+                |k, b, _, picks| band_features::round_bands(k, b, kind, picks, sizes).map(Some),
+                |copy, copy_order| whole(copy, Some(copy_order)),
+                (kind != Blend::Chamfer).then_some(back),
             )
         } else {
             Ok(None)
@@ -4247,43 +4294,8 @@ fn blend_impl_tried(
     let made = or_size_carried_past(|| match over() {
         Ok(Some(made)) => Ok(made),
         Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(
-            body,
-            || build(body, order, sizes),
-            || round_the_rim(body, order, sizes),
-        ),
+        Ok(None) => whole(body, order),
     });
-    // (not upstream) an equal chamfer refused by all of that: the half-space it takes
-    let made = match made {
-        Err(refused)
-            if kind == Blend::Chamfer
-                && setbacks.is_empty()
-                && !any_swept(options.turn, edge_turns) =>
-        {
-            // one size for all, or one an edge (checked: the refusal is not of the arguments)
-            let each: Vec<f64> = (0..edges.len())
-                .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
-                .collect();
-            cut_where_refused(
-                body,
-                order,
-                edges,
-                &each,
-                options.contract,
-                options.judge,
-                corners == Corners::Filled
-                    && edge_turns.is_empty()
-                    && options.chamfer_corner == ChamferCorner::Mitre,
-                refused,
-            )
-            .map(|made| Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            })
-        }
-        made => made,
-    };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
         // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
@@ -5063,7 +5075,8 @@ fn note_carried_past(size: Option<(f64, Option<Vec3>)>) {
 /// `run`; where it fails without naming a size, though a session of it built a blend with a
 /// round carried on behind a notch (its result was then found unusable, or a hole lost), the
 /// refusal for its size that round would have had without that: too large, with the kernel's
-/// estimate.
+/// estimate. A chamfer refused for the pin or hole it would remove keeps that refusal: a caller
+/// that tries another way has to know of it (solidcraft#36808).
 fn or_size_carried_past(run: impl FnOnce() -> Result<Blended>) -> Result<Blended> {
     let was = CARRIED_PAST.with(|c| c.replace(None));
     let made = run();
@@ -5074,7 +5087,10 @@ fn or_size_carried_past(run: impl FnOnce() -> Result<Blended>) -> Result<Blended
             if !sized
                 && !matches!(
                     e,
-                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+                    Error::Cancelled
+                        | Error::OutOfFuel { .. }
+                        | Error::ChangedMeanwhile
+                        | Error::ChamferFeatureLost { .. }
                 ) =>
         {
             Err(Error::TooLarge {
@@ -12868,7 +12884,26 @@ pub fn fillet_two_distances(
         return Err(Error::Argument);
     }
     let [a, b] = distances;
-    let sizes = [ChamferSize::Distances(if flip { [b, a] } else { [a, b] })];
+    let size = ChamferSize::Distances(if flip { [b, a] } else { [a, b] });
+    // over a hole or boss inside its band: refused where it would lose it ([`band_features`])
+    let over = band_features::round_over(
+        body,
+        None,
+        edges,
+        false,
+        |k, b, order, picks| setback_bands(k, b, order, picks, Along::Facing(UP), size),
+        |copy, _| fillet_two_distances_once(copy, edges, size),
+        None,
+    )?;
+    over.map_or_else(|| fillet_two_distances_once(body, edges, size), Ok)
+}
+
+/// The direction the first setback's face faces most ([`fillet_two_distances`]).
+const UP: [f64; 3] = [0.0, 0.0, 1.0];
+
+/// [`fillet_two_distances`]' one attempt.
+fn fillet_two_distances_once(body: &Body, edges: &[usize], size: ChamferSize) -> Result<()> {
+    let sizes = [size];
     let contract = Contract::Closed;
     or_with_trace_ends_closed(|| {
         ConcaveTrim::run_or_retry(|trim| {
@@ -12877,8 +12912,7 @@ pub fn fillet_two_distances(
                     Ok(picked) => picked,
                     Err(e) => return Ok(Err(e)),
                 };
-                let Some(along) = first_faces(k, b, None, &picked, Along::Facing([0.0, 0.0, 1.0]))?
-                else {
+                let Some(along) = first_faces(k, b, None, &picked, Along::Facing(UP))? else {
                     return Ok(Err(Error::Argument));
                 };
                 let expect = blend_expect(k, b, contract)?;
@@ -12986,7 +13020,7 @@ fn chamfer_sides_tried(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    match or_refused_at_the_wall(|| {
+    let build = |body: &Body, order: Option<&crate::Order>| match or_refused_at_the_wall(|| {
         chamfer_sides_by_executives(
             body, order, edges, along, distance, second, contract, in_turn,
         )
@@ -12996,7 +13030,53 @@ fn chamfer_sides_tried(
             cut_where_refused(body, order, edges, &each, contract, None, true, refused).map(|_| ())
         }
         made => made,
+    };
+    let size = side_sizes(distance, second);
+    // over a hole or boss inside its band: refused where it would lose it, as an equal chamfer
+    // ([`band_features`], solidcraft#36808). A turn's own losses are read on the whole chamfer.
+    let over = if in_turn == InTurn::No && size_ok(distance) {
+        band_features::round_over(
+            body,
+            order,
+            edges,
+            true,
+            |k, b, order, picks| setback_bands(k, b, order, picks, along, size),
+            |copy, copy_order| build(copy, Some(copy_order)),
+            None,
+        )?
+    } else {
+        None
+    };
+    over.map_or_else(|| build(body, order), Ok)
+}
+
+/// A two-sided chamfer's sizes as the kernel takes them.
+fn side_sizes(distance: f64, second: ChamferSecond) -> ChamferSize {
+    match second {
+        ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
+        ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
     }
+}
+
+/// The bands of a blend of `picks` by `size`, each edge's first size along the face `along`
+/// names ([`first_faces`]): `None` where that face cannot be told.
+///
+/// # Errors
+/// Those of [`first_faces`].
+fn setback_bands(
+    k: &Kernel,
+    b: &mut Brep,
+    order: &crate::Order,
+    picks: &[EdgeId],
+    along: Along<'_>,
+    size: ChamferSize,
+) -> solidcore::Result<Option<Vec<BandSize>>> {
+    Ok(first_faces(k, b, Some(order), picks, along)?.map(|faces| {
+        faces
+            .into_iter()
+            .map(|first| BandSize::Setbacks(size, first))
+            .collect()
+    }))
 }
 
 /// (not upstream) An equal chamfer of `edges` (distances `each`) that everything else has `refused`,
@@ -13262,10 +13342,7 @@ fn chamfer_sides_once(
         }
         Ok(None) | Err(_) => {}
     }
-    let size = match second {
-        ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
-        ChamferSecond::Angle(angle) => ChamferSize::DistanceAngle { distance, angle },
-    };
+    let size = side_sizes(distance, second);
     let sized = (distance, second, size);
     let run = |length| chamfer_sides_session(body, order, edges, along, sized, contract, length);
     let reaches = vec![size.right_wedge_reach(); edges.len()];

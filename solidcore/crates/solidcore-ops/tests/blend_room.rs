@@ -3240,52 +3240,174 @@ fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
     assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-12);
 }
 
-/// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478): the
-/// chain's own construction builds it, as in 0.69.0, whose volumes these are.
+/// A blind hole straight up into a wall leaning over a floor, its mouth on the wall ending `inside`
+/// short of the edge of the foot's chamfer, or past it by less than the tolerance, over the bare floor
+/// or a low boss: the chamfer covers it, so
+/// the part is the chamfer alone, the section and `d^2 sin(lean) / 2` more, in one shell. Points a
+/// little outside the hole's walls lie past such a chamfer, which had it kept open or refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part and works out its volume
+fn a_chamfer_that_just_covers_a_blind_hole_up_into_the_wall_covers_it_whole() {
+    all_fixes();
+    let (length, d) = (30.0, 2.4);
+    for lean in [30.0_f64, 45.0, 60.0] {
+        let (sin, cos) = (det::sin(lean.to_radians()), det::cos(lean.to_radians()));
+        let high = 10.0 * sin;
+        let section = [
+            (-25.0, -12.0),
+            (25.0, -12.0),
+            (25.0, high),
+            (-10.0 * cos, high),
+            (0.0, 0.0),
+            (-25.0, 0.0),
+        ];
+        let want = length * (600.0 + high * (25.0 + 5.0 * cos) + 0.5 * d * d * sin);
+        for r in [0.2, 0.5] {
+            for inside in [-2e-5, 2e-5, 4e-4, 4e-3, 0.02] {
+                for boss in [false, true] {
+                    let what = format!("lean {lean}, radius {r}, inside {inside}, boss {boss}");
+                    let u = d * cos - inside - r;
+                    let low = 0.4 * (u - r) * sin / cos;
+                    let mut b = prism(&section, length);
+                    if boss {
+                        let tool = make_cylinder([0.0; 3], 1.2 * r, 1.0 + low).unwrap();
+                        let tool = placed(tool, [-u, -1.0, 12.0], [0.0, 1.0, 0.0]);
+                        b = with_tool(b, tool, BooleanOp::Union);
+                    }
+                    let from = low + 0.05;
+                    let up = (u + r) * sin / cos + 1.0;
+                    let tool = make_cylinder([0.0; 3], r, up - from).unwrap();
+                    let tool = placed(tool, [-u, from, 12.0], [0.0, 1.0, 0.0]);
+                    let b = with_tool(b, tool, BooleanOp::Subtract);
+                    let foot = edge_at(&b, [0.0, 0.0, 3.0]);
+                    blend(&b, Blend::Chamfer, &[foot], &[d], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+                    let got = b.volume(1e-12).unwrap();
+                    assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+                }
+            }
+        }
+    }
+}
+
+/// A blind hole straight up into a wall leaning over a floor, its mouth wholly under the foot's chamfer
+/// by two distances, but further from the foot than the chamfer is wide on the floor: straight down
+/// from it lies the chamfer's slope and then the open. The chamfer covers it, so the part is the
+/// chamfer alone, the section and `a b sin(lean) / 2` more, in one shell, whichever distance is said
+/// first. Such holes were built neither covered nor open.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part and works out its volume
+fn a_chamfer_over_a_blind_hole_past_its_foot_on_the_floor_covers_it_whole() {
+    all_fixes();
+    let length = 30.0;
+    // lean, the chamfer along the floor and up the wall, the hole's radius and how far its mouth
+    // ends short of the chamfer's edge
+    for (lean, floor, wall, r, inside) in [
+        (40.0_f64, 1.34, 4.27, 0.41, 0.265),
+        (40.0, 1.42, 3.3, 0.27, 0.233),
+        (40.0, 2.0, 4.04, 0.22, 4.7e-4),
+        (30.0, 1.27, 4.87, 0.5, 7.3e-4),
+        (30.0, 3.36, 4.02, 0.35, 2e-5),
+        (50.0, 2.04, 4.77, 0.3, 0.0208),
+        (60.0, 1.88, 4.64, 0.58, 6.7e-3),
+    ] {
+        let (sin, cos) = (det::sin(lean.to_radians()), det::cos(lean.to_radians()));
+        let high = 10.0 * sin;
+        let section = [
+            (-25.0, -12.0),
+            (25.0, -12.0),
+            (25.0, high),
+            (-10.0 * cos, high),
+            (0.0, 0.0),
+            (-25.0, 0.0),
+        ];
+        let want = length * (600.0 + high * (25.0 + 5.0 * cos) + 0.5 * floor * wall * sin);
+        let u = wall * cos - inside - r;
+        let (from, up) = (0.1 * u * sin / cos, (u + r) * sin / cos + 1.0);
+        for (first, second, facing) in [
+            (floor, wall, [0.0, 1.0, 0.0]),
+            (wall, floor, [-sin, -cos, 0.0]),
+        ] {
+            let what = format!("lean {lean}, {first} by {second}");
+            let tool = make_cylinder([0.0; 3], r, up - from).unwrap();
+            let tool = placed(tool, [-u, from, 12.0], [0.0, 1.0, 0.0]);
+            let b = with_tool(prism(&section, length), tool, BooleanOp::Subtract);
+            let foot = edge_at(&b, [0.0, 0.0, 3.0]);
+            let second = ChamferSecond::Distance(second);
+            chamfer_sides_facing(&b, &[foot], first, second, facing)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+            let got = b.volume(1e-12).unwrap();
+            assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+        }
+    }
+}
+
+/// A strip's top edge picked with its two long ones, a small boss on the top beside them (#36478).
+fn strip_beside_a_boss(c: f64, [x, y]: [f64; 2], r: f64) -> (Body, [usize; 3]) {
+    let cut = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (c, 20.0),
+        (0.0, 20.0 - c),
+    ];
+    let boss = placed(
+        make_cylinder([0.0; 3], r, 4.0).unwrap(),
+        [x, y, 19.0],
+        [0.0, 0.0, 1.0],
+    );
+    let b = with_tool(prism(&cut, 20.0), boss, BooleanOp::Union);
+    let edges = [
+        edge_at(&b, [c, 20.0, 5.0]),
+        edge_at(&b, [0.0, 20.0 - c, 5.0]),
+        edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 20.0]),
+    ];
+    (b, edges)
+}
+
+/// The boss in the way of the round's band: the chain's own construction builds it, as in 0.69.0,
+/// whose volume this is.
 #[test]
 fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
     all_fixes();
-    for (c, size, kind, [x, y], r, named) in [
-        (
-            1.0,
-            1.309,
-            Blend::Chamfer,
-            [2.12, 19.89],
-            0.11,
-            7967.913992065221,
+    let (b, edges) = strip_beside_a_boss(3.0, [9.06, 19.67], 0.33);
+    blend(&b, Blend::Round, &edges, &[8.087; 3], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (got, named) = (b.volume(1e-12).unwrap(), 7_761.013_820_990_624);
+    assert!((got - named).abs() < 1e-6, "{got} vs {named}");
+}
+
+/// The boss of radius 0.11 at (2.12, 19.89) stands on what the top edge's chamfer of 1.309 takes
+/// away: no point of its foot is as far from that edge's line, so the chamfer would run 0.44 under
+/// its middle and leave it hanging over the part. 0.69.0 built it so: its 7967.9140 is the
+/// chamfered strip without the boss, 7967.8379, and the two thirds of the boss above the top that
+/// the long edges' chamfers leave, 0.0761. Refused, naming the boss, and the part stays as it was.
+#[test]
+fn a_strip_s_chamfer_that_would_cut_a_boss_loose_is_refused() {
+    all_fixes();
+    let (b, edges) = strip_beside_a_boss(1.0, [2.12, 19.89], 0.11);
+    let before = b.volume(1e-12).unwrap();
+    let refused = blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[1.309; 3],
+        &[],
+        Corners::Filled,
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(Error::ChamferFeatureLost {
+                kind: BandFeatureKind::Boss,
+                ..
+            })
         ),
-        (
-            3.0,
-            8.087,
-            Blend::Round,
-            [9.06, 19.67],
-            0.33,
-            7761.013820990624,
-        ),
-    ] {
-        let cut = [
-            (0.0, 0.0),
-            (20.0, 0.0),
-            (20.0, 20.0),
-            (c, 20.0),
-            (0.0, 20.0 - c),
-        ];
-        let boss = placed(
-            make_cylinder([0.0; 3], r, 4.0).unwrap(),
-            [x, y, 19.0],
-            [0.0, 0.0, 1.0],
-        );
-        let b = with_tool(prism(&cut, 20.0), boss, BooleanOp::Union);
-        let edges = [
-            edge_at(&b, [c, 20.0, 5.0]),
-            edge_at(&b, [0.0, 20.0 - c, 5.0]),
-            edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 20.0]),
-        ];
-        blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
-        assert!(b.check(CheckLevel::All).unwrap().is_valid());
-        let got = b.volume(1e-12).unwrap();
-        assert!((got - named).abs() < 1e-6, "{kind:?}: {got} vs {named}");
-    }
+        "{refused:?}"
+    );
+    assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9);
 }
 
 /// The strip's end edges chamfered with its two long edges, the chamfers wider than the strip

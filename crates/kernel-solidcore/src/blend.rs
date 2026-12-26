@@ -247,7 +247,7 @@ fn open_loops(body: &Body) -> Result<usize> {
 pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
     match (plain, edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
-            attempts::run_opt("app.carried_on.concave_overflow_round", || concave_overflow_round(body, *pick, reach, Beside::Read, blend))?.ok_or(e)
+            attempts::run_opt("app.carried_on.concave_overflow_round", || concave_overflow_round(body, *pick, reach, Beside::Round, blend))?.ok_or(e)
         }
         (Err(e), [_, _, ..]) if loop_may_carry(&e) => {
             attempts::run_opt("app.carried_on.concave_loop_round", || concave_loop_round(body, edges, reach, blend))?.ok_or(e)
@@ -526,7 +526,7 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 }
                 or_refused(e, || {
                     attempts::run_opt("app.fillet.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, radius, Beside::Read, |carried| {
+                        concave_overflow_round(body, *pick, radius, Beside::Round, |carried| {
                             crate::blend_smlib::fillet(carried, &[*pick], radius, turn)
                         })
                     })
@@ -669,38 +669,52 @@ fn carries_a_face<T>(found: std::result::Result<Vec<T>, solidcore_ops::Error>) -
     }
 }
 
+/// Whether `e` refuses a blend for the pin or hole it would remove.
+fn loses_a_feature(e: &KernelError) -> bool {
+    crate::failure::code_for(e).as_ref().is_some_and(crate::failure::blend_loses_a_feature)
+}
+
+/// `e` with `code`, kept as the refusal where the fallback failed too. It is not the last word where
+/// the fallback failed without the proofs: with them it can build, so the evaluation must still run
+/// the blend again (#39163).
+fn kept_from_fallback(e: KernelError, code: Option<crate::failure::ErrorCode>) -> KernelError {
+    if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+        crate::rigor::worded_by_rigor();
+    }
+    crate::failure::remember(e, code)
+}
+
 /// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
 /// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
 /// last failure, so `e` would lose its code). A failed construction keeps a named size
-/// refusal: it explains what to change, whereas the fallback built no replacement body. That
-/// refusal is final only from a run with the proofs, which can build the fallback.
+/// refusal: it explains what to change, whereas the fallback built no replacement body. So does a
+/// blend refused for the pin or hole it would remove ([`loses_a_feature`]): `e` names what is in
+/// the way (#36808). Either refusal is final only from a run with the proofs, which can build the
+/// fallback.
 pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
     let code = crate::failure::code_for(&e);
+    let lost = loses_a_feature(&e);
     match instead() {
         Ok(Some(built)) => Ok(built),
         _ if cancelled() => Err(crate::watch::cancelled_error("blend")),
-        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => {
-            // The size is not the last word where the fallback failed without the proofs: with
-            // them it can build, so the evaluation must still run the blend again (#39163).
-            if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
-                crate::rigor::worded_by_rigor();
-            }
-            Err(crate::failure::remember(e, code))
-        }
+        Err(KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::TooLarge(_)) if lost => Err(kept_from_fallback(e, code)),
+        Err(KernelError::Failed(_)) if matches!(&e, KernelError::TooLarge(_)) && e.largest_fit().is_some() => Err(kept_from_fallback(e, code)),
         Err(failed) => Err(failed),
         Ok(None) => Err(crate::failure::remember(e, code)),
     }
 }
 
-/// What a blend made with a face carried on does with the holes in the bosses beside its edge.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What of the bosses and holes beside its edge a blend made with a face carried on is read for, in
+/// the finished body.
+#[derive(Clone, Copy)]
 enum Beside {
-    /// Not read, for a chamfer.
-    Unread,
-    /// Read in the finished body, for a round: one that lost a hole is refused, and none is made
+    /// A round, for the holes in the bosses: one that lost a hole is refused, and none is made
     /// on another face instead. It would end where the round without the boss does not, with no
     /// message (solidcraft#38840).
-    Read,
+    Round,
+    /// A chamfer, for every boss and hole. It reaches as far on both faces, or, with `angle`, on one
+    /// of them, and on the other as far as the chamfer at that angle to the first goes.
+    Chamfer { angle: Option<f64> },
 }
 
 /// A concave blend (a round or a chamfer) on one straight edge whose contact line runs off the
@@ -818,8 +832,10 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// the way, which the blend's own first failure may not.
 ///
 /// The slab closes the bores through a tube, open again in the finished body, so a round there may
-/// fill a hole in a boss: with [`Beside::Read`] the finished body is read for those, and where it lost
-/// one the round is refused (solidcraft#38840).
+/// fill a hole in a boss: the finished body is read for those, and where it lost one the round is
+/// refused (solidcraft#38840). A chamfer on the body with a face carried on is not refused for a pin
+/// or a hole it loses there, and the finished body is read for all of them: where it lost one, the
+/// next face is tried.
 fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
@@ -833,17 +849,25 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
     }
     let rec = Faces::of(body)?;
     let lost = std::cell::Cell::new(None);
-    let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
-    let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
+    let beside_edge = StandingBeside { edge: e, reach, beside, lost: &lost };
+    let steps = CarryOn { body, faces: Some((&rec, e)), beside: Some(beside_edge) };
     let refused = std::cell::RefCell::new(None);
-    let keeping = std::cell::Cell::new(beside == Beside::Unread);
+    if let Beside::Chamfer { .. } = beside {
+        let made = |carried: &Body| solidcore_ops::with_bores_unread(|| blend(carried));
+        return match solidcore_ops::carry_on(&steps, body, &found, body.size(), made) {
+            Ok(Some(c)) => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
+            Ok(None) => lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost, beside))),
+            Err(f) => Err(carried_on_failure(failed_step(f))),
+        };
+    }
+    let keeping = std::cell::Cell::new(false);
     // whether a face was passed over because the round on it would remove a boss or a hole
     let passed_over = std::cell::Cell::new(false);
     let made = |carried: &Body| {
         let made = if keeping.get() { blend(carried) } else { solidcore_ops::with_bores_unread(|| blend(carried)) };
         made.inspect_err(|e| {
             let code = crate::failure::code_for(e);
-            if code.as_ref().is_some_and(crate::failure::round_loses_a_feature) {
+            if code.as_ref().is_some_and(crate::failure::blend_loses_a_feature) {
                 refused.borrow_mut().get_or_insert_with(|| (e.clone(), code));
                 passed_over.set(true);
             }
@@ -855,7 +879,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
     // With the holes left unread the round is made on the face as it is, so it has room there and
     // ends there without the boss: on the face carried on it would end elsewhere. Only one that
     // has no room there either is made once more on the faces carried on, keeping the holes.
-    let loses = beside == Beside::Read && lost.get().is_some() && carried.is_ok();
+    let loses = lost.get().is_some() && carried.is_ok();
     if loses && !cancelled() && solidcore_ops::with_bores_unread(|| blend(body)).is_err() {
         let first = lost.take();
         keeping.set(true);
@@ -870,7 +894,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: 
         Ok(Some(c)) if lost.get().is_none() => Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() })),
         Ok(_) => match (refused.into_inner(), lost.take()) {
             (Some((e, code)), _) => Err(crate::failure::remember(e, code)),
-            (None, Some(lost)) => Err(feature_lost(lost)),
+            (None, Some(lost)) => Err(feature_lost(lost, beside)),
             (None, None) => Ok(None),
         },
         Err(f) => Err(carried_on_failure(failed_step(f))),
@@ -925,30 +949,36 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
 
 /// The operations [`solidcore_ops::carry_on`] and [`solidcore_ops::fill_past_rim`] run on
 /// `body`'s blend: this adapter's own, each recording its history. `faces`: `body`'s faces and
-/// the picked edge, for the steps that read them. `beside`: for the check that the result keeps the
-/// holes in the bosses beside the edge.
+/// the picked edge, for the steps that read them. `beside`: for the check that the result keeps what
+/// stands beside the edge.
 struct CarryOn<'a> {
     body: &'a Body,
     faces: Option<(&'a Faces, usize)>,
-    beside: Option<BossesBeside<'a>>,
+    beside: Option<StandingBeside<'a>>,
 }
 
-/// The picked edge, how far its round reaches, and the first hole or boss the result lost.
-struct BossesBeside<'a> {
+/// The picked edge, how far its blend reaches, what is read beside it, and the first hole or boss
+/// the result lost.
+struct StandingBeside<'a> {
     edge: usize,
     reach: f64,
+    beside: Beside,
     lost: &'a std::cell::Cell<Option<LostFeature>>,
 }
 
-/// A boss or a hole a round lost, and the middle of its rim.
+/// A boss or a hole a blend lost, and the middle of its rim.
 type LostFeature = (solidcore_ops::BandFeatureKind, [f64; 3]);
 
-/// The refusal of a round for the boss or hole it lost, with the code the kernel's own refusal of it
+/// The refusal of a blend for the boss or hole it lost, with the code the kernel's own refusal of it
 /// has.
-fn feature_lost((kind, at): LostFeature) -> KernelError {
+fn feature_lost((kind, at): LostFeature, beside: Beside) -> KernelError {
     use solidcore_ops::{Error, ErrorClass, FailureCode};
-    let code = FailureCode { call: "blend", kind: FailureCode::OPS, operation: "BandFeatureLost", class: ErrorClass::Refusal };
-    let error = crate::body::ops_failure("fillet", Error::BandFeatureLost { kind, at });
+    let (what, operation, error) = match beside {
+        Beside::Round => ("fillet", "BandFeatureLost", Error::BandFeatureLost { kind, at }),
+        Beside::Chamfer { .. } => ("chamfer", "ChamferFeatureLost", Error::ChamferFeatureLost { kind, at }),
+    };
+    let code = FailureCode { call: "blend", kind: FailureCode::OPS, operation, class: ErrorClass::Refusal };
+    let error = crate::body::ops_failure(what, error);
     crate::failure::remember(error, Some(crate::failure::error_code(code)))
 }
 
@@ -1044,11 +1074,17 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     }
 
     fn keeps_features(&self, joined: &Body) -> Result<bool> {
-        let (Some(beside), Some(before), Some(after)) = (&self.beside, self.body.ops_body(), joined.ops_body()) else { return Ok(true) };
-        let lost = solidcore_ops::lost_beside(&before.0, &before.1, beside.edge, beside.reach, &after.0)
-            .map_err(|err| crate::body::ops_failure("checking the holes in the bosses beside the edge", err))?;
-        if beside.lost.get().is_none() {
-            beside.lost.set(lost);
+        let (Some(asked), Some(before), Some(after)) = (&self.beside, self.body.ops_body(), joined.ops_body()) else { return Ok(true) };
+        let lost = match asked.beside {
+            Beside::Round => solidcore_ops::lost_beside(&before.0, &before.1, asked.edge, asked.reach, &after.0),
+            Beside::Chamfer { angle } => {
+                let second = angle.map(solidcore_ops::ChamferSecond::Angle);
+                solidcore_ops::chamfer_lost_beside(&before.0, &before.1, asked.edge, asked.reach, second, &after.0)
+            }
+        }
+        .map_err(|err| crate::body::ops_failure("checking the pins and holes beside the edge", err))?;
+        if asked.lost.get().is_none() {
+            asked.lost.set(lost);
         }
         Ok(lost.is_none())
     }
@@ -2255,13 +2291,17 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
     match attempts::run("app.chamfer.smlib", || chamfer(body, edges, distance)) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
-        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e.clone(), || {
             if let [pick] = edges
                 && let Some(b) = attempts::run_opt("app.chamfer.concave_overflow_round", || {
-                    concave_overflow_round(body, *pick, distance, Beside::Unread, |carried| chamfer(carried, &[*pick], distance))
+                    concave_overflow_round(body, *pick, distance, Beside::Chamfer { angle: None }, |carried| chamfer(carried, &[*pick], distance))
                 })?
             {
                 return Ok(Some(b));
+            }
+            // Nothing checks that the ways below keep a pin or a hole (#36808).
+            if loses_a_feature(&e) {
+                return Ok(None);
             }
             // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
             // walls' rims, clipped there
@@ -2335,21 +2375,26 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
             // contact may lie further than any multiple of the first distance: where it lies past
             // the slab, the chamfer runs off the slab's square end as it ran off the face, SMLib
             // refuses it on the carried body too, and its refusal stands.
-            let reach = match side {
-                ChamferSide::Distance(d2) => d1.max(d2),
-                ChamferSide::Angle(_) => d1,
+            // The pins and holes beside the edge are looked for as far as the angle reaches.
+            let (reach, angle) = match side {
+                ChamferSide::Distance(d2) => (d1.max(d2), None),
+                ChamferSide::Angle(angle) => (d1, Some(angle)),
             };
-            or_refused(e, || {
+            or_refused(e.clone(), || {
                 if let [pick] = edges {
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
                     let Some(normal) = first_face_normal(body, *pick, first) else { return Ok(None) };
                     if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, reach, Beside::Unread, |carried| {
+                        concave_overflow_round(body, *pick, reach, Beside::Chamfer { angle }, |carried| {
                             crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)
                         })
                     })? {
                         return Ok(Some(b));
                     }
+                }
+                // Nothing checks that the way below keeps a pin or a hole (#36808).
+                if loses_a_feature(&e) {
+                    return Ok(None);
                 }
                 // (#2695) a concave chamfer whose leg stands proud of the outside surface past
                 // the walls' rims, clipped there. The walls and the floor carried on lie on the
@@ -3461,6 +3506,27 @@ mod tests {
         clear();
     }
 
+    /// #36808: a chamfer refused for the pin or hole it would remove keeps its own code and words
+    /// where another way fails too, and gives way to one that builds.
+    #[test]
+    fn a_chamfer_refused_for_a_pin_says_so_where_nothing_else_builds() {
+        use crate::failure::{clear, code_for};
+        clear();
+        let refused = || feature_lost((solidcore_ops::BandFeatureKind::Boss, [1.0, 2.0, 3.0]), Beside::Chamfer { angle: None });
+        assert!(loses_a_feature(&refused()), "{:?}", code_for(&refused()));
+        let other = || -> Result<Option<u8>> { Err(KernelError::Failed("another way".into())) };
+        let e = or_refused(refused(), other).unwrap_err();
+        assert!(loses_a_feature(&e) && e.to_string().contains("the chamfer would remove the boss"), "{e}");
+        // #39163: not final where the other way failed without the proofs
+        for rigor in [crate::rigor::Rigor::Fast, crate::rigor::Rigor::Certified] {
+            let retry = crate::rigor::CertifiedRetry::follows(true);
+            assert!(crate::rigor::with_rigor(rigor, || or_refused(refused(), other)).is_err());
+            assert_eq!(retry.worded_by_rigor(), rigor == crate::rigor::Rigor::Fast);
+        }
+        assert_eq!(or_refused(refused(), || Ok(Some(3_u8))), Ok(3));
+        clear();
+    }
+
     /// A pick's carried-face search that stops (#31321's review): a cancellation, a reentered
     /// call or a spent budget is passed up as an error, so `fillet_removing` returns the stop
     /// and not SMLib's refusal; any other failure only leaves the pick out of the lone ones.
@@ -4036,7 +4102,7 @@ mod tests {
         for mode in crate::Validation::ALL {
             let seen = std::cell::Cell::new(None);
             let (out, deferred) = crate::validation::validating(mode, || {
-                concave_overflow_round(&body, BOSS_EDGE, 8.0, Beside::Read, |carried| {
+                concave_overflow_round(&body, BOSS_EDGE, 8.0, Beside::Round, |carried| {
                     seen.set(Some(crate::validation::step()));
                     chamfer(carried, &[BOSS_EDGE], 8.0)
                 })
@@ -4636,7 +4702,7 @@ mod tests {
         let (cy, big, yp): (f64, f64, f64) = (-14.038301415494109, 12.90348790056394, -10.5);
         let boss = Vec3::new((big * big - (yp - cy).det_powi(2)).sqrt() / big, (yp - cy) / big, 0.0);
         for (first, plate, along_boss) in [(Vec3::new(0.0, -1.0, 0.0), 9.0, 10.0), (boss, 10.0, 9.0)] {
-            let out = concave_overflow_round(&body, BOSS_EDGE, 10.0, Beside::Read, |carried| {
+            let out = concave_overflow_round(&body, BOSS_EDGE, 10.0, Beside::Round, |carried| {
                 crate::blend_smlib::chamfer_sides_along(carried, &[BOSS_EDGE], 9.0, ChamferSide::Distance(10.0), first)
             })
             .expect("carried on")
@@ -5263,8 +5329,9 @@ mod tests {
             assert!(m.bbox.min.dist(before.bbox.min) < 1e-9 && m.bbox.max.dist(before.bbox.max) < 1e-9, "{what}: {:?}", m.bbox);
         };
         let smlib = added(&crate::fillet_chord(&body, &[BOSS_EDGE], 7.0).unwrap());
-        let carried =
-            concave_overflow_round(&body, BOSS_EDGE, 7.0, Beside::Read, |c| crate::blend_smlib::fillet_chord(c, &[BOSS_EDGE], 7.0)).unwrap().unwrap();
+        let carried = concave_overflow_round(&body, BOSS_EDGE, 7.0, Beside::Round, |c| crate::blend_smlib::fillet_chord(c, &[BOSS_EDGE], 7.0))
+            .unwrap()
+            .unwrap();
         assert!((added(&carried) - smlib).abs() < 1e-6, "chord: carried on {}, SMLib {smlib}", added(&carried));
         let mut last = smlib;
         for c in [8.0, 10.0] {
@@ -5275,7 +5342,7 @@ mod tests {
         }
         let smlib = added(&fillet_g2(&body, &[BOSS_EDGE], 5.0).unwrap());
         let carried =
-            concave_overflow_round(&body, BOSS_EDGE, 5.0, Beside::Read, |c| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], 5.0)).unwrap().unwrap();
+            concave_overflow_round(&body, BOSS_EDGE, 5.0, Beside::Round, |c| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], 5.0)).unwrap().unwrap();
         assert!((added(&carried) - smlib).abs() < 1e-6, "G2: carried on {}, SMLib {smlib}", added(&carried));
         // 7, 8 and 8.5 build carried on, on Linux and Windows alike (9 too, since the boolean drops
         // the crossing of the G2 face and the boss traced inside their contact band, #15417: the

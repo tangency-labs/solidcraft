@@ -1,0 +1,1 @@
+blend: a chamfer (equal, by two distances or by a distance and an angle) and a round between two setbacks that would drop a boss or fill a hole inside its band: a chamfer of a concave edge keeps it where the kernel can, and any other is refused, naming it (#36808)

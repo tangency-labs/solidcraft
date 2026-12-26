@@ -27,19 +27,22 @@
 //! [`super::carry_on()`] may fill such a hole first, and the finished body is read for it: that
 //! step closes the bores through a tube, and they are opened again after it.
 //!
-//! Only rounds of one size along each edge (constant radius, chord length, and
-//! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
-//! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//! Watched are rounds of one size along each edge (constant radius, chord length, and
+//! curvature-continuous, solidcraft#36692) without setbacks or edge turns, rounds between two
+//! setbacks, and chamfers ([`chamfer`], solidcraft#36808), and only when an island reaches into a
+//! band. Every blend that keeps its islands, and every refusal, is as before.
 
 use std::cell::Cell;
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band, BandIsland};
+use solidcore::blend::band_islands::{
+    chord_radius, holds_more, islands_in_band, BandIsland, BandSize,
+};
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
-use solidcore::{EntityRef, Point3};
+use solidcore::{Brep, EntityRef, Kernel, Point3};
 
 use super::{BlendOptions, TurnMade, TURN_MADE_ID};
 use crate::body::Body;
@@ -54,6 +57,18 @@ pub enum BandFeatureKind {
     Boss,
 }
 
+impl BandFeatureKind {
+    /// Its name in a message.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Hole => "hole",
+            Self::Boss => "boss",
+        }
+    }
+}
+
+pub(super) mod chamfer;
+
 thread_local! {
     /// [`with_bores_unread`] is running on this thread.
     static BORES_UNREAD: Cell<bool> = const { Cell::new(false) };
@@ -62,7 +77,8 @@ thread_local! {
 /// `f`, with a round it makes that fills a hole in a boss's top built all the same, and one that
 /// loses a boss refused at once, not made again with the boss kept.
 /// For the round of [`super::carry_on()`], which opens the bores through a tube again: the caller
-/// reads the finished body for them ([`lost_beside`]).
+/// reads the finished body for them ([`lost_beside`]). A chamfer it makes is not read at all: the
+/// finished body is, for every boss and hole beside it ([`chamfer::lost_beside`]).
 pub fn with_bores_unread<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -308,33 +324,83 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
     Ok(None)
 }
 
-/// A round of `edges` (indices in `order.edges`, or in `body`'s own list with no order) at
-/// `sizes` (as `kind` reads them: a radius, or a chord's width), refused where it would lose a hole or a boss inside its bands ([`self`]): `None`
-/// when no island reaches into a band, for the caller to blend as before.
+/// The sizes [`round_over`] reads the bands of a round of `kind` from: `sizes` one for every
+/// edge or one each, a radius or a chord's width.
+pub(super) fn round_bands(
+    k: &Kernel,
+    b: &mut Brep,
+    kind: super::Blend,
+    picks: &[EdgeId],
+    sizes: &[f64],
+) -> solidcore::Result<Vec<BandSize>> {
+    let one = sizes.len() == 1;
+    let mut bands = Vec::with_capacity(picks.len());
+    for (i, &e) in picks.iter().enumerate() {
+        let size = sizes.get(if one { 0 } else { i }).copied().unwrap_or(0.0);
+        bands.push(match kind {
+            // the band of a chord's round is its circle's; a curvature-continuous round's rails
+            // are those of the ball of its radius
+            super::Blend::Chord => BandSize::Radius(chord_radius(k, b, e, size)?),
+            super::Blend::Round | super::Blend::Curvature => BandSize::Radius(size),
+            // equal setbacks: either face is the first
+            super::Blend::Chamfer => {
+                let first = edge::faces(b, e, None)?.first().copied().ok_or_else(|| {
+                    solidcore::SolidError::invalid_input(
+                        "blend_band_features",
+                        "the edge has no face",
+                    )
+                })?;
+                BandSize::Setbacks(super::ChamferSize::Distances([size, size]), first)
+            }
+        });
+    }
+    Ok(bands)
+}
+
+/// What gives the body a round was made from back what the round lost of it: given that body, the
+/// rounded one and the round's result, which it rewrites for the body it returns.
+pub(super) type GiveBack<'a, T> = dyn Fn(&Body, &Body, &mut T) -> Result<Option<Body>> + 'a;
+
+/// A blend of `edges` (indices in `order.edges`, or in `body`'s own list with no order), its
+/// bands as `bands` reads them for the picked edges on a copy of the body (given with its
+/// order), refused where it would lose a hole or a boss inside them ([`self`]): `None`
+/// when no island reaches into a band, for the caller to blend as before. With `chamfer` it is
+/// read as a chamfer ([`chamfer::over`]); the rest of this is a round's.
 ///
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
 /// a boss's in its material; an island whose probe reads otherwise is not watched), the round
 /// is made as before on a copy (`normal`, given the copy and its order), and the probes are
 /// classified again. An island whose first probe is read on the other side was lost: the round is
 /// refused ([`Error::BandFeatureLost`]) and the body left as it was. A boss that lost only a
-/// piece, seen by its other probes, gets it back ([`self`]), and is refused the same way where
-/// that join fails. Where a hole in a boss's top is lost, or the boss, the round is made again
-/// keeping what stands in its fill, and refused where that fails or loses one too; under
-/// [`with_bores_unread`] a lost hole alone lets the round stand. A probe read On, or one that cannot be read, keeps the round as main makes
-/// it. Otherwise the round stands, its refusal included, and `body` holds it, installed only if
-/// nothing changed it since the search began ([`Error::ChangedMeanwhile`]).
+/// piece, seen by its other probes, which are read where `give_back` is given, gets it back
+/// ([`give_back()`]), and is refused the same way where that join fails. Where a hole in a boss's
+/// top is lost, or the boss, the round is made again keeping what stands in its fill, and refused
+/// where that fails or loses one too; under [`with_bores_unread`] a lost hole alone lets the round
+/// stand. A probe read On, or one that cannot be read, keeps the round as main makes it. Otherwise
+/// the round stands, its refusal included, and `body` holds it, installed only if nothing changed
+/// it since the search began ([`Error::ChangedMeanwhile`]).
 ///
 /// # Errors
-/// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
-pub(super) fn round_over(
+/// Those of `normal`; [`Error::BandFeatureLost`], [`Error::ChamferFeatureLost`]; the
+/// classifications'.
+pub(super) fn round_over<T>(
     body: &Body,
     order: Option<&Order>,
-    kind: super::Blend,
     edges: &[usize],
-    sizes: &[f64],
-    options: BlendOptions,
-    normal: impl Fn(&Body, &Order) -> Result<super::Blended>,
-) -> Result<Option<super::Blended>> {
+    chamfer: bool,
+    bands: impl FnOnce(
+        &Kernel,
+        &mut Brep,
+        &Order,
+        &[EdgeId],
+    ) -> solidcore::Result<Option<Vec<BandSize>>>,
+    normal: impl Fn(&Body, &Order) -> Result<T>,
+    give_back: Option<&GiveBack<'_, T>>,
+) -> Result<Option<T>> {
+    let bores_unread = BORES_UNREAD.with(Cell::get);
+    if chamfer && bores_unread {
+        return Ok(None);
+    }
     let order = order.cloned().unwrap_or_else(|| body.own_order());
     // first, without a copy: a face the round rolls on that holds more than a plain face's
     // boundary ([`holds_more`]); none, and the blend is made as before
@@ -364,25 +430,11 @@ pub(super) fn round_over(
     let Ok(picks) = super::each_once(&input.edges, edges) else {
         return Ok(None);
     };
-    let one = sizes.len() == 1;
-    let mut picked: Vec<(EdgeId, f64)> = picks
-        .iter()
-        .enumerate()
-        .map(|(i, &e)| {
-            (
-                e,
-                sizes.get(if one { 0 } else { i }).copied().unwrap_or(0.0),
-            )
-        })
-        .collect();
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
-        // the band of a chord's round is its circle's; a curvature-continuous round's rails are
-        // those of the ball of its radius
-        if kind == super::Blend::Chord {
-            for (e, size) in &mut picked {
-                *size = chord_radius(k, b, *e, *size)?;
-            }
-        }
+        let Some(bands) = bands(k, b, &input, &picks)? else {
+            return Ok(None);
+        };
+        let picked: Vec<(EdgeId, BandSize)> = picks.iter().copied().zip(bands).collect();
         // (an edge that cannot be read is taken as not concave: nothing is given back)
         let concave = picked
             .iter()
@@ -395,8 +447,11 @@ pub(super) fn round_over(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
+    if chamfer {
+        return chamfer::over(body, &order, (&copy, searched), islands, normal);
+    }
     // each island watched by its probes: a hole's in its void, a boss's in its material
-    let Some(watch) = watch(&copy, islands, concave)? else {
+    let Some(watch) = watch(&copy, islands, concave && give_back.is_some())? else {
         return Ok(None);
     };
     // the round as before, on a fresh copy (the search above may have built trims on its own),
@@ -416,7 +471,6 @@ pub(super) fn round_over(
     if let Some(w) = gone.iter().find(|w| w.part == Part::Whole && !w.bored) {
         return Err(refused(w));
     }
-    let bores_unread = BORES_UNREAD.with(Cell::get);
     if bores_unread {
         gone.retain(|w| w.part != Part::Bore);
     }
@@ -444,9 +498,13 @@ pub(super) fn round_over(
         plain = kept;
     }
     // a boss that lost only a piece gets it back, or the round is refused
+    let give_back = |before: &Body, rounded: &Body, made: &mut T| match give_back {
+        Some(give_back) => give_back(before, rounded, made),
+        None => Ok(None),
+    };
     let plain = match gone.first() {
         None => plain,
-        Some(w) => match give_back(&copy, &plain, &mut made.made, options)? {
+        Some(w) => match give_back(&copy, &plain, &mut made)? {
             Some(joined)
                 if lost(&joined, &watch)?
                     .iter()
@@ -494,7 +552,7 @@ fn holds_more_than_each(joined: &Body, parts: [&Body; 2]) -> Result<bool> {
 /// the joined body. `None` where the join fails, gives another number of solids, gives a body no
 /// larger than each of the two ([`holds_more_than_each`]), or gives one that is not what a blend of `before` under `options` must be ([`super::done`]): the round
 /// passed that before the join, which changed it.
-fn give_back(
+pub(super) fn give_back(
     before: &Body,
     rounded: &Body,
     made: &mut Vec<usize>,
@@ -571,7 +629,7 @@ thread_local! {
 mod tests {
     use solidcore::blend::band_islands::islands_in_band;
 
-    use super::{round_over, AFTER_SEARCH_COPY};
+    use super::{give_back, round_bands, round_over, AFTER_SEARCH_COPY};
     use crate::blend::{Blend, BlendOptions, Blended};
     use crate::{Body, BooleanOp, Error, PointClass};
 
@@ -601,11 +659,13 @@ mod tests {
             round_over(
                 b,
                 None,
-                Blend::Round,
                 &[foot],
-                &[3.0],
-                BlendOptions::default(),
+                false,
+                |k, b, _, picks| round_bands(k, b, Blend::Round, picks, &[3.0]).map(Some),
                 |_, _| Ok(Blended::default()),
+                Some(&|before: &Body, rounded: &Body, made: &mut Blended| {
+                    give_back(before, rounded, &mut made.made, BlendOptions::default())
+                }),
             )
         };
         assert_eq!(

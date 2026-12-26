@@ -114,8 +114,8 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn closed(&self, b: Self::Body) -> Result<Self::Body, Self::Error>;
-    /// Whether `joined` (`body` with its blend) keeps the holes in the bosses beside the edge
-    /// ([`super::lost_beside`]): the round on the carried-on body is not asked, since the slab
+    /// Whether `joined` (`body` with its blend) keeps what stands beside the edge
+    /// ([`super::lost_beside`]): the blend on the carried-on body is not asked, since the slab
     /// closes holes that are open again in `joined`.
     ///
     /// # Errors
@@ -363,10 +363,11 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// too, the first route's failure.
 ///
 /// A face whose blend fails with the face carried on, that rolls off the other face and
-/// loses the carried face, or whose blend adds material behind the other face
-/// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
-/// taken only where it has all of the blend that the one before it has in front of its other face,
-/// but for what stands over the open bores of that face ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
+/// loses the carried face, or whose blend loses a pin or a hole or adds material behind the
+/// other face ([`fills_behind_other`]), gives way to the next. After that last kind, the next
+/// face's blend is taken only where it has all of the blend that the one before it has in front of
+/// its other face, but for what stands over the open bores of that face ([`lacks_blend_of`]).
+/// `Ok(None)` where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -495,7 +496,7 @@ pub fn carry_on<O: CarryOnOps>(
         };
         if !ops
             .keeps_features(&joined)
-            .map_err(failed("checking the holes in the bosses beside the edge"))?
+            .map_err(failed("checking the pins and holes beside the edge"))?
         {
             return Err(None);
         }

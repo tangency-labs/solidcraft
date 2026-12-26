@@ -37155,6 +37155,152 @@ fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
     }
 }
 
+/// #36808: chamfers of the step's foot of [`stepped_block`] over a boss or a blind hole inside
+/// their band dropped the boss and filled the hole with no error. Kept: the boss stands out of
+/// the fill, the hole runs on up through it. The fill is `b (1 - t / a)` high at `t` from the
+/// step's wall, `a` its distance along the floor and `b` up the wall, `a b / 2 * 40` in all; over
+/// a disc of radius r inside the band that is `pi r^2` times its height at the disc's middle, and
+/// that much less is added, for a boss and for a hole alike. Equal, by two distances (either way
+/// round) and by a distance and an angle (45 degrees: equal).
+#[test]
+fn a_chamfer_of_a_step_s_foot_keeps_a_boss_and_a_hole_in_its_band() {
+    all_fixes();
+    let up = [0.0, 0.0, 1.0];
+    for (from, height, op) in [
+        (20.0, 6.0, solidcore_ops::BooleanOp::Union),
+        (16.0, 6.0, solidcore_ops::BooleanOp::Subtract),
+    ] {
+        for (a, b, sides) in [
+            (3.0, 3.0, None),
+            (3.0, 1.5, Some(ChamferSecond::Distance(1.5))),
+            (2.0, 5.0, Some(ChamferSecond::Distance(5.0))),
+            (3.0, 3.0, Some(ChamferSecond::Angle(PI / 4.0))),
+        ] {
+            let what = format!("{op:?}, {a} by {b}, {sides:?}");
+            let part = solidcore_ops::boolean::boolean(
+                stepped_block(),
+                make_cylinder([20.0, 11.0, from], 0.5, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let before = volume(&part);
+            let foot = edge_at(&part, [5.0, 10.0, 20.0]);
+            match sides {
+                None => {
+                    blend(&part, Blend::Chamfer, &[foot], &[a], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                }
+                Some(second) => chamfer_sides_facing(&part, &[foot], a, second, up)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}")),
+            }
+            assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            assert_eq!(part.solid_count().unwrap(), 1, "{what}");
+            let want = 0.5 * a * b * 40.0 - PI * 0.25 * b * (1.0 - 1.0 / a);
+            let added = volume(&part) - before;
+            assert!((added - want).abs() < 1e-6, "{what}: {added} for {want}");
+        }
+    }
+}
+
+/// #36808: a square boss 1 by 1 beside the step's foot, from 0.5 to 1.5 from the wall, lower
+/// than the chamfer of 3 at its near side (2.5 high there) and higher at its far one (1.5): 2
+/// high, the fill covers it up to 1 from the wall and the rest stands out. Added is the fill less
+/// what of it lies in the boss, `2 * 0.5 + (2 + 1.5) / 2 * 0.5` = 1.875. A boss 1.4 high is
+/// covered all over and is inside the fill, as before: less its own 1.4.
+#[test]
+fn a_chamfer_of_a_step_s_foot_keeps_the_piece_of_a_short_boss_that_stands_out() {
+    all_fixes();
+    for (height, inside) in [(2.0, 1.875), (1.4, 1.4)] {
+        let part = solidcore_ops::boolean::boolean(
+            stepped_block(),
+            make_box([20.0, 10.5, 20.0], [1.0, 1.0, height]).unwrap(),
+            solidcore_ops::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let before = volume(&part);
+        let foot = edge_at(&part, [5.0, 10.0, 20.0]);
+        blend(&part, Blend::Chamfer, &[foot], &[3.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{height}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{height}");
+        let added = volume(&part) - before;
+        let want = 180.0 - inside;
+        assert!((added - want).abs() < 1e-6, "{height}: {added} for {want}");
+    }
+}
+
+/// #36808: a boss or a hole across an edge of the chamfer itself. On the foot of a post of
+/// radius 6 the chamfer of 2.5 is one ring closed on a seam, at the side the boss of radius 0.4
+/// stands on, 7 from the axis: the fill is `2.5 - (d - 6)` high at `d` from the axis and
+/// `2 pi (6 + 2.5 / 3) 2.5^2 / 2` in all, and the mean of `d` over a disc of radius s about D is
+/// `D + s^2 / (8 D) + s^4 / (192 D^3)`, the next term under 1e-9. On the feet of a square post 14
+/// across the chamfers meet in a mitre over a square boss from 0.5 to 1.5 out from both sides: at
+/// each corner the fill is `2.5^3 / 3`, and over the boss it is 2 less the larger of the two
+/// distances in from its near corner, `2 - 2/3` in all.
+#[test]
+fn a_chamfer_keeps_a_boss_and_a_hole_across_its_seam_and_its_mitre() {
+    all_fixes();
+    let plate = || make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let with = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
+    let union = solidcore_ops::BooleanOp::Union;
+    let mean = 7.0 + 0.16 / 56.0 + 0.0256 / (192.0 * 343.0);
+    let ring = 2.0 * PI * (6.0 + 2.5 / 3.0) * 3.125 - PI * 0.16 * (8.5 - mean);
+    let square = 56.0 * 3.125 + 4.0 * 2.5_f64.powi(3) / 3.0 - 4.0 / 3.0;
+    for op in [union, solidcore_ops::BooleanOp::Subtract] {
+        let from = if op == union { 10.0 } else { 6.0 };
+        for (what, part, feet, want) in [
+            (
+                "ring",
+                with(
+                    with(
+                        plate(),
+                        make_cylinder([0.0, 0.0, 10.0], 6.0, 12.0).unwrap(),
+                        union,
+                    ),
+                    make_cylinder([7.0, 0.0, from], 0.4, 7.0).unwrap(),
+                    op,
+                ),
+                vec![[-6.0, 0.0, 10.0]],
+                ring,
+            ),
+            (
+                "square",
+                with(
+                    with(
+                        plate(),
+                        make_box([-7.0, -7.0, 10.0], [14.0, 14.0, 12.0]).unwrap(),
+                        union,
+                    ),
+                    make_box([7.5, 7.5, from], [1.0, 1.0, 7.0]).unwrap(),
+                    op,
+                ),
+                vec![
+                    [7.0, 0.0, 10.0],
+                    [0.0, 7.0, 10.0],
+                    [-7.0, 0.0, 10.0],
+                    [0.0, -7.0, 10.0],
+                ],
+                square,
+            ),
+        ] {
+            let edges: Vec<usize> = feet.iter().map(|&p| edge_at(&part, p)).collect();
+            let before = volume(&part);
+            blend(&part, Blend::Chamfer, &edges, &[2.5], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what} {op:?}: {e:?}"));
+            assert!(
+                part.check(CheckLevel::All).unwrap().is_valid(),
+                "{what} {op:?}"
+            );
+            let added = volume(&part) - before;
+            assert!(
+                (added - want).abs() < 1e-6,
+                "{what} {op:?}: {added} for {want}"
+            );
+        }
+    }
+}
+
 /// #36825, #38335: a round of 3 at the step's foot of [`stepped_block`] over a boss of radius
 /// 0.5 whose axis is 1 from the wall. The round is `3 - sqrt(9 - (3 - t)^2)` high at `t` from the
 /// wall: 0.764 on the axis and 0.402 at the far side. A boss 0.6 high is covered on its axis and

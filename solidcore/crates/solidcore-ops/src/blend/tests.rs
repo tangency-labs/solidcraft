@@ -683,3 +683,25 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
         assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
     }
 }
+
+/// A blend that fails after a round was carried on behind a notch is refused as too large, but a
+/// chamfer refused for the pin or hole it would remove keeps that refusal (solidcraft#36808).
+#[test]
+fn a_chamfer_refused_for_a_hole_past_a_notch_keeps_its_reason() {
+    let refused = |error: Error| {
+        or_size_carried_past(|| {
+            note_carried_past(Some((2.0, None)));
+            Err(error)
+        })
+        .unwrap_err()
+    };
+    let (kind, at) = (BandFeatureKind::Hole, [1.0, 2.0, 3.0]);
+    assert!(matches!(
+        refused(Error::ChamferFeatureLost { kind, at }),
+        Error::ChamferFeatureLost { .. }
+    ));
+    assert!(matches!(
+        refused(Error::BandFeatureLost { kind, at }),
+        Error::TooLarge { .. }
+    ));
+}
