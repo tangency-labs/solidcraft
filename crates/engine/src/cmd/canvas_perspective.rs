@@ -6,7 +6,7 @@
 //! follows later corners, and the photo comes back with `corners: null`.
 
 use cad_values::Vec2;
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 use serde_json::Value;
 use solidcraft_doc::canvas::{Canvas, CanvasPerspective, FARTHEST, MAX_STRAIGHTENED_PIXELS, Straightened};
 use solidcraft_geom::prelude::*;
@@ -194,8 +194,35 @@ pub(super) fn laid_flat(photo: &RgbaImage, flat: &Straightened, longest: u32) ->
     // large picture, up to 40 megapixels, is never made.
     let share = f64::from(longest) / f64::from(w.max(h));
     let smaller = |v: u32| ((f64::from(v) * share).round() as u32).max(1);
-    let photo = image::imageops::thumbnail(photo, smaller(photo.width()), smaller(photo.height()));
+    let photo = made_smaller(photo, smaller(photo.width()), smaller(photo.height()));
     lay_out(&photo, flat, [smaller(w), smaller(h)])
+}
+
+/// `photo` made smaller, to `w` x `h` pixels: each the mean of those it stands for, each colour by
+/// its opacity too, so that a transparent pixel's colour does not show.
+fn made_smaller(photo: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let small = image::imageops::thumbnail(&ByOpacity(photo), w, h);
+    RgbaImage::from_fn(w, h, |x, y| {
+        let Some(Rgba([r, g, b, a])) = small.get_pixel_checked(x, y) else { return Rgba([0; 4]) };
+        let [r, g, b, a] = [r, g, b, a].map(|v| f64::from(*v));
+        if a > 0.0 { Rgba([255.0 * r / a, 255.0 * g / a, 255.0 * b / a, a / 255.0].map(|v| v.round() as u8)) } else { Rgba([0; 4]) }
+    })
+}
+
+/// A picture with each colour multiplied by its opacity, and the opacity by 255.
+struct ByOpacity<'a>(&'a RgbaImage);
+
+impl GenericImageView for ByOpacity<'_> {
+    type Pixel = Rgba<u32>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Rgba<u32> {
+        let Some(Rgba([r, g, b, a])) = self.0.get_pixel_checked(x, y) else { return Rgba([0; 4]) };
+        Rgba([r, g, b, &255].map(|v| u32::from(*v) * u32::from(*a)))
+    }
 }
 
 /// The picture `flat` describes, `w` x `h` pixels, from `photo`, which may be smaller than the one
@@ -410,6 +437,27 @@ mod tests {
             view.get_pixel((p.x / w * f64::from(view.width())) as u32, (p.y / h * f64::from(view.height())) as u32).0
         };
         assert_eq!((at(320.0, 195.0), at(60.0, 370.0)), (BLACK.0, WHITE.0));
+    }
+
+    /// Made smaller, a clear pixel's colour does not show either. Every other column is clear and
+    /// green; at half the size each pixel stands for two of either kind: the colour of the solid
+    /// ones, half as solid (127.5 of 255). At a third, columns 0 to 2 hold two solid ones and 3 to
+    /// 5 one: 170 and 85.
+    #[test]
+    fn a_clear_pixels_colour_does_not_show_in_a_smaller_picture() {
+        let (solid, clear) = (Rgba([200, 100, 0, 255]), Rgba([0, 255, 0, 0]));
+        let img = RgbaImage::from_fn(12, 12, |x, _| if x % 2 == 0 { solid } else { clear });
+        let mut s = design(&png(&img));
+        s.execute(COMMAND, &json!({"canvas": "Canvas1", "corners": [[0, 12], [12, 12], [12, 0], [0, 0]], "width": 12, "height": 12})).unwrap();
+        let c = &s.doc.canvases[0];
+        assert_eq!(c.shown_pixels(), [12, 12]);
+        for (longest, opacity) in [(6, [128, 128]), (4, [170, 85])] {
+            let view = super::straightened_view(c, longest).unwrap();
+            assert_eq!(view.dimensions(), (longest, longest));
+            for (x, y, px) in view.enumerate_pixels() {
+                assert_eq!(px.0, [200, 100, 0, opacity[x as usize % 2]], "{x}, {y} of {longest}");
+            }
+        }
     }
 
     /// One undo step; the numbers are saved with the design; new corners start from the photo, and

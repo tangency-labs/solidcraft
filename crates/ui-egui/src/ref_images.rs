@@ -37,6 +37,13 @@ struct Cached {
     picture: Picture,
 }
 
+impl Cached {
+    /// Whether it holds the picture `c` shows.
+    fn shows(&self, c: &Canvas) -> bool {
+        std::ptr::eq(self.data.as_bytes(), c.bytes()) && self.orientation == c.orientation && self.perspective == c.perspective
+    }
+}
+
 /// A canvas's picture for the view.
 enum Picture {
     Ready(Option<Decoded>),
@@ -45,7 +52,8 @@ enum Picture {
 }
 
 thread_local! {
-    static PIXELS: RefCell<HashMap<ObjectId, Cached>> = RefCell::new(HashMap::new());
+    /// The pictures by canvas id: canvases of several open designs can have the same one.
+    static PIXELS: RefCell<HashMap<ObjectId, Vec<Cached>>> = RefCell::new(HashMap::new());
     /// egui textures for the CPU path, by canvas id, with the version they hold.
     static TEX: RefCell<HashMap<ObjectId, (u64, TextureHandle)>> = RefCell::new(HashMap::new());
     /// The trace mask has its own texture namespace and lifetime, independent of saved canvases.
@@ -88,11 +96,8 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
 fn pixels(c: &Canvas) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(cached) = m.get_mut(&c.id)
-            && std::ptr::eq(cached.data.as_bytes(), c.bytes())
-            && cached.orientation == c.orientation
-            && cached.perspective == c.perspective
-        {
+        let known = m.entry(c.id).or_default();
+        if let Some(cached) = known.iter_mut().find(|cached| cached.shows(c)) {
             return cached.picture.shown();
         }
         let mut picture = if c.straightened().is_some() {
@@ -105,7 +110,7 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
             }))
         };
         let shown = picture.shown();
-        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture });
+        known.push(Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture });
         shown
     })
 }
@@ -150,21 +155,42 @@ fn decoded(rgba: image::RgbaImage) -> Decoded {
     (version, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
 }
 
-/// Whether a visible canvas's photo is still being laid flat, started now if it wasn't: the view
-/// is drawn again until it is there, and a screenshot waits for it.
+/// Whether a visible canvas's photo is still being laid flat, started now if it wasn't: a
+/// screenshot waits for it.
 pub(crate) fn preparing(app: &SolveApp) -> bool {
-    let working = |c: &Canvas| {
-        pixels(c);
-        PIXELS.with(|m| m.borrow().get(&c.id).is_some_and(|cached| matches!(cached.picture, Picture::Working(_))))
-    };
-    let shown = app.session.doc.canvases.iter().filter(|c| c.perspective.is_some() && c.visible && c.opacity > 0.0);
     // Each is started, not only the first.
-    shown.filter(|c| working(c)).count() > 0
+    straightened(app).filter(|c| pixels(c).is_none() && working(c)).count() > 0
+}
+
+/// Whether the view needs another frame for a photo being laid flat: it is not there yet, or came
+/// in only now, after this frame's pictures were taken.
+fn awaited(app: &SolveApp) -> bool {
+    let missing = straightened(app).any(working);
+    preparing(app) || missing
+}
+
+/// The visible canvases that show their photo laid flat.
+fn straightened(app: &SolveApp) -> impl Iterator<Item = &Canvas> {
+    app.session.doc.canvases.iter().filter(|c| c.perspective.is_some() && c.visible && c.opacity > 0.0)
+}
+
+/// Whether `c`'s photo is being laid flat, as far as the view knows ([`pixels`] asks again).
+fn working(c: &Canvas) -> bool {
+    PIXELS.with(|m| m.borrow().get(&c.id).is_some_and(|known| known.iter().any(|p| p.shows(c) && matches!(p.picture, Picture::Working(_)))))
 }
 
 fn forget_removed(app: &SolveApp) {
     let doc = &app.session.doc;
-    PIXELS.with(|m| m.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
+    // Laying a photo flat takes a while, so the designs in the other tabs keep theirs, done or not;
+    // the rest is read again quickly.
+    let elsewhere = app.docs.background().flat_map(|s| s.doc.canvases.iter()).filter(|c| c.perspective.is_some());
+    let kept: Vec<&Canvas> = doc.canvases.iter().chain(elsewhere).collect();
+    PIXELS.with(|m| {
+        m.borrow_mut().retain(|id, known| {
+            known.retain(|cached| kept.iter().any(|c| c.id == *id && cached.shows(c)));
+            !known.is_empty()
+        });
+    });
     TEX.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
     COVER.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
     let tracing = app.tree.canvas_panel.as_ref().is_some_and(|p| {
@@ -455,10 +481,10 @@ fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], region: 
     }
 }
 
-/// CPU viewport only: the images over the rendered model. Either viewport is drawn again while a
-/// photo is being laid flat.
+/// CPU viewport only: the images over the rendered model. Either viewport is drawn again until a
+/// photo being laid flat shows.
 pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
-    if preparing(app) {
+    if awaited(app) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
     if app.viewport.gpu.is_some() {
@@ -921,7 +947,7 @@ mod codec_tests {
         let (done, working) = super::mpsc::channel();
         let picture = super::Picture::Working(working);
         let cached = super::Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture };
-        super::PIXELS.with(|m| m.borrow_mut().insert(c.id, cached));
+        super::PIXELS.with(|m| m.borrow_mut().insert(c.id, vec![cached]));
         let (shot, _reply) = crate::control::ControlRequest::new("ui.screenshot", json!({}));
         assert!(super::preparing(&h.app));
         assert!(super::gpu_images(&h.app).is_empty(), "nothing shows until it is laid flat");
@@ -952,6 +978,81 @@ mod codec_tests {
         h.app.run("canvas.straighten_perspective", straighten(json!(null))).unwrap();
         let images = super::gpu_images(&h.app);
         assert_eq!(images.iter().map(|i| i.size).collect::<Vec<_>>(), [[300, 200]]);
+    }
+
+    /// A new canvas's photo, laid flat, whose picture is held back until the test sends it.
+    fn held_back(h: &mut crate::scenario::Harness, file: &str) -> (super::Canvas, super::mpsc::Sender<Option<image::RgbaImage>>) {
+        use serde_json::json;
+
+        h.app.run("canvas.insert", json!({"path": file, "plane": "XY", "width": 60})).unwrap();
+        let corners = json!([[50, 180], [250, 180], [220, 40], [80, 40]]);
+        h.app.run("canvas.straighten_perspective", json!({"canvas": "Canvas1", "corners": corners, "width": 40, "height": 24})).unwrap();
+        let c = h.app.session.doc.canvases[0].clone();
+        let (done, working) = super::mpsc::channel();
+        let picture = super::Picture::Working(working);
+        let cached = super::Cached { data: c.data.clone(), orientation: c.orientation, perspective: c.perspective.clone(), picture };
+        super::PIXELS.with(|m| m.borrow_mut().entry(c.id).or_default().push(cached));
+        (c, done)
+    }
+
+    fn photo_file() -> String {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(300, 200, image::Rgba([255; 4])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        crate::scenario::image_file(png.get_ref())
+    }
+
+    /// Two open designs whose canvases have the same id: neither's photo being laid flat (#39296)
+    /// is given up while the other tab is shown, and each gets its own picture. The work of a
+    /// closed one is.
+    #[test]
+    fn each_open_design_keeps_its_photo_being_laid_flat() {
+        use serde_json::json;
+
+        let one_pixel = |v: u8| Some(image::RgbaImage::from_pixel(1, 1, image::Rgba([v, v, v, 255])));
+        let file = photo_file();
+        let mut h = crate::scenario::Harness::new();
+        let (a, done_a) = held_back(&mut h, &file);
+        assert!(super::gpu_images(&h.app).is_empty());
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        let (b, done_b) = held_back(&mut h, &file);
+        assert_eq!(a.id, b.id, "each design numbers its canvases from the start");
+        assert!(super::gpu_images(&h.app).is_empty());
+
+        done_a.send(one_pixel(10)).expect("the first tab's photo is still awaited");
+        assert!(super::preparing(&h.app), "the shown tab's own photo is not there yet");
+        assert!(super::gpu_images(&h.app).is_empty());
+        h.app.run("view.previous_tab", json!({})).unwrap();
+        let first = super::gpu_images(&h.app).remove(0);
+        assert_eq!(first.rgba[..], [10, 10, 10, 255]);
+
+        done_b.send(one_pixel(20)).expect("so is the second tab's, behind the first");
+        h.app.run("view.next_tab", json!({})).unwrap();
+        let second = super::gpu_images(&h.app).remove(0);
+        assert_eq!(second.rgba[..], [20, 20, 20, 255]);
+        h.app.run("view.previous_tab", json!({})).unwrap();
+        assert_eq!(super::gpu_images(&h.app).remove(0).version, first.version, "not laid flat again");
+
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        let (_, never) = held_back(&mut h, &file);
+        super::gpu_images(&h.app);
+        let tab = h.app.docs.active;
+        crate::documents::close(&mut h.app, tab, true);
+        super::gpu_images(&h.app);
+        assert!(never.send(None).is_err(), "nobody waits for a closed design's");
+    }
+
+    /// A photo that is laid flat just after a frame took its pictures (#39296) shows in the next
+    /// one, which is asked for; then no more are.
+    #[test]
+    fn a_photo_laid_flat_after_the_frames_pictures_gets_another_frame() {
+        let mut h = crate::scenario::Harness::new();
+        let (c, done) = held_back(&mut h, &photo_file());
+        assert!(super::awaited(&h.app));
+        assert!(super::gpu_images(&h.app).is_empty());
+        done.send(super::straightened_view(&c, super::MAX_SIDE)).unwrap();
+        assert!(super::awaited(&h.app), "this frame was drawn without it");
+        assert_eq!(super::gpu_images(&h.app).len(), 1);
+        assert!(!super::awaited(&h.app));
     }
 
     /// A decal on an inserted part draws on every copied and patterned occurrence, hides with a

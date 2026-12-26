@@ -24,6 +24,8 @@ pub struct Rectified {
     pub pixels: [u32; 2],
     /// Whether ground too far away was left out.
     pub cut: bool,
+    /// The [`weight`](Projective2::weight) of the farthest ground it shows.
+    least: f64,
     /// Its resolution as a share of the photo's at its sharpest corner: below 1 only where the
     /// picture would have too many pixels.
     pub kept_resolution: f64,
@@ -84,6 +86,7 @@ impl Rectified {
             pixel,
             pixels: [x as u32, y as u32],
             cut,
+            least,
             kept_resolution: if fine < finest { fine / finest } else { 1.0 },
         })
     }
@@ -123,7 +126,8 @@ impl Rectified {
 
     /// Where pixel `at` of the picture, drawn `drawn` pixels wide and high, looks in a copy of the
     /// photo of `copy` pixels: whole numbers are the middles of the copy's pixels. `None` outside
-    /// the photo.
+    /// the photo, and for ground too far away: the box around the ground it shows has more of that
+    /// in its corners.
     #[must_use]
     pub fn sample(&self, at: [u32; 2], drawn: [u32; 2], copy: [u32; 2]) -> Option<Vec2> {
         let [x, y] = at.map(|v| f64::from(v) + 0.5);
@@ -132,7 +136,8 @@ impl Rectified {
         let p = self.photo_point(Vec2::new(x * (w / drawn_w), y * (h / drawn_h)))?;
         let [photo_w, photo_h] = self.photo.map(f64::from);
         let [copy_w, copy_h] = copy.map(f64::from);
-        ((0.0..=photo_w).contains(&p.x) && (0.0..=photo_h).contains(&p.y)).then(|| {
+        let in_photo = (0.0..=photo_w).contains(&p.x) && (0.0..=photo_h).contains(&p.y);
+        (in_photo && self.to_plane.weight(p) >= self.least).then(|| {
             Vec2::new(
                 p.x * (copy_w / photo_w) - 0.5,
                 p.y * (copy_h / photo_h) - 0.5,
@@ -257,6 +262,42 @@ mod tests {
         assert!(f.sample([w / 2, h - 1], [w, h], f.photo).is_some());
         // With the horizon out of the picture nothing is cut.
         assert!(!flat(square(5.0), 10.0, 10.0, [300, 200]).unwrap().cut);
+    }
+
+    /// Seen over a corner, the far ground ends on a line across the picture. A 100 mm square whose
+    /// point (100 u, 100 v) is at (100 u, 100 v) / (1 + u + v) in the photo: 1 + u + v is how many
+    /// times as far from the camera it lies as the first corner, 3 at the far corner, so the
+    /// ground ends at 12. The photo's edges show it up to there, (1100, 0) and (0, 1100), and the
+    /// box around them holds ground up to 23 times as far away.
+    #[test]
+    fn far_ground_in_the_corner_of_the_picture_is_left_out() {
+        let corners = [
+            (0.0, 0.0),
+            (50.0, 0.0),
+            (100.0 / 3.0, 100.0 / 3.0),
+            (0.0, 50.0),
+        ];
+        let f = flat(corners, 100.0, 100.0, [100, 100]).unwrap();
+        assert!(f.cut);
+        assert!((f.width() - 1100.0).abs() <= f.pixel && (f.height() - 1100.0).abs() <= f.pixel);
+        // 21 times as far away, 7 times the far corner, and either side of the line at 12.
+        for (u, v, shown) in [
+            (1.0, 1.0, true),
+            (10.0, 0.5, true),
+            (5.4, 5.5, true),
+            (5.6, 5.5, false),
+            (0.5, 10.7, false),
+            (10.0, 10.0, false),
+        ] {
+            let in_photo = Vec2::new(u, v) * (100.0 / (1.0 + u + v));
+            let at = f.picture_point(in_photo).unwrap();
+            let at = [at.x as u32, at.y as u32];
+            let seen = f.sample(at, f.pixels, f.photo);
+            assert_eq!(seen.is_some(), shown, "({u}, {v}): {seen:?}");
+            // Pixel (0, 0) has its middle at (0, 0), half a pixel in from the photo's corner.
+            let middle = in_photo - Vec2::new(0.5, 0.5);
+            assert!(seen.is_none_or(|p| p.dist(middle) < 0.5), "{seen:?}");
+        }
     }
 
     /// 300 pixels a mm across and 30 up: 20 × 200 mm at the finer of the two is 360 megapixels.
