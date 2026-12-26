@@ -597,6 +597,40 @@ fn a_different_line_in_its_place_asks_to_reselect_and_a_point_pick_repairs_it() 
     assert_eq!(shell_error(&reopened, shell), None);
 }
 
+/// An extrude's To or From face point sent again with `timeline.edit` after the part changed size,
+/// so that it lies on no face, keeps the face it was saved on: the face at y = 80 of a 100 x 80
+/// box, picked at (50, 80, 10), with the box then 70 x 130 or 130 x 70. The name was dropped and
+/// the extrude changed with no message.
+#[test]
+fn an_extrudes_saved_face_point_on_no_face_any_more_keeps_its_face() {
+    for extent in [json!({"to": [50, 80, 10]}), json!({"from": [50, 80, 10], "distance": 5})] {
+        for (width, depth) in [("70", "130"), ("130", "70")] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+            run(&mut s, "parameters.add", json!({"name": "D", "expression": "80"}));
+            run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 2], "p1": [20, 12]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = extent.clone();
+            params["sketch"] = json!("S");
+            params["operation"] = json!("new");
+            let id = run(&mut s, "solid.extrude", params)["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+            let names = |s: &Session| s.doc.feature(id).map(|f| f.face_names.clone()).unwrap();
+            let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            let centre = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][1]["center_of_mass"].clone();
+            let (before, was, at) = (names(&s), volume(&mut s), centre(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["extent"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": sent}}));
+            assert_eq!(names(&s), before, "{extent} {width} x {depth}");
+            assert!((volume(&mut s) - was).abs() < 1e-6, "{extent} {width} x {depth}: {} {was}", volume(&mut s));
+            assert_eq!(centre(&mut s), at, "{extent} {width} x {depth}");
+        }
+    }
+}
+
 /// #16661: an edit that sends only `extent.distance` of an extrude that ends at a face sends no
 /// face point, so its stored face names stay; sending the `extent.to` point stores them fresh.
 #[test]

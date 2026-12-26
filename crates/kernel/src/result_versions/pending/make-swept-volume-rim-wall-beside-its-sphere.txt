@@ -1,1 +1,0 @@
-make: a solid sweep that turns a round end whose axis passes within 1e-8 mm of the turning axis builds as it does where the two meet, where it was refused

@@ -1,1 +1,0 @@
-boolean: of two vertices made in one body for one point, the one placed on the other body's seam is kept, not the first made, so the result's vertex ends on that seam (#38184)
