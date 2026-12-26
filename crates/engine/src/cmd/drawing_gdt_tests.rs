@@ -2382,6 +2382,216 @@ fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_i
     assert!(s.doc.annotations.planes.is_empty());
 }
 
+/// The number `key` of `limits`, within 1e-9 of `want`.
+fn assert_limit(limits: &Value, key: &str, want: f64) {
+    assert!(limits[key].as_f64().is_some_and(|got| (got - want).abs() < 1e-9), "{key} should be {want}: {limits}");
+}
+
+#[test]
+fn a_toleranced_plane_dimension_lists_its_smallest_and_largest_value_from_the_model_as_it_is() {
+    // A slot 8 mm wide in the plate's top, from x 10 to x 18, toleranced +0.02/-0.01.
+    let mut s = model_fixture();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [10, -1, 20], "length": 8, "width": 42, "height": 11, "operation": "cut", "targets": ["Box"], "name": "Slot"}),
+    );
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let made = run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [10, 0, 25], "body": "Box"}, {"edge": [18, 0, 25], "body": "Box"}], "text_at": [14, 40],
+               "tolerance": {"plus": 0.02, "minus": 0.01}}),
+    );
+    assert!((made["measured"].as_f64().unwrap() - 8.0).abs() < 1e-9, "{made}");
+    let listed = |s: &mut Session| run(s, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+    let limits = |s: &mut Session| listed(s)["limits"].clone();
+    let id = listed(&mut s)["id"].clone();
+    let tolerate = |s: &mut Session, set: Value| {
+        let mut params = json!({"sketch": plane, "dimension": id});
+        params.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+        run(s, "sketch.dimension_tolerance", params);
+    };
+
+    // 8 - 0.01 and 8 + 0.02. Reading them saves nothing.
+    let (saved, steps) = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len());
+    let eight = limits(&mut s);
+    assert_eq!(eight["from"], "plus_minus", "{eight}");
+    assert_limit(&eight, "lower_mm", 7.99);
+    assert_limit(&eight, "upper_mm", 8.02);
+    assert!(eight.get("why").is_none() && eight.get("lower_deg").is_none(), "{eight}");
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len()), (saved, steps));
+
+    // The slot becomes 10 mm wide: 10 - 0.01 and 10 + 0.02. An inch design shows other numbers
+    // in the text, and the same limits.
+    let slot = s.doc.features.iter().find(|f| f.name == "Slot").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": slot.to_string(), "set": {"length": 10}}));
+    let ten = limits(&mut s);
+    assert_limit(&ten, "lower_mm", 9.99);
+    assert_limit(&ten, "upper_mm", 10.02);
+    let text = listed(&mut s)["text"].clone();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    assert_ne!(listed(&mut s)["text"], text);
+    assert_eq!(limits(&mut s), ten);
+    run(&mut s, "document.units", json!({"units": "mm"}));
+
+    // Limits typed as such are what they are, whatever the slot measures.
+    tolerate(&mut s, json!({"tolerance": {"upper": 8.05, "lower": 7.95}}));
+    let typed = limits(&mut s);
+    assert_eq!(typed["from"], "limits", "{typed}");
+    assert_limit(&typed, "lower_mm", 7.95);
+    assert_limit(&typed, "upper_mm", 8.05);
+    // A fit says why it has none, and never guesses.
+    tolerate(&mut s, json!({"tolerance": {"fit": "H7"}}));
+    let fit = limits(&mut s);
+    assert_eq!(fit["from"], "fit", "{fit}");
+    assert!(fit["why"].as_str().unwrap().contains("fit H7"), "{fit}");
+    assert!(fit.get("lower_mm").is_none() && fit.get("upper_mm").is_none(), "{fit}");
+    // No tolerance, an exact and an auxiliary dimension: no limits.
+    for role in ["normal", "exact", "auxiliary"] {
+        tolerate(&mut s, json!({"tolerance": null, "role": role}));
+        assert!(listed(&mut s).get("limits").is_none(), "{role}: {}", listed(&mut s));
+    }
+
+    // The slot goes: deviations have no value left to go from, and limits typed as such stay.
+    tolerate(&mut s, json!({"tolerance": {"plus": 0.02, "minus": 0.01}, "role": "normal"}));
+    run(&mut s, "timeline.delete", json!({"feature": "Slot"}));
+    let lost = listed(&mut s);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert!(lost["limits"]["why"].as_str().unwrap().contains("isn't known"), "{lost}");
+    assert!(lost["limits"].get("lower_mm").is_none(), "{lost}");
+    tolerate(&mut s, json!({"tolerance": {"upper": 8.05, "lower": 7.95}}));
+    assert_limit(&limits(&mut s), "upper_mm", 8.05);
+}
+
+#[test]
+fn a_dimension_on_a_lost_plane_gives_no_limits_from_a_value_that_may_be_old() {
+    // The plate's height, 30 ±0.05, on a plane that lies on the front face of another block.
+    let mut s = model_fixture();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Side", "name": "Side"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"face": [110, 0, 10]}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}], "text_at": [-20, 15],
+               "tolerance": {"plus": 0.05, "minus": 0.05}}),
+    );
+    let height = run(&mut s, "annotation.list", json!({}))["items"][0].clone();
+    assert_limit(&height["limits"], "lower_mm", 29.95);
+    assert_limit(&height["limits"], "upper_mm", 30.05);
+    run(&mut s, "timeline.delete", json!({"feature": "Side"}));
+    let height = run(&mut s, "annotation.list", json!({}))["items"][0].clone();
+    assert_eq!(height["status"], "lost", "{height}");
+    assert!(height["limits"]["why"].as_str().unwrap().contains("isn't known"), "{height}");
+    assert!(height["limits"].get("lower_mm").is_none() && height["limits"].get("upper_mm").is_none(), "{height}");
+}
+
+#[test]
+fn a_dimension_to_a_deleted_occurrence_is_lost_and_only_typed_limits_stay() {
+    // Plate, 10 mm wide, stands at x 0 and at x 50. From the first one's left side to the second
+    // one's right side it is 60, toleranced +0.02/-0.01.
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "A", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 5], "body": "Plate", "path": [first]}, {"edge": [60, 0, 5], "body": "Plate", "path": [second]}],
+               "text_at": [30, -15], "tolerance": {"plus": 0.02, "minus": 0.01}}),
+    );
+    let listed = |s: &mut Session| run(s, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+    let across = listed(&mut s);
+    assert_eq!(across["status"], "ok", "{across}");
+    assert_limit(&across["limits"], "lower_mm", 59.99);
+    assert_limit(&across["limits"], "upper_mm", 60.02);
+
+    // The second one goes. The first one still has the same edge, and it isn't taken instead.
+    run(&mut s, "selection.delete", json!({"items": [{"type": "occurrence", "path": [second]}]}));
+    let lost = listed(&mut s);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert!(lost["limits"]["why"].as_str().unwrap().contains("isn't known"), "{lost}");
+    assert!(lost["limits"].get("lower_mm").is_none() && lost["limits"].get("upper_mm").is_none(), "{lost}");
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "lost", "count": 1}]), "{checked}");
+
+    // Limits typed as such stay, and the dimension is still lost.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": lost["id"], "tolerance": {"upper": 60.1, "lower": 59.9}}));
+    let typed = listed(&mut s);
+    assert_eq!((typed["status"].as_str(), typed["limits"]["from"].as_str()), (Some("lost"), Some("limits")), "{typed}");
+    assert_limit(&typed["limits"], "lower_mm", 59.9);
+    assert_limit(&typed["limits"], "upper_mm", 60.1);
+}
+
+#[test]
+fn a_dimension_to_an_edge_now_inside_a_whole_face_is_lost_and_only_typed_limits_stay() {
+    // The box's 80 between its two upright front edges, toleranced ±0.1, with a frame on it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [80, 0, 15], "body": "Box"}], "text_at": [40, -15],
+               "tolerance": {"plus": 0.1, "minus": 0.1}}),
+    );
+    let listed = |s: &mut Session| run(s, "annotation.list", json!({"kind": "dimension"}))["items"][0].clone();
+    let across = listed(&mut s);
+    assert_eq!(across["status"], "ok", "{across}");
+    assert_limit(&across["limits"], "lower_mm", 79.9);
+    assert_limit(&across["limits"], "upper_mm", 80.1);
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"dimension": across["id"]}, "at": [90, 10], "characteristic": "straightness", "tolerance_mm": 0.05}),
+    );
+    assert_eq!(frame["status"], "ok", "{frame}");
+
+    // As a design saved when the front face was built in two pieces has it: the second edge is the
+    // one between them, which lies inside the whole face now.
+    let front = format!("F{}:-y", s.doc.features[0].id);
+    let link = s.doc_mut().annotations.plane_mut(plane).unwrap().sketch.links.last_mut().unwrap();
+    link.edge_name = Some(format!("{front}#1|{front}#2"));
+    link.source = solidcraft_sketch::LinkSource::Edge { body: "Box".into(), at: Vec3::new(40.0, 0.0, 15.0) };
+    let lost = listed(&mut s);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    assert!(lost["limits"]["why"].as_str().unwrap().contains("isn't known"), "{lost}");
+    assert!(lost["limits"].get("lower_mm").is_none() && lost["limits"].get("upper_mm").is_none(), "{lost}");
+    // The frame on it is lost with it.
+    let inspected = run(&mut s, "annotation.frame.inspect", json!({"frame": frame["id"]}));
+    assert_eq!(inspected["status"], "lost", "{inspected}");
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["counts"], json!([{"kind": "lost", "count": 2}]), "{checked}");
+
+    // Limits typed as such stay, and the dimension is still lost.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": lost["id"], "tolerance": {"upper": 80.2, "lower": 79.8}}));
+    let typed = listed(&mut s);
+    assert_eq!((typed["status"].as_str(), typed["limits"]["from"].as_str()), (Some("lost"), Some("limits")), "{typed}");
+    assert_limit(&typed["limits"], "lower_mm", 79.8);
+    assert_limit(&typed["limits"], "upper_mm", 80.2);
+}
+
+#[test]
+fn a_toleranced_angle_lists_its_limits_in_degrees() {
+    // The 90° between the plate's left side and its bottom, toleranced +0.5°/-0.25°.
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [40, 0, 0], "body": "Box"}], "type": "angle",
+               "text_at": [10, 10], "tolerance": {"plus": 0.5, "minus": 0.25}}),
+    );
+    let list = run(&mut s, "annotation.list", json!({}));
+    let limits = &list["items"][0]["limits"];
+    assert_eq!(limits["from"], "plus_minus", "{list}");
+    assert_limit(limits, "lower_deg", 89.75);
+    assert_limit(limits, "upper_deg", 90.5);
+    assert!(limits.get("lower_mm").is_none() && limits.get("upper_mm").is_none(), "a length's keys: {limits}");
+}
+
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes the datums and frames as AP242 semantic PMI
 /// on the faces and edges they control (the hole's position on its Ø dimension's cylinder, datum D
 /// on an edge's `EDGE_CURVE`), and the file still imports as the same box.

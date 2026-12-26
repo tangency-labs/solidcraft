@@ -346,6 +346,10 @@ pub struct ItemResult {
     /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// A toleranced dimension's smallest and largest value. Left out for a dimension without a
+    /// tolerance of its own, and for an exact or auxiliary one, which takes none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<LimitsResult>,
     /// The persistent names of the faces and edges it references, as `model.faces` gives them.
     pub references: Vec<ReferenceResult>,
     /// `ok`, `ambiguous`, `suppressed`, `failed` or `lost`: lost annotations are kept.
@@ -359,6 +363,40 @@ pub struct ItemResult {
     pub frames: Vec<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+}
+
+/// The smallest and largest value a toleranced dimension allows, whatever unit the design shows:
+/// in mm for a length, in degrees for an angle, or `why` there are none. Worked out from the model
+/// as it is now, and never saved.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LimitsResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lower_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upper_mm: Option<f64>,
+    /// An angle's, in place of `lower_mm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lower_deg: Option<f64>,
+    /// An angle's, in place of `upper_mm`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upper_deg: Option<f64>,
+    pub from: LimitsFrom,
+    /// Why there are none: a fit has no table of limits yet, or what the dimension measures on the
+    /// model now isn't known, so its deviations have no value to go from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// Which kind of tolerance a dimension's limits come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitsFrom {
+    /// Deviations (`±0.05`, `+0.02/-0.01`), added to what the dimension measures now.
+    PlusMinus,
+    /// The limits themselves (`20.1/19.9`), whatever the dimension measures.
+    Limits,
+    /// A fit class (`H7`).
+    Fit,
 }
 
 /// One face or edge an annotation references.
