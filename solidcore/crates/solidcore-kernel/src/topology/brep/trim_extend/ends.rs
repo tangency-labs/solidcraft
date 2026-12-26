@@ -31,8 +31,8 @@ use crate::primitive::api_curves::create_line_segment;
 use crate::surface::extend::ExtendRefusal;
 
 use super::{
-    crossings, is_straight, meet, meet_past, never, outward, passes_through, segment, too_far,
-    unsupported, Meeting, Moved, NewCurve, Outline, Use, OP, REACH,
+    crossings, is_straight, meet, meet_past, never, passes_through, segment, too_far, unsupported,
+    Meeting, Moved, NewCurve, Outline, Use, OP, REACH,
 };
 
 /// Points an edge is tested at for being an arc ([`Curve::is_arc`]).
