@@ -1949,6 +1949,73 @@ fn sphere_booleans() {
     assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (7, 14, 10));
 }
 
+/// The corner of a box within 0.0001 mm of a ball's axis in x and in y (#29854). The quarter it
+/// keeps built before a point beside a pole was read as off it, and must go on building: read so,
+/// the whole-face check misses a seam, and the boolean runs again as before. The other corner cuts
+/// the ball only with the point read as off the pole; it once came out 19,142 mm³ short.
+#[test]
+fn a_box_corner_beside_a_balls_poles_builds() {
+    let r = 1000.0_f64;
+    let ball = sphere(Vec3::ZERO, r).unwrap();
+    let whole = 4.0 / 3.0 * PI * r * r * r;
+    let slab = |h: f64| PI * (r * r * h - h * h * h / 3.0);
+    let wedge = |x: f64, y: f64| whole / 4.0 - (slab(x) + slab(y)) / 2.0 + 2.0 * r * x * y;
+    for (x, y, op, want) in [(5e-5, 5e-5, BoolOp::Intersect, wedge(5e-5, 5e-5)), (1e-4, -2e-5, BoolOp::Cut, whole - wedge(1e-4, -2e-5))] {
+        let tool = box_solid(Vec3::new(x, y, -2.0 * r), Vec3::new(2.0 * r, 2.0 * r, 2.0 * r)).unwrap();
+        // (checked at the end of the feature, as the app does)
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&ball, &tool, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "corner ({x}, {y}): {got} against {want}");
+    }
+}
+
+/// #29854: a box whose upright edge passes exactly the tolerance, 0.00002, beside a ball's axis, on
+/// a side that goes through it. The intersection built before a pole that far off an edge was kept
+/// from splitting it, and must go on building: refused so, it is done again with the split.
+#[test]
+fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
+    for r in [5.0_f64, 10.0, 25.0] {
+        let ball = sphere(Vec3::ZERO, r).unwrap();
+        let h = 2e-5;
+        let want = PI * r * r * r / 3.0 + PI * (r * r * h - h * h * h / 3.0) / 2.0;
+        let tool = box_solid(Vec3::new(-h, 0.0, -2.0 * r), Vec3::new(2.0 * r, 2.0 * r, 2.0 * r)).unwrap();
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&ball, &tool, BoolOp::Intersect)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "radius {r}: {got} against {want}");
+    }
+}
+
+/// #41206: a box with one side 0.00002 beside a ball's axis and the next one a fifth of the radius
+/// away from it leaves two corners on the ball just more than the tolerance apart. They were taken
+/// for one once something was added to the tolerance for rounding, and the cut was refused.
+///
+/// The box takes half the cap past `x = a`, and a slab as thick as the side is off the axis on the
+/// cap's flat middle section.
+#[test]
+fn a_box_side_a_hair_beside_a_balls_axis_builds() {
+    for (r, a, op) in [(100.0_f64, 20.0_f64, BoolOp::Intersect), (300.0, 60.0, BoolOp::Cut)] {
+        let off = 2e-5;
+        let cap = PI * (r - a).powi(2) * (2.0 * r + a) / 3.0;
+        let section = r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt();
+        let common = cap / 2.0 + off * section;
+        let want = if op == BoolOp::Cut { 4.0 / 3.0 * PI * r * r * r - common } else { common };
+        let ball = sphere(Vec3::ZERO, r).unwrap();
+        let tool = box_solid(Vec3::new(a, -off, -2.5 * r), Vec3::new(2.5 * r, 2.5 * r, 2.5 * r)).unwrap();
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&ball, &tool, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "radius {r}: {got} against {want}");
+    }
+}
+
 #[test]
 fn similar_spheres_meet() {
     // bherbruck/solidcraft#232: the contact test compared every pair of nearby triangles of the

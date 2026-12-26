@@ -2404,8 +2404,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                 continue;
                             };
                             let pair_xs = xsect_tol(brep, vc, vn)?;
-                            let round_slack = EFF_ZERO * (1.0 + pc.length().max(pn.length()));
-                            if pc.distance(pn) <= pair_xs + round_slack {
+                            // (nothing is added to the tolerance: two corners a ball's cut
+                            // leaves just that far apart are not one, #41206)
+                            if pc.distance(pn) <= pair_xs {
                                 let span_from_0 = p0.distance(pn);
                                 let root_xs = xsect_tol(brep, v0, vn)?;
                                 let root_slack = EFF_ZERO * (1.0 + p0.length().max(pn.length()));
@@ -2485,13 +2486,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     let xs = xsect_tol(brep, v1, v2)?;
                     let p1 = brep.vertex_point(v1)?;
                     let p2 = brep.vertex_point(v2)?;
-                    let dist_slack = EFF_ZERO * (1.0 + p1.length().max(p2.length()));
                     let chained_span = chain_span
                         .get(side_idx)
                         .and_then(|row| row.get(jj))
                         .copied()
                         .flatten();
-                    if chained_span.is_none() && dist > xs + dist_slack {
+                    if chained_span.is_none() && dist > xs {
                         continue;
                     }
                     let edges = brep.vertex_common_edges(v1, v2)?;
