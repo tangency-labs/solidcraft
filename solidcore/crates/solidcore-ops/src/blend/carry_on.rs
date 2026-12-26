@@ -472,8 +472,14 @@ fn over_holes<O: CarryOnOps>(
         Ok(closed)
     });
     let closed = closed.map_err(failed(what))?.ok_or_else(nothing(what))?;
-    let Ok(rounded) = blend(&closed) else {
-        return Ok(OverHoles::No);
+    let rounded = match blend(&closed) {
+        Ok(rounded) => rounded,
+        // over a hole that leans, past what covers it in part, the blend made with the hole open is
+        // open over all of the hole
+        Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => {
+            return Err(failed("blending the body with its holes closed")(e));
+        }
+        Err(_) => return Ok(OverHoles::No),
     };
     if faces.iter().any(|(_, r)| r.unopened) {
         return Ok(OverHoles::Refused);
@@ -499,10 +505,34 @@ fn over_holes<O: CarryOnOps>(
             let square = ops.extrude(&plane(c), &raised.open, room.below, room.room);
             columns = square.map_err(failed(what))?;
         }
+        // whole pins, bored or not: a bore in one is not the hole's
+        let feet = if raised.aside_feet.is_empty() {
+            Vec::new()
+        } else {
+            let whole: Vec<Region2> = raised
+                .aside_feet
+                .iter()
+                .map(|foot| Region2 {
+                    outer: foot.outer.clone(),
+                    holes: Vec::new(),
+                })
+                .collect();
+            let feet = ops.extrude(&plane(c), &whole, room.below, room.room);
+            feet.map_err(failed(what))?
+        };
         for (plane, outline) in &raised.open_aside {
             let one = std::slice::from_ref(outline);
             let leaning = ops.extrude(plane, one, room.below, room.room);
-            columns.extend(leaning.map_err(failed(what))?);
+            let mut leaning = leaning.map_err(failed(what))?;
+            for foot in &feet {
+                let mut rest = Vec::new();
+                for column in &leaning {
+                    let less = ops.boolean(column, foot, CarryOnBool::Cut);
+                    rest.extend(less.map_err(failed(what))?);
+                }
+                leaning = rest;
+            }
+            columns.extend(leaning);
         }
         for column in &columns {
             added = ops
