@@ -7165,7 +7165,8 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
 /// the angle that builds, rounded outward: 359.999885 or 0.000115. The neighbours outside build
 /// valid solids of (angle / 360) * pi * (30^2 - 10^2) * 20 = angle * 400 pi / 9: 359.999885
 /// (the wall comes back 2.0071e-5), the issue's 359.9995 and 0.0005, and 359.99 and 0.01. Far from
-/// the origin only the turns near none are built, since the near-whole ones meet #32254 there.
+/// the origin only the turns near none are built here; the near-whole ones are in
+/// [`a_revolve_just_short_of_a_whole_turn_far_from_the_origin_is_a_checked_solid`].
 #[test]
 fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
     rig_fixes();
@@ -7226,6 +7227,58 @@ fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
                     }
                 }
                 Err(e) => wrong.push(format!("{at:?} {deg} deg: {e:?}, want a solid of {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #32255: the same ring turned to just short of a whole turn far from the origin is the solid it
+/// is at the origin: six faces, and a volume of turn * 400 pi / 9 by Pappus. Its walls leave a
+/// slit of 2 r sin(delta / 2) between the start and the end, delta being what the turn lacks of a
+/// whole one: from 2.6e-5 to 5.2e-4 here, past the tolerance 2e-5 at which two edges are one. The
+/// check refused these bodies ("Face crosses Seam"), because it took a slit of up to
+/// 1e-6 sqrt(1 + 200000) = 4.5e-4 there for a closed wall.
+#[test]
+fn a_revolve_just_short_of_a_whole_turn_far_from_the_origin_is_a_checked_solid() {
+    rig_fixes();
+    // About Z, and about an axis that no coordinate axis is square to.
+    let axes = [
+        ([1.0, 0.0, 0.0], Z),
+        (
+            [3.0 / 7.0, -6.0 / 7.0, 2.0 / 7.0],
+            [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for at in [[0.0; 3], [2000.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for (out, up) in axes {
+            let corner = |r: f64, h: f64| -> [f64; 3] {
+                std::array::from_fn(|i| at[i] + r * out[i] + h * up[i])
+            };
+            let ring = polygon(&[
+                corner(10.0, 0.0),
+                corner(30.0, 0.0),
+                corner(30.0, 20.0),
+                corner(10.0, 20.0),
+            ]);
+            for deg in [359.999_f64, 359.9995, 359.9998, 359.99985] {
+                let body = match revolve(&ring, at, up, deg.to_radians(), true) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        wrong.push(format!("{at:?} {up:?} {deg} deg: {e:?}"));
+                        continue;
+                    }
+                };
+                let check = body.check(CheckLevel::All).unwrap();
+                let faces = body.to_record().unwrap().0.faces.len();
+                let (got, want) = (body.volume(1e-9).unwrap(), deg * 400.0 * PI / 9.0);
+                if !check.is_valid() || faces != 6 || rel(got, want) > 1e-9 {
+                    wrong.push(format!(
+                        "{at:?} {up:?} {deg} deg: {faces} faces, volume {got}, want {want}: {}",
+                        check.text
+                    ));
+                }
             }
         }
     }
