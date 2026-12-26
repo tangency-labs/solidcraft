@@ -545,6 +545,8 @@ mod web {
         revision: files::KeptRevision,
         last_change: f64,
         first_unwritten: Option<f64>,
+        /// When its copy was last written.
+        written: Option<f64>,
     }
 
     type AutosaveRevision = (u64, files::KeptRevision, Option<String>);
@@ -675,8 +677,11 @@ mod web {
         other_tab_prefs: PrefsInbox,
         /// The open designs followed for their kept copy, by `Session::uid` (#10220).
         keep_track: std::collections::HashMap<u64, Track>,
-        /// Every unsaved design's kept copy is current (and the preference is on).
+        /// Every unsaved design's kept copy is current (and copies are kept).
         all_kept: bool,
+        /// The one autosave can't hold this page's unsaved work: each design has its own copy
+        /// with the preference off too (`keep::splits`, #39401).
+        split_autosave: bool,
         /// A kept copy or recovered work being opened, in stages with progress and Cancel
         /// (#10198): the answer to come and what follows it ([`Shell::restored`]).
         restoring: Option<(std::sync::mpsc::Receiver<serde_json::Value>, keep::AfterOpen)>,
@@ -967,7 +972,7 @@ mod web {
                     solidcraft_ui_egui::documents::open_sessions(&self.app).into_iter().find(|s| s.uid == *uid && s.is_dirty())
                 });
             let session = owner.unwrap_or(&self.app.session);
-            let per_design = self.app.preferences.keep_unsaved_in_browser;
+            let per_design = self.app.preferences.keep_unsaved_in_browser || self.split_autosave;
             let desired = (!per_design && !self.autosave_discard && session.is_dirty()).then(|| autosave_revision(session));
             // Wait until the per-design copy is current before giving up the single archive.
             let remove = self.autosave_discard || (self.autosave_exists && desired.is_none() && (!per_design || self.all_kept));
@@ -990,16 +995,21 @@ mod web {
             }
         }
 
-        /// Keep each open design's unsaved changes in the browser, when the preference asks for
-        /// it: a design's copy is written once it has been still a moment (`keep::due`), or at
-        /// once with `now` (the page is being hidden); a copy whose design is saved or closed, or
-        /// with the preference off, goes. Answers whether every unsaved design's copy is current.
+        /// Keep each open design's unsaved changes in the browser, when the preference asks for it
+        /// or the one autosave can't hold them (`keep::splits`; then no more often than the
+        /// autosave, and not because the page is hidden): a design's copy is written once it has
+        /// been still a moment (`keep::due`), or at once with `now` (the page is being hidden); a
+        /// copy whose design is saved or closed, or with neither reason left, goes. Answers
+        /// whether every unsaved design's copy is current.
         fn keep_tick(&mut self, ctx: Option<&egui::Context>, now: bool) -> bool {
             if !self.launch.persists() || !self.files.ready.get() {
                 return false;
             }
-            let Shell { app, files, keep_track, .. } = self;
-            let on = app.preferences.keep_unsaved_in_browser;
+            let Shell { app, files, keep_track, split_autosave, .. } = self;
+            let preferred = app.preferences.keep_unsaved_in_browser;
+            let unsaved = solidcraft_ui_egui::documents::open_sessions(app).into_iter().filter(|s| s.is_dirty()).count();
+            *split_autosave = keep::splits(*split_autosave, unsaved, files.autosave_shared.get());
+            let on = preferred || *split_autosave;
             let time = js_sys::Date::now();
             let page = files.keep_page.borrow().clone();
             let mut wanted = std::collections::HashSet::new();
@@ -1012,7 +1022,7 @@ mod web {
                     let id = keep::entry_id(&page, s.uid);
                     wanted.insert(s.uid);
                     let revision = (s.revision, solidcraft_engine::recovery::form_revision(s));
-                    let t = keep_track.entry(s.uid).or_insert(Track { revision, last_change: time, first_unwritten: None });
+                    let t = keep_track.entry(s.uid).or_insert(Track { revision, last_change: time, first_unwritten: None, written: None });
                     if t.revision != revision {
                         t.revision = revision;
                         t.last_change = time;
@@ -1033,7 +1043,8 @@ mod web {
                         soon(keep::RETRY_MS);
                         continue;
                     }
-                    if now || keep::due(time, first, t.last_change) {
+                    let pace = if preferred { 0.0 } else { keep::copy_wait(time, t.written) };
+                    if (now && preferred) || (pace <= 0.0 && keep::due(time, first, t.last_change)) {
                         match solidcraft_engine::recovery::capture_bytes(s) {
                             Ok(bytes) => {
                                 let entry = keep::Entry {
@@ -1041,10 +1052,11 @@ mod web {
                                     name: s.doc.name.clone(),
                                     path: s.path.clone(),
                                     changed_at: t.last_change,
-                                    preserve_from_save: solidcraft_ui_egui::save_job::protects_host_recovery(app, s),
+                                    preserve_from_save: keep::outlives_save(preferred, solidcraft_ui_egui::save_job::protects_host_recovery(app, s)),
                                 };
                                 files::write_kept(files, &entry, bytes, revision);
                                 t.first_unwritten = None;
+                                t.written = Some(time);
                             }
                             Err(e) => {
                                 files.kept_failed.borrow_mut().insert(id, time);
@@ -1053,7 +1065,7 @@ mod web {
                         }
                         soon(100.0);
                     } else {
-                        soon((keep::QUIET_MS - (time - t.last_change)).min(keep::MAX_WAIT_MS - (time - first)).max(16.0));
+                        soon((keep::QUIET_MS - (time - t.last_change)).min(keep::MAX_WAIT_MS - (time - first)).max(pace).max(16.0));
                     }
                 }
             }
@@ -2083,6 +2095,7 @@ mod web {
                             other_tab_prefs,
                             keep_track: Default::default(),
                             all_kept: false,
+                            split_autosave: false,
                             restoring: None,
                             form_restoring: None,
                             loading_tone: None,

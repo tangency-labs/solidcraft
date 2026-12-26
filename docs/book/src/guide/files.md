@@ -930,7 +930,9 @@ moment before closing can still bring the box up while its copy is written. On y
 SolidCraft asks **Restore unsaved design: <name>, changed <time>?** (one window lists them all when
 there are several). **Restore** opens the design with its changes, still unsaved, **Open saved
 version** opens its file as last saved, and **Discard** drops the copy. A copy older than the
-design's last save isn't offered. Closing a design inside SolidCraft (its tab's ×, **File → Close**
+design's last save isn't offered. With the setting off, unsaved changes are still backed up about
+every 30 seconds in case the browser crashes, and the next visit offers each unsaved design, also
+those of a second browser tab. Closing a design inside SolidCraft (its tab's ×, **File → Close**
 or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its copy.
 
 ## Reference images (canvases)

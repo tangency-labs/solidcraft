@@ -12,6 +12,10 @@
 //! An id is `<page>-<n>`: the page that wrote it (each page load has its own) and the design's
 //! number in that page. A page holds a browser lock named after it while it runs, so another tab
 //! never offers, or removes, the copies of a page that is still open.
+//!
+//! With the preference off there is one autosave for the whole browser, which holds one design.
+//! Where that is not enough ([`splits`]: several unsaved designs, or another tab open), each
+//! design has a copy here as well instead, at the autosave's pace ([`copy_wait`], #39401).
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use serde_json::{Value, json};
@@ -162,6 +166,52 @@ pub fn due(now: f64, first_unwritten: f64, last_change: f64) -> bool {
     now - last_change >= QUIET_MS || now - first_unwritten >= MAX_WAIT_MS
 }
 
+/// With the preference off, a design's copy is written at most this often (ms), as the autosave is.
+pub const COPY_EVERY_MS: f64 = 30_000.0;
+
+/// How long (ms) a design's copy still waits at `now` with the preference off, when it was last
+/// written at `written` (ms; `None`: not yet). 0: it may be written.
+pub fn copy_wait(now: f64, written: Option<f64>) -> f64 {
+    // A clock that went back doesn't block for good.
+    written.filter(|t| now >= *t).map_or(0.0, |t| (COPY_EVERY_MS - (now - t)).max(0.0))
+}
+
+/// Whether the one autosave can't hold this page's unsaved work, so each design needs its own
+/// copy: `unsaved` designs have changes, or the autosave is another tab's (`shared`: one was open
+/// when this page started). Once so (`was`) it stays until nothing is unsaved, so no design is
+/// without a backup while the page changes from one to the other.
+pub fn splits(was: bool, unsaved: usize, shared: bool) -> bool {
+    shared || unsaved > 1 || (was && unsaved > 0)
+}
+
+/// Whether a page other than `own` is open, given the pages `live`.
+pub fn others_open(own: &str, live: &[String]) -> bool {
+    live.iter().any(|p| p != own)
+}
+
+/// How long the copies of a page the user left with recovery turned off are kept, unoffered (ms).
+/// Reloading a page looks like leaving it until it has started again, so they don't go at once.
+pub const LEFT_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+
+/// What becomes of a copy whose fate is `fate` when the user left its page at `left_at` (ms;
+/// `None`: not left) with "Offer recovery after leaving this browser tab" off: it isn't offered,
+/// and goes a day after that. Not a day after its last change: a design unsaved for longer would
+/// lose its copy to another tab starting while its own reloads.
+pub fn fate_if_left(fate: Fate, left_at: Option<f64>, now: f64) -> Fate {
+    match (fate, left_at) {
+        (Fate::Offer, Some(at)) if now - at >= LEFT_MS => Fate::Drop,
+        (Fate::Offer, Some(_)) => Fate::Leave,
+        (fate, _) => fate,
+    }
+}
+
+/// Whether a copy is offered even when its design's file was written after its last change. With
+/// the preference off it is, as the autosave is: that save may be another tab's, without this
+/// work. With it on, only when a save of an earlier revision is under way (`saving`).
+pub fn outlives_save(preferred: bool, saving: bool) -> bool {
+    !preferred || saving
+}
+
 /// How long after a failed write of a design's copy it isn't tried again (ms).
 pub const RETRY_MS: f64 = 30_000.0;
 
@@ -282,6 +332,64 @@ mod tests {
         let restored = Entry::parse(&copy.id, copy.to_json().as_bytes()).unwrap();
         assert_eq!(fate(&restored, &[], Some(3000.0)), Fate::Offer);
         assert_eq!(fate(&restored, &["p1".into()], Some(3000.0)), Fate::Leave);
+    }
+
+    /// #39401: with the default settings, two unsaved designs are both offered after a crash.
+    #[test]
+    fn two_unsaved_designs_are_both_backed_up_with_default_settings() {
+        assert!(!solidcraft_ui_egui::prefs::Prefs::default().keep_unsaved_in_browser);
+        assert!(!splits(false, 0, false));
+        assert!(!splits(false, 1, false), "one design: the one autosave holds it");
+        assert!(splits(false, 2, false), "the one autosave would lose the other design");
+        // One of the two is saved: the other keeps its copy until it is saved too.
+        assert!(splits(true, 1, false));
+        assert!(!splits(true, 0, false));
+        // The page crashed (it is not open any more): both copies are offered.
+        for uid in [1, 2] {
+            assert_eq!(fate(&entry(&entry_id("a1", uid), 2000.0, None), &[], None), Fate::Offer);
+        }
+    }
+
+    /// #39401: the second tab leaves the first one's autosave alone and keeps copies of its own.
+    #[test]
+    fn a_page_opened_beside_another_does_not_use_its_autosave() {
+        assert!(!others_open("a1", &["a1".into()]), "its own lock is not another page");
+        assert!(!others_open("a1", &[]), "a browser that can't say");
+        assert!(others_open("b2", &["a1".into(), "b2".into()]));
+        assert!(splits(false, 1, true));
+        assert_ne!(design_file(&entry_id("a1", 1)), design_file(&entry_id("b2", 1)));
+    }
+
+    #[test]
+    fn with_the_preference_off_a_copy_is_written_no_more_often_than_the_autosave() {
+        assert_eq!(copy_wait(5000.0, None), 0.0);
+        assert_eq!(copy_wait(5000.0, Some(1000.0)), 26_000.0);
+        assert_eq!(copy_wait(31_000.0, Some(1000.0)), 0.0);
+        assert_eq!(copy_wait(90_000.0, Some(1000.0)), 0.0);
+        assert_eq!(copy_wait(10.0, Some(1000.0)), 0.0, "a clock that went back");
+    }
+
+    #[test]
+    fn copies_of_a_page_left_with_recovery_off_are_not_offered_and_go_after_a_day() {
+        let day = 86_400_000.0;
+        assert_eq!(fate_if_left(Fate::Offer, None, 2.0 * day), Fate::Offer, "a crash is not leaving");
+        assert_eq!(fate_if_left(Fate::Offer, Some(1000.0), 2000.0), Fate::Leave, "it may be reloading");
+        assert_eq!(fate_if_left(Fate::Offer, Some(1000.0), 1000.0 + day), Fate::Drop);
+        assert_eq!(fate_if_left(Fate::Offer, Some(f64::INFINITY), day), Fate::Leave, "left at an unknown time");
+        assert_eq!(fate_if_left(Fate::Leave, Some(1000.0), 1000.0 + day), Fate::Leave, "its page is open");
+        assert_eq!(fate_if_left(Fate::Drop, Some(1000.0), 2000.0), Fate::Drop);
+    }
+
+    /// #39401: another tab saved the same file later; the crashed tab's work is not in it.
+    #[test]
+    fn with_the_preference_off_a_later_save_of_the_file_does_not_drop_the_copy() {
+        let mut copy = entry("a1-1", 2000.0, Some("/opfs/Bracket.sc"));
+        copy.preserve_from_save = outlives_save(false, false);
+        assert_eq!(fate(&copy, &[], Some(3000.0)), Fate::Offer);
+        // With the preference on, as before.
+        copy.preserve_from_save = outlives_save(true, false);
+        assert_eq!(fate(&copy, &[], Some(3000.0)), Fate::Drop);
+        assert!(outlives_save(true, true));
     }
 
     #[test]
