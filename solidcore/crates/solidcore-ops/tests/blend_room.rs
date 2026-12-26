@@ -3288,6 +3288,120 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
     }
 }
 
+/// The same with one end edge, on wedges where the long edges' rounds were built only with one of
+/// them left sharp (tangency-labs/solidcraft#39091, found in review): refused, though the two long
+/// edges alone give the wedge rounded by one ball and leave nothing of the end edge. The volume is
+/// that of the test above, worked out from the wedge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_strip_whose_end_edge_goes_with_it_is_rounded_as_its_long_edges_alone() {
+    all_fixes();
+    // the flat's width, the far end's distance, top and bottom, the length, the radius
+    for (w, far, top, bottom, length, r) in [
+        (
+            10.843871816,
+            81.262395433,
+            -13.165393246,
+            -26.523382404,
+            50.030593416,
+            2.0,
+        ),
+        (
+            5.779859305,
+            47.244218584,
+            -7.607427794,
+            -14.89968355,
+            24.874689722,
+            1.0,
+        ),
+        (
+            2.075702174,
+            51.810571904,
+            -9.576084017,
+            -36.75759945,
+            8.149831223,
+            1.0,
+        ),
+    ] {
+        let part = prism(&[(far, bottom), (far, top), (w, 0.0), (0.0, 0.0)], length);
+        let (low, high) = (-bottom / far, -top / (far - w));
+        let tip = w * low * high / (low - high);
+        let cos = (1.0 + low * high) / det::sqrt((1.0 + low * low) * (1.0 + high * high));
+        let half = 0.5 * (std::f64::consts::PI - det::acos(cos));
+        let round = r * r * (det::sqrt((1.0 + cos) / (1.0 - cos)) - half);
+        let want = part.volume(1e-12).unwrap() - length * (round - 0.5 * w * tip);
+        let sides = vec![[0.0, 0.0, 0.5 * length], [w, 0.0, 0.5 * length]];
+        for end in [None, Some(0.0), Some(length)] {
+            let mut picks = sides.clone();
+            picks.extend(end.map(|z| [0.5 * w, 0.0, z]));
+            let b = part.copy().unwrap();
+            let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+            let sizes = vec![r; edges.len()];
+            blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{w} {end:?}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{w} {end:?}: {got} vs {want}"
+            );
+            // the far edge, away from the flat, picked besides, last and first: its round takes
+            // its own off, `r^2 (1 / tan(a/2) - (pi - a) / 2)` of the section, `a` its angle
+            let cos = -high / det::sqrt(1.0 + high * high);
+            let half = 0.5 * (std::f64::consts::PI - det::acos(cos));
+            let round = r * r * (det::sqrt((1.0 + cos) / (1.0 - cos)) - half);
+            let want = want - length * round;
+            let far = [far, top, 0.5 * length];
+            for first in [false, true] {
+                let mut picks = picks.clone();
+                picks.insert(if first { 0 } else { picks.len() }, far);
+                let b = part.copy().unwrap();
+                let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+                let sizes = vec![r; edges.len()];
+                blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{w} {end:?} far {first}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                let got = b.volume(1e-12).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-9 * want,
+                    "{w} {end:?} far {first}: {got} vs {want}"
+                );
+            }
+        }
+    }
+    // steeper below, the long edges' rounds leave a piece of the end edge's own: that edge is
+    // the one to leave out, and the refusal names it
+    let (w, length) = (4.77376124, 44.216319778);
+    let b = prism(
+        &[
+            (81.411399035, -75.560037756),
+            (81.411399035, -14.903077364),
+            (w, 0.0),
+            (0.0, 0.0),
+        ],
+        length,
+    );
+    let end = [0.5 * w, 0.0, length];
+    let edges = [[0.0, 0.0, 22.0], [w, 0.0, 22.0], end].map(|p| edge_at(&b, p));
+    let made = blend(&b, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled);
+    let Err(Error::StripEndLeftOver { at: Some(at) }) = made else {
+        panic!("{made:?}");
+    };
+    assert_eq!(edge_at(&b, at), edges[2], "{at:?}");
+    // the same with an edge far from the flat picked besides, last and first
+    let far = edge_at(&b, [81.411399035, -14.903077364, 22.0]);
+    for picks in [
+        [edges[0], edges[1], edges[2], far],
+        [far, edges[0], edges[1], edges[2]],
+    ] {
+        let made = blend(&b, Blend::Round, &picks, &[2.0; 4], &[], Corners::Filled);
+        let Err(Error::StripEndLeftOver { at: Some(at) }) = made else {
+            panic!("{made:?}");
+        };
+        assert_eq!(edge_at(&b, at), edges[2], "{at:?}");
+    }
+}
+
 /// The strip's end edges chamfered with its two long edges, the chamfers wider than the strip
 /// (#36478, found in review): the two long ones take the end edges away, so all are cut from the
 /// part as it was. The volume is the section's area summed over the height: the square less the
