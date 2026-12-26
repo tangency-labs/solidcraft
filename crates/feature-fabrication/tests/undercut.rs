@@ -276,6 +276,71 @@ fn solids_pressed_together_are_stuck_there() {
     areas(&check(&body, Z), [200.0, 200.0, 600.0, 200.0, 0.0, 0.0, 0.0]);
 }
 
+/// A face 100 high and 5e-6 off the pull looks 0.0005 thin from there. It is stuck all the same,
+/// whichever way it looks.
+#[test]
+fn a_steep_face_under_a_roof_is_stuck_whichever_way_it_leans() {
+    let body = join(&block([0.0; 3], [100.0; 3]), &block([-50.0, 0.0, 100.0], [200.0, 100.0, 10.0]));
+    for angle in [0.0f64, 0.6, 0.25 * PI, 0.5 * PI, 2.5] {
+        let turned = transform(&body, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+        let report = check(&turned, [5e-6 * angle.det_cos(), 5e-6 * angle.det_sin(), 1.0]);
+        // The wall 100 × 100; the roof's band over it is 100 × 0.0005.
+        near(totals(&report)[3], 10_000.0, 0.1);
+        assert_eq!(faces(&report, |f| f.undercut > 9999.0).len(), 1);
+    }
+}
+
+/// A block 40 × 30 × 20, narrower above: each of its four walls leans in by 1°.
+fn drafted() -> Body {
+    let (low, high, lean) = (-60.0, 140.0, PI / 180.0);
+    let outside = [
+        (block([40.0, low, low], [50.0, high, high]), v(40.0, 0.0, 0.0), Vec3::Y, -lean),
+        (block([-50.0, low, low], [50.0, high, high]), Vec3::ZERO, Vec3::Y, lean),
+        (block([low, 30.0, low], [high, 50.0, high]), v(0.0, 30.0, 0.0), Vec3::X, lean),
+        (block([low, -50.0, low], [high, 50.0, high]), Vec3::ZERO, Vec3::X, -lean),
+    ];
+    outside.iter().fold(block([0.0; 3], [40.0, 30.0, 20.0]), |body, (tool, at, axis, angle)| {
+        cut(&body, &transform(tool, Vec3::ZERO, *at, *axis, *angle).unwrap())
+    })
+}
+
+/// Steep walls make much of any small width, so what comes free must still read so.
+#[test]
+fn drafted_walls_come_free() {
+    let clear = |body: &Body, pull: [f64; 3]| {
+        let report = check(body, pull);
+        assert_eq!(totals(&report)[3..], [0.0; 4], "{pull:?}: {report:#?}");
+    };
+    let plate = block([-30.0, -30.0, -5.0], [100.0, 90.0, 5.0]);
+    let on_a_plate = join(&plate, &drafted());
+    // 1° is 0.01745, so the walls stay on their sides.
+    for pull in [Z, [1e-5, 0.0, 1.0], [2e-5, -3e-5, 1.0], [0.003, 0.002, 1.0], [0.0, 0.01, 1.0]] {
+        clear(&drafted(), pull);
+        clear(&on_a_plate, pull);
+    }
+    // A round boss half sunk into the wall that starts at x = 40, once higher and once lower
+    // than it; and one beside it, 0.5 off its foot.
+    for (x, top) in [(41.0, 30.0), (41.0, 12.0), (45.5, 30.0)] {
+        let body = join(&on_a_plate, &rod(x, 15.0, [-1.0, top], 5.0));
+        clear(&body, Z);
+        for angle in [0.6, 0.5 * PI] {
+            clear(&transform(&body, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap(), Z);
+        }
+    }
+}
+
+/// A wall that is not quite upright is looked up from its outermost corner, so at its other end
+/// "free" is as much coarser as it leans.
+#[test]
+fn a_tall_wall_that_leans_makes_free_coarser() {
+    let tall = block([0.0; 3], [10.0, 10.0, 3400.0]);
+    let free = |body: &Body, pull: [f64; 3]| report_body(body, pull, None).unwrap().free_tolerance;
+    // 0.004 + 0.9e-6 × 3400.
+    near(free(&tall, [0.9e-6, 0.0, 1.0]), 0.00706, 1e-8);
+    assert_eq!(free(&tall, Z), 0.004);
+    assert_eq!(free(&crossed(), [0.0, 1.0, 0.0]), 0.004);
+}
+
 #[test]
 fn a_face_a_hair_off_the_pull_is_never_free() {
     let body = join(&block([0.0; 3], [100.0; 3]), &block([0.0, -50.0, 100.0], [100.0, 200.0, 10.0]));
@@ -535,6 +600,17 @@ fn a_spent_limit_leaves_whole_faces_unchecked() {
     assert_eq!(checked(&body, Z, Some(full.steps)), full);
 }
 
+/// Why a face isn't measured is known as soon as it is looked at, whatever ends the check later.
+#[test]
+fn a_limit_keeps_the_reasons_already_found() {
+    let body = join_apart(&[sphere(v(0.0, 0.0, 0.0), 5.0).unwrap(), block([20.0, 0.0, 0.0], [10.0; 3])]).unwrap().unwrap();
+    assert!(wholly(&check(&body, Z).faces[0], Reason::CurvedFace));
+    // One step is enough to look at the ball, the first face, and not at the next.
+    let report = checked(&body, Z, Some(1));
+    assert!(report.limit_reached && wholly(&report.faces[0], Reason::CurvedFace), "{report:#?}");
+    assert!(report.faces[1..].iter().all(|f| wholly(f, Reason::WorkLimit)));
+}
+
 /// A sealed face needs no work, so a limit takes nothing from it.
 #[test]
 fn a_spent_limit_keeps_what_is_sealed() {
@@ -609,7 +685,8 @@ fn may_meet(body: &Body, query: &Query<'_>, f: usize, from: Vec3, d: Vec3) -> bo
             if a < 1e-12 {
                 return true;
             }
-            let Some(ends) = query.cylinder_axial_extent(f, 1e-6) else { return true };
+            // Its ends are only a proof when they are known this closely.
+            let Some(ends) = query.cylinder_axial_extent(f, 1e-6).filter(|ends| ends.within_tolerance) else { return true };
             let square = b * b - a * c;
             let met = if square < 0.0 { Vec::new() } else { [-1.0, 1.0].map(|side| (-b + side * square.sqrt()) / a).to_vec() };
             (met, Some((origin, axis, ends.range)))
@@ -701,7 +778,7 @@ fn undercuts_agree_with_rays() {
     let (mut skipped, mut wrong, mut table) = (Vec::new(), Vec::new(), Vec::new());
     for (name, body) in [("arm", arm()), ("jar", jar()), ("drilled", drilled())] {
         let query = Query::of(&body);
-        for pull in [Z, [0.3, 0.2, 1.0]] {
+        for pull in [Z, [0.3, 0.2, 1.0], [0.01, 0.005, 1.0]] {
             let report = check(&body, pull);
             let d = Vec3::from(pull).normalized().unwrap();
             let (mut here, mut undercut_here, mut worst) = (0, 0, 0.0f64);
@@ -754,11 +831,11 @@ fn undercuts_agree_with_rays() {
     }
     println!("{}\nunchecked: {unchecked}; skipped: {skipped:#?}", table.join("\n"));
     assert!(wrong.is_empty(), "{wrong:#?}\nskipped: {skipped:#?}");
-    // By hand the parts have 10, 7 and 10 faces, 54 over both pulls, of which 2 may be skipped. Each
+    // By hand the parts have 10, 7 and 10 faces, 81 over the three pulls, of which 2 may be skipped. Each
     // part and pull traps at least 3 faces (the arm: under its roof, the top below it and the post's
-    // side; the jar: the cavity's wall, floor and roof; the third: both holes and the rod), 18 in all.
+    // side; the jar: the cavity's wall, floor and roof; the third: both holes and the rod), 27 in all.
     assert!(
-        compared >= 52 && with_undercut >= 18,
+        compared >= 79 && with_undercut >= 27,
         "{compared} compared, {with_undercut} undercut, {unchecked} unchecked: {table:#?}\nskipped: {skipped:#?}"
     );
 }

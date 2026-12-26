@@ -81,7 +81,8 @@ pub struct FaceUndercut {
     pub area: Option<f64>,
     /// Why some of it is unchecked.
     pub reason: Option<Reason>,
-    /// Whether the areas are approximate. A face that is all one thing has the kernel's own area.
+    /// Whether the areas are approximate. A face that is all one thing has the kernel's own area,
+    /// unless it is a wall that was looked at in steps.
     pub approximate: bool,
     /// An estimate of how far off the undercut area is, in mm², not a bound: 0 when the areas
     /// are exact, `None` when it isn't known.
@@ -97,7 +98,8 @@ pub struct FaceUndercut {
 pub struct Undercuts {
     /// One entry a face, in the body's order.
     pub faces: Vec<FaceUndercut>,
-    /// "Free" means free down to this size, in mm.
+    /// "Free" means free down to this size, in mm. It is coarser than usual where a tall wall
+    /// leans a little off the pull.
     pub free_tolerance: f64,
     /// The steps the work took.
     pub steps: u64,
@@ -136,9 +138,9 @@ fn stop() -> KernelError {
     KernelError::Stopped("the undercut check was stopped".into())
 }
 
-/// The tolerances of a pass.
-fn tolerances(steps: usize) -> Tolerances {
-    Tolerances { angle: BACK, height: HEIGHT, overlap: MIN_OVERLAP, steps }
+/// The tolerances of a pass whose outlines are `coarser` times as far off as the finest.
+fn tolerances(steps: usize, coarser: f64) -> Tolerances {
+    Tolerances { angle: BACK, height: HEIGHT, overlap: coarser * MIN_OVERLAP, steps }
 }
 
 /// Whether two areas of one face disagree. True for one that is not a number.
@@ -175,7 +177,7 @@ fn measure(body: &Body, up: Vec3, limit: Option<u64>, stopped: &dyn Fn() -> bool
         if stopped() {
             return Err(stop());
         }
-        return Ok(finish(faces.iter().map(|f| unmeasured(f, Reason::Unreadable)).collect(), &poll, false));
+        return Ok(finish(faces.iter().map(|f| unmeasured(f, Reason::Unreadable)).collect(), &poll, false, 0.0));
     };
 
     let scene = read(body, &mut faces, &boxes, up, &mut poll);
@@ -186,16 +188,11 @@ fn measure(body: &Body, up: Vec3, limit: Option<u64>, stopped: &dyn Fn() -> bool
     let mut parts = match scene {
         Ok(parts) => parts,
         Err(Halt::Stopped) => return Err(stop()),
-        // Not every face that may block another is known, so no face is.
-        Err(Halt::Spent) => {
-            for face in &mut faces {
-                face.reason = None;
-            }
-            return Ok(finish(faces.iter().map(|f| unmeasured(f, Reason::WorkLimit)).collect(), &poll, true));
-        }
+        // Not every face that may block another is known, so none is judged.
+        Err(Halt::Spent) => return Ok(finish(faces.iter().map(|f| unmeasured(f, Reason::WorkLimit)).collect(), &poll, true, 0.0)),
     };
     let shades = loop {
-        let shades = shade(&parts, up, &tolerances(STEPS), &mut poll).map_err(|_| stop())?;
+        let shades = shade(&parts, up, &tolerances(STEPS, 1.0), &mut poll).map_err(|_| stop())?;
         if !distrust(&mut parts, &shades, &mut faces, &boxes) {
             break shades;
         }
@@ -222,12 +219,15 @@ fn measure(body: &Body, up: Vec3, limit: Option<u64>, stopped: &dyn Fn() -> bool
     if stopped() {
         return Err(stop());
     }
-    Ok(finish(found, &poll, spent))
+    let leans = shades.parts.iter().map(|shade| if let Shade::Measured(s) = shade { s.lean } else { 0.0 });
+    let lean = leans.fold(0.0, f64::max);
+    Ok(finish(found, &poll, spent, lean))
 }
 
-fn finish(faces: Vec<FaceUndercut>, poll: &Poll<'_>, limit_reached: bool) -> Undercuts {
+/// `lean`: how far the surface of a wall lies at most behind where it is looked up from.
+fn finish(faces: Vec<FaceUndercut>, poll: &Poll<'_>, limit_reached: bool, lean: f64) -> Undercuts {
     // Walls are looked up 3 × SAG off their surface, and an outline may lie 1 × SAG inside.
-    Undercuts { faces, free_tolerance: 4.0 * SAG, steps: poll.used(), limit_reached }
+    Undercuts { faces, free_tolerance: 4.0 * SAG + lean, steps: poll.used(), limit_reached }
 }
 
 /// Of each face, the solid it belongs to and whether it lies in a closed hollow.
@@ -309,7 +309,7 @@ fn read(body: &Body, faces: &mut [Face], boxes: &[Aabb3], up: Vec3, poll: &mut P
     // Seen along the pull a face may look too thin to be measured. Finding that out here keeps
     // its shadow off the others, also when the limit ends the work before its turn.
     for one in parts.chunks_mut(1).filter(|one| matches!(one, [Part::Exact(_)])) {
-        let alone = shade(one, up, &tolerances(STEPS), poll)?;
+        let alone = shade(one, up, &tolerances(STEPS, 1.0), poll)?;
         if alone.spent {
             return Err(Halt::Spent);
         }
@@ -525,8 +525,9 @@ fn judged(s: &Shaded, area: f64, faces: &[Face], flat: bool) -> FaceUndercut {
     let groups = scaled(s, area);
     let [undercut, unchecked, side_a, side_b, straight] = groups;
     let all_flat = flat && s.blocked_by.iter().all(|&b| faces.get(b).is_some_and(|f| f.flat));
-    // All of it one thing: its area is the kernel's own.
-    let exact = groups.contains(&area) || (s.level && all_flat);
+    // All of it one thing: its area is the kernel's own. A wall that was looked at in steps may
+    // hold something else between two of them.
+    let exact = s.level && (all_flat || groups.contains(&area));
     let blocked = undercut > 0.0;
     FaceUndercut {
         side_a,
@@ -561,19 +562,49 @@ fn estimate(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Ve
         Err(Halt::Stopped) => return Err(stop()),
     };
     for (part, shade) in parts.iter().zip(&shades.parts) {
-        let Some(entry) = found.get_mut(face_of(part)).filter(|entry| entry.approximate) else { continue };
-        let (Shade::Measured(shaded), Some(area)) = (shade, entry.area) else { continue };
-        if !(total(shaded) > 0.0) {
-            continue;
+        if let Some(entry) = found.get_mut(face_of(part)).filter(|entry| entry.approximate) {
+            settle(entry, shade);
         }
-        let [undercut, unchecked, ..] = scaled(shaded, area);
-        // With another part of the face unknown, the undercut areas can't be compared.
-        if !((unchecked - entry.unchecked).abs() <= AREA_FLOOR) {
-            continue;
-        }
-        weigh(entry, (undercut - entry.undercut).abs());
     }
     Ok(true)
+}
+
+/// Gives an approximate face its error, from what the coarser pass found of it. A face with no
+/// undercut is only free when both passes say so.
+fn settle(entry: &mut FaceUndercut, shade: &Shade) {
+    let coarse = match (shade, entry.area) {
+        (Shade::Measured(s), Some(area)) if total(s) > 0.0 => Some((s, scaled(s, area))),
+        _ => None,
+    };
+    // With another part of the face unknown, the undercut areas can't be compared.
+    match coarse.filter(|(_, [_, unchecked, ..])| (unchecked - entry.unchecked).abs() <= AREA_FLOOR) {
+        Some((s, [undercut, ..])) if undercut > 0.0 && !(entry.undercut > 0.0) => {
+            let free = entry.side_a + entry.side_b + entry.straight;
+            let possible = undercut.min(free);
+            if possible > 0.0 {
+                let left = 1.0 - possible / free;
+                for group in [&mut entry.side_a, &mut entry.side_b, &mut entry.straight] {
+                    *group *= left;
+                }
+                entry.possible = possible;
+                entry.at = s.at.map(Into::into);
+                entry.blocked_by.clone_from(&s.blocked_by);
+            }
+            entry.error = Some(possible);
+        }
+        Some((_, [undercut, ..])) => weigh(entry, (undercut - entry.undercut).abs()),
+        // Nothing says how far off "free" is here.
+        None if !(entry.undercut > 0.0) && !(entry.unchecked > 0.0) => {
+            *entry = FaceUndercut {
+                unchecked: entry.area.unwrap_or(0.0),
+                area: entry.area,
+                reason: Some(Reason::NotCovered),
+                approximate: true,
+                ..FaceUndercut::default()
+            };
+        }
+        None => {}
+    }
 }
 
 fn coarser(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec3, poll: &mut Poll<'_>) -> std::result::Result<Shades, Halt> {
@@ -591,7 +622,7 @@ fn coarser(body: &Body, parts: &[Part], faces: &[Face], boxes: &[Aabb3], up: Vec
             Part::Unread { .. } => part.clone(),
         });
     }
-    shade(&coarse, up, &tolerances(COARSE_STEPS), poll)
+    shade(&coarse, up, &tolerances(COARSE_STEPS, COARSER), poll)
 }
 
 #[cfg(test)]
@@ -626,7 +657,7 @@ mod tests {
         let stuck = |x: f64| {
             let parts = [wall(x), level(1, 20.0, -1.0), level(2, 10.0, 1.0)].map(Part::Exact);
             let stopped = || false;
-            let shades = shade(&parts, Vec3::Z, &tolerances(STEPS), &mut Poll::new(&stopped, None));
+            let shades = shade(&parts, Vec3::Z, &tolerances(STEPS, 1.0), &mut Poll::new(&stopped, None));
             match shades.map(|s| s.parts.into_iter().next()) {
                 Ok(Some(Shade::Measured(s))) => s.blocked,
                 other => panic!("{other:?}"),
@@ -680,6 +711,116 @@ mod tests {
             let (real, maybe) = if possible { (0.0, undercut) } else { (undercut, 0.0) };
             assert_eq!(got, FaceUndercut { undercut: real, possible: maybe, error: Some(0.3), ..entry(undercut) });
         }
+    }
+
+    /// What the two passes said of one face of 10 mm²: free on side A over `free`, the rest
+    /// blocked by face 3 or unsure.
+    fn shaded(free: f64, blocked: f64, unsure: f64) -> Shaded {
+        Shaded {
+            up: free,
+            down: 0.0,
+            edge_on: 0.0,
+            blocked,
+            unsure,
+            level: false,
+            lean: 0.0,
+            whole: false,
+            at: (blocked > 0.0).then(|| v(1.0, 2.0, 3.0)),
+            blocked_by: if blocked > 0.0 { vec![3] } else { Vec::new() },
+        }
+    }
+
+    fn free_but_approximate() -> FaceUndercut {
+        FaceUndercut { side_a: 6.0, straight: 4.0, area: Some(10.0), approximate: true, ..FaceUndercut::default() }
+    }
+
+    #[test]
+    fn an_undercut_that_only_the_coarser_pass_finds_is_possible() {
+        let mut got = free_but_approximate();
+        settle(&mut got, &Shade::Measured(shaded(5.0, 5.0, 0.0)));
+        // 5 of the 10 free mm², taken from both groups alike.
+        let want = FaceUndercut {
+            side_a: 3.0,
+            straight: 2.0,
+            possible: 5.0,
+            error: Some(5.0),
+            at: Some([1.0, 2.0, 3.0]),
+            blocked_by: vec![3],
+            ..free_but_approximate()
+        };
+        assert_eq!(got, want);
+
+        // No more than is free: 1 of 10, the rest unchecked in both passes.
+        let part = || FaceUndercut {
+            side_a: 1.0,
+            unchecked: 9.0,
+            reason: Some(Reason::BehindUnchecked),
+            ..FaceUndercut { straight: 0.0, ..free_but_approximate() }
+        };
+        let mut got = part();
+        settle(&mut got, &Shade::Measured(shaded(0.0, 1.005, 8.995)));
+        assert_eq!(got, FaceUndercut { side_a: 0.0, possible: 1.0, error: Some(1.0), at: Some([1.0, 2.0, 3.0]), blocked_by: vec![3], ..part() });
+    }
+
+    #[test]
+    fn a_free_face_whose_error_cannot_be_told_is_unchecked() {
+        // The coarser pass couldn't read it, didn't know part of it, or found it free too.
+        for (shade, known) in [
+            (Shade::Unread, false),
+            (Shade::Measured(shaded(8.0, 0.0, 2.0)), false),
+            (Shade::Measured(shaded(0.0, 0.0, 0.0)), false),
+            (Shade::Measured(shaded(10.0, 0.0, 0.0)), true),
+        ] {
+            let mut got = free_but_approximate();
+            settle(&mut got, &shade);
+            let want = if known {
+                FaceUndercut { error: Some(0.0), ..free_but_approximate() }
+            } else {
+                FaceUndercut { side_a: 0.0, straight: 0.0, unchecked: 10.0, reason: Some(Reason::NotCovered), ..free_but_approximate() }
+            };
+            assert_eq!(got, want, "{shade:?}");
+        }
+        // One with an undercut keeps it, its error unknown.
+        let stuck = || FaceUndercut { side_a: 0.0, undercut: 6.0, ..free_but_approximate() };
+        let mut got = stuck();
+        settle(&mut got, &Shade::Unread);
+        assert_eq!(got, stuck());
+    }
+
+    /// A face stuck all over is exact, but not when that was found by looking here and there.
+    #[test]
+    fn a_wall_read_in_steps_is_never_exact() {
+        for (level, whole, blocked) in [(true, true, 10.0), (false, true, 10.0), (true, false, 0.0), (false, false, 0.0)] {
+            let s = Shaded { level, whole, ..shaded(10.0 - blocked, blocked, 0.0) };
+            let got = judged(&s, 10.0, &[], false);
+            assert_eq!((got.approximate, got.error), (!level, level.then_some(0.0)));
+        }
+    }
+
+    /// A roof whose areas, seen along the pull, are half of the kernel's: nothing it covers is
+    /// free, or blocked by it.
+    #[test]
+    fn a_face_that_does_not_add_up_is_not_covered_nor_what_lies_behind_it() {
+        let level = |face: usize, z: f64, up: f64, x: f64| flat(face, Vec3::Z * up, &[v(0.0, 0.0, z), v(x, 0.0, z), v(x, 10.0, z), v(0.0, 10.0, z)]);
+        let face = |area: f64| Face { area: Some(area), solid: 0, sealed: false, flat: true, reason: None };
+        // The floor 10 × 10, the roof 4 × 10 over it.
+        let mut parts = [level(0, 0.0, 1.0, 10.0), level(1, 5.0, -1.0, 4.0)].map(Part::Exact);
+        let mut faces = [face(100.0), face(80.0)];
+        let boxes = [0.0, 5.0].map(|z| Aabb3 { min: v(0.0, 0.0, z), max: v(if z > 0.0 { 4.0 } else { 10.0 }, 10.0, z) });
+        let stopped = || false;
+        let look = |parts: &[Part]| shade(parts, Vec3::Z, &tolerances(STEPS, 1.0), &mut Poll::new(&stopped, None)).ok();
+        let Some(shades) = look(&parts) else { panic!("it was stopped") };
+        assert!(distrust(&mut parts, &shades, &mut faces, &boxes));
+        assert!(matches!(parts, [Part::Exact(_), Part::Unread { face: 1, .. }]));
+        let roof = unmeasured(&faces[1], Reason::Unreadable);
+        assert_eq!((roof.unchecked, roof.reason), (80.0, Some(Reason::NotCovered)));
+
+        let Some(shades) = look(&parts) else { panic!("it was stopped") };
+        assert!(!distrust(&mut parts, &shades, &mut faces, &boxes));
+        let [Shade::Measured(floor), Shade::Unread] = &shades.parts[..] else { panic!("{shades:?}") };
+        let floor = judged(floor, 100.0, &faces, true);
+        assert!((floor.unchecked - 40.0).abs() < 1e-9 && (floor.side_a - 60.0).abs() < 1e-9 && floor.undercut == 0.0);
+        assert_eq!(floor.reason, Some(Reason::BehindUnchecked));
     }
 
     /// A face without an area is one the kernel can't read, whatever else ended the check.
