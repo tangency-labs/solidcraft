@@ -409,3 +409,47 @@ fn a_leaning_wall_s_round_over_a_bore_saved_by_0_71_0_is_rebuilt_the_same() {
     assert!((volume(&mut s) - saved).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #39873: a floor `deep` before a wall with its front edge chamfered `cut`, or sharp, and a fillet at the
+/// wall's foot wider than the `a = deep - cut` left flat. The ball rests on the edge where the flat ends, and
+/// the fillet ends there; it ended in a ledge over that edge instead, with one more face and no message. By
+/// hand its section is the integral over the flat of `h - sqrt(r^2 - (r - x)^2)`, `h = sqrt(r^2 - (r - a)^2)`
+/// the height of the ball's centre over the floor, here summed up.
+#[test]
+fn a_fillet_wider_than_a_chamfered_floor_s_flat_ends_on_the_chamfer_s_edge() {
+    // length, the floor's depth and height, the wall's thickness and height, chamfer, fillet; the whole
+    // part's volume where the report worked it out
+    for ([length, deep, high, thick, wall, cut, r], reported) in [
+        ([6.2, 6.07, 12.0, 8.0, 22.0, 3.63, 4.51], Some(2114.5099)),
+        ([20.0, 8.0, 15.0, 12.0, 20.0, 5.0, 6.0], Some(10640.66)),
+        ([20.0, 10.0, 15.0, 10.0, 20.0, 6.0, 7.0], Some(9783.04)),
+        ([30.0, 8.0, 12.0, 8.0, 40.0, 0.0, 12.0], None),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": length, "width": deep + thick, "height": high, "body_name": "P"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, deep, high], "length": length, "width": thick, "height": wall, "operation": "join", "targets": ["P"]}),
+        );
+        if cut > 0.0 {
+            run(&mut s, "solid.chamfer", json!({"edges": [[length / 3.0, 0, high]], "distance": cut}));
+        }
+        let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64();
+        let (before, had) = (volume(&mut s), faces(&mut s).unwrap());
+        run(&mut s, "solid.fillet", json!({"edges": [[length / 3.0, deep, high]], "radius": r}));
+        let (after, a, n) = (volume(&mut s), deep - cut, 200_000);
+        let centre = (r * r - (r - a) * (r - a)).sqrt();
+        let section: f64 = (0..n)
+            .map(|i| {
+                let x = a * (f64::from(i) + 0.5) / f64::from(n);
+                (centre - (r * r - (r - x) * (r - x)).sqrt()) * a / f64::from(n)
+            })
+            .sum();
+        let what = format!("{r} on {deep} less {cut}");
+        assert!((after - before - section * length).abs() < 1e-3, "{what}: adds {} against {}", after - before, section * length);
+        assert!(reported.is_none_or(|v: f64| (after - v).abs() < 0.006), "{what}: {after}");
+        // the fillet's face for the flat it covers
+        assert_eq!(faces(&mut s), Some(had), "{what}");
+    }
+}

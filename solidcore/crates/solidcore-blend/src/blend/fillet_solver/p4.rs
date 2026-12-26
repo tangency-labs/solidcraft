@@ -474,8 +474,13 @@ impl FilletSolver {
         // :1495-1553 SetExtensionFlags, edge, curve end points, surfaces, geometry 0
         let mut st = c1_setup(ops, &mut cx)?;
 
-        // :1582-1867 build the ordered sTsectPnts on one of the two edge uses
-        for which_surf in 0..2 {
+        // :1582-1867 build the ordered sTsectPnts on one of the two edge uses. Not upstream
+        // (#39873): not on one whose rail rolled over onto another surface, the face beyond an edge
+        // or that edge's pipe: the points' feet lie on that surface, and dropped to the trim curve
+        // of the face it left they come in any order, so that the edge's ends were added again.
+        let rolled = ops.solver().rolled_faces.map(|f| f.is_some());
+        let first_surf = usize::from(rolled == [true, false]);
+        for which_surf in first_surf..2 {
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
             let Some(pass) = c1_collect_points(ops, &mut cx, &mut st, which_surf)? else {

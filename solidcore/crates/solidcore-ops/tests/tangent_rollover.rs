@@ -30,12 +30,14 @@ use std::f64::consts::PI;
 use common::edge_at;
 use solidcore_ops::blend::{blend, Blend, Corners};
 use solidcore_ops::boolean::boolean;
+use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
     blend_with, edge_rides_left, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp,
     CheckLevel, Contract, EdgeOverflow, Error, FitKind, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
+use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 const LENGTH: f64 = 10.0;
 
@@ -247,6 +249,67 @@ fn a_chamfer_past_the_flat_rolls_onto_the_rim_s_round() {
         let e =
             step - LENGTH * r1 * r1 * (1.0 - PI / 4.0) + LENGTH * chamfer_added_area(w - r1, r1, d);
         assert!((v - e).abs() < 1e-6, "d {d}: {v}, expected {e}");
+    }
+}
+
+/// #39873: a floor `deep` before a wall, its front edge chamfered `cut` or sharp (0), and a round of
+/// the wall's foot wider than the `a = deep - cut` left flat: the ball rests on the sharp edge where the
+/// flat ends, and the round ends in that edge. Its centre lies `r` off the wall and
+/// `h = sqrt(r^2 - (r - a)^2)` over the floor, so its section adds the integral over the flat of
+/// `h - sqrt(r^2 - (r - x)^2)`: `a h - (F(a) - F(0))`, `F(x) = ((x - r) sqrt(r^2 - (x - r)^2) + r^2
+/// asin((x - r) / r)) / 2`. Whether it was found turned on the last digits of the part's length: the
+/// blend's two ends were put in the order of their feet on the edge's pipe, read as feet on the floor.
+#[test]
+fn a_round_past_a_narrow_floor_s_flat_ends_on_its_sharp_edge() {
+    fixes();
+    // from corner to corner, swept up: the strip is then the first of the two faces of the foot
+    let block = |[x0, y0, z0]: [f64; 3], [x1, y1, z1]: [f64; 3]| {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let profile = Region2 {
+            outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, &[profile], z0, z1).unwrap()
+    };
+    for (deep, cut, r) in [
+        (8.0, 5.0, 6.0),
+        (10.0, 6.0, 7.0),
+        (6.07, 3.63, 4.51),
+        (8.0, 0.0, 9.0),
+        (8.0, 0.0, 20.0),
+    ] {
+        let a: f64 = deep - cut;
+        let area = |x: f64| {
+            let d = x - r;
+            (d * (r * r - d * d).sqrt() + r * r * det::asin(d / r)) / 2.0
+        };
+        let section = a * (r * r - (r - a) * (r - a)).sqrt() - (area(a) - area(0.0));
+        for length in [6.2, 20.0, 30.0] {
+            let what = format!("{r} on {deep} less {cut}, {length} long");
+            let floor = block([0.0; 3], [length, deep + 8.0, 12.0]);
+            let wall = block([0.0, deep, 12.0], [length, deep + 8.0, 57.0]);
+            let b = boolean(floor, wall, BooleanOp::Union).unwrap().unwrap();
+            if cut > 0.0 {
+                let e = edge_at(&b, [length / 2.0, 0.0, 12.0]);
+                blend(&b, Blend::Chamfer, &[e], &[cut], &[], Corners::Filled).unwrap();
+            }
+            let before = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [length / 2.0, deep, 12.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            let (added, expected) = (b.volume(1e-9).unwrap() - before, section * length);
+            assert!(
+                (added - expected).abs() < 1e-4,
+                "{what}: adds {added}, expected {expected}"
+            );
+        }
     }
 }
 
