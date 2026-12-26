@@ -453,17 +453,20 @@ fn view(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             ui_kit::PictureChoice { key: "Signed axes", label: tr!(app, "prefs.navigation.axes_signed"), figure: paint_signed_axes },
             ui_kit::PictureChoice { key: "Custom", label: solidcraft_ui_text::tr_label("Custom"), figure: ui_kit::paint_navigation_custom },
         ];
-        if let Some(index) = ui_kit::settings_picture_choices_sized(
-            ui,
-            "navigator",
-            tr!(app, "View navigator"),
-            &options,
-            NavigatorStyle::ALL.iter().position(|s| *s == app.preferences.navigator_style).unwrap_or_default(),
-            true,
-            ui_kit::PictureChoiceSize { width: t.space_24 * 8.0 - t.space_2, aspect: 178.0 / 115.0, caption: true },
-        ) {
-            app.preferences.navigator_style = NavigatorStyle::ALL.get(index).copied().unwrap_or_default();
-        }
+        let navigator_locked = crate::managed_navigator::locked(app);
+        crate::policy::row(ui, navigator_locked, |ui| {
+            if let Some(index) = ui_kit::settings_picture_choices_sized(
+                ui,
+                "navigator",
+                tr!(app, "View navigator"),
+                &options,
+                NavigatorStyle::ALL.iter().position(|s| *s == app.preferences.navigator_style).unwrap_or_default(),
+                true,
+                ui_kit::PictureChoiceSize { width: t.space_24 * 8.0 - t.space_2, aspect: 178.0 / 115.0, caption: true },
+            ) {
+                app.preferences.navigator_style = NavigatorStyle::ALL.get(index).copied().unwrap_or_default();
+            }
+        });
         if let Some(all) = ["Signed axes", "Custom"]
             .into_iter()
             .map(|key| crate::scenario::rect_of(&format!("prefs:navigator:{key}")))

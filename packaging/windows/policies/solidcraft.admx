@@ -16,6 +16,7 @@
       <definition name="SUPPORTED_SolidCraft_0_46" displayName="$(string.SUPPORTED_SolidCraft_0_46)" />
       <definition name="SUPPORTED_SolidCraft_0_51" displayName="$(string.SUPPORTED_SolidCraft_0_51)" />
       <definition name="SUPPORTED_SolidCraft_0_54" displayName="$(string.SUPPORTED_SolidCraft_0_54)" />
+      <definition name="SUPPORTED_SolidCraft_0_67" displayName="$(string.SUPPORTED_SolidCraft_0_67)" />
       <definition name="SUPPORTED_SolidCraft_0_70" displayName="$(string.SUPPORTED_SolidCraft_0_70)" />
     </definitions>
   </supportedOn>
@@ -110,6 +111,24 @@
       <supportedOn ref="SUPPORTED_SolidCraft_0_46" />
       <elements>
         <text id="Language" valueName="Language" maxLength="16" required="true" />
+      </elements>
+    </policy>
+    <policy name="NavigatorStyle" class="Both" displayName="$(string.NavigatorStyle)" explainText="$(string.NavigatorStyle_Explain)" presentation="$(presentation.NavigatorStyle)" key="Software\Policies\SolidCraft">
+      <parentCategory ref="SolidCraft" />
+      <supportedOn ref="SUPPORTED_SolidCraft_0_67" />
+      <elements>
+        <enum id="NavigatorStyle" valueName="NavigatorStyle" required="true">
+          <item displayName="$(string.NavigatorStyle_axes)">
+            <value>
+              <string>axes</string>
+            </value>
+          </item>
+          <item displayName="$(string.NavigatorStyle_custom)">
+            <value>
+              <string>custom</string>
+            </value>
+          </item>
+        </enum>
       </elements>
     </policy>
     <policy name="ReopenDesigns" class="Both" displayName="$(string.ReopenDesigns)" explainText="$(string.ReopenDesigns_Explain)" presentation="$(presentation.ReopenDesigns)" key="Software\Policies\SolidCraft" valueName="ReopenDesigns">

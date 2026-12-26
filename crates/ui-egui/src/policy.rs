@@ -80,6 +80,8 @@ enum Kind {
 const MESH_FORMATS: &[&str] = &["stl", "3mf", "3mf-tagged"];
 /// `MeshExportQuality`: how closely an exported mesh follows curved faces.
 const MESH_QUALITIES: &[&str] = &["standard", "fine", "finest"];
+/// `NavigatorStyle`: the view navigators Preferences offers.
+const NAVIGATOR_STYLES: &[&str] = &["axes", "custom"];
 /// `SavedModelCompression`: how hard a save compresses the saved model (the ids of
 /// [`crate::prefs::SavedModelCompression`]).
 const SAVED_MODEL_COMPRESSIONS: &[&str] = &["fastest", "balanced", "smallest"];
@@ -133,6 +135,7 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: "Layout", pref: "layout", kind: Kind::Choice(LAYOUTS) },
     Lock { policy: "MeshExportFormat", pref: "save_mesh_format", kind: Kind::Choice(MESH_FORMATS) },
     Lock { policy: "MeshExportQuality", pref: "save_mesh_quality", kind: Kind::Choice(MESH_QUALITIES) },
+    Lock { policy: "NavigatorStyle", pref: "navigator_style", kind: Kind::Choice(NAVIGATOR_STYLES) },
     Lock { policy: "ReopenDesigns", pref: "reopen_designs", kind: Kind::Switch },
     Lock { policy: "RibbonLabels", pref: "ribbon_labels", kind: Kind::Switch },
     Lock { policy: "SavedModelCompression", pref: "saved_model_compression", kind: Kind::Choice(SAVED_MODEL_COMPRESSIONS) },
@@ -565,6 +568,7 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
         "default_units" => Setting::Text(p.default_units.clone()),
         "language" => Setting::Text(p.language.clone()),
         "layout" => Setting::Text(layout_id(p.layout).into()),
+        "navigator_style" => Setting::Text(if p.navigator_style == crate::prefs::NavigatorStyle::Custom { "custom" } else { "axes" }.into()),
         "reopen_designs" => Setting::Switch(p.reopen_designs),
         "ribbon_labels" => Setting::Switch(p.ribbon_labels),
         "save_mesh_format" => Setting::Text(p.save_mesh_format.clone()),
@@ -587,6 +591,9 @@ fn get(p: &crate::prefs::Prefs, pref: &str) -> Option<Setting> {
 /// Set the preference `pref` of `p` to `setting`; a setting of the other kind changes nothing.
 fn set(p: &mut crate::prefs::Prefs, pref: &str, setting: &Setting) {
     match (pref, setting) {
+        ("navigator_style", Setting::Text(v)) => {
+            p.navigator_style = if v == "custom" { crate::prefs::NavigatorStyle::Custom } else { crate::prefs::NavigatorStyle::Axes }
+        }
         ("agent_chat_turn_limit", Setting::Number(n)) => p.agent_chat_turn_limit = *n,
         ("agent_control", Setting::Switch(on)) => p.agent_control = *on,
         ("ai_features", Setting::Switch(on)) => p.ai_features = *on,
@@ -826,8 +833,18 @@ pub fn enforce_loaded(app: &mut SolveApp) {
     enforce_keeping(app, true);
 }
 
+/// The current value of `pref` is the person's own: kept for when the policy that sets it goes.
+pub(crate) fn keep_choice(app: &mut SolveApp, pref: &'static str) {
+    if app.policy.locks(pref)
+        && let Some(value) = get(&app.preferences, pref)
+    {
+        app.policy.own.insert(pref, value);
+    }
+}
+
 /// [`enforce`] after Restore defaults: the person's kept value stays, the default is not a choice.
 pub fn enforce_after_reset(app: &mut SolveApp) {
+    crate::managed_navigator::after_reset(app);
     enforce_keeping(app, true);
 }
 
@@ -2313,6 +2330,53 @@ mod tests {
         }
         assert!(mobileconfig.contains(&format!("<string>{MACOS_DOMAIN}</string>")));
     }
+}
+
+/// The names in the managed configuration document (#32279): one https document an administrator
+/// names with the local policy [`document::CONFIG_URL`]. The document's keys are the policy value
+/// names above, so a value means the same thing in the registry, a configuration profile,
+/// `policy.json` and the document; this module adds only the names the document needs beyond them.
+pub mod document {
+    /// Local policy only: the https URL of the configuration document. Never read from the
+    /// document itself or from preferences.
+    pub const CONFIG_URL: &str = "ConfigUrl";
+    /// Local policy only: the public key the document must be signed with. Without it a document is
+    /// read unsigned; with it a document without a valid signature is refused.
+    pub const CONFIG_SIGNING_KEY: &str = "ConfigSigningKey";
+    /// The signature is a separate file at the document's URL with this suffix, over the
+    /// document's exact bytes, so no re-encoding of the document can change what was signed.
+    pub const SIGNATURE_SUFFIX: &str = ".sig";
+    /// The document's object of mandatory values: policy value names to values, as under
+    /// [`super::KEY`]. Update rules are ordinary values here (`UpdateCheckInterval`,
+    /// `UpdateFeedUrl`, `UpdateMaxVersion`).
+    pub const POLICIES: &str = "Policies";
+    /// The document's object of recommended values, with the names used under
+    /// [`super::RECOMMENDED`].
+    pub const RECOMMENDED: &str = super::RECOMMENDED;
+    /// The settings profile: an object inline, or a [`URL`] and [`SHA256`].
+    pub const SETTINGS_PROFILE: &str = super::SETTINGS_PROFILE;
+    /// A theme file by [`URL`] and [`SHA256`]; a built-in theme is the `Theme` value in
+    /// [`POLICIES`] or [`RECOMMENDED`].
+    pub const THEME_FILE: &str = super::THEME_FILE;
+    /// The custom view navigator (#32280): [`URL`], [`SHA256`], [`BODY`] and [`TEXTURE`].
+    pub const VIEW_NAVIGATOR: &str = "ViewNavigator";
+    /// The plugins to install (#32281): a list of [`ID`], [`VERSION`], [`URL`] and [`SHA256`].
+    pub const PLUGINS: &str = "Plugins";
+    /// An https URL, in an entry above.
+    pub const URL: &str = "Url";
+    /// The lowercase hex SHA-256 of the file at [`URL`]; a file that does not match is refused.
+    pub const SHA256: &str = "Sha256";
+    /// The body of the view navigator's design to show.
+    pub const BODY: &str = "Body";
+    /// The texture of the view navigator's body.
+    pub const TEXTURE: &str = "Texture";
+    /// A plugin's id.
+    pub const ID: &str = "Id";
+    /// A plugin's exact version.
+    pub const VERSION: &str = "Version";
+    /// The largest document, theme, navigator design or plugin read from a URL, in bytes, unless a
+    /// kind of file sets its own smaller limit.
+    pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 }
 
 #[cfg(test)]
