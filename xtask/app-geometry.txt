@@ -2158,7 +2158,7 @@ crates/ui-egui/src/control_click.rs:ControlClick::remap distance=1
 crates/ui-egui/src/dialogs.rs:Dialog::extrude_target dot=1
 crates/ui-egui/src/dialogs.rs:FaceSnap::new dot=1,triangles=2
 crates/ui-egui/src/dialogs.rs:axis_of cross=1,dot=1,normalized=2
-crates/ui-egui/src/dialogs.rs:box_corner dot=1
+crates/ui-egui/src/dialogs.rs:box_behind dot=1
 crates/ui-egui/src/dialogs.rs:edge_circle_in dot=1
 crates/ui-egui/src/dialogs.rs:face_sel_on triangles=1
 crates/ui-egui/src/dialogs.rs:facing dot=1

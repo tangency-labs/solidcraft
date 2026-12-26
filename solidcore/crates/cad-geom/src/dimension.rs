@@ -1,7 +1,7 @@
 //! Where a dimension drawn over the model puts its marks: the line in the model, and its handle
 //! and grips on the screen. Points in the model are `[x, y, z]`; points on the screen `[x, y]`.
 
-use crate::vector::{EFF_ZERO_SQ, dot, non_negative_sqrt, scaled, sub, unit};
+use crate::vector::{EFF_ZERO_SQ, cross, dot, non_negative_sqrt, scaled, sub, unit};
 
 /// The unit direction from `inner` out to `outer`, across the plane whose normal is `normal`
 /// (unit): the way a dimension line stands off a profile. `None` when the two are one point
@@ -10,6 +10,28 @@ use crate::vector::{EFF_ZERO_SQ, dot, non_negative_sqrt, scaled, sub, unit};
 pub fn outward(inner: [f64; 3], outer: [f64; 3], normal: [f64; 3]) -> Option<[f64; 3]> {
     let out = sub(outer, inner);
     unit(sub(out, scaled(normal, dot(out, normal))))
+}
+
+/// The unit direction, square to `axis` (unit), to the outline of a round solid about that axis
+/// as it is seen along `sight` (unit): where the arrow of its diameter stands. Of the outline's
+/// two sides it is the one toward `toward`. Seen along the axis the whole rim is the outline, and
+/// the direction is `toward` itself, across the axis. `None` when that lies along the axis too, or
+/// a value is not finite.
+#[must_use]
+pub fn outline_side(axis: [f64; 3], sight: [f64; 3], toward: [f64; 3]) -> Option<[f64; 3]> {
+    let across = cross(axis, sight);
+    // Within a thousandth of a radian of the axis the side would spin with every small turn.
+    let side = if dot(across, across) > 1e-6 {
+        let side = unit(across)?;
+        if dot(side, toward) < 0.0 {
+            scaled(side, -1.0)
+        } else {
+            side
+        }
+    } else {
+        outward([0.0; 3], toward, axis)?
+    };
+    side.iter().all(|c| c.is_finite()).then_some(side)
 }
 
 /// The distance between two screen points.
@@ -78,6 +100,36 @@ mod tests {
             None,
             "straight up: no way across"
         );
+    }
+
+    #[test]
+    fn the_outline_side_is_square_to_the_axis_and_the_sight() {
+        let (z, right) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        // Upright, seen from the front: the right side of the outline, whichever way it is seen.
+        assert_eq!(outline_side(z, [0.0, 1.0, 0.0], right), Some(right));
+        assert_eq!(outline_side(z, [0.0, -1.0, 0.0], right), Some(right));
+        // Seen along the axis, or nearly: the asked direction, across the axis.
+        assert_eq!(outline_side(z, [0.0, 0.0, -1.0], right), Some(right));
+        assert_eq!(
+            outline_side(z, [0.0, 1e-4, -1.0], [3.0, 0.0, 4.0]),
+            Some(right)
+        );
+        // Tilted: square to both.
+        let (axis, sight) = ([0.6, 0.0, 0.8], [0.0, 0.6, -0.8]);
+        let side = outline_side(axis, sight, right).expect("a side");
+        assert!(dot(side, axis).abs() < 1e-12 && dot(side, sight).abs() < 1e-12);
+        assert!((dot(side, side) - 1.0).abs() < 1e-12 && side[0] > 0.0);
+    }
+
+    #[test]
+    fn no_outline_side_without_a_direction() {
+        let z = [0.0, 0.0, 1.0];
+        assert_eq!(
+            outline_side(z, z, z),
+            None,
+            "asked along the axis it is seen along"
+        );
+        assert_eq!(outline_side(z, [f64::NAN, 0.0, 1.0], z), None);
     }
 
     #[test]

@@ -21,6 +21,8 @@ use crate::dialogs::{Dialog, Kind};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
+mod size_arrows;
+
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
 struct OffsetHandleNormal {
     model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
@@ -868,10 +870,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
-    // A cylinder's (or a cone's) values are typed in its window; its distances from its reference
-    // edges (#6380) are shown and typed on the canvas, as a hole's, then its placement handles drawn.
+    // Box, Cylinder and Sphere: an arrow for each size (#41195).
+    let size_arrows = size_arrows::show(app, ui, painter, proj, &mut d, grid_ctx);
+    // A cylinder's (or a cone's) distances from its reference edges (#6380) are shown and typed on
+    // the canvas, as a hole's, then its placement handles drawn.
     if matches!(d.kind, Kind::Primitive { cmd, .. } if crate::hole_refs::stands(cmd)) {
-        let handles = crate::place_gizmo::value_box_obstacles(app, &d);
+        let mut handles = crate::place_gizmo::value_box_obstacles(app, &d);
+        handles.extend(size_arrows);
         let place = BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) };
         crate::hole_refs::canvas(app, ui, painter, proj, &mut d, place);
         app.dialog = Some(d);
@@ -1963,6 +1968,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 head_on_value,
                 give_way: second_line,
                 base_dot: base_dot && clear == 0.0 && !dot_under,
+                wall: None,
             },
             arrow_id,
             half_height,
@@ -2902,6 +2908,8 @@ fn reversed_direction(direction: usize) -> Option<usize> {
     }
 }
 
+/// The shortest an arrow is drawn (logical points), past what it leaves clear at its base.
+const ARROW_STUB: f32 = 40.0;
 /// The square about an arrow's tip a press takes the arrow in (logical points).
 const ARROW_TIP: f32 = 20.0;
 
@@ -3116,6 +3124,7 @@ fn extent_arrow(
         head_on_value: false,
         give_way: None,
         base_dot: false,
+        wall: None,
     };
     let ts = if scale != 1.0 || behind > 0.0 {
         let mut shown = format_len(doc, l * scale);
@@ -3153,7 +3162,7 @@ fn drag_arrow_looked(
     look: ArrowLook,
     value: &mut String,
 ) -> Option<Pos2> {
-    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
+    let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false, wall: None };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
 }
@@ -3216,6 +3225,7 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             head_on_value: false,
             give_way: None,
             base_dot: false,
+            wall: None,
         };
         let id = egui::Id::unique("sc_weld_extent_length");
         drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
@@ -3557,6 +3567,7 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         head_on_value: false,
         give_way: None,
         base_dot: false,
+        wall: None,
     };
     drag_arrow_to(
         doc,
@@ -3600,6 +3611,25 @@ struct ArrowLine {
     give_way: Option<(Pos2, Pos2)>,
     /// The base dot takes presses at the base ([`drag_base_dot`]).
     base_dot: bool,
+    /// The arrow stands on the wall its value moves (a base shape's size, #41195), always at its
+    /// shortest length, instead of running from the base to the value's point.
+    wall: Option<Wall>,
+}
+
+/// The wall a size arrow stands on: `share` of the value from the arrow's base. The wall follows
+/// the pointer from wherever the arrow is pressed.
+#[derive(Clone, Copy, Debug)]
+struct Wall {
+    share: f64,
+    /// The name the arrow is published under ([`crate::scenario::publish_handle`]).
+    handle: &'static str,
+    /// Esc took the pull back: the value stays until the button comes up.
+    rests: bool,
+}
+
+/// `px` screen points at the model's depth, in model space.
+fn px_length(proj: &Proj, half_height: f64, px: f32) -> f64 {
+    f64::from(px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0))
 }
 
 /// Where a drag arrow from `base` along `n` showing `l` stands, as (tail, head) in model space,
@@ -3679,11 +3709,16 @@ fn drag_arrow_to(
     value: &mut String,
     ink: [Color32; 2],
 ) -> Option<(Pos2, Option<crate::extrude_face_snap::Stop>, bool)> {
-    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot } = line;
+    let ArrowLine { base, bs, n, l, signed, clear_px, look, max, head_on_value, give_way, base_dot, wall } = line;
     let mut stopped = None;
-    let min = f64::from(40.0 + clear_px) * 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
+    let min = px_length(proj, half_height, ARROW_STUB + clear_px);
+    let share = wall.map_or(1.0, |w| w.share);
     // The arrow's tail and head on screen for a value.
     let ends = |length: f64| {
+        if wall.is_some() {
+            let tail = base + n * (length * share);
+            return Some((proj.to_screen(tail)?, proj.to_screen(tail + n * min)?));
+        }
         let (tail, head) = arrow_ends(base, n, length, min, head_on_value);
         let tail = if head_on_value && length.abs() < min { proj.to_screen(tail)? } else { bs };
         Some((tail, proj.to_screen(head)?))
@@ -3726,7 +3761,7 @@ fn drag_arrow_to(
     let moved = id.with("stem moved");
     if r.drag_started() {
         let press = ui.input(|i| i.pointer.press_origin()).or(r.interact_pointer_pos());
-        let gap = press.filter(|p| !at_tip.contains(*p)).and_then(|p| along(proj, p, base, n)).map(|v| v - l);
+        let gap = press.filter(|p| wall.is_some() || !at_tip.contains(*p)).and_then(|p| along(proj, p, base, n)).map(|v| v / share - l);
         ui.data_mut(|d| {
             d.insert_temp(moved, false);
             if let Some(g) = gap.filter(|g| g.is_finite()) {
@@ -3736,14 +3771,21 @@ fn drag_arrow_to(
             }
         });
     }
+    // A pull Esc took back stays the arrow's until the button comes up, so the press does nothing
+    // else either.
+    let rests = wall.is_some_and(|w| w.rests);
+    if rests && r.dragged() {
+        crate::tool_modifiers::set_manipulator_dragging(true);
+    }
     if r.dragged()
+        && !rests
         && let Some(p) = r.interact_pointer_pos()
         && (ui.input(|i| i.pointer.press_origin() != Some(p)) || ui.data(|d| d.get_temp::<bool>(moved)).unwrap_or(false))
         && let Some(v) = along(proj, p, base, n)
     {
         ui.data_mut(|d| d.insert_temp(moved, true));
         crate::tool_modifiers::set_manipulator_dragging(true);
-        let v = v - ui.data(|d| d.get_temp::<f64>(grab)).unwrap_or(0.0);
+        let v = v / share - ui.data(|d| d.get_temp::<f64>(grab)).unwrap_or(0.0);
         let free = crate::tool_modifiers::manipulator_free();
         let step = snap_step(half_height, grid_ctx);
         stopped = if free { None } else { crate::extrude_face_snap::nearest(proj, base, n, v, stops).cloned() };
@@ -3767,7 +3809,9 @@ fn drag_arrow_to(
     }
     // Paint the value just read from this frame's pointer, including the value box anchor.
     // Using the old distance here made both trail the drag by another frame.
-    let handle = if id == egui::Id::unique("sc_manipulator") {
+    let handle = if let Some(wall) = wall {
+        wall.handle
+    } else if id == egui::Id::unique("sc_manipulator") {
         "arrow"
     } else if id == egui::Id::unique("sc_manipulator_extent") {
         "arrow_extent"

@@ -33,7 +33,7 @@ mod emboss;
 pub(crate) mod frame_anchor;
 mod hole;
 mod look;
-mod primitive;
+pub(crate) mod primitive;
 mod rest;
 mod snap_fit;
 

@@ -3543,6 +3543,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
         || crate::occurrence_rotate::cancel(app)
         || crate::joint_drag::cancel(app)
         || crate::browser_canvas::cancel_drag(app)
+        || app.dialog.as_mut().is_some_and(crate::dialog_drag_undo::cancel_pull)
     {
         return true;
     }
