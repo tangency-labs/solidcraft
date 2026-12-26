@@ -12,8 +12,8 @@ use super::types::{AngleExpr, FaceRef, FeatureCommon, PlaneParam, feature_common
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PartingDraftMethod {
-    /// Both sides grow to one outline at the parting line; the taller side's far end keeps its
-    /// size. The draft adds material.
+    /// Both sides grow to one outline at the parting line. The side that needs more growth
+    /// keeps its size at the far end. The draft adds material.
     Enlarge,
     /// The walls keep their size at the parting line and get smaller toward the far ends. The
     /// draft removes material.
@@ -28,8 +28,11 @@ pub struct PartingDraftParams {
     /// The parting plane. Each side is drafted away from it. A plane that misses the body is
     /// refused; one on a face of it (a flat-back pattern) drafts the whole body away from it.
     pub plane: PlaneParam,
-    /// The draft angle, more than 0 deg and less than 45 deg.
+    /// The angle on the side the plane normal points to, more than 0 deg and less than 45 deg.
     pub angle: AngleExpr,
+    /// The angle on the opposite side, in the same range. Omit to use `angle` on both sides.
+    #[serde(default)]
+    pub angle2: Option<AngleExpr>,
     /// How the walls are drafted. Default: enlarge.
     #[serde(default)]
     pub method: Option<PartingDraftMethod>,
