@@ -26,7 +26,9 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{
+    brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType, ZONE_TOL_3D,
+};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
@@ -992,7 +994,10 @@ impl Witnesses {
     /// poles clear of the ring, was their intersection whole. An intersection of at most
     /// [`FEW_VERTICES`] is asked whatever its faces are: the merge can make that ball's face anew.
     /// A result that is wrong only by a thin band between two walls, at most twice the intersection
-    /// tolerance deep, keeps vertices nearer than that and is let through as before.
+    /// tolerance deep, keeps vertices nearer than that and is let through as before. That depth is
+    /// the default tolerance's also where the operands' own was lowered to tell two walls apart:
+    /// a corner of a thin band is then a hair from the second operand's wall by several times its
+    /// tolerance, and a corner that near proves nothing.
     ///
     /// # Errors
     /// Those of [`vertices`].
@@ -1017,7 +1022,7 @@ impl Witnesses {
         }
         let points: Vec<_> = vertices(k, result)?
             .into_iter()
-            .map(|(p, tol)| (p, skin_reach_3d(skin_reach_3d(tol))))
+            .map(|(p, tol)| (p, skin_reach_3d(skin_reach_3d(tol.max(ZONE_TOL_3D)))))
             .collect();
         let located = locate_points_with_tolerances(k, &check.against, &points);
         Ok(points
@@ -2464,6 +2469,44 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#31836: a first operand that comes back whole is refused where its corners stand
+    /// clear of the second, not where they stand a hair outside it, up to twice a skin at the
+    /// default tolerance (4e-5). A finer tolerance of its own, as a boolean gives operands whose
+    /// walls lie a hair apart, doesn't bring that nearer.
+    #[test]
+    fn a_whole_first_operand_a_hair_past_the_second_is_let_through_at_any_tolerance() {
+        all_fixes();
+        let kept = |past: f64, tolerance: f64, op: BooleanOp| {
+            let block = make_box([0.0; 3], [4.0; 3]).unwrap();
+            // the second operand holds all of the block but its top `past`, or that alone
+            let tool = match op {
+                BooleanOp::Subtract => make_box([-1.0, -1.0, 4.0 - past], [6.0, 6.0, 2.0]),
+                _ => make_box([-1.0, -1.0, -1.0], [6.0, 6.0, 5.0 - past]),
+            }
+            .unwrap();
+            session::run("first_kept", |k| {
+                let (mut a, b) = (block.lock(), tool.lock());
+                a.set_tolerance(tolerance);
+                for id in a.vertex_list().to_vec() {
+                    a.vertex_mut(id)?.tolerance = tolerance;
+                }
+                let own = a.faces().ids().map(|f| f.index() + 1).max().unwrap();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.first_kept(k, &a, own)?.is_some()))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            for tolerance in [1e-5, 1.4e-6] {
+                for (past, refused) in [(1.2e-5, false), (3e-5, false), (1e-4, true), (1.0, true)] {
+                    let found = kept(past, tolerance, op);
+                    assert_eq!(found, refused, "{op:?} {past:e} past at {tolerance:e}");
+                }
+            }
+        }
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
