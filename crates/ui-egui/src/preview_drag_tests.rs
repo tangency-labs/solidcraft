@@ -459,3 +459,18 @@ fn a_typed_over_cell_grid_value_is_not_waited_for() {
     assert!(stream_key(&grid("1"), 7, colors()).is_some());
     assert_ne!(stream_key(&grid("1"), 7, colors()), stream_key(&grid("2"), 7, colors()));
 }
+
+/// A Patch whose edges or continuity change while it fills is not waited for (they are another
+/// setup), and its crown streams within one.
+#[test]
+fn a_patch_with_other_edges_is_not_waited_for_and_its_crown_streams() {
+    let patch = |edges: Value, continuity: &str, crown: f64| {
+        vec![("surface.patch".into(), json!({"edges": edges, "body": "Sheet", "continuity": continuity, "crown": crown}))]
+    };
+    let key = |cmds: Vec<(String, Value)>| stream_key(&cmds, 7, colors());
+    let first = key(patch(json!([[1, 0, 0]]), "g1", 0.1));
+    assert!(first.is_some());
+    assert_eq!(first, key(patch(json!([[1, 0, 0]]), "g1", 0.2)));
+    assert_ne!(first, key(patch(json!([[1, 0, 0], [0, 1, 0]]), "g1", 0.1)));
+    assert_ne!(first, key(patch(json!([[1, 0, 0]]), "g2", 0.1)));
+}

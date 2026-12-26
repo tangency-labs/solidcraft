@@ -1213,6 +1213,9 @@ fn stream_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
             // A half-typed value that is in range starts a rebuild of every cell; the next one
             // typed leaves it behind, so a refusal of the final value shows at once (#31181).
             "solid.cell_grid" => &[],
+            // A patch over many edges can take seconds to fill: a crown typed over is left behind,
+            // one dragged shows while the next computes, and other edges are a new setup.
+            "surface.patch" => &["crown"],
             // A connector or an end arrow dragged (#16528): each loft shows while the next
             // computes.
             "solid.loft" | "surface.loft" => &["connectors", "leave"],
