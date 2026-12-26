@@ -1138,6 +1138,26 @@ fn a_3d_line_placed_by_expressions_follows_the_parameters() {
 }
 
 #[test]
+fn a_3d_point_is_dimensioned_from_3d_and_2d_lines() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let flat = run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 40], [50, 0, 40]]}))["curves"][0].as_str().unwrap().to_string();
+    let point = run(&mut s, "sketch.point3d", json!({"point": [80, 6, 8]}))["point"].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [point, flat], "value": 20}));
+    assert_eq!(d["type"], "distance", "{d}");
+    near(fit(&s, &point, 0), Vec3::new(80.0, 12.0, 16.0));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [line, point], "type": "distance", "driven": true}));
+    // 12 across and 24 down.
+    assert!((d["measured"].as_f64().unwrap() - 720.0_f64.sqrt()).abs() < 1e-6, "{d}");
+    // A point that starts on the line goes to the distance asked for.
+    let on = run(&mut s, "sketch.point3d", json!({"point": [5, 0, 40]}))["point"].as_str().unwrap().to_string();
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [on, line], "value": 2}));
+    assert!((d["measured"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{d}");
+}
+
+#[test]
 fn a_3d_arc_is_dimensioned_by_its_diameter_and_its_length() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));

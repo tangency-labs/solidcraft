@@ -1342,6 +1342,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             ([a, b], None, None) if matches!(ty.as_str(), "auto" | "angle") && sk.is_drawn_line(a) && sk.is_drawn_line(b) => {
                 sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two drawn 3D lines"))?
             }
+            ([a, b], None, None) if matches!(ty.as_str(), "auto" | "distance") && sk.line_distance_kind(a, b).is_some() => {
+                sk.line_distance_kind(a, b).ok_or_else(|| bad(cmd, "a distance from a line needs a point and a straight line"))?
+            }
             ([arc], None, None) if matches!(ty.as_str(), "auto" | "radius") => WireConstraintKind::Radius { arc: arc.clone(), value: 0.0 },
             ([arc], None, None) if ty == "diameter" => WireConstraintKind::Diameter { arc: arc.clone(), value: 0.0 },
             ([arc], None, None) if matches!(ty.as_str(), "arc_length" | "arclength") => {
@@ -1350,7 +1353,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             _ => {
                 return Err(bad(
                     cmd,
-                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
+                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), a point and a straight line, at least one of them 3D (distance; either may be included or 2D), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
                 ));
             }
         }

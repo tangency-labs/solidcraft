@@ -579,6 +579,40 @@ fn a_radius_dimension_resizes_an_arc_through_fixed_ends() {
 }
 
 #[test]
+fn a_point_is_dimensioned_from_a_line_it_need_not_be_beside() {
+    // The point is past the line's end, 3 and 4 off it: 5 from the infinite line.
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let q = sk.add_drawn_wire_in(&[v(20.0, 3.0, 4.0)], WireSpace::Component).unwrap();
+    fix_all(&mut sk, &format!("{l}.start"));
+    fix_all(&mut sk, &format!("{l}.end"));
+    let mut k = sk.line_distance_kind(&l, &q).unwrap();
+    assert_eq!(sk.line_distance_kind(&q, &l), Some(k.clone()), "either order");
+    assert!((sk.measure_wire_dimension(&k).unwrap() - 5.0).abs() < 1e-12);
+    k.set_value(10.0);
+    sk.add_wire_dimension(k.clone(), None, false).unwrap();
+    let rep = sk.solve_wires(None);
+    // It slides along the line and turns about it.
+    assert!(rep.ok && rep.dof == 2, "{rep:?}");
+    assert!(close(at(&sk, &q), v(20.0, 6.0, 8.0)), "straight away from the line: {:?}", at(&sk, &q));
+    assert!(sk.add_wire_dimension(k, None, false).is_err(), "a second one");
+    let end = sk.wire_point(&format!("{l}.end")).unwrap();
+    assert!(sk.add_wire_dimension(WireConstraintKind::LineDistance { p: end, line: l, value: 5.0 }, None, false).is_err());
+    // A point drawn on the line still finds its way off it.
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let q = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+    fix_all(&mut sk, &format!("{l}.start"));
+    fix_all(&mut sk, &format!("{l}.end"));
+    let mut k = sk.line_distance_kind(&q, &l).unwrap();
+    k.set_value(2.0);
+    sk.add_wire_dimension(k, None, false).unwrap();
+    let rep = sk.solve_wires(None);
+    let p = at(&sk, &q);
+    assert!(rep.ok && ((p.y * p.y + p.z * p.z).sqrt() - 2.0).abs() < 1e-7, "{rep:?} {p:?}");
+}
+
+#[test]
 fn a_diameter_and_an_arc_length_resize_an_arc_through_fixed_ends() {
     // Half a turn of radius 5 between fixed ends 10 apart, so 5π long.
     let half = || {

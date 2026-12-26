@@ -936,6 +936,7 @@ impl Sketch {
                 | WireConstraintKind::Fix { p, .. }
                 | WireConstraintKind::OnPlane { p, .. }
                 | WireConstraintKind::PlaneDistance { p, .. }
+                | WireConstraintKind::LineDistance { p, .. }
                 | WireConstraintKind::PointOnCurve { p, .. } => remap(p)?,
                 WireConstraintKind::Tangent { line, arc, line_end, arc_end } => {
                     if line == id && *line_end == last_index {

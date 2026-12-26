@@ -365,6 +365,9 @@ pub enum WireConstraintKind {
         reversed: bool,
         value: f64,
     },
+    /// The shortest distance of a point from the infinite line through a drawn 3D line, a
+    /// straight included model edge or a 2D line.
+    LineDistance { p: WirePoint, line: String, value: f64 },
     /// The angle (radians, 0 to π/2) between a drawn 3D line and a plane, the line rising from
     /// its start towards the plane's normal (`reversed`: away from it, the way it was measured).
     PlaneAngle {
@@ -386,7 +389,9 @@ impl WireConstraintKind {
         let ends = |line: &str| [WirePoint { wire: line.to_string(), index: 0 }, WirePoint { wire: line.to_string(), index: 1 }];
         match self {
             WireConstraintKind::Coincident { a, b } => vec![a.clone(), b.clone()],
-            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } => {
+            WireConstraintKind::PointOnLine { p, line }
+            | WireConstraintKind::Midpoint { p, line }
+            | WireConstraintKind::LineDistance { p, line, .. } => {
                 let mut v = vec![p.clone()];
                 v.extend(ends(line));
                 v
@@ -424,7 +429,9 @@ impl WireConstraintKind {
     pub fn wires(&self) -> Vec<&str> {
         match self {
             WireConstraintKind::Coincident { a, b } => vec![&a.wire, &b.wire],
-            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } => vec![&p.wire, line],
+            WireConstraintKind::PointOnLine { p, line }
+            | WireConstraintKind::Midpoint { p, line }
+            | WireConstraintKind::LineDistance { p, line, .. } => vec![&p.wire, line],
             WireConstraintKind::Fix { p, .. } => vec![&p.wire],
             WireConstraintKind::AlongAxis { line, .. } => vec![line],
             WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => vec![&a.wire, &b.wire],
@@ -498,6 +505,7 @@ impl WireConstraintKind {
             | WireConstraintKind::Diameter { value, .. }
             | WireConstraintKind::ArcLength { value, .. }
             | WireConstraintKind::PlaneDistance { value, .. }
+            | WireConstraintKind::LineDistance { value, .. }
             | WireConstraintKind::PlaneAngle { value, .. } => Some(*value),
             _ => None,
         }
@@ -513,6 +521,7 @@ impl WireConstraintKind {
             | WireConstraintKind::Diameter { value, .. }
             | WireConstraintKind::ArcLength { value, .. }
             | WireConstraintKind::PlaneDistance { value, .. }
+            | WireConstraintKind::LineDistance { value, .. }
             | WireConstraintKind::PlaneAngle { value, .. } => *value = v,
             _ => {}
         }
@@ -548,6 +557,7 @@ impl WireConstraintKind {
         let p = |i: usize| at.get(i).copied().unwrap_or(Vec3::ZERO);
         let v = match self {
             WireConstraintKind::Distance { .. } => p(0).dist(p(1)),
+            WireConstraintKind::LineDistance { .. } => line_distance::<f64>(dual::of(p(0)), dual::of(p(1)), dual::of(p(2))),
             WireConstraintKind::AxisDistance { axis, reversed, .. } => {
                 let d = constraint::plane_distance::<f64>(dual::of(p(1)), dual::of(p(0)), dual::of(axis.unit()));
                 if *reversed { -d } else { d }
@@ -603,6 +613,7 @@ impl WireConstraintKind {
                 });
             }
             WireConstraintKind::Distance { value, .. } => out.push((p(1) - p(0)).len() - T::num(*value)),
+            WireConstraintKind::LineDistance { value, .. } => out.push(line_distance(p(0), p(1), p(2)) - T::num(*value)),
             WireConstraintKind::AxisDistance { axis, reversed, value, .. } => {
                 let d = constraint::plane_distance(p(1), p(0), dual::of(axis.unit()));
                 out.push(if *reversed { -d } else { d } - T::num(*value));
@@ -759,6 +770,7 @@ impl WireConstraintKind {
             // A radius and a diameter give the same size.
             (Radius { arc, .. } | Diameter { arc, .. }, Radius { arc: other, .. } | Diameter { arc: other, .. })
             | (ArcLength { arc, .. }, ArcLength { arc: other, .. }) => arc == other,
+            (LineDistance { p, line, .. }, LineDistance { p: q, line: m, .. }) => p == q && line == m,
             (PlaneDistance { p, plane, .. }, PlaneDistance { p: q, plane: r, .. }) => p == q && plane.same_target(r),
             (PlaneAngle { line, plane, .. }, PlaneAngle { line: m, plane: q, .. }) => line == m && plane.same_target(q),
             _ => false,
@@ -770,6 +782,12 @@ impl WireConstraintKind {
 /// leaves out, see `WireConstraintKind::resolved`) reads as no plane.
 fn plane_frame(plane: &PlaneOf) -> (Vec3, Vec3) {
     plane.frame().unwrap_or((Vec3::ZERO, Vec3::ZERO))
+}
+
+/// How far `p` is from the infinite line through `a` and `b`.
+fn line_distance<T: Num>(p: V<T>, a: V<T>, b: V<T>) -> T {
+    let [x, y, z] = constraint::point_on_line(p, a, b);
+    V { x, y, z }.len()
 }
 
 /// A line's direction from `a` to `b`, or from `b` to `a` when `reversed`.
@@ -1496,6 +1514,14 @@ impl Sketch {
             b: b.to_string(),
             arcs: true,
         })
+    }
+
+    /// The distance between a point and a line, given in either order, at least one of them
+    /// drawn in 3D.
+    pub fn line_distance_kind(&self, a: &str, b: &str) -> Option<WireConstraintKind> {
+        let (p, line) = if self.is_line_operand(b) { (a, b) } else { (b, a) };
+        let p = self.point_operand(p)?;
+        self.is_line_operand(line).then(|| WireConstraintKind::LineDistance { p, line: line.to_string(), value: 0.0 })
     }
 
     /// What a 3D dimension measures now.
@@ -2447,6 +2473,7 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
     match k {
         WireConstraintKind::Midpoint { line: l, .. }
         | WireConstraintKind::PointOnLine { line: l, .. }
+        | WireConstraintKind::LineDistance { line: l, .. }
         | WireConstraintKind::AlongAxis { line: l, .. }
             if !line(l) =>
         {
@@ -2474,7 +2501,9 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         WireConstraintKind::Midpoint { p, line } if p.wire == *line => {
             return bad("a line's own end can't be its midpoint: the line would shrink to a point".into());
         }
-        WireConstraintKind::PointOnLine { p, line } if p.wire == *line => return bad("a line's own end is already on it".into()),
+        WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::LineDistance { p, line, .. } if p.wire == *line => {
+            return bad("a line's own end is already on it".into());
+        }
         WireConstraintKind::Fix { at, .. } if !in_range3(*at) => return bad("3D point out of range".into()),
         WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } if a == b => {
             return bad("a distance needs two different points".into());
