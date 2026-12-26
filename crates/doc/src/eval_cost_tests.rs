@@ -18579,11 +18579,12 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
     (walls, read)
 }
 
-/// The walls' numbers as bits, to compare them exactly.
+/// The walls the hole finds now, with no gap reached across, without their bodies.
 fn tapped_wall_now(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> Vec<(f64, f64, Vec3)> {
     super::parallel_tapped_wall(st, entry, inward, radius, reach, 0.0).into_iter().map(|(lo, hi, p, _)| (lo, hi, p)).collect()
 }
 
+/// The walls' numbers as bits, to compare them exactly.
 fn wall_bits(walls: &[(f64, f64, Vec3)]) -> Vec<[u64; 5]> {
     walls.iter().map(|(lo, hi, p)| [lo.to_bits(), hi.to_bits(), p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect()
 }

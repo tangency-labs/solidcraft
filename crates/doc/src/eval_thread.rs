@@ -872,7 +872,10 @@ pub(super) fn on_one_helix(ons: &mut [ThreadOn]) -> Result<()> {
     if ons.len() < 2 {
         return Ok(());
     }
-    let along = |on: &ThreadOn, axis: Vec3| (on.info.axis_point + on.info.axis * on.info.start).dot(axis);
+    let along = |on: &ThreadOn, axis: Vec3| {
+        let start = on.info.axis_point + on.info.axis * on.info.start;
+        kernel::affine::distance_along([0.0; 3], axis.into(), start.into())
+    };
     let Some(axis) = ons.first().map(|on| *on.info.axis) else { return Ok(()) };
     let Some((lead, _)) = ons.iter().enumerate().min_by(|a, b| along(a.1, axis).total_cmp(&along(b.1, axis))) else { return Ok(()) };
     let Some(on) = ons.get(lead) else { return Ok(()) };
@@ -893,7 +896,7 @@ pub(super) fn on_one_helix(ons: &mut [ThreadOn]) -> Result<()> {
 /// The extent along `cyl`'s axis of the wall it is a face of, whose `ends` lie on that axis, when
 /// the wall reaches past the face; `None` where the face is as long, or the ends are not finite.
 fn wall_span(cyl: &kernel::CylinderFace, ends: (Vec3, Vec3)) -> Option<(f64, f64)> {
-    let along = |q: Vec3| (q - cyl.axis_point).dot(cyl.axis);
+    let along = |q: Vec3| kernel::affine::distance_along(cyl.axis_point.into(), (*cyl.axis).into(), q.into());
     let (a, b) = (along(ends.0), along(ends.1));
     let (lo, hi) = (a.min(b), a.max(b));
     let tol = (cyl.radius * 1e-6).max(1e-6);
@@ -1359,7 +1362,7 @@ fn thread_grooves(
     let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
     let base = t.axis_point + k * s0;
     // How far round (turns) a helix it lies on has come by the groove's start.
-    let round = helix.map_or(0.0, |h| ((base - h.at).dot(k) / lead).fract());
+    let round = helix.map_or(0.0, |h| (kernel::affine::distance_along(h.at.into(), k.into(), base.into()) / lead).fract());
     let hands: &[f64] = match t.hand {
         ThreadHand::Right => &[1.0],
         ThreadHand::Left => &[-1.0],
