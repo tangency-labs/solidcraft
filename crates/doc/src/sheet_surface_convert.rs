@@ -1913,11 +1913,11 @@ fn read_surfaces(
     // both their misses: each misses the line they would share by its own.
     let wide = |e: usize, x: &Shape, y: &Shape| -> Option<f64> {
         let [t0, t1] = q.edge_interval(e).filter(|_| recognizing)?;
-        let along = (q.edge_at(e, t1)?.0 - q.edge_at(e, t0)?.0).normalized()?;
+        let ends = (q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0);
         let round = |s: &Shape| -> Option<f64> {
             let Shape::Cylinder { axis, radius, inward, .. } = *s else { return None };
             let inside = if inward { radius - modelled_t } else { radius };
-            (inside >= ROLL_FROM * t && along.cross(axis).len() <= 1e-6).then_some(radius)
+            (inside >= ROLL_FROM * t && cad_geom::sheet_round::runs_along(ends.0, ends.1, axis, 1e-6)?).then_some(radius)
         };
         match (x, y) {
             (Shape::Cylinder { .. }, Shape::Plane { .. }) => round(x),
@@ -2835,16 +2835,16 @@ fn read_surfaces(
                 Some(Shape::Plane { out, .. }) if role == Role::Seam && crossed.contains(&e) => Some((e, *out)),
                 Some(next @ Shape::Cylinder { .. }) if role == Role::Seam && crossed.contains(&e) => {
                     let m = middle_of(e)?;
-                    Some((e, (shape.out(m) + next.out(m)).normalized()?))
+                    Some((e, cad_geom::sheet_round::halfway(shape.out(m), next.out(m))?))
                 }
                 _ => None,
             })
             .collect();
         if let Some(spread) = seams.and_then(|s| onto_walls(shape, &uses, &s))
-            && let Some(r) = in_chart(&region, spread)
+            && let Some(r) = in_chart(&region, |c| spread.at(c))
         {
             region = r;
-            uses.iter_mut().flat_map(|u| &mut u.chart).for_each(|c| *c = spread(*c));
+            uses.iter_mut().flat_map(|u| &mut u.chart).for_each(|c| *c = spread.at(*c));
         }
         let mut origins = RegionOrigins::unknown(&region);
         for u in &uses {
@@ -3183,7 +3183,7 @@ fn read_surfaces(
             [x, y].iter().any(|s| matches!(s, Shape::Cylinder { .. })) && wide(e, x, y).is_none()
         };
         let off = !roles.iter().any(|&(e, x, y, role)| role == Role::Seam && crossed.contains(&e) && tight(e, x, y))
-            && places.iter().zip(&onto).any(|(was, is)| place_off(is, was, reach) > fold_tol(reach));
+            && places.iter().zip(&onto).any(|(was, is)| is.farthest_off(was, reach) > fold_tol(reach));
         if (hair.is_some() || off) && moved <= most + fold_tol(reach) {
             joined_note = hair.filter(|_| moved > tol * 10.0).and_then(|(e, a)| {
                 let (p, by) = (at(middle_of(*e)?), a.to_degrees());
@@ -3525,7 +3525,7 @@ fn read_surfaces(
 /// normal the sheet has there (the wall's), and each edge goes to the angle at which the round faces
 /// that way. The walls then stay parallel to where the body has them. None for a round that is smooth
 /// already, or has no two seams.
-fn onto_walls(shape: &Shape, uses: &[UseChart], seams: &[(usize, Vec3)]) -> Option<impl Fn(Vec2) -> Vec2 + Copy + use<>> {
+fn onto_walls(shape: &Shape, uses: &[UseChart], seams: &[(usize, Vec3)]) -> Option<cad_geom::sheet_round::AngleSpread> {
     let Shape::Cylinder { origin, inward, .. } = *shape else { return None };
     let tau = std::f64::consts::TAU;
     let turned = |&(e, out): &(usize, Vec3)| -> Option<(f64, f64)> {
@@ -3540,8 +3540,7 @@ fn onto_walls(shape: &Shape, uses: &[UseChart], seams: &[(usize, Vec3)]) -> Opti
     if off(a0, a1).max(off(b0, b1)) <= SMOOTH || off(a0, b0) <= 10.0 * HAIR_TURN {
         return None;
     }
-    let rate = (b1 - a1) / (b0 - a0);
-    Some(move |c: Vec2| Vec2::new(c.x, a1 + (c.y - a0) * rate))
+    cad_geom::sheet_round::AngleSpread::new((a0, a1), (b0, b1))
 }
 
 /// A roll's `region` in the chart `map` makes of its own, a linear one; none where an arc is no arc
@@ -3552,12 +3551,6 @@ fn in_chart(region: &Region2, map: impl Fn(Vec2) -> Vec2 + Copy) -> Option<Regio
         Some(Loop2 { segs })
     };
     Some(Region2 { outer: laid(&region.outer)?, holes: region.holes.iter().map(laid).collect::<Option<_>>()? })
-}
-
-/// How far (mm) a panel that should lie at `own` lies off it at `got`, on a sheet that reaches
-/// `reach`.
-fn place_off(got: &Rigid3, own: &Rigid3, reach: f64) -> f64 {
-    got.shift.dist(own.shift) + reach * (got.x.dist(own.x) + got.y.dist(own.y) + got.z.dist(own.z))
 }
 
 /// How far off its place a panel of a sheet that reaches `reach` may fold (see [`fold_onto`]).
@@ -3581,8 +3574,8 @@ fn panel_reach(panel: &Panel, t: f64) -> f64 {
 fn joined_places(panels: &[Panel], joints: &[Joint], places: &[Rigid3]) -> Vec<Rigid3> {
     let frame = |an: &Anchor, place: &Rigid3| -> Option<Rigid3> {
         let surface = &panels.get(an.panel)?.surface;
-        let way = chart_way(surface, place, an.origin, an.dir).normalized()?;
-        Rigid3::frame(chart_point(surface, place, an.origin), way, chart_out(surface, place, an.origin).cross(way))
+        let (at, out) = (chart_point(surface, place, an.origin), chart_out(surface, place, an.origin));
+        Rigid3::on_surface(at, chart_way(surface, place, an.origin, an.dir), out)
     };
     let mut roots: Vec<(usize, &Panel, Vec3)> = panels.iter().enumerate().zip(places).map(|((i, p), at)| (i, p, at.shift)).collect();
     roots.sort_by(|(_, p, a), (_, q, b)| {
@@ -4742,7 +4735,7 @@ pub(crate) fn fold_onto(sheet: &Sheet, dev: &Development, places: &[Option<Rigid
     }
     for (i, (got, own)) in folded.places.iter().zip(places).enumerate() {
         let (Some(got), Some(own)) = (got, own) else { continue };
-        let off = place_off(got, own, reach);
+        let off = got.farthest_off(own, reach);
         if off > tol {
             let name = sheet.panels.get(i).map_or_else(|| format!("panel {i}"), |p| p.name.clone());
             return err(format!("the sheet folds {name} {off:.3e} mm from where the body has it"));

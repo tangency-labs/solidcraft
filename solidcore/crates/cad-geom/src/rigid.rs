@@ -262,6 +262,23 @@ impl Rigid3 {
         })
     }
 
+    /// The frame at `origin` that runs along `way` on a surface facing `out`, a unit vector square
+    /// to `way`: its axes are `way` made unit length, `out` × `way` and `out`. `None` when `way`
+    /// has no length or is not square to `out` (see [`Rigid3::frame`]).
+    #[must_use]
+    pub fn on_surface(origin: Vec3, way: Vec3, out: Vec3) -> Option<Rigid3> {
+        let way = way.normalized()?;
+        Rigid3::frame(origin, way, out.cross(way))
+    }
+
+    /// How far, at most, this motion puts a point within `reach` of the origin from where `other`
+    /// puts it.
+    #[must_use]
+    pub fn farthest_off(&self, other: &Rigid3, reach: f64) -> f64 {
+        let turned = self.x.dist(other.x) + self.y.dist(other.y) + self.z.dist(other.z);
+        self.shift.dist(other.shift) + reach * turned
+    }
+
     /// A vector turned.
     #[must_use]
     pub fn vector(&self, v: Vec3) -> Vec3 {
