@@ -15066,9 +15066,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     if let Some((_, _, grab, _, _)) = &mut app.viewport.point_drag {
                         *grab = Some(q);
                     }
-                    if let Ok(result) = app.session.execute("edit.checkpoint", &json!({}))
-                        && let Some(checkpoint) = result["checkpoint"].as_u64()
-                    {
+                    if let Some(checkpoint) = crate::tool_checkpoint::take(&mut app.session) {
                         app.viewport.text_drag = Some((checkpoint, link));
                     }
                 }

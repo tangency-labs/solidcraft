@@ -357,6 +357,20 @@ pub(crate) fn active(app: &SolveApp) -> bool {
     app.viewport.joint_handles.as_ref().is_some_and(|m| m.drag.is_some())
 }
 
+/// Another design comes up mid-drag: the handles go, and the checkpoint with them while its
+/// session is still the shown one. In the next design its id is another checkpoint's.
+pub(crate) fn leave(app: &mut SolveApp) {
+    if !active(app) {
+        return;
+    }
+    app.session.drag_preview = None;
+    app.viewport.joint_motions = None;
+    let drag = app.viewport.joint_handles.take().and_then(|mode| mode.drag);
+    if let Some(Frames::Applied { checkpoint: Some(checkpoint), .. }) = drag.map(|d| d.frames) {
+        app.session.drop_checkpoint(checkpoint);
+    }
+}
+
 pub(crate) fn close(app: &mut SolveApp) {
     end_drag(app);
     app.viewport.joint_handles = None;
@@ -549,7 +563,7 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let start = if axis.angular { polar(proj, p, &axis).map(|q| q.0) } else { along(proj, p, &axis) };
     let Some(start) = start else { return false };
     let frames = if on_the_design(app, axis.planar_pivot.is_some()) {
-        let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
+        let checkpoint = crate::tool_checkpoint::take(&mut app.session);
         Frames::Applied { step: None, checkpoint, history: app.session.history_traversals() }
     } else {
         let s = &app.session;
@@ -1130,6 +1144,49 @@ mod tests {
         assert!(recorded["params"]["from"].is_array());
         let value = joints::joint_values(&h.app.session.doc.assembly)[&joint][2].to_degrees();
         assert!(value.abs() <= 12.0001);
+    }
+
+    /// #40380: a handle drag on the design itself takes no place of the 16 kept checkpoints and leaves
+    /// none: let go, cancelled, or left for another tab, whose own checkpoints it leaves alone.
+    #[test]
+    fn a_handle_drag_pushes_out_no_checkpoint() {
+        for ending in ["let go", "cancelled", "another tab"] {
+            let (mut h, _) = assembly("planar", Vec3::Z, false);
+            h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+            move_with_handles(&mut h);
+            h.frames(3);
+            let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+            let r = radius(&projection(&h), &axis).unwrap();
+            let (from, to) = (angle_point(&h, &axis, r, 135.), angle_point(&h, &axis, r, 175.));
+            let before = h.app.session.doc.to_json();
+            let kept = crate::tool_checkpoint::sixteen(&mut h.app);
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            assert!(matches!(drag_data(&h).frames, Frames::Applied { checkpoint: Some(_), .. }));
+            match ending {
+                "let go" => pointer(&mut h, to, false),
+                "cancelled" => {
+                    assert!(cancel(&mut h.app));
+                    assert_eq!(h.app.session.doc.to_json(), before);
+                }
+                _ => {
+                    let (dragged, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+                    assert_ne!(dragged, before);
+                    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+                    assert!(!active(&h.app), "no drag goes on into the next design");
+                    // Each design counts its own: these take in the number of the drag's.
+                    crate::tool_checkpoint::sixteen(&mut h.app);
+                    let there = crate::tool_checkpoint::sixteen(&mut h.app);
+                    assert!(there.contains(&(kept.last().unwrap() + 1)), "one there has the number of the drag's: {there:?}");
+                    pointer(&mut h, to, false);
+                    crate::tool_checkpoint::assert_only(&mut h.app, &there, "in the next design");
+                    crate::documents::switch(&mut h.app, 0);
+                    assert_eq!(h.app.session.doc.to_json(), dragged, "the part stays where it was dragged");
+                    assert_eq!(h.app.session.undo.len(), undo);
+                }
+            }
+            crate::tool_checkpoint::assert_only(&mut h.app, &kept, ending);
+        }
     }
 
     #[test]

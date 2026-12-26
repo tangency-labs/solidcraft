@@ -190,7 +190,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     // In Assemble mode the grabbed face's points snap to the other parts' (`assemble_snap`).
     let snap = Some(Arc::new(crate::assemble_snap::gather(app, &path, &group, &body, face, at)));
     let ghost = Arc::new(moving_bodies(app, &path, &group));
-    let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
+    let checkpoint = crate::tool_checkpoint::take(&mut app.session);
     app.viewport.occurrence_drag =
         Some(Drag { path, local, origin: at, normal: proj.ray(p).1, checkpoint, step: None, snap, snapped: None, flush: None, ghost });
     true

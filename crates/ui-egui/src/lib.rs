@@ -255,6 +255,7 @@ mod surface_fullness_tests;
 mod timeline_dependents_tests;
 #[cfg(test)]
 mod timeline_marks_tests;
+mod tool_checkpoint;
 #[cfg(test)]
 mod status_tests {
     #[test]
@@ -3437,9 +3438,15 @@ impl SolveApp {
                     sketch_attachment_ui::clear(self);
                     stand_up::clear_offer(self);
                     // The old document is already replaced: discard its editor without
-                    // applying cancellation hooks (such as restoring its timeline marker).
-                    self.dialog = None;
-                    self.inline_sketch = None;
+                    // applying cancellation hooks (such as restoring its timeline marker). The
+                    // checkpoints they would go back to stayed with the session: dropped.
+                    if let Some(mut d) = self.dialog.take()
+                        && let dialogs::Kind::Text(k) = &mut d.kind
+                    {
+                        sketch_text::closed(self, k, true);
+                    }
+                    command_sketch::forget(self);
+                    sketch_text_move::end_drag(self);
                     self.applying = None;
                     self.editing_state = None;
                     self.pending_feature_edit = None;

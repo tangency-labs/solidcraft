@@ -814,6 +814,8 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
         crate::joint_drag::leave(app);
+        crate::joint_handles::leave(app);
+        crate::occurrence_drag::end(app);
         crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);
     }
@@ -2950,6 +2952,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::browser::discard_reveals(app);
     crate::semantic_content::leave_document(app);
     crate::dialogs::cancel(app);
+    crate::command_sketch::forget(app);
     app.tool = None;
     app.bom = None;
     crate::design_properties::close_object(app);
@@ -3645,6 +3648,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         crate::sketch_text_move::cancel_drag(app);
         let rev = app.session.revision;
         crate::dialogs::cancel(app);
+        crate::command_sketch::forget(app);
         app.tool = None;
         app.bom = None;
         crate::stand_up::clear_offer(app);

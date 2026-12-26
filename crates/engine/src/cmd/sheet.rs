@@ -408,7 +408,8 @@ fn draw_profile_sketch(s: &mut Session, p: &Value, plain: FeatureKind, cmd: &str
     // A second flange drawn the same way gets "Flange Profile 2", and so on: feature names are unique.
     let taken = |n: &str| s.doc.features.iter().any(|f| f.name == n);
     let name = if taken(&base) { (2..).map(|k| format!("{base} {k}")).find(|n| !taken(n)).unwrap_or(base) } else { base };
-    let checkpoint = s.checkpoint();
+    // Internal, as the flange's own: neither takes a place of the checkpoints kept for the caller.
+    let checkpoint = s.internal_checkpoint();
     let drawn = (|| -> Result<u64> {
         let made = s.execute(
             "sketch.create",
@@ -912,7 +913,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             let mut before = surface_panel_counts(s);
             // Drawing the profile, the sketch and the flange are one step to undo.
             let undo_from = s.undo.len();
-            let checkpoint = make_profile.then(|| s.checkpoint());
+            let checkpoint = make_profile.then(|| s.internal_checkpoint());
             if let Some(c) = checkpoint {
                 // The sketch is drawn whole or not at all (see `draw_profile_sketch`).
                 match draw_profile_sketch(s, p, kind(None), cmd) {

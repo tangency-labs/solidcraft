@@ -429,7 +429,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let b = if let Some(active) = b.batch_backend() { active } else { b };
     let mode = Mode { dry_run, deltas, allow_invalid, in_process: b.in_process(), level: b.param_check() };
     let before = report.then(|| crate::batch_report::Snapshot::take(b));
-    let start = Undo::begin(b);
+    let start = Undo::begin(b, &[]);
     let mut steps = Steps::default();
     let printed = Arc::new(Mutex::new(String::new()));
     let result = on_worker(b, ctx, &mode, source, &mut steps, printed.clone());

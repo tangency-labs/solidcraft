@@ -15118,6 +15118,22 @@ fn a_drawn_profile_sketch_builds_the_same_flange_as_its_height_and_follows_the_a
     }
 }
 
+/// #40380: drawing a flange's profile sketch takes no place of the 16 checkpoints that are kept,
+/// whether the flange is made or refused.
+#[test]
+fn a_drawn_profile_sketch_pushes_out_no_checkpoint() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    let kept: Vec<Value> = (0..16).map(|_| run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone()).collect();
+    assert!(s.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5]], "height": 1, "profile_sketch": true})).is_err());
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true}));
+    assert_eq!(s.checkpoints.len(), 16, "its own are gone");
+    for id in kept {
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": id, "keep": true}));
+    }
+    assert!(rel(volume(&mut s), 15000.0) < 1e-9);
+}
+
 #[test]
 fn a_profile_sketch_shapes_the_flange_cuts_its_holes_and_reopens() {
     // A tab 60 wide (x 20…80) and 20 high whose top corners are cut back 10 x 15: its sides run

@@ -1653,7 +1653,7 @@ fn freed(app: &SolveApp, constraint: &str) -> Option<(String, String)> {
 /// the value is refused the design goes back to the checkpoint taken first, so it stays driven.
 fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<serde_json::Value, String> {
     let start = crate::undo_merge::GestureStart::of(&app.session.undo);
-    let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
+    let checkpoint = app.run("edit.checkpoint", json!({"internal": true, "held": true}))?["checkpoint"].clone();
     let result = app
         .run("sketch.toggle_driven", json!({"constraint": constraint, "driven": false}))
         .map_err(|err| shown_error("sketch.toggle_driven", &err))
@@ -1707,7 +1707,7 @@ fn dimension_value_or_definition(
 /// when either is refused the design goes back to the checkpoint taken first.
 fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String, serde_json::Value>) -> Result<serde_json::Value, String> {
     let start = crate::undo_merge::GestureStart::of(&app.session.undo);
-    let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
+    let checkpoint = app.run("edit.checkpoint", json!({"internal": true, "held": true}))?["checkpoint"].clone();
     let unchanged = e.driven.is_none() && app.session.doc.param(&e.param).is_some_and(|p| p.expr.trim() == e.expr.trim());
     let result = app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err)).and_then(|_| {
         if unchanged {
@@ -3974,6 +3974,22 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 
 #[cfg(test)]
 mod tests {
+    /// #40380: a value typed for a driven dimension, taken or refused, pushes out no checkpoint.
+    #[test]
+    fn making_a_dimension_driving_pushes_out_no_checkpoint() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [30, 0]]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "driven": true})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        let id = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.driven).unwrap().id.clone();
+        for (typed, taken) in [("no such name +", false), ("50 mm", true)] {
+            let kept = crate::tool_checkpoint::sixteen(&mut h.app);
+            assert_eq!(make_driving(&mut h.app, &id, typed).is_ok(), taken, "{typed}");
+            crate::tool_checkpoint::assert_only(&mut h.app, &kept, typed);
+        }
+    }
+
     /// #29997 review: switching Automatic placement off forgets the spot it chose, so Enter adds
     /// the value where the manual preview now shows it. On the old code the spot stayed and
     /// `apply_auto_spot` still sent it.
