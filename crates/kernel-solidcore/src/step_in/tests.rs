@@ -4843,6 +4843,31 @@ fn a_part_in_two_states_comes_in_as_its_main_one() {
     }
 }
 
+/// A part that is no state of the block, but whose shape is linked to the casting's, has the casting
+/// as its own body. It has one block where the link leads to both states.
+#[test]
+fn a_part_linked_to_a_state_left_out_keeps_its_body() {
+    let cover = |rep: u64| {
+        product(900, "Cover")
+            + &format!(
+                "#905=SHAPE_REPRESENTATION('',(#65),#40);\n#906=SHAPE_DEFINITION_REPRESENTATION(#904,#905);\n\
+                 #907=SHAPE_REPRESENTATION_RELATIONSHIP('','',#905,#{rep});\n"
+            )
+    };
+    let cast = step_import(&block_in_two_states(&[])).unwrap().tree.split_off(1);
+    for (rep, link, of_cover) in [(95, "", 102), (60, "", 101), (120, STATES_LINKED[1], 101)] {
+        let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, link, &cover(rep)]);
+        let imp = step_import(&text).unwrap();
+        assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Cover", &[of_cover])], "#{rep}: {:?}", imp.warnings);
+        assert_eq!(listed_states(&imp), MACHINED_USED);
+        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        // Beside a block that a design holds as cast.
+        let of_cover = if link.is_empty() { of_cover } else { 102 };
+        let kept = step_import_of_design(&text, None, None, true, &cast).unwrap();
+        assert_eq!(root_items(&kept), [("Block", &[102][..]), ("Cover", &[of_cover])], "#{rep}: {:?}", kept.warnings);
+    }
+}
+
 /// With no main state in the file the first comes in, and the import says so.
 #[test]
 fn the_first_state_comes_in_where_the_file_names_no_main_one() {

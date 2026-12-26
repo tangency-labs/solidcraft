@@ -334,6 +334,18 @@ fn outline(saved: &[StepNode]) -> Vec<(&str, &[u64], usize, usize)> {
     nodes.into_iter().map(|n| (n.name.as_str(), n.items.as_slice(), n.bodies.len(), n.children.len())).collect()
 }
 
+/// The state of a part that a representation shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StateOf {
+    /// The part's `PRODUCT_DEFINITION_FORMATION`.
+    part: u64,
+    /// The state's `PRODUCT_DEFINITION`.
+    state: u64,
+    /// Its place among the part's states, the best one first.
+    at: usize,
+    left_out: bool,
+}
+
 struct MappedItem {
     rep: u64,
     origin: u64,
@@ -434,10 +446,9 @@ struct Reader {
     /// The planned solids of the states left out, each with its state's definition. They are not
     /// converted, unless no other state of the part gives a body ([`Reader::plan_states`]).
     states_aside: HashMap<usize, u64>,
-    /// The representations the file gives those states, each with its part and its state, and
-    /// whether the state is left out: no link leads from one state into another
+    /// The representations the file gives those states: no link leads from one state into another
     /// ([`Reader::rep_closure`]).
-    state_of: HashMap<u64, (u64, u64, bool)>,
+    state_of: HashMap<u64, StateOf>,
     /// The part whose shapes the walk is reading, for `left_out`: `None` where a mapping places
     /// one shape for itself.
     walk_part: Option<u64>,
@@ -1111,21 +1122,36 @@ impl Reader {
         let mut stack: Vec<u64> = roots.to_vec();
         // A link between the shapes of two states of a part, also one through a representation
         // between them, does not make them the shape of one.
-        let within: Vec<(u64, u64)> = roots.iter().filter_map(|r| self.state_of.get(r)).map(|(part, state, _)| (*part, *state)).collect();
-        let other_state = |r: &u64| {
-            let Some((part, state, left_out)) = self.state_of.get(r) else { return false };
-            within.iter().find(|(p, _)| p == part).map_or(*left_out, |(_, s)| s != state)
-        };
-        while let Some(r) = stack.pop() {
-            if seen.contains(&r) || seen.len() > 1024 || (other_state(&r) && !roots.contains(&r)) {
-                continue;
+        let mut within: Vec<(u64, u64)> = roots.iter().filter_map(|r| self.state_of.get(r)).map(|of| (of.part, of.state)).collect();
+        let (mut in_use, mut left_out) = (Vec::new(), Vec::new());
+        loop {
+            while let Some(r) = stack.pop() {
+                if seen.contains(&r) || seen.len() > 1024 {
+                    continue;
+                }
+                if let Some(of) = self.state_of.get(&r).filter(|_| !roots.contains(&r)) {
+                    match within.iter().find(|(part, _)| *part == of.part) {
+                        Some((_, state)) if *state != of.state => continue,
+                        Some(_) => {}
+                        None if of.left_out => {
+                            left_out.push((*of, r));
+                            continue;
+                        }
+                        None => in_use.push(of.part),
+                    }
+                }
+                seen.push(r);
+                if let Some(l) = self.rep_links.get(&r) {
+                    stack.extend(l.iter().copied());
+                }
             }
-            seen.push(r);
-            if let Some(l) = self.rep_links.get(&r) {
-                stack.extend(l.iter().copied());
-            }
+            // The shape of a state left out may also be that of another part. It is so where no link
+            // leads to the state in use, and then it is this part's in the one state there is.
+            let free = |of: &StateOf| !in_use.contains(&of.part) && !within.iter().any(|(part, _)| *part == of.part);
+            let Some(next) = left_out.iter().map(|(of, _)| *of).filter(free).min_by_key(|of| of.at) else { return seen };
+            within.push((next.part, next.state));
+            stack.extend(left_out.iter().filter(|(of, _)| of.state == next.state).map(|(_, r)| *r));
         }
-        seen
     }
 
     fn mapped_item(&self, item: u64) -> Option<MappedItem> {
@@ -1539,10 +1565,10 @@ impl Reader {
     fn part_states(&mut self, left_out: &HashSet<u64>) {
         self.state_of.clear();
         let mut shared = HashSet::new();
-        for state in self.states.iter().flatten() {
+        for (at, state) in self.states.iter().flat_map(|states| states.iter().enumerate()) {
             for rep in state.shapes.iter().filter_map(|s| s.representations.first()) {
-                let of = (state.formation, state.definition, left_out.contains(&state.definition));
-                if self.state_of.insert(*rep, of).is_some_and(|other| other.1 != of.1) {
+                let of = StateOf { part: state.formation, state: state.definition, at, left_out: left_out.contains(&state.definition) };
+                if self.state_of.insert(*rep, of).is_some_and(|other| other.state != of.state) {
                     shared.insert(*rep);
                 }
             }
