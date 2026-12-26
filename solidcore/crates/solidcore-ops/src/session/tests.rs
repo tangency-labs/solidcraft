@@ -1517,13 +1517,20 @@ fn a_further_try_of_a_choice_starts_no_try_for_a_pole() {
     use PoleReading::{ByDerivatives, ByDistance};
     let reading = || CONTACTS.with(|c| c.borrow().poles().reading());
     let mut tries = Vec::new();
-    let _ = settling_choices(
+    let answer = settling_choices(
         || {
             CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
-            settling_poles(|| tries.push((further_try(), reading())), |()| false);
+            settling_poles(
+                || {
+                    tries.push((further_try(), reading()));
+                    tries.len()
+                },
+                |_| false,
+            )
         },
-        |()| false,
+        |_| false,
     );
+    assert_eq!(answer, 1);
     assert_eq!(tries, [(false, ByDistance), (true, ByDerivatives)]);
     assert!(!further_try());
     assert_eq!(settling_poles(reading, |_| false), ByDistance);
