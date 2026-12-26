@@ -14423,6 +14423,7 @@ mod tests {
                     tolerance: "0.01 mm".into(),
                     method: Default::default(),
                     repair: false,
+                    named_by_inputs: false,
                     parts_apart: false,
                 },
                 None,

@@ -6159,6 +6159,7 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 tolerance: "0.01 mm".into(),
                 method: Default::default(),
                 repair: false,
+                named_by_inputs: false,
                 parts_apart: false,
             },
             None,
@@ -6196,6 +6197,322 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
             }
         }
     }
+}
+
+/// A 20 mm cube of 4 by 4 squares a side, reduced and converted: the design, and the features that
+/// reduce and convert it.
+fn reduced_and_converted_cube(triangle_count: usize, tolerance: &str) -> (Document, u64, u64) {
+    let (mut positions, mut triangles, mut index) = (Vec::new(), Vec::new(), std::collections::BTreeMap::new());
+    let mut vertex = |p: [u32; 3]| {
+        *index.entry(p).or_insert_with(|| {
+            positions.extend(p.map(|k| f64::from(k) * 5.0));
+            positions.len() as u32 / 3 - 1
+        })
+    };
+    for axis in 0..3 {
+        for side in [0, 4] {
+            for (i, j) in (0..4).flat_map(|i| (0..4).map(move |j| (i, j))) {
+                let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|[di, dj]| {
+                    let mut p = [side; 3];
+                    p[(axis + 1) % 3] = i + di;
+                    p[(axis + 2) % 3] = j + dj;
+                    vertex(p)
+                });
+                if side == 0 {
+                    corners.reverse();
+                }
+                let [a, b, c, d] = corners;
+                triangles.extend([a, b, c, a, c, d]);
+            }
+        }
+    }
+    let mut doc = Document::new("reduced cube");
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(FeatureKind::MeshImport { file: "cube.stl".into(), meshes: vec![mesh] }, None).unwrap();
+    let reduce =
+        doc.add_feature(FeatureKind::MeshReduce { body: "Mesh".into(), triangle_count: Some(triangle_count), percentage: None }, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let reduced = model.state().bodies.iter().find(|b| b.feature == reduce).unwrap().name.clone();
+    let convert = doc
+        .add_feature(
+            FeatureKind::MeshConvert {
+                body: reduced.into(),
+                tolerance: tolerance.into(),
+                method: Default::default(),
+                repair: false,
+                named_by_inputs: true,
+                parts_apart: false,
+            },
+            None,
+        )
+        .unwrap();
+    (doc, reduce, convert)
+}
+
+/// The evaluated design and its converted body.
+fn converted_cube(doc: &Document, convert: u64) -> (Model, ModelBody) {
+    let mut model = Model::new();
+    model.evaluate(doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let body = model.state().bodies.iter().find(|b| b.feature == convert).unwrap().clone();
+    assert!((measure(&body.body).unwrap().volume - 8000.0).abs() < 1e-6);
+    (model, body)
+}
+
+/// `name` as a build that reduces the mesh to other triangles saved it: another mesh digest, the
+/// faces in another order, and, before names had it, no digest of the inputs.
+#[cfg(feature = "mesh-convert")]
+fn named_by_another_build(name: &str, with_inputs: bool) -> String {
+    let rename = |face: &str| {
+        let (feature, role) = face.split_once(":mesh:").unwrap();
+        let (mesh, index) = role.split_once(":face:").unwrap();
+        let (_, inputs) = mesh.split_once(":from:").expect("a reduced mesh's faces carry the digest of its inputs");
+        let from = if with_inputs { format!(":from:{inputs}") } else { String::new() };
+        format!("{feature}:mesh:{}{from}:face:{}", "ab".repeat(32), index.parse::<usize>().unwrap() + 100)
+    };
+    name.split('|').map(rename).collect::<Vec<_>>().join("|")
+}
+
+/// #37134: a build that reduces a mesh to other triangles names every face of the converted solid
+/// anew. The faces, edges and points a design picked are found again where they were picked.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_another_build_reduced_the_mesh_differently() {
+    let (mut doc, _, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let (model, body) = converted_cube(&doc, convert);
+    let st = model.state();
+    let names = crate::naming::face_names(&body);
+    let (edges, vertices) = (crate::naming::edge_name_index(&body), crate::naming::vertex_name_index(&body));
+    let top = Vec3::new(9., 8., 20.);
+    let top_face = (0..names.len()).find(|&f| body.body.point_lies_on_face(f, top, 1e-6).unwrap().is_some()).unwrap();
+    let edge = (0..edges.names.len())
+        .find(|&e| solidcraft_kernel::edge_distance(&body.body, e, Vec3::new(20., 8., 20.)).unwrap().is_some_and(|d| d < 1e-9))
+        .unwrap();
+    let corner = Vec3::new(20., 20., 20.);
+    let vertex = (0..vertices.names.len()).find(|&v| body.body.vertex_point(v).unwrap().dist(corner) < 1e-9).unwrap();
+    for with_inputs in [true, false] {
+        let old = |name: &str| named_by_another_build(name, with_inputs);
+        let hit = crate::naming::locate_face(&st, &old(&names[top_face]), top).unwrap();
+        assert_eq!((hit.face, hit.on_point), (top_face, true));
+        assert_eq!(crate::naming::locate_edge(&body, &old(&edges.names[edge]), Vec3::new(20., 8., 20.)).unwrap().edge, edge);
+        let hit = crate::naming::locate_vertex(&body, &old(&vertices.names[vertex]), corner).unwrap();
+        assert_eq!((hit.vertex, hit.point.dist(corner) < 1e-9), (vertex, true));
+        // A pick that is on none of the faces, edges or points now stays lost.
+        assert!(crate::naming::locate_face(&st, &old(&names[top_face]), Vec3::new(9., 8., 15.)).is_none());
+        assert!(crate::naming::locate_edge(&body, &old(&edges.names[edge]), Vec3::new(15., 8., 20.)).is_err());
+        assert!(crate::naming::locate_vertex(&body, &old(&vertices.names[vertex]), Vec3::new(20., 20., 19.)).is_err());
+    }
+    // A design saved before keeps the names it has, which later features' names are made from,
+    // and its picks from another build are found again too.
+    let mut before = doc.clone();
+    let FeatureKind::MeshConvert { named_by_inputs, .. } = &mut before.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+    *named_by_inputs = false;
+    let (model_before, body_before) = converted_cube(&before, convert);
+    let (mesh, index) = names[top_face].split_once(":from:").and_then(|(mesh, rest)| Some((mesh, rest.split_once(":face:")?.1))).unwrap();
+    assert_eq!(crate::naming::face_names(&body_before)[top_face], format!("{mesh}:face:{index}"));
+    let hit = crate::naming::locate_face(&model_before.state(), &named_by_another_build(&names[top_face], false), top).unwrap();
+    assert_eq!((hit.face, hit.on_point), (top_face, true));
+    // A sketch on such a face builds where it was.
+    let plane = PlaneRef::Face {
+        plane: Plane { origin: Vec3::new(0., 0., 20.), x: Vec3::X, y: Vec3::Y },
+        at: top,
+        name: Some(named_by_another_build(&names[top_face], false)),
+        anchor: None,
+        centred: false,
+    };
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane, sketch: Default::default() }, None).unwrap();
+    let (model, _) = converted_cube(&doc, convert);
+    assert!((model.state().sketch(sketch).unwrap().plane.origin.z - 20.).abs() < 1e-9);
+    // An attached sketch or plane saves the origin of its face's plane, here a corner where three
+    // faces meet: the plane it was saved in tells which of them it is on.
+    for face in 0..names.len() {
+        let on_face = body.body.planar_face(face).unwrap();
+        let picked = Plane { origin: on_face.origin + on_face.x * 3. + on_face.y * 2., ..on_face };
+        let mut anchor = doc.capture_face_anchor(&body, face, &picked, &[], 0, &[]).unwrap();
+        let at_corner = |v: usize| body.body.vertex_point(v).unwrap().dist(anchor.target.point) < 1e-9;
+        assert!((0..vertices.names.len()).any(at_corner), "{:?}", anchor.target.point);
+        let (corner, middle) = (anchor.target.point, crate::face_anchor::face_centroid(&body, &[face]).unwrap());
+        let away = Plane { x: picked.y, y: picked.x, ..picked };
+        for with_inputs in [true, false] {
+            anchor.target.name = named_by_another_build(&names[face], with_inputs);
+            // On a face that is no rectangle that point can lie off the face: the pick tells it.
+            for (point, at) in [(corner, corner), (corner, middle), (corner + Vec3::new(50., 50., 50.), middle)] {
+                anchor.target.point = point;
+                let (plane, _) = doc.resolve_face_anchor_saved(&anchor, 0, &st, Some((&picked, at))).unwrap();
+                assert!(plane.origin.dist(picked.origin) + plane.x.dist(picked.x) + plane.y.dist(picked.y) < 1e-9, "{plane:?} {picked:?}");
+                assert_eq!(doc.anchored_face_indices_in(&st, &body, &anchor.target, &picked).unwrap().0, [face]);
+                assert!(doc.resolve_face_anchor_saved(&anchor, 0, &st, Some((&away, at))).is_err(), "no face there faces that way");
+            }
+            // A name of another feature than the attachment's own finds nothing.
+            let mut other = anchor.clone();
+            other.target.origin_feature += 1;
+            assert!(doc.resolve_face_anchor_saved(&other, 0, &st, Some((&picked, middle))).is_err());
+        }
+    }
+}
+
+/// An edit of the design, unlike another build, makes other faces: a changed reduction or
+/// tolerance must not reuse a pick, though a face still lies under it.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_loses_its_picks_when_its_reduction_or_tolerance_is_edited() {
+    let top = Vec3::new(9., 8., 20.);
+    let face_at_top = |doc: &Document, convert: u64| {
+        let (model, body) = converted_cube(doc, convert);
+        let face = (0..body.body.face_count()).find(|&f| body.body.point_lies_on_face(f, top, 1e-6).unwrap().is_some()).unwrap();
+        (model, crate::naming::face_names(&body)[face].clone())
+    };
+    let (doc, reduce, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let (_, name) = face_at_top(&doc, convert);
+    let name = named_by_another_build(&name, true);
+    assert!(crate::naming::locate_face(&face_at_top(&doc, convert).0.state(), &name, top).is_some());
+    let mut other_tolerance = doc.clone();
+    let FeatureKind::MeshConvert { tolerance, .. } = &mut other_tolerance.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+    *tolerance = "0.02 mm".into();
+    let mut other_target = doc.clone();
+    let FeatureKind::MeshReduce { triangle_count, .. } = &mut other_target.feature_mut(reduce).unwrap().kind else { panic!("reduction") };
+    *triangle_count = Some(40);
+    for edited in [other_tolerance, other_target] {
+        assert!(crate::naming::locate_face(&face_at_top(&edited, convert).0.state(), &name, top).is_none());
+    }
+}
+
+/// Checks that `edit` leaves the converted cube of `doc` the same mesh under other names, and that
+/// the sketches on its faces and its picked edges and points stay where they were.
+#[cfg(feature = "mesh-convert")]
+fn assert_keeps_its_picks_on_the_same_mesh(mut doc: Document, convert: u64, edit: impl Fn(&mut Document)) {
+    let (_, body) = converted_cube(&doc, convert);
+    let names = crate::naming::face_names(&body);
+    let (edges, vertices) = (crate::naming::edge_name_index(&body), crate::naming::vertex_name_index(&body));
+    let mut sketches = Vec::new();
+    for (face, name) in names.iter().enumerate() {
+        let plane = body.body.planar_face(face).unwrap();
+        let anchor = doc.capture_face_anchor(&body, face, &plane, &[], 0, &[]).unwrap();
+        let at = crate::face_anchor::face_centroid(&body, &[face]).unwrap();
+        for anchor in [Some(anchor), None] {
+            let plane = PlaneRef::Face { plane, at, name: Some(name.clone()), anchor: anchor.map(Box::new), centred: false };
+            sketches.push((doc.add_feature(FeatureKind::Sketch { plane, sketch: Default::default() }, None).unwrap(), face));
+        }
+    }
+    edit(&mut doc);
+    let (model, edited) = converted_cube(&doc, convert);
+    let now = crate::naming::face_names(&edited);
+    // Without the digest of the inputs: the feature, the mesh and the face's number.
+    let bare = |name: &str| match name.split_once(":from:") {
+        Some((mesh, rest)) => format!("{mesh}:face:{}", rest.split_once(":face:").unwrap().1),
+        None => name.to_string(),
+    };
+    assert!(names.iter().zip(now.iter()).all(|(old, new)| old != new && bare(old) == bare(new)), "{names:?} {now:?}");
+    let st = model.state();
+    for (sketch, face) in sketches {
+        let (was, is) = (body.body.planar_face(face).unwrap(), st.sketch(sketch).unwrap().plane);
+        assert!(is.origin.dist(was.origin) + is.x.dist(was.x) + is.y.dist(was.y) < 1e-9, "{was:?} {is:?}");
+    }
+    // A pick that is on no face finds the face, edge or point by its name alone.
+    let away = Vec3::new(9., 8., 7.);
+    for (face, name) in names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_face(&st, name, away).unwrap().face, face);
+        assert_eq!(crate::naming::faces_with_stem(&edited, name), [face]);
+        assert!(crate::naming::face_has_name(&edited, face, name));
+        assert_eq!(crate::name_lookup::FaceNameLookup::new(&crate::naming::names(&edited)).matching_faces(name, now.len()), [face]);
+    }
+    for (edge, name) in edges.names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_edge(&edited, name, away).unwrap().edge, edge);
+    }
+    for (vertex, name) in vertices.names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_vertex(&edited, name, away).unwrap().vertex, vertex);
+    }
+    // The names of later features' faces are made from these.
+    let round = |names: &[String]| format!("F9:blend({}|{})#[{}]", names[0], names[1], names[2]);
+    let later = crate::history_names::Names::given(std::sync::Arc::new(vec![round(&now)]));
+    assert_eq!(crate::history_names::matches(&later, 0, &round(&names)), Some(crate::history_names::Match::Exact));
+    let other_mesh = round(&names).replacen(":mesh:", ":mesh:ab", 1);
+    assert_ne!(crate::history_names::matches(&later, 0, &other_mesh), Some(crate::history_names::Match::Exact));
+}
+
+/// Repair finds nothing to do on a clean mesh, so switching it off or on is an edit that leaves
+/// the converted solid as it was (#37134).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_repair_is_switched_on_a_clean_mesh() {
+    for repaired in [true, false] {
+        let (mut doc, _, convert) = reduced_and_converted_cube(12, "0.01 mm");
+        let set_repair = |doc: &mut Document, on: bool| {
+            let FeatureKind::MeshConvert { body, repair, .. } = &mut doc.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+            // The imported mesh itself: a reduced one's names always have the digest of its inputs.
+            *body = "Mesh".into();
+            *repair = on;
+        };
+        set_repair(&mut doc, repaired);
+        assert_keeps_its_picks_on_the_same_mesh(doc, convert, |doc| set_repair(doc, !repaired));
+    }
+}
+
+/// A reduction changed so little that it leaves the same triangles is an edit that leaves the
+/// converted solid as it was (#37134).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_its_reduction_percentage_changes_by_a_hair() {
+    let (mut doc, reduce, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let reduce_to = |doc: &mut Document, percent: f64| {
+        let FeatureKind::MeshReduce { triangle_count, percentage, .. } = &mut doc.feature_mut(reduce).unwrap().kind else { panic!("reduction") };
+        (*triangle_count, *percentage) = (None, Some(percent));
+    };
+    reduce_to(&mut doc, 40.);
+    assert_keeps_its_picks_on_the_same_mesh(doc, convert, |doc| reduce_to(doc, 40.01));
+}
+
+/// A reduction by a percentage of a mesh that is itself reduced: another build can leave that mesh
+/// another number of triangles, which is no edit, but another percentage is.
+#[test]
+fn a_percentage_reduction_of_a_reduced_mesh_is_the_same_in_a_build_that_leaves_other_triangles() {
+    use crate::lineage::{MeshInputs, ReducedTo};
+    let reduced = |triangle_count: usize| {
+        let (mut doc, reduce, convert) = reduced_and_converted_cube(triangle_count, "0.01 mm");
+        doc.feature_mut(convert).unwrap().suppressed = true;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let mut body = model.state().bodies.iter().find(|b| b.feature == reduce).unwrap().clone();
+        let mut inputs = serde_json::to_value(body.mesh_inputs.as_deref().unwrap()).unwrap();
+        inputs["inputs"] = "the same mesh and options".into();
+        body.mesh_inputs = Some(std::sync::Arc::new(serde_json::from_value(inputs).unwrap()));
+        body
+    };
+    let (one, other) = (reduced(12), reduced(40));
+    assert_ne!(one.body.triangle_mesh().unwrap().1.len(), other.body.triangle_mesh().unwrap().1.len());
+    let inputs = |source: &ModelBody, amount| {
+        let made = MeshInputs::of_reduction(source, amount, None, &one.body).unwrap();
+        serde_json::to_value(made).unwrap()["inputs"].clone()
+    };
+    assert_eq!(inputs(&one, ReducedTo::Percentage(50.)), inputs(&other, ReducedTo::Percentage(50.)));
+    assert_ne!(inputs(&one, ReducedTo::Percentage(50.)), inputs(&one, ReducedTo::Percentage(40.)));
+    assert_ne!(inputs(&one, ReducedTo::Triangles(50)), inputs(&one, ReducedTo::Percentage(50.)));
+}
+
+/// The digest of a conversion's inputs outlives the saved model: a reduced mesh read back from it
+/// converts to the same face names as one worked out again.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_reduced_mesh_read_from_the_saved_model_keeps_what_it_was_made_from() {
+    let (mut doc, _, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let (model, _) = converted_cube(&doc, convert);
+    let saved = model.saved(&doc).unwrap();
+    let mut adopted = Model::adopt(&doc, &saved).unwrap();
+    let FeatureKind::MeshConvert { tolerance, .. } = &mut doc.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+    *tolerance = "0.02 mm".into();
+    adopted.evaluate(&doc);
+    let (cold, _) = converted_cube(&doc, convert);
+    let names = |model: &Model| crate::naming::face_names(model.state().bodies.iter().find(|b| b.feature == convert).unwrap()).as_ref().clone();
+    assert!(names(&adopted).iter().all(|name| name.contains(":from:")), "{:?}", names(&adopted));
+    assert_eq!(names(&adopted), names(&cold));
 }
 
 /// A saved conversion uses the current analytic geometry; an obsolete wall attachment reports a normal broken reference.
