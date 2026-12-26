@@ -24186,6 +24186,7 @@ fn shells_to_cavities(
 /// along one normal each: the hollow is the lesser of that and the extruded walls' inset, about the
 /// axis, integrated over the height.
 #[test]
+#[allow(clippy::disallowed_methods)] // the drawing's arcs, not ops geometry
 fn an_oval_over_its_cone_shells_closed() {
     use crate::sweep::{extrude, loft, Curve, DraftCorner};
     all_fixes();

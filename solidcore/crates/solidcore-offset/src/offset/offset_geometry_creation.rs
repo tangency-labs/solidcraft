@@ -348,6 +348,18 @@ const OP_ANALYTICS_EXACT: &str = "offset::offset_geometry_creation::make_edges_o
 /// rail; a loop longer than this is no round of two supports and has none.
 const MAX_COLLAPSED_ROUND_SIDES: usize = 64;
 
+/// How the trim points of a [`TrimmedEdge`] run by the base edge use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrimRun {
+    /// Along it, as the curve does.
+    Along,
+    /// Against it: the edge's offset is inverted.
+    Inverted,
+    /// (solidcraft#38943) Along it, but the curve's middle, on a part of a surface that folded
+    /// back on itself, runs against the edge's.
+    Turned,
+}
+
 /// (not upstream, solidcraft#16983) An extended edge's trim interval on its curve, and
 /// whether its offset is inverted: the trim point of the base edge use's start vertex
 /// lies past the one of its end vertex, as the edge use runs. The two faces' offsets
@@ -361,11 +373,8 @@ const MAX_COLLAPSED_ROUND_SIDES: usize = 64;
 struct TrimmedEdge<O> {
     /// The trim interval (increasing).
     interval: Extent1d,
-    /// The trim points run against the base edge use.
-    inverted: bool,
-    /// (solidcraft#38943) The trim points come in the base edge use's order, but the curve's
-    /// middle, on a part of a surface that folded back on itself, runs against the edge's.
-    turned: bool,
+    /// How the trim points run by the base edge use.
+    run: TrimRun,
     /// (not upstream) Neither end had a trim point but the drop of its vertex onto the
     /// curve: no neighbour's offset, tangent or not, reaches the curve at either end.
     unreached: bool,
@@ -6570,8 +6579,7 @@ impl OffsetGeometryCreation {
         {
             return Ok(Some(TrimmedEdge {
                 interval: whole,
-                inverted: false,
-                turned: false,
+                run: TrimRun::Along,
                 unreached: false,
                 periodic_ends: Vec::new(),
                 periodic_corner: None,
@@ -6599,8 +6607,7 @@ impl OffsetGeometryCreation {
         )? {
             return Ok(Some(TrimmedEdge {
                 interval: whole,
-                inverted: false,
-                turned: false,
+                run: TrimRun::Along,
                 unreached: false,
                 periodic_ends: Vec::new(),
                 periodic_corner: None,
@@ -7845,8 +7852,11 @@ impl OffsetGeometryCreation {
         if trim_ivl.length() > scaled_zero {
             Ok(Some(TrimmedEdge {
                 interval: trim_ivl,
-                inverted,
-                turned,
+                run: match (inverted, turned) {
+                    (true, _) => TrimRun::Inverted,
+                    (false, true) => TrimRun::Turned,
+                    (false, false) => TrimRun::Along,
+                },
                 unreached: dropped == [true, true],
                 periodic_corner: if periodic_ends.is_empty() {
                     None
@@ -9789,7 +9799,7 @@ impl OffsetGeometryCreation {
         // when TrimExtendedEdge() call worked
         let Some(TrimmedEdge {
             interval: trim_ivl,
-            inverted,
+            run,
             unreached,
             periodic_ends,
             dropped_vertices,
@@ -9799,6 +9809,7 @@ impl OffsetGeometryCreation {
             // TrimExtendedEdge() call did not work: a search that found no cut
             return Err(failed(OP_EXTEND, OffsetFailure::ExtendedEdgeUntrimmed));
         };
+        let inverted = run == TrimRun::Inverted;
 
         // Trim the curves to the common interval so the 3D curve and its UV curves end together
         let c_lifted = curve_of(brep, lifted_h)?;
@@ -10310,8 +10321,7 @@ impl OffsetGeometryCreation {
         // (the chosen curve with its two UV curves, which every candidate has)
         let mut min_curve: Option<(O, O, O)> = None;
         let mut trim_ivl = Extent1d::new();
-        let mut inverted = false;
-        let mut turned = false;
+        let mut run = TrimRun::Along;
         let mut unreached = false;
         let mut dropped_vertices = Vec::new();
         let mut periodic_ends = Vec::new();
@@ -10466,8 +10476,7 @@ impl OffsetGeometryCreation {
             // when intersection was successfully trimmed
             if let Some(TrimmedEdge {
                 interval: my_trim,
-                inverted: my_inverted,
-                turned: my_turned,
+                run: my_run,
                 unreached: my_unreached,
                 periodic_ends: my_periodic_ends,
                 periodic_corner: my_periodic_corner,
@@ -10481,7 +10490,7 @@ impl OffsetGeometryCreation {
                     periodic_claims.push(PeriodicClaim {
                         curve: (c3, uv1, uv2),
                         interval: my_trim,
-                        inverted: my_inverted,
+                        inverted: my_run == TrimRun::Inverted,
                         unreached: my_unreached,
                         dropped_vertices: my_dropped_vertices,
                         ends: my_periodic_ends,
@@ -10534,8 +10543,7 @@ impl OffsetGeometryCreation {
                         min_dropped = my_dropped;
                         min_dist = dist;
                         trim_ivl = my_trim;
-                        inverted = my_inverted;
-                        turned = my_turned;
+                        run = my_run;
                         unreached = my_unreached;
                         dropped_vertices = my_dropped_vertices;
                         periodic_ends = my_periodic_ends;
@@ -10543,8 +10551,7 @@ impl OffsetGeometryCreation {
                 } else {
                     // only 1 curve to check branch - use this curve
                     trim_ivl = my_trim;
-                    inverted = my_inverted;
-                    turned = my_turned;
+                    run = my_run;
                     unreached = my_unreached;
                     dropped_vertices = my_dropped_vertices;
                     min_curve = Some((c3, uv1, uv2));
@@ -10595,8 +10602,11 @@ impl OffsetGeometryCreation {
         if let Some(claim) = claim {
             min_curve = Some(claim.curve);
             trim_ivl = claim.interval;
-            inverted = claim.inverted;
-            turned = false;
+            run = if claim.inverted {
+                TrimRun::Inverted
+            } else {
+                TrimRun::Along
+            };
             unreached = claim.unreached;
             dropped_vertices = claim.dropped_vertices;
             periodic_ends = claim.ends;
@@ -10647,7 +10657,7 @@ impl OffsetGeometryCreation {
         let copy_3d = curve_of(brep, curve_3d_found)?.copy(k)?;
         let copy_3d_h = store_curve(brep, copy_3d)?;
 
-        let by_ends = inverted || turned;
+        let by_ends = run != TrimRun::Along;
         // when appropriate - change the pOffsetEdgeuse geometry (not upstream: an offset
         // edge whose ends match is kept only when proved on both extended surfaces, see
         // `replace_edge_curves_in`; an inverted edge never keeps its curve, so it is not
@@ -10684,7 +10694,7 @@ impl OffsetGeometryCreation {
             by_ends,
             None,
         )?;
-        if inverted {
+        if run == TrimRun::Inverted {
             for off in [offset_edgeuse, other_offset_edgeuse] {
                 if let Some(face) = brep.edgeuse_face(off)? {
                     executive.note_inverted_face(face);
