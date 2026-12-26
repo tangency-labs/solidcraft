@@ -1678,7 +1678,7 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
         Mode::Serve(dir) => (dir, false, false),
         Mode::Breaks(dir, left) => {
             breaks =
-                file.is_some_and(|f| f.ends_with(".wasm")) && left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+                file.is_some_and(|f| f.ends_with(".wasm")) && left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
             (dir, false, false)
         }
         Mode::Flaky(dir) => (dir, true, false),
