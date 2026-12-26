@@ -1233,7 +1233,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Animate" => Role::Button,
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
-        "Chamfer Type" | "ui.trim" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
+        "Chamfer Type" | "ui.trim" | "ui.surface_chamfer_reference" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -2507,6 +2507,20 @@ form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iteration
 form_case!(surface_match, "surface.match", ["Continuity"]);
 form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
+/// Surface Chamfer asks which surface is the reference only where its two sizes differ (#32436).
+#[test]
+fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
+    let of_type = |to: usize| {
+        move |d: &mut Dialog| {
+            let Kind::Surface(crate::dialogs_surface::Surf::Chamfer { ctype, .. }) = &mut d.kind else { panic!("a Surface Chamfer dialog") };
+            *ctype = to;
+        }
+    };
+    let reference = "ui.surface_chamfer_reference";
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance", "ui.trim"], &[reference, "ui.distance_2", "ui.angle"], of_type(0));
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance 1", "ui.distance_2", reference, "ui.trim"], &["ui.angle"], of_type(1));
+    check_form_with("surface.chamfer", &["Chamfer Type", "Distance 1", "ui.angle", reference, "ui.trim"], &["ui.distance_2"], of_type(2));
+}
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
