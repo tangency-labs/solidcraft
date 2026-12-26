@@ -1646,6 +1646,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             Vec::new(),
             solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
         ),
+        FeatureKind::SheetPath { edge, body, .. } => (
+            Vec::new(),
+            solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, std::slice::from_ref(&edge.0)),
+        ),
         // A hole's reference edges (#37) are edges of the body it is drilled into.
         FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
             let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
@@ -1669,6 +1673,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
         }
         _ => (Vec::new(), Vec::new()),
+    };
+    // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
+    // the edit window never moves it by sending its saved points back (#31498).
+    let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        Some(old) => super::edit::sheet_pick_names(old, &kind, names),
+        None => names,
     };
     let face_names = {
         let pts = kind.face_points();
@@ -4644,7 +4654,13 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             let start =
                 p.get("start").and_then(vec3).ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
             let mut mid = Vec::new();
-            for m in p.get("mid").and_then(Value::as_array).into_iter().flatten().take(100) {
+            // A `mid` or a knot that cannot be read would build another shape if skipped.
+            let entries = match p.get("mid") {
+                None | Some(Value::Null) => &[][..],
+                Some(Value::Array(a)) => a,
+                Some(_) => return Err(bad(cmd, "`mid` is a list of [position, radius] entries")),
+            };
+            for m in entries.iter().take(100) {
                 let (Some(t), Some(r)) = (m.get(0).and_then(Value::as_f64), m.get(1)) else {
                     return Err(bad(cmd, "`mid` entries are [position, radius]"));
                 };
@@ -4667,7 +4683,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 .get("start")
                 .and_then(vec3)
                 .ok_or_else(|| bad(cmd, "a spline fillet needs `start`: [x,y,z] near the end its positions start from"))?;
-            let knots: Vec<f64> = p.get("knots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_f64).collect();
+            let knots: Vec<f64> = p
+                .get("knots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(Value::as_f64)
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad(cmd, "a spline fillet's `knots` are numbers"))?;
             let mut radii = Vec::new();
             for r in p.get("radii").and_then(Value::as_array).into_iter().flatten().take(100) {
                 let r = match r {
@@ -7321,7 +7344,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
 /// inherited dynamically via [`solidcraft_doc::Document::resolved_body_material`]. The copies are
 /// the bodies feature `reply` made, in the order of `sources`, as
 /// [`super::print_face::copies_keep_print_faces`] takes them.
-fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Result<()> {
+pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Result<()> {
     let Some(id) = reply.get("feature").and_then(Value::as_u64) else { return Ok(()) };
     let state = s.model.state();
     let copies: Vec<_> = state.bodies.iter().filter(|b| b.feature == id).collect();
@@ -10284,8 +10307,9 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
 /// give it. With `edited`, the loft those parameters redefine, it is spaced as that one stays
-/// ([`super::edit::keep_loft_spacing`]), and the connectors they leave as they were are taken as
-/// the edit takes them. Nothing in `s` changes.
+/// ([`super::edit::keep_loft_spacing`]), the connectors they leave as they were are taken as the
+/// edit takes them, and a surface loft keeps whether it builds construction curves when the
+/// parameters leave that out ([`super::edit::keep_edited_omit_construction`]). Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
@@ -10302,6 +10326,7 @@ pub(crate) fn loft_handles(
     if let Some(old) = edited.and_then(|name| s.doc.find_feature(name)) {
         super::edit::keep_loft_spacing(&old.kind, &mut kind);
         super::edit::keep_connectors_nearest_for_the_same_points(&old.kind, &mut kind);
+        super::edit::keep_edited_omit_construction(&old.kind, params, &mut kind);
     }
     // A section given as a body face is a sketch the copy made: evaluate it.
     scratch.refresh();
