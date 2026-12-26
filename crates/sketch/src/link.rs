@@ -30,6 +30,7 @@ mod loops;
 #[path = "link_rebuild.rs"]
 mod rebuild;
 
+pub(crate) use direction::{ReadFrom, turned};
 pub use kept::NameNow;
 
 /// Most entities a single link may produce.
@@ -2646,7 +2647,7 @@ impl Sketch {
         let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
         self.named_outside.0.clear();
         let result = result.and_then(|mut updated| {
-            updated.0.released = self.place_cut_pieces(id, before_cut);
+            updated.0.released = self.place_cut_pieces(id, before_cut, picked);
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
                 return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
             }
@@ -2795,7 +2796,7 @@ impl Sketch {
             let (true, [ci], [_]) = (picked && one_for_one, curves.as_slice(), lay.curves.as_slice()) else { return false };
             let of_sketch = self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
             let ways = self.curve_link_geom(*ci).zip(direction::spline_of(&lay, 0)).filter(|_| of_sketch);
-            ways.and_then(|(old, new)| direction::turned(&old, &new, direction::ReadFrom::PickedCurve)) == Some(true)
+            ways.and_then(|(old, new)| turned(&old, &new, ReadFrom::PickedCurve)) == Some(true)
         };
         let same = same && !(by_face && one_for_one) && !reversed_pick();
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {

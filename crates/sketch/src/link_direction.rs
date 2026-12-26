@@ -1,6 +1,6 @@
 //! Which way a linked curve runs. A spline of another sketch has a start and an end, and what is
 //! held on a projection of it is held by them: a line on its start, a share of its length, the side
-//! an offset is on. So the copy that a sketch stores runs the way its source does:
+//! an offset is on, the stretch that a piece cut from it is. So the copy that a sketch stores runs the way its source does:
 //!
 //! - Reversing the source turns every stored copy of it in the same edit
 //!   ([`Sketch::turn_link_curves`]). The next reading then finds the ends where they belong,
@@ -130,8 +130,8 @@ impl Sketch {
     /// ([`Sketch::reverse_spline`]): the link's curves stay where they are and run the other way, in
     /// the order and with the points in the order that the next reading has them. Each keeps its id,
     /// and so does each point, so what is held on them stays in place: a line on the point that was
-    /// the start is on the end now, a share of the length is the rest from the other end, and an
-    /// offset is on the side it was. False, and nothing changed, for a link that isn't splines laid
+    /// the start is on the end now, a share of the length is the rest from the other end, an offset
+    /// is on the side it was, and a piece cut from one is the same stretch of it. False, and nothing changed, for a link that isn't splines laid
     /// out as one curve reads.
     pub fn turn_link_curves(&mut self, id: &str) -> bool {
         let curves = self.link_curves(id);
@@ -192,7 +192,9 @@ impl Sketch {
         if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
             link.curve_edges.reverse();
         }
-        self.follow_turned_curves(&turned, &curves.into_iter().collect());
+        let curves: BTreeSet<usize> = curves.into_iter().collect();
+        self.follow_turned_curves(&turned, &curves);
+        self.turn_cut_spans(&self.starts_from_the_other_end(&curves));
         true
     }
 
@@ -209,7 +211,7 @@ impl Sketch {
         for (source, forward) in self.freeform_chain_offsets.iter_mut().flat_map(|o| &mut o.sources) {
             *forward ^= ids.contains(source);
         }
-        let starts: BTreeMap<usize, f64> = curves.iter().map(|ci| (*ci, self.start_from_the_other_end(*ci))).collect();
+        let starts = self.starts_from_the_other_end(curves);
         for k in &mut self.constraints {
             if let ConstraintKind::PointAlong { c, at, .. } = &mut k.kind
                 && let Some(start) = starts.get(c)
@@ -218,6 +220,11 @@ impl Sketch {
                 *at = if left < 0.0 { left + 1.0 } else { left };
             }
         }
+    }
+
+    /// [`Sketch::start_from_the_other_end`] of each of `curves`.
+    fn starts_from_the_other_end(&self, curves: &BTreeSet<usize>) -> BTreeMap<usize, f64> {
+        curves.iter().map(|ci| (*ci, self.start_from_the_other_end(*ci))).collect()
     }
 
     /// The share of its length at which curve `ci`, as it runs now, has the start it had before it

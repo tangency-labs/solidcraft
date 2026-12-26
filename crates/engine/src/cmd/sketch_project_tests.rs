@@ -11194,3 +11194,79 @@ fn a_projection_of_a_reversed_and_refined_source_saved_by_0_73_0_keeps_its_ends(
     edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
     at(&s, -27.0, "reversed again");
 }
+
+/// A piece trimmed from a projected spline is the same stretch of it when the source is reversed,
+/// and goes along when it is then moved by (1, 2), with a save and an open before that or not, and
+/// after Undo and Redo. The hill keeps its part right of x = -10, and the closed spline its half left
+/// of x = 0. The S curve is the same after half a turn, so nothing about its shape says that it
+/// was reversed.
+#[test]
+fn a_piece_stays_on_its_part_when_its_source_is_reversed_and_then_moved() {
+    let s_points: Vec<[f64; 2]> = [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0].map(at_s).to_vec();
+    let cases = [
+        ("hill", json!({"points": [[-30, 0], [-20, 16], [30, 0]]}), -10.0, [-30.0, 0.0]),
+        ("S curve", json!({"points": s_points}), -10.0, at_s(-30.0)),
+        ("ring", json!({"points": [[20, 0], [5, 12], [-20, 0], [0, -10]], "periodic": true}), 0.0, [20.0, 0.0]),
+    ];
+    for (what, points, x, away) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
+        run(&mut s, "sketch.spline.fit_point", points);
+        run(&mut s, "sketch.finish", json!({}));
+        let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+        rail(&mut s, "cut", x);
+        let r = run(&mut s, "sketch.trim", json!({"curve": "s1", "at": away}));
+        let piece = ids(&r["result"]["pieces"])[0].clone();
+        run(&mut s, "sketch.delete", json!({"entities": ["cut"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = along_piece(&evaluated(&s, target), &piece);
+        let is_at = |s: &Session, by: [f64; 2], step: &str| {
+            assert_eq!(said(s), Vec::<String>::new(), "{what}, {step}");
+            let by = cad_values::Vec2::new(by[0], by[1]);
+            let miss = along_piece(&evaluated(s, target), &piece).iter().zip(&before).map(|(p, q)| p.dist(*q + by)).fold(0.0, f64::max);
+            assert!(miss < 1e-5, "{what}, {step}: {miss} off");
+        };
+        edit_spline(&mut s, "Station", "sketch.spline.reverse", json!({}));
+        is_at(&s, [0.0, 0.0], "reversed");
+        let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for s in [&mut s, &mut opened] {
+            edit_spline(s, "Station", "sketch.move", json!({"translate": [1, 2]}));
+            is_at(s, [1.0, 2.0], "reversed, then moved");
+            run(s, "edit.undo", json!({}));
+            is_at(s, [0.0, 0.0], "the move undone");
+            run(s, "edit.redo", json!({}));
+            is_at(s, [1.0, 2.0], "the move redone");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        is_at(&s, [0.0, 0.0], "the reversal undone");
+    }
+}
+
+/// Repair Link names the pieces that the new source has no place for: one cut from a projected
+/// spline can't follow a line. It names none where the new source is a spline.
+#[test]
+fn repair_link_names_the_pieces_it_released() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Station"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-30, 0], [-20, 16], [30, 0]]}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, 40], [-20, 56], [-30, 40]]}));
+    run(&mut s, "sketch.line", json!({"points": [[-30, 90], [30, 95]], "ids": ["straight"], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Station", "curve": "s1"}]}));
+    rail(&mut s, "cut", -10.0);
+    let r = run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-30, 0]}));
+    let piece = ids(&r["result"]["pieces"])[0].clone();
+    let r = run(&mut s, "sketch.repair_link", json!({"link": "j1", "ref": {"sketch": "Station", "curve": "s2"}}));
+    assert!(r.get("released").is_none(), "{r}");
+    let from = |s: &Session| {
+        let sk = s.doc.sketch(target).unwrap();
+        sk.curves[sk.curve_index(&piece).unwrap()].cut_from.clone()
+    };
+    assert_eq!(from(&s).as_deref(), Some("s1"));
+    let r = run(&mut s, "sketch.repair_link", json!({"link": "j1", "ref": {"sketch": "Station", "curve": "straight"}}));
+    assert_eq!(r["released"], json!([piece]), "{r}");
+    assert_eq!(from(&s), None);
+}

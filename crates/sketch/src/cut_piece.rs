@@ -23,7 +23,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
-use crate::link::LinkSource;
+use crate::link::{LinkSource, ReadFrom, turned};
 use crate::model::{ConstraintKind, Curve, CurveKind, Result, Sketch, SketchError};
 use crate::nurbs::Nurbs;
 use crate::solver::{Analysis, DrivingValues, Hold, SolveReport, solve_after_edit_with_analysis, solve_with};
@@ -326,21 +326,17 @@ impl Source {
         Some([share(a)?, share(b)?])
     }
 
-    /// Which way `new` reads this curve. A spline of another sketch keeps its own start and
-    /// direction, so it runs the other way only where its ends changed places and it wasn't turned
-    /// half round ([`cad_geom::sketch::turned_half_round`]); one that is reversed and moved in one edit
-    /// can't be told from one that was reshaped. A model edge and an
-    /// ellipse (measured from its major axis, which can change ends when it is tilted) have none of
-    /// their own: there the shapes are compared.
-    fn read_as(&self, new: &Source, own_direction: bool) -> Option<bspline::Carried> {
-        let ends = |s: &Source| Some((flat(s.ctrl.first()?)?, flat(s.ctrl.last()?)?));
-        let ((a, b), (c, d)) = (ends(self)?, ends(new)?);
-        if own_direction || self.closed != new.closed {
-            let exchanged = !self.closed && !new.closed && a.dist(d) <= AS_NEAR && b.dist(c) <= AS_NEAR;
-            let reversed = exchanged && !cad_geom::sketch::turned_half_round([a, b], |s| self.point_at_share(s), |s| new.point_at_share(s));
-            return Some(bspline::Carried { reversed, shift: if reversed { 1.0 } else { 0.0 } });
+    /// Which way `new` reads this curve. `turned`: whether it runs the other way, for a curve of
+    /// another sketch, which has a start and a direction of its own ([`crate::link::turned`]). Where
+    /// it runs the other way and is closed, its start may be another place, which the shapes tell.
+    /// They tell all of it for a model edge and an ellipse (measured from its major axis, which can
+    /// change ends when it is tilted), which have none of their own, and for a picked curve whose
+    /// ends say nothing. Nothing is told of a closed curve that was opened or an open one closed.
+    fn read_as(&self, new: &Source, turned: Option<bool>) -> Option<bspline::Carried> {
+        if turned == Some(false) || self.closed != new.closed {
+            return Some(bspline::Carried { reversed: false, shift: 0.0 });
         }
-        bspline::carried(|s| self.point_at_share(s).map(lifted), |s| new.point_at_share(s).map(lifted), self.closed)
+        bspline::carried(|s| self.point_at_share(s).map(lifted), |s| new.point_at_share(s).map(lifted), self.closed, turned)
     }
 }
 
@@ -775,6 +771,26 @@ impl Sketch {
         stuck
     }
 
+    /// Curves `sources` run the other way now, in place, and have the start they had before at the
+    /// shares `starts` of their length: the pieces cut from them stay where they are, each still
+    /// from its own start to its own end.
+    pub(crate) fn turn_cut_spans(&mut self, starts: &BTreeMap<usize, f64>) {
+        for (ci, source) in self.cut_splines() {
+            let (Some(start), Some(from)) = (starts.get(&source), self.curves.get(source)) else { continue };
+            let closed = match &from.kind {
+                CurveKind::Spline { periodic: true, .. } => true,
+                kind => kind.ends().is_some_and(|(a, b)| a == b),
+            };
+            if let Some(span) = self.curves.get_mut(ci).and_then(|c| c.cut_span.as_mut()) {
+                let [a, b] = span.map(|s| start - s);
+                // Of a closed curve the lesser is in the first turn.
+                let first = if closed { a.min(b).floor() } else { 0.0 };
+                *span = [a - first, b - first];
+            }
+        }
+        self.refresh_cut_pieces();
+    }
+
     /// Did a step from the positions `before`, at which the pieces were computed, bring the ends of
     /// a piece together, past each other or more than once round a closed curve? A drag
     /// stops before it, as it does before a line has no length. Only pieces with an end that moved
@@ -921,10 +937,11 @@ impl Sketch {
     /// After an update of link `id`: every piece's ends go to the shares of the new source's length
     /// they had of the old one's, and the piece is computed there. `before`: the sketch before the
     /// update ([`Sketch::before_cut_update`]), whose shares are those of its positions, as a stored
-    /// span may be older. A piece whose source is gone, is no spline, ellipse or conic any more, or
-    /// no longer has that stretch (a closed curve opened inside it) is released. Returns those, by
-    /// id. Where the update changed nothing, nothing is measured.
-    pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>) -> Vec<String> {
+    /// span may be older. `picked`: another curve was picked for the link (Repair Link). A piece
+    /// whose source is gone, is no spline, ellipse or conic any more, or no longer has that stretch
+    /// (a closed curve opened inside it) is released. Returns those, by id. Where the update changed
+    /// nothing, nothing is measured.
+    pub(crate) fn place_cut_pieces(&mut self, id: &str, before: Option<Sketch>, picked: bool) -> Vec<String> {
         let Some(before) = before else { return self.settle_cut_pieces() };
         let mut read: BTreeMap<usize, Option<Updated>> = BTreeMap::new();
         let mut pieces = Vec::new();
@@ -944,8 +961,9 @@ impl Sketch {
                 }
                 let curve = self.curves.get(now)?;
                 let sketch_curve = self.link(curve.link.as_deref()?).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
-                let own_direction = sketch_curve && !matches!(curve.kind, CurveKind::Ellipse { .. });
-                let reading = old.read_as(&new, own_direction)?;
+                let from = if picked { ReadFrom::PickedCurve } else { ReadFrom::SameCurve };
+                let geom = before.curve_link_geom(source).zip(self.curve_link_geom(now)).filter(|_| sketch_curve);
+                let reading = old.read_as(&new, geom.and_then(|(old, new)| turned(&old, &new, from)))?;
                 Some(Updated { old, new: Some((new, reading)) })
             });
             let placed = match updated {

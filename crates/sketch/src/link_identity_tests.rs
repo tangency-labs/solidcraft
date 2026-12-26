@@ -4259,3 +4259,83 @@ fn a_copy_left_unturned_keeps_what_joins_its_ends_where_the_ends_are() {
     assert_eq!(ends_of(&sk, &spline), [right, left]);
     assert_eq!(ends_of(&sk, &line), [left, right], "from the end to the start");
 }
+
+/// A piece cut from a projected spline is the same stretch of it when the source is reversed, also
+/// where it runs over the start of a closed one, and it goes along when the source is then moved by
+/// (1, 2). `turned`: the reversal turned the stored copy. Where it did not, a reading that is
+/// reversed and moved at once says the same, of any projection that is one curve. The shares are
+/// measured to about 1e-8 of a length of 60 to 100 mm for each of a few spans, so within 1e-5.
+#[test]
+fn a_piece_is_the_same_stretch_of_a_source_that_is_reversed_and_moved() {
+    for (what, geom) in projected_kinds() {
+        let (mut sk, link) = held_on(&geom);
+        let source = sk.link_curves(&link)[0];
+        let place = |sk: &Sketch, share: f64| (crate::solver::point_along(sk, source, share.rem_euclid(1.0)).unwrap(), share);
+        let mut spans = vec![[0.2, 0.6], [0.9, 0.5]];
+        if what == "closed" || what == "closed, control points" {
+            spans.push([0.8, 1.3]);
+        }
+        let pieces: Vec<String> = spans
+            .iter()
+            .map(|[a, b]| {
+                let (from, to) = (place(&sk, *a), place(&sk, *b));
+                cut(&mut sk, source, from, to)
+            })
+            .collect();
+        assert_refreshed(&sk, what);
+        let before: Vec<Vec<Vec2>> = pieces.iter().map(|id| along(&sk, id)).collect();
+        let is_at = |sk: &Sketch, by: Vec2, step: &str| {
+            for (id, before) in pieces.iter().zip(&before) {
+                assert!(sk.curves[sk.curve_index(id).unwrap()].cut_from.is_some(), "{what}, {step}: {id} is live");
+                let miss = along(sk, id).iter().zip(before).map(|(p, q)| p.dist(*q + by)).fold(0.0, f64::max);
+                assert!(miss < 1e-5, "{what}, {step}: {id} is {miss} off");
+            }
+            assert_refreshed(sk, what);
+        };
+        let (reversed, by) = (read_reversed(&geom), Vec2::new(1.0, 2.0));
+        let mut turned = sk.clone();
+        assert!(turned.turn_link_curves(&link), "{what}");
+        is_at(&turned, Vec2::ZERO, "turned");
+        turned.update_link_detail(&link, &reversed).unwrap();
+        is_at(&turned, Vec2::ZERO, "turned, then read");
+        turned.update_link_detail(&link, &shifted(&reversed, by)).unwrap();
+        is_at(&turned, by, "turned, then moved");
+        if geom.len() == 1 {
+            sk.update_link_detail(&link, &shifted(&reversed, by)).unwrap();
+            is_at(&sk, by, "reversed and moved in one reading");
+        }
+    }
+}
+
+/// Repair Link to the same spline 40 higher, drawn the same way or the other way, with as many
+/// points or a knot more: the piece is the same stretch of it, 40 higher. The S curve is the same
+/// after half a turn, so only its ends tell which way it is drawn.
+#[test]
+fn a_piece_stays_on_its_part_when_its_link_is_repaired_to_a_spline_drawn_the_other_way() {
+    let same = |p: Vec2| p;
+    let hill = || fit(&[[-30.0, 0.0], [-20.0, 16.0], [30.0, 0.0]]);
+    let ring = || fit(&[[20.0, 0.0], [5.0, 12.0], [-20.0, 0.0], [0.0, -10.0], [20.0, 0.0]]);
+    let cases = [
+        ("S curve", s_curve(3, &[], same), s_curve(3, &[], same)),
+        ("S curve, a knot more", s_curve(3, &[], same), s_curve(3, &[5.0], same)),
+        ("hill", hill(), hill()),
+        ("ring", ring(), ring()),
+    ];
+    let up = Vec2::new(0.0, 40.0);
+    for (what, source, fresh) in cases {
+        let one_way = shifted(&[fresh], up);
+        for (way, fresh) in [("the same way", one_way.clone()), ("the other way", read_reversed(&one_way))] {
+            let (mut sk, link, curve) = projected(source.clone());
+            let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
+            let (from, to) = (place(0.1), place(0.4));
+            let piece = cut(&mut sk, curve, from, to);
+            let before = along(&sk, &piece);
+            sk.links[0].source = sketch_curve("s2");
+            let update = sk.relink(&link, &fresh, &[]).unwrap();
+            assert!(update.dropped.is_empty() && update.released.is_empty(), "{what}, {way}: {update:?}");
+            let miss = along(&sk, &piece).iter().zip(&before).map(|(p, q)| p.dist(*q + up)).fold(0.0, f64::max);
+            assert!(miss < 1e-5, "{what}, {way}: {miss} off");
+            assert_refreshed(&sk, what);
+        }
+    }
+}

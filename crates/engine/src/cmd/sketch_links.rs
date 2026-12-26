@@ -909,7 +909,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     let sk = sketch_store::read(&s.doc, id)?;
     let curves: Vec<String> = sk.link_curves(&link).iter().filter_map(|c| sk.curves.get(*c)).map(|c| c.id.clone()).collect();
     let points: Vec<String> = sk.link_points(&link).iter().filter_map(|q| sk.points.get(*q)).map(|q| q.id.clone()).collect();
-    reply(RepairLinkResult { link, rebuilt: update.rebuilt, dropped_constraints: update.dropped, curves, points, param_warnings: Vec::new() })
+    let (rebuilt, dropped_constraints, released) = (update.rebuilt, update.dropped, update.released);
+    reply(RepairLinkResult { link, rebuilt, dropped_constraints, released, curves, points, param_warnings: Vec::new() })
 }
 
 fn remove_link(s: &mut Session, p: &Value) -> Result<Value> {

@@ -111,10 +111,12 @@ fn left_over(pairs: &[(Vec3, Vec3)]) -> [f64; 2] {
 /// their length: as itself, reversed, or (`closed`) from another start. A turn and a move of the
 /// whole curve tell nothing about its reading, so the reading that such a motion explains best is
 /// taken; of readings it explains equally well (a symmetric curve), the one that moved least.
+/// `turned`: only the reversed readings (`true`) or the others, where that is known already.
 pub fn carried(
     old: impl Fn(f64) -> Option<Vec3>,
     new: impl Fn(f64) -> Option<Vec3>,
     closed: bool,
+    turned: Option<bool>,
 ) -> Option<Carried> {
     const SAMPLES: usize = 32;
     let share = |i: usize| i as f64 / SAMPLES as f64;
@@ -149,7 +151,8 @@ pub fn carried(
         }
     };
     let mut tried: Vec<(Carried, [f64; 2])> = Vec::new();
-    for reversed in [false, true] {
+    let ways = [false, true].into_iter();
+    for reversed in ways.filter(|way| turned.is_none_or(|t| t == *way)) {
         for shift in shifts(reversed) {
             let r = Carried { reversed, shift };
             tried.push((r, judged(r)?));
@@ -700,29 +703,51 @@ mod tests {
                     && ((r.shift - shift + 0.5).rem_euclid(1.0) - 0.5).abs() < 1e-6
             })
         };
-        assert!(on(carried(egg, |s| egg(s).map(turn), true), false, 0.0));
         assert!(on(
-            carried(egg, |s| egg((s + 0.5).rem_euclid(1.0)).map(turn), true),
+            carried(egg, |s| egg(s).map(turn), true, None),
+            false,
+            0.0
+        ));
+        assert!(on(
+            carried(
+                egg,
+                |s| egg((s + 0.5).rem_euclid(1.0)).map(turn),
+                true,
+                None
+            ),
             false,
             0.5
         ));
         assert!(on(
-            carried(egg, |s| egg((0.3 - s).rem_euclid(1.0)).map(turn), true),
+            carried(
+                egg,
+                |s| egg((0.3 - s).rem_euclid(1.0)).map(turn),
+                true,
+                None
+            ),
             true,
             0.3
         ));
+        // Told which way, only the readings that run that way are looked at.
+        let back = |s: f64| egg((0.3 - s).rem_euclid(1.0));
+        assert!(on(carried(egg, back, true, Some(true)), true, 0.3));
+        assert!(carried(egg, back, true, Some(false)).is_some_and(|r| !r.reversed));
         let arc = |s: f64| Some(Vec3::new(s, s * s * (2.0 - s), 0.0));
-        assert!(on(carried(arc, |s| arc(s).map(turn), false), false, 0.0));
         assert!(on(
-            carried(arc, |s| arc(1.0 - s).map(turn), false),
+            carried(arc, |s| arc(s).map(turn), false, None),
+            false,
+            0.0
+        ));
+        assert!(on(
+            carried(arc, |s| arc(1.0 - s).map(turn), false, None),
             true,
             1.0
         ));
         // Both readings of a symmetric arc fit: the one that moved least.
         let bow = |s: f64| Some(Vec3::new(s, s * (1.0 - s), 0.0));
         assert!(
-            on(carried(bow, bow, false), false, 0.0)
-                && on(carried(bow, |s| bow(1.0 - s), false), true, 1.0)
+            on(carried(bow, bow, false, None), false, 0.0)
+                && on(carried(bow, |s| bow(1.0 - s), false, None), true, 1.0)
         );
     }
 
