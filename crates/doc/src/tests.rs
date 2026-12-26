@@ -6128,23 +6128,46 @@ fn an_extrude_to_the_construction_point_of_another_component_ends_level_with_it(
     assert!(rel(measure(&body.body).unwrap().volume, 1200.0 * 15.0) < 1e-9, "{}", measure(&body.body).unwrap().volume);
 }
 
-/// Freeze the persisted v6 face-role encoding independently of display-mesh fields and serde layout.
+/// Freeze the persisted v6 and v7 face-role encodings independently of display-mesh fields and serde layout.
 #[test]
 fn reconstructed_mesh_roles_keep_the_versioned_binary_identity() {
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
     let positions = [Vec3::new(0., -0., 0.), Vec3::X, Vec3::Y];
+    use crate::document::UnitedFaces::{Facets, Places};
+    use crate::lineage::MeshFaces;
     use solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind::{Analytic, Faceted};
+    use solidcraft_feature_mesh_fit::ops::mesh::UnitedPlaces;
+    let roles = |faces: &MeshFaces, saved| {
+        let lineage = crate::lineage::reconstructed_tool(body.clone(), &positions, &[[0, 1, 2]], 0.01, faces, saved).lineage.unwrap();
+        let crate::lineage::Operand::Made(roles) = lineage.operands[0].as_ref() else { panic!("made faces") };
+        roles.clone()
+    };
+    let numbers: [Vec<u32>; 6] = [0, 1, 2, 3, 4, 5].map(|n| vec![n]);
     for (kind, digest) in [
         (Analytic, "2b85ddcdb826582a9d392dd981499209eb69c06ae3f6ebacaca0c02a4e29a278"),
         (Faceted, "3cbe2d7ca4e75f8b65845f9d84844cfe94e5236c8235692f6badf053aa649856"),
     ] {
-        let traced = crate::lineage::reconstructed_tool(body.clone(), &positions, &[[0, 1, 2]], 0.01, kind);
-        let lineage = traced.lineage.unwrap();
-        let crate::lineage::Operand::Made(roles) = lineage.operands[0].as_ref() else { panic!("made faces") };
-        assert_eq!(roles.len(), 6);
-        for (face, names) in roles.iter().enumerate() {
-            assert_eq!(names, &[format!("mesh:{digest}:face:{face}")]);
+        // Where no parts were united, whatever the design's older names count there.
+        for saved in [None, Some(Facets), Some(Places)] {
+            let faces = MeshFaces { numbered: kind, numbers: numbers.to_vec(), united: None };
+            assert_eq!(roles(&faces, saved), numbers.clone().map(|n| vec![format!("mesh:{digest}:face:{}", n[0])]));
         }
+    }
+    // Two analytic parts united, the facets counted from the other end: an older design keeps the
+    // v6 names it has, by facet or by place, and any other conversion's names are v7. The digest is
+    // the SHA-256 of the encoding `reconstructed_tool` describes, worked out outside this build.
+    let facets = numbers.clone().map(|n| vec![5 - n[0]]);
+    let faces = MeshFaces {
+        numbered: Faceted,
+        numbers: facets.to_vec(),
+        united: Some(UnitedPlaces { kind: Analytic, apart: false, places: numbers.to_vec() }),
+    };
+    for (saved, digest, numbers) in [
+        (Some(Facets), "3cbe2d7ca4e75f8b65845f9d84844cfe94e5236c8235692f6badf053aa649856", &facets),
+        (Some(Places), "2b85ddcdb826582a9d392dd981499209eb69c06ae3f6ebacaca0c02a4e29a278", &numbers),
+        (None, "6e54470a79770f34f4c4786cea931ca3fb199a11b6abb3aef57f8f7ff655a177", &facets),
+    ] {
+        assert_eq!(roles(&faces, saved), numbers.clone().map(|n| vec![format!("mesh:{digest}:face:{}", n[0])]), "{saved:?}");
     }
 }
 
@@ -6176,7 +6199,8 @@ fn saved_mesh_conversion_modes_replay_the_current_converter() {
                 tolerance: "0.01 mm".into(),
                 method: Default::default(),
                 repair: false,
-                parts_apart: false,
+                united_faces: None,
+                parts_unsettled: false,
             },
             None,
         )

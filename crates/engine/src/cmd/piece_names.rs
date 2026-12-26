@@ -28,6 +28,7 @@ use crate::Session;
 /// `saved` has them under, or say which later steps to check. Nothing for a design this build
 /// saved. The record is no unsaved change and no undo step.
 pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+    super::mesh_parts::settle(s);
     super::cap_names::settle(s);
     settle_pieces(s, saved)
 }
@@ -171,7 +172,7 @@ pub(crate) fn evaluate_first_splits(s: &mut Session, was: &ModelState) {
 
 /// Evaluate the design with no result taken from a saved model. Cancelled part way, it keeps the
 /// model it has, which is whole.
-fn evaluate_afresh(s: &mut Session) {
+pub(super) fn evaluate_afresh(s: &mut Session) {
     let mut model = solidcraft_doc::Model::new();
     model.set_validation(s.validation());
     // A linked file that can't be read now keeps the shape it has.
@@ -461,7 +462,7 @@ fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) 
 /// Take into `doc` the pieces' names stored in `from`, the same design as it was settled beside
 /// the window, for the joins that have none of their own, and which joins keep one body as saved.
 pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
-    let mut taken = super::cap_names::take(doc, from);
+    let mut taken = super::mesh_parts::take(doc, from) | super::cap_names::take(doc, from);
     for f in &from.features {
         if is_one_as_saved(from, f)
             && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && mine.touching == Touching::Separate)

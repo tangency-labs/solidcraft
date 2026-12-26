@@ -556,16 +556,22 @@ fn box_facets(lo: [f64; 3], hi: [f64; 3]) -> Vec<[[f64; 3]; 3]> {
 /// The box the repair notches with an 8 x 8 mm post through it, 5 mm out of both sides: 6000 mm3
 /// and 1280 mm3, which share 640 mm3. The step says that the repair was not used, and with it what
 /// became of the overlap: united, 6640 mm3, there is nothing more to say; a design from before
-/// parts were united keeps 7280 mm3 and says so; and 256 loose cubes of 1 mm3 are more parts than
-/// are united, so 7536 mm3 may be too high.
+/// parts were united keeps 7280 mm3 as it is read, and says so; once its names are found on the
+/// united solid it has 6640 mm3 and says that this is less than it was; and 256 loose cubes of
+/// 1 mm3 are more parts than are united, so 7536 mm3 may be too high.
 #[test]
 fn a_conversion_without_the_repair_also_says_what_became_of_overlapping_parts() {
     let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
     let kept = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
     let left = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
-    for (older, cubes, volume, said) in
-        [(false, 0, 6640., without.to_string()), (true, 0, 7280., format!("{without} {kept}")), (false, 256, 7536., format!("{without} {left}"))]
-    {
+    let since = "Overlapping parts of the mesh are united into one solid. An older version kept them apart and counted the volume they share more than once, so the body's volume is lower than it was.";
+    let read = json!({"united_faces": "facets", "parts_unsettled": true});
+    for (older, cubes, volume, said) in [
+        (json!({}), 0, 6640., without.to_string()),
+        (read, 0, 7280., format!("{without} {kept}")),
+        (json!({"united_faces": "facets"}), 0, 6640., format!("{without} {since}")),
+        (json!({}), 256, 7536., format!("{without} {left}")),
+    ] {
         let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
         facets.extend(box_facets([3., 4., -5.], [11., 12., 15.]));
         for i in 0..cubes {
@@ -573,7 +579,8 @@ fn a_conversion_without_the_repair_also_says_what_became_of_overlapping_parts() 
             facets.extend(box_facets([x, y, 0.], [x + 1., y + 1., 1.]));
         }
         let mut doc = (*mesh_of_facets(&facets).doc).clone();
-        let convert = json!({"type": "mesh_convert", "body": "Mesh", "tolerance": "0.05 mm", "repair": true, "parts_apart": older});
+        let mut convert = json!({"type": "mesh_convert", "body": "Mesh", "tolerance": "0.05 mm", "repair": true});
+        convert.as_object_mut().unwrap().extend(older.as_object().unwrap().clone());
         doc.add_feature(serde_json::from_value(convert).unwrap(), None).unwrap();
         let s = Session::new(doc);
         let result = s.model.results.last().unwrap();
@@ -2683,6 +2690,114 @@ fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
     let error = refusal(json!({"face": [200, 0, 0], "translate": [0, 0, 5]}));
     assert!(error.contains("the picked point is not on a body face"), "{error}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// `folded-pyramid-0.69.1.sc`, saved by the 0.69.1 release CLI: the pyramid of #33613, whose
+/// base is a 40 mm² triangle with a 10 mm² one folded over it, converted to a solid that kept both
+/// (6 faces, 9 edges). This build leaves the one base of 30 mm² (`exchange-folded-mesh-face.txt`).
+/// Opened, the saved solid is shown, the rebuild says it came out differently and keeps it, and
+/// after Undo it is the base and 4 sides on 8 edges and 5 vertices, 30 * 6 / 3 = 60 mm³ as before.
+#[test]
+fn a_folded_mesh_converted_by_0_69_1_is_rebuilt_with_one_base_face() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/folded-pyramid-0.69.1.sc");
+    let counts = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let kernel = &m["bodies"][0]["kernel"];
+        assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 60.) < 1e-9, "{m}");
+        ["faces", "edges", "vertices", "shells"].map(|what| kernel[what].as_u64().unwrap())
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(counts(&mut opened), [6, 9, 5, 1], "shown as 0.69.1 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(counts(&mut opened), [6, 9, 5, 1], "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_no_errors(&opened);
+    assert_eq!(counts(&mut opened), [5, 8, 5, 1], "one base face");
+}
+
+/// `folded-pyramid-side-0.69.1.sc` and `folded-pyramid-base-0.69.1.sc`, saved by the 0.69.1
+/// release CLI: the same pyramid with a 1 mm block on a sketch about the corner (0, 0, 0), on the
+/// side through that corner, (5, 8, 0) and the apex (5, 4, 6), and on the base. The fold took a
+/// face away before both in the numbering, yet the saved names find the same two faces: the block
+/// is rebuilt where it was, its centre 0.5 mm out from the corner along the face's normal.
+#[test]
+fn a_sketch_on_a_folded_mesh_converted_by_0_69_1_stays_on_its_face() {
+    let side = Vec3::new(-48., 30., 20.) * (0.5 / 3604f64.sqrt());
+    for (file, centre) in [("folded-pyramid-side-0.69.1.sc", side), ("folded-pyramid-base-0.69.1.sc", Vec3::new(0., 0., -0.5))] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let _ = opened.settle_recheck(true);
+        run(&mut opened, "edit.undo", json!({}));
+        assert_no_errors(&opened);
+        let m = run(&mut opened, "inspect.measure", json!({}));
+        let body = |name: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{file}: {m}"));
+        assert_eq!(body("folded-pyramid")["faces"], 5, "{file}: rebuilt with one base face");
+        let block = body("Body1");
+        assert!(rel(block["volume_mm3"].as_f64().unwrap(), 1.) < 1e-9, "{file}: {block}");
+        for (at, expected) in block["center_of_mass"].as_array().unwrap().iter().zip([centre.x, centre.y, centre.z]) {
+            assert!((at.as_f64().unwrap() - expected).abs() < 1e-9, "{file}: {block}");
+        }
+    }
+}
+
+/// `folded-pyramid-post-side-0.69.1.sc` and `folded-pyramid-post-base-0.69.1.sc`, saved by the
+/// 0.69.1 release CLI: the same pyramid (60 mm³) with a 0.8 x 0.8 post from 2 mm below its base to
+/// 8 mm up through one side, a shell of its own listed first in the mesh. 0.69.1 kept the two as
+/// overlapping shells of 12 faces. A 0.2 x 0.2 x 1 block stands on that side, or on the folded base,
+/// at the point of its plane nearest the origin, where the sketch has its own.
+///
+/// On the side, rebuilt, the parts are one solid: the pyramid's 5 faces, the post's two ends and its
+/// four walls in two pieces each, 15. The side is 24x + 15y + 10z = 240 (its normal 901^½ long), so the
+/// post's axis (5.6, 5) leaves the pyramid at z = 3.06 and they share 0.64 · 3.06 mm³.
+///
+/// The base's sketch has the outline of the half of the fold it was put on, and so names the other half,
+/// which the united solid with its one base face does not have. So that design keeps the 12 faces and the
+/// 60 + 0.64 · 10 mm³ it was saved with. In both the block is where it was, its centre 0.5 mm out from
+/// that point along the face's normal.
+#[test]
+fn a_sketch_on_a_folded_mesh_united_with_a_post_stays_on_its_face() {
+    let side = Vec3::new(24., 15., 10.) * (240. / 901. + 0.5 / 901f64.sqrt());
+    assert_block_on_the_pyramid_with_a_post("folded-pyramid-post-side-0.69.1.sc", side, true);
+    assert_block_on_the_pyramid_with_a_post("folded-pyramid-post-base-0.69.1.sc", Vec3::new(0., 0., -0.5), false);
+}
+
+/// `folded-pyramid-post-side-0.72.0.sc` and `folded-pyramid-post-wall-0.72.0.sc`, saved by the 0.72.0
+/// release CLI: the same mesh, with the same block on that side, or on the post's wall y = 4.6 at the
+/// point of its plane nearest the origin. 0.72.0 united the two parts, both sides of the fold kept,
+/// into one solid of 16 faces and named them by their places in it, not by the mesh's facets. The
+/// saved names still find the same faces of the 15 there are now.
+#[test]
+fn a_sketch_on_a_folded_mesh_united_with_a_post_by_0_72_0_stays_on_its_face() {
+    let side = Vec3::new(24., 15., 10.) * (240. / 901. + 0.5 / 901f64.sqrt());
+    for (file, centre) in [("folded-pyramid-post-side-0.72.0.sc", side), ("folded-pyramid-post-wall-0.72.0.sc", Vec3::new(0., 4.1, 0.))] {
+        assert_block_on_the_pyramid_with_a_post(file, centre, true);
+    }
+}
+
+/// The saved design `file` rebuilt: the pyramid and its post are one solid, or, not `united`, the two
+/// shells they were saved as, and the block on it has its centre at `centre`.
+fn assert_block_on_the_pyramid_with_a_post(file: &str, centre: Vec3, united: bool) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let _ = opened.settle_recheck(true);
+    let undone = opened.execute("edit.undo", &json!({})).is_ok();
+    assert_eq!(undone, united, "{file}: it opens as saved, and Undo shows it rebuilt only where that differs");
+    assert_no_errors(&opened);
+    let m = run(&mut opened, "inspect.measure", json!({}));
+    let body = |name: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{file}: {m}"));
+    let solid = body("pfirst");
+    let (faces, volume) = if united { (15, 60. + 0.64 * (10. - 3.06)) } else { (12, 60. + 0.64 * 10.) };
+    assert_eq!(solid["faces"], faces, "{file}: {solid}");
+    assert!(rel(solid["volume_mm3"].as_f64().unwrap(), volume) < 1e-9, "{file}: {solid}");
+    let block = body("Body1");
+    assert!(rel(block["volume_mm3"].as_f64().unwrap(), 0.04) < 1e-9, "{file}: {block}");
+    for (at, expected) in block["center_of_mass"].as_array().unwrap().iter().zip([centre.x, centre.y, centre.z]) {
+        assert!((at.as_f64().unwrap() - expected).abs() < 1e-9, "{file}: {block}");
+    }
 }
 
 /// Two frusta on one axis as a closed mesh of 36 sides: radius 7 at z = 0, 8.5 at z = 2 and 10 at z = 10.

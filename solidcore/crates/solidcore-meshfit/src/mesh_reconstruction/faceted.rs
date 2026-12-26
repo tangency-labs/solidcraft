@@ -3,6 +3,8 @@
 //!
 //! Deviations: no upstream counterpart. No recursion; all walks are source-count bounded.
 
+use cad_geom::simple_region::{proven_simple, simple_region_gap};
+use cad_values::profile::{Loop2, Region2};
 use solidcore_kernel::math::det;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -18,18 +20,27 @@ use solidcore_kernel::query::poly::{PolyBrep, PolyEdgeId};
 use solidcore_kernel::query::poly_properties::poly_brep_compute_volume;
 use solidcore_kernel::topology::brep::is_manifold_solid;
 use solidcore_kernel::topology::brep::validation::{CheckLevel, check_brep};
-use solidcore_kernel::{Brep, Result};
+use solidcore_kernel::{Brep, FaceId, Result};
 
 use super::geometry::{MeshPlane, normalize};
 use super::topology::{self, Face, Region, Side};
-use super::{ReconstructionError, TriMesh, invalid, native};
+use super::{
+    MAX_WALL_WORK, MeshReconstruction, ReconstructionError, ReconstructionKind, TriMesh, invalid,
+    mesh_size, native,
+};
 
 const COPLANAR: f64 = 1e-7;
 const INVALID_GEOMETRY: &str = "faceted solid failed geometry validation";
 /// The body check's test that an inner shell lies inside its outer shell, in [`labels::BREP`].
 const INNER_SHELL_INSIDE: usize = 12;
 type Owners = BTreeMap<(u32, u32), usize>;
+type Touching = BTreeMap<(u32, u32), Vec<usize>>;
+/// The face each triangle is part of, `None` for one that faces the other way: the side of a fold
+/// that is gone.
+pub(super) type TriangleFaces = Vec<Option<FaceId>>;
 type SourceShells = (Vec<Vec<usize>>, Vec<f64>, Vec<Vec<usize>>);
+/// Each triangle's planar group, and each group's plane: its unit normal and distance along it.
+type Planar = (Vec<Option<usize>>, Vec<(Vec3, f64)>);
 
 fn point(mesh: &TriMesh, i: u32) -> Result<Vec3> {
     mesh.positions
@@ -43,23 +54,27 @@ fn triangle(mesh: &TriMesh, i: usize) -> Result<[u32; 3]> {
         .copied()
         .ok_or_else(|| invalid("missing facet triangle"))
 }
+fn corners(mesh: &TriMesh, i: usize) -> Result<[Vec3; 3]> {
+    let [a, b, c] = triangle(mesh, i)?;
+    Ok([point(mesh, a)?, point(mesh, b)?, point(mesh, c)?])
+}
 fn sides([a, b, c]: [u32; 3]) -> [(u32, u32); 3] {
     [(a, b), (b, c), (c, a)]
 }
 
-/// Retain the original triangle shell, sharing the source's exact edge topology.
-pub(super) fn build(
-    k: &mut Kernel,
-    mesh: &TriMesh,
-) -> std::result::Result<Brep, ReconstructionError> {
-    let mut touching = BTreeMap::<(u32, u32), Vec<usize>>::new();
-    let mut owner = Owners::new();
+/// The triangles at each edge of the mesh.
+fn edge_uses(mesh: &TriMesh) -> Touching {
+    let mut touching = Touching::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
         for (a, b) in sides(t) {
             touching.entry((a.min(b), a.max(b))).or_default().push(i);
-            owner.insert((a, b), i);
         }
     }
+    touching
+}
+
+/// Group the triangles that face one way on one plane, through the edges between them.
+fn planar_groups(k: &Kernel, mesh: &TriMesh, touching: &Touching) -> Result<Planar> {
     let mut groups = vec![None; mesh.triangles.len()];
     let mut planes = Vec::new();
     for seed in 0..mesh.triangles.len() {
@@ -83,13 +98,9 @@ pub(super) fn build(
                     if groups.get(u).copied().flatten().is_some() {
                         continue;
                     }
-                    let [p, q, r] = triangle(mesh, u)?;
-                    let (p, q, r) = (point(mesh, p)?, point(mesh, q)?, point(mesh, r)?);
-                    let coplanar = [p, q, r]
-                        .iter()
-                        .all(|v| (n.dot(*v) - distance).abs() <= COPLANAR);
-                    // A coplanar neighbour facing the other way is the far side of a fold.
-                    if coplanar && (q - p).cross(r - p).dot(n) > 0. {
+                    // A coplanar neighbour facing the other way is the far side of a fold,
+                    // which `cancel_folds` joins.
+                    if coplanar_area(mesh, (n, distance), u)?.is_some_and(|area| area > 0.) {
                         *groups
                             .get_mut(u)
                             .ok_or_else(|| invalid("missing facet group"))? = Some(group);
@@ -99,7 +110,67 @@ pub(super) fn build(
             }
         }
     }
+    Ok((groups, planes))
+}
+
+/// The number of the face each triangle is part of, the way [`super::FACE_ORDER_VERSION`] counts
+/// the faces of the facets of `mesh` with no fold joined.
+pub(super) fn numbers(
+    k: &Kernel,
+    mesh: &TriMesh,
+) -> std::result::Result<Vec<u32>, ReconstructionError> {
+    let touching = edge_uses(mesh);
+    let (mut groups, mut planes) = planar_groups(k, mesh, &touching)?;
     split_touching_loop_groups(k, mesh, &mut groups, &mut planes)?;
+    let (_, volumes, triangles) = shells(mesh, &touching, &groups)?;
+    let regions = regions(k, mesh, &volumes, &triangles)?;
+    Ok(counted(&regions, &triangles, &groups)?)
+}
+
+/// Retain the original triangle shell, sharing the source's exact edge topology.
+#[cfg(test)]
+pub(super) fn build(
+    k: &mut Kernel,
+    mesh: &TriMesh,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    build_traced(k, mesh, Folds::Joined).map(|(made, _)| made)
+}
+
+/// What becomes of the two sides of a fold in a flat face.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Folds {
+    /// One face, where [`cancel_folds`] proves it.
+    Joined,
+    /// Two faces on each other.
+    Apart,
+}
+
+/// [`build`], with the face each triangle is part of.
+pub(super) fn build_traced(
+    k: &mut Kernel,
+    mesh: &TriMesh,
+    folds: Folds,
+) -> std::result::Result<(MeshReconstruction, TriangleFaces), ReconstructionError> {
+    let touching = edge_uses(mesh);
+    let mut owner = Owners::new();
+    for (i, &t) in mesh.triangles.iter().enumerate() {
+        for side in sides(t) {
+            owner.insert(side, i);
+        }
+    }
+    let (mut groups, mut planes) = planar_groups(k, mesh, &touching)?;
+    let joined = match folds {
+        Folds::Joined => cancel_folds(k, mesh, &touching, &groups, &planes)?,
+        Folds::Apart => None,
+    };
+    split_touching_loop_groups(k, mesh, &mut groups, &mut planes)?;
+    // The faces as they are without the join, whose numbers the solid's faces keep.
+    let mut apart = None;
+    if let Some((mut joined, mut joined_planes)) = joined {
+        split_touching_loop_groups(k, mesh, &mut joined, &mut joined_planes)?;
+        apart = Some(std::mem::replace(&mut groups, joined));
+        planes = joined_planes;
+    }
     let mut uses = BTreeMap::<(usize, (u32, u32)), Vec<(u32, u32)>>::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
         let g = groups
@@ -165,13 +236,66 @@ pub(super) fn build(
         });
     }
     let (shells, volumes, triangles) = shells(mesh, &touching, &groups)?;
+    let regions = regions(k, mesh, &volumes, &triangles)?;
+    let rebuilt = polygonal_volume(k, &polygons, &shells)?;
+    let numbers = apart
+        .map(|apart| counted(&regions, &triangles, &apart))
+        .transpose()?;
+    let mut body = topology::build(k, faces, &shells, &regions)?;
+    validate(k, &mut body)?;
+    no_unsure_region(&body)?;
+    let original = mesh.volume();
+    if !original.is_finite()
+        || original <= 0.
+        || !rebuilt.is_finite()
+        || rebuilt <= 0.
+        || (rebuilt - original).abs() > original.abs() * 1e-6 + COPLANAR * det::powi(mesh.size(), 2)
+    {
+        return Err(invalid("faceted volume differs from the source mesh").into());
+    }
+    let list = body.face_list();
+    let mut faces = Vec::new();
+    for (t, group) in groups.iter().enumerate() {
+        let g = group.ok_or_else(|| invalid("missing facet group"))?;
+        let [a, b, c] = corners(mesh, t)?;
+        let along = planes
+            .get(g)
+            .is_some_and(|(n, _)| (b - a).cross(c - a).dot(*n) > 0.);
+        faces.push(list.get(g).copied().filter(|_| along));
+    }
+    let face_numbers = numbers.map(|numbers| {
+        let named: BTreeSet<_> = faces
+            .iter()
+            .zip(numbers)
+            .filter_map(|(face, number)| Some(((*face)?, number)))
+            .collect();
+        named.into_iter().collect()
+    });
+    let made = MeshReconstruction {
+        body,
+        kind: ReconstructionKind::Faceted,
+        face_numbers,
+        numbered: ReconstructionKind::Faceted,
+        overlapping: false,
+        united: None,
+    };
+    Ok((made, faces))
+}
+
+/// The solid's regions: the space outside, and for each outer shell its material and cavities.
+fn regions(
+    k: &Kernel,
+    mesh: &TriMesh,
+    volumes: &[f64],
+    triangles: &[Vec<usize>],
+) -> std::result::Result<Vec<Region>, ReconstructionError> {
     let outer: Vec<_> = volumes
         .iter()
         .enumerate()
         .filter_map(|(i, &v)| (v > 0.).then_some(i))
         .collect();
-    let holders = check_crossings(k, mesh, &outer, &volumes, &triangles)?;
-    let cavities = assign_cavities(k, mesh, &outer, &volumes, &triangles, &holders)?;
+    let holders = check_crossings(k, mesh, &outer, volumes, triangles)?;
+    let cavities = assign_cavities(k, mesh, &outer, volumes, triangles, &holders)?;
     let mut regions = vec![Region {
         void: true,
         shells: outer.clone(),
@@ -193,20 +317,36 @@ pub(super) fn build(
             });
         }
     }
-    let rebuilt = polygonal_volume(k, &polygons, &shells)?;
-    let mut body = topology::build(k, faces, &shells, &regions)?;
-    validate(k, &mut body)?;
-    no_unsure_region(&body)?;
-    let original = mesh.volume();
-    if !original.is_finite()
-        || original <= 0.
-        || !rebuilt.is_finite()
-        || rebuilt <= 0.
-        || (rebuilt - original).abs() > original.abs() * 1e-6 + COPLANAR * det::powi(mesh.size(), 2)
-    {
-        return Err(invalid("faceted volume differs from the source mesh").into());
+    Ok(regions)
+}
+
+/// The number of each triangle's group in the order a record lists the faces
+/// ([`super::FACE_ORDER_VERSION`]): shell by shell as the regions list them, each shell's faces in
+/// the order of their groups.
+fn counted(
+    regions: &[Region],
+    triangles: &[Vec<usize>],
+    groups: &[Option<usize>],
+) -> Result<Vec<u32>> {
+    let mut places = BTreeMap::new();
+    for &shell in regions.iter().flat_map(|region| &region.shells) {
+        let shell = triangles.get(shell).into_iter().flatten();
+        let faces: BTreeSet<_> = shell
+            .filter_map(|&t| groups.get(t).copied().flatten())
+            .collect();
+        for face in faces {
+            let next = places.len();
+            places.entry(face).or_insert(next);
+        }
     }
-    Ok(body)
+    groups
+        .iter()
+        .map(|group| {
+            group
+                .and_then(|g| u32::try_from(*places.get(&g)?).ok())
+                .ok_or_else(|| invalid("missing facet group"))
+        })
+        .collect()
 }
 
 /// How far a text file with three decimals (in millimetres) moves a coordinate: half a unit in
@@ -682,11 +822,13 @@ fn face_loops(
         }
         loops.push(chain);
     }
+    // Measured from the loop's first corner, so its place in the model costs no digits.
     let signed = |lp: &Vec<Vec3>| {
+        let origin = lp.first().copied().unwrap_or_default();
         lp.iter()
             .zip(lp.iter().cycle().skip(1))
             .take(lp.len())
-            .fold(Vec3::ZERO, |v, (&a, &b)| v + a.cross(b))
+            .fold(Vec3::ZERO, |v, (&a, &b)| v + (a - origin).cross(b - origin))
             .dot(normal)
     };
     let outer = loops
@@ -703,6 +845,222 @@ fn face_loops(
         std::mem::swap(first, outer_loop);
     }
     Ok(loops)
+}
+
+/// Twice the signed area of triangle `t` on `plane`, positive when it faces along the plane's
+/// normal; `None` when a corner lies off the plane.
+fn coplanar_area(mesh: &TriMesh, (n, distance): (Vec3, f64), t: usize) -> Result<Option<f64>> {
+    let [p, q, r] = triangle(mesh, t)?;
+    let (p, q, r) = (point(mesh, p)?, point(mesh, q)?, point(mesh, r)?);
+    let coplanar = [p, q, r]
+        .iter()
+        .all(|v| (n.dot(*v) - distance).abs() <= COPLANAR);
+    Ok(coplanar.then(|| (q - p).cross(r - p).dot(n)))
+}
+
+/// Join the planar groups that meet at a fold: neighbours on one plane that face opposite ways.
+///
+/// Where the two sides of a fold lie on each other they bound nothing, so the surface there is
+/// the sum of the triangles' signed areas. That sum has the joined triangles' boundary, whose
+/// edges are the ones a single one of them uses. When this boundary is proven one simple region
+/// ([`net_region`]) the sum covers the region once and everything else zero times, so the region
+/// is the face. Without that proof all the groups that meet at the folds stay as they are: the
+/// boundary crosses or touches itself, encloses two regions apart, or has a part too thin.
+/// Returns the groups and planes with the joins made, `None` when there are none.
+fn cancel_folds(
+    k: &Kernel,
+    mesh: &TriMesh,
+    touching: &BTreeMap<(u32, u32), Vec<usize>>,
+    groups: &[Option<usize>],
+    planes: &[(Vec3, f64)],
+) -> Result<Option<Planar>> {
+    let group = |t: usize| {
+        groups
+            .get(t)
+            .copied()
+            .flatten()
+            .ok_or_else(|| invalid("missing facet group"))
+    };
+    let plane = |g: usize| {
+        planes
+            .get(g)
+            .copied()
+            .ok_or_else(|| invalid("missing facet plane"))
+    };
+    let mut folds = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for incident in touching.values() {
+        let &[t, u] = incident.as_slice() else {
+            continue;
+        };
+        let (g, h) = (group(t)?, group(u)?);
+        if g == h {
+            continue;
+        }
+        let faces_back = |area: Option<f64>| area.is_some_and(|area| area < 0.);
+        if faces_back(coplanar_area(mesh, plane(g)?, u)?)
+            || faces_back(coplanar_area(mesh, plane(h)?, t)?)
+        {
+            folds.entry(g).or_default().insert(h);
+            folds.entry(h).or_default().insert(g);
+        }
+    }
+    if folds.is_empty() {
+        return Ok(None);
+    }
+    let mut members = BTreeMap::<usize, Vec<usize>>::new();
+    for t in 0..mesh.triangles.len() {
+        let g = group(t)?;
+        if folds.contains_key(&g) {
+            members.entry(g).or_default().push(t);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut work = 0usize;
+    // Each joined group and the first group of its fold, which takes its triangles.
+    let mut into = BTreeMap::<usize, usize>::new();
+    let mut joined_planes = BTreeMap::new();
+    for &first in folds.keys() {
+        if !seen.insert(first) {
+            continue;
+        }
+        k.check_cancelled("reconstruct mesh")?;
+        let mut queue = VecDeque::from([first]);
+        let mut cluster = Vec::new();
+        while let Some(g) = queue.pop_front() {
+            cluster.push(g);
+            for &h in folds.get(&g).into_iter().flatten() {
+                if seen.insert(h) {
+                    queue.push_back(h);
+                }
+            }
+        }
+        // The plane of the group with the most area: a needle's own plane is the least certain.
+        let mut largest = (0., plane(first)?);
+        for g in &cluster {
+            let own = plane(*g)?;
+            let mut area = 0.;
+            for &t in members.get(g).into_iter().flatten() {
+                area += coplanar_area(mesh, own, t)?.unwrap_or(0.);
+            }
+            if area > largest.0 {
+                largest = (area, own);
+            }
+        }
+        let triangles: Vec<usize> = cluster
+            .iter()
+            .filter_map(|g| members.get(g))
+            .flatten()
+            .copied()
+            .collect();
+        if let Some(plane) = net_region(mesh, &triangles, largest.1, &mut work)? {
+            joined_planes.insert(first, plane);
+            into.extend(cluster.into_iter().skip(1).map(|g| (g, first)));
+        }
+    }
+    if into.is_empty() {
+        return Ok(None);
+    }
+    // Close the gaps the joined groups leave in the numbering. The first group of a fold has the
+    // lowest number of it, so its place is known when the others are read.
+    let mut places = Vec::new();
+    let mut kept = Vec::new();
+    for (g, &plane) in planes.iter().enumerate() {
+        let place = if let Some(&first) = into.get(&g) {
+            *places
+                .get(first)
+                .ok_or_else(|| invalid("missing facet group"))?
+        } else {
+            kept.push(joined_planes.get(&g).copied().unwrap_or(plane));
+            kept.len() - 1
+        };
+        places.push(place);
+    }
+    let joined = groups
+        .iter()
+        .map(|slot| slot.and_then(|g| places.get(g).copied()))
+        .collect();
+    Ok(Some((joined, kept)))
+}
+
+/// `plane`, turned to the side the triangles' signed areas add up on, when all of them lie on it
+/// and their net boundary is one simple region: closed loops that share no vertex, one outer loop
+/// with every other loop a hole in it, all of it [`simple_region_gap`] apart, so the kernel's
+/// checks take the face. `None` when any of that is not shown, or past the bound on the pairs of
+/// edges compared (`work` counts them over the whole mesh).
+fn net_region(
+    mesh: &TriMesh,
+    triangles: &[usize],
+    plane: (Vec3, f64),
+    work: &mut usize,
+) -> Result<Option<(Vec3, f64)>> {
+    let mut total = 0.;
+    let mut uses = BTreeMap::<(u32, u32), Vec<(u32, u32)>>::new();
+    for &t in triangles {
+        let Some(area) = coplanar_area(mesh, plane, t)? else {
+            return Ok(None);
+        };
+        total += area;
+        for (a, b) in sides(triangle(mesh, t)?) {
+            uses.entry((a.min(b), a.max(b))).or_default().push((a, b));
+        }
+    }
+    let (normal, distance) = if total < 0. {
+        (-plane.0, -plane.1)
+    } else {
+        plane
+    };
+    let mut next = BTreeMap::new();
+    for directed in uses.values() {
+        if let &[(a, b)] = directed.as_slice()
+            && next.insert(a, b).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let pairs = next.len().saturating_mul(next.len());
+    if pairs > MAX_WALL_WORK.saturating_sub(*work) {
+        return Ok(None);
+    }
+    *work += pairs;
+    let rim = next
+        .keys()
+        .map(|&v| point(mesh, v))
+        .collect::<Result<Vec<_>>>()?;
+    // Measured from a corner of the face, so its place in the model costs no digits.
+    let Some(frame) = rim
+        .first()
+        .and_then(|&origin| MeshPlane::from_normal(origin, normal))
+    else {
+        return Ok(None);
+    };
+    let mut region = Region2::default();
+    let mut outers = 0;
+    while let Some((&start, _)) = next.first_key_value() {
+        let mut corners = Vec::new();
+        let mut current = start;
+        while let Some(following) = next.remove(&current) {
+            let local = frame.to_local(point(mesh, current)?);
+            corners.push(cad_values::Vec2::new(local.x, local.y));
+            current = following;
+        }
+        if current != start {
+            return Ok(None);
+        }
+        let doubled: f64 = corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .map(|(a, b)| a.x * b.y - a.y * b.x)
+            .sum();
+        let lp = Loop2::polygon(&corners);
+        if doubled > 0. {
+            region.outer = lp;
+            outers += 1;
+        } else {
+            region.holes.push(lp);
+        }
+    }
+    let gap = simple_region_gap(mesh_size(&rim));
+    Ok((outers == 1 && proven_simple(&region, gap)).then_some((normal, distance)))
 }
 
 /// Split any planar triangle group whose boundary has a vertex with out-degree >= 2.
@@ -877,4 +1235,82 @@ fn connected_subgroups(subset: &[usize], adj: &BTreeMap<usize, Vec<usize>>) -> V
         components.push(comp);
     }
     components
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    /// Two triangles on one side, (0, 0) to (10, 0), the second folded back over the first: they
+    /// leave a face when one lies inside the other but for that side. With the second's third corner
+    /// on the first's boundary or beside it the net boundary touches or crosses itself, off the plane
+    /// the two are no fold, 1e-5 mm below the first's corner they leave slivers no solid has room for,
+    /// and two triangles that meet at one corner only pinch there.
+    #[test]
+    fn a_fold_leaves_a_face_only_where_its_net_boundary_is_simple() {
+        let net = |corner: Vec3, triangles: Vec<[u32; 3]>, facing: f64| {
+            let mut mesh = TriMesh {
+                positions: vec![
+                    Vec3::ZERO,
+                    Vec3::new(10., 0., 0.),
+                    Vec3::new(5., 8., 0.),
+                    corner,
+                    Vec3::new(3., 12., 0.),
+                    Vec3::new(7., 12., 0.),
+                ],
+                triangles,
+            };
+            let all: Vec<_> = (0..mesh.triangles.len()).collect();
+            let plane = (Vec3::Z * facing, 0.);
+            let here = net_region(&mesh, &all, plane, &mut 0).unwrap();
+            // Far from the origin the products of the coordinates hold no square millimetre.
+            for p in &mut mesh.positions {
+                *p += Vec3::new(261_802_411., 868_228_427., 0.);
+            }
+            let there = net_region(&mesh, &all, plane, &mut 0).unwrap();
+            assert_eq!(here, there, "{corner:?}");
+            here
+        };
+        let up = Some((Vec3::Z, 0.));
+        let down = Some((-Vec3::Z, 0.));
+        let inside = Vec3::new(5., 2., 0.);
+        let fold = vec![[0, 1, 2], [1, 0, 3]];
+        let turned = vec![[1, 0, 2], [0, 1, 3]];
+        // The face looks the way the larger triangle does, whichever way the plane given looks.
+        for facing in [1., -1.] {
+            assert_eq!(net(inside, fold.clone(), facing), up);
+            assert_eq!(net(inside, turned.clone(), facing), down);
+        }
+        // The first triangle, 40 mm2, inside the second, 60 mm2.
+        let above = Vec3::new(5., 12., 0.);
+        assert_eq!(net(above, fold.clone(), 1.), down);
+        for (what, corner) in [
+            ("a sliver", Vec3::new(5., 8. - 1e-5, 0.)),
+            ("on the boundary", Vec3::new(7.5, 4., 0.)),
+            ("beside the triangle", Vec3::new(12., 4., 0.)),
+            ("off the plane", Vec3::new(5., 2., 1e-3)),
+        ] {
+            assert_eq!(net(corner, fold.clone(), 1.), None, "{what}");
+        }
+        assert_eq!(net(inside, vec![[0, 1, 2], [2, 5, 4]], 1.), None, "a pinch");
+    }
+
+    /// A fold can leave a strip. One 0.01 mm wide is a face; one 5e-6 mm wide is thinner than the
+    /// kernel tells two edges apart (2e-5 mm), and the two sides of the fold stay as they were.
+    #[test]
+    fn a_fold_leaves_no_face_too_thin_for_the_kernel() {
+        for (width, face) in [(0.01, true), (5e-6, false)] {
+            let mesh = TriMesh {
+                positions: vec![
+                    Vec3::ZERO,
+                    Vec3::new(10., 0., 0.),
+                    Vec3::new(10., width, 0.),
+                    Vec3::new(0., width, 0.),
+                ],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+            };
+            let net = net_region(&mesh, &[0, 1], (Vec3::Z, 0.), &mut 0).unwrap();
+            assert_eq!(net.is_some(), face, "{width}");
+        }
+    }
 }

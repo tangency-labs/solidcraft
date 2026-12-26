@@ -535,6 +535,20 @@ impl MeshConvertMethod {
     }
 }
 
+/// What the names of the faces of a converted mesh, saved before they had a digest of their own
+/// for united parts, count there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitedFaces {
+    /// The mesh's facets: up to format 100, no parts were united.
+    Facets,
+    /// The faces' places in the united solid as 0.72.0 (format 101) made it.
+    Places,
+    /// The mesh's facets, and the parts stay shells of their own, as the design was saved: a name it
+    /// has could not be found on the united solid ([`crate::mesh_parts`]).
+    Apart,
+}
+
 /// What a cell grid does with its cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5024,11 +5038,14 @@ pub enum FeatureKind {
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
-        /// Parts of the mesh that run through each other keep their own faces instead of being
-        /// united: the conversion of designs from before format 101, whose features name those
-        /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
+        /// What an older design's names of the faces count where parts of the mesh are united
+        /// (`format/pending/mesh-united-facet-numbers.rs`). `None` in a conversion made since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        united_faces: Option<UnitedFaces>,
+        /// The parts are kept as an older build made them until the opened design is seen to find
+        /// every name on the united solid ([`crate::mesh_parts`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        parts_apart: bool,
+        parts_unsettled: bool,
     },
     /// Derive a reduced mesh without changing its upstream source.
     MeshReduce {

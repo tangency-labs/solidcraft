@@ -773,7 +773,7 @@ fn subdivided_coplanar_rims_keep_every_shared_edge() {
     }
     let mut k = Kernel::default();
     let welded = weld(&mesh.positions, &mesh.triangles, 0.05).unwrap();
-    let mut body = faceted::build(&mut k, &welded).unwrap();
+    let mut body = faceted::build(&mut k, &welded).unwrap().body;
     assert_eq!(body.face_list().len(), 6);
     assert_eq!(body.edge_list().len(), 24);
     assert_volume(&mut k, &mut body, 800., 1e-7);
@@ -1096,19 +1096,44 @@ fn a_fin_of_two_opposite_triangles_is_removed() {
     );
 }
 
-/// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the small
-/// triangle lies inside the large one and faces the other way, a fold in the base plane.
-/// Listed first, it must not join the large one: each keeps its own side as its own face.
+/// The solid's faces, edges, vertices and loops.
+fn topology_counts(body: &Brep) -> [usize; 4] {
+    let loops = body
+        .face_list()
+        .iter()
+        .map(|&id| body.face(id).unwrap().loops.len())
+        .sum();
+    [
+        body.face_list().len(),
+        body.edge_list().len(),
+        body.vertex_list().len(),
+        loops,
+    ]
+}
+
+/// The triangles from each starting point on, forwards and backwards: a fold's two sides come in
+/// either order, next to each other or apart.
+fn triangle_orders(triangles: &[[u32; 3]]) -> Vec<Vec<[u32; 3]>> {
+    let backwards: Vec<_> = triangles.iter().rev().copied().collect();
+    (0..triangles.len())
+        .flat_map(|first| {
+            [triangles, &backwards].map(|order| {
+                let mut order = order.to_vec();
+                order.rotate_left(first);
+                order
+            })
+        })
+        .collect()
+}
+
+/// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the 10 mm2
+/// triangle lies on the 40 mm2 one and faces the other way. The two cancel to the concave
+/// quadrilateral of 30 mm2, one face (#33613). With the four sides and the apex 6 mm above, that
+/// is 5 faces on 8 edges and 5 vertices, and 30 * 6 / 3 = 60 mm3. With the fold's corner 1e-5 mm
+/// in from the diagonal the base is 5 * (8 - 1e-5) mm2; its two sides apart were refused.
 #[test]
-fn coplanar_triangles_facing_opposite_ways_stay_separate_faces() {
-    let positions = vec![
-        Vec3::ZERO,
-        Vec3::new(5., 8., 0.),
-        Vec3::new(10., 0., 0.),
-        Vec3::new(5., 2., 0.),
-        Vec3::new(5., 4., 6.),
-    ];
-    let triangles = vec![
+fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
+    let triangles = [
         [0, 2, 3],
         [0, 1, 2],
         [1, 0, 4],
@@ -1116,12 +1141,149 @@ fn coplanar_triangles_facing_opposite_ways_stay_separate_faces() {
         [3, 2, 4],
         [0, 3, 4],
     ];
-    let mut k = Kernel::default();
-    let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
-    assert_eq!(result.kind, ReconstructionKind::Faceted);
-    assert_eq!(result.body.face_list().len(), 6);
-    // The base is the 40 mm2 triangle less the 10 mm2 one inside it; the apex is 6 mm above.
-    assert_volume(&mut k, &mut { result.body }, 30. * 6. / 3., 1e-7);
+    for corner in [2., 1e-5] {
+        let positions = [
+            Vec3::ZERO,
+            Vec3::new(5., 8., 0.),
+            Vec3::new(10., 0., 0.),
+            Vec3::new(5., corner, 0.),
+            Vec3::new(5., 4., 6.),
+        ];
+        for order in triangle_orders(&triangles) {
+            let name = format!("corner at {corner}: {order:?}");
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, &order, 0.05)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
+            assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
+            assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
+            assert_volume(&mut k, &mut { result.body }, 10. * (8. - corner), 1e-7);
+        }
+    }
+}
+
+/// The pyramid of [`a_fold_in_a_flat_face_cancels_to_the_area_that_is_left`] about 1e9 mm from the
+/// origin, where a product of two coordinates has a last digit of 64 or 128 mm2. At these places
+/// such products, summed round the 30 mm2 that is left, lose its sign, though not that of the
+/// triangles apart. It still converts to the same 5 faces.
+#[test]
+fn a_fold_far_from_the_origin_cancels_too() {
+    let triangles = [
+        [0, 2, 3],
+        [0, 1, 2],
+        [1, 0, 4],
+        [2, 1, 4],
+        [3, 2, 4],
+        [0, 3, 4],
+    ];
+    for offset in [
+        Vec3::new(533_456_978., -597_846_874., 0.),
+        Vec3::new(925_953_215., 374_281_865., 0.),
+        Vec3::new(-963_440_274., 640_909_627., 0.),
+    ] {
+        let positions = [
+            Vec3::ZERO,
+            Vec3::new(5., 8., 0.),
+            Vec3::new(10., 0., 0.),
+            Vec3::new(5., 2., 0.),
+            Vec3::new(5., 4., 6.),
+        ]
+        .map(|p| p + offset);
+        for order in triangle_orders(&triangles) {
+            let name = format!("at {offset:?}: {order:?}");
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, &order, 0.05)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
+        }
+    }
+}
+
+/// A pyramid 6 mm high on a 10 mm square whose base is a fan about one point of its plane. The
+/// fan's signed areas add up to the square wherever the point lies. Beside one side of the
+/// square one triangle of the fan folds back, beside a corner two do, and what sticks out is
+/// covered once each way. With the point inside the square nothing folds, and that fan converted
+/// before too. The base is the square, in any position: 5 faces, 8 edges, 5 vertices, 200 mm3.
+#[test]
+fn a_flat_fan_about_a_point_outside_its_face_is_that_face() {
+    for (x, y) in [(3., 4.), (4., -3.), (13., 14.)] {
+        for (angle, offset) in [(0., Vec3::ZERO), (0.7, Vec3::new(20., -30., 40.))] {
+            let mut mesh = TriMesh {
+                positions: vec![
+                    Vec3::ZERO,
+                    Vec3::new(10., 0., 0.),
+                    Vec3::new(10., 10., 0.),
+                    Vec3::new(0., 10., 0.),
+                    Vec3::new(5., 5., 6.),
+                    Vec3::new(x, y, 0.),
+                ],
+                triangles: Vec::new(),
+            };
+            move_mesh(&mut mesh, angle, offset, false);
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                mesh.triangles.extend([[j, i, 5], [i, j, 4]]);
+            }
+            for order in triangle_orders(&mesh.triangles) {
+                let name = format!("({x}, {y}) turned {angle}: {order:?}");
+                let mut k = Kernel::default();
+                let result = reconstruct(&mut k, &mesh.positions, &order, 0.05)
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
+                assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
+                assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
+                // About the point inside the square nothing folds.
+                let folds = (x, y) != (3., 4.);
+                assert_eq!(result.face_numbers.is_some(), folds, "{name}");
+                assert_volume(&mut k, &mut { result.body }, 200., 1e-7);
+            }
+        }
+    }
+}
+
+/// The pyramid with a pit in its base, 2 mm square and 1 mm deep, one side of the ring between
+/// them a fan about a point over the pit. The fan's triangle on the pit's side folds back over
+/// the pit, and the ring is one face with one hole: 9 faces, 16 edges, 10 vertices, 10 loops,
+/// 200 - 2 * 2 * 1 / 3 mm3.
+#[test]
+fn a_fold_over_a_hole_keeps_the_hole() {
+    let mut positions = Vec::new();
+    for (lo, hi) in [(0., 10.), (4., 6.)] {
+        positions.extend([
+            Vec3::new(lo, lo, 0.),
+            Vec3::new(hi, lo, 0.),
+            Vec3::new(hi, hi, 0.),
+            Vec3::new(lo, hi, 0.),
+        ]);
+    }
+    positions.extend([
+        Vec3::new(5., 5., 6.),
+        Vec3::new(5., 5., 1.),
+        Vec3::new(5., 4.5, 0.),
+    ]);
+    let (apex, pit, fan) = (8, 9, 10);
+    // The ring's first side as a fan, counterclockwise seen from below.
+    let mut triangles = vec![[1, 0, fan], [0, 4, fan], [4, 5, fan], [5, 1, fan]];
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        triangles.extend([[i, j, apex], [j + 4, i + 4, pit]]);
+        if i > 0 {
+            triangles.extend([[j, i, i + 4], [j, i + 4, j + 4]]);
+        }
+    }
+    for order in triangle_orders(&triangles) {
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &order, 0.05)
+            .unwrap_or_else(|e| panic!("{order:?}: {e}"));
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{order:?}");
+        assert_eq!(topology_counts(&result.body), [9, 16, 10, 10], "{order:?}");
+        assert_eq!(
+            regions_and_shells(&mut k, &result.body),
+            (2, 2),
+            "{order:?}"
+        );
+        assert_volume(&mut k, &mut { result.body }, 200. - 4. / 3., 1e-7);
+    }
 }
 
 /// A cube with one edge chamfered 5e-6 mm across: the chamfer is a face of its own, thinner than
@@ -1176,7 +1338,7 @@ fn a_face_thinner_than_the_kernel_tolerance_keeps_a_valid_plane() {
     let mesh = polyhedron(&faces, p(5., 5., 5.));
     let mut k = Kernel::default();
     let welded = weld(&mesh.positions, &mesh.triangles, 0.05).unwrap();
-    let mut body = faceted::build(&mut k, &welded).unwrap();
+    let mut body = faceted::build(&mut k, &welded).unwrap().body;
     assert_eq!(body.face_list().len(), 7);
     // The cube less a prism 10 mm long on a right triangle with legs w.
     assert_volume(&mut k, &mut body, 1000. - 5. * w * w, 1e-9);
@@ -2751,7 +2913,9 @@ fn the_faceted_path_builds_flat_needles_and_refuses_lifted_ones() {
                 let detail = detail.unwrap_or_default();
                 assert!(detail.starts_with(text), "{name}: {detail}");
             }
-            Ok(mut body) if refused.is_none() => assert_volume(&mut k, &mut body, 1000., 1e-6),
+            Ok(mut made) if refused.is_none() => {
+                assert_volume(&mut k, &mut made.body, 1000., 1e-6);
+            }
             other => panic!("{name}: {other:?}"),
         }
         let result = reconstruct(&mut k, &positions, &triangles, 0.05)
@@ -2770,7 +2934,9 @@ fn the_faceted_flat_diamond_takes_a_boolean() {
         let (positions, triangles) = cube_with_needle_diamond(h);
         let welded = weld(&positions, &triangles, 0.05).unwrap();
         let mut k = Kernel::default();
-        let body = faceted::build(&mut k, &welded).unwrap_or_else(|e| panic!("h {h}: {e:?}"));
+        let body = faceted::build(&mut k, &welded)
+            .unwrap_or_else(|e| panic!("h {h}: {e:?}"))
+            .body;
         let (corners, sides) = cube_with(&[], &[], &[[4, 5, 6], [4, 6, 7]]);
         let box_ = corners
             .iter()
@@ -2784,11 +2950,12 @@ fn the_faceted_flat_diamond_takes_a_boolean() {
     }
 }
 
-/// The diamond with d moved to b's side of a-c folds the top by half a nanometre. `reconstruct`
-/// still makes the analytic cube; the faceted path refuses the fold, whichever way the needle on d
-/// runs. Before #26884 both needles were dropped and the top was open.
+/// The diamond with d moved to b's side of a-c folds the top by half a nanometre. The needle on d
+/// cancels against the triangles it lies on, whichever way it runs, and the top is the cube's
+/// square: 6 faces, 12 edges, 8 vertices and 1000 mm3, through the faceted path as through the
+/// analytic one. Before #26884 both needles were dropped and the top was open.
 #[test]
-fn a_needle_folded_onto_its_neighbours_side_is_refused_as_facets() {
+fn a_needle_folded_onto_its_neighbours_side_cancels() {
     let h = 1e-6;
     let (mut positions, triangles) = cube_with_needle_diamond(h);
     positions[11] = Vec3::new(6., 5. + h / 2., 10.);
@@ -2800,14 +2967,11 @@ fn a_needle_folded_onto_its_neighbours_side_is_refused_as_facets() {
     for (name, triangles) in [("[a, d, c]", triangles), ("[a, c, d]", turned)] {
         let mut k = Kernel::default();
         let welded = weld(&positions, &triangles, 0.05).unwrap();
-        match faceted::build(&mut k, &welded) {
-            Err(ReconstructionError::FacetedValidity { check, detail }) => {
-                assert_eq!(check, "faceted solid failed topology validation", "{name}");
-                let detail = detail.unwrap_or_default();
-                assert!(detail.starts_with("Loop Orientation"), "{name}: {detail}");
-            }
-            other => panic!("{name}: {other:?}"),
-        }
+        let mut body = faceted::build(&mut k, &welded)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .body;
+        assert_eq!(topology_counts(&body), [6, 12, 8, 6], "{name}");
+        assert_volume(&mut k, &mut body, 1000., 1e-6);
         let result = reconstruct(&mut k, &positions, &triangles, 0.05)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(result.kind, ReconstructionKind::Analytic, "{name}");
@@ -3173,7 +3337,8 @@ fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
         let welded = weld(&positions, &triangles, 0.05).unwrap();
         let mut k = Kernel::default();
         let mut body = faceted::build(&mut k, &welded)
-            .unwrap_or_else(|e| panic!("{name}: faceted::build failed: {e:?}"));
+            .unwrap_or_else(|e| panic!("{name}: faceted::build failed: {e:?}"))
+            .body;
         assert_volume(&mut k, &mut body, want_vol, 1e-6);
         let result = reconstruct(&mut k, &positions, &triangles, 0.05)
             .unwrap_or_else(|e| panic!("{name}: reconstruct failed: {e:?}"));
@@ -3249,39 +3414,43 @@ fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
     }
 }
 
-/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box (180 mm³) from half its height, and one more
-/// box that meets one of them along an edge alone. The three stay the shells the mesh has, 18 faces,
-/// the material they share counted for each, and are said to overlap: designs saved by 0.72.0 name
-/// their faces so.
-/// - 6 x 6 x 4.5 (162 mm³) from z = 0.5, its corner on the first box's: 800 + 180 + 162 = 1142 mm³.
-/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only:
-///   800 + 180 + 54 = 1034 mm³.
+/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box from half its height, which leaves
+/// 36 · 4 = 144 mm³ above it, and one more box that meets one of them along an edge alone:
+/// - 6 x 6 x 4.5 from z = 0.5, its corner on the first box's: 36 · 3 = 108 mm³ above the plate.
+///   The plate joins the two, so they are one solid with four faces on the edge x = y = 0 from
+///   z = 2 to 5.
+/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only: a solid of
+///   its own.
+///
+/// 0.72.0 left parts that meet so as the mesh's facets, whose numbers its designs name.
 #[test]
-fn parts_that_meet_along_an_edge_alone_stay_shells() {
+fn united_parts_may_touch_along_an_edge() {
     let mut boxed = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
     add_shell(&mut boxed, &prism(&[&rectangle(-6., -6., 6., 6.)], 5.), 1.);
-    for (what, part, lift, volume) in [
+    for (what, part, lift, regions, volume) in [
         (
             "two boxes corner to corner",
             prism(&[&rectangle(0., 0., 6., 6.)], 4.5),
             0.5,
-            800. + 180. + 162.,
+            2,
+            800. + 144. + 108.,
         ),
         (
             "a box on the plate's edge",
             prism(&[&rectangle(10., -3., 3., 6.)], 3.),
             -3.,
-            800. + 180. + 54.,
+            3,
+            800. + 144. + 54.,
         ),
     ] {
         let mut mesh = boxed.clone();
         add_shell(&mut mesh, &part, lift);
         let mut k = Kernel::default();
         let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
-        assert!(result.overlapping, "{what}");
-        assert_eq!(result.kind, ReconstructionKind::Faceted, "{what}");
+        assert!(!result.overlapping, "{what}");
+        assert!(matches!(result.united, Some(PlacesIn::Facets)), "{what}");
         let mut body = result.body;
-        assert_eq!(body.face_list().len(), 18, "{what}");
+        assert_eq!(regions_and_shells(&mut k, &body).0, regions, "{what}");
         let got = native::volume(&mut k, &mut body).unwrap().unwrap();
         assert!((got - volume).abs() < 1e-6, "{what}: {got} of {volume}");
     }

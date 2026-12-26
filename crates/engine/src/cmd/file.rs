@@ -2931,22 +2931,29 @@ impl OpenedEvaluation {
         let (model, current) = match cache.read_design_with_model(&key) {
             Some((model, _, _)) if super::kept_body::holds_both(doc, &model) => (None, false),
             Some((model, true, checked)) => {
-                // The file still has the old picks. Resolve them on the kept states and take
-                // the new names only if this build already evaluated exactly that design.
-                if checked.validation() == validation
-                    && checked.heals() == solidcraft_kernel::heals_tolerance_defects()
-                    && let Some(renamed) = solidcraft_doc::old_cap_names::renamed(doc, &checked)
-                {
-                    if checked.is_current(&renamed) {
-                        *doc = renamed;
-                    } else {
+                // The file still has the old picks, and converted meshes with parts to settle.
+                // Resolve them on the kept states and take the new names, and what the parts
+                // came to, only if this build already evaluated exactly that design.
+                if checked.validation() == validation && checked.heals() == solidcraft_kernel::heals_tolerance_defects() {
+                    let renamed = |doc: &Document| solidcraft_doc::old_cap_names::renamed(doc, &checked);
+                    let parts = solidcraft_doc::mesh_parts::settled_as(doc, &checked);
+                    let settled: Vec<Document> = match parts.is_empty() {
+                        true => renamed(doc).into_iter().collect(),
+                        false => parts.into_iter().map(|doc| renamed(&doc).unwrap_or(doc)).collect(),
+                    };
+                    for settled in settled {
+                        if checked.is_current(&settled) {
+                            *doc = settled;
+                            break;
+                        }
                         // The first open also pinned names absent from the file, e.g. the
                         // second body of a cut. Check against the original fingerprints,
                         // since pinning updates the working model's fingerprints.
-                        let mut pinned = Session::with_model(std::sync::Arc::new(renamed), Default::default(), checked.clone());
+                        let mut pinned = Session::with_model(std::sync::Arc::new(settled), Default::default(), checked.clone());
                         pinned.pin_body_names();
                         if checked.is_current(&pinned.doc) {
                             doc.clone_from(&pinned.doc);
+                            break;
                         }
                     }
                 }
@@ -2958,22 +2965,24 @@ impl OpenedEvaluation {
         Some(OpenedEvaluation { cache, key, model, current })
     }
 
-    /// Settle the cap names of `opened` and give the model to keep with them (#40124). A join's
+    /// Settle the parts of converted meshes ([`super::mesh_parts`]) and the cap names of `opened`
+    /// and give the model to keep with them (#40124). A join's
     /// pieces still need the file's own saved names and warnings on every open (#37253):
     /// [`super::piece_names::settle_pieces`], after [`Session::located_with`].
     pub(super) fn settle(opened: &mut Session, kept: Option<Self>) -> Option<KeepOpened> {
+        let parts_settled = super::mesh_parts::settle(opened);
         let caps_settled = super::cap_names::settle(opened);
-        kept.and_then(|k| k.prepare(opened, caps_settled))
+        kept.and_then(|k| k.prepare(opened, parts_settled || caps_settled))
     }
 
     /// Keep a model evaluated here, unless cancelled partway through its timeline. `opened` is not
     /// [`Session::located_with`] yet: that stores body names an older design lacks in the design,
     /// and a model kept for the design with them is not taken for the one its file has, so every
     /// open rebuilt it (#38967). The next open stores them again.
-    fn prepare(self, opened: &Session, caps_settled: bool) -> Option<KeepOpened> {
+    fn prepare(self, opened: &Session, settled: bool) -> Option<KeepOpened> {
         // A model this build kept before settlement still has the old fingerprints.
         // The stepped open takes the model out of the entry, leaving `current` set.
-        let keep = if self.current { caps_settled } else { self.model.is_none() };
+        let keep = if self.current { settled } else { self.model.is_none() };
         if !keep || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
             return None;
         }

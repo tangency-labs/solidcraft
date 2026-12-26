@@ -12,6 +12,7 @@ use solidcraft_kernel_api::record::Vec3;
 
 pub use solidcraft_kernel_api::mesh_fit::{
     ConvertedMesh, FACE_ORDER_VERSION, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
+    UnitedPlaces,
 };
 
 #[cfg(not(feature = "solidcore"))]

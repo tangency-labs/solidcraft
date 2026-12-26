@@ -1,0 +1,1 @@
+exchange: Convert Mesh joins the two sides of a fold in a flat face into the one face they leave, where it kept two faces on top of each other; every face keeps the name it had, the joined face those of the sides that faced its way (#33613)

@@ -8,18 +8,33 @@
 //! rounding, so parts that only touch stay as they are. Each part is then fitted on its own and
 //! the kernel's Boolean joins them.
 //!
+//! The faces keep the numbers they have in the mesh's own facets, by which applications name
+//! them: each part's faces carry theirs through the Booleans as an attribute ([`Numbers`]).
+//!
 //! Deviations: no upstream counterpart. No recursion: a part is one solid, which [`fit`] does
 //! not split again.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use solidcore_faceted::mesh_reduce::volume::winding_number;
+use solidcore_kernel::blend::fillet_overflow::{outward_plane, plane_of};
+use solidcore_kernel::error::{EntityRef, native_failure};
+use solidcore_kernel::geom::attribute::{
+    ApplicationValue, Attribute, AttributeHandlers, AttributeValue, AttributeView, Behavior,
+    ObjectKey, Placement, ids,
+};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{Vec3, det};
-use solidcore_kernel::{Brep, Result, SolidError};
+use solidcore_kernel::query::face::p1::point_inside_face;
+use solidcore_kernel::topology::brep::is_manifold_solid;
+use solidcore_kernel::topology::face::p2::{interior_line_samples, surface};
+use solidcore_kernel::{Brep, FaceId, Result, SolidError};
 
+use super::faceted::{Folds, TriangleFaces};
 use super::geometry::normalize;
 use super::{
-    MAX_WALL_WORK, Overlaps, ReconstructionError, ReconstructionKind, TriMesh, fit, invalid,
-    native, parts,
+    MAX_WALL_WORK, MeshReconstruction, Overlaps, PlacesIn, ReconstructionError, ReconstructionKind,
+    TriMesh, analytic, faceted, invalid, native, parts,
 };
 
 /// The most parts joined one Boolean at a time.
@@ -30,7 +45,7 @@ pub(super) enum Shells {
     /// No two parts share material.
     Apart,
     /// Parts shared material, and this solid is their union.
-    United(Box<Brep>, ReconstructionKind),
+    United(Box<MeshReconstruction>),
     /// Parts share material, or are too many triangles to tell, and were not united.
     Overlapping,
 }
@@ -60,55 +75,461 @@ pub(super) fn resolve(
     if overlaps == Overlaps::Keep || solids.len() > MAX_UNITED {
         return Ok(Shells::Overlapping);
     }
+    let parts = Parts {
+        solids: order.iter().filter_map(|&i| solids.get(i)).collect(),
+        numbers: facet_numbers(k, mesh)?,
+        size,
+        tolerance,
+    };
+    let Some(mut made) = unite(k, &parts, Folds::Joined)? else {
+        return Ok(Shells::Overlapping);
+    };
+    let united = places_in(k, &parts, &mut made)?;
+    let numbered = parts.numbers.is_some();
+    Ok(Shells::United(Box::new(MeshReconstruction {
+        body: made.body,
+        kind: made.kind,
+        numbered: if numbered {
+            ReconstructionKind::Faceted
+        } else {
+            made.kind
+        },
+        face_numbers: numbered.then_some(made.numbers),
+        overlapping: false,
+        united: Some(united),
+    })))
+}
+
+/// The parts to unite, in the order they are joined in.
+struct Parts<'a> {
+    solids: Vec<&'a TriMesh>,
+    numbers: Option<BTreeMap<Key, u32>>,
+    /// The mesh's.
+    size: f64,
+    tolerance: f64,
+}
+
+impl Parts<'_> {
+    /// The first number past every facet's.
+    fn past(&self) -> u32 {
+        let last = self.numbers.iter().flat_map(BTreeMap::values).max();
+        last.map_or(0, |last| last + 1)
+    }
+}
+
+struct United {
+    body: Brep,
+    kind: ReconstructionKind,
+    /// The faces with the numbers of the facets they were made of ([`take_numbers`]).
+    numbers: Vec<(FaceId, u32)>,
+    /// Whether a fold in a part was joined into one face.
+    folded: bool,
+}
+
+/// Fit each part and join them. `None` where a part or the union is refused.
+fn unite(
+    k: &mut Kernel,
+    parts: &Parts<'_>,
+    folds: Folds,
+) -> std::result::Result<Option<United>, ReconstructionError> {
+    let tolerance = parts.tolerance;
     let mut kind = ReconstructionKind::Analytic;
+    let mut folded = false;
     let mut result: Option<Brep> = None;
     let (mut largest, mut sum) = (0f64, 0.);
-    for solid in order.iter().filter_map(|&i| solids.get(i)) {
+    for &solid in &parts.solids {
         k.check_cancelled("reconstruct mesh")?;
-        let part = match fit(k, solid, tolerance) {
-            Ok(part) => part,
-            Err(ReconstructionError::FacetedValidity { .. }) => return Ok(Shells::Overlapping),
+        let (mut part, faces) = match fit(k, solid, tolerance, folds) {
+            Ok(Fitted::Analytic(part)) => (part, None),
+            Ok(Fitted::Facets {
+                body,
+                faces,
+                folded: joined,
+            }) => {
+                kind = ReconstructionKind::Faceted;
+                folded |= joined;
+                (body, Some(faces))
+            }
+            Err(ReconstructionError::FacetedValidity { .. }) => return Ok(None),
             Err(ReconstructionError::Kernel(error)) => return refused(error),
         };
-        if part.kind == ReconstructionKind::Faceted {
-            kind = ReconstructionKind::Faceted;
+        if let Some(numbers) = &parts.numbers {
+            let numbered = number(k, &mut part, solid, faces, numbers, tolerance);
+            native_failure(numbered)?;
         }
         let volume = solid.volume();
         largest = largest.max(volume);
         sum += volume;
         result = Some(match result {
-            None => part.body,
-            Some(previous) => match native::union(k, previous, part.body) {
+            None => part,
+            Some(previous) => match native::union(k, previous, part) {
                 Ok(body) => body,
                 Err(error) => return refused(error),
             },
         });
     }
     let Some(mut body) = result else {
-        return Ok(Shells::Apart);
+        return Ok(None);
     };
-    // Where two of the parts meet along an edge alone, the union has four faces on that edge and is
-    // not taken: designs saved by 0.72.0 name the faces of such a mesh by its facets, and nothing in
-    // them says so (#38968).
-    if !native::is_valid(k, &mut body)? {
-        return Ok(Shells::Overlapping);
+    // Two of the parts can meet along an edge alone, and the right union then has four faces on
+    // that edge.
+    if !native::is_valid_union(k, &mut body)? {
+        return Ok(None);
     }
     let Some(volume) = native::volume(k, &mut body)? else {
-        return Ok(Shells::Overlapping);
+        return Ok(None);
     };
     // A union holds at least its largest part and at most all of them.
-    let bound = det::powi(size, 2) * tolerance * 4.;
+    let bound = det::powi(parts.size, 2) * tolerance * 4.;
     if volume < largest - bound || volume > sum + bound {
-        return Ok(Shells::Overlapping);
+        return Ok(None);
     }
-    Ok(Shells::United(Box::new(body), kind))
+    let numbers = take_numbers(&mut body, parts.past())?;
+    Ok(Some(United {
+        body,
+        kind,
+        numbers,
+        folded,
+    }))
+}
+
+/// The solid 0.72.0 made of the parts `made` is the union of ([`PlacesIn`]).
+fn places_in(
+    k: &mut Kernel,
+    parts: &Parts<'_>,
+    made: &mut United,
+) -> std::result::Result<PlacesIn, ReconstructionError> {
+    let unfolded = if made.folded {
+        match unite(k, parts, Folds::Apart)? {
+            Some(unfolded) => Some(unfolded),
+            None => return Ok(PlacesIn::Facets),
+        }
+    } else {
+        None
+    };
+    if !is_manifold_solid(unfolded.as_ref().map_or(&made.body, |u| &u.body))? {
+        return Ok(PlacesIn::Facets);
+    }
+    let Some(mut unfolded) = unfolded else {
+        return Ok(PlacesIn::Body);
+    };
+    // A face the kernel cannot place keeps no name of 0.72.0's; the solid stands.
+    let faces = native_failure(same_faces(k, &mut unfolded, made, parts.past()))?;
+    let faces = faces.unwrap_or_default();
+    Ok(PlacesIn::Unfolded {
+        body: Box::new(unfolded.body),
+        faces,
+    })
+}
+
+/// Each face of `unfolded` with the face of `made` it is or is part of: the one made of the same
+/// facet, and among the pieces of one facet the one that a point inside it lies in. The side of a
+/// fold that is gone has none.
+fn same_faces(
+    k: &Kernel,
+    unfolded: &mut United,
+    made: &mut United,
+    past: u32,
+) -> Result<Vec<(FaceId, FaceId)>> {
+    // The numbers past the facets' say nothing: they are given in the order of the faces.
+    let facet = |number: u32| number.min(past);
+    let mut of_facet = BTreeMap::<u32, BTreeSet<FaceId>>::new();
+    for &(face, number) in &made.numbers {
+        of_facet.entry(facet(number)).or_default().insert(face);
+    }
+    let mut candidates = BTreeMap::<FaceId, BTreeSet<FaceId>>::new();
+    for &(face, number) in &unfolded.numbers {
+        let same = of_facet.get(&facet(number)).into_iter().flatten();
+        candidates.entry(face).or_default().extend(same);
+    }
+    let mut out = Vec::new();
+    for (face, candidates) in candidates {
+        k.check_cancelled("reconstruct mesh")?;
+        let mut found = candidates.first().copied();
+        if candidates.len() > 1 {
+            found = None;
+            'points: for point in interior_line_samples(k, &mut unfolded.body, face, 0.5)? {
+                for &candidate in &candidates {
+                    let zone = k.tolerances.zone_tol_3d;
+                    if point_inside_face(k, &mut made.body, candidate, point, zone)? {
+                        found = Some(candidate);
+                        break 'points;
+                    }
+                }
+            }
+        }
+        out.extend(found.map(|found| (face, found)));
+    }
+    Ok(out)
+}
+
+/// One part of the mesh as a solid.
+enum Fitted {
+    Analytic(Brep),
+    /// Its own facets.
+    Facets {
+        body: Brep,
+        /// The face each of its triangles is part of.
+        faces: TriangleFaces,
+        /// Whether a fold was joined into one face.
+        folded: bool,
+    },
+}
+
+/// One part, fitted as a mesh of its own: analytic, or its own facets.
+fn fit(
+    k: &mut Kernel,
+    mesh: &TriMesh,
+    tolerance: f64,
+    folds: Folds,
+) -> std::result::Result<Fitted, ReconstructionError> {
+    if let Some(body) = analytic(k, mesh, tolerance)? {
+        return Ok(Fitted::Analytic(body));
+    }
+    let (made, faces) = faceted::build_traced(k, mesh, folds)?;
+    Ok(Fitted::Facets {
+        folded: made.face_numbers.is_some(),
+        body: made.body,
+        faces,
+    })
+}
+
+/// The numbers of the mesh's facets that a face is, or is a piece of. A face the Booleans cut
+/// hands them to its pieces; one made of two, or found lying on another, joins both's.
+#[derive(Clone, Debug, PartialEq)]
+struct Numbers(BTreeSet<u32>);
+
+impl AttributeHandlers for Numbers {
+    fn merge(
+        &self,
+        view: &AttributeView<'_>,
+        a: ObjectKey,
+        b: ObjectKey,
+        merged: ObjectKey,
+    ) -> Result<Vec<Placement>> {
+        Ok(join(view, &[a, b], merged))
+    }
+
+    fn coincident(
+        &self,
+        view: &AttributeView<'_>,
+        from: ObjectKey,
+        to: ObjectKey,
+    ) -> Result<Vec<Placement>> {
+        Ok(join(view, &[from], to))
+    }
+}
+
+/// Give `onto` the numbers of `from` besides its own.
+fn join(view: &AttributeView<'_>, from: &[ObjectKey], onto: ObjectKey) -> Vec<Placement> {
+    let read = |x: ObjectKey| {
+        let (handle, attribute) = view.find_attribute(x, ids::MESH_FACET_NUMBERS)?;
+        Some((handle, &attribute.application_value::<Numbers>()?.0))
+    };
+    let own = read(onto);
+    let mut all: BTreeSet<u32> = own
+        .iter()
+        .flat_map(|(_, own)| own.iter().copied())
+        .collect();
+    for (_, numbers) in from.iter().filter_map(|&x| read(x)) {
+        all.extend(numbers);
+    }
+    vec![match own {
+        Some((handle, _)) => Placement::Edit {
+            handle,
+            value: AttributeValue::Application(ApplicationValue::new(Numbers(all))),
+        },
+        None => Placement::Add {
+            on: onto,
+            attribute: numbered(all),
+        },
+    }]
+}
+
+fn numbered(numbers: BTreeSet<u32>) -> Attribute {
+    Attribute::application(ids::MESH_FACET_NUMBERS, Behavior::Copy, Numbers(numbers))
+}
+
+/// A triangle by its corners: the parts keep the mesh's own, in its order.
+type Key = [[u64; 3]; 3];
+
+fn key(corners: [Vec3; 3]) -> Key {
+    corners.map(|p| [p.x, p.y, p.z].map(f64::to_bits))
+}
+
+/// The number of the facet each triangle of the mesh is part of; `None` where its facets make no
+/// solid, whose faces nothing can have named.
+fn facet_numbers(
+    k: &Kernel,
+    mesh: &TriMesh,
+) -> std::result::Result<Option<BTreeMap<Key, u32>>, ReconstructionError> {
+    match faceted::numbers(k, mesh) {
+        Ok(numbers) => Ok(Some(corners(mesh).map(key).zip(numbers).collect())),
+        Err(ReconstructionError::FacetedValidity { .. }) => Ok(None),
+        Err(ReconstructionError::Kernel(error)) => Ok(native_failure(Err(error))?),
+    }
+}
+
+/// Attach to the faces of a fitted `part` the numbers of the facets they were made of: `faces`
+/// says which for a part of facets, [`flat_face`] for an analytic one.
+fn number(
+    k: &Kernel,
+    part: &mut Brep,
+    solid: &TriMesh,
+    faces: Option<TriangleFaces>,
+    numbers: &BTreeMap<Key, u32>,
+    tolerance: f64,
+) -> Result<()> {
+    let mut on = BTreeMap::<FaceId, BTreeSet<u32>>::new();
+    if let Some(faces) = faces {
+        for (corners, face) in corners(solid).zip(faces) {
+            if let (Some(face), Some(&number)) = (face, numbers.get(&key(corners))) {
+                on.entry(face).or_default().insert(number);
+            }
+        }
+    } else {
+        // Each facet by its largest triangle, whose middle is the farthest from the edges.
+        let mut largest = BTreeMap::<u32, (f64, [Vec3; 3])>::new();
+        for corners in corners(solid) {
+            let [a, b, c] = corners;
+            let area = (b - a).cross(c - a).length();
+            if let Some(&number) = numbers.get(&key(corners)) {
+                let slot = largest.entry(number).or_insert((area, corners));
+                if area > slot.0 {
+                    *slot = (area, corners);
+                }
+            }
+        }
+        let mut planes = Vec::new();
+        for f in part.face_list().to_vec() {
+            if let Some(surface) = surface(part, f)?
+                && plane_of(k, surface)?.is_some()
+            {
+                planes.push((f, outward_plane(k, part, f)?));
+            }
+        }
+        let mut unplaced = BTreeSet::new();
+        for (number, (_, corners)) in largest {
+            match flat_face(k, part, &planes, corners, tolerance)? {
+                Some(face) => {
+                    on.entry(face).or_default().insert(number);
+                }
+                None => {
+                    unplaced.insert(number);
+                }
+            }
+        }
+        for (number, face) in folded_faces(k, part, &planes, solid, numbers, &unplaced, tolerance)?
+        {
+            on.entry(face).or_default().insert(number);
+        }
+    }
+    for (face, numbers) in on {
+        part.add_attribute(EntityRef::Face(face), numbered(numbers))?;
+    }
+    Ok(())
+}
+
+/// The flat face that a triangle of the source was fitted by: its corners lie on the face's plane
+/// within the fit's tolerance, it faces the same way, and its middle lies inside the face. A
+/// triangle of a fitted cylinder has none.
+fn flat_face(
+    k: &Kernel,
+    part: &mut Brep,
+    planes: &[(FaceId, (Vec3, Vec3))],
+    corners: [Vec3; 3],
+    tolerance: f64,
+) -> Result<Option<FaceId>> {
+    let [a, b, c] = corners;
+    let normal = (b - a).cross(c - a);
+    let middle = (a + b + c) / 3.;
+    for &(face, (origin, outward)) in planes {
+        let height = |p: Vec3| outward.dot(p - origin);
+        if outward.dot(normal) > 0. && corners.iter().all(|&p| height(p).abs() <= tolerance) {
+            let foot = middle - outward * height(middle);
+            if point_inside_face(k, part, face, foot, k.tolerances.zone_tol_3d)? {
+                return Ok(Some(face));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The flat faces of those of `unplaced` that have one. The triangles of a facet can reach past the
+/// outline they leave, where others fold back over them, and the middle of each can lie out there. A
+/// point inside the face still lies in one of them, on its plane and facing its way.
+fn folded_faces(
+    k: &Kernel,
+    part: &mut Brep,
+    planes: &[(FaceId, (Vec3, Vec3))],
+    solid: &TriMesh,
+    numbers: &BTreeMap<Key, u32>,
+    unplaced: &BTreeSet<u32>,
+    tolerance: f64,
+) -> Result<Vec<(u32, FaceId)>> {
+    let mut out = Vec::new();
+    if unplaced.is_empty() {
+        return Ok(out);
+    }
+    let triangles: Vec<(u32, [Vec3; 3])> = corners(solid)
+        .filter_map(|corners| Some((*numbers.get(&key(corners))?, corners)))
+        .filter(|(number, _)| unplaced.contains(number))
+        .collect();
+    for &(face, (origin, outward)) in planes {
+        k.check_cancelled("reconstruct mesh")?;
+        let flat = |&&(_, [a, b, c]): &&(u32, [Vec3; 3])| {
+            let height = |p: Vec3| outward.dot(p - origin).abs();
+            outward.dot((b - a).cross(c - a)) > 0.
+                && [a, b, c].into_iter().all(|p| height(p) <= tolerance)
+        };
+        let over: Vec<_> = triangles.iter().filter(flat).collect();
+        if over.is_empty() {
+            continue;
+        }
+        let points = interior_line_samples(k, part, face, 0.5)?;
+        for &&(number, [a, b, c]) in &over {
+            let within = |p: &Vec3| {
+                [(a, b), (b, c), (c, a)]
+                    .into_iter()
+                    .all(|(from, to)| (to - from).cross(*p - from).dot(outward) >= 0.)
+            };
+            if points.iter().any(within) {
+                out.push((number, face));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The faces of the united solid with the numbers they carry, which are taken off them. A face
+/// that is no facet's (a fitted cylinder) gets one of its own from `past` on, past every facet's.
+fn take_numbers(body: &mut Brep, past: u32) -> Result<Vec<(FaceId, u32)>> {
+    let mut out = Vec::new();
+    let mut own = past..;
+    for face in body.face_list().to_vec() {
+        let entity = EntityRef::Face(face);
+        let mut carried = Vec::new();
+        for (handle, attribute) in body.entity_attributes(entity) {
+            if let Some(numbers) = attribute.application_value::<Numbers>() {
+                carried.push(handle);
+                out.extend(numbers.0.iter().map(|&number| (face, number)));
+            }
+        }
+        if carried.is_empty() {
+            out.extend(own.next().map(|number| (face, number)));
+        }
+        for handle in carried {
+            body.remove_attribute(entity, handle)?;
+        }
+    }
+    Ok(out)
 }
 
 /// A kernel failure fitting or joining the parts leaves them as they are, which the caller says;
 /// a stop the caller asked for, and work given up, stay errors.
-fn refused(error: SolidError) -> std::result::Result<Shells, ReconstructionError> {
-    solidcore_kernel::error::native_failure::<()>(Err(error))?;
-    Ok(Shells::Overlapping)
+fn refused(error: SolidError) -> std::result::Result<Option<United>, ReconstructionError> {
+    native_failure::<()>(Err(error))?;
+    Ok(None)
 }
 
 /// The box of `points`, from the lowest to the highest corner.

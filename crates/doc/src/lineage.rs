@@ -13,11 +13,12 @@ use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Region2, Vec3};
-use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
+use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind, UnitedPlaces};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
 use crate::SolvedSketch;
+use crate::document::UnitedFaces;
 
 /// Something a body's faces came from, and how its faces are named.
 #[derive(Debug)]
@@ -886,6 +887,26 @@ pub(crate) fn part_role(origins: &[FaceOrigin], part: &str) -> Option<String> {
     }
 }
 
+/// The numbers of a converted mesh's faces (`MeshReconstruction` in kernel-api, which says what
+/// they count).
+pub(crate) struct MeshFaces {
+    pub numbered: ReconstructionKind,
+    pub numbers: Vec<Vec<u32>>,
+    pub united: Option<UnitedPlaces>,
+}
+
+impl MeshFaces {
+    /// Whether the build that saved the conversion left the parts that are united now as shells of their own: every build
+    /// before 0.72.0, and 0.72.0 where parts meet along an edge alone ([`UnitedPlaces::apart`]).
+    pub(crate) fn kept_apart_when_saved(&self, saved: Option<UnitedFaces>) -> bool {
+        self.united.as_ref().is_some_and(|united| match saved {
+            Some(UnitedFaces::Facets | UnitedFaces::Apart) => true,
+            Some(UnitedFaces::Places) => united.apart,
+            None => false,
+        })
+    }
+}
+
 /// The faces of a deterministic mesh reconstruction, bound to its exact inputs. An ordinal
 /// alone is unsafe: another tolerance or an upstream mesh edit may reorder recovered faces.
 /// Identity uses the original shared-vertex positions and triangle indices, independent of display
@@ -893,23 +914,46 @@ pub(crate) fn part_role(origins: &[FaceOrigin], part: &str) -> Option<String> {
 /// kind (0 analytic, 1 faceted), the producer's u32 face-order version, tolerance bits, u64 vertex
 /// count, xyz f64 bit patterns, u64 triangle count, then each triangle's u32 indices.
 /// The producer versions face ordering; bump this domain when the input encoding changes.
-pub(crate) fn reconstructed_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, kind: ReconstructionKind) -> Traced {
+/// A face answers to all of its numbers, the lowest being its name.
+///
+/// Where parts of the mesh are united, the numbers of its facets go under a v7 of the same
+/// encoding: 0.72.0 counted the places in the united solid under v6 there, and builds before it,
+/// which united none, the facets. A conversion from then keeps its names (`saved`), so the names
+/// later features built on them hold too.
+pub(crate) fn reconstructed_tool(
+    body: Body,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    faces: &MeshFaces,
+    saved: Option<UnitedFaces>,
+) -> Traced {
+    let (v6, v7): (&[u8], &[u8]) = (b"solidcraft-mesh-reconstruction-v6", b"solidcraft-mesh-reconstruction-v7");
+    let (domain, kind, numbers) = match (&faces.united, saved) {
+        (None, _) | (Some(_), Some(UnitedFaces::Facets | UnitedFaces::Apart)) => (v6, faces.numbered, &faces.numbers),
+        (Some(united), Some(UnitedFaces::Places)) => (v6, united.kind, &united.places),
+        (Some(_), None) => (v7, faces.numbered, &faces.numbers),
+    };
     let kind = match kind {
         ReconstructionKind::Analytic => 0,
         ReconstructionKind::Faceted => 1,
     };
-    mesh_faces_named(body, b"solidcraft-mesh-reconstruction-v6", FACE_ORDER_VERSION, kind, positions, triangles, tolerance)
+    let digest = mesh_digest(domain, FACE_ORDER_VERSION, kind, positions, triangles, tolerance);
+    let roles = numbers.iter().map(|numbers| numbers.iter().map(|number| format!("mesh:{digest}:face:{number}")).collect()).collect();
+    Traced::made(body, Some(roles))
 }
 
 /// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/feature-mesh-fit/src/untessellator), its faces named
 /// like [`reconstructed_tool`]'s, under a prefix of their own: the face order is untessellator's.
 pub(crate) fn reconstructed_primitives_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
-    mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance)
+    let digest = mesh_digest(b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance);
+    let roles = (0..body.face_count()).map(|face| vec![format!("mesh:{digest}:face:{face}")]).collect();
+    Traced::made(body, Some(roles))
 }
 
-/// Each face of a body rebuilt from a mesh named `mesh:<digest>:face:<k>`, the digest of the
-/// method (`prefix`, `order` and `kind`), the tolerance and the mesh.
-fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Traced {
+/// The digest in the names `mesh:<digest>:face:<k>` of the faces of a body rebuilt from a mesh: of
+/// the method (`prefix`, `order` and `kind`), the tolerance and the mesh.
+fn mesh_digest(prefix: &[u8], order: u32, kind: u8, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(prefix);
@@ -928,9 +972,7 @@ fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: 
             hash.update(index.to_le_bytes());
         }
     }
-    let digest = format!("{:x}", hash.finalize());
-    let roles = (0..body.face_count()).map(|face| vec![format!("mesh:{digest}:face:{face}")]).collect();
-    Traced::made(body, Some(roles))
+    format!("{:x}", hash.finalize())
 }
 
 /// Faces named by their place in a body built as a whole (an imported part's faces in the

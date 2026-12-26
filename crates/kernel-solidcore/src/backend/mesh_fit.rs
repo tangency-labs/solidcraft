@@ -6,7 +6,7 @@ use solidcore_ops::mesh_fit;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::MeshFit;
 use solidcraft_kernel_api::mesh_fit::{
-    ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
+    ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh, UnitedPlaces,
 };
 
 use super::Solidcore;
@@ -22,7 +22,6 @@ fn failed(error: Error) -> MeshFitError {
     }
 }
 
-/// kernel-api's choice for parts that run through each other as solidcore's.
 fn shared(overlaps: Overlaps) -> mesh_fit::Overlaps {
     match overlaps {
         Overlaps::Unite => mesh_fit::Overlaps::Unite,
@@ -32,11 +31,18 @@ fn shared(overlaps: Overlaps) -> mesh_fit::Overlaps {
 
 /// solidcore's fitted mesh as kernel-api's.
 fn fitted(solid: mesh_fit::MeshReconstruction) -> MeshReconstruction {
-    let kind = match solid.kind {
+    let kind = |kind| match kind {
         mesh_fit::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
         mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
     };
-    MeshReconstruction { body: solid.body, kind, overlapping: solid.overlapping }
+    MeshReconstruction {
+        kind: kind(solid.kind),
+        numbered: kind(solid.numbered),
+        body: solid.body,
+        face_numbers: solid.face_numbers,
+        overlapping: solid.overlapping,
+        united: solid.united.map(|united| UnitedPlaces { kind: kind(united.kind), apart: united.apart, places: united.places }),
+    }
 }
 
 impl MeshFit for Solidcore {

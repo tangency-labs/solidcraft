@@ -14545,7 +14545,8 @@ mod tests {
                     tolerance: "0.01 mm".into(),
                     method: Default::default(),
                     repair: false,
-                    parts_apart: false,
+                    united_faces: None,
+                    parts_unsettled: false,
                 },
                 None,
             )

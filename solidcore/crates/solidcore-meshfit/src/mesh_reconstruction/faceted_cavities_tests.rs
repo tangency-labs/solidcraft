@@ -447,7 +447,7 @@ fn a_bar_through_the_wall_of_a_hollow_block_is_not_a_cavity_that_crosses_its_sol
     assert!((volume - 7060.).abs() < 1e-6, "{volume}");
     let mut k = Kernel::default();
     let mut facets = build(&mut k, &mesh).unwrap();
-    let volume = native::volume(&mut k, &mut facets).unwrap().unwrap();
+    let volume = native::volume(&mut k, &mut facets.body).unwrap().unwrap();
     assert!((volume - 7080.).abs() < 1e-6, "{volume}");
 }
 
@@ -475,7 +475,7 @@ fn a_cavity_with_a_corner_in_a_bar_stays_in_its_block_in_every_facet_order() {
             let mut k = Kernel::default();
             let mut facets =
                 build(&mut k, mesh).unwrap_or_else(|_| panic!("{name}, start {start}"));
-            let volume = native::volume(&mut k, &mut facets).unwrap().unwrap();
+            let volume = native::volume(&mut k, &mut facets.body).unwrap().unwrap();
             assert!(
                 (volume - expected).abs() < 1e-6,
                 "{name}, start {start}: {volume}"

@@ -101,6 +101,7 @@ pub mod metadata;
 pub mod midsurface;
 pub mod model_ref;
 pub use metadata::Metadata;
+pub mod mesh_parts;
 pub mod motion;
 pub mod notes;
 pub use notes::Note;

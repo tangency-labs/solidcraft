@@ -5,7 +5,8 @@
 //! kernel's.
 
 use solidcore::mesh_reconstruction::{
-    convert, MeshReconstruction as KernelReconstruction, ReconstructionError, Strips, MAX_TRIANGLES,
+    convert, MeshReconstruction as KernelReconstruction, PlacesIn, ReconstructionError, Strips,
+    MAX_TRIANGLES,
 };
 pub use solidcore::mesh_reconstruction::{Overlaps, ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
@@ -25,9 +26,34 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
+    /// The numbers of each face of `body`, by which applications name it. A face's number is its
+    /// place in `body` in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were
+    /// joined into one face or parts of the mesh were united: there the faces have the numbers of
+    /// the mesh's facets without either. A face made of several facets has all their numbers,
+    /// pieces of one facet share its number, and the number of a facet that is gone is on no face.
+    /// A curved face fitted to a united part has a number past the facets'.
+    pub face_numbers: Vec<Vec<u32>>,
+    /// The representation whose faces the numbers count: `kind`, but the facets for united parts.
+    pub numbered: ReconstructionKind,
     /// Parts of the mesh may still run through each other in `body`, their shared volume
     /// counted twice.
     pub overlapping: bool,
+    /// For a mesh whose parts were united, what 0.72.0 numbered its faces by.
+    pub united: Option<UnitedPlaces>,
+}
+
+/// The numbers SolidCraft 0.72.0 gave the faces of a mesh whose parts are united: their places in
+/// the solid it made, with both sides of every fold, or the numbers of the mesh's facets where it
+/// did not unite the parts. Designs it saved name the faces by them.
+#[derive(Clone, Debug)]
+pub struct UnitedPlaces {
+    /// The representation of that solid.
+    pub kind: ReconstructionKind,
+    /// 0.72.0 left the parts as shells of their own, their shared volume counted for each.
+    pub apart: bool,
+    /// The numbers of each face of [`MeshReconstruction::body`], in ascending order; none for a
+    /// face that solid had not.
+    pub places: Vec<Vec<u32>>,
 }
 
 /// A source mesh as it is handed in: its corners (mm), and its triangles over them.
@@ -197,12 +223,68 @@ fn answered(
 
 /// The kernel's solid written as a record.
 fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
-    let (kind, overlapping) = (fitted.kind, fitted.overlapping);
-    let (body, _) = Body::new(fitted.body).to_record()?;
+    let (kind, numbered, overlapping) = (fitted.kind, fitted.numbered, fitted.overlapping);
+    let (kept, united) = (fitted.face_numbers, fitted.united);
+    let (body, order) = Body::new(fitted.body).to_record()?;
+    let places = order.record_faces();
+    let face_numbers = if let Some(kept) = kept {
+        let mut numbers = vec![Vec::new(); body.faces.len()];
+        for (face, number) in kept {
+            if let Some(list) = places
+                .get(&face)
+                .and_then(|&place| numbers.get_mut(place as usize))
+            {
+                list.push(number);
+            }
+        }
+        numbers
+    } else {
+        (0..).take(body.faces.len()).map(|n| vec![n]).collect()
+    };
+    let united = match united {
+        None => None,
+        Some(PlacesIn::Body) => Some(UnitedPlaces {
+            kind,
+            apart: false,
+            places: (0..).take(body.faces.len()).map(|n| vec![n]).collect(),
+        }),
+        Some(PlacesIn::Facets) => Some(UnitedPlaces {
+            kind: ReconstructionKind::Faceted,
+            apart: true,
+            places: face_numbers.clone(),
+        }),
+        Some(PlacesIn::Unfolded { body: was, faces }) => {
+            let was = match Body::new(*was).to_record() {
+                Ok((_, order)) => order.record_faces(),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // No design can name the faces of a solid that has no record.
+                Err(_) => std::collections::BTreeMap::new(),
+            };
+            let mut numbers = vec![Vec::new(); body.faces.len()];
+            for (unfolded, face) in faces {
+                let list = places.get(&face);
+                let list = list.and_then(|&place| numbers.get_mut(place as usize));
+                if let (Some(list), Some(&number)) = (list, was.get(&unfolded)) {
+                    list.push(number);
+                }
+            }
+            for list in &mut numbers {
+                list.sort_unstable();
+            }
+            Some(UnitedPlaces {
+                kind,
+                apart: false,
+                places: numbers,
+            })
+        }
+    };
     Ok(MeshReconstruction {
         body,
         kind,
+        face_numbers,
+        numbered,
         overlapping,
+        united,
     })
 }
 
@@ -309,6 +391,7 @@ mod tests {
         let analytic = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
         assert_eq!(analytic.kind, ReconstructionKind::Analytic);
         assert_eq!(analytic.body.faces.len(), 6);
+        assert_eq!(analytic.face_numbers, [0, 1, 2, 3, 4, 5].map(|n| vec![n]));
         analytic.body.validate_built().unwrap();
         let (body, _) = Body::from_record(&analytic.body, true).unwrap();
         assert!((body.mass_properties(1e-7).unwrap().volume - 24.).abs() < 1e-7);
@@ -334,6 +417,10 @@ mod tests {
         let faceted = reconstruct_mesh(&points, &triangles, 0.05).unwrap();
         assert_eq!(faceted.kind, ReconstructionKind::Faceted);
         assert_eq!(faceted.body.faces.len(), 8);
+        assert_eq!(
+            faceted.face_numbers,
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|n| vec![n])
+        );
         faceted.body.validate_built().unwrap();
         assert!(
             (crate::faceted::faceted_volume(&faceted.body)
@@ -345,6 +432,280 @@ mod tests {
         );
         let (body, _) = Body::from_record(&faceted.body, true).unwrap();
         assert!((body.mass_properties(1e-7).unwrap().volume - 4. / 3.).abs() < 1e-7);
+    }
+
+    /// A pyramid on a flat base with a fold, 6 mm high: its triangle `[0, 2, 3]` lies on `[0, 1, 2]`
+    /// and faces up, into the solid. No two triangles lie on one plane and share an edge but at the
+    /// fold, so without the join each is a face, numbered by its place in the mesh; a cavity's
+    /// faces come after the outer shell's also where the mesh lists them first. With the join a
+    /// number names the face its triangle is part of, and the number of the triangle facing up
+    /// names none. In the second base another triangle, `[3, 2, 5]`, folds back down below that
+    /// one: the base has the numbers of both that face down.
+    #[test]
+    fn a_joined_fold_leaves_every_face_the_number_it_had() {
+        let corners = [
+            [0., 0., 0.],
+            [5., 8., 0.],
+            [10., 0., 0.],
+            [5., 2., 0.],
+            [5., 4., 6.],
+            [6., 1., 0.],
+            // The cavity's.
+            [4.8, 4.4, 1.],
+            [5.2, 4.4, 1.],
+            [5., 4.8, 1.],
+            [5., 4.5, 1.4],
+        ];
+        let up = [0, 2, 3];
+        let once: &[[u32; 3]] = &[up, [0, 1, 2], [1, 0, 4], [2, 1, 4], [3, 2, 4], [0, 3, 4]];
+        let twice: &[[u32; 3]] = &[
+            up,
+            [0, 1, 2],
+            [3, 2, 5],
+            [1, 0, 4],
+            [2, 1, 4],
+            [5, 2, 4],
+            [3, 5, 4],
+            [0, 3, 4],
+        ];
+        let cavity: &[[u32; 3]] = &[[6, 7, 8], [7, 6, 9], [8, 7, 9], [6, 8, 9]];
+        for (outer, inner, faces) in [(once, &[][..], 5), (twice, &[], 6), (once, cavity, 9)] {
+            for first in 0..outer.len() {
+                let mut outer = outer.to_vec();
+                outer.rotate_left(first);
+                let mesh = [inner, &outer].concat();
+                let used: Vec<u32> = (0..10)
+                    .filter(|v| mesh.iter().flatten().any(|u| u == v))
+                    .collect();
+                let positions: Vec<_> = used
+                    .iter()
+                    .map(|&v| Vec3::from(corners[v as usize]))
+                    .collect();
+                let place =
+                    |v: u32| u32::try_from(used.iter().position(|&u| u == v).unwrap()).unwrap();
+                let triangles: Vec<_> = mesh.iter().map(|t| t.map(place)).collect();
+                let made = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
+                assert_eq!(made.kind, ReconstructionKind::Faceted);
+                assert_eq!(made.body.faces.len(), faces);
+                // The one face with all three corners of a triangle.
+                let face_of = |t: [u32; 3]| {
+                    let mut on = (0..made.body.faces.len() as u32).filter(|&f| {
+                        let bounds =
+                            |e: &&solidcore_record::brep::Edge| e.uses.iter().any(|u| u.face == f);
+                        let ends: Vec<_> = made
+                            .body
+                            .edges
+                            .iter()
+                            .filter(bounds)
+                            .flat_map(|e| e.vertices.map(|v| made.body.vertices[v as usize].point))
+                            .collect();
+                        t.iter().all(|&v| {
+                            let corner = corners[v as usize];
+                            let apart = |(a, b): (f64, f64)| (a - b).abs() > 1e-9;
+                            ends.iter()
+                                .any(|end| !end.iter().copied().zip(corner).any(apart))
+                        })
+                    });
+                    let face = on
+                        .next()
+                        .unwrap_or_else(|| panic!("no face at {t:?}: {mesh:?}"));
+                    assert_eq!(on.next(), None, "{t:?}: {mesh:?}");
+                    face
+                };
+                let mut numbers = vec![Vec::new(); faces];
+                for (number, t) in (0..).zip([&outer, inner].concat()) {
+                    if t != up {
+                        numbers[face_of(t) as usize].push(number);
+                    }
+                }
+                assert_eq!(made.face_numbers, numbers, "{mesh:?}");
+            }
+        }
+    }
+
+    /// A post through a part, listed before or after it: a square one through the pyramid of
+    /// `a_joined_fold_leaves_every_face_the_number_it_had`, whose triangle `[0, 2, 3]` faces up into
+    /// it, and a twelve-sided one through a plate. The facets are numbered shell by shell as the
+    /// mesh lists them, and no two lie on one plane but the fold's. In the united solid every face
+    /// has the number of the facet on its plane: one face for each, two for each of the post's
+    /// walls, which the part cuts in two, and none for the triangle facing up. The plate and its
+    /// post are both analytic, and their faces still have the facets' numbers.
+    ///
+    /// 0.72.0 counted the places of the faces instead: of the same solid, or of one of 16 faces
+    /// with the triangle facing up as a face of its own, whose place no face has now.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own planes, not ops geometry
+    fn united_parts_keep_the_numbers_of_the_meshs_facets() {
+        type Part = (Vec<Vec3>, Vec<[u32; 3]>);
+        // The ends, then a wall on each side of the outline.
+        let prism = |outline: &[[f64; 2]], low: f64, high: f64| -> Part {
+            let n = u32::try_from(outline.len()).unwrap();
+            let level = |z: f64| outline.iter().map(move |&[x, y]| Vec3::new(x, y, z));
+            let mut triangles: Vec<_> = (2..n).map(|i| [0, i, i - 1]).collect();
+            triangles.extend((2..n).map(|i| [n, n + i - 1, n + i]));
+            for i in 0..n {
+                let j = (i + 1) % n;
+                triangles.extend([[i, j, n + j], [i, n + j, n + i]]);
+            }
+            (level(low).chain(level(high)).collect(), triangles)
+        };
+        let pyramid: Part = (
+            [
+                [0., 0., 0.],
+                [5., 8., 0.],
+                [10., 0., 0.],
+                [5., 2., 0.],
+                [5., 4., 6.],
+            ]
+            .map(Vec3::from)
+            .to_vec(),
+            vec![
+                [0, 2, 3],
+                [0, 1, 2],
+                [1, 0, 4],
+                [2, 1, 4],
+                [3, 2, 4],
+                [0, 3, 4],
+            ],
+        );
+        let square = prism(&[[5.2, 4.6], [6., 4.6], [6., 5.4], [5.2, 5.4]], -2., 8.);
+        let plate = prism(
+            &[[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]],
+            0.,
+            2.,
+        );
+        let h = 27f64.sqrt();
+        let quarter = [[6., 0.], [h, 3.], [3., h]];
+        let turned = quarter.map(|[x, y]: [f64; 2]| [-y, x]);
+        let half = [quarter, turned].concat();
+        let twelve = [half.clone(), half.iter().map(|&[x, y]| [-x, -y]).collect()].concat();
+        let round = prism(&twelve, -1., 7.);
+        for (part, post, folded) in [(pyramid, square, true), (plate, round, false)] {
+            for post_first in [false, true] {
+                let what = format!("folded {folded}, post first {post_first}");
+                let (first, second) = if post_first {
+                    (&post, &part)
+                } else {
+                    (&part, &post)
+                };
+                let offset = u32::try_from(first.0.len()).unwrap();
+                let positions = [first.0.clone(), second.0.clone()].concat();
+                let moved = second.1.iter().map(|t| t.map(|i| i + offset));
+                let triangles: Vec<_> = first.1.iter().copied().chain(moved).collect();
+                // Each facet's plane: a triangle of the pyramid, those of one side of a prism.
+                let mut facets: Vec<[solidcore::math::Vec3; 2]> = Vec::new();
+                for t in &triangles {
+                    let [a, b, c] = t.map(|i| vec3(positions[i as usize]));
+                    let normal = (b - a).cross(c - a).unitize().unwrap();
+                    if facets.last().is_none_or(|last| last[1].dot(normal) < 0.999) {
+                        facets.push([a, normal]);
+                    }
+                }
+                let made = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
+                assert!(!made.overlapping, "{what}");
+                assert_eq!(made.numbered, ReconstructionKind::Faceted, "{what}");
+                let kind = if folded {
+                    ReconstructionKind::Faceted
+                } else {
+                    ReconstructionKind::Analytic
+                };
+                assert_eq!(made.kind, kind, "{what}");
+                let mut found = vec![0; facets.len()];
+                for (f, numbers) in (0..).zip(&made.face_numbers) {
+                    let ends: Vec<_> = made
+                        .body
+                        .edges
+                        .iter()
+                        .filter(|e| e.uses.iter().any(|u| u.face == f))
+                        .flat_map(|e| e.vertices.map(|v| made.body.vertices[v as usize].point))
+                        .map(|end| vec3(Vec3::from(end)))
+                        .collect();
+                    let &[number] = numbers.as_slice() else {
+                        panic!("{what}: face {f} has the numbers {numbers:?}");
+                    };
+                    let [at, normal] = facets[number as usize];
+                    for end in ends {
+                        let off = normal.dot(end - at).abs();
+                        assert!(off < 1e-9, "{what}: face {f} is {off} off facet {number}");
+                    }
+                    found[number as usize] += 1;
+                }
+                // The post's ends, then its walls; the pyramid's triangle facing up, or the plate.
+                let mut post = vec![2; facets.len() - 6];
+                post[..2].fill(1);
+                let part = vec![usize::from(!folded), 1, 1, 1, 1, 1];
+                let wanted = if post_first {
+                    [post, part]
+                } else {
+                    [part, post]
+                };
+                assert_eq!(found, wanted.concat(), "{what}");
+                let united = made.united.unwrap();
+                assert_eq!(united.kind, made.kind, "{what}");
+                assert!(!united.apart, "{what}");
+                let mut places = united.places.concat();
+                assert!(united.places.iter().all(|p| p.len() == 1), "{what}");
+                if !folded {
+                    assert!((0..).zip(&places).all(|(n, &place)| n == place), "{what}");
+                }
+                places.sort_unstable();
+                places.dedup();
+                assert_eq!(places.len(), made.body.faces.len(), "{what}");
+                let past = places.len() + usize::from(folded);
+                assert!((places[places.len() - 1] as usize) < past, "{what}");
+            }
+        }
+    }
+
+    /// A 20 x 20 x 2 plate whose top and bottom are fans of four triangles about (-60, -40), far outside
+    /// it, with a twelve-sided post through it. On the top those on the sides x = 10 and y = 10 face up and
+    /// cover the plate and all from there to (-60, -40), and the other two face down over what lies past the
+    /// plate: `700 + 500 - 300 - 500 = 400` = 20 x 20. The middles of the two facing up, (-13.3, -13.3) and
+    /// (-20, -6.7), lie off the plate, yet its top has the number of the facet they are, and its bottom too.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own post, not ops geometry
+    fn a_face_whose_triangles_reach_far_past_it_keeps_its_number() {
+        let square = |z: f64| {
+            [[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]].map(|[x, y]| Vec3::new(x, y, z))
+        };
+        let mut positions = [square(0.), square(2.)].concat();
+        positions.push(Vec3::new(-60., -40., 2.));
+        positions.push(Vec3::new(-60., -40., 0.));
+        let mut triangles = Vec::new();
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            triangles.extend([[i, j, 4 + j], [i, 4 + j, 4 + i]]);
+            triangles.extend([[8, 4 + i, 4 + j], [9, j, i]]);
+        }
+        // Radius 6 from z = -1 to 7: the ends, then the walls.
+        let h = 27f64.sqrt();
+        let quarter = [[6., 0.], [h, 3.], [3., h]];
+        let half = [quarter, quarter.map(|[x, y]| [-y, x])].concat();
+        for z in [-1., 7.] {
+            positions.extend(half.iter().map(|&[x, y]| Vec3::new(x, y, z)));
+            positions.extend(half.iter().map(|&[x, y]| Vec3::new(-x, -y, z)));
+        }
+        triangles.extend((2..12).map(|i| [10, 10 + i, 9 + i]));
+        triangles.extend((2..12).map(|i| [22, 21 + i, 22 + i]));
+        for i in 0..12 {
+            let j = (i + 1) % 12;
+            triangles.extend([[10 + i, 10 + j, 22 + j], [10 + i, 22 + j, 22 + i]]);
+        }
+        let made = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
+        assert!(!made.overlapping);
+        assert!(made.united.is_some());
+        assert_eq!(made.kind, ReconstructionKind::Analytic);
+        assert_eq!(made.numbered, ReconstructionKind::Faceted);
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        // 800, and 6 mm of the post, whose section is 12 / 2 x 6 x 6 x sin 30 = 108.
+        assert!((body.mass_properties(1e-7).unwrap().volume - 1448.).abs() < 1e-6);
+        // The facets: on the plate its four walls and on each end one up and one down, 8, and the post's 14.
+        // A face that is none of them gets a number past them.
+        assert!(
+            made.face_numbers.iter().flatten().all(|&n| n < 22),
+            "{:?}",
+            made.face_numbers
+        );
     }
 
     /// An axis box from the origin to `size`: 12 triangles.
@@ -457,13 +818,14 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_sliver_refusal_names_the_failed_check() {
-        // A closed pyramid with a base folded over a narrow triangle on the base plane.
+    fn a_sliver_refusal_names_the_failed_check() {
+        // A closed pyramid with an upright triangle 1e-5 mm high along one side of its base: a face
+        // of its own, thinner than the kernel tells two edges apart.
         let positions = [
             [0., 0., 0.],
             [5., 8., 0.],
             [10., 0., 0.],
-            [5., 1e-5, 0.],
+            [5., 0., 1e-5],
             [5., 4., 6.],
         ]
         .map(|[x, y, z]| Vec3::new(x, y, z));
