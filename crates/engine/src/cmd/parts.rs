@@ -5506,12 +5506,13 @@ mod tests {
     fn on_thread_wall(s: &Session, x: f64, y: f64, radius: f64) -> Value {
         let st = s.model.state();
         let b = &st.body("Plate").expect("the plate").body;
-        let on = (0..360).map(|deg| f64::from(deg).to_radians()).map(|t| Vec3::new(x + radius * t.cos(), y + radius * t.sin(), 6.0)).find(|on| {
-            b.faces_within(*on, 1e-4).unwrap().into_iter().any(|(face, _)| {
-                matches!(solidcraft_kernel::face_surface(b, face),
+        let on =
+            (0..360).map(|deg| f64::from(deg).to_radians()).map(|t| Vec3::new(x + radius * t.det_cos(), y + radius * t.det_sin(), 6.0)).find(|on| {
+                b.faces_within(*on, 1e-4).unwrap().into_iter().any(|(face, _)| {
+                    matches!(solidcraft_kernel::face_surface(b, face),
                     Some(solidcraft_kernel::FaceSurface::Cylinder { radius: r, .. }) if (r - radius).abs() < 1e-3)
-            })
-        });
+                })
+            });
         let on = on.expect("a point on the thread's wall");
         json!([on.x, on.y, on.z])
     }
@@ -5612,7 +5613,7 @@ mod tests {
             let b = &st.body("Plate").expect("the plate").body;
             for (step, z) in (0..72).flat_map(|step| [10.0, 7.9, 7.7].map(|z| (step, z))) {
                 let turn = f64::from(step) * std::f64::consts::TAU / 72.0;
-                let on = Vec3::new(15.0 + 5.5 * turn.cos(), 15.0 + 5.5 * turn.sin(), z);
+                let on = Vec3::new(15.0 + 5.5 * turn.det_cos(), 15.0 + 5.5 * turn.det_sin(), z);
                 for (face, _) in b.faces_within(on, 1e-4).unwrap() {
                     if solidcraft_kernel::cylinder_between_rims(b, face).is_some_and(|c| c.internal && (c.radius - 5.5).abs() < 1e-6) {
                         points.entry(face).or_insert(on);
