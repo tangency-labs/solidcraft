@@ -536,6 +536,48 @@ pub(crate) fn cone_iso_curve(
     })
 }
 
+/// Not upstream (tangency-labs/solidcraft#32271): the conic in which a plane cuts a cone
+/// ([`Cone::section`]), for its exact radius of curvature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConeSection {
+    apex: Point3,
+    axis: Vec3,
+    cos_squared: f64,
+    normal: Vec3,
+    least_radius: f64,
+}
+
+impl ConeSection {
+    /// The conic's smallest radius of curvature: its semi-latus rectum, `d tan(a)` for a plane
+    /// `d` from the apex and a semi-angle `a`, however the plane leans. It is the radius at an
+    /// ellipse's ends, a parabola's vertex and a hyperbola's.
+    #[must_use]
+    pub const fn least_radius(&self) -> f64 {
+        self.least_radius
+    }
+
+    /// The conic's radius of curvature at its point `p`. The conic is where
+    /// `(x . axis)² - cos²(a) x . x` vanishes in the plane, `x` taken from the apex, and that is
+    /// the length of the form's gradient in the plane over its second derivative along the
+    /// conic. A `p` a little off the conic gets no less than [`Self::least_radius`].
+    #[must_use]
+    pub fn radius_at(&self, p: Point3) -> f64 {
+        let x = p - self.apex;
+        let half_gradient = self.axis * x.dot(self.axis) - x * self.cos_squared;
+        let along = self.normal.cross(half_gradient);
+        let length = along.length();
+        let along_axis = along.dot(self.axis);
+        let bend = (along_axis * along_axis - self.cos_squared * length * length).abs();
+        let radius = length * length * length / bend;
+        // (straight there, or a point that says nothing: NaN is less than nothing)
+        if radius > self.least_radius {
+            radius
+        } else {
+            self.least_radius
+        }
+    }
+}
+
 impl Cone {
     /// `SmCone_TYPE` (`SURF_BASE_TYPE + 12`).
     pub const TYPE: i64 = CONE_TYPE;
@@ -1651,17 +1693,14 @@ impl Cone {
         })
     }
 
-    /// Not upstream (tangency-labs/solidcraft#32271): the smallest radius of curvature of the
-    /// conic in which the plane through `point` square to the unit `normal` cuts this cone: the
-    /// conic's semi-latus rectum, `d tan(a)` for a plane `d` from the apex and a semi-angle `a`,
-    /// however the plane leans. It is the radius at an ellipse's ends, a parabola's vertex and a
-    /// hyperbola's. `None` for a cylinder and for a plane through the apex, whose section is no
-    /// conic but lines.
+    /// Not upstream (tangency-labs/solidcraft#32271): the conic in which the plane through
+    /// `point` square to the unit `normal` cuts this cone. `None` for a cylinder and for a plane
+    /// through the apex, whose section is no conic but lines.
     ///
     /// # Errors
     ///
     /// Those of [`Self::apex`].
-    pub fn section_radius(&self, k: &Kernel, point: Point3, normal: Vec3) -> Result<Option<f64>> {
+    pub fn section(&self, k: &Kernel, point: Point3, normal: Vec3) -> Result<Option<ConeSection>> {
         let apex = self.apex(k)?;
         if apex.is_cylinder {
             return Ok(None);
@@ -1669,7 +1708,14 @@ impl Cone {
         let away = (apex.point - point).dot(normal).abs();
         // (the difference rounds with the coordinates it is taken from)
         let rounding = EFF_ZERO * (1.0 + apex.point.length() + point.length());
-        Ok((away > rounding).then(|| away * self.tan_semi_angle().abs()))
+        let tan = self.tan_semi_angle().abs();
+        Ok((away > rounding).then(|| ConeSection {
+            apex: apex.point,
+            axis: self.rev.position.z_axis(),
+            cos_squared: 1.0 / (1.0 + tan * tan),
+            normal,
+            least_radius: away * tan,
+        }))
     }
 
     /// The height (`GetHeight`): the STEP domain's height span without NURB, else the
@@ -2752,8 +2798,8 @@ mod tests {
                 (Vec3::Z * c, Vec3::new(0.0, -0.5, 1.0), 2.0 * c / root(5.0)),
             ] {
                 let normal = normal / normal.length();
-                let got = cone.section_radius(&k, apex + point, normal).unwrap();
-                let got = got.unwrap();
+                let conic = cone.section(&k, apex + point, normal).unwrap();
+                let got = conic.unwrap().least_radius();
                 assert!(
                     (got - radius).abs() < 1e-11 * (1.0 + c),
                     "{got} for {radius}"
@@ -2761,7 +2807,42 @@ mod tests {
             }
         }
         for normal in [Vec3::X, Vec3::Z] {
-            assert_eq!(cone.section_radius(&k, apex, normal).unwrap(), None);
+            assert_eq!(cone.section(&k, apex, normal).unwrap(), None);
+        }
+    }
+
+    /// The exact radius of the same sections away from their tips, `s` to one side: a circle's
+    /// own everywhere, and `r (1 + (s / r)²)^(3/2)` on a parabola of radius `r` at its vertex;
+    /// on the hyperbola z² = s² + c², `(z² + s²)^(3/2) / c²`.
+    #[test]
+    fn a_plane_section_of_a_cone_has_its_conics_radius_at_each_point() {
+        let k = k();
+        let cone = Cone::create_canonical(&k, &std_placement(), 1.0, 2.0, 1.0, false, false);
+        let cone = cone.unwrap();
+        let apex = cone.apex(&k).unwrap().point;
+        let to_three_halves = |x: f64| x * x.sqrt();
+        for (c, s) in [(3e-5, 1e-3), (0.2, 0.15), (40.0, 7.0)] {
+            let (r, z) = (c / 2.0_f64.sqrt(), (s * s + c * c).sqrt());
+            let y = (s * s - c * c) / (2.0 * c);
+            let half = Vec3::new(0.6 * c, 0.8 * c, c);
+            for (on, normal, radius) in [
+                (half, Vec3::Z, c),
+                (
+                    Vec3::new(c, s, z),
+                    Vec3::X,
+                    to_three_halves(z * z + s * s) / (c * c),
+                ),
+                (
+                    Vec3::new(s, y, y + c),
+                    Vec3::new(0.0, -1.0, 1.0),
+                    r * to_three_halves(1.0 + (s / r) * (s / r)),
+                ),
+            ] {
+                let normal = normal / normal.length();
+                let conic = cone.section(&k, apex + on, normal).unwrap().unwrap();
+                let got = conic.radius_at(apex + on);
+                assert!((got / radius - 1.0).abs() < 1e-7, "{got} for {radius}");
+            }
         }
     }
 

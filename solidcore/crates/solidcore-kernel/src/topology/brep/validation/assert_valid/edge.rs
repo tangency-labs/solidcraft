@@ -50,6 +50,7 @@ use crate::kernel::Kernel;
 use crate::math::{rad_to_deg, Point3, EFF_ZERO, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::p3::{DerivedOverrides, EdgeEnds};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::cone::ConeSection;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::validation::EDGE_CURVE_SPACE;
 use crate::topology::edgeuse::p1 as eu1;
@@ -273,25 +274,25 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.max()),
         ],
         bounds_plane: bounds_plane(b, e)?,
-        section_radius: section_radius(k, b, e)?,
+        section: section(k, b, e)?,
     })
 }
 
-/// The smallest radius of curvature of the conic in which a plane and a cone of the edge `e`'s
-/// faces meet ([`crate::surface::cone::Cone::section_radius`]), the largest where there are more
-/// such pairs. `None` without one.
+/// The conic in which a plane and a cone of the edge `e`'s faces meet
+/// ([`crate::surface::cone::Cone::section`]), the widest where there are more such pairs. `None`
+/// without one.
 ///
 /// # Errors
 ///
 /// The arena lookups'.
-fn section_radius(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
+fn section(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<ConeSection>> {
     let mut faces = Vec::new();
     for &eu in &b.edge(e)?.edgeuses {
         if let Some(f) = eu1::face(b, eu)? {
             faces.extend(b.face(f)?.surface.as_ref().map(Surface::kind));
         }
     }
-    let mut radius: Option<f64> = None;
+    let mut widest: Option<ConeSection> = None;
     for cone in &faces {
         let SurfaceKind::Cone(cone) = cone else {
             continue;
@@ -299,17 +300,21 @@ fn section_radius(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
         for plane in &faces {
             if let SurfaceKind::Plane(plane) = plane {
                 let at = plane.position();
-                let r = crate::error::ignored(cone.section_radius(k, at.origin(), at.z_axis()))?
-                    .flatten();
-                radius = r.map(|r| radius.map_or(r, |most| most.max(r))).or(radius);
+                let conic =
+                    crate::error::ignored(cone.section(k, at.origin(), at.z_axis()))?.flatten();
+                if let Some(c) = conic {
+                    if widest.is_none_or(|w| c.least_radius() > w.least_radius()) {
+                        widest = Some(c);
+                    }
+                }
             }
         }
     }
-    Ok(radius)
+    Ok(widest)
 }
 
 /// Whether a face of the edge `e` lies on a cone, so that its curve's check may read
-/// [`EdgeEnds::section_radius`].
+/// [`EdgeEnds::section`].
 ///
 /// # Errors
 ///

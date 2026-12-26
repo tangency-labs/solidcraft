@@ -14,7 +14,7 @@ pub mod p3;
 pub mod ray;
 
 pub use p1::{
-    total_coincidence_checker, Apex, Coincidence, Cone, ConeCanonical, ConeStepInversion,
-    PositivePoint,
+    total_coincidence_checker, Apex, Coincidence, Cone, ConeCanonical, ConeSection,
+    ConeStepInversion, PositivePoint,
 };
 pub use p2::ellipse_trim_intervals;
