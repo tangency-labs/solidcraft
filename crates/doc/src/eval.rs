@@ -8494,7 +8494,8 @@ impl EvalKey {
 }
 
 /// What the naming depth adds to a feature's keys: nothing up to the limit, past which the bodies
-/// it makes name their faces by position. Every body before it counts, so features it reads
+/// it makes take no name from geometry, and one without an exact history names its faces by
+/// position. Every body before it counts, so features it reads
 /// nothing of put it past the limit: a result named one way is not kept where the design
 /// evaluated afresh names it the other, and the references to it find other faces or none (#20956).
 fn depth_digest(st: &ModelState) -> u64 {

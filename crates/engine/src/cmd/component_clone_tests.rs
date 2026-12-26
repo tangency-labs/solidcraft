@@ -3298,6 +3298,89 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `n` boxes of side 10 in a row, 20 apart, in component `component`, evaluated once.
+fn row_of_boxes(s: &mut Session, component: u64, prefix: &str, n: usize) {
+    for i in 0..n {
+        let kind = serde_json::from_value(serde_json::json!({
+            "type": "box", "corner": [20 * i, 0, 0], "length": "10", "width": "10", "height": "10", "operation": "new_body"
+        }))
+        .unwrap();
+        let name = format!("{prefix}{i}");
+        let id = s.doc_mut().add_feature(kind, Some(&name)).unwrap();
+        let feature = s.doc_mut().feature_mut(id).unwrap();
+        feature.component = component;
+        feature.body_names = vec![name];
+    }
+    s.refresh();
+}
+
+fn feature_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+}
+
+/// #38339: Paste New of a component of many features. The faces of a body with 400 features or more
+/// before it were named by their numbers, so the copy of a fillet that comes that late lost its
+/// edge, which was picked on the original under a name from its history: "the reference
+/// `F404:-x|F404:-y` no longer exists as it was picked". The copy has the original's round, and the
+/// edge it is on is named in it as in the original.
+#[test]
+fn paste_new_of_many_features_keeps_a_fillet_on_the_last_ones() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    row_of_boxes(&mut s, part, "B", 203);
+    run(&mut s, "solid.fillet", json!({"edges":[[4040,0,5]],"radius":3,"body":"B202","name":"Round"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let copied = run(&mut s, "component.paste_new", json!({"component":part,"translate":[0,50,0]}))["component"].as_u64().unwrap();
+    assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
+    // A round of radius 3 takes (1 - π/4) 3² of the edge's cross-section, over its 10 mm.
+    let volumes = [part, copied].map(|id| volume(&mut s, id));
+    near(volumes[0], 203_000.0 - (1.0 - std::f64::consts::FRAC_PI_4) * 90.0);
+    near(volumes[1], volumes[0]);
+    let round = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Fillet { .. })).unwrap();
+    let cube = s.doc.features.iter().rfind(|f| f.component == copied && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
+    assert_eq!((round.component, round.edge_names.clone()), (copied, vec![format!("F{0}:-x|F{0}:-y", cube.id)]));
+}
+
+/// Two parts made after 400 features and joined on their faces, as a design saved before #38339
+/// holds them: the faces by their numbers. The joint finds them in the design opened now, and once
+/// features before the parts are deleted (#26838), as does a joint picked now.
+#[test]
+fn a_joint_picked_by_number_past_400_features_finds_its_faces() {
+    let mut s = Session::default();
+    row_of_boxes(&mut s, 0, "B", 400);
+    for (name, x) in [("Lid", 0), ("Base", 100)] {
+        component(&mut s, name);
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,100,0],"body_name":format!("{name}B")}));
+        run(&mut s, "component.activate", json!({"component":0}));
+    }
+    run(&mut s, "joint.create", json!({"type":"rigid","a":{"occurrence":"Lid","face":[5,105,10]},"b":{"occurrence":"Base","face":[105,105,10]}}));
+    let mut saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let number = |body: &str| {
+        let state = s.model.state();
+        let b = state.body(body).unwrap();
+        let top = solidcraft_doc::naming::face_names(b).iter().position(|n| n.ends_with(":+z")).unwrap();
+        format!("{body}:face:{top}")
+    };
+    let (lid, base) = (number("LidB"), number("BaseB"));
+    let joint = &mut saved["assembly"]["joints"][0];
+    for (end, face) in [("a", &lid), ("b", &base)] {
+        let name = &mut joint[end]["snap"]["face"];
+        assert!(name.as_str().is_some_and(|n| n.starts_with('F') && n.ends_with(":+z")), "{name}");
+        *name = serde_json::json!(face);
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    for s in [&mut s, &mut old] {
+        for deleted in [0, 10] {
+            for i in 0..deleted {
+                run(s, "timeline.delete", json!({"feature":format!("B{i}")}));
+            }
+            let solved = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+            assert!(feature_errors(s).is_empty(), "{:?}", feature_errors(s));
+            assert!(solved.errors.is_empty() && solved.conflicts.is_empty(), "{deleted} deleted: {:?}", solved.errors);
+        }
+    }
+}
+
 #[test]
 fn a_part_pasted_from_another_design_follows_the_parameters_its_move_was_typed_with() {
     let mut source = Session::default();

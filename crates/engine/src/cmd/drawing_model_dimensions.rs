@@ -541,7 +541,7 @@ fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
     let Some(body) = state.bodies.iter().find(|b| b.name == edge.body && b.feature == edge.origin_feature && !b.body.is_mesh()) else {
         return Vec::new();
     };
-    let Some(index) = naming::edge_names(body).iter().position(|name| *name == edge.name) else { return Vec::new() };
+    let Some(index) = naming::edge_named(body, &edge.name) else { return Vec::new() };
     let names = naming::face_names(body);
     let faces: Vec<u32> = body.body.topology().edge_uses(index).into_iter().flatten().map(|u| u.face).collect();
     let mut out: Vec<ModelFace> = Vec::new();

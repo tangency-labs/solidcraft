@@ -139,7 +139,8 @@ struct Named {
 }
 
 /// Names of a body (`b`, made by `o`'s feature) from its lineage; `None` when the lineage does
-/// not describe it (then it is named from geometry).
+/// not describe it (then it is named from geometry), or, past [`crate::naming::MAX_DEPTH`], where
+/// it leaves a face to be named from geometry (then the body is named by position).
 pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Option<Names> {
     let h = &lineage.history;
     if h.faces.len() != b.body.face_count() || h.edges.len() != b.body.edge_count() {
@@ -150,6 +151,9 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
     let unnamed_before = unnamed_before(lineage);
     if named.iter().any(Option::is_none) {
+        if past_limit(o) {
+            return None;
+        }
         let geometric = crate::naming::geometric_names(b, o, named.len());
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
         // the face of the body before it that it lies on or beside. Where exact history already
@@ -591,6 +595,11 @@ pub(crate) fn face_pairs<I: Iterator<Item = usize>>(edges: impl Iterator<Item = 
         .collect()
 }
 
+/// Whether `o`'s feature is past the naming depth limit: what it makes takes no name from geometry.
+fn past_limit(o: &NamingOrigin) -> bool {
+    o.depth >= crate::naming::MAX_DEPTH
+}
+
 /// An operand's faces' names.
 struct OperandNames<'a> {
     operand: &'a Operand,
@@ -627,6 +636,9 @@ impl<'a> OperandNames<'a> {
             }
             Operand::Stage(stage) => {
                 let body = &stage.body;
+                if past_limit(o) && stage.names.get().is_none() {
+                    let _ = stage.names.set(Arc::new(derive(body, o, &stage.lineage)?));
+                }
                 let names = stage
                     .names
                     .get_or_init(|| {
@@ -1547,9 +1559,10 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     }
     // Another name of this very face; of a piece of it, when the face was split since.
     if info.is_some_and(|i| i.synonyms.iter().any(|a| a == name)) {
-        // A piece's own name written with another of its round's names is that very piece.
-        let same_piece = written_otherwise(current, name);
-        return Some(if same_piece || crate::naming::strip_piece(current) == current { Match::Exact } else { Match::Piece });
+        // A face's number on its own body is that face, a piece or not (see `naming::numbered_too`),
+        // and a piece's own name written with another of its round's names is that very piece.
+        let same = crate::naming::is_number(name) || written_otherwise(current, name);
+        return Some(if same || crate::naming::strip_piece(current) == current { Match::Exact } else { Match::Piece });
     }
     if info.is_some_and(|i| i.aliases.iter().any(|a| a == name)) {
         return Some(Match::Alias);

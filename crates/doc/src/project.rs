@@ -4046,11 +4046,17 @@ pub fn omitted_edges(body: &crate::ModelBody, omit: &[String]) -> Result<std::co
     if omit.len() > solidcraft_sketch::MAX_LINK_OMIT {
         return Err(DocError::Invalid("too many deleted projection members".into()));
     }
-    let keys: Vec<String> = crate::naming::edge_name_index(body).names.iter().map(|n| omit_name(n)).collect();
+    let names = crate::naming::edge_name_index(body);
+    let families = |names: &[String]| -> Vec<String> { names.iter().map(|n| omit_name(n)).collect() };
+    let (keys, by_numbers) = (families(&names.names), families(&names.by_numbers));
     let mut skip = std::collections::BTreeSet::new();
     for name in omit {
         let key = omit_name(name);
-        let hits: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| **k == key).map(|(i, _)| i).collect();
+        let of = |keys: &[String]| -> Vec<usize> { keys.iter().enumerate().filter(|(_, k)| **k == key).map(|(i, _)| i).collect() };
+        let mut hits = of(&keys);
+        if hits.is_empty() {
+            hits = of(&by_numbers);
+        }
         if hits.is_empty() {
             return Err(DocError::Unknown(format!("deleted projected edge `{name}` no longer exists")));
         }

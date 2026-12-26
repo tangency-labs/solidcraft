@@ -1817,12 +1817,124 @@ fn a_deleted_member_saved_in_the_older_name_form_names_the_same_family() {
     assert_eq!(crate::project::omit_name("F2:+x|F3:+z"), "F2:+x|F3:+z", "a name with nothing nested is kept as it is");
 }
 
+/// The edge of `b` at `p`, named by the numbers of its two faces, as a body past the naming depth
+/// limit named it in designs saved before #38339.
+fn numbered_edge_at(b: &crate::ModelBody, p: Vec3) -> String {
+    let topology = b.body.topology();
+    let edge =
+        (0..topology.edge_count()).find(|&i| solidcraft_kernel::edge_distance(&b.body, i, p).ok().flatten().is_some_and(|d| d < 1e-6)).unwrap();
+    let mut faces = topology.edge_face_pair(edge).unwrap().map(|f| format!("{}:face:{f}", b.name));
+    faces.sort();
+    faces.join("|")
+}
+
+/// The face of `b` at `p`, named by its number, as [`numbered_edge_at`] names an edge.
+fn numbered_face_at(b: &crate::ModelBody, p: Vec3) -> String {
+    format!("{}:face:{}", b.name, b.body.face_at_point(p).unwrap().unwrap())
+}
+
+/// #38339: a rod with a flat, made after 400 features. Its wall and its flat meet along two edges
+/// and at two corners of each end, which designs saved while its faces were named by their numbers
+/// tell apart by a number of their own (`Rod:face:0|Rod:face:3~2`). Each such name finds the edge or
+/// corner it was given to though the saved point is elsewhere now, a projected edge deleted by such a
+/// name stays the only one left out, and a support bound by them keeps its curves.
+#[test]
+fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were() {
+    let mut features: Vec<serde_json::Value> = (0..400)
+        .map(|i| {
+            serde_json::json!({
+                "id": i + 1, "name": format!("B{i}"), "type": "box", "body_names": [format!("B{i}")], "corner": [20 * i, 0, 0],
+                "length": "10", "width": "10", "height": "10", "operation": "new_body"
+            })
+        })
+        .collect();
+    features.push(serde_json::json!({
+        "id": 401, "name": "Rod", "type": "cylinder", "body_names": ["Rod"], "base": [0, 100, 0], "axis": [0, 0, 1],
+        "radius": "10", "height": "20", "operation": "new_body"
+    }));
+    features.push(serde_json::json!({
+        "id": 402, "name": "Flat", "type": "box", "corner": [5, 80, -1], "length": "10", "width": "40", "height": "30", "operation": "cut"
+    }));
+    let doc = Document { features: serde_json::from_value(serde_json::Value::Array(features)).unwrap(), ..Document::default() };
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    let state = model.state();
+    let rod = state.body("Rod").unwrap();
+    assert!(crate::naming::face_names(rod).iter().all(|n| !n.contains(":face:")), "{:?}", crate::naming::face_names(rod));
+
+    let numbers: Vec<String> = (0..rod.body.face_count()).map(|k| format!("Rod:face:{k}")).collect();
+    let edges = crate::naming::edge_names_from(rod, &numbers);
+    assert_eq!(edges.iter().filter(|n| n.contains('~')).count(), 2, "{edges:?}");
+    let elsewhere = Vec3::new(3000., 3000., 3000.);
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.edge, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+    let incident = crate::naming::vertex_incident_faces(rod.body.topology());
+    let vertices = crate::naming::vertex_names_of(&rod.body, &incident, &numbers);
+    assert_eq!(vertices.iter().filter(|n| n.contains('~')).count(), 4, "{vertices:?}");
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+
+    // The component placed a second time has a body of another name, whose faces, edges and corners
+    // were saved under the same numbers.
+    let mut placed = rod.clone();
+    placed.name = "Rod (2)".into();
+    placed.names = crate::naming::NameCell::same(rod);
+    assert_eq!(crate::naming::face_names(&placed), crate::naming::face_names(rod));
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.edge, hit.verified), (i, false), "placed, {name}");
+    }
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified), (i, false), "placed, {name}");
+    }
+
+    // A whole family is left out, as before: both edges between the wall and the flat.
+    for name in &edges {
+        let family = crate::project::omit_name(name);
+        let same: std::collections::BTreeSet<usize> = (0..edges.len()).filter(|i| crate::project::omit_name(&edges[*i]) == family).collect();
+        assert_eq!(crate::project::omitted_edges(rod, std::slice::from_ref(name)).unwrap(), same, "{name}");
+    }
+
+    let flat = rod.body.face_at_point(Vec3::new(5., 100., 10.)).unwrap().unwrap();
+    let source = crate::forms::SupportRef::face(rod, flat).unwrap();
+    let (support, binding) = source.resolve_bound(&state, false, None).unwrap();
+    let mut saved = serde_json::to_string(&binding).unwrap();
+    let names = crate::naming::edge_names(rod);
+    // The longer names first: one can begin another.
+    let mut by_length: Vec<usize> = (0..names.len()).collect();
+    by_length.sort_by_key(|i| std::cmp::Reverse(names[*i].len()));
+    for i in by_length {
+        saved = saved.replace(&names[i], &edges[i]);
+    }
+    assert!(!saved.contains("F401:") && !saved.contains("F402:"), "{saved}");
+    let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    // A saved end lists its edges in the order of their names.
+    for curve in saved["curves"].as_array_mut().unwrap() {
+        for end in ["start", "end"] {
+            curve[end].as_array_mut().unwrap().sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
+    }
+    let saved = serde_json::from_value(saved).unwrap();
+    let (again, _) = source.resolve_bound(&state, false, Some(&saved)).unwrap();
+    for curve in 0..4 {
+        let quarter = crate::forms::support::BoundaryCoordinate { curve, fraction: 0.25 };
+        let [now, then] = [&again, &support].map(|s| s.at_coordinate(&quarter).unwrap().0);
+        assert!(now.dist(then) < 1e-9, "curve {curve}: {now:?}, not {then:?}");
+    }
+}
+
 #[test]
 fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_features() {
-    // #20956: 400 unrelated boxes put the naming depth past its limit, so the box made after them
-    // names its faces by position (`Cleat:face:k`) and a chamfer picked on it stores that name.
-    // Deleting the first boxes brings the depth back under the limit: the box is named from its
-    // history again, and the stored name must still find the edge picked.
+    // #20956: 400 unrelated boxes put the naming depth past its limit. The box made after them
+    // named its faces by position (`Cleat:face:k`) in the designs saved so far, and a chamfer picked
+    // on it stored that name. It is named from its history now, with those boxes and after the first
+    // of them are deleted (#38339), and the stored name must still find the edge picked.
     let pick = Vec3::new(25., 100., 20.);
     let design = |first: usize, chamfer: Option<&str>| {
         let mut features: Vec<serde_json::Value> = (first..400)
@@ -1851,21 +1963,17 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
     let past = design(0, None);
     let state = past.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge = crate::naming::edge_names(cleat)
-        .into_iter()
-        .enumerate()
-        .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, pick).ok().flatten().is_some_and(|d| d < 1e-6))
-        .map(|(_, n)| n)
-        .unwrap();
-    assert!(edge.starts_with("Cleat:face:"), "past the limit the box is named by position: {edge}");
+    let edge = numbered_edge_at(cleat, pick);
+    assert!(crate::naming::face_names(cleat).iter().all(|n| n.starts_with("F401:")), "{:?}", crate::naming::face_names(cleat));
     // Its top face, saved by position too.
     let top = Vec3::new(25., 110., 20.);
-    let face = crate::naming::face_names(cleat)
-        .iter()
-        .find(|n| crate::name_lookup::locate_face(&state, n, top).is_some_and(|hit| hit.on_point))
-        .cloned()
-        .unwrap();
-    assert!(face.starts_with("Cleat:face:"), "{face}");
+    let face = numbered_face_at(cleat, top);
+    let hit = crate::name_lookup::locate_face(&state, &face, top).unwrap();
+    assert_eq!((state.bodies[hit.body].name.as_str(), hit.on_point, hit.verified), ("Cleat", true, false));
+    assert_eq!(crate::naming::face_names(cleat)[hit.face], "F401:+z");
+    let model = design(0, Some(&edge));
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    assert_eq!(model.state().body("Cleat").unwrap().body.face_count(), 7, "one chamfer face added");
 
     let under = design(10, None);
     let state = under.state();
@@ -1888,7 +1996,7 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
 
 #[test]
 fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_on() {
-    // #26833: past the naming depth limit a blend stores its edge by the numbers of its two faces
+    // #26833: past the naming depth limit a blend stored its edge by the numbers of its two faces
     // (`Cleat:face:1|Cleat:face:5`), their places in the kernel's order, and builds have ordered
     // the same body's faces otherwise. A chamfer saved with the name another build gave the top
     // edge finds a bottom edge here, and the saved pick lies on the top edge. On a body that has
@@ -1929,21 +2037,7 @@ fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_
     let plain = design(None);
     let state = plain.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge_at = |p: Vec3| {
-        crate::naming::edge_names(cleat)
-            .into_iter()
-            .enumerate()
-            .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, p).ok().flatten().is_some_and(|d| d < 1e-6))
-            .map(|(_, n)| n)
-            .unwrap()
-    };
-    let face_at = |p: Vec3| {
-        crate::naming::face_names(cleat)
-            .iter()
-            .find(|n| crate::name_lookup::locate_face(&state, n, p).is_some_and(|hit| hit.on_point))
-            .cloned()
-            .unwrap()
-    };
+    let (edge_at, face_at) = (|p: Vec3| numbered_edge_at(cleat, p), |p: Vec3| numbered_face_at(cleat, p));
     let (along_x, box_then) = ([1., 0., 0.], [50., 120., 20.]);
 
     // The name another build gave the picked edge is this build's name for the edge below it.
