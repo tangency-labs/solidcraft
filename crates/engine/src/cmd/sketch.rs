@@ -15,6 +15,7 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number_problem, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
+use crate::schema::parameters::WarnedFeature;
 use crate::schema::sketch::{
     AxisAlignParams, AxisAlignResult, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained,
     ConstraintResult, EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult,
@@ -139,7 +140,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH").icon("finish").enabled(super::has_sketch_edit).noundo()
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::FinishResult>)
-        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`"),
+        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`, and in `warnings` the features whose warning the edit gave, changed or ended, as {feature, warning}: the warning now, null when it ended"),
     CommandSpec::new("sketch.cancel", "Cancel Sketch", crate::checked!("sketch.cancel", cancel_sketch))
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH")
@@ -2034,7 +2035,8 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
+        let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2067,6 +2069,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         edit_redo_len: None,
