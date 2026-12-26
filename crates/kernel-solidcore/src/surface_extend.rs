@@ -5068,13 +5068,15 @@ mod tests {
 
     /// #34037: the hook of [`a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence`],
     /// whose flat run-off from (4, 6) goes straight down and passes through the hook at
-    /// (4, 0.34). A box with its top at y = 3 stops it short of that: 3 · 20 more. One with its
+    /// (4, 0.34). A box with its top at y = 4 stops it short of that: 2 · 20 more. One with its
     /// top at y = -4 is past it, refused as an extension by 10 is. The same with the hook cut by
     /// the plane y + z = 16 (its edge at (4, 6) then z 0…10, trimmed within the surface, the hook
-    /// at (4, 0.34) up to z = 15.66): the run-off is a strip sewn on, 3 · 10 more or refused, as
-    /// it is tested against the hook as a face of its own. Stopped at y = 3 the hook's low part is
-    /// nearer (2.6) than the edge the run-off left (3), and lies past the box: that is no run on
-    /// past the box, nor for the strip at 0°, the same flat one, sewn on.
+    /// at (4, 0.34) up to z = 15.66): the run-off is a strip sewn on, 2 · 10 more or refused, as
+    /// it is tested against the hook as a face of its own. The strip at 0°, the same flat one, sewn
+    /// on, stops on the first box too. With the box's top at y = 3 the hook's low part is nearer
+    /// (2.5) than the edge the run-off left (3), and lies past the box: the stop, which tells the
+    /// way on from the surface's nearest point, refuses it in either mode. (At y = 4 the hook is 3.5
+    /// away and the edge 2.)
     #[test]
     fn a_hooked_sheet_run_through_itself_to_a_whole_body_is_refused() {
         let v = Vec2::new;
@@ -5088,33 +5090,37 @@ mod tests {
                 extend_surface_noted(body, &[Vec3::new(4.0, 6.0, 5.0)], &with(mode, ExtendLimit::UpToBody(&b), true))
             };
             let to = |top: f64| going(ExtendMode::Tangent, top);
-            let (short, notes) = to(3.0).unwrap();
+            let (short, notes) = to(4.0).unwrap();
             assert!(notes.is_empty(), "{faces}: {notes:?}");
             assert_eq!(short.face_count(), faces);
-            let want = area(body) + 3.0 * high;
+            let want = area(body) + 2.0 * high;
             assert!(rel(area(&short), want) < 1e-4, "{faces}: {} vs {want}", area(&short)); // (measured on meshes)
-            let (strip, _) = going(ExtendMode::Law, 3.0).unwrap();
+            let (strip, _) = going(ExtendMode::Law, 4.0).unwrap();
             assert_eq!(strip.face_count(), 2);
             assert!(rel(area(&strip), want) < 1e-4, "{faces}: {} vs {want}", area(&strip)); // (measured on meshes)
+            for mode in [ExtendMode::Tangent, ExtendMode::Law] {
+                let e = going(mode, 3.0).unwrap_err().to_string();
+                assert!(e.contains("runs on past the side of the body"), "{faces} {mode:?}: {e}");
+            }
             let e = to(-4.0).unwrap_err().to_string();
             assert!(e.contains("run back through the face it extends"), "{faces}: {e}");
         }
     }
 
     /// A sheet that hooks round (from (16, 3) up to y = 20, back to x = -10, down to y = 0 and on to
-    /// (0, 0): 17 + 26 + 20 + 10 = 73 long, 20 wide), its end edge at (0, 0) extended along +x up
-    /// to a body in two steps. The strip passes 3 under the sheet's other end, which is nearer the
-    /// steps than the edge the strip left. In every mode, with the first step on either half of the
-    /// strip, and with the sheet and the body turned:
-    /// - a block x 10…12 over half the width, joined beside the strip to a wall at x = 30: the
-    ///   strip goes round the block and would run on behind it, so it is refused, as 0.73.0
-    ///   refuses it (Natural and Angle), never kept (580 more);
-    /// - a stair, x = 10 over half the width and x = 14 over the rest: 10 · 10 + 10 · 14 = 240 more;
-    /// - one block x 10…12 over the whole width: 200 more.
+    /// (0, 0): 17 + 26 + 20 + 10 = 73 long, 20 wide), its end edge at (0, 0) extended along +x. The
+    /// strip passes 3 under the sheet's other end, which is nearer it than the edge it left from
+    /// x = 8.3 on (x² = (16 - x)² + 9), and the stop tells the way on from the nearest point of the
+    /// sheet. So past that every body is refused in every mode, as 0.73.0 refuses it in Natural and
+    /// Angle, with the sheet and the body turned too:
+    /// - a block x 10…12 over half the width, joined beside the strip to a wall at x = 30, which
+    ///   the strip would go round and run on behind;
+    /// - a stair, x = 10 over half the width and x = 14 over the rest, and one block x 10…12.
     ///
-    /// An Angle strip at ±5° is longer by 1 / cos 5°.
+    /// A block x 6…12 is met where the edge the strip left is the nearest: 6 · 20 more (an Angle
+    /// strip at ±5° is longer by 1 / cos 5°).
     #[test]
-    fn a_hooked_sheet_goes_up_to_a_body_in_two_steps_and_never_behind_the_first() {
+    fn a_hooked_sheet_never_goes_on_behind_a_block_beside_its_other_end() {
         let v = Vec2::new;
         let points = [v(16.0, 3.0), v(16.0, 20.0), v(-10.0, 20.0), v(-10.0, 0.0), v(0.0, 0.0)];
         let chain: Vec<Seg2> = points.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
@@ -5122,12 +5128,8 @@ mod tests {
         let was = 20.0 * 73.0;
         assert!(rel(area(&sheet), was) < 1e-9, "{}", area(&sheet));
         let block = |x: (f64, f64), z: (f64, f64)| crate::box_solid(Vec3::new(x.0, -5.0, z.0), Vec3::new(x.1, 2.9, z.1)).unwrap();
-        let joined = |parts: &[Body]| {
-            let (first, rest) = parts.split_first().unwrap();
-            rest.iter().fold(first.clone(), |all, b| crate::boolean(&all, b, crate::BoolOp::Union).unwrap().unwrap())
-        };
         let whole = (-5.0, 25.0);
-        let single = block((10.0, 12.0), whole);
+        let (near, single) = (block((6.0, 12.0), whole), block((10.0, 12.0), whole));
         let rounds = [((-5.0, 10.0), (-5.0, -1.0)), ((10.0, 25.0), (21.0, 25.0))]
             .map(|(half, beside)| joined(&[block((10.0, 12.0), half), block((12.0, 30.0), beside), block((30.0, 32.0), whole)]));
         let stairs = [(-5.0, 10.0), (10.0, 25.0)].map(|half| joined(&[block((10.0, 14.0), half), block((14.0, 20.0), whole)]));
@@ -5148,21 +5150,84 @@ mod tests {
                     extend_surface(&sheet, &at, &ExtendOptions { mode, limit, neighbours: true, angle: f64::to_radians(angle) })
                 };
                 let what = format!("{mode:?} {angle} turned {turned}");
-                let longer = 1.0 / f64::to_radians(angle).det_cos();
-                let out = to(&single).unwrap();
-                let want = was + 200.0 * longer;
+                let out = to(&near).unwrap();
+                let want = was + 120.0 / f64::to_radians(angle).det_cos();
                 assert!(rel(area(&out), want) < 1e-6, "{what}: {} vs {want}", area(&out));
-                for stair in &stairs {
-                    let out = to(stair).unwrap();
-                    let want = was + 240.0 * longer;
-                    assert!(rel(area(&out), want) < 1e-6, "{what}: {} vs {want}", area(&out));
-                }
-                for round in &rounds {
-                    let e = to(round).unwrap_err().to_string();
+                for body in rounds.iter().chain(&stairs).chain([&single]) {
+                    let e = to(body).unwrap_err().to_string();
                     assert!(e.contains("runs on past the side of the body"), "{what}: {e}");
                 }
             }
         }
+    }
+
+    /// The solids `parts`, which touch or overlap, made one.
+    fn joined(parts: &[Body]) -> Body {
+        let (first, rest) = parts.split_first().unwrap();
+        rest.iter().fold(first.clone(), |all, b| crate::boolean(&all, b, crate::BoolOp::Union).unwrap().unwrap())
+    }
+
+    /// A wall x = `x0` + 20 across y -90…90 with a rib from it back to x = `x0` over y `y0`…`y1`,
+    /// one solid, z -5…5.
+    fn ribbed_wall(x0: f64, y0: f64, y1: f64) -> Body {
+        joined(&[
+            crate::box_solid(Vec3::new(x0, y0, -5.0), Vec3::new(x0 + 22.0, y1, 5.0)).unwrap(),
+            crate::box_solid(Vec3::new(x0 + 20.0, -90.0, -5.0), Vec3::new(x0 + 25.0, 90.0, 5.0)).unwrap(),
+        ])
+    }
+
+    /// The arc edge of a flat sector (radius `r` about the origin, `h`° to either side of +x)
+    /// extended up to a wall with a rib that stands beside the sector's middle line. The extension
+    /// spreads: it runs out radially, so beside the rib it goes on behind it, and the whole of it up to
+    /// the wall is refused. Natural, Tangent and Curvature continue the plane, and the rib's end
+    /// plane x = `x0` stops them there: the triangle x0² · tan h, as 0.73.0 builds it in Natural.
+    /// An Angle strip at 0° is refused, as in 0.73.0, also with the arc in two pieces, both picked.
+    #[test]
+    fn an_extension_that_spreads_never_goes_on_behind_a_rib() {
+        for (r, h, x0, y0, y1) in [(10.0, 45.0, 20.0, 5.0, 8.0), (50.0, 20.0, 60.0, 6.0, 9.0), (200.0, 5.0, 215.0, 8.0, 11.0)] {
+            let h = f64::to_radians(h);
+            let on = |a: f64| Vec2::new(r * a.det_cos(), r * a.det_sin());
+            let sector = |pieces: usize| {
+                let sweep = 2.0 * h / pieces as f64;
+                let mut outer = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: on(-h) }];
+                outer.extend((0..pieces).map(|i| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: r, start: sweep * i as f64 - h, sweep }));
+                outer.push(Seg2::Line { a: on(h), b: Vec2::new(0.0, 0.0) });
+                patch_region(&Plane::XY, &Region2 { outer: Loop2 { segs: outer }, holes: vec![] }).unwrap()
+            };
+            let wall = ribbed_wall(x0, y0, y1);
+            let whole = [Vec3::new(r, 0.0, 0.0)];
+            let halves = [-0.5 * h, 0.5 * h].map(|a| Vec3::new(on(a).x, on(a).y, 0.0));
+            let want = x0 * x0 * h.det_tan();
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+                let out = extend_surface(&sector(1), &whole, &with(mode, ExtendLimit::UpToBody(&wall), true)).unwrap();
+                assert!(rel(area(&out), want) < 1e-6, "{r} {mode:?}: {} vs {want}", area(&out));
+                let far = measure(&out).unwrap().bbox.max.x;
+                assert!((far - x0).abs() < 1e-6, "{r} {mode:?}: {far}");
+            }
+            for (pieces, at) in [(1, &whole[..]), (2, &halves[..])] {
+                let e = extend_surface(&sector(pieces), at, &law(0.0, ExtendLimit::UpToBody(&wall))).unwrap_err().to_string();
+                assert!(e.contains("runs on past the side of the body"), "{r} {pieces}: {e}");
+            }
+        }
+    }
+
+    /// The same up to a wall with a rib off a straight edge: a flat sheet whose sides widen by 0.3
+    /// a unit (half as wide as 2 + 0.3 x), its edge x = 10 extended past the rib x 20…40, y 4…7,
+    /// that starts inside the edge's own width (5) and ends past it. Natural, Tangent and Curvature
+    /// carry the sides on, and stop on the rib's end plane x = 20: 2 · (2 · 20 + 0.15 · 400) = 200,
+    /// what 0.73.0 builds in Natural, though the edge is straight and the sheet flat and square to
+    /// it all the way to the wall (580 there). An Angle strip runs square to the edge, no wider than
+    /// it: 2 · (2 · 10 + 0.15 · 100) = 70 for the sheet and 10 · 30 less the rib's 20 · 1: 350.
+    #[test]
+    fn an_extension_whose_sides_widen_stops_on_the_end_of_a_rib() {
+        let sheet = floor(&[[0.0, -2.0], [10.0, -5.0], [10.0, 5.0], [0.0, 2.0]]);
+        let (wall, at) = (ribbed_wall(20.0, 4.0, 7.0), [Vec3::new(10.0, 0.0, 0.0)]);
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            let out = extend_surface(&sheet, &at, &with(mode, ExtendLimit::UpToBody(&wall), true)).unwrap();
+            assert!(rel(area(&out), 200.0) < 1e-6, "{mode:?}: {}", area(&out));
+        }
+        let out = extend_surface(&sheet, &at, &law(0.0, ExtendLimit::UpToBody(&wall))).unwrap();
+        assert!(rel(area(&out), 350.0) < 1e-6, "{}", area(&out));
     }
 
     /// A strip that can't be told from the face it leaves is said, never passed: two faces both on

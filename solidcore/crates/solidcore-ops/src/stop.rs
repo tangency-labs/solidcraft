@@ -11,8 +11,7 @@
 //! return; it computes nothing itself.
 //!
 //! An extension of a surface up to a whole body ([`stop_extension`]) stops the same way: its start
-//! is the surface it extends, and on past a cut edge is away from that surface; where that surface
-//! hooks round, so that another part of it is nearer, on along the way the extension runs out.
+//! is the surface it extends, and on past a cut edge is away from that surface.
 //!
 //! Upstream: none (a SolidCraft workflow over `SmApiBooleanWithOptions(SM_BO_IMPRINT)`,
 //! `SmEdgeuse::EvaluateBinormal` and `SmBrep::RemoveFaces`).
@@ -47,9 +46,9 @@ pub const MAX_BODIES: usize = 10_000;
 /// The most start points one [`stop_at_bodies`] takes.
 pub const MAX_STARTS: usize = 100_000;
 
-/// Where along each cut edge an extension's first check ([`runs_away`]) looks at the side a
+/// Where along each cut edge an extension's check ([`stop_extension`]) looks at the side a
 /// kept piece lies on, as fractions of the edge's interval. To Next's check ([`stop_at_bodies`])
-/// and an extension's second ([`within_every_way`]) prove it over the whole edge instead.
+/// proves it over the whole edge instead.
 const SIDE_SAMPLES: [f64; 7] = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
 
 /// How far a kept piece may run on along the walls' direction across a cut edge: the cosine of
@@ -167,14 +166,7 @@ pub fn stop_at_bodies(
         .map(|(e, _)| *e)
         .collect();
     let kept = kept_regions(&cur, &record, &cut, starts)?;
-    runs_on_past(
-        "stop_at_bodies",
-        &cur,
-        &rorder,
-        &listed(&kept, true),
-        &cut_edges,
-        along,
-    )?;
+    runs_on_past(&cur, &rorder, &listed(&kept, true), &cut_edges, along)?;
     taken(cur, &rorder, &kept).map(Some)
 }
 
@@ -188,17 +180,11 @@ pub fn stop_at_bodies(
 /// `long` that continues none of `original`'s) is joined to the surface, or the body cuts
 /// nothing.
 ///
-/// Each kept piece must lie on the start side of every cut edge bounding it, told in one of two
-/// ways, the same one for every edge:
-/// - the kernel's binormal of the edge use, into the piece, never leads away from the original
-///   surface's point nearest the edge there (sampled along the edge); or
-/// - it never runs on along the way the extension runs out, from the edges it left to its far end
-///   ([`ways_out`]), proved over the whole edge as [`stop_at_bodies`] proves it. A surface that
-///   hooks round can have another part of it beyond the body, nearer the cut than the edges the
-///   extension left, so that the first way refuses a piece in front of the body.
-///
-/// A piece that runs on past a side of the body is refused, as [`stop_at_bodies`] refuses it, and
-/// so is a body that cuts the original surface itself. The bodies are unchanged.
+/// Each kept piece must lie on the surface's side of every cut edge bounding it: the kernel's
+/// binormal of the edge use, into the piece, never leads away from the original surface's point
+/// nearest the edge there (sampled along the edge). A piece that runs on past a side of the body
+/// is refused, as [`stop_at_bodies`] refuses it, and so is a body that cuts the original surface
+/// itself. The bodies are unchanged.
 ///
 /// # Errors
 /// - [`Error::Argument`]: no point inside, more than [`MAX_STARTS`] of them, or a coordinate that
@@ -247,20 +233,7 @@ pub fn stop_extension(
     if reached {
         return Ok(None);
     }
-    let whole = listed(&kept, true);
-    if let Err(refused) = runs_away(&cur, &rorder, &whole, &feet) {
-        if !matches!(refused, Error::Unsupported(_)) {
-            return Err(refused);
-        }
-        let ways = ways_out(long, order, original, &before, &border, accept);
-        let cuts: Vec<EdgeId> = feet.iter().map(|(e, _)| *e).collect();
-        match ways.and_then(|ways| within_every_way(&cur, &rorder, &whole, &cuts, &ways)) {
-            Ok(true) => {}
-            Err(stopped @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(stopped),
-            // Not proved, whatever kept it from it: the first check's refusal stands.
-            Ok(false) | Err(_) => return Err(refused),
-        }
-    }
+    runs_away(&cur, &rorder, &listed(&kept, true), &feet)?;
     taken(cur, &rorder, &kept).map(Some)
 }
 
@@ -504,79 +477,6 @@ fn far_edges(
         }
     }
     Ok(far)
-}
-
-/// The directions the extension `long` (its record order `order`) of `original` (record `before`,
-/// order `border`) runs out in: for each edge of its far end ([`far_edges`]), from the nearest
-/// point of the edges the extension left ([`left_edges`]) to that edge's middle. A flat extension
-/// off a straight edge runs this way all over. None where no edge was left or one of the
-/// directions is not found.
-///
-/// # Errors
-/// Those of the measurements.
-fn ways_out(
-    long: &Body,
-    order: &Order,
-    original: &Body,
-    before: &Record,
-    border: &Order,
-    accept: f64,
-) -> Result<Vec<Vec3>> {
-    let left = left_edges(long, original, before, border, accept)?;
-    if left.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut ways = Vec::new();
-    for e in far_edges(long, original, before, border, accept)? {
-        let Some(i) = order.edges.iter().position(|x| *x == e) else {
-            return Ok(Vec::new());
-        };
-        let tip = long.edge_middle(order, i)?;
-        let from = original.closest_to_point(border, &[], &left, tip)?;
-        let Some([x, y, z]) = from.and_then(|c| cad_geom::vector::direction_between(c.to, tip))
-        else {
-            return Ok(Vec::new());
-        };
-        ways.push(Vec3::new(x, y, z));
-    }
-    Ok(ways)
-}
-
-/// The record edges of `original` (record `before`, order `border`) its extension `long` left: the
-/// boundary edges whose middle lies on no boundary edge of `long` (within `accept`).
-fn left_edges(
-    long: &Body,
-    original: &Body,
-    before: &Record,
-    border: &Order,
-    accept: f64,
-) -> Result<Vec<usize>> {
-    let (record, order) = long.to_record()?;
-    let boundary = |r: &Record| -> Vec<usize> {
-        r.edges
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.uses.len() == 1)
-            .map(|(i, _)| i)
-            .collect()
-    };
-    let now = boundary(&record);
-    let mut left = Vec::new();
-    for i in boundary(before) {
-        let middle = original.edge_middle(border, i)?;
-        let mut held = false;
-        for &e in &now {
-            let nearest = long.edge_closest_point(&order, e, middle)?;
-            if nearest.is_some_and(|n| n.distance <= accept) {
-                held = true;
-                break;
-            }
-        }
-        if !held {
-            left.push(i);
-        }
-    }
-    Ok(left)
 }
 
 /// Tags the faces and edges of `cur` (in the record order `mapped`) before the imprints, the
@@ -878,41 +778,12 @@ fn runs_away(cur: &Body, order: &Order, kept: &[usize], feet: &[Feet]) -> Result
     })?
 }
 
-/// Whether no kept face (record faces `kept` of `cur`, order `order`) runs on across one of the
-/// edges the body cut (`cut`) along any of `ways`, the directions the extension runs out in
-/// ([`ways_out`]): proved over each whole edge ([`runs_on_past`]). False for no direction. Every
-/// edge is held against every direction, never one piece's edges against one and another's against
-/// another: a piece that goes round a block and on behind it is in front of the block's near side
-/// and beyond its far side, whichever one direction tells it.
-///
-/// It proves the side of the edges, not the shape between them. A piece behind a block has the
-/// block's near side before it, its far side at its back and another near side ahead, and one
-/// direction passes all three only where the extension turns more than a quarter turn off it and
-/// back again in between: a strip that runs straight never does, and nothing here looks for one
-/// that does.
-///
-/// # Errors
-/// [`runs_on_past`]'s: [`Error::Unsupported`] where a face runs on or its side is not proved.
-fn within_every_way(
-    cur: &Body,
-    order: &Order,
-    kept: &[usize],
-    cut: &[EdgeId],
-    ways: &[Vec3],
-) -> Result<bool> {
-    for &along in ways {
-        runs_on_past("stop_extension", cur, order, kept, cut, along)?;
-    }
-    Ok(!ways.is_empty())
-}
-
 /// Refuses a kept face (record faces `kept` of `cur`, order `order`) that runs on with `along`
 /// across one of the edges a body cut (`cut`): the kernel's binormal of the face's edge use,
 /// pointing into the face, has a part along `along` over [`ON_PAST`] somewhere on the edge. That
 /// is proved over the whole edge, never sampled (the kernel's `side_along`): an edge it cannot
-/// place on either side is refused too, as not proved. `call` is the operation this is done for.
+/// place on either side is refused too, as not proved.
 fn runs_on_past(
-    call: &'static str,
     cur: &Body,
     order: &Order,
     kept: &[usize],
@@ -923,7 +794,7 @@ fn runs_on_past(
         .iter()
         .map(|&f| order::face(order, f))
         .collect::<Result<Vec<_>>>()?;
-    with_body(call, cur, |k, b| {
+    with_body("stop_at_bodies", cur, |k, b| {
         for &f in &faces {
             for e in face::edges(b, f, None, false, None)? {
                 if !cut.contains(&e) {
@@ -1635,167 +1506,6 @@ mod tests {
                 Error::Argument
             );
         }
-    }
-
-    /// A sheet that hooks round over itself: a floor 10 long at z = 0, a wall up to z = 10, a roof
-    /// back to x = 4 and a lip down to z = 6, 20 wide, its lip extended down to z = 0.5. A box with
-    /// its top at z = 2 stops the lip there, 8 long: 20 * (10 + 10 + 6 + 8) = 680. The floor,
-    /// beyond the box, is nearer the cut (2) than the lip's edge is (4), and the lip leads away
-    /// from it; but it comes from its own edge, above, so it does not run on past the box.
-    #[test]
-    fn an_extension_that_hooks_back_toward_its_surface_stops_at_the_body() {
-        all_fixes();
-        let hook = |end: f64| {
-            let points = [
-                [0.0, 0.0],
-                [10.0, 0.0],
-                [10.0, 10.0],
-                [4.0, 10.0],
-                [4.0, end],
-            ];
-            folded(&points, 10.0)
-        };
-        let (short, long) = (hook(6.0), hook(0.5));
-        let (_, order) = long.to_record().unwrap();
-        let slab = make_box([3.0, -12.0, 1.0], [2.0, 24.0, 1.0]).unwrap();
-        let s = stop_extension(&long, &order, &short, &[[7.0, 0.0, 0.0]], &slab)
-            .unwrap()
-            .unwrap();
-        let (area, top) = area_and_top(&s);
-        assert!((area - 680.0).abs() < 1e-6, "{area}");
-        assert!((top - 10.0).abs() < 1e-6, "{top}");
-        assert_eq!(s.from.len(), 4);
-    }
-
-    /// The sheet of the next tests, its floor ending at x = `end`: a lip 17 high at x = 16 down to
-    /// z = 3, a roof 26 long at z = 20, a wall 20 high at x = -10 and the floor z = 0, all 20 wide
-    /// (y -10..10). The floor extended along +x passes 3 under the lip, which is nearer than the
-    /// edge x = 0 it left from x = 8.3 on.
-    fn hooked_floor(end: f64) -> Body {
-        let points = [
-            [16.0, 3.0],
-            [16.0, 20.0],
-            [-10.0, 20.0],
-            [-10.0, 0.0],
-            [end, 0.0],
-        ];
-        folded(&points, 10.0)
-    }
-
-    /// The area of `hooked_floor(0)` extended to x = 40 and stopped at `body`, all three turned by
-    /// `turn` first, or the refusal.
-    fn hooked_floor_up_to(
-        body: &Body,
-        turn: Option<&crate::affine::Matrix>,
-    ) -> Result<Option<f64>> {
-        let (short, long, body) = (hooked_floor(0.0), hooked_floor(40.0), body.copy()?);
-        let mut inside = [-5.0, 0.0, 0.0];
-        if let Some(m) = turn {
-            for b in [&short, &long, &body] {
-                b.transform(m)?;
-            }
-            // p' = p A + t, the matrix's rows the images of x, y and z and the translation
-            inside = std::array::from_fn(|k| -5.0 * m[0][k] + m[3][k]);
-        }
-        let (_, order) = long.to_record()?;
-        let stopped = stop_extension(&long, &order, &short, &[inside], &body)?;
-        Ok(stopped.map(|s| area_and_top(&s).0))
-    }
-
-    /// A body in two steps in the way of the floor of [`hooked_floor`], itself 20 * 73 = 1460. The
-    /// first step's near side is x = 10 over half the strip's width, the second's is farther on over
-    /// all of it.
-    /// - A block x 10..12 joined beside the strip to a wall x = 30: the strip passes the block by
-    ///   and stops at the wall, so the part behind the block (x 12..30) is joined to it round the
-    ///   block's side. Kept, it would run on behind the block, 20 * 30 - 10 * 2 = 580 more:
-    ///   refused. The block's near side alone leads away from the lip, the nearest part of
-    ///   the sheet, and its far side alone away from the edge x = 0; only one reference for both
-    ///   tells it.
-    /// - A stair, the second step x = 14 right behind the first: 10 * 10 + 10 * 14 = 240 more.
-    /// - One block x 10..12 across the strip: 200 more.
-    ///
-    /// The same with the first step on the other half, and with everything turned.
-    #[test]
-    fn an_extension_off_a_hooked_sheet_never_runs_on_behind_a_block() {
-        all_fixes();
-        let turn = crate::affine::rotation([3.0, -7.0, 2.0], [1.0, 2.0, 3.0], 0.65).unwrap();
-        let block =
-            |x: f64, y: f64, dx: f64, dy: f64| make_box([x, y, -5.0], [dx, dy, 7.0]).unwrap();
-        let round = |low: bool| {
-            let (first, beside) = if low { (-15.0, -15.0) } else { (0.0, 12.0) };
-            union_all(vec![
-                block(10.0, first, 2.0, 15.0),
-                block(12.0, beside, 18.0, 3.0),
-                block(30.0, -15.0, 2.0, 30.0),
-            ])
-            .unwrap()
-        };
-        let stair = |low: bool| {
-            let first = if low { -15.0 } else { 0.0 };
-            union_all(vec![
-                block(10.0, first, 4.0, 15.0),
-                block(14.0, -15.0, 6.0, 30.0),
-            ])
-            .unwrap()
-        };
-        for turn in [None, Some(&turn)] {
-            for low in [true, false] {
-                let e = hooked_floor_up_to(&round(low), turn).unwrap_err();
-                assert!(
-                    e.to_string().contains("runs on past the side"),
-                    "{low}: {e}"
-                );
-                let area = hooked_floor_up_to(&stair(low), turn).unwrap().unwrap();
-                assert!((area - 1700.0).abs() < 1e-6, "{low}: {area}");
-            }
-            let one = block(10.0, -15.0, 2.0, 30.0);
-            let area = hooked_floor_up_to(&one, turn).unwrap().unwrap();
-            assert!((area - 1660.0).abs() < 1e-6, "{area}");
-        }
-    }
-
-    /// The side the hooked floor's strip lies on is proved along the whole cut, not at points. A
-    /// block's near side is the cubic Bezier (x along the strip, y across it) through (10, -12.9275),
-    /// (11, 18.6075), (12, -6.1075), (13, 12.9275): `y' = 300 (t - 0.53) (t - 0.595)`, so it turns
-    /// back across the strip only for t in (0.53, 0.595), where a sliver of the strip lies behind
-    /// the block, its binormal's part along +x up to `0.317 / |(3, 0.317)| = 0.105`. At the eighths
-    /// of the cut (y -10..10, t 0.0328..0.9411) that part is at most -0.0388. Refused. With the middle
-    /// points on the line from end to end, x = 11.5 + 3 y / 25.855, the mean length over
-    /// y -10..10 is 11.5: 20 * (73 + 11.5) = 1690.
-    #[test]
-    fn an_extension_off_a_hooked_sheet_is_held_along_the_whole_cut() {
-        all_fixes();
-        let block = |y1: f64, y2: f64| {
-            let at = |x: f64, y: f64| [x, y, -5.0];
-            let (lo, hi) = (-12.9275, 12.9275);
-            let near = [(10.0, lo), (11.0, y1), (12.0, y2), (13.0, hi)];
-            let line = |start, end| Curve::Line { start, end };
-            let profile = [
-                Curve::Nurbs {
-                    degree: 3,
-                    points: near.iter().map(|(x, y)| [*x, *y, -5.0, 1.0]).collect(),
-                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-                },
-                line(at(13.0, hi), at(20.0, hi)),
-                line(at(20.0, hi), at(20.0, lo)),
-                line(at(20.0, lo), at(10.0, lo)),
-            ];
-            extrude(
-                &profile,
-                [0.0, 0.0, 1.0],
-                7.0,
-                0.0,
-                DraftCorner::Curvature,
-                true,
-            )
-            .unwrap()
-        };
-        let e = hooked_floor_up_to(&block(18.6075, -6.1075), None).unwrap_err();
-        assert!(e.to_string().contains("runs on past the side"), "{e}");
-        let third = 25.855 / 3.0;
-        let even = block(-12.9275 + third, 12.9275 - third);
-        let area = hooked_floor_up_to(&even, None).unwrap().unwrap();
-        assert!((area - 1690.0).abs() < 1e-6, "{area}");
     }
 
     /// The sheet 0..20 x 0..20 at z = 0 extended to x = 100 meets the box x 30..34, y 5..11,

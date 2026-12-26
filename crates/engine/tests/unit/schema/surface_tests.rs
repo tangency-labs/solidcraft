@@ -1086,6 +1086,77 @@ fn a_lidded_cylinder_curvature_extend_and_offset_saved_by_0_70_0_opens_without_w
     assert!((oa - offset_area).abs() < 1e-6 && of == 1 && oe == 4, "Offset Body1 changed: area={oa} faces={of} edges={oe}");
 }
 
+/// `surface-extend-spreading-beside-a-rib-0.73.0.sc` and `surface-extend-widening-beside-a-rib-0.73.0.sc`
+/// were saved by the SolidCraft 0.73.0 release CLI. Each holds a flat sheet on XY extended (Natural)
+/// up to a wall x = 40 with a rib from it back to x = 20, which stands beside the sheet's middle
+/// line and stops the extension on its end plane x = 20:
+/// - a sector of radius 10, 45° to either side of +x, its arc extended: the triangle 20 · 20 = 400;
+/// - a sheet half as wide as 2 + 0.3 x, its edge x = 10 extended: 2 · (2 · 20 + 0.15 · 400) = 200.
+///
+/// Opened now they rebuild as they were saved, with nothing said: the extension never goes on past
+/// the rib to the wall, behind it (the sector) or beside it.
+#[test]
+fn natural_extends_beside_a_rib_saved_by_0_73_0_rebuild_as_saved() {
+    for (file, want) in [("surface-extend-spreading-beside-a-rib-0.73.0.sc", 400.0), ("surface-extend-widening-beside-a-rib-0.73.0.sc", 200.0)] {
+        let measure = |s: &mut Session| {
+            let m = s.execute("inspect.measure", &json!({"bodies": ["P"]})).unwrap();
+            m["bodies"][0]["area_mm2"].as_f64().unwrap()
+        };
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let shown = measure(&mut opened);
+        assert!((shown - want).abs() < 1e-6, "{file}: shown as saved: {shown}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.is_empty(), "{file}: {said:?}");
+        let now = measure(&mut opened);
+        assert!((now - want).abs() < 1e-6, "{file}: rebuilt: {now}");
+        // Computed again from its own history, not taken from the file.
+        let cold = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+        let built = solidcraft_kernel::measure(&cold.world_state().unwrap().body("P").unwrap().body).unwrap().area;
+        assert!((built - want).abs() < 1e-6, "{file}: computed again: {built}");
+    }
+}
+
+/// A Natural extension that folds back is never kept behind a block. The sheet, 20 high, is one
+/// B-spline face that hooks round; its end span is x = 5 (t³ - 6 t² + 9 t), y = 4 t, up to t = 0, and
+/// goes on as that polynomial: out to x = 20 (t = 1), back to x = 0 (t = 3) and out again. The body
+/// is a block x 15…22, y 0…9 across the lower half of the first bend, joined below the sheet to a
+/// wall x 12…30, y 13…22, which the extension meets coming out again, behind the block. 0.73.0
+/// refuses it, and so it stays.
+#[test]
+fn a_natural_extension_that_folds_back_is_refused_behind_a_block() {
+    let block = |name: &str, x: [i32; 2], y: [i32; 2], height: i32| {
+        let size = json!({
+            "corner": [x[0], y[0], -5], "length": x[1] - x[0], "width": y[1] - y[0], "height": height, "operation": "new", "body_name": name
+        });
+        ("solid.box", size)
+    };
+    let mut s = session(
+        ParamCheck::Strict,
+        &[
+            ("sketch.create", json!({"name": "S", "plane": "XY"})),
+            (
+                "sketch.spline.control_knots",
+                json!({
+                    "points": [[18, -2], [18, -17], [18, -45], [-38, -45], [-43.75, -8.0 / 3.0], [-17.5, -4.0 / 3.0], [-7.5, -2.0 / 3.0], [0, 0]],
+                    "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3]
+                }),
+            ),
+            ("sketch.finish", json!({})),
+            ("surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "P", "curves": ["s1"]})),
+            block("B", [15, 22], [0, 9], 15),
+            block("Wall", [12, 30], [13, 22], 30),
+            block("Bar", [15, 22], [0, 22], 4),
+            ("solid.combine", json!({"target": "B", "tools": ["Wall", "Bar"], "operation": "join"})),
+        ],
+    );
+    let extend = json!({"body": "P", "edges": [[0, 0, 10]], "mode": "natural", "up_to": {"body": "B"}});
+    let e = s.execute("surface.extend", &extend).unwrap_err().to_string();
+    assert!(e.contains("runs on past the side of the body"), "{e}");
+}
+
 // Stitch's `stays_surface` (#34050): the closed surface body it keeps is trimmed, thickened,
 // matched and weighed as a surface. These need only the public API, so they are here and not
 // in the library's own tests.
