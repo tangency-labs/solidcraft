@@ -3468,7 +3468,9 @@ impl OffsetExecutive {
                 for tried in [Some(behind), Some(under), None] {
                     let look = tried
                         .as_ref()
-                        .map_or(along_walls, |points| !points.is_empty());
+                        // (the pieces dropped can all lie beside a corner, where they show
+                        // nothing, so the walls' own points are tried as well)
+                        .is_none_or(|points| !points.is_empty());
                     lost = lost
                         || look
                             && super::cavity::solid_where_hollow(
