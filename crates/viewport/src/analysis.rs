@@ -34,7 +34,16 @@ pub enum AnalysisMode {
     /// true. Triangles without values (unmeasured or excluded by `edge_margin`) draw in the
     /// body's own colour.
     Thickness { low: f64, high: f64, clip_low: bool, focus: bool },
+    /// A distance with a side at each mesh vertex, coloured from `low` to `high` as
+    /// [`Self::Values`] colours, values past either end in its colour. A triangle with a corner of
+    /// [`NOT_COMPARED`] draws in the body's own colour, hatched; one with a value that is no
+    /// number, and a mesh without values, in the body's own colour alone.
+    Distance { low: f64, high: f64 },
 }
+
+/// The value of a vertex of a body coloured by distances ([`AnalysisMode::Distance`]) that has
+/// nothing opposite it.
+pub const NOT_COMPARED: f32 = 1e30;
 
 /// A surface analysis shading a picture: the mode and its colours.
 #[derive(Clone, Copy, Debug, PartialEq)]

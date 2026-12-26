@@ -51,6 +51,341 @@ fn a_box_and_its_copy_are_identical() {
     assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
 }
 
+/// A sheet over the line `from` to `to` ([x, z], mm), `y` ([start, length]) wide.
+fn sheet(s: &mut Session, name: &str, from: [f64; 2], to: [f64; 2], y: [f64; 2]) {
+    run(s, "sketch.create", json!({"plane": "XZ", "offset": y[0], "name": format!("{name} line")}));
+    let line = run(s, "sketch.line", json!({"points": [from, to]}))["created"]["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": format!("{name} line"), "curves": [line], "distance": y[1], "body_name": name}));
+}
+
+/// An open cylinder surface round the Z axis, 20 mm long.
+fn tube(s: &mut Session, name: &str, diameter: f64) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": format!("{name} circle")}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "diameter": diameter}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": format!("{name} circle"), "distance": 20, "body_name": name}));
+}
+
+/// The map alone of `a` against `b`, with the settings `map`.
+fn map(s: &mut Session, a: &str, b: &str, mut map: Value) -> Value {
+    map["only"] = json!(true);
+    let r = run(s, "inspect.compare", json!({"a": a, "b": b, "map": map}));
+    assert_eq!(r.as_object().map(serde_json::Map::len), Some(1), "the map alone: {r}");
+    r["map"].clone()
+}
+
+/// The largest distance of a map with its side, the mean, and the point the largest is at.
+fn largest_and_mean(m: &Value) -> (f64, f64, [f64; 3]) {
+    let m = &m["measured"];
+    let sides = [&m["largest_positive"], &m["largest_negative"]];
+    let far = sides.into_iter().filter(|d| !d.is_null()).max_by(|a, b| f(&a["distance_mm"]).abs().total_cmp(&f(&b["distance_mm"]).abs()));
+    let far = far.unwrap_or(&Value::Null);
+    (f(&far["distance_mm"]), f(&m["mean_mm"]), std::array::from_fn(|k| f(&far["at"][k])))
+}
+
+/// Turn body `name`'s normals round where a map against it reads `sign` the other way.
+fn facing(s: &mut Session, name: &str, got: f64) {
+    if got < 0.0 {
+        run(s, "surface.reverse_normal", json!({"body": name}));
+    }
+}
+
+/// #40207's table: a sheet moved up by 0.3 mm, the same sheet tilted by 0.4 mm over its length
+/// against a larger flat one, and an open cylinder 0.2 mm larger in diameter. Plus is the side
+/// the other surface's normals point to, so turning that surface round changes the sign, and in
+/// the first and the last case so does swapping the two; the size stays.
+#[test]
+fn a_map_measures_the_distances_worked_out_by_hand() {
+    let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-3, "{got} is not {want}");
+
+    let mut s = Session::default();
+    sheet(&mut s, "Flat", [0.0, 0.0], [40.0, 0.0], [0.0, 30.0]);
+    sheet(&mut s, "Up", [0.0, 0.3], [40.0, 0.3], [0.0, 30.0]);
+    let first = largest_and_mean(&map(&mut s, "Up", "Flat", json!({}))).0;
+    facing(&mut s, "Flat", first);
+    facing(&mut s, "Up", first);
+    let m = map(&mut s, "Up", "Flat", json!({}));
+    let (largest, mean, _) = largest_and_mean(&m);
+    near(largest, 0.3);
+    near(mean, 0.3);
+    assert!(m["measured"]["largest_negative"].is_null(), "{m}");
+    assert!((f(&m["measured"]["compared_area_mm2"]) - 1200.0).abs() < 1e-6, "{m}");
+    assert_eq!(m["measured"]["not_compared"], json!({"area_mm2": 0.0, "faces": []}), "{m}");
+    // Fitted: as far as the largest, the same both ways.
+    near(f(&m["range_mm"][0]), -0.3);
+    near(f(&m["range_mm"][1]), 0.3);
+    let (largest, mean, _) = largest_and_mean(&map(&mut s, "Flat", "Up", json!({})));
+    near(largest, -0.3);
+    near(mean, -0.3);
+
+    let mut s = Session::default();
+    sheet(&mut s, "Plane", [-10.0, 0.0], [50.0, 0.0], [-10.0, 50.0]);
+    sheet(&mut s, "Tilted", [0.0, 0.0], [40.0, 0.4], [0.0, 30.0]);
+    let first = largest_and_mean(&map(&mut s, "Tilted", "Plane", json!({}))).0;
+    facing(&mut s, "Plane", first);
+    let m = map(&mut s, "Tilted", "Plane", json!({}));
+    let (largest, mean, at) = largest_and_mean(&m);
+    near(largest, 0.4);
+    near(mean, 0.2);
+    near(at[0], 40.0);
+
+    let mut s = Session::default();
+    tube(&mut s, "Inner", 20.0);
+    tube(&mut s, "Outer", 20.2);
+    let first = largest_and_mean(&map(&mut s, "Outer", "Inner", json!({}))).0;
+    facing(&mut s, "Inner", first);
+    facing(&mut s, "Outer", first);
+    let (largest, mean, _) = largest_and_mean(&map(&mut s, "Outer", "Inner", json!({})));
+    near(largest, 0.1);
+    near(mean, 0.1);
+    let (largest, mean, _) = largest_and_mean(&map(&mut s, "Inner", "Outer", json!({})));
+    near(largest, -0.1);
+    near(mean, -0.1);
+}
+
+/// What the view colours by is the distance at each point of the mesh, with no jump from one
+/// triangle to the next: on a tilted sheet it is a hundredth of x everywhere, so 0.2 mm at x = 20,
+/// though the sheet's shape needs two triangles only. The largest value marked is the reply's.
+#[test]
+fn a_map_colours_a_tilted_sheet_evenly() {
+    let mut s = Session::default();
+    sheet(&mut s, "Plane", [-10.0, 0.0], [50.0, 0.0], [-10.0, 50.0]);
+    sheet(&mut s, "Tilted", [0.0, 0.0], [40.0, 0.4], [0.0, 30.0]);
+    let m = map(&mut s, "Tilted", "Plane", json!({"range_mm": [-0.4, 0.4]}));
+    let side = largest_and_mean(&m).0.signum();
+    let shown = s.distances_on("Tilted").expect("the first body is coloured");
+    assert!(s.distances_on("Plane").is_none() && s.under_distances("Plane") && !s.under_distances("Tilted"));
+    assert_eq!(serde_json::to_value(&shown.measured).unwrap(), m["measured"]);
+    let mesh = shown.mesh.as_ref().expect("a mesh to colour");
+    assert_eq!(mesh.positions.len(), shown.values.len());
+    for (p, v) in mesh.positions.iter().zip(shown.values.iter()) {
+        assert!((f64::from(*v) - side * 0.01 * p.x).abs() < 1e-5, "{v} at {p:?}");
+    }
+    let widest = |t: &[u32; 3]| {
+        let x = t.map(|k| mesh.positions[k as usize].x);
+        x.into_iter().fold(f64::MIN, f64::max) - x.into_iter().fold(f64::MAX, f64::min)
+    };
+    let widest = mesh.triangles.iter().map(widest).fold(0.0, f64::max);
+    assert!(widest < 2.0, "no triangle spans more than a twentieth of the colours: {widest}");
+    let mode = s.analysis_mode();
+    assert_eq!(mode, Some(solidcraft_viewport::AnalysisMode::Distance { low: -0.4, high: 0.4 }));
+}
+
+/// A part of `a` with nothing of `b` opposite it has no colour, and counts in neither the largest
+/// distance nor the mean: past `b`'s free edge, or further than `within_mm`.
+#[test]
+fn a_part_with_nothing_opposite_is_not_compared() {
+    let mut s = Session::default();
+    sheet(&mut s, "Half", [0.0, 0.0], [20.0, 0.0], [0.0, 30.0]);
+    sheet(&mut s, "Up", [0.0, 0.3], [40.0, 0.3], [0.0, 30.0]);
+    let m = map(&mut s, "Up", "Half", json!({}));
+    let (largest, mean, _) = largest_and_mean(&m);
+    assert!((largest.abs() - 0.3).abs() < 1e-3 && (mean - largest).abs() < 1e-3, "{m}");
+    let not = &m["measured"]["not_compared"];
+    // The samples stand for cells half a millimetre wide.
+    assert!((f(&not["area_mm2"]) - 600.0).abs() <= 15.0 && not["faces"] == json!([0]), "{m}");
+    let shown = s.distances_on("Up").expect("coloured");
+    let mesh = shown.mesh.as_ref().expect("a mesh to colour");
+    for (p, v) in mesh.positions.iter().zip(shown.values.iter()) {
+        assert_eq!(*v == solidcraft_viewport::NOT_COMPARED, p.x > 20.011, "{v} at {p:?}");
+    }
+
+    sheet(&mut s, "Plane", [-10.0, 0.0], [50.0, 0.0], [-10.0, 50.0]);
+    sheet(&mut s, "Tilted", [0.0, 0.0], [40.0, 0.4], [0.0, 30.0]);
+    let m = map(&mut s, "Tilted", "Plane", json!({"within_mm": 0.2}));
+    let (largest, mean, at) = largest_and_mean(&m);
+    assert!((largest.abs() - 0.2).abs() < 0.006 && (mean.abs() - 0.1).abs() < 0.003 && (at[0] - 20.0).abs() < 0.6, "{m}");
+    assert!((f(&m["measured"]["not_compared"]["area_mm2"]) - 600.0).abs() <= 15.0, "{m}");
+}
+
+/// The map is view state: turning it on and off again leaves the design as it was, with no undo
+/// step, and the rest of the reply says what it says without it.
+#[test]
+fn a_map_leaves_the_design_and_the_reply_as_they_are() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 6, "width": 5, "height": 2, "corner": [5, 5, 10], "operation": "join", "targets": ["A (2)"]}));
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let plain = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)"}));
+    let mut with = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)", "map": true}));
+    let m = with.as_object_mut().and_then(|o| o.remove("map")).expect("a map");
+    assert_eq!(plain, with);
+    assert_eq!((&m["body"], &m["to"]), (&json!("A"), &json!("A (2)")), "{m}");
+    // The boss stands on a's top, over 6 x 5 mm of it: those points are inside `A (2)`.
+    let deep = &m["measured"]["largest_negative"];
+    assert!((f(&deep["distance_mm"]) + 2.0).abs() < 1e-3 && (f(&deep["at"][2]) - 10.0).abs() < 1e-9, "{m}");
+    assert!(m["measured"]["largest_positive"].is_null(), "{m}");
+    assert!(s.analysis.is_some());
+    assert_eq!(run(&mut s, "inspect.compare", json!({"clear": true})), json!({"map": null}));
+    assert!(s.analysis.is_none() && s.distances_on("A").is_none() && !s.under_distances("A (2)"));
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo);
+    // Clearing it leaves another analysis on.
+    run(&mut s, "inspect.zebra", json!({}));
+    run(&mut s, "inspect.compare", json!({"clear": true}));
+    assert!(s.analysis.is_some());
+}
+
+/// The bodies of the map on, while it colours the first.
+fn coloured(s: &Session) -> Option<[&str; 2]> {
+    let asked = s.distances_asked()?;
+    s.distances_on(&asked.a).map(|_| [asked.a.as_str(), asked.b.as_str()])
+}
+
+/// The map stays on its two bodies when they are renamed, through undo, redo and a restored
+/// checkpoint too, without measuring them again.
+#[test]
+fn a_map_follows_its_bodies_through_undo_redo_and_checkpoints() {
+    let mut s = two_boxes();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    map(&mut s, "A", "A (2)", json!({}));
+    let measured = s.distances_kept().expect("measured");
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Old"}));
+    assert_eq!(coloured(&s), Some(["Old", "A (2)"]));
+    run(&mut s, "body.rename", json!({"body": "A (2)", "name": "New"}));
+    for (command, bodies) in
+        [("edit.undo", ["Old", "A (2)"]), ("edit.undo", ["A", "A (2)"]), ("edit.redo", ["Old", "A (2)"]), ("edit.redo", ["Old", "New"])]
+    {
+        run(&mut s, command, json!({}));
+        assert_eq!(coloured(&s), Some(bodies), "{command}");
+        assert!(s.under_distances(bodies[1]), "{command}");
+    }
+    assert!(std::sync::Arc::ptr_eq(&measured, &s.distances_kept().expect("kept")), "the same measurement");
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+}
+
+/// A body of a second placement keeps its map under its placed name, whether its definition or its
+/// component is renamed, there and back; so does a view that was not shown meanwhile.
+#[test]
+fn a_map_follows_the_names_of_placed_bodies() {
+    let mut s = Session::default();
+    let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 0, 0.3]}));
+    map(&mut s, "A (K:2)", "A", json!({}));
+    let left = s.inspect();
+    let renamed = |s: &mut Session, id: &str, p: Value, bodies: [&str; 2]| {
+        run(s, id, p.clone());
+        assert_eq!(coloured(s), Some(bodies), "{id} {p}");
+        let shown = s.inspect();
+        s.set_inspect(left.clone());
+        assert_eq!(coloured(s), Some(bodies), "{id} {p}, not shown meanwhile");
+        s.set_inspect(shown);
+    };
+    renamed(&mut s, "body.rename", json!({"body": "A", "name": "Plate"}), ["Plate (K:2)", "Plate"]);
+    renamed(&mut s, "component.rename", json!({"component": component, "name": "Spare"}), ["Plate (Spare:2)", "Plate"]);
+    renamed(&mut s, "edit.undo", json!({}), ["Plate (K:2)", "Plate"]);
+    renamed(&mut s, "edit.undo", json!({}), ["A (K:2)", "A"]);
+    renamed(&mut s, "edit.redo", json!({}), ["Plate (K:2)", "Plate"]);
+}
+
+/// Each view of a design keeps the two bodies it compares, under the names they get while another
+/// view is shown.
+#[test]
+fn each_view_keeps_the_bodies_it_compares() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "C"}));
+    map(&mut s, "A", "A (2)", json!({}));
+    let first = s.inspect();
+    map(&mut s, "C", "A", json!({}));
+    let second = s.inspect();
+    s.set_inspect(first);
+    assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Tmp"}));
+    run(&mut s, "body.rename", json!({"body": "C", "name": "A"}));
+    run(&mut s, "body.rename", json!({"body": "Tmp", "name": "C"}));
+    assert_eq!(coloured(&s), Some(["C", "A (2)"]));
+    let first = s.inspect();
+    s.set_inspect(second);
+    assert_eq!(coloured(&s), Some(["A", "C"]));
+    s.set_inspect(first);
+    assert_eq!(coloured(&s), Some(["C", "A (2)"]));
+}
+
+/// The second body is left out of a picture only while the first is drawn there: hidden, or at
+/// 0 %, the first covers nothing.
+#[test]
+fn the_second_body_is_left_out_only_while_the_first_is_drawn() {
+    let mut s = two_boxes();
+    map(&mut s, "A", "A (2)", json!({}));
+    let drawn = |s: &Session| {
+        let st = s.world_state().unwrap();
+        crate::view::visible_body_meshes(s, &st).map(|(_, b)| b.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&s), ["A"]);
+    run(&mut s, "browser.opacity", json!({"percent": 0, "bodies": ["A"]}));
+    assert_eq!(drawn(&s), ["A (2)"]);
+    run(&mut s, "browser.opacity", json!({"percent": 100, "bodies": ["A"]}));
+    assert_eq!(drawn(&s), ["A"]);
+    run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+    assert_eq!(drawn(&s), ["A (2)"]);
+}
+
+/// The first picture of a map nothing has measured yet has the range fitted to what it measures.
+#[test]
+fn the_first_picture_has_the_fitted_range() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "C"}));
+    s.show_compare_map(&json!({"a": "C", "b": "A", "map": {"only": true}}));
+    assert!(s.distances_asked().is_some() && s.distances_kept().is_none(), "asked for, not measured");
+    let scene = crate::view::scene(&s, &solidcraft_viewport::Camera::default()).unwrap();
+    let mode = scene.analysis.map(|a| a.mode);
+    let Some(solidcraft_viewport::AnalysisMode::Distance { low, high }) = mode else { panic!("{mode:?}") };
+    assert!((low + 0.3).abs() < 1e-6 && (high - 0.3).abs() < 1e-6, "{low} to {high}");
+}
+
+/// A comparison that is refused or stopped leaves the view as it was: another analysis, or the
+/// map of two other bodies.
+#[test]
+fn a_refused_or_stopped_map_leaves_the_view_as_it_was() {
+    let mut s = two_boxes();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "C"}));
+    let fails = |s: &mut Session| {
+        let refused = json!({"a": "C", "b": "nope", "map": {"only": true}});
+        assert!(s.execute("inspect.compare", &refused).is_err());
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let asked = json!({"a": "C", "b": "A", "map": {"only": true}});
+        let stopped = solidcraft_doc::progress::watch(progress, || s.execute("inspect.compare", &asked));
+        assert!(stopped.is_err(), "{stopped:?}");
+    };
+    run(&mut s, "inspect.zebra", json!({}));
+    let zebra = s.analysis;
+    fails(&mut s);
+    assert_eq!(s.analysis, zebra);
+    map(&mut s, "A", "A (2)", json!({}));
+    fails(&mut s);
+    assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+}
+
+/// What a copy of the session answered shows in it afterwards, on the same bodies though they were
+/// renamed meanwhile, unless an analysis was chosen since it was asked. Of two answers the one
+/// asked for last stays, whichever comes in first.
+#[test]
+fn an_answer_shows_unless_another_analysis_was_chosen_since() {
+    let mut s = two_boxes();
+    let answered = |s: &Session, a: &str, b: &str| {
+        let choice = Session::next_analysis_choice();
+        let asked = json!({"a": a, "b": b, "map": {"only": true}});
+        let mut copy = s.scratch();
+        run(&mut copy, "inspect.compare", asked.clone());
+        (asked, copy.inspect(), choice)
+    };
+    let first = answered(&s, "A", "A (2)");
+    let second = answered(&s, "A (2)", "A");
+    assert!(s.analysis.is_none(), "nothing shows yet");
+    run(&mut s, "body.rename", json!({"body": "A", "name": "Old"}));
+    s.show_compared(&second.0, &second.1, second.2);
+    assert_eq!(coloured(&s), Some(["A (2)", "Old"]));
+    s.show_compared(&first.0, &first.1, first.2);
+    assert_eq!(coloured(&s), Some(["A (2)", "Old"]), "asked for before the one shown");
+    let late = answered(&s, "Old", "A (2)");
+    run(&mut s, "inspect.zebra", json!({}));
+    let zebra = s.analysis;
+    s.show_compared(&late.0, &late.1, late.2);
+    assert_eq!(s.analysis, zebra, "chosen since");
+}
+
 #[test]
 fn a_pocket_is_material_only_the_plain_box_has() {
     // b has a 10 x 8 x 0.5 pocket in its top: 40 mm³ that only a has.

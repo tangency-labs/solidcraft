@@ -170,6 +170,17 @@ impl VisibilityIndex {
 /// The bodies' names in the placed design, by body and placement ([`Session::placed_body_names`]).
 pub(crate) type PlacedNames = std::collections::HashMap<(String, Vec<u64>), String>;
 
+/// The name of body `body` in the placement `path` in `names`, though the placement was put into
+/// another component or taken out of one since.
+pub(crate) fn name_in_placement<'a>(names: &'a PlacedNames, body: &str, path: &[u64]) -> Option<&'a String> {
+    names.get(&(body.to_owned(), path.to_vec())).or_else(|| {
+        // Its path then ends in the old one, or the old one in it. Another copy's path does neither.
+        let regrouped = |now: &Vec<u64>| now.ends_with(path) || path.ends_with(now);
+        let mut moved = names.iter().filter(|((name, now), _)| name == body && regrouped(now));
+        moved.next().filter(|_| moved.next().is_none()).map(|(_, name)| name)
+    })
+}
+
 /// What marks bodies by their placed names: hidden, locked, drawn see-through (percent).
 pub(crate) struct BodyMarks {
     pub hidden: Vec<String>,
@@ -613,12 +624,14 @@ impl Session {
         renames: &std::collections::BTreeMap<String, String>,
     ) {
         self.rename_comb_bodies(renames);
-        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        let wanted: std::collections::BTreeSet<&str> =
+            self.control_nets.iter().map(|k| &k.body).chain(self.distances.bodies()).map(String::as_str).collect();
         if wanted.is_empty() {
             return;
         }
         let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
         self.rename_control_nets(&names);
+        self.distances.rename(renames, &names);
     }
 
     fn rename_control_nets(&mut self, names: &std::collections::BTreeMap<String, String>) {
@@ -726,6 +739,7 @@ impl Session {
             .chain(self.opacity_base.bodies().keys())
             .chain(self.visibility.locked_bodies.iter())
             .chain(self.control_nets.iter().map(|k| &k.body))
+            .chain(self.distances.bodies())
             .map(String::as_str)
             .collect();
         wanted.extend(selected);
@@ -733,6 +747,7 @@ impl Session {
             return;
         }
         let (names, destinations) = self.placed_body_renames(previous, state, renames, &wanted);
+        self.distances.rename(renames, &names);
         if names.is_empty() && destinations.is_empty() {
             return;
         }

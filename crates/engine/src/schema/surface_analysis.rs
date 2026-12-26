@@ -261,6 +261,11 @@ pub enum Analysis {
         focus: bool,
         edge_margin: f64,
     },
+    /// Compare Bodies' map (`inspect.compare`): the distances its colours run between (mm);
+    /// `null` for as far as the largest distance.
+    Distance {
+        range: Option<[f64; 2]>,
+    },
 }
 #[derive(Serialize, JsonSchema)]
 pub struct AnalysisResult {

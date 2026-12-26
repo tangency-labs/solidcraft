@@ -1907,6 +1907,7 @@ pub fn analysis_uniform(mode: Option<solidcraft_viewport::AnalysisMode>, access:
         Some(A::Curvature { radius }) => [3.0, radius as f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Environment) => [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Values { low, high }) => [6.0, low as f32, high as f32, 0.0, 0.0, 0.0, 1.0, 0.0],
+        Some(A::Distance { low, high }) => [6.0, low as f32, high as f32, 1.0, 0.0, 0.0, 1.0, 0.0],
         Some(A::Thickness { low, high, clip_low, focus }) => {
             [8.0, low as f32, high as f32, 0.0, if clip_low { 1.0 } else { 0.0 }, if focus { 1.0 } else { 0.0 }, 1.0, 0.0]
         }
