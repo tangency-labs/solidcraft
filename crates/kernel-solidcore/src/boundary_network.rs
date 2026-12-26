@@ -13,13 +13,15 @@
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::network::{
-    self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SourceRefusal,
+    self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SideNote, SourceRefusal,
 };
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
 use solidcraft_smlib::flat::MAX_TOLERANCE;
+
+use solidcraft_kernel_api::op_values::BoundaryNote;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
@@ -324,6 +326,21 @@ fn edge_chain(body: &Body, at: &[Vec3]) -> Result<crate::surfaces::Chain> {
 /// need two curves each way and G1 only, and are refused where the two faces at a corner have
 /// no common tangent plane.
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
+    boundary_surface_noted(u, v).map(|(body, _)| body)
+}
+
+/// What the kernel says of a conditioned side, naming its curve by label.
+fn side_note(n: SideNote, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> BoundaryNote {
+    match n {
+        SideNote::Eased { curve, strength } => BoundaryNote::Eased { label: label_of(curve, u, v), strength },
+        SideNote::TurnsBack { curve } => BoundaryNote::TurnsBack { label: label_of(curve, u, v) },
+    }
+}
+
+/// [`boundary_surface`] with what a caller may want to say of the surface that was built
+/// ([`BoundaryNote`]): a side whose tangent was shortened because the full one turned the surface
+/// back over itself, or one beside which it turns back whatever the length (#37172).
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<BoundaryNote>)> {
     for c in u.iter().chain(v) {
         if let CurveSource::Edges { body, .. } = &c.source {
             body.require_brep("boundary surface")?;
@@ -393,7 +410,8 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         };
         let (nu, starts_u): (Vec<OpsCurve>, Vec<Option<Vec3>>) = u.iter().map(&mut to_net).collect::<Result<Vec<_>>>()?.into_iter().unzip();
         let (nv, starts_v): (Vec<OpsCurve>, Vec<Option<Vec3>>) = v.iter().map(&mut to_net).collect::<Result<Vec<_>>>()?.into_iter().unzip();
-        let (record, placed) = ops_net::boundary_surface_with_sides(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| ops_error(e, u, v))?;
+        let (record, placed, notes) = ops_net::boundary_surface_noted(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| ops_error(e, u, v))?;
+        let notes: Vec<BoundaryNote> = notes.into_iter().map(|n| side_note(n, u, v)).collect();
         let surface = nurbs_of(&record)?;
         // The sides are the curves the kernel placed there, and whether the surface is a tube
         // (its u-curves rings, closed round in u, its seam the first curve across) is the
@@ -435,7 +453,8 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         let flat = made.smlib()?.face_flat_corners(0).map_err(|e| crate::smlib_error("SMLib flat corners", e))?;
         if let Some(&[x, y, z]) = flat.first() {
             if let Some(face) = flat_loop(u.len() + v.len(), &boundary)? {
-                return Ok(face);
+                // a plane, made without the network's tangents: nothing to say of them
+                return Ok((face, Vec::new()));
             }
             return Err(flat_corner_refusal(Vec3::new(x, y, z), &boundary)?);
         }
@@ -448,7 +467,8 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
             && let Ok(Some(face)) = flat_loop(u.len() + v.len(), &boundary)
         {
             // the side the blend shows the most of, so a wall still grows the same way
-            return if turned { crate::surfaces::reverse_faces(&face, &[]) } else { Ok(face) };
+            let face = if turned { crate::surfaces::reverse_faces(&face, &[])? } else { face };
+            return Ok((face, Vec::new()));
         }
         // (a record's tolerance is twice SMLib's: the import halves it into the zone tolerance
         // the validity check holds a gap to)
@@ -470,14 +490,14 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                 {
                     needed = 2.0 * border;
                 }
-                within_tolerance_limit(&c.label, needed)?;
+                within_tolerance_limit(c, needed, u.iter().chain(v).any(|c| c.continuity != Continuity::G0))?;
                 inputs.push((ends, 2.0 * gap));
             }
         }
         if inputs.iter().all(|(_, needed)| *needed <= tolerance) {
-            return Ok(made);
+            return Ok((made, notes));
         }
-        face_of(&surface, &corners, &inputs, tube).map(|(body, _)| body)
+        face_of(&surface, &corners, &inputs, tube).map(|(body, _)| (body, notes))
     }
 }
 
@@ -921,16 +941,30 @@ fn within_crossing(label: &str, gap: f64) -> Result<()> {
     Err(unproved(label, &format!("the bound found, {gap:.3} mm, is past the {CROSS_TOLERANCE} mm the curves may miss each other by")))
 }
 
-/// The side `label`, whose edge needs the tolerance `needed` (mm), refused where that is past
+/// The side `c`, whose edge needs the tolerance `needed` (mm), refused where that is past
 /// the largest a body takes ([`MAX_TOLERANCE`]): the body could be made, but not measured,
 /// thickened or listed by its faces afterwards. The sides of [`boundary_surface`] are the only
 /// edges its face gives more than the default tolerance.
-fn within_tolerance_limit(label: &str, needed: f64) -> Result<()> {
+///
+/// The refusal says how far the surface would miss the curve, half of `needed`, and what helps: with
+/// a condition on one of the network's curves (`conditioned`), another one. With none, it is a drawn
+/// path with a straight line in it: the surface follows the smooth curve through the path's points,
+/// a line has only its ends, and beside a curve that smooth curve bows off it.
+fn within_tolerance_limit(c: &BoundaryCurve, needed: f64, conditioned: bool) -> Result<()> {
     if needed <= MAX_TOLERANCE {
         return Ok(());
     }
+    let has_line = matches!(&c.source, CurveSource::Path(path) if path.pieces.iter().any(|p| matches!(p, crate::PointPiece::Polyline(_))));
+    let advice = match (conditioned, has_line) {
+        (true, _) => ". Try another continuity on a side (Position, Tangent or Curvature)",
+        (false, true) => ". Where a straight line in it runs into a curve, draw the line as a spline with a point between its ends",
+        (false, false) => "",
+    };
     Err(KernelError::Invalid(format!(
-        "boundary surface: {label}: the surface can't be built closely enough along it (its edge would need a tolerance of {needed:.3} mm, past the kernel's limit of {MAX_TOLERANCE} mm). Try another continuity on a side (Position, Tangent or Curvature)"
+        "boundary surface: {}: the surface can't be built closely enough along it (it would miss the curve by {:.3} mm, past the kernel's limit of {} mm){advice}",
+        c.label,
+        needed / 2.0,
+        MAX_TOLERANCE / 2.0
     )))
 }
 

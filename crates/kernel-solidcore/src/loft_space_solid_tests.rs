@@ -220,7 +220,7 @@ fn a_stopped_look_for_a_crossing_is_a_stop() {
 #[test]
 fn a_loft_stopped_at_any_step_is_a_stop() {
     let sections = [quad(10.0, 0.0, 2.0, 0, false), quad(10.0, 30.0, 2.0, 0, false)];
-    let walls = || crate::surfaces::lofted_sheet_space(&sections, None, &[], crate::RailFit::Scale, true, false).map(|_| ());
+    let walls = || crate::surfaces::lofted_sheet_space(&sections, None, &[], crate::RailFit::Scale, true, false, false).map(|_| ());
     let (answer, spent) = solidcraft_smlib::stop::within_polls(1, walls);
     assert!(spent && matches!(answer, Err(KernelError::Stopped(_))), "the walls: {answer:?}");
     let mut stops = 0;
