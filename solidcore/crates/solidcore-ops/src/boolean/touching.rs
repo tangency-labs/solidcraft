@@ -16,7 +16,7 @@
 //! is left alone. Bodies in which no two solids touch at faces are not taken here: the boolean
 //! handles solids that touch along a line or at a point.
 //!
-//! Where the boolean of the bodies as they are builds too, and holds as much, its body is the one
+//! Where the boolean of the bodies as they are builds a valid body that holds as much, it is the one
 //! kept ([`kept`]).
 
 use std::collections::BTreeMap;
@@ -37,6 +37,7 @@ use solidcore::{Brep, Result as KernelResult};
 
 use super::{boolean_as_one, finished, result, BooleanOp, Done};
 use crate::body::{Body, Contract, Expect};
+use crate::check::CheckLevel;
 use crate::session::{read_body, read_locked, run};
 use crate::{Error, Result};
 
@@ -227,9 +228,9 @@ impl Solids {
 pub(super) struct Taken(pub(super) Option<Body>);
 
 /// The body of an operation: `whole`, the boolean of the bodies as they are, where nothing was
-/// `taken` a few solids at a time, or where it is closed and holds as much as what was. Later
-/// features and saved designs know the faces and the order of the solids it leaves. What was
-/// `taken` where `whole` is refused, open, or holds more or less.
+/// `taken` a few solids at a time, or where it is closed, valid and holds as much as what was.
+/// Later features and saved designs know the faces and the order of the solids it leaves. What was
+/// `taken` where `whole` is refused, open or not valid, or holds more or less.
 ///
 /// # Errors
 /// Those of `whole` where nothing was taken; the cancellation, and the session running out of
@@ -254,7 +255,8 @@ pub(super) fn kept(
     }
 }
 
-/// Whether `whole` is closed, can be recorded and holds as much as `taken`, or both are nothing.
+/// Whether `whole` is closed, can be recorded, holds as much as `taken` and passes the kernel's
+/// check where `taken` does, or both are nothing.
 fn agree(whole: Option<&Body>, taken: Option<&Body>) -> Result<bool> {
     let (Some(whole), Some(taken)) = (whole, taken) else {
         return Ok(whole.is_none() && taken.is_none());
@@ -267,7 +269,9 @@ fn agree(whole: Option<&Body>, taken: Option<&Body>) -> Result<bool> {
     }
     // (on a copy: making the record adds the trims it lacks)
     whole.copy()?.to_record()?;
-    Ok(true)
+    // a closed body of the right volume can still have loops that bound nothing
+    let sound = |body: &Body| Ok::<_, Error>(body.check(CheckLevel::Geometry)?.is_valid());
+    Ok(sound(whole)? || !sound(taken)?)
 }
 
 /// `a` op `b` where solids of one of them touch, as the module says. `None` where none do, or a
