@@ -2125,6 +2125,38 @@ fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports
     }
 }
 
+/// #38757: a ball of radius 10 with a hole of radius 2.5 whose edge runs 0.00003 to 0.001 mm past its
+/// sphere's pole, so the pole is just inside the hole: straight down, past both poles, and at a slant,
+/// past one. The edge's angle about the axis turns by nearly half a turn within that distance, and the
+/// ball came back from its file open, or closed with a part of its volume. The hole takes 2√(R² − ρ²)
+/// at each distance ρ from the parallel through the ball's centre: the volumes are the ball's less
+/// that, integrated over the hole's disc.
+#[test]
+fn a_ball_with_a_hole_edge_just_past_its_pole_reads_back_whole() {
+    let ball = sphere(Vec3::ZERO, 10.0).unwrap();
+    for (tilt, past, volume) in [
+        (0.0, 0.00003, 3815.196994),
+        (0.0, 0.0001, 3815.196258),
+        (0.0, 0.001, 3815.186796),
+        (0.3, 0.00003, 3833.022445),
+        (0.3, 0.0001, 3833.021669),
+        (0.3, 0.001, 3833.011691),
+    ] {
+        let along = Vec3::new(tilt, 0.0, 1.0).normalized().unwrap();
+        let axis_at = Vec3::new(0.0, 2.5 - past, 10.0);
+        let hole = cylinder(axis_at - along * 40.0, along, 2.5, 60.0).unwrap();
+        let body = boolean(&ball, &hole, BoolOp::Cut).unwrap().unwrap();
+        let text = step_export(&[&body], "test").unwrap();
+        assert!(!text.contains("VERTEX_LOOP("), "{tilt} {past}: the face is bounded by its seam and the hole's edges");
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{tilt} {past}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("repair")), "{tilt} {past}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-6, "{tilt} {past}: {} vs {volume}", m.volume);
+        assert_eq!(m.faces, 2, "{tilt} {past}");
+    }
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
@@ -2179,6 +2211,45 @@ fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
     assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
+/// #39482: the same ball with its sphere's axis written 40 ways all round it. The axis says nothing
+/// about the ball, whose seam still runs between the two points where it was.
+#[test]
+fn a_ball_whose_own_seam_is_not_along_its_axis_imports_whole() {
+    let text = include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step");
+    let (axis, x_axis) = ("#449=DIRECTION('',(0.0,-0.0,1.0));", "#448=DIRECTION('',(1.0,6.129543372433333E-16,0.0));");
+    assert!(text.contains(axis) && text.contains(x_axis));
+    let mut wrong = Vec::new();
+    for k in 0..40 {
+        // Axes all round the ball, each with an x axis square to it.
+        let (s, c) = (0.13 + 0.07 * f64::from(k)).det_sin_cos();
+        let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
+        let turned = text
+            .replace(axis, &format!("#449=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
+            .replace(x_axis, &format!("#448=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
+        let imp = step_import(&turned).unwrap();
+        let [body] = imp.bodies.as_slice() else { panic!("axes {k}: {:?}", imp.warnings) };
+        let m = measure(&body.body).unwrap();
+        if !(body.closed && imp.warnings.is_empty() && m.faces == 3 && rel(m.volume, 3_739.897_664) < 1e-6) {
+            wrong.push((k, body.closed, m.volume, m.faces, imp.warnings));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 40: {wrong:?}", wrong.len());
+}
+
+/// The same for a ball of radius 27.054 with two holes at a right angle, its sphere's axis passing
+/// 0.27 mm inside the edge of the smaller one: it came in as the walls of its holes. Each hole takes
+/// 2√(R² − ρ²) at each distance ρ from the parallel through the ball's centre, integrated over its
+/// disc; the two do not meet.
+#[test]
+fn a_ball_whose_axis_passes_just_inside_a_hole_beside_its_own_seam_imports_whole() {
+    let imp = step_import(include_str!("../../tests/fixtures/ball_two_holes_axis_inside_a_rim.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 76_969.100_380) < 1e-6, "{}", m.volume);
     assert_eq!(m.faces, 3);
 }
 
@@ -7702,6 +7773,48 @@ fn edges_written_off_their_spline_face_carry_their_gap_as_their_tolerance() {
     assert!(refused, "{far:?}");
 }
 
+/// #38418, `box_top_face_above_its_edges.step`: a 20 x 20 x 10 mm box whose top plane stands
+/// 0.0055 mm above the four edges round it, in a file stating 0.00002 mm. A 5 x 5 x 20 box in its
+/// corner is joined to it.
+///
+/// The kernel's body tolerance is half the file's, 1e-5, and its check takes an edge under 1000
+/// times that, 0.01. The reader gives an edge three times its gap, 1.5 times as the kernel holds
+/// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
+/// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
+/// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
+/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
+///
+/// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
+/// its area times the gap, `400 x gap`.
+#[test]
+fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
+    let text = include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step");
+    assert_eq!(text.matches("10.0055000000").count(), 1, "the top plane's height");
+    let post = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 20.0)).unwrap();
+    for (height, gap, sound) in [("10.0000000000", 0.0, true), ("10.0055000000", 0.0055, true), ("10.0067000000", 0.0067, false)] {
+        let imp = step_import(&text.replace("10.0055000000", height)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{height}: {:?}", imp.warnings);
+        let part = &imp.bodies[0].body;
+        let says = |words: &str| imp.warnings.iter().any(|w| w.contains(words));
+        assert_eq!(says("edges lie off their faces' surfaces"), gap > 0.0, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("rebuild the faces there so that they meet"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("needs repair"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(crate::validation::check_kept(part).is_ok(), sound, "{height}: the part's own check");
+        let joined = boolean(part, &post, BoolOp::Union).and_then(|made| {
+            let made = made.expect("two solids that overlap");
+            crate::validation::check_kept(&made).map(|()| made)
+        });
+        if !sound {
+            let why = joined.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(why.contains("SMLib's check refuses the result"), "{height}: {why}");
+            continue;
+        }
+        let made = joined.unwrap_or_else(|e| panic!("{height}: {e}"));
+        let volume = measure(&made).unwrap().volume;
+        assert!((volume - 4250.0).abs() <= 400.0 * gap + 1e-6, "{height}: {volume}");
+    }
+}
+
 #[test]
 fn spline_edges_off_their_plane_by_less_than_the_file_states_get_their_closed_form() {
     // 0.8e-6 mm off, inside the file's 1e-6 mm but past the half of it a closed-form pcurve is
@@ -8126,6 +8239,27 @@ fn elliptic_rings_whose_splines_ends_are_a_rounding_apart_are_whole_solids() {
     for (text, faces, want) in [
         (include_str!("../../../../tests/step-regressions/elliptic_ring_ends_a_rounding_apart.step"), 3, 132.398945298),
         (include_str!("../../../../tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step"), 2, 44.484154720),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, faces);
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
+/// Rings on one closed rational spline surface whose ends lie up to 2e-8 mm apart along both
+/// parameters, as a file written with few digits has them (#38635): farther than a rounding, far
+/// within the file's 1e-5 mm. The one in four faces came in closed with 3.2590 mm³, the stretched
+/// and tilted one in two faces with 63.0660 mm³. The volume is Pappus' 2π · M · π · a · b, times the
+/// stretch, for the ring each was written from.
+#[test]
+fn rings_whose_splines_ends_are_within_the_files_uncertainty_keep_their_volume() {
+    for (text, faces, want) in [
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart.step"), 4, 75.5943),
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart_two_faces.step"), 2, 69.751140239),
     ] {
         let imp = step_import(text).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
@@ -9113,6 +9247,98 @@ fn assert_closed_solid(text: &str, faces: usize, volume: f64) {
     assert_eq!(body.face_origin.len(), faces, "{:?}", imp.warnings);
     let m = measure(&body.body).unwrap();
     assert!(rel(m.volume, volume) < 1e-4, "volume {} vs {volume}: {:?}", m.volume, imp.warnings);
+}
+
+/// #40001: a barrel between two flats, its side a torus whose tube is wider than its ring, so that
+/// it crosses its own axis, away from the barrel. The torus's axis leans by 3e-8 to 1e-7 rad off the
+/// rims' and its seam starts as little beside the rims' start, as a writer's rounding leaves them.
+/// The seam joined to the rims takes the trims off their edges by no more than it moves their
+/// ends. That was undone as if it were beside the torus's pole, and the side was left out.
+///
+/// By hand, with ring radius a and tube radius b: the volume is pi times the integral of
+/// (a + sqrt(b^2 - z^2))^2, and its primitive is
+/// a^2 z + a (z sqrt(b^2 - z^2) + b^2 asin(z / b)) + b^2 z - z^3 / 3.
+#[test]
+fn a_barrel_whose_torus_leans_a_hair_and_starts_beside_its_rims_keeps_its_side() {
+    let barrels = [
+        (
+            24.14458805453951,
+            30.040158613935716,
+            [-12.14790373168323, 12.14790373168323],
+            [-1.587983725433854e-08, -6.817500105446074e-08],
+            8.942817426479754e-08,
+        ),
+        (
+            6.483011865658687,
+            12.521301141233128,
+            [-11.318279371481815, 11.318279371481815],
+            [-5.3494622851485835e-08, -8.916667112173318e-08],
+            -3.5619328882363443e-07,
+        ),
+        (
+            8.171155666596864,
+            24.6629336956812,
+            [-10.910646248500905, 4.138383068948729],
+            [-9.464514874659553e-09, 7.793345658929689e-08],
+            1.6035513745161454e-07,
+        ),
+        (
+            10.869509757471771,
+            17.385637642455347,
+            [-12.189920745581066, 12.189920745581066],
+            [-1.7989784648207446e-08, 3.461276065457433e-08],
+            -2.868887414618628e-07,
+        ),
+        (
+            18.494554006010503,
+            27.596825916774442,
+            [-14.402410396967007, 14.402410396967007],
+            [1.9579509892474256e-08, 2.866788189779322e-08],
+            -1.5448444665240044e-07,
+        ),
+        (
+            5.297360023772579,
+            8.310923127349735,
+            [-2.102801204418839, 3.6752482251703724],
+            [-2.3745869130849618e-08, 2.8702792858375895e-08],
+            -3.872075935119872e-07,
+        ),
+    ];
+    for (a, b, ends, lean, start) in barrels {
+        let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let across = |z: f64| (b * b - z * z).sqrt();
+        let mut w = Entities::default();
+        let rims = ends.map(|z| {
+            let radius: f64 = a + across(z);
+            let v = w.vertex([radius, 0.0, z]);
+            let axis = w.axis([0.0, 0.0, z], up, x);
+            let circle = w.add(format!("CIRCLE('',#{axis},{radius:?})"));
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+        });
+        let axis = w.axis([0.0; 3], [lean[0], lean[1], 1.0], [1.0, start, 0.0]);
+        let torus = w.add(format!("TOROIDAL_SURFACE('',#{axis},{a:?},{b:?})"));
+        let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
+            let used = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+            let l = w.add(format!("EDGE_LOOP('',(#{used}))"));
+            w.add(format!("FACE_BOUND('',#{l},.T.)"))
+        });
+        let mut faces = vec![w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]))];
+        for (z, normal, rim, way) in [(ends[0], down, rims[0], false), (ends[1], up, rims[1], true)] {
+            let axis = w.axis([0.0, 0.0, z], normal, x);
+            let plane = w.add(format!("PLANE('',#{axis})"));
+            faces.push(w.face(&[(rim, way)], plane));
+        }
+        let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
+        let below = |z: f64| a * a * z + a * (z * across(z) + b * b * (z / b).det_asin()) + b * b * z - z * z * z / 3.0;
+        let volume = std::f64::consts::PI * (below(ends[1]) - below(ends[0]));
+        let case = format!("ring {a}, tube {b}");
+        let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed && body.face_origin.len() == 3, "{case}: {:?}", imp.warnings);
+        let got = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}")).volume;
+        assert!(rel(got, volume) < 1e-7, "{case}: volume {got}, by hand {volume}");
+    }
 }
 
 /// A ball end cut by a plane, its sphere split in two along a meridian plane through its pole,
@@ -10118,6 +10344,194 @@ fn the_checks_heal_a_shared_import_once_they_end() {
     assert_eq!(issues.iter().filter(|i| i.kind == IssueKind::Repaired).count(), 1);
     let (_, again) = heal_run(&hair, &[IDENTITY, translation([20.0, 0.0, 0.0])], 1);
     assert_eq!(again.map(|h| h.digest()), Some(heals.digest()), "the same heal every time");
+}
+
+/// This thread's import checks wait for it while the guard lives
+/// ([`ImportChecks::defer_on_this_thread`]), as the browser's page's do.
+struct DeferredHere(bool);
+
+impl DeferredHere {
+    fn on() -> DeferredHere {
+        DeferredHere(ImportChecks::defer_on_this_thread(true))
+    }
+}
+
+impl Drop for DeferredHere {
+    fn drop(&mut self) {
+        ImportChecks::defer_on_this_thread(self.0);
+    }
+}
+
+/// The browser's page has no thread for an import's checks: they wait for it
+/// ([`ImportChecks::defer_on_this_thread`]) and its frames run them, a part at a time
+/// ([`ImportChecks::run_deferred`]), from the frame after the import shows. They find and heal
+/// exactly what a run on threads does: the same notes and warnings in the same order, the same
+/// bodies healed and the same digest.
+#[test]
+fn checks_that_wait_for_their_thread_run_between_frames_and_heal_the_same() {
+    let hair = hair_step_body(3e-4, 1e-3);
+    let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let at = [translation([5.0, 0.0, 0.0]), stretch, IDENTITY, translation([0.0, 7.0, 0.0])];
+    let found = |issues: Vec<ImportIssue>, heals: Option<Arc<ImportHeals>>| {
+        let heals = heals.expect("healed");
+        let bodies: Vec<_> = heals.bodies().iter().map(|b| (b.index, b.body.record().clone(), b.face_origin.clone())).collect();
+        (issues, heals.digest(), bodies)
+    };
+    let (issues, heals) = heal_run(&hair, &at, 2);
+    let on_threads = found(issues, heals);
+
+    let _defer = DeferredHere::on();
+    let (jobs, heals) = part_jobs(&hair, &at);
+    let parts = jobs.len();
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    let stage = |checks: &ImportChecks| checks.progress().map(|p| (p.stage, p.done, p.total));
+    assert_eq!(stage(&checks), Some((ImportCheckStage::Checking, 0, parts)), "the operations panel shows it waiting");
+    assert!(ImportChecks::run_deferred(|| true), "the frame the import shows in runs none of it");
+    assert!(ImportChecks::hold_deferred() && ImportChecks::hold_deferred(), "frames that open a file first run none of it");
+    assert!(ImportChecks::run_deferred(|| true), "nor the frame after them, which draws what they opened");
+    assert_eq!(stage(&checks), Some((ImportCheckStage::Checking, 0, parts)));
+    assert!(ImportChecks::run_deferred(|| false), "a frame out of time still runs one part");
+    assert_eq!(stage(&checks), Some((ImportCheckStage::Checking, 1, parts)));
+    let mut frames = 1;
+    while ImportChecks::run_deferred(|| false) {
+        frames += 1;
+        assert!(frames <= 2 * parts, "the checks end");
+    }
+    // One frame for each part's check and one for the heal of the part they fail; the frame that
+    // takes them together ends the run.
+    assert_eq!(frames, parts + 1);
+    assert!(!checks.is_running());
+    assert!(found((*checks.issues().expect("ended")).clone(), checks.heals()) == on_threads, "the same as on threads");
+}
+
+/// Deferred checks have no thread to wait for: a waiter runs what is left of them there and then,
+/// with the same result, and a waiter that stops leaves the rest for the frames. A Cancel ends
+/// them stopped, keeping nothing, and checks nobody holds any more are dropped without running.
+#[test]
+fn a_waiter_runs_deferred_checks_and_a_cancel_or_a_drop_ends_them() {
+    let hair = hair_step_body(3e-4, 1e-3);
+    let at = [IDENTITY, translation([20.0, 0.0, 0.0])];
+    let (want, want_heals) = heal_run(&hair, &at, 2);
+    let want_digest = want_heals.expect("healed").digest();
+
+    let _defer = DeferredHere::on();
+    let start = || {
+        let (jobs, heals) = part_jobs(&hair, &at);
+        ImportChecks::start(jobs, heals, 2, None)
+    };
+    let checks = start();
+    assert_eq!(checks.wait_until(|| true), ImportCheckWait::Stopped, "a waiter stopped already runs nothing");
+    assert_eq!(checks.progress().map(|p| p.done), Some(0));
+    let mut asked = 0;
+    let one_part = || {
+        asked += 1;
+        asked > 1
+    };
+    assert_eq!(checks.wait_until(one_part), ImportCheckWait::Stopped, "one part, then the waiter stops");
+    assert_eq!(checks.progress().map(|p| p.done), Some(1), "the rest is left for the frames");
+    assert_eq!(checks.wait().as_deref(), Some(&want), "a waiter runs the rest");
+    assert_eq!(checks.heals().map(|h| h.digest()), Some(want_digest));
+    assert!(!ImportChecks::run_deferred(|| true) && !ImportChecks::run_deferred(|| true), "nothing is left for the frames");
+
+    let cancelled = start();
+    cancelled.cancel();
+    assert_eq!(cancelled.wait(), None, "a cancelled run keeps nothing it found");
+    assert!(cancelled.stopped() && cancelled.heals().is_none());
+
+    drop(start());
+    assert!(!ImportChecks::run_deferred(|| true) && !ImportChecks::run_deferred(|| true), "checks nobody holds are not run");
+}
+
+/// A waiter whose own stop token stops while it runs deferred checks stops after that part, as
+/// it would while waiting for a thread: it returns Stopped, the rest is left for the frames, and
+/// the run goes on. The deferred checks run under the run's own tokens, not the waiter's.
+#[test]
+fn a_waiter_stopped_by_its_own_token_leaves_the_deferred_checks() {
+    let hair = hair_step_body(3e-4, 1e-3);
+    let at = [IDENTITY, translation([20.0, 0.0, 0.0])];
+    let (want, _) = heal_run(&hair, &at, 2);
+
+    let _defer = DeferredHere::on();
+    let (jobs, heals) = part_jobs(&hair, &at);
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    let token = solidcraft_smlib::stop::Stop::new();
+    let stopper = token.clone();
+    let mut asked = 0;
+    // The waiter's closure never says stop: its token stops when the first part is done.
+    let waited = token.within(|| {
+        checks.wait_until(|| {
+            asked += 1;
+            if asked > 1 {
+                stopper.stop();
+            }
+            false
+        })
+    });
+    assert_eq!(waited, ImportCheckWait::Stopped, "the waiter's own token stops it");
+    assert_eq!(checks.progress().map(|p| p.done), Some(1), "the rest is left for the frames");
+    assert!(!checks.cancelling(), "the run goes on");
+    assert_eq!(checks.wait().as_deref(), Some(&want), "a waiter runs the rest");
+}
+
+/// The model that shows an import may let its bodies' kernel forms go before their deferred
+/// checks run (#19629). The checks and the heal run on the forms the read left, as they would
+/// have in the read, not on forms made again from the record, which are not always the same
+/// (a part keeps the form SMLib made of the file).
+#[test]
+fn deferred_checks_run_on_the_forms_the_read_left() {
+    let hair = hair_step_body(3e-4, 1e-3);
+    assert!(crate::validation::failing_check(&hair).unwrap().failure().is_some(), "the check makes the part's SMLib form");
+    let form = hair.smlib.get().expect("the part's SMLib form");
+
+    let _defer = DeferredHere::on();
+    let (jobs, heals) = part_jobs(&hair, &[IDENTITY, translation([20.0, 0.0, 0.0])]);
+    let checks = ImportChecks::start(jobs, heals, 1, None);
+    hair.release_kernel_form();
+    assert!(hair.smlib.get().is_none(), "the model let the form go");
+    let mut frames = 0;
+    while ImportChecks::run_deferred(|| true) {
+        frames += 1;
+        assert!(frames < 10, "the checks end");
+    }
+    assert!(hair.smlib.get().is_some_and(|kept| Arc::ptr_eq(&kept, &form)), "the read's form, not one made again");
+    assert!(checks.heals().is_some(), "healed as before");
+}
+
+/// A read on a thread whose checks wait (the browser's page) gives its parts as read without
+/// checking them in its steps, with their check still to run; run between frames after, the
+/// check finds what a read with no threads finds checking them in its steps.
+#[test]
+fn a_read_whose_checks_wait_gives_its_parts_before_their_check() {
+    let text = lifted_bezier_block(2e-3);
+    let read = |text: &str| {
+        let mut reading = StepReading::with_workers(text, 1).unwrap();
+        let mut steps = 0;
+        while reading.step() {
+            steps += 1;
+        }
+        let jobs = reading.rd.check_jobs.len();
+        (steps, jobs, reading.finish_checking(None).unwrap())
+    };
+    let (inline_steps, jobs, inline) = read(&text);
+    assert!(jobs > 0 && !inline.report.checks.is_running());
+    let inline = settled(inline).unwrap();
+    assert!(inline.report.issues.iter().any(|i| i.kind == IssueKind::NeedsRepair), "{:?}", inline.warnings);
+
+    let _defer = DeferredHere::on();
+    let (steps, _, imp) = read(&text);
+    assert_eq!(steps + jobs, inline_steps, "no step checks a part");
+    assert!(imp.report.checks.is_running(), "the check is still to run");
+    let mut frames = 0;
+    while ImportChecks::run_deferred(|| true) {
+        frames += 1;
+        assert!(frames < 10, "the check ends");
+    }
+    assert!(!imp.report.checks.is_running());
+    let imp = settled(imp).unwrap();
+    assert_eq!(imp.warnings, inline.warnings);
+    assert_eq!(imp.report.issues, inline.report.issues);
+    assert_eq!(imp.bodies.len(), inline.bodies.len());
+    assert!(imp.bodies.iter().zip(&inline.bodies).all(|(a, b)| a.body.record() == b.body.record()));
 }
 
 /// #17708 review: the heal is the part every instance shares, so a placement whose check passed
