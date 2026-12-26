@@ -60,7 +60,8 @@ pub struct MeetingPast {
     /// whichever body shows a part of it.
     pub edges: Vec<MeetingEdge>,
     /// Whether some of the curve may be missing: a side of one that faces the other couldn't be
-    /// continued, or not as far as the curve goes.
+    /// continued, or not as far as the curve goes; or, where the two already meet, it would meet the
+    /// other farther off than the smaller of the two is large, and is left as it is.
     pub cut_short: bool,
 }
 

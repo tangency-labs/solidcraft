@@ -557,7 +557,8 @@ pub struct IntersectionCurveParams {
     /// `true`: where the two stop short of each other, each is continued past the edges facing the other,
     /// on its own surface, until they meet, and the curve is the line they then meet along (on the line
     /// `surface.trim` with `extend` joins them at). The bodies are not changed. Where they already meet,
-    /// the curve is the one without the option, run on where an edge facing the other cut it short.
+    /// the curve is the one without the option, run on where an edge facing the other cut it short; an edge
+    /// elsewhere that stops short is continued no farther than the smaller of the two is large.
     /// An edge faces the other when it heads toward it, within half a right angle of the line (or leans
     /// least, where all lean more). The curve still ends at the sides of the narrower one, and at holes.
     /// Bodies and faces only, not sketch curves.
@@ -820,8 +821,10 @@ pub struct LinkMade {
 pub struct SketchLinkResult {
     #[serde(flatten)]
     pub made: LinkMade,
-    /// `sketch.intersection_curve` with `past_edge`: the link, where some of its curve may be missing, as
-    /// an edge facing the other couldn't be continued, or not far enough. Told when the curve is made.
+    /// `sketch.intersection_curve` with `past_edge`: the link, where some of its curve may be missing: an
+    /// edge facing the other couldn't be continued, or not far enough, or the two already meet and would
+    /// meet once more only farther off than the smaller of them is large (extend that edge first). Told
+    /// when the curve is made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_at_edge: Vec<String>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds

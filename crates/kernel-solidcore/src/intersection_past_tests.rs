@@ -327,6 +327,76 @@ fn an_arch_short_at_both_feet_meets_the_floor_twice() {
     meets_along("arch", &arch, &level([-30.0, -30.0], [30.0, 30.0]), &[line(-10.0), line(10.0)]);
 }
 
+/// An arch of radius 5 on straight legs, 6 wide: its left leg goes through the floor along x = -5, the right
+/// one stops `foot` above it. The floor, 16 x 20, is 25.6 across. A foot 20 above it is brought down too, and
+/// the curve is both lines; one 40 above it, farther off than the floor is large, isn't, and the curve is
+/// the first line and told as cut short.
+#[test]
+fn a_second_line_too_far_off_is_told() {
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let ground = level([-8.0, -10.0], [8.0, 10.0]);
+    let line = |x: f64| [Vec3::new(x, -3.0, 0.0), Vec3::new(x, 3.0, 0.0)];
+    let arch = |foot: f64| {
+        let outline = vec![
+            Seg2::Line { a: Vec2::new(-5.0, -4.0), b: Vec2::new(-5.0, 45.0) },
+            Seg2::Arc { center: Vec2::new(0.0, 45.0), radius: 5.0, start: PI, sweep: -PI },
+            Seg2::Line { a: Vec2::new(5.0, 45.0), b: Vec2::new(5.0, foot) },
+        ];
+        crate::extrude_sheet(&plane, &[outline], -3.0, 3.0).unwrap()
+    };
+    meets_along("a foot 20 above", &arch(20.0), &ground, &[line(-5.0), line(5.0)]);
+    let far = arch(40.0);
+    for (x, y) in [(&far, &ground), (&ground, &far)] {
+        let met = meeting_edges_past(x, None, y, None, 1e-3).unwrap();
+        let found = joined(spans(&met.edges));
+        assert!(found.len() == 1 && found[0][0].dist(line(-5.0)[0]).max(found[0][1].dist(line(-5.0)[1])) < OFF, "{found:?}");
+        assert!(met.cut_short, "the line at x = 5 is left out without a word");
+    }
+}
+
+/// A floor whose edge toward the wall steps back from x = -5 to x = -105 at y = 0, and a wall over y = -20…20,
+/// 4 short of it and 44.7 across: they meet over y = -20…0. The step is deeper than the wall is large, so it
+/// isn't filled as a shallow one is, and that the line would go on is told.
+#[test]
+fn a_step_deeper_than_the_wall_is_large_is_told() {
+    let step = floor(&[[-130.0, -20.0], [-5.0, -20.0], [-5.0, 0.0], [-105.0, 0.0], [-105.0, 20.0], [-130.0, 20.0]]);
+    let upright = wall([-20.0, 20.0], [4.0, 24.0]);
+    for (x, y) in [(&step, &upright), (&upright, &step)] {
+        let met = meeting_edges_past(x, None, y, None, 1e-3).unwrap();
+        let (found, line) = (joined(spans(&met.edges)), along_y(-20.0, 0.0));
+        assert!(found.len() == 1 && found[0][0].dist(line[0]).max(found[0][1].dist(line[1])) < OFF, "{found:?}");
+        assert!(met.cut_short, "that the line would go on is not told");
+    }
+}
+
+/// A trough of radius 1 along x in three strips, its two sides from z = 0 down to -0.6 and its bottom below
+/// -0.96, under a wall 44 long. Brought down by the first length tried, 1.25 times the 3.6 or 3.7 it is
+/// short, the wall's foot stops at z = -0.9 or -0.925, between the sides and the bottom: the line looks
+/// complete and is not. The foot crosses the trough's surface at two points less than 0.9 apart, which lie
+/// between two of the 33 points it is first read at, 1.375 apart.
+#[test]
+fn a_gap_at_a_small_round_part_does_not_hide_the_rest_of_the_line() {
+    // 0.6 and 0.8, 0.96 and 0.28 are the sine and cosine of the angles where the strips end.
+    let (rim, bottom) = (0.643_501_108_793_284_4, 0.283_794_109_208_327_9);
+    let middle = Vec2::new(0.6875, 0.0);
+    let strip = |start: f64, sweep: f64| vec![Seg2::Arc { center: middle, radius: 1.0, start, sweep }];
+    let trough = crate::extrude_sheet(&Plane::YZ, &[strip(PI, rim), strip(1.5 * PI - bottom, 2.0 * bottom), strip(-rim, rim)], -4.0, 2.0).unwrap();
+    let ends = [[-1.0, 0.0, -0.8, -0.6], [-0.28, -0.96, 0.28, -0.96], [0.8, -0.6, 1.0, 0.0]];
+    for foot in [3.6, 3.7] {
+        for edges in past(&format!("foot {foot}"), &trough, &wall([-22.0, 22.0], [foot, foot + 3.0])) {
+            let found = spans(&edges);
+            assert_eq!(found.len(), 3, "foot {foot}: {found:?}");
+            for (f, e) in found.iter().zip(ends) {
+                let [p, q] = [Vec3::new(0.0, middle.x + e[0], e[1]), Vec3::new(0.0, middle.x + e[2], e[3])];
+                assert!(f[0].dist(p).max(f[1].dist(q)) < OFF, "foot {foot}: {f:?}, not {p:?} to {q:?}");
+            }
+            for p in edges.iter().flat_map(|e| &e.points) {
+                assert!((p.dist(Vec3::new(0.0, middle.x, 0.0)) - 1.0).abs().max(p.x.abs()) < OFF, "foot {foot}: {p:?}");
+            }
+        }
+    }
+}
+
 /// The part of the cylinder of `radius` about y through (0, 0, `z`), from `from` degrees up from +x over `sweep`
 /// more, `half` long either way.
 fn round_about_y(radius: f64, z: f64, [from, sweep]: [f64; 2], half: f64) -> Body {

@@ -52,14 +52,20 @@ const ROUNDS: usize = 5;
 /// The share of an edge of the curve, from its end, at which its direction there is read.
 const NEAR_END: f64 = 1.0 / 64.0;
 
-/// Into how many pieces a far edge is read to see where it crosses the other surface ([`runs_past`]).
+/// Into how many pieces a far edge is first read to see where it crosses the other surface
+/// ([`FarEdge::crosses`]).
 const PIECES: usize = 32;
+
+/// How many pieces of one far edge are halved at most to tell whether it crosses the other surface
+/// ([`FarEdge::crosses`]): enough for one that runs along it a thousandth of its length away.
+const HALVED: usize = 4096;
 
 /// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`), each continued past its edges
 /// where it stops short of the other: [`crate::meeting_edges`]' edges, whole. Where they already meet,
 /// what they meet along is part of the answer, run on where a side facing the other cut it short.
 /// [`MeetingPast::cut_short`] where some of the curve may be missing: a side that faces the other couldn't
-/// be continued, or not far enough.
+/// be continued, or not far enough, or is left as it is though it would meet the other farther off
+/// ([`Past::farther`]).
 ///
 /// A solid has no edge to run on past: it is met as it is, and only the other is continued. One face
 /// of a solid runs on as a surface of its own; the solid is not touched.
@@ -78,8 +84,8 @@ pub fn meeting_edges_past(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: 
         past.run_on([Vec::new(), Vec::new()], Reached { set: as_is, whole: true }, f64::INFINITY)?;
     }
     let settled = past.taken.clone();
-    // Sides that stop short though the two meet elsewhere (the other end of an arch) are looked at
-    // no farther than Mutual Trim looks for them.
+    // Sides that stop short though the two meet elsewhere (the other end of an arch) are continued no
+    // farther than Mutual Trim looks for them; one that would meet the other farther off is told.
     let near = near_reach([&a, &b]);
     let within = if past.found.is_empty() { f64::INFINITY } else { near };
     let facing = [past.facing(0)?, past.facing(1)?];
@@ -216,6 +222,7 @@ impl<'a> Past<'a> {
         match self.search(&at, within, &[]) {
             Ok(Some(reached)) => self.run_on(at, reached, within).map(|()| true),
             Ok(None) => {
+                self.cut_short |= self.farther(&at, within)?;
                 self.take(&at);
                 Ok(false)
             }
@@ -229,16 +236,30 @@ impl<'a> Past<'a> {
         }
     }
 
+    /// Whether the two surfaces continued at the sides `at`, which meet along nothing new within `within`,
+    /// would farther off: a line left out of the curve, as the two already meet elsewhere. It is looked
+    /// for, not guessed: `false` where the surfaces can't be continued so far, as nothing is known then.
+    fn farther(&self, at: &[Vec<Vec3>; 2], within: f64) -> Result<bool> {
+        if within.is_infinite() {
+            return Ok(false);
+        }
+        match self.search(at, f64::INFINITY, &[]) {
+            Err(e) if halted(&e) => Err(e),
+            met => Ok(matches!(met, Ok(Some(_)))),
+        }
+    }
+
     /// The runs of `side` of surface `x` to continue together. On a surface of several faces, runs that
     /// share a corner may face different ones: a floor short of a box heads toward the box's front, and
     /// its other two sides toward the box's sides, which they pass beside. So only those that reach the
-    /// other alone, where some do; one that can't be continued is kept, to be told.
-    fn that_reach(&self, x: usize, side: &[Vec<Vec3>], within: f64) -> Result<Vec<Vec<Vec3>>> {
+    /// other alone, where some do; one that can't be continued is kept, to be told, and one left out that
+    /// would reach it farther off is told ([`Past::farther`]).
+    fn that_reach(&mut self, x: usize, side: &[Vec<Vec3>], within: f64) -> Result<Vec<Vec<Vec3>>> {
         if side.len() > 1 && !self.one[Self::other(x)] {
-            let (mut reach, mut any) = (Vec::with_capacity(side.len()), false);
+            let (mut reach, mut any, mut left) = (Vec::with_capacity(side.len()), false, Vec::new());
             for run in side {
                 match self.search(&alone(x, run.clone()), within, &[]) {
-                    Ok(None) => {}
+                    Ok(None) => left.push(run),
                     Err(e) if halted(&e) => return Err(e),
                     met => {
                         any |= met.is_ok();
@@ -247,6 +268,9 @@ impl<'a> Past<'a> {
                 }
             }
             if any {
+                for run in left {
+                    self.cut_short |= self.farther(&alone(x, run.clone()), within)?;
+                }
                 return Ok(reach);
             }
         }
@@ -476,15 +500,8 @@ fn runs_past(long: &Shown, other: &Body) -> Result<bool> {
     if long.far.is_empty() {
         return Ok(true);
     }
-    let record = long.body.record();
-    let mut far: Vec<Vec<Vec3>> = Vec::with_capacity(long.far.len());
-    for &edge in &long.far {
-        let e = record.edges.get(edge).ok_or_else(|| lost(edge))?;
-        let curve = curve_of(e)?;
-        let points = (0..=PIECES).map(|i| curve.at(e.interval, i as f64 / PIECES as f64).map(|(p, _)| p).ok_or_else(|| lost(edge)));
-        far.push(points.collect::<Result<_>>()?);
-    }
-    let reach: Aabb3 = far.iter().flatten().copied().collect();
+    let far = long.far.iter().map(|&edge| FarEdge::read(&long.body, edge)).collect::<Result<Vec<_>>>()?;
+    let reach: Aabb3 = far.iter().flat_map(|e| &e.points).map(|(_, p)| *p).collect();
     let touch = touch_of(&long.body).max(touch_of(other));
     let one = on_one_surface(other);
     let faces = if one { 1 } else { other.face_count() };
@@ -499,25 +516,67 @@ fn runs_past(long: &Shown, other: &Body) -> Result<bool> {
             Err(e) if !halted(&e) => ToolSide::of_as_it_is(&tool, &long.body)?,
             side => side?,
         };
-        for points in &far {
-            let mut last: Option<(Vec3, f64)> = None;
-            for p in points {
-                let at = side.at(*p);
-                if at.is_nan() {
-                    last = None;
-                    continue;
-                }
-                if let Some((q, was)) = last
-                    && (was.abs().min(at.abs()) <= touch || (was < 0.0) != (at < 0.0))
-                    && [q, *p].into_iter().collect::<Aabb3>().meets(&bounds)
-                {
-                    return Ok(false);
-                }
-                last = Some((*p, at));
+        for edge in &far {
+            if edge.crosses(&side, &bounds, touch)? {
+                return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+/// A far edge of a continued surface, to tell whether it crosses the other ([`runs_past`]).
+struct FarEdge {
+    edge: usize,
+    curve: ExactCurve,
+    interval: [f64; 2],
+    /// The ends of its [`PIECES`], each at its share of the edge.
+    points: Vec<(f64, Vec3)>,
+}
+
+impl FarEdge {
+    fn read(body: &Body, edge: usize) -> Result<Self> {
+        let e = body.record().edges.get(edge).ok_or_else(|| lost(edge))?;
+        let mut far = FarEdge { edge, curve: curve_of(e)?, interval: e.interval, points: Vec::new() };
+        far.points = (0..=PIECES).map(|i| i as f64 / PIECES as f64).map(|share| Ok((share, far.at(share)?))).collect::<Result<_>>()?;
+        Ok(far)
+    }
+
+    /// The point at the share `share` of the edge.
+    fn at(&self, share: f64) -> Result<Vec3> {
+        self.curve.at(self.interval, share).map(|(p, _)| p).ok_or_else(|| lost(self.edge))
+    }
+
+    /// Whether it crosses or touches the surface `side` tells the sides of, within `bounds`: a piece of it
+    /// whose ends lie on the two sides, or one of them on it (within `touch`). A piece with both ends on
+    /// one side may cross it twice between them, at a small round part of it, but only where they are no
+    /// farther from it together than the edge between them is long: such a piece is halved until it does
+    /// or can't (its length read as at most twice the distance between its ends). An edge that takes
+    /// more than [`HALVED`] of that runs along the surface so near it that it is taken to touch it.
+    fn crosses(&self, side: &ToolSide, bounds: &Aabb3, touch: f64) -> Result<bool> {
+        let read = |share: f64, p: Vec3| (share, p, side.near(p));
+        let ends: Vec<_> = self.points.iter().map(|&(share, p)| read(share, p)).collect();
+        let mut pieces: Vec<_> = ends.iter().copied().zip(ends.iter().copied().skip(1)).collect();
+        let mut halved = 0usize;
+        while let Some((from, to)) = pieces.pop() {
+            let ((s, p, Some((off_p, side_p))), (t, q, Some((off_q, side_q)))) = (from, to) else { continue };
+            let (way, hold) = ((q - p).len(), [p, q].into_iter().collect::<Aabb3>());
+            if hold.meets(bounds) && (side_p.abs().min(side_q.abs()) <= touch || (side_p < 0.0) != (side_q < 0.0)) {
+                return Ok(true);
+            }
+            if way <= touch || off_p + off_q > 2.0 * way || !hold.inflated(way).meets(bounds) {
+                continue;
+            }
+            if halved == HALVED {
+                return Ok(true);
+            }
+            halved += 1;
+            let share = 0.5 * (s + t);
+            let middle = read(share, self.at(share)?);
+            pieces.extend([(from, middle), (middle, to)]);
+        }
+        Ok(false)
+    }
 }
 
 /// The box of the edges of face `face` of `body`, those of its holes too: a hole, a notch or a gap in it

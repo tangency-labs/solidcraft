@@ -1004,7 +1004,12 @@ impl ToolSide {
     /// The side of `p`: its sign says which, zero on the tool (NaN where it can't be told): the
     /// offset from the nearest patch along its side.
     pub(crate) fn at(&self, p: Vec3) -> f64 {
-        self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
+        self.near(p).map_or(f64::NAN, |(_, side)| side)
+    }
+
+    /// How far `p` is from the tool, and its side ([`ToolSide::at`]); `None` where it can't be told.
+    pub(crate) fn near(&self, p: Vec3) -> Option<(f64, f64)> {
+        self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0))
     }
 }
 
