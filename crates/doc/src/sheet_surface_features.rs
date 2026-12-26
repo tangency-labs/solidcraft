@@ -332,6 +332,10 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
 /// that corner: the same point, to the chart's rounding.
 const AT_CORNER: f64 = 1e-9;
 
+/// How near an end of a bend's sharp the outline of its panel turns for the edge there to be the
+/// end of the bend's strip (mm): a set-back this small leaves no step the outline keeps.
+const AT_SET_BACK: f64 = 1e-4;
+
 /// The hole of `region` the straight edge from `a` to `b` runs along, if it is a hole's edge: a
 /// flange there is an internal flange, or tongue, its flat lying in the hole.
 fn edge_hole(region: &Region2, a: Vec2, b: Vec2) -> Option<&Loop2> {
@@ -1274,7 +1278,9 @@ impl SurfaceSheet {
     /// How far along the edge `a`–`b` (way `d`) of panel `i` the lines of the outline beside it
     /// run for each mm out from it, at its start and its end: 0 where they are square to it,
     /// round, or run nearly along it. An edge of a hole has the hole's edges beside it (see
-    /// [`edge_loop`]). An edge inside the outline (a free stretch of a rip's edge, where the rip's
+    /// [`edge_loop`]). Beside the end of another flange set back there, 0 too: that line ends the
+    /// strip the flange's edge moved out by, square across, and is no side of the plate to carry
+    /// on (#34074). An edge inside the outline (a free stretch of a rip's edge, where the rip's
     /// lap leaves the material) has at each end the straight edge of the outline that runs across
     /// it there, where one does.
     fn edge_slants(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2)) -> (f64, f64) {
@@ -1286,7 +1292,7 @@ impl SurfaceSheet {
             let Some(Seg2::Line { a: x, b: y }) = s.copied() else { return 0.0 };
             let Some(w) = (y - x).normalized() else { return 0.0 };
             let across = w.dot(out);
-            if across.abs() < 0.1 { 0.0 } else { w.dot(d) / across }
+            if across.abs() < 0.1 || self.is_set_back_end(i, x, y) { 0.0 } else { w.dot(d) / across }
         };
         let Some(k) = segs.iter().position(|s| matches!(*s, Seg2::Line { a: x, b: y } if x.dist(a) <= 1e-9 && y.dist(b) <= 1e-9)) else {
             let through = |p: Vec2| {
@@ -1299,6 +1305,26 @@ impl SurfaceSheet {
             return (through(a), through(b));
         };
         (slant(segs.get((k + n - 1) % n)), slant(segs.get((k + 1) % n)))
+    }
+
+    /// Whether the edge `x`–`y` of panel `i` is the end of the strip an earlier flange's edge moved
+    /// out by, where that flange is set back: on the panel the flange stands on, square across its
+    /// bend, starting at an end of the bend's sharp that keeps its place (see `kept_ends`), and no
+    /// longer than the bend's band is deep. The flange's own panel has its free side there, which
+    /// is a side to carry on.
+    fn is_set_back_end(&self, i: usize, x: Vec2, y: Vec2) -> bool {
+        self.kept_ends.iter().any(|&(joint, at_end)| {
+            let Some(Joint { a: on, kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get(joint) else { return false };
+            let end = on.origin + on.dir * if at_end { bend.length } else { 0.0 };
+            on.panel == i
+                && (end.dist(x) <= AT_SET_BACK || end.dist(y) <= AT_SET_BACK)
+                && x.dist(y) <= bend.setback(self.sheet.thickness) + self.sheet.thickness
+                && cad_geom::affine::directions_parallel(
+                    on.dir.perp().extend(0.0).into(),
+                    (y - x).extend(0.0).into(),
+                    cad_geom::affine::PARALLEL_ANGLE,
+                )
+        })
     }
 
     /// A new flat panel `len` along and `depth` deep, joined to a free edge by `bend` with its
