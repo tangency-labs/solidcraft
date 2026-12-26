@@ -3130,99 +3130,10 @@ impl ToolOutput {
     }
 }
 
-fn base64_digit(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-/// Whether `data` is canonical non-empty standard base64 (RFC 4648) with at most two trailing `=`.
-fn is_valid_base64(data: &str) -> bool {
-    let bytes = data.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return false;
-    }
-    let padding = if bytes.ends_with(b"==") {
-        2
-    } else if bytes.ends_with(b"=") {
-        1
-    } else {
-        0
-    };
-    let payload_len = bytes.len() - padding;
-    if payload_len == 0 || !bytes[..payload_len].iter().all(|&b| base64_digit(b).is_some()) {
-        return false;
-    }
-    if padding > 0 {
-        let Some(last) = base64_digit(bytes[payload_len - 1]) else { return false };
-        let mask = if padding == 2 { 0x0f } else { 0x03 };
-        if last & mask != 0 {
-            return false;
-        }
-    }
-    true
-}
-
-/// Decodes up to `max_bytes` leading bytes of a validated standard base64 string.
-fn decode_base64_prefix(data: &str, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(max_bytes);
-    for chunk in data.as_bytes().as_chunks::<4>().0 {
-        if out.len() >= max_bytes {
-            break;
-        }
-        let Some(d0) = base64_digit(chunk[0]) else { break };
-        let Some(d1) = base64_digit(chunk[1]) else { break };
-        let pad = if chunk[2] == b'=' {
-            2
-        } else if chunk[3] == b'=' {
-            1
-        } else {
-            0
-        };
-        let d2 = if pad < 2 { base64_digit(chunk[2]).unwrap_or(0) } else { 0 };
-        let d3 = if pad == 0 { base64_digit(chunk[3]).unwrap_or(0) } else { 0 };
-        let n = (u32::from(d0) << 18) | (u32::from(d1) << 12) | (u32::from(d2) << 6) | u32::from(d3);
-        let take = (3 - pad).min(max_bytes - out.len());
-        for i in 0..take {
-            out.push(((n >> (16 - i * 8)) & 0xff) as u8);
-        }
-    }
-    out
-}
-
-fn matches_image_header(mime_type: &str, header: &[u8]) -> bool {
-    match mime_type {
-        "image/png" => header.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => header.starts_with(&[0xff, 0xd8, 0xff]),
-        "image/gif" => header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a"),
-        "image/webp" => header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP".as_slice()),
-        _ => false,
-    }
-}
-
 /// Validates an MCP image content block (supported MIME type, size limit, canonical base64, and
 /// image magic header).
 fn validated_tool_image(mime: &str, data: &str) -> Option<ToolImage> {
-    let mime_type = match mime.trim().to_ascii_lowercase().as_str() {
-        "image/png" => "image/png",
-        "image/jpeg" | "image/jpg" => "image/jpeg",
-        "image/gif" => "image/gif",
-        "image/webp" => "image/webp",
-        _ => return None,
-    };
-    let data = data.trim();
-    if data.is_empty() || data.len() > MAX_TOOL_IMAGE_BASE64 || !is_valid_base64(data) {
-        return None;
-    }
-    let header = decode_base64_prefix(data, 12);
-    if !matches_image_header(mime_type, &header) {
-        return None;
-    }
+    let (mime_type, data) = super::backend::picture_data(mime, data, MAX_TOOL_IMAGE_BASE64)?;
     Some(ToolImage { mime_type: mime_type.to_string(), data_base64: data.to_string() })
 }
 
