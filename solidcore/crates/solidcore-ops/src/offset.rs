@@ -882,6 +882,16 @@ pub fn shell_with_walls(
             }
             Ok(mut s) => {
                 short_ended_trims_healed(k, &mut s.made)?;
+                for &f in s.made.face_list() {
+                    let Some(surface) = s.made.face(f)?.surface.as_ref() else { continue };
+                    let bad = solidcore::surface::surface::assert_valid::fails_internal_pole_test(k, surface);
+                    if !matches!(bad, Ok(false)) {
+                        let SurfaceKind::BSpline(b) = surface.kind() else { eprintln!("DBGP {f:?} {bad:?} other kind"); continue };
+                        use solidcore::nurbs::b_spline_surface::p1::SurfParamType as T;
+                        let (ku, kv) = (b.knots(T::U, None)?, b.knots(T::V, None)?);
+                        eprintln!("DBGP {f:?} {bad:?} offset {} ku {:?} mu {:?} kv {:?} mv {:?}", surface.offset_definition().is_some(), ku.0, ku.1, kv.0, kv.1);
+                    }
+                }
                 thick = s.walls;
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
                 let expect = if s.by_shell {

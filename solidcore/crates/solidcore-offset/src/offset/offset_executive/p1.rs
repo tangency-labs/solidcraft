@@ -6294,6 +6294,18 @@ pub(super) fn extension_of(
 ///
 /// Those of evaluating the radius laws and the surfaces.
 fn radius_runs_out(kernel: &Kernel, base: &Surface, made: &Surface) -> Result<bool> {
+    for (n, s) in [("base", base), ("made", made)] {
+        let (d, at) = offset_and_base(s);
+        if let SurfaceKind::ProceduralBlend(pb) = at.kind() {
+            let q = pb.net.natural_uv_domain();
+            let ends = [Point2::new(q.u_min(), q.v_min()), Point2::new(q.u_max(), q.v_max())].map(|uv| pb.definition_parameters(uv).x);
+            let least = least_radius(s)?;
+            let laws: Vec<String> = pb.def.law.as_ref().map(|l| (0..=60).map(|i| { let t = ends[0] + (ends[1] - ends[0]) * f64::from(i) / 60.0; format!("{t:.4}:{:.5}", l.evaluate_point(t).map_or(f64::NAN, |p| p.x)) }).collect()).unwrap_or_default();
+            eprintln!("DBGL {n} d {d} ends {ends:?} least {least:?} pole net {:?} offset {:?} knots {:?} law {}", crate::surface::surface::assert_valid::fails_internal_pole_test(kernel, &Surface::from(pb.net.clone())), crate::surface::surface::assert_valid::fails_internal_pole_test(kernel, s), (pb.net.knots(crate::nurbs::b_spline_surface::p1::SurfParamType::U, None)?.0.len(), pb.net.knots(crate::nurbs::b_spline_surface::p1::SurfParamType::V, None)?.0.len()), laws.join(" "));
+        } else {
+            eprintln!("DBGL {n} is no blend");
+        }
+    }
     let (distance, _) = offset_and_base(base);
     let (Some(before), Some(after)) = (least_radius(base)?, least_radius(made)?) else {
         return Ok(false);
