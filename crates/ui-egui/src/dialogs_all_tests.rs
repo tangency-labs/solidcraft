@@ -8092,8 +8092,20 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     let commands = solidcraft_engine_app::command_specs();
     // Tools that were in review before definitions were required: exempt once they land. The list
     // only shrinks (`cargo xtask ui-modules`), so every later tool gets the full check.
-    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(|id| commands.iter().any(|spec| spec.id == *id));
-    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).collect::<Vec<_>>().join("\n");
+    // An entry whose command isn't here, or has its definition by now, is passed over.
+    let defined: Vec<&str> = (crate::tools::REGISTRATIONS.iter().filter_map(|definition| definition().ok()))
+        .map(|entry| match entry {
+            registration::Registration::Interactive { command, .. } | registration::Registration::NonInteractive { command, .. } => command,
+        })
+        .collect();
+    let landed = |id: &&str| commands.iter().any(|spec| spec.id == *id) && !defined.contains(id);
+    let in_review = include_str!("../../../xtask/viewport-tools-in-review.txt").lines().filter(landed);
+    // So are the commands that were in review then and open no tool: one that does needs its definition.
+    let no_tool: Vec<&str> = include_str!("../../../xtask/viewport-commands-in-review.txt").lines().filter(landed).collect();
+    for id in &no_tool {
+        assert!(!can_start_tool(&h.app, id), "{id} can open a tool: remove it from xtask/viewport-commands-in-review.txt and add its definition");
+    }
+    let exempt = include_str!("../../../xtask/viewport-legacy.txt").lines().chain(in_review).chain(no_tool).collect::<Vec<_>>().join("\n");
     let report = registration::audit(
         commands.iter().map(|spec| spec.id),
         &exempt,
