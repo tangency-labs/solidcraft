@@ -15,6 +15,8 @@ mod freeze_tests;
 mod pipe;
 mod pull;
 mod refined_weld;
+#[cfg(test)]
+mod symmetry_copies_tests;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
@@ -149,10 +151,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("vertices?, edges?, faces?: logical IDs (an edge or face gives its points); freeze?: true, false unfreezes; all?: every point instead. Frozen points keep their place through drags, soft selection and tools; a tool that would move or remove one is refused. Moving or scaling the whole Form, and a support that Match or a Form Surface follows, move them. Mirror partners follow. One undoable edit, saved with the Form."),
     CommandSpec::new("form.prototype.make_symmetric", "Make Form Symmetric", crate::checked!("form.prototype.make_symmetric", make_symmetric)).icon("mirror")
         .noundo().doc_only().contract(&MAKE_SYMMETRIC).output(output_schema_for::<params::Reply>)
-        .params("axis: 0 (YZ), 1 (XZ), 2 (XY) of the Form, or plane: origin plane, construction plane, {origin?, normal} or picked planar face; keep?: positive|negative|average (positive: the normal's side); tolerance?: report threshold mm (0.01), only the moved and mismatched counts use it. Pairs controls by the face layout, mirrors the kept side, snaps self-paired controls onto the plane and turns symmetry on. Refused when the layout is not mirrored. Unrefined Forms without Match or Surface. One undoable edit."),
+        .params("axis: 0 (YZ), 1 (XZ), 2 (XY) of the Form, or plane: origin plane, construction plane, {origin?, normal} or picked planar face; keep?: positive|negative|average|all (positive: the normal's side; all: the whole Form lies on one side and its mirror image is added); tolerance?: mm (0.01), report threshold of the moved and mismatched counts, and with keep all how near the plane a rim point goes onto it. Reply make_symmetric: with keep all, joined of rim open rim edges meet the copy, the others stay open. Pairs controls by the face layout, mirrors the kept side, snaps self-paired controls onto the plane and turns symmetry on. Refused when the layout is not mirrored. Unrefined Forms without Match or Surface. One undoable edit."),
     CommandSpec::new("form.prototype.make_circular", "Make Form Circular", crate::checked!("form.prototype.make_circular", make_circular)).icon("pattern_circ")
         .noundo().doc_only().contract(&MAKE_CIRCULAR).output(output_schema_for::<params::Reply>)
-        .params("sectors: 2..64; axis: 0 (X), 1 (Y), 2 (Z) of the Form, or line: X/Y/Z, construction axis, {origin?, dir} or picked edge/round face; keep?: average|sector (sector: the sector centred on sector_point, a Form point off the axis, is copied around); tolerance?: report threshold mm (0.01), only the moved and mismatched counts use it. Pairs points by the face layout, repeats them around the axis, snaps points that are their own partners onto it and keeps circular symmetry on. Refused when the layout does not repeat that many times. Unrefined Forms without Match or Surface. One undoable edit."),
+        .params("sectors: 2..64; axis: 0 (X), 1 (Y), 2 (Z) of the Form, or line: X/Y/Z, construction axis, {origin?, dir} or picked edge/round face; keep?: average|sector|all (sector: the sector centred on sector_point, a Form point off the axis, is copied around; all: the whole Form is one sector and its turned copies are added); tolerance?: mm (0.01), report threshold of the moved and mismatched counts, and with keep all how near each other the points of two rims become one. Reply make_circular: with keep all, joined of rim open rim edges meet a copy, the others stay open. Pairs points by the face layout, repeats them around the axis, snaps points that are their own partners onto it and keeps circular symmetry on. Refused when the layout does not repeat that many times. Unrefined Forms without Match or Surface. One undoable edit."),
     CommandSpec::new("form.prototype.parameters", "Form Parameters", crate::checked!("form.prototype.parameters", parameters)).icon("params")
         .noundo().doc_only().contract(&PARAMETERS).output(output_schema_for::<params::Reply>)
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
@@ -312,9 +314,12 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     next.tool_original = Some(source);
     next.revision = revision.wrapping_add(1);
     let mut reply = next.inspect();
-    // What Pull found (points that stay, the offset kept or not) is part of its preview too.
-    if let Some(pull) = told.get("pull") {
-        reply["pull"] = pull.clone();
+    // What Pull found (points that stay, the offset kept or not) is part of its preview too, and so
+    // is how much of the rim meets a copy.
+    if matches!(key, "pull" | "make_symmetric" | "make_circular")
+        && let Some(report) = told.get(key)
+    {
+        reply[key] = report.clone();
     }
     s.forms_prototype = Some(next);
     Ok(reply)
@@ -1366,6 +1371,7 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
         params::MirrorKeep::Positive => MirrorKeep::Positive,
         params::MirrorKeep::Negative => MirrorKeep::Negative,
         params::MirrorKeep::Average => MirrorKeep::Average,
+        params::MirrorKeep::All => MirrorKeep::All,
     };
     let form = form(s)?;
     let report = form.make_symmetric(origin, normal, keep, args.tolerance.unwrap_or(0.01))?;
@@ -1392,6 +1398,8 @@ fn symmetry_report(report: solidcraft_feature_forms::make_symmetric::Report) -> 
         "largest_move": report.largest_move,
         "mismatched": report.mismatched,
         "deviation": report.deviation,
+        "joined": report.joined,
+        "rim": report.rim,
     })
 }
 fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1424,6 +1432,7 @@ fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let keep = match (args.keep, args.sector_point) {
         (params::CircularKeep::Average, None) => CircularKeep::Average,
+        (params::CircularKeep::All, None) => CircularKeep::All,
         (params::CircularKeep::Sector, Some(point)) => CircularKeep::Sector(point),
         _ => return Err(EngineError::Other("keep `sector` goes with `sector_point`, a Form point off the axis whose sector is kept".into())),
     };

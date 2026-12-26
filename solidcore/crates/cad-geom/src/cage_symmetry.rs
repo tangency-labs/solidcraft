@@ -1,5 +1,6 @@
 //! Makes a cage of controls symmetric: finds which controls belong together from the face layout and
-//! moves them so that the cage is mirrored about a plane or repeats around an axis. Plain maths on
+//! moves them so that the cage is mirrored about a plane or repeats around an axis, or adds the copies
+//! that a half or a sector lacks. Plain maths on
 //! the controls and their faces (moved from solidcore-forms' `form_symmetry`, which re-exports it),
 //! so an application takes it here with no kernel.
 use std::collections::BTreeSet;
@@ -11,6 +12,7 @@ use cad_values::Vec3;
 use pairing::{ON_FIXED, Pairing, Unpaired, Work, pair};
 use settling::{Unsettled, folded, group, groups, settled};
 
+mod copies;
 mod pairing;
 mod settling;
 
@@ -33,6 +35,8 @@ pub enum MirrorKeep {
     Negative,
     /// Neither: both halves meet in the middle.
     Average,
+    /// All of the cage, which lies on one side: its mirror image is added.
+    All,
 }
 
 /// Which sector of a cage a circular repeat keeps.
@@ -42,13 +46,17 @@ pub enum CircularKeep {
     Average,
     /// The one around this control.
     Sector(usize),
+    /// All of the cage, which is one sector: its turned copies are added.
+    All,
 }
 
 /// The controls of a cage made symmetric.
 #[derive(Debug)]
 pub struct Symmetric {
-    /// Where the controls go.
+    /// Where the controls go; added ones follow the given ones.
     pub points: Vec<Vec3>,
+    /// The given faces, then those of added copies.
+    pub faces: Vec<Vec<usize>>,
     /// The control each control is carried onto; its own for one on the plane or axis.
     pub partners: Vec<usize>,
     /// The controls of the kept side or sector, with those on the plane or axis; all of them when
@@ -73,6 +81,11 @@ pub struct Report {
     pub mismatched: usize,
     /// The largest miss.
     pub deviation: f64,
+    /// Rim edges of the given cage that meet an added copy: 0 when nothing was added or the copies
+    /// are parts of their own.
+    pub joined: usize,
+    /// All rim edges of the given cage when copies were added, 0 otherwise.
+    pub rim: usize,
 }
 
 /// Why a cage was not made symmetric.
@@ -104,18 +117,30 @@ pub enum Unsymmetric {
     NoControl,
     /// The control that should name the kept sector lies on the axis or belongs there.
     NoSector,
+    /// The cage lies on both sides of the plane, so its mirror image would run through it. These
+    /// are the controls on the side with fewer, or the one the normal points away from.
+    BothSides(Vec<usize>),
+    /// Added copies would meet the cage at these controls other than along edges of its open rim.
+    OffRim(Vec<usize>),
     /// The search reached its work limit.
     TooMuchWork,
 }
 
 /// Mirrors a cage about `plane`. Partners come from the face layout, so the two sides may differ by
-/// any distance; `tolerance` only says which differences the report counts.
+/// any distance; `tolerance` only says which differences the report counts. With
+/// [`MirrorKeep::All`] it also says how near the plane a control goes onto it.
+///
+/// # Errors
+/// The [`Unsymmetric`] that says why; nothing is made.
 pub fn mirrored(
     cage: Cage<'_>,
     plane: MirrorPlane,
     keep: MirrorKeep,
     tolerance: f64,
 ) -> Result<Symmetric, Unsymmetric> {
+    if keep == MirrorKeep::All {
+        return copies::completed(cage, &SymmetryMap::Mirror(plane), tolerance);
+    }
     let mut heights = cage.points.iter().map(|&p| plane.height(p));
     if heights.clone().all(|h| h > -ON_FIXED) || heights.all(|h| h < ON_FIXED) {
         return Err(Unsymmetric::PlaneMisses);
@@ -131,7 +156,7 @@ pub fn mirrored(
     let kept = match keep {
         MirrorKeep::Positive => side(true),
         MirrorKeep::Negative => side(false),
-        MirrorKeep::Average => vec![true; cage.points.len()],
+        MirrorKeep::Average | MirrorKeep::All => vec![true; cage.points.len()],
     };
     let points =
         settled(cage, &map, &pairing, &kept).map_err(|why| Unsymmetric::Across(why.groups()))?;
@@ -145,13 +170,20 @@ pub fn mirrored(
     ))
 }
 
-/// Repeats a cage around `axis`. Partners come from the face layout, as for [`mirrored`].
+/// Repeats a cage around `axis`. Partners come from the face layout, as for [`mirrored`]. With
+/// [`CircularKeep::All`] `tolerance` also says how near each other two rims join.
+///
+/// # Errors
+/// The [`Unsymmetric`] that says why; nothing is made.
 pub fn repeated(
     cage: Cage<'_>,
     axis: CircularAxis,
     keep: CircularKeep,
     tolerance: f64,
 ) -> Result<Symmetric, Unsymmetric> {
+    if keep == CircularKeep::All {
+        return copies::completed(cage, &SymmetryMap::Circular(axis), tolerance);
+    }
     if matches!(keep, CircularKeep::Sector(control) if control >= cage.points.len()) {
         return Err(Unsymmetric::NoControl);
     }
@@ -167,7 +199,7 @@ pub fn repeated(
         },
     })?;
     let kept = match keep {
-        CircularKeep::Average => vec![true; cage.points.len()],
+        CircularKeep::Average | CircularKeep::All => vec![true; cage.points.len()],
         CircularKeep::Sector(control) => {
             let p = *cage.points.get(control).ok_or(Unsymmetric::NoControl)?;
             if pairing.partners.get(control) == Some(&control) || map.distance(p) <= ON_FIXED {
@@ -332,9 +364,12 @@ fn symmetric(
         largest_move: largest(&moves),
         mismatched: count(&misses),
         deviation: largest(&misses),
+        joined: 0,
+        rim: 0,
     };
     Symmetric {
         points,
+        faces: cage.faces.to_vec(),
         partners,
         kept,
         report,

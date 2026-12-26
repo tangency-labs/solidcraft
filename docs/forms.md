@@ -503,6 +503,24 @@ anywhere else are made as they are; the preview shows them before Apply. The
 symmetry row shows **Circular** with the sector count; choose **Off** to turn
 it off.
 
+Both tools can also make what is missing. Model one half, or one sector, and
+choose **Whole Form, add mirror image** in Make symmetric, or **Whole Form, add
+turned copies** in Make circular. The copies are added to the same Form and join
+it along its open rim; the surface runs smoothly across the seam unless the rim
+is creased. Rim points within 0.01 mm of the mirror plane or the axis go onto
+it, and points of two rims that near each other after the turn become one, half
+way between; scripts can give another `tolerance`. A part whose rim does not
+meet a copy stays apart, with separate copies in the same Form. A stretch of rim
+that is farther off than that stays open, even where the gap is too narrow to
+see. So the panel says how much joins, for example **Joins 2 of 4 open rim
+edges**, and a script's reply has `joined` and `rim`; edges that belong to a
+wanted opening count as open too. Creases and frozen points are copied, and
+moving a point moves its copies from then on. The tools refuse and leave the
+Form as it was when it lies on both sides of the plane, or when a copy would
+meet it anywhere but along whole edges of an open rim; the message names those
+points. So a closed half needs its faces on the plane deleted first. Copies that
+run through the Form without meeting any of its points are not searched for.
+
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
@@ -696,8 +714,8 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
-| `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
-| `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
+| `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane; keep `all` adds the other half |
+| `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry; keep `all` adds the other sectors |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
@@ -723,7 +741,8 @@ an active Form for export does not finish or mutate the live editor.
   Circular symmetry also refuses Match and refined Insert Loop, and does not
   keep a mirror inside each sector. With as many sectors as faces around the
   axis, a side face touches its own copies, so it extrudes along the axis only.
-  Make symmetric and Make circular do not add or remove points.
+  Make symmetric and Make circular add points only when the whole Form is kept,
+  and never remove any.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its

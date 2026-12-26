@@ -1,0 +1,58 @@
+{
+  "en": {
+    "forms.circular.help_all": "The Form is one sector: its turned copies are added. Where the points of its open rims meet within 0.01 mm, the sectors join; elsewhere the copies stay separate. Circular symmetry stays on: moving a point moves its copies.",
+    "forms.circular.keep_all": "Whole Form, add turned copies",
+    "forms.symmetry.help_all": "The Form is one half: its mirror image is added. Points of its open rim within 0.01 mm of the plane go onto it and join both halves; a part that does not touch the plane gets a separate copy. Symmetry stays on for later edits.",
+    "forms.symmetry.joins": "Joins {joined} of {rim} open rim edges.",
+    "forms.symmetry.keep_all": "Whole Form, add mirror image"
+  },
+  "de": {
+    "forms.circular.help_all": "Die Form ist ein Sektor: Ihre gedrehten Kopien kommen dazu. Wo sich die Punkte ihrer offenen Ränder bis auf 0,01 mm treffen, werden die Sektoren verbunden; sonst bleiben die Kopien getrennt. Die Kreissymmetrie bleibt an: Ein bewegter Punkt nimmt seine Kopien mit.",
+    "forms.circular.keep_all": "Ganze Form, gedrehte Kopien ergänzen",
+    "forms.symmetry.help_all": "Die Form ist eine Hälfte: Ihr Spiegelbild kommt dazu. Punkte ihres offenen Rands, die höchstens 0,01 mm von der Ebene entfernt sind, wandern auf sie und verbinden beide Hälften; ein Teil, der die Ebene nicht berührt, bekommt eine getrennte Kopie. Die Symmetrie bleibt für spätere Änderungen an.",
+    "forms.symmetry.joins": "Verbindet {joined} von {rim} offenen Randkanten.",
+    "forms.symmetry.keep_all": "Ganze Form, Spiegelbild ergänzen"
+  },
+  "ar": {
+    "forms.circular.help_all": "الشكل الحر قطاع واحد: تُضاف نسخه المدوَّرة. حيث تلتقي نقاط حوافه المفتوحة ضمن 0.01 مم تُربط القطاعات، وفيما عدا ذلك تبقى النسخ منفصلة. يبقى التماثل الدائري مفعّلًا: تحريك نقطة يحرّك نسخها.",
+    "forms.circular.keep_all": "الشكل الحر كله مع إضافة نسخ مدوَّرة",
+    "forms.symmetry.help_all": "الشكل الحر نصف واحد: تُضاف صورته المعكوسة. تنتقل نقاط حافته المفتوحة الواقعة ضمن 0.01 مم من المستوى إليه وتربط النصفين، والجزء الذي لا يلامس المستوى يحصل على نسخة منفصلة. يبقى التناظر مفعّلًا للتعديلات اللاحقة.",
+    "forms.symmetry.joins": "يربط {joined} من أصل {rim} من الحواف الحدودية المفتوحة.",
+    "forms.symmetry.keep_all": "الشكل الحر كله مع إضافة صورته المعكوسة"
+  },
+  "he": {
+    "forms.circular.help_all": "הצורה החופשית היא מגזרה אחת: העותקים המסובבים שלה מתווספים. במקום שבו נקודות השפות הפתוחות נפגשות בטווח של 0.01 מ״מ המגזרות מתחברות, ובשאר המקומות העותקים נשארים נפרדים. הסימטריה המעגלית נשארת פעילה: הזזת נקודה מזיזה את העותקים שלה.",
+    "forms.circular.keep_all": "כל הצורה החופשית, בתוספת עותקים מסובבים",
+    "forms.symmetry.help_all": "הצורה החופשית היא חצי אחד: תמונת המראה שלה מתווספת. נקודות בשפה הפתוחה שלה במרחק של עד 0.01 מ״מ מהמישור עוברות אליו ומחברות את שני החצאים; חלק שאינו נוגע במישור מקבל עותק נפרד. הסימטריה נשארת פעילה לעריכות הבאות.",
+    "forms.symmetry.joins": "מחבר {joined} מתוך {rim} קצוות של השפה הפתוחה.",
+    "forms.symmetry.keep_all": "כל הצורה החופשית, בתוספת תמונת מראה"
+  },
+  "ja": {
+    "forms.circular.help_all": "フォームは 1 つのセクターです。回転したコピーが追加されます。開いた境界の点が 0.01 mm 以内で重なるところでセクターが結合され、それ以外ではコピーは別々のままです。円形対称はオンのままで、点を動かすとそのコピーも動きます。",
+    "forms.circular.keep_all": "フォーム全体に回転コピーを追加",
+    "forms.symmetry.help_all": "フォームは片側の半分です。その鏡像が追加されます。平面から 0.01 mm 以内にある開いた境界の点は平面上に移動して両側を結合し、平面に触れない部分には別のコピーができます。以降の編集でも対称が維持されます。",
+    "forms.symmetry.joins": "開いた境界のエッジ {rim} 本のうち {joined} 本を結合します。",
+    "forms.symmetry.keep_all": "フォーム全体に鏡像を追加"
+  },
+  "zh": {
+    "forms.circular.help_all": "造型是一个扇区：将添加它的旋转副本。开放边界上的点相距不超过 0.01 mm 处，各扇区相互连接；其他地方副本保持分离。圆周对称保持开启：移动一个点会带动它的副本。",
+    "forms.circular.keep_all": "整个造型，添加旋转副本",
+    "forms.symmetry.help_all": "造型是其中一半：将添加它的镜像。开放边界上距平面不超过 0.01 mm 的点移到平面上，并连接两半；不接触平面的部分会得到一个分离的副本。之后的编辑仍保持对称。",
+    "forms.symmetry.joins": "连接 {rim} 条开放边界边中的 {joined} 条。",
+    "forms.symmetry.keep_all": "整个造型，添加镜像"
+  },
+  "ko": {
+    "forms.circular.help_all": "자유형 형상이 한 섹터입니다. 회전한 복사본이 추가됩니다. 열린 경계의 점이 0.01 mm 이내에서 만나는 곳에서는 섹터가 이어지고, 그 밖의 곳에서는 복사본이 따로 남습니다. 원형 대칭은 켜진 상태로 유지되어 점을 움직이면 복사본도 함께 움직입니다.",
+    "forms.circular.keep_all": "전체 형상에 회전 복사본 추가",
+    "forms.symmetry.help_all": "자유형 형상이 한쪽 절반입니다. 거울상이 추가됩니다. 평면에서 0.01 mm 이내에 있는 열린 경계의 점은 평면 위로 옮겨져 양쪽을 잇고, 평면에 닿지 않는 부분은 따로 떨어진 복사본을 얻습니다. 이후 편집에서도 대칭이 유지됩니다.",
+    "forms.symmetry.joins": "열린 경계 모서리 {rim}개 중 {joined}개를 잇습니다.",
+    "forms.symmetry.keep_all": "전체 형상에 거울상 추가"
+  },
+  "vi": {
+    "forms.circular.help_all": "Hình là một cung: các bản xoay của nó được thêm vào. Ở nơi các điểm trên vành hở gặp nhau trong phạm vi 0,01 mm, các cung được nối lại; ở nơi khác các bản sao vẫn tách rời. Đối xứng tròn vẫn bật: di chuyển một điểm sẽ di chuyển các bản sao của nó.",
+    "forms.circular.keep_all": "Toàn bộ hình, thêm các bản xoay",
+    "forms.symmetry.help_all": "Hình là một nửa: ảnh phản chiếu của nó được thêm vào. Các điểm trên vành hở cách mặt phẳng không quá 0,01 mm được đưa lên mặt phẳng và nối hai nửa; phần không chạm mặt phẳng có một bản sao tách rời. Đối xứng vẫn bật cho các lần chỉnh sửa sau.",
+    "forms.symmetry.joins": "Nối {joined} trong số {rim} cạnh của vành hở.",
+    "forms.symmetry.keep_all": "Toàn bộ hình, thêm ảnh phản chiếu"
+  }
+}
