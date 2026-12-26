@@ -283,6 +283,36 @@ fn clockwise_loops_and_a_circle_of_arcs_keep_their_numbers() {
     }
 }
 
+/// A drill (Ø6, 14 deep, a point of 2) turned about its axis merges no face, wherever its plane
+/// stands and however the axis lies in the sketch: its volume is the cylinder's and the cone's,
+/// and nothing is said (PF9532: on a plane at 30° its axis points came out 2e-15 mm beside the axis,
+/// and scx said that two narrow faces were merged).
+#[test]
+fn a_drill_turned_on_a_slanted_plane_says_nothing_of_narrow_faces() {
+    let drill = [(0.0, 2.0), (0.0, -14.0), (3.0, -12.0), (3.0, 2.0)];
+    let truth = PI * 9.0 * (14.0 + 2.0 / 3.0);
+    for tilt in [0.0f64, 5.0, 30.0, 45.0, 73.0] {
+        let (s, c) = tilt.to_radians().det_sin_cos();
+        for origin in [Vec3::ZERO, Vec3::new(60.0, 30.0, 22.679491924311225)] {
+            let plane = Plane { origin, x: Vec3::Y, y: Vec3::new(-s, 0.0, c) };
+            for turn in [0.0f64, 0.4, 2.1] {
+                let (v, u) = turn.det_sin_cos();
+                let foot = Vec2::new(7.3 * turn, -4.1 * turn);
+                let corners = drill.map(|(r, h)| foot + Vec2::new(u * r - v * h, v * r + u * h));
+                let segs = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+                let r = Region2 { outer: Loop2 { segs }, holes: vec![] };
+                crate::take_feature_notices();
+                let b = crate::revolve(&plane, std::slice::from_ref(&r), foot, Vec2::new(-v, u), TAU).unwrap().pop().unwrap();
+                let v = crate::measure::measure(&b).unwrap().volume;
+                assert!((v - truth).abs() < 1e-9 * truth, "tilt {tilt}, turn {turn}: {v}, not {truth}");
+                if turn == 0.0 {
+                    assert_eq!(crate::take_feature_notices(), Vec::<String>::new(), "tilt {tilt}, origin {origin:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn revolve_with_an_edge_on_the_axis() {
     // Segment 3 runs down the axis: it makes no face.

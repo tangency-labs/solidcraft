@@ -14,13 +14,16 @@ use solidcraft_kernel_api::{BackendError, Seg2, Vec2};
 pub(crate) struct Map2 {
     pub m: [[f64; 2]; 2],
     pub o: [f64; 2],
+    /// The y axis is the axis of a revolve: a point beside it by no more than the rounding of
+    /// this map stands on it.
+    pub on_axis: bool,
 }
 
 impl Map2 {
     /// The sketch coordinates turned by `-theta` (the frame's x axis at angle `theta`).
     pub(crate) fn turned(theta: f64) -> Map2 {
         let (s, c) = theta.det_sin_cos();
-        Map2 { m: [[c, s], [-s, c]], o: [0.0, 0.0] }
+        Map2 { m: [[c, s], [-s, c]], o: [0.0, 0.0], on_axis: false }
     }
 
     pub(crate) fn flips(&self) -> bool {
@@ -33,7 +36,9 @@ impl Map2 {
 
     fn point(&self, p: Vec2) -> Point2 {
         let [x, y] = self.at(p);
-        Point2::new(x, y)
+        let [[a, b], _] = self.m;
+        let rounding = 8.0 * f64::EPSILON * ((a * p.x).abs() + (b * p.y).abs() + self.o[0].abs());
+        Point2::new(if self.on_axis && x.abs() <= rounding { 0.0 } else { x }, y)
     }
 }
 

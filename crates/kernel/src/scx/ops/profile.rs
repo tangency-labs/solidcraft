@@ -555,8 +555,13 @@ fn revolve_region(
     let joins = one_curve.map_or_else(Vec::new, |f| free_form_joins(&loops, f));
     // Sketch coordinates onto the frame's: x from the axis toward the profile, y along the axis.
     let px = axis_origin;
-    let m = [[plane.x.dot(x), plane.y.dot(x)], [plane.x.dot(k), plane.y.dot(k)]];
-    let map = Map2 { m, o: [-(m[0][0] * px.x + m[0][1] * px.y), -(m[1][0] * px.x + m[1][1] * px.y)] };
+    // In the sketch's own numbers, not by the frame's directions in the model, whose rounding on a
+    // slanted plane left points of the axis about 2e-15 mm beside it: scx puts such an end on the axis and
+    // says that it merged a face (PF9532).
+    let side = if d.cross(far.1 - axis_origin) < 0.0 { -1.0 } else { 1.0 };
+    let along = if angle < 0.0 { -1.0 } else { 1.0 };
+    let m = [[-side * d.y, side * d.x], [along * d.x, along * d.y]];
+    let map = Map2 { m, o: [-(m[0][0] * px.x + m[0][1] * px.y), -(m[1][0] * px.x + m[1][1] * px.y)], on_axis: true };
     let planned = plan(&loops, &map)?;
     let (section, joins, numbers) = (planned.drawn.region(), planned.built_joins(&joins), planned.built_numbers()?);
     let frame = Frame::new(point(arr(o)), vector(arr(x.cross(k))), vector(arr(x))).ok_or_else(|| invalid("revolve frame"))?;
