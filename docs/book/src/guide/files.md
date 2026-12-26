@@ -908,6 +908,10 @@ this browser's private storage instead, and the app says so. Clearing the site's
 can remove those designs. Download a copy to keep it outside the browser or move it to
 another device.
 
+If another tab or program changed the file since you opened or last saved it, **Save** asks
+first: **Save a Copy** (the default), **Overwrite** or **Cancel**. The web app keeps no `.bak`
+of a file it overwrites.
+
 To get a copy as a download in any browser, choose **File → Download design**. It holds the
 current design, including its unsaved changes. In **File → Files in this browser…** (and in
 Firefox and Safari, **File → Open**), **Download open design** does the same, and **Download**

@@ -6897,7 +6897,7 @@ mod tests {
             Box::pin(std::future::ready(Some(path)))
         }));
         let writes = stored.clone();
-        h.app.services.persist_design = Some(Box::new(move |path, bytes| {
+        h.app.services.persist_design = Some(Box::new(move |path, bytes, _| {
             writes.borrow_mut().insert(path, bytes);
             let (done, reply) = std::sync::mpsc::channel();
             let _ = done.send(Ok(()));

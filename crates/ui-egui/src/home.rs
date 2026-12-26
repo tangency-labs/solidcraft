@@ -755,6 +755,15 @@ pub fn available(app: &SolveApp, path: &str) -> bool {
 }
 
 pub fn open_recent(app: &mut SolveApp, path: &str) {
+    // The host reads a design it keeps again, unless a tab has it open: the page's copy may be
+    // older than what another tab or program saved (#39387).
+    if crate::documents::session_at(app, path).is_none()
+        && app.services.can_restore.as_ref().is_some_and(|can| can(path))
+        && let Some(restore) = &app.services.restore_file
+    {
+        restore(path);
+        return;
+    }
     if !solidcraft_engine::io::vfs::exists(path) {
         if let Some(restore) = app.services.restore_file.as_ref().filter(|_| available(app, path)) {
             restore(path);
@@ -1576,6 +1585,24 @@ mod tests {
         open_recent(&mut h.app, "/disk/other/Bracket.solidcraft");
         assert_eq!(asked.borrow().len(), 1, "a file the host doesn't remember is not asked for");
         assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("no longer there")));
+    }
+
+    /// The page's copy of a design the host keeps may be older than what another tab saved
+    /// (#39387): choosing it asks the host to read it again, unless a tab here has it open.
+    #[test]
+    fn a_recent_design_the_host_keeps_is_read_again_unless_it_is_open() {
+        let mut h = crate::scenario::Harness::new();
+        let path = h.dir.join("Bracket.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", serde_json::json!({"path": path})).unwrap();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let sink = asked.clone();
+        h.app.services.can_restore = Some(Box::new(|_| true));
+        h.app.services.restore_file = Some(Box::new(move |p| sink.borrow_mut().push(p.to_string())));
+        open_recent(&mut h.app, &path);
+        assert!(asked.borrow().is_empty(), "the open design only comes to the front");
+        h.app.session.path = None;
+        open_recent(&mut h.app, &path);
+        assert_eq!(*asked.borrow(), [path]);
     }
 
     /// The web build draws the start page before its browser storage has loaded, so a stored

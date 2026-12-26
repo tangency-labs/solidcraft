@@ -80,6 +80,11 @@ pub struct Files {
     pub panel: Cell<bool>,
     /// An autosave left by an earlier session: its design's name and file.
     pub recovery: RefCell<Option<(String, Option<String>)>>,
+    /// The version of its file that autosave came from (`disk::digest`).
+    pub recovery_base: RefCell<Option<String>>,
+    /// The version of its file each recovered design open here came from, by path, until it is
+    /// saved: this page read the file later, when another tab may have saved it.
+    pub bases: RefCell<std::collections::HashMap<String, String>>,
     /// This page began an autosave, which may still be writing when the page leaves.
     pub autosave_owned: Cell<bool>,
     /// The current explicit opt-out of offering recovery after a non-cached departure.
@@ -118,6 +123,8 @@ struct Write {
     done: Option<(vfs::Snapshot, Sender<SaveOutcome>)>,
     /// A renamed design's old name: removed once this write of its copy is stored, never before.
     replaces: Option<String>,
+    /// Write even over a version another tab or program stored (`disk::save_unless_changed`).
+    overwrite: bool,
 }
 
 impl Files {
@@ -136,6 +143,12 @@ impl Files {
     /// only once the browser has it.
     pub fn taken(&self, path: &str) -> bool {
         vfs::exists(path) || self.pending.borrow().iter().any(|p| p == path)
+    }
+
+    /// The version of the file at `path` the design open here came from (`disk::digest`).
+    pub fn base(&self, path: &str) -> Option<String> {
+        let recovered = self.bases.borrow().get(path).cloned();
+        recovered.or_else(|| vfs::snapshot(path).bytes().map(disk::digest))
     }
 
     /// A file arrived from the computer.
@@ -229,6 +242,21 @@ async fn root() -> Result<FileSystemDirectoryHandle, String> {
 pub(crate) async fn read_handle(h: &FileSystemFileHandle) -> Result<Vec<u8>, String> {
     let file: web_sys::File = JsFuture::from(h.get_file()).await.map_err(err)?.dyn_into().map_err(|_| "not a file".to_string())?;
     blob_bytes(&file).await
+}
+
+/// [`read_handle`], or `None` when the file is gone.
+pub(crate) async fn read_if_there(h: &FileSystemFileHandle) -> Result<Option<Vec<u8>>, String> {
+    let file: web_sys::File = match JsFuture::from(h.get_file()).await {
+        Ok(file) => file.dyn_into().map_err(|_| "not a file".to_string())?,
+        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) => return Err(err(e)),
+    };
+    blob_bytes(&file).await.map(Some)
+}
+
+/// Is this the browser's error for a file that isn't there?
+fn not_found(error: &JsValue) -> bool {
+    Reflect::get(error, &"name".into()).ok().and_then(|name| name.as_string()).as_deref() == Some("NotFoundError")
 }
 
 async fn blob_bytes(b: &web_sys::Blob) -> Result<Vec<u8>, String> {
@@ -435,6 +463,7 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                         let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
                         let n = meta["name"].as_str().unwrap_or("Untitled").to_string();
                         *files.recovery.borrow_mut() = Some((n, meta["path"].as_str().map(str::to_string)));
+                        *files.recovery_base.borrow_mut() = meta["base"].as_str().map(str::to_string);
                         continue;
                     }
                     if name != RECOVERY && keep::parse_name(&name).is_none() {
@@ -485,6 +514,45 @@ async fn stored(path: String) -> Result<bool, String> {
     }
 }
 
+/// The file at `path` as the browser's storage, or the computer, holds it now; `None` when it is
+/// gone. This tab's own files are the version it last read or wrote.
+async fn read_stored(path: &str) -> Result<Option<Vec<u8>>, String> {
+    if disk::route(path) == disk::WriteTo::Disk {
+        return disk::read(path).await;
+    }
+    let name = path.strip_prefix(OPFS).unwrap_or(path);
+    if local_only() {
+        let key = crate::channel::key(&format!("{LOCAL_PREFIX}{name}"));
+        return local()?.get_item(&key).map(|v| v.map(|v| decode(&v))).map_err(err);
+    }
+    let handle: FileSystemFileHandle = match JsFuture::from(root().await?.get_file_handle(name)).await {
+        Ok(handle) => handle.dyn_into().map_err(|_| "not a file".to_string())?,
+        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) => return Err(err(e)),
+    };
+    read_if_there(&handle).await
+}
+
+/// Open the stored design at `path` as the storage holds it now: another tab may have saved it
+/// since this one read it. Only for a design no tab here has open: a Save compares the stored file
+/// with this tab's copy, which must stay the version the open design came from. A design that is
+/// gone from the storage, or can't be read there, opens from this tab's copy.
+pub fn reopen(files: &Rc<Files>, path: &str) {
+    let (files, path) = (files.clone(), path.to_string());
+    spawn_local(async move {
+        let stored = read_stored(&path).await;
+        // What this tab is still storing is newer than what is stored.
+        let writing = files.pending.borrow().contains(&path);
+        match stored {
+            Ok(Some(bytes)) if !writing => vfs::insert(&path, bytes),
+            Ok(_) => {}
+            Err(e) => log::warn!("{path}: opened as this tab last read it: {e}"),
+        }
+        files.opened.borrow_mut().push(path);
+        files.wake();
+    });
+}
+
 /// The path to keep the design `name` at in the browser's storage without replacing a file
 /// that is not the design's `own` ([`disk::unused_save_path`]).
 pub async fn unused_save_path(files: &Files, name: &str, own: &[String]) -> Result<String, String> {
@@ -511,7 +579,7 @@ pub fn keep_arrival(files: &Rc<Files>, name: String, bytes: Vec<u8>) {
 pub fn flush(files: &Rc<Files>) {
     for (path, bytes) in vfs::take_writes() {
         match disk::route(&path) {
-            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None, replaces: None }),
+            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None, replaces: None, overwrite: true }),
             disk::WriteTo::Download => {
                 let name = path.strip_prefix(DOWNLOADS).unwrap_or(&path);
                 if let Err(e) = download(name, &bytes) {
@@ -562,8 +630,10 @@ impl Drop for Reading {
 }
 
 /// A prepared Save has no effect on the engine's files or the file list until the browser
-/// closes its writable stream (or local storage accepts the value).
-pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiver<SaveOutcome> {
+/// closes its writable stream (or local storage accepts the value). Without `overwrite`, a file
+/// another tab or program changed since this tab read or wrote it is left alone, and the answer is
+/// `save_job::changed_elsewhere`.
+pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>, overwrite: bool) -> Receiver<SaveOutcome> {
     let (done, reply) = std::sync::mpsc::channel();
     if let Err(error) = disk::design_save_route(&path) {
         let shown = solidcraft_ui_egui::display_user_path(&path);
@@ -576,7 +646,7 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
     }
     flush(files);
     let snapshot = vfs::snapshot(&path);
-    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: None });
+    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: None, overwrite });
     reply
 }
 
@@ -590,19 +660,30 @@ fn enqueue(files: &Rc<Files>, write: Write) {
     spawn_local(async move {
         loop {
             let write = files.writes.borrow_mut().pop_front();
-            let Some(Write { path, bytes, done, replaces }) = write else { break };
-            let result = match disk::route(&path) {
-                disk::WriteTo::Opfs => store_opfs(&files, path.strip_prefix(OPFS).unwrap_or(&path), &bytes).await,
-                disk::WriteTo::Disk => disk::write(&path, &bytes).await,
-                disk::WriteTo::Download => download(path.strip_prefix(DOWNLOADS).unwrap_or(&path), &bytes),
-                // Explicit virtual paths (for example an API fixture under /upload) use the
-                // in-memory filesystem only. The regular Save picker never returns one.
-                disk::WriteTo::Memory => Ok(()),
+            let Some(Write { path, bytes, done, replaces, overwrite }) = write else { break };
+            let target = disk::route(&path);
+            let renamed = replaces.is_some();
+            let result = if let Some(old) = &replaces {
+                let old = format!("{OPFS}{old}");
+                let (files, path) = (&files, &path);
+                let write = |stored: Vec<u8>| async move { store(files, path, &stored).await };
+                disk::store_renamed(&bytes, stored(path.clone()), read_stored(&old), write).await
+            } else if matches!(target, disk::WriteTo::Opfs | disk::WriteTo::Disk) {
+                let base = files.bases.borrow().get(&path).cloned();
+                let read = done.as_ref().and_then(|(snapshot, _)| snapshot.bytes());
+                let known = base.as_deref().map(disk::Known::Digest).or(read.map(disk::Known::Bytes)).unwrap_or(disk::Known::Nothing);
+                disk::save_unless_changed(target, known, overwrite, read_stored(&path), store(&files, &path, &bytes)).await
+            } else {
+                store(&files, &path, &bytes).await.map_err(disk::Refused::Failed)
             };
             // A rename's original goes only once its copy is stored, and in turn with the other
             // writes: a failed copy leaves the design under its old name. The copy is the design
             // from then on, even if the old file can't be removed.
             if let (Ok(()), Some(old)) = (&result, replaces) {
+                let base = files.bases.borrow_mut().remove(&format!("{OPFS}{old}"));
+                if let Some(base) = base {
+                    files.bases.borrow_mut().insert(path.clone(), base);
+                }
                 match remove_file(&old).await {
                     Ok(()) => {
                         let _ = vfs::remove(&format!("{OPFS}{old}"));
@@ -614,18 +695,20 @@ fn enqueue(files: &Rc<Files>, write: Write) {
             if let Some((snapshot, done)) = done {
                 if result.is_ok() {
                     vfs::insert_if_unchanged(&path, snapshot, bytes);
+                    if !renamed {
+                        files.bases.borrow_mut().remove(&path);
+                    }
                     // This acknowledged write supersedes any earlier write the old command
                     // queue asked the shell to mark unsaved.
                     files.unsaved.borrow_mut().retain(|failed| failed != &path);
                 }
-                let shown = solidcraft_ui_egui::display_user_path(&path);
-                let _ = done.send(result.map_err(|e| format_write_error(shown, &e)));
+                let _ = done.send(result.map_err(|e| refusal_text(&path, &e)));
             } else if let Err(e) = result {
-                if disk::route(&path) == disk::WriteTo::Disk {
+                let e = refusal_text(&path, &e);
+                if target == disk::WriteTo::Disk {
                     files.failed_disk(&path, &e);
                 } else {
-                    let shown = solidcraft_ui_egui::display_user_path(&path);
-                    files.say(format_write_error(shown, &e), true);
+                    files.say(e, true);
                 }
             }
             let written = files.pending.borrow().iter().position(|p| *p == path);
@@ -636,6 +719,26 @@ fn enqueue(files: &Rc<Files>, write: Write) {
         }
         files.writing.set(false);
     });
+}
+
+/// Write `bytes` where `path` routes them.
+async fn store(files: &Files, path: &str, bytes: &[u8]) -> SaveOutcome {
+    match disk::route(path) {
+        disk::WriteTo::Opfs => store_opfs(files, path.strip_prefix(OPFS).unwrap_or(path), bytes).await,
+        disk::WriteTo::Disk => disk::write(path, bytes).await,
+        disk::WriteTo::Download => download(path.strip_prefix(DOWNLOADS).unwrap_or(path), bytes),
+        // Explicit virtual paths (for example an API fixture under /upload) use the
+        // in-memory filesystem only. The regular Save picker never returns one.
+        disk::WriteTo::Memory => Ok(()),
+    }
+}
+
+/// What a write to `path` that was refused is answered with.
+fn refusal_text(path: &str, refused: &disk::Refused) -> String {
+    match refused {
+        disk::Refused::ChangedElsewhere => solidcraft_ui_egui::save_job::changed_elsewhere(path),
+        disk::Refused::Failed(e) => format_write_error(solidcraft_ui_egui::display_user_path(path), e),
+    }
 }
 
 fn format_write_error(shown: &str, error: &str) -> String {
@@ -713,7 +816,9 @@ pub fn delete(files: &Rc<Files>, name: &str) {
 
 /// Rename a stored design: a copy under the new name, then the old one goes, but only once the
 /// copy is stored (not every browser can move OPFS files). The reply says whether it was: until
-/// then, and if it fails, the design keeps its old name.
+/// then, and if it fails, the design keeps its old name. What is copied is the stored file, which
+/// another tab may have saved, while this tab's copy moves to the new name as it is: a design open
+/// here came from it, so its next Save still finds that the stored file is another one.
 pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOutcome>, String> {
     let to = to.trim();
     let reserved: Vec<&str> = [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect();
@@ -737,7 +842,7 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     let snapshot = vfs::snapshot(&path);
     // Both names are held until the app has followed the rename (`rename_settled`).
     files.renaming.borrow_mut().push((from.to_string(), to.to_string()));
-    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: Some(from.to_string()) });
+    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: Some(from.to_string()), overwrite: false });
     Ok(reply)
 }
 
@@ -765,6 +870,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
             files.autosave_owned.set(true);
             let meta = serde_json::json!({
                 "name": session.doc.name, "path": session.path, "saved_at": stamp,
+                "base": session.path.as_deref().and_then(|path| files.base(path)),
                 "recovery_owner": files.keep_page.borrow().as_str(),
                 "recovery_sha256": crate::recovery_digest(&bytes),
             })

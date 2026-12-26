@@ -382,6 +382,77 @@ pub async fn unused_save_path<F: std::future::Future<Output = Result<bool, Strin
     Err(format!("{name}: no free name in the browser's storage"))
 }
 
+/// Why a file was not stored.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Something else wrote the file since this page read or wrote it: the save asks first.
+    ChangedElsewhere,
+    Failed(String),
+}
+
+/// The version of a file an open design came from.
+#[derive(Clone, Copy, Debug)]
+pub enum Known<'a> {
+    /// None: this page has not read or written the file.
+    Nothing,
+    /// The file as this page last read or wrote it.
+    Bytes(&'a [u8]),
+    /// A recovered design's: the [`digest`] of the file as the page that closed knew it. Empty
+    /// when that page didn't note it, which is no file's.
+    Digest(&'a str),
+}
+
+/// A file version's name: its SHA-256 in lower-case hex.
+pub fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Whether saving would replace something another tab or program wrote: `stored`, the file as it
+/// is now, is not the `known` version. A file that is gone counts as unchanged, as on the
+/// desktop. Without a known version the user has just picked a file on the computer, and the
+/// browser's dialog asked; the browser's own storage has no such dialog, so a file found there is
+/// another tab's.
+pub fn changed_elsewhere(target: WriteTo, known: Known<'_>, stored: Option<&[u8]>) -> bool {
+    match (known, stored) {
+        (_, None) => false,
+        (Known::Bytes(known), Some(stored)) => known != stored,
+        (Known::Digest(known), Some(stored)) => known != digest(stored),
+        (Known::Nothing, Some(_)) => target == WriteTo::Opfs,
+    }
+}
+
+/// Run `write` unless the file changed elsewhere ([`changed_elsewhere`]). `stored` reads the file
+/// as it is now; `overwrite`, the user's answer, writes without looking.
+pub async fn save_unless_changed(
+    target: WriteTo,
+    known: Known<'_>,
+    overwrite: bool,
+    stored: impl std::future::Future<Output = Result<Option<Vec<u8>>, String>>,
+    write: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), Refused> {
+    if !overwrite && changed_elsewhere(target, known, stored.await.map_err(Refused::Failed)?.as_deref()) {
+        return Err(Refused::ChangedElsewhere);
+    }
+    write.await.map_err(Refused::Failed)
+}
+
+/// Store a renamed design's copy with `write`: the design as it is `stored` under its old name
+/// now, which another tab may have saved, or this page's `own` copy when that file is gone.
+/// Refused when the new name is `taken` in the storage itself.
+pub async fn store_renamed<F: std::future::Future<Output = Result<(), String>>>(
+    own: &[u8],
+    taken: impl std::future::Future<Output = Result<bool, String>>,
+    stored: impl std::future::Future<Output = Result<Option<Vec<u8>>, String>>,
+    write: impl FnOnce(Vec<u8>) -> F,
+) -> Result<(), Refused> {
+    if taken.await.map_err(Refused::Failed)? {
+        return Err(Refused::Failed("there is already a file with this name".into()));
+    }
+    let bytes = stored.await.map_err(Refused::Failed)?.unwrap_or_else(|| own.to_vec());
+    write(bytes).await.map_err(Refused::Failed)
+}
+
 /// Is `name` a file SolidCraft keeps in the browser's storage for itself?
 fn own_file(name: &str) -> bool {
     [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).any(|own| own == name) || crate::keep::parse_name(name).is_some()
@@ -437,7 +508,7 @@ mod web {
     use web_sys::{FileSystemFileHandle, FileSystemHandle, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest, IdbTransactionMode};
 
     use super::{HANDLE_MAX_AGE_MS, is_abort, make_id, parse, path, picker_extensions, plan_prune, same_file_repeats, same_name_pairs, save_type};
-    use crate::files::{Files, err, read_handle};
+    use crate::files::{Files, err, read_handle, read_if_there};
 
     const DB: &str = "solidcraft-disk-handles";
     const STORE: &str = "handles";
@@ -609,6 +680,18 @@ mod web {
     }
 
     // ---- writing ------------------------------------------------------------------------
+
+    /// The file as it is on the computer now; `None` when it is gone. Asks for the write access
+    /// the save needs, so the browser asks once.
+    pub async fn read(path: &str) -> Result<Option<Vec<u8>>, String> {
+        let (id, name) = parse(path).ok_or("not a file on the computer")?;
+        let read = async {
+            let handle = handle_for(id).await?;
+            ensure_readwrite(&handle).await?;
+            read_if_there(&handle).await
+        };
+        read.await.map_err(|e| format!("{name}: {e}"))
+    }
 
     pub async fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
         let (id, name) = parse(path).ok_or("not a file on the computer")?;
@@ -940,16 +1023,85 @@ mod tests {
         assert_eq!(save_as_path("Untitled.sc", &own, taken), "/opfs/Untitled (3).sc");
     }
 
+    fn now<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("the lookup here never waits"),
+        }
+    }
+
+    /// Two tabs open Bracket and the first saves a hole: the second's Save is refused, so that it
+    /// can ask, and writes once the answer is Overwrite (#39387).
+    #[test]
+    fn a_save_does_not_replace_what_another_tab_or_program_wrote() {
+        let save = |target, known: Option<&[u8]>, overwrite, stored: Option<&[u8]>| {
+            let written = std::cell::Cell::new(false);
+            let read = std::future::ready(Ok(stored.map(<[u8]>::to_vec)));
+            let write = async {
+                written.set(true);
+                Ok(())
+            };
+            let result = now(save_unless_changed(target, known.map_or(Known::Nothing, Known::Bytes), overwrite, read, write));
+            assert_eq!(written.get(), result.is_ok(), "a refused save writes nothing");
+            result
+        };
+        let (box_only, with_hole) = (Some(b"box".as_slice()), Some(b"box, hole".as_slice()));
+        for target in [WriteTo::Opfs, WriteTo::Disk] {
+            assert_eq!(save(target, box_only, false, box_only), Ok(()), "nobody else wrote it");
+            assert_eq!(save(target, box_only, false, with_hole), Err(Refused::ChangedElsewhere));
+            assert_eq!(save(target, box_only, false, Some(b"bar")), Err(Refused::ChangedElsewhere), "the same size");
+            assert_eq!(save(target, box_only, true, with_hole), Ok(()), "Overwrite");
+            assert_eq!(save(target, box_only, false, None), Ok(()), "a file that is gone is put back");
+            assert_eq!(save(target, None, false, None), Ok(()), "a new file");
+        }
+        assert_eq!(save(WriteTo::Disk, None, false, with_hole), Ok(()), "the browser's save dialog asked");
+        assert_eq!(save(WriteTo::Opfs, None, false, with_hole), Err(Refused::ChangedElsewhere), "another tab's new file");
+        // A file that can't be looked at is not written over.
+        let written = std::cell::Cell::new(false);
+        let write = async {
+            written.set(true);
+            Ok(())
+        };
+        let blocked = std::future::ready(Err("blocked".to_string()));
+        let result = now(save_unless_changed(WriteTo::Opfs, Known::Bytes(b"box"), false, blocked, write));
+        assert_eq!((result, written.get()), (Err(Refused::Failed("blocked".into())), false));
+    }
+
+    /// A recovered design came from the file as the closed page knew it, not as this page read it
+    /// at its start: another tab may have saved it in between (#39387).
+    #[test]
+    fn a_recovered_design_does_not_replace_a_file_saved_since() {
+        // SHA-256("abc"), the standard test vector.
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        for target in [WriteTo::Opfs, WriteTo::Disk] {
+            assert!(!changed_elsewhere(target, Known::Digest(abc), Some(b"abc")));
+            assert!(changed_elsewhere(target, Known::Digest(abc), Some(b"abcd")));
+            assert!(changed_elsewhere(target, Known::Digest(""), Some(b"abc")), "an autosave that didn't note the version");
+            assert!(!changed_elsewhere(target, Known::Digest(abc), None), "the file is gone");
+        }
+    }
+
+    /// Rename copies the stored design, not the older version this tab read, and takes no name
+    /// another tab has stored a file under (#39387).
+    #[test]
+    fn a_rename_keeps_what_another_tab_stored() {
+        let rename = |taken: bool, stored: Option<&[u8]>| {
+            let copy = std::cell::RefCell::new(None);
+            let result = now(store_renamed(b"box", std::future::ready(Ok(taken)), std::future::ready(Ok(stored.map(<[u8]>::to_vec))), |bytes| {
+                *copy.borrow_mut() = Some(bytes);
+                std::future::ready(Ok(()))
+            }));
+            (result.is_ok(), copy.into_inner())
+        };
+        assert_eq!(rename(false, Some(b"box, hole")), (true, Some(b"box, hole".to_vec())));
+        assert_eq!(rename(false, None), (true, Some(b"box".to_vec())), "the stored file is gone: this tab's copy");
+        assert_eq!(rename(true, Some(b"box, hole")), (false, None), "the new name is another tab's file");
+    }
+
     /// A file another tab stored is not in this tab's list: Save As looks in the storage itself.
     #[test]
     fn save_as_does_not_replace_a_design_another_tab_stored() {
-        fn now<T>(future: impl std::future::Future<Output = T>) -> T {
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            match std::pin::pin!(future).poll(&mut context) {
-                std::task::Poll::Ready(out) => out,
-                std::task::Poll::Pending => panic!("the lookup here never waits"),
-            }
-        }
         let others = ["/opfs/Untitled.sc", "/opfs/Untitled (2).sc", "/opfs/Bracket.sc"];
         let stored = |path: String| std::future::ready(Ok::<_, String>(others.contains(&path.as_str())));
         let unlisted = |_: &str| false;

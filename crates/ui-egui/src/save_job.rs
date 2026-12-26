@@ -108,7 +108,15 @@ impl Saving {
     }
 }
 
-pub type PersistDesign = Box<dyn Fn(String, Vec<u8>) -> Receiver<Result<(), String>>>;
+/// A host's write of a design: its path, its bytes, and whether to write even over a version
+/// another tab or program stored. Without that a host leaves such a file alone and answers
+/// [`changed_elsewhere`].
+pub type PersistDesign = Box<dyn Fn(String, Vec<u8>, bool) -> Receiver<Result<(), String>>>;
+
+/// A host's answer to a save of `path` that would replace what another tab or program wrote.
+pub fn changed_elsewhere(path: &str) -> String {
+    solidcraft_engine::EngineError::FileChangedOnDisk(crate::display_user_path(path).to_owned()).to_string()
+}
 
 pub(crate) struct HostSaving {
     command: &'static str,
@@ -121,6 +129,9 @@ pub(crate) struct HostSaving {
     value: Value,
     reply: Option<Sender<Value>>,
     check: Option<solidcraft_engine::schema::ParamCheck>,
+    /// The window's own Save, which asks when the file changed elsewhere. A script's and Save
+    /// All's say so instead.
+    asks: bool,
 }
 
 pub(crate) fn host_pending(app: &SolveApp, uid: u64) -> bool {
@@ -509,8 +520,10 @@ pub(crate) fn start_host(
     if host_path_pending(app, &path) {
         return Err("a save to this file is already in progress".into());
     }
-    let done = persist(path, bytes);
-    app.host_saves.push(HostSaving { command, done, copy, original_path, original_name, original_revision, value, reply, check });
+    let overwrite = params.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let done = persist(path, bytes, overwrite);
+    let asks = command == "file.save" && reply.is_none();
+    app.host_saves.push(HostSaving { command, done, copy, original_path, original_name, original_revision, value, reply, check, asks });
     Ok(())
 }
 
@@ -535,9 +548,19 @@ fn tick_host(app: &mut SolveApp) {
 }
 
 fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>) {
-    let HostSaving { command, copy, original_name, value, reply, check, .. } = save;
+    let HostSaving { command, copy, original_name, value, reply, check, asks, .. } = save;
     let owns = |session: &Session| session.uid == copy.uid && session.document_id == copy.document_id;
     let active = owns(&app.session);
+    // The desktop's question ([`tick`]). A close waits for the answer.
+    if asks
+        && active
+        && let (Some(path), Err(e)) = (copy.path.as_deref(), &result)
+        && app.session.path.as_deref() == Some(path)
+        && *e == changed_elsewhere(path)
+    {
+        app.disk_prompt = true;
+        return;
+    }
     let mut dirty = false;
     let result = result.map(|()| {
         let owner =
@@ -915,7 +938,7 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
                     skipped.push(SaveAllSkippedEntry { reason: "busy" });
                     continue;
                 }
-                let done = persist(path, bytes);
+                let done = persist(path, bytes, false);
                 app.host_saves.push(HostSaving {
                     command: "file.save",
                     done,
@@ -926,6 +949,7 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
                     value,
                     reply: None,
                     check: None,
+                    asks: false,
                 });
                 started += 1;
             }
@@ -1241,12 +1265,15 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    /// A write a host was asked for: its path, whether to overwrite, and where its answer goes.
+    type AskedWrite = (String, bool, std::sync::mpsc::Sender<Result<(), String>>);
+
     type HostWrite = (String, Vec<u8>, std::sync::mpsc::Sender<Result<(), String>>);
 
     fn browser_writes(app: &mut crate::SolveApp) -> Rc<RefCell<Vec<HostWrite>>> {
         let writes = Rc::new(RefCell::new(Vec::new()));
         let pending = writes.clone();
-        app.services.persist_design = Some(Box::new(move |path, bytes| {
+        app.services.persist_design = Some(Box::new(move |path, bytes, _| {
             let (send, receive) = std::sync::mpsc::channel();
             pending.borrow_mut().push((path, bytes, send));
             receive
@@ -1286,6 +1313,64 @@ mod tests {
         super::tick(&mut h.app, false);
         assert!(h.app.session.is_dirty());
         assert_eq!(h.app.session.path.as_deref(), allowed.to_str());
+    }
+
+    /// The browser's stored file is another tab's newer version: Save asks the desktop's question,
+    /// a close waits for the answer, and only Overwrite tells the host to replace the file. A
+    /// script's save and Save All report it instead (#39387).
+    #[test]
+    fn a_browser_save_over_another_tabs_version_asks_before_it_overwrites() {
+        use crate::open_elsewhere::{DiskAnswer, answer_disk};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let writes = Rc::new(RefCell::new(Vec::<AskedWrite>::new()));
+        let pending = writes.clone();
+        h.app.services.persist_design = Some(Box::new(move |path, _, overwrite| {
+            let (send, receive) = std::sync::mpsc::channel();
+            pending.borrow_mut().push((path, overwrite, send));
+            receive
+        }));
+        let path = "/opfs/Bracket.sc";
+        // Answer the one write under way; whether it was told to overwrite.
+        let answer = |h: &mut crate::scenario::Harness, result: Result<(), String>| {
+            let (sent, overwrite, done) = writes.borrow_mut().pop().unwrap();
+            assert_eq!(sent, path);
+            done.send(result).unwrap();
+            super::tick(&mut h.app, false);
+            overwrite
+        };
+        let changed = || Err(super::changed_elsewhere(path));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path})));
+        assert!(!answer(&mut h, Ok(())));
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+
+        assert!(super::start(&mut h.app, "file.save", json!({})));
+        assert!(!answer(&mut h, changed()), "nobody has said to overwrite");
+        assert!(h.app.disk_prompt && h.app.session.is_dirty());
+        answer_disk(&mut h.app, DiskAnswer::Cancel);
+        assert!(!h.app.disk_prompt && h.app.session.is_dirty() && writes.borrow().is_empty());
+
+        assert!(super::start_all(&mut h.app));
+        assert!(!answer(&mut h, changed()));
+        assert!(!h.app.disk_prompt, "Save All asks nothing");
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("Bracket.sc")));
+
+        let (reply, replied) = std::sync::mpsc::channel();
+        super::start_host(&mut h.app, "file.save", json!({}), Some(reply), None).unwrap();
+        assert!(!answer(&mut h, changed()));
+        assert!(!h.app.disk_prompt, "a script is not asked");
+        let refused = replied.try_recv().unwrap();
+        assert!(refused["ok"] == false && refused["error"].as_str().is_some_and(|e| e.contains("overwrite: true")), "{refused}");
+
+        crate::documents::close(&mut h.app, 0, false);
+        crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+        assert!(!answer(&mut h, changed()));
+        assert!(h.app.disk_prompt && crate::documents::saving_to_close(&h.app));
+        assert_eq!(h.app.session.path.as_deref(), Some(path), "the tab waits for the answer");
+        answer_disk(&mut h.app, DiskAnswer::Overwrite);
+        assert!(answer(&mut h, Ok(())), "the host is told to overwrite");
+        assert!(h.app.session.path.is_none(), "the saved tab has closed");
     }
 
     #[test]

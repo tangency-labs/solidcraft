@@ -89,6 +89,9 @@ pub struct Entry {
     pub name: String,
     /// Its file (`None`: never saved).
     pub path: Option<String>,
+    /// The version of that file the design came from (`disk::digest`): what a Save of the restored
+    /// copy may replace without asking.
+    pub base: Option<String>,
     /// When the design last changed (ms since 1970).
     pub changed_at: f64,
     /// This copy includes edits a concurrent save of an earlier revision cannot replace.
@@ -97,7 +100,11 @@ pub struct Entry {
 
 impl Entry {
     pub fn to_json(&self) -> String {
-        json!({"name": self.name, "path": self.path, "changed_at": self.changed_at, "preserve_from_save": self.preserve_from_save}).to_string()
+        json!({
+            "name": self.name, "path": self.path, "base": self.base,
+            "changed_at": self.changed_at, "preserve_from_save": self.preserve_from_save,
+        })
+        .to_string()
     }
 
     /// Read copy `id`'s metadata. Anything malformed, oversized or not finite is no copy.
@@ -111,9 +118,10 @@ impl Entry {
             None | Some(Value::Null) => None,
             Some(p) => Some(p.as_str().filter(|p| !p.is_empty() && p.len() <= MAX_PATH)?.to_string()),
         };
+        let base = v.get("base").and_then(Value::as_str).filter(|b| b.len() <= MAX_ID).map(str::to_string);
         let changed_at = v.get("changed_at")?.as_f64().filter(|t| t.is_finite() && *t >= 0.0)?;
         let preserve_from_save = v.get("preserve_from_save").and_then(Value::as_bool).unwrap_or(false);
-        Some(Entry { id: id.to_string(), name, path, changed_at, preserve_from_save })
+        Some(Entry { id: id.to_string(), name, path, base, changed_at, preserve_from_save })
     }
 }
 
@@ -271,7 +279,7 @@ mod tests {
     }
 
     fn entry(id: &str, changed_at: f64, path: Option<&str>) -> Entry {
-        Entry { id: id.into(), name: "Bracket".into(), path: path.map(str::to_string), changed_at, preserve_from_save: false }
+        Entry { id: id.into(), name: "Bracket".into(), path: path.map(str::to_string), base: None, changed_at, preserve_from_save: false }
     }
 
     #[test]
@@ -322,6 +330,8 @@ mod tests {
     fn metadata_round_trips_and_hostile_metadata_is_no_copy() {
         let e = entry("a1-3", 1234.0, Some("/opfs/Bracket.sc"));
         assert_eq!(Entry::parse("a1-3", e.to_json().as_bytes()), Some(e.clone()));
+        let from_a_version = Entry { base: Some("ba78".into()), ..e.clone() };
+        assert_eq!(Entry::parse("a1-3", from_a_version.to_json().as_bytes()), Some(from_a_version));
         let never_saved = entry("a1-4", 99.0, None);
         assert_eq!(Entry::parse("a1-4", never_saved.to_json().as_bytes()), Some(never_saved));
         for bad in [

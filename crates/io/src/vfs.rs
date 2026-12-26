@@ -328,6 +328,13 @@ mod imp {
     /// distinct from later writes without copying the file.
     pub struct Snapshot(Option<Rc<Vec<u8>>>);
 
+    impl Snapshot {
+        /// The file's bytes in that version; `None` when no file was there.
+        pub fn bytes(&self) -> Option<&[u8]> {
+            self.0.as_ref().map(|bytes| bytes.as_slice())
+        }
+    }
+
     pub fn snapshot(path: &str) -> Snapshot {
         Snapshot(FILES.with(|f| f.borrow().get(path).cloned()))
     }
