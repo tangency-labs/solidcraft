@@ -219,6 +219,32 @@ fn spline_knots_that_do_not_fit_the_points_are_refused_and_the_sketch_is_unchang
     }
 }
 
+/// A knot or a weight past what a design file holds (1e9 either way) was taken, and the design
+/// then saved but did not open again: "damaged design: the number 10000000000 is out of range".
+/// It is refused, naming the list, the place in it and the number, and the sketch is unchanged.
+#[test]
+fn a_knot_or_a_weight_beyond_what_a_design_file_holds_is_refused() {
+    let points = json!([[2, 0], [2, 2], [0, 2]]);
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("a knot of 1e10", json!({"points": points, "degree": 2, "knots": [0, 0, 0, 1e10, 1e10, 1e10]}), "`knots[3]` is 1e10"),
+        ("a knot of -1e300", json!({"points": points, "degree": 2, "knots": [-1e300, 0, 0, 1, 1, 1]}), "`knots[0]` is -1e300"),
+        ("a weight of 1e10", json!({"points": points, "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 1e10, 1]}), "`weights[1]` is 1e10"),
+    ];
+    for (what, params, said) in cases {
+        let mut s = new_sketch();
+        let before = s.doc.to_json();
+        let err = s.execute(KNOTS_CMD, &params).expect_err(what).to_string();
+        assert!(err.contains(said) && err.contains("1e9"), "{what}: {err}");
+        assert_eq!(s.doc.to_json(), before, "{what}: a refused spline changes nothing");
+    }
+    // The limit itself is a number a file holds: it is taken, and the design opens again.
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 2, "knots": [0, 0, 0, 1e9, 1e9, 1e9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.to_json_checked().unwrap();
+    assert!(solidcraft_doc::Document::from_json(&saved).is_ok(), "a knot at the limit opens again");
+}
+
 /// The refusal names the parameter that is wrong, what it holds and what the points and degree
 /// need, in the command's own words: not solidcore's `invalid value: curve::fit_projection: ...`.
 #[test]

@@ -292,6 +292,10 @@ fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, Stri
     if !o.snap.is_finite() || o.inside.len() > s.doc.occurrences.len() {
         return Err("a saved reference needs a finite snap".into());
     }
+    // A point past what a design file holds is taken, and the design then saves but does not open again.
+    if let Some(why) = serde_json::to_value(&o).ok().as_ref().and_then(crate::params::real_beyond_the_file) {
+        return Err(why);
+    }
     Ok(o)
 }
 
