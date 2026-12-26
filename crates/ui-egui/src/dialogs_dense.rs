@@ -276,6 +276,10 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
     if between && matches!(key, "corner" | "setbacks" | "tangent_chain") {
         return false;
     }
+    // Between faces that share no edge there is one exact round, with no edge to turn at or keep.
+    if between && extra.contains_key(FACES_APART) && matches!(key, "fit" | "turn" | "overflow") {
+        return false;
+    }
     match key {
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
@@ -306,6 +310,38 @@ fn lone_fillet_edge(s: &Session, items: &[Sel], between: bool) -> bool {
     }
     let [Sel::Face { body, index: a, .. }, Sel::Face { body: other, index: b, .. }] = items else { return false };
     body == other && a != b && crate::open_meshing::session_world(s).body(body).is_some_and(|bdy| bdy.shared_edges(*a, *b).len() == 1)
+}
+
+/// Whether the two faces picked for Between faces share no edge and no straight chamfer, so the
+/// fillet rounds across the gap between them. Asked of the design as the fillet finds it (before an
+/// `editing` one made its round), once for each pair of picks.
+fn fillet_faces_apart(s: &Session, editing: Option<u64>, items: &[Sel], drafts: &mut ModeDrafts) -> bool {
+    use solidcraft_engine::doc::{BetweenFaces, naming::face_names, world_state};
+    let [first @ Sel::Face { body, index: a, .. }, second @ Sel::Face { body: other, index: b, .. }] = items else { return false };
+    if body != other || a == b {
+        return false;
+    }
+    let design = crate::dialogs::measured_design(s);
+    if let Some((at, [one, two], apart)) = &drafts.faces_apart
+        && *at == design
+        && one == first
+        && two == second
+    {
+        return *apart;
+    }
+    let world = crate::open_meshing::session_world(s);
+    let apart = world.body(body).is_some_and(|now| match editing {
+        None => now.between_faces(&s.doc, *a, *b) == BetweenFaces::Apart,
+        Some(id) => {
+            let earlier = world_state(&s.doc, &s.model.state_before(id)).unwrap_or_default();
+            let Some(was) = earlier.body(body) else { return false };
+            let (names, before) = (face_names(now), face_names(was));
+            let found = |i: usize| names.get(i).and_then(|name| before.iter().position(|n| n == name));
+            found(*a).zip(found(*b)).is_some_and(|(a, b)| was.between_faces(&s.doc, a, b) == BetweenFaces::Apart)
+        }
+    });
+    drafts.faces_apart = Some((design, [first.clone(), second.clone()], apart));
+    apart
 }
 
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
@@ -1392,9 +1428,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
             }
             let mut between = d.extra.contains_key("between_faces");
+            let had_near = object_on(&d.inputs, FILLET_NEAR);
             let two_faces = matches!(selection::items(&d.inputs, 0), [Sel::Face { .. }, Sel::Face { .. }]);
             if !*chamfer && fillet_type(&d.extra) != FULL_ROUND && (between || two_faces) {
-                render(host, [Field::toggle("between_faces", "ui.fillet_between_faces", &mut between).with_help(tr!("ui.fillet_between_faces_tip"))]);
+                let toggle = Field::toggle("between_faces", "ui.fillet_between_faces", &mut between)
+                    .with_help(tr!("ui.fillet_between_faces_tip"))
+                    .reveals(&[FILLET_NEAR]);
+                render(host, [toggle]);
                 if between {
                     d.extra.insert("between_faces".into(), json!(true));
                 } else {
@@ -1431,6 +1471,20 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     }
                 }
             }
+            let apart = between && fillet_faces_apart(&app.session, d.editing.map(|(id, _)| id), selection::items(&d.inputs, 0), &mut d.mode_drafts);
+            if apart {
+                d.extra.insert(FACES_APART.into(), json!(true));
+            } else {
+                d.extra.remove(FACES_APART);
+            }
+            // The faces may have a round in front and one behind: a point near one makes it alone. Not
+            // asked where no kernel makes either, but a saved one stays. The faces keep the pick.
+            let near = apart && (had_near || solidcraft_engine::kernel::asks_fillet_between_faces());
+            let active = d.active;
+            d.mode_drafts.pick_as(&mut d.inputs, &mut d.active, FILLET_NEAR, fillet_near_input, near);
+            if near && !had_near {
+                d.active = active;
+            }
             let full_round = !*chamfer && rtype == FULL_ROUND;
             let two_distance_fillet = !*chamfer && rtype == 5;
             let (size_key, size_label) = if *chamfer {
@@ -1453,7 +1507,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
             // the canvas box follow.
             let mut editing = host.value_has_focus().then_some(0usize);
-            if !*chamfer && rtype == 0 {
+            if !*chamfer && rtype == 0 && !apart {
                 fillet_fit_rows(app, host, &mut d.extra);
                 if !between {
                     enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
@@ -1495,7 +1549,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     );
                 }
             }
-            if !*chamfer && !full_round {
+            if !*chamfer && !full_round && !apart {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
                 // still saves `keep_edges`, so the fillet keeps the edge once those land.
@@ -4076,6 +4130,139 @@ mod tests {
         assert_eq!(params["between_faces"].as_array().unwrap().len(), 2);
         assert!(params.get("faces").is_none());
         assert!(params.get("edges").is_none());
+    }
+
+    /// Two bosses on a plate, their axes 40 mm apart: the walls, picked, share no edge.
+    fn boss_walls(h: &mut Harness) -> [Sel; 2] {
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("solid.box", json!({"corner":[-30,-30,-10],"length":100,"width":60,"height":10,"body_name":"Block"})).unwrap();
+        for x in [0, 40] {
+            h.app.run("solid.cylinder", json!({"base":[x,0,0],"radius":15,"height":30,"operation":"join","targets":["Block"]})).unwrap();
+        }
+        [0., 40.].map(|x| face_sel(&h.app.session, Vec3::new(x, -15., 15.)).unwrap())
+    }
+
+    /// A kernel that is asked for everything and makes nothing.
+    #[derive(Debug)]
+    struct Elsewhere;
+
+    impl solidcraft_engine::kernel::api::HeldKernel for Elsewhere {
+        fn backend(&self) -> solidcraft_engine::kernel::api::BackendId {
+            solidcraft_engine::kernel::api::BackendId("elsewhere")
+        }
+    }
+
+    /// #36419: walls that share no edge go to the command as they are picked. A build with no
+    /// kernel for the round has nothing more to ask, says what it cannot do and makes nothing.
+    #[test]
+    fn between_faces_apart_says_this_build_makes_no_such_round() {
+        let mut h = Harness::new();
+        h.app.session.selection = boss_walls(&mut h).to_vec();
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames_after_preview(4);
+        h.step(&json!({"click":{"handle":"dialog:ui.fillet_between_faces"}})).unwrap();
+        h.frames_after_preview(4);
+        let sent = parameters(&h);
+        assert_eq!(sent["between_faces"], json!(["F2:side", "F3:side"]));
+        for unused in ["near", "faces", "edges", "overflow", "turn", "fit", FACES_APART] {
+            assert!(sent.get(unused).is_none(), "{unused}: {sent}");
+        }
+        assert!(!object_on(&h.app.dialog.as_ref().unwrap().inputs, FILLET_NEAR), "no point is asked for");
+        let features = h.app.session.doc.features.len();
+        let error = h.app.run("solid.fillet", sent).unwrap_err();
+        assert!(error.contains(solidcraft_engine::kernel::NO_ROUND_BETWEEN_FACES), "{error}");
+        assert_eq!(h.app.session.doc.features.len(), features);
+        // The window says so in the user's language, with no issue to report.
+        h.app.dialog.as_mut().unwrap().error = Some(error);
+        h.frames_after_preview(2);
+        let drawn: Vec<&str> =
+            h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text()) } else { None }).collect();
+        assert!(drawn.contains(&tr!("ui.fillet_faces_apart")), "{drawn:?}");
+        assert!(!drawn.iter().any(|t| t.contains("Create Issue")), "{drawn:?}");
+    }
+
+    /// The optional point is asked for only when the two faces share no edge and a kernel may round
+    /// between them, and the faces keep the pick.
+    #[test]
+    fn between_faces_apart_offers_a_point_only_when_it_is_needed() {
+        solidcraft_engine::kernel::api::asked::with(std::sync::Arc::new(Elsewhere), || {
+            let mut h = Harness::new();
+            let walls = boss_walls(&mut h);
+            let plate = [Vec3::new(20., -25., 0.), Vec3::new(20., -30., -5.)].map(|p| face_sel(&h.app.session, p).unwrap());
+            let near = |h: &Harness| object_on(&h.app.dialog.as_ref().unwrap().inputs, FILLET_NEAR);
+            h.app.session.selection = walls.to_vec();
+            h.step(&json!({"start":"solid.fillet"})).unwrap();
+            h.frames_after_preview(4);
+            assert!(!near(&h));
+            let toggle = json!({"click":{"handle":"dialog:ui.fillet_between_faces"}});
+            h.step(&toggle).unwrap();
+            h.frames_after_preview(4);
+            assert!(near(&h));
+            let d = h.app.dialog.as_mut().unwrap();
+            assert_eq!(d.active, 0, "the faces keep the pick");
+            let point = Vec3::new(20., -15., 15.);
+            d.inputs.iter_mut().find(|i| i.label == FILLET_NEAR).unwrap().items = vec![Sel::Vertex { body: "Block".into(), point }];
+            h.frames_after_preview(2);
+            assert_eq!(parameters(&h)["near"], json!([20., -15., 15.]));
+            h.step(&toggle).unwrap();
+            h.frames_after_preview(2);
+            assert!(!near(&h) && parameters(&h).get("near").is_none());
+            // Faces that share an edge need no point.
+            h.app.dialog = None;
+            h.app.session.selection = plate.to_vec();
+            h.step(&json!({"start":"solid.fillet"})).unwrap();
+            h.frames_after_preview(4);
+            h.step(&toggle).unwrap();
+            h.frames_after_preview(4);
+            assert!(!near(&h) && parameters(&h).get("near").is_none());
+        });
+    }
+
+    /// Edit Feature shows the two saved faces and the saved point, with no kernel in the build too,
+    /// and gives them back as they were.
+    #[test]
+    fn between_faces_apart_edit_keeps_both_faces_and_the_point() {
+        use solidcraft_engine::doc::{Document, FacePick, FilletStyle, Position};
+        let mut h = Harness::new();
+        boss_walls(&mut h);
+        h.app.run("solid.fillet", json!({"between_faces":[[20,-25,0],[20,-30,-5]],"radius":10,"name":"Round"})).unwrap();
+        // What the command saves for the bosses' walls when a kernel makes the round.
+        let mut doc = Document::clone(&h.app.session.doc);
+        let f = doc.features.last_mut().unwrap();
+        let near = Vec3::new(20., -15., 15.);
+        if let FeatureKind::Fillet { style, edges, faces, .. } = &mut f.kind {
+            *style = FilletStyle::AcrossGap { near: Some(Position(near)) };
+            edges.clear();
+            *faces = [0., 40.].map(|x| FacePick(Vec3::new(x, -15., 15.))).to_vec();
+        }
+        f.edge_names.clear();
+        f.face_names = ["F2:side", "F3:side"].map(Into::into).to_vec();
+        let id = f.id;
+        h.app.session = solidcraft_engine::Session::new(doc);
+        assert!(h.app.session.model.result(id).unwrap().error.is_some());
+        h.app.edit_feature(id);
+        h.frames_after_preview(4);
+        let params = redefined(&h);
+        assert_eq!(params["between_faces"], json!(["F2:side", "F3:side"]), "{params}");
+        assert_eq!(params["near"], json!([20., -15., 15.]), "{params}");
+        assert!(params.get("faces").is_none() && params.get("edges").is_none(), "{params}");
+    }
+
+    /// The kernel's own reason is shown as it is: the advice about edges would hide the one number
+    /// that helps.
+    #[test]
+    fn between_faces_apart_shows_the_kernels_reason_unchanged() {
+        let mut h = Harness::new();
+        h.app.session.selection = boss_walls(&mut h).to_vec();
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:ui.fillet_between_faces"}})).unwrap();
+        h.frames_after_preview(4);
+        let why = "the operation failed: the smallest radius that reaches both walls is 5.833 mm";
+        h.app.dialog.as_mut().unwrap().error = Some(why.into());
+        h.frames_after_preview(2);
+        let drawn: Vec<&str> =
+            h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text()) } else { None }).collect();
+        assert!(drawn.iter().any(|t| t.contains("5.833 mm")), "{drawn:?}");
     }
 
     /// #10863: a round's joins are smooth and Fillet refuses them, so picking the top face of a

@@ -191,6 +191,34 @@ pub(crate) fn ask<T>(
     asked(what, ask, true)
 }
 
+/// [`ask`] for an operation solidcore has no form of: nothing runs in the kernel's place, so its
+/// refusal is the answer, in its own words. `None` when no kernel is asked, or it does not take
+/// the operation (counted, not as a fallback: solidcore answers nothing).
+#[cfg(feature = "solidcore")]
+pub(crate) fn only<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+) -> Option<crate::Result<T>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted, counted_with};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend().0;
+    match crate::guard(what, || bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from)) {
+        Ok(Some(made)) => {
+            counted(what, name, Outcome::Made);
+            Some(Ok(made))
+        }
+        Ok(None) => {
+            counted_with(what, name, Outcome::Declined, Some("does not take it"));
+            None
+        }
+        Err(e) => {
+            log::warn!("{what}: the kernel {name} failed ({e}); solidcore has no such operation");
+            counted_with(what, name, Outcome::Failed, Some(&format!("failed ({e})")));
+            Some(Err(e))
+        }
+    }
+}
+
 /// [`ask`] for an operation whose fallback is the designed path rather than a stand-in for the
 /// kernel's own work (a feature built from solidcore's form of the body, as the bodies assembled
 /// face by face are): a kernel that does not take it, fails or panics is counted and logged as

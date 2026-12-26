@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.fillet_faces_apart": "This version can't round between faces that share no edge yet. Pick two faces that meet at an edge, or two flat faces with one straight chamfer between them.",
+    "ui.fillet_near": "Near point",
+    "ui.fillet_near_tip": "Optional. Two faces can have more than one round between them, such as one in front and one behind. Pick a point near the round you want, or leave this empty to make them all."
+  },
+  "ar": {
+    "ui.fillet_faces_apart": "لا يمكن لهذا الإصدار بعدُ إنشاء تدوير بين أوجه لا تشترك في حافة. حدّد وجهين يلتقيان عند حافة، أو وجهين مستويين بينهما شطفة مستقيمة واحدة.",
+    "ui.fillet_near": "نقطة قريبة",
+    "ui.fillet_near_tip": "اختياري. قد يوجد بين الوجهين أكثر من تدوير واحد، مثل واحد في الأمام وآخر في الخلف. حدّد نقطة قرب التدوير المطلوب، أو اترك هذا الحقل فارغًا لإنشائها كلها."
+  },
+  "de": {
+    "ui.fillet_faces_apart": "Diese Version kann Flächen ohne gemeinsame Kante noch nicht miteinander verrunden. Zwei Flächen auswählen, die sich an einer Kante treffen, oder zwei ebene Flächen mit einer geraden Fase dazwischen.",
+    "ui.fillet_near": "Punkt in der Nähe",
+    "ui.fillet_near_tip": "Optional. Zwischen zwei Flächen kann es mehrere Verrundungen geben, etwa eine vorn und eine hinten. Einen Punkt nahe der gewünschten Verrundung auswählen oder das Feld leer lassen, um alle zu erzeugen."
+  },
+  "he": {
+    "ui.fillet_faces_apart": "גרסה זו עדיין אינה יכולה לעגל בין פאות שאין להן קצה משותף. יש לבחור שתי פאות שנפגשות בקצה, או שתי פאות מישוריות שביניהן פאזה ישרה אחת.",
+    "ui.fillet_near": "נקודה סמוכה",
+    "ui.fillet_near_tip": "אופציונלי. בין שתי פאות יכול להיות יותר מעיגול אחד, למשל אחד מלפנים ואחד מאחור. יש לבחור נקודה ליד העיגול הרצוי, או להשאיר ריק כדי ליצור את כולם."
+  },
+  "ja": {
+    "ui.fillet_faces_apart": "このバージョンでは、エッジを共有しない面の間をまだ丸められません。エッジで接する 2 つの面、または間に直線状の面取りが 1 つある 2 つの平面を選択してください。",
+    "ui.fillet_near": "近くの点",
+    "ui.fillet_near_tip": "省略できます。2 つの面の間には、手前と奥のように複数のフィレットができることがあります。作成するフィレットの近くの点を選択するか、すべて作成する場合は空のままにしてください。"
+  },
+  "ko": {
+    "ui.fillet_faces_apart": "이 버전에서는 모서리를 공유하지 않는 면 사이를 아직 둥글게 만들 수 없습니다. 모서리에서 만나는 두 면이나 사이에 직선 모따기가 하나 있는 두 평면을 선택하세요.",
+    "ui.fillet_near": "가까운 점",
+    "ui.fillet_near_tip": "선택 사항입니다. 두 면 사이에는 앞쪽과 뒤쪽처럼 필렛이 둘 이상 생길 수 있습니다. 원하는 필렛 근처의 점을 선택하거나, 모두 만들려면 비워 두세요."
+  },
+  "vi": {
+    "ui.fillet_faces_apart": "Phiên bản này chưa thể bo tròn giữa các mặt không có cạnh chung. Hãy chọn hai mặt gặp nhau tại một cạnh, hoặc hai mặt phẳng có một phần vát thẳng ở giữa.",
+    "ui.fillet_near": "Điểm gần đó",
+    "ui.fillet_near_tip": "Tùy chọn. Giữa hai mặt có thể có nhiều đường bo, chẳng hạn một ở phía trước và một ở phía sau. Chọn một điểm gần đường bo mong muốn, hoặc để trống để tạo tất cả."
+  },
+  "zh": {
+    "ui.fillet_faces_apart": "此版本尚不能在没有公共边的面之间倒圆角。请选择在一条边处相交的两个面，或中间有一处直线倒角的两个平面。",
+    "ui.fillet_near": "附近的点",
+    "ui.fillet_near_tip": "可选。两个面之间可能有多个圆角，例如前后各一个。请在所需圆角附近选择一个点，或留空以全部创建。"
+  }
+}

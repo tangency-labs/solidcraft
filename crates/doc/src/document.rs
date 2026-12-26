@@ -5518,6 +5518,14 @@ pub enum FilletStyle {
     /// A constant round replacing a straight chamfer. The face picks are its two
     /// planar supports followed by the named chamfer face to heal on rebuild.
     AcrossChamfer,
+    /// A constant round between two faces that share no edge, such as the walls of two bosses on
+    /// a plate, which fills the gap between them. The face picks are one face of each side.
+    AcrossGap {
+        /// A point near the one round to make, where the faces have several (two bosses have one
+        /// in front and one behind). `None`: every round that bounds the same filled gap.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        near: Option<Position>,
+    },
     /// Replace a flat end with a round tangent to the end and both parallel sides.
     FullRound,
     /// `radius` is the chord: the width across the blend.
@@ -5589,7 +5597,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::FullRound => "Radius",
+            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::AcrossGap { .. } | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",

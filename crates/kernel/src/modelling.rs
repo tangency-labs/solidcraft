@@ -2329,6 +2329,89 @@ mod tests {
         }
     }
 
+    /// A round between two faces that share no edge is the kernel's alone: it is asked with its own
+    /// ids of each side's faces, the radius and the point, its body is the answer and its refusal
+    /// comes back in its own words. Solidcore builds none, so a kernel that does not take it, or no
+    /// kernel at all, is refused plainly, and inputs that name no round before any kernel is asked.
+    #[test]
+    fn a_registered_kernel_rounds_between_faces_that_share_no_edge() {
+        use solidcraft_kernel_api::{BackendError, BackendId, HeldBody, HeldKernel};
+        use std::sync::{Arc, Mutex};
+        type Ask = (Vec<u64>, Vec<u64>, f64, Option<Vec3>);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Answer {
+            Body,
+            Refuses,
+            Declines,
+            Panics,
+        }
+        #[derive(Debug)]
+        struct Rounds {
+            answer: Answer,
+            asked: Mutex<Vec<Ask>>,
+        }
+        impl HeldKernel for Rounds {
+            fn backend(&self) -> BackendId {
+                BackendId("rounds")
+            }
+            fn fillet_between_faces(
+                &self,
+                body: &dyn HeldBody,
+                side_a: &[u64],
+                side_b: &[u64],
+                radius: f64,
+                near: Option<Vec3>,
+            ) -> Option<std::result::Result<Arc<dyn HeldBody>, BackendError>> {
+                let own = &body.as_any().downcast_ref::<Shifted>().expect("its own body").1;
+                self.asked.lock().unwrap().push((side_a.to_vec(), side_b.to_vec(), radius, near));
+                match self.answer {
+                    Answer::Body => Some(Ok(Arc::new(Stubbed("rounds", own.clone())))),
+                    Answer::Refuses => Some(Err(BackendError::Invalid("the smallest radius is above 5.833 mm".into()))),
+                    Answer::Declines => None,
+                    Answer::Panics => panic!("a kernel's own bug"),
+                }
+            }
+        }
+        let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let near = Vec3::new(1.0, 2.0, 3.0);
+        let unsupported = |r: Result<Body>| r.unwrap_err().to_string().contains(crate::NO_ROUND_BETWEEN_FACES);
+        for answer in [Answer::Body, Answer::Refuses, Answer::Declines, Answer::Panics] {
+            let kernel = Arc::new(Rounds { answer, asked: Mutex::new(Vec::new()) });
+            let held = Body::held(Arc::new(Shifted("rounds", solid.clone())));
+            let got = crate::held_kernel::with(kernel.clone(), || crate::fillet_between_faces(&held, &[1, 2], &[4], 6.0, Some(near)));
+            assert_eq!(*kernel.asked.lock().unwrap(), [(vec![1 + SHIFT, 2 + SHIFT], vec![4 + SHIFT], 6.0, Some(near))], "{answer:?}");
+            match answer {
+                Answer::Body => {
+                    let got = got.unwrap();
+                    assert_eq!(got.held_body().map(|h| h.backend()), Some(BackendId("rounds")), "held by the kernel that made it");
+                    assert_eq!(got.record(), solid.record());
+                }
+                Answer::Refuses => assert!(got.unwrap_err().to_string().contains("the smallest radius is above 5.833 mm")),
+                Answer::Declines => assert!(unsupported(got)),
+                Answer::Panics => assert!(got.is_err()),
+            }
+            // Nothing to round: refused before the kernel is asked.
+            for (a, b, radius, near) in [
+                (&[1][..], &[4][..], 0.0, None),
+                (&[1], &[4], -1.0, None),
+                (&[1], &[4], f64::NAN, None),
+                (&[1], &[4], f64::INFINITY, None),
+                (&[1], &[4], 6.0, Some(Vec3::new(f64::NAN, 0.0, 0.0))),
+                (&[], &[4], 6.0, None),
+                (&[1], &[], 6.0, None),
+                (&[1], &[1], 6.0, None),
+                (&[1, 1], &[4], 6.0, None),
+                (&[1], &[usize::MAX], 6.0, None),
+            ] {
+                let got = crate::held_kernel::with(kernel.clone(), || crate::fillet_between_faces(&held, a, b, radius, near));
+                assert!(got.is_err(), "{a:?} {b:?} {radius} {near:?}");
+            }
+            assert_eq!(kernel.asked.lock().unwrap().len(), 1, "{answer:?}");
+        }
+        assert!(!crate::asks_fillet_between_faces());
+        assert!(unsupported(crate::fillet_between_faces(&solid, &[1], &[4], 6.0, None)), "no kernel at all");
+    }
+
     /// Faces picked by index on a body a kernel holds (a stub with no solidcore form, not the
     /// loopback, whose ids are not the record's indices) are offset into a surface by that
     /// kernel, asked with its own ids of the picked faces: the surface is held by it, is

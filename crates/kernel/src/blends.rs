@@ -6,7 +6,8 @@
 //! G2 rounds: [`fillet_g2`], [`fillet_g2_corners`], [`fillet_g2_with_g2_corners_removing`]. Other
 //! sections: [`fillet_two_distances`], [`fillet_chord`]. Varying radii: [`fillet_variable`],
 //! [`fillet_variable_points`], [`fillet_variable_spline`], [`fillet_variable_spline_chain`],
-//! [`fillet_tapered`]. A radius per edge: [`fillet_radii`]. Corners cut off:
+//! [`fillet_tapered`]. A radius per edge: [`fillet_radii`]. Between two faces that share no edge,
+//! which only a registered kernel makes: [`fillet_between_faces`]. Corners cut off:
 //! [`chamfer_vertices`].
 
 use std::sync::Arc;
@@ -240,6 +241,39 @@ pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
     }
     match which(op) {
         Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_radii(body, edges)),
+    }
+}
+
+/// Whether a kernel is asked for the rounds of [`fillet_between_faces`]: without one it refuses
+/// every pair of faces, so a caller has nothing to ask the user about the round.
+pub fn asks_fillet_between_faces() -> bool {
+    solidcraft_kernel_api::asked::active_for(OpKind::Fillet.name()).is_some()
+}
+
+/// Rounds of `radius` between the faces `side_a` and the faces `side_b` of `body` (indices in its
+/// face order), which share no edge: the one near `near`, or without it every round that bounds
+/// the same filled gap. Solidcore builds none, so the answer is the registered kernel's
+/// ([`HeldKernel::fillet_between_faces`]), its refusal in its own words.
+///
+/// # Errors
+/// Inputs that name no such round; the kernel's refusal; [`crate::NO_ROUND_BETWEEN_FACES`] when
+/// no kernel of this build makes such rounds.
+pub fn fillet_between_faces(body: &Body, side_a: &[usize], side_b: &[usize], radius: f64, near: Option<Vec3>) -> Result<Body> {
+    let op = OpKind::Fillet;
+    checks::fillet_between_faces(body.face_count(), side_a, side_b, radius, near)?;
+    let none = || Err(crate::KernelError::Failed(crate::NO_ROUND_BETWEEN_FACES.into()));
+    crate::result_versions::mark(op);
+    let held = match crate::held_kernel::holds(body, op.name()) {
+        Some(held) => held?,
+        None => return none(),
+    };
+    let ask = |k: &dyn HeldKernel| {
+        let ids = |faces: &[usize]| adopt::face_ids(body, k.backend().0, faces);
+        k.fillet_between_faces(held.held(), &ids(side_a)?, &ids(side_b)?, radius, near)
+    };
+    match crate::held_kernel::only(op.name(), ask) {
+        Some(made) => adopt::made_from(made?, body),
+        None => none(),
     }
 }
 

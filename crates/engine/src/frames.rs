@@ -214,8 +214,11 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // turns a bare direction (including X, Y or Z by name, #21098) as `PrimitiveAxis` does.
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
-        // its edges, in their frame; a corner setback's `vertex` is a corner of the body.
-        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
+        // its edges, in their frame, and `near` near the round between two faces; a corner
+        // setback's `vertex` is a corner of the body.
+        "solid.fillet" => {
+            &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("near", Plane), ("start", Plane), ("setbacks", Picks), ("body", Body)]
+        }
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).

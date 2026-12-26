@@ -262,6 +262,8 @@ pub use assembly::reframe_plane_placements;
 pub use assembly::rigid;
 pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation, normalise_box_turn, rotation_deviation};
 pub use document::*;
+pub use eval::BACK_TO_BACK;
+pub use eval::BetweenFaces;
 pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;

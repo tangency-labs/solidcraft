@@ -20889,7 +20889,56 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
     ))
 }
 
+/// Why two faces that look away from each other take no round ([`BetweenFaces::BackToBack`]).
+pub const BACK_TO_BACK: &str = "the two faces must share an edge, bound one straight chamfer on planar faces, or face a gap between them: these two are parallel and face away from each other, so no round can touch both";
+
+/// How two faces of one solid lie to each other, for a round between them
+/// ([`ModelBody::between_faces`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BetweenFaces {
+    /// They share these edges.
+    Edges(Vec<usize>),
+    /// This face, one straight chamfer, separates the two flat faces.
+    Chamfer(usize),
+    /// Two parallel flat faces that look away from each other, as the opposite walls of a box do:
+    /// no ball touches both from outside.
+    BackToBack,
+    /// They share no edge: a round between them fills the gap, where there is one.
+    Apart,
+}
+
 impl ModelBody {
+    /// How the faces `a` and `b` lie to each other: shared edges first, then a straight chamfer.
+    pub fn between_faces(&self, doc: &Document, a: usize, b: usize) -> BetweenFaces {
+        let edges = self.shared_edges(a, b);
+        if !edges.is_empty() {
+            return BetweenFaces::Edges(edges);
+        }
+        if let Some(strip) = self.chamfer_between(doc, a, b) {
+            return BetweenFaces::Chamfer(strip);
+        }
+        let flat = |face| self.body.planar_face(face).map(|p| (p.origin, p.normal()));
+        match (flat(a), flat(b)) {
+            (Some(a), Some(b)) if cad_geom::facing::back_to_back(a, b) => BetweenFaces::BackToBack,
+            _ => BetweenFaces::Apart,
+        }
+    }
+
+    /// The rounds of `radius` between the faces `a` and `b`, which share no edge: the one near
+    /// `near`, or every one that bounds the same filled gap. Made by the kernel alone, whose
+    /// refusal is the answer.
+    fn round_across_gap(&self, doc: &Document, [a, b]: [usize; 2], radius: f64, near: Option<Vec3>) -> Result<Traced> {
+        match self.between_faces(doc, a, b) {
+            BetweenFaces::Apart => {}
+            BetweenFaces::BackToBack => return Err(DocError::Invalid(BACK_TO_BACK.into())),
+            BetweenFaces::Edges(_) | BetweenFaces::Chamfer(_) => {
+                return Err(DocError::Invalid("the two faces now meet at an edge or a chamfer: edit the fillet to round it there".into()));
+            }
+        }
+        let rounded = kernel::fillet_between_faces(&self.body, &[a], &[b], radius, near)?.with_preserved_planar_sources(&self.body)?;
+        Ok(Traced::step(rounded, &[&self.traced()]))
+    }
+
     /// All common boundary edges of two faces, including inner loops.
     pub fn shared_edges(&self, a: usize, b: usize) -> Vec<usize> {
         let topology = self.body.topology();
@@ -34998,6 +35047,12 @@ fn replay_planned(
         if matches!(&src.kind, FeatureKind::Fillet { style: crate::FilletStyle::AcrossChamfer, .. }) {
             return Err(DocError::Invalid("cannot pattern or mirror a fillet that replaces a chamfer".into()));
         }
+        // Nor does one between two faces that share no edge have an edge to copy.
+        if matches!(&src.kind, FeatureKind::Fillet { style: crate::FilletStyle::AcrossGap { .. }, .. }) {
+            return Err(DocError::Invalid(
+                "cannot pattern or mirror a fillet between faces that share no edge. Mirror or pattern the finished body instead".into(),
+            ));
+        }
         // A fillet or chamfer repeats at the copied edges.
         if let FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } = &src.kind {
             if let Some(batch) = pending.take() {
@@ -40766,6 +40821,36 @@ fn eval_feature_kind(
                 .find(|b| Some(b.name.as_str()) == body.as_deref())
                 .ok_or_else(|| DocError::Invalid("missing body of the chamfer".into()))?;
             let round = mb.round_across_chamfer(doc, &f.face_names, val(vals, radius, Kind::Length)?, turn.kernel())?;
+            *mb = mb.remade(round);
+            Ok(())
+        }
+        FeatureKind::Fillet {
+            style: crate::FilletStyle::AcrossGap { near },
+            body,
+            radius,
+            faces,
+            edges,
+            edge_radii,
+            fit,
+            corner,
+            setbacks,
+            tangent_chain,
+            ..
+        } => {
+            let [first, second] = faces.as_slice() else {
+                return Err(DocError::Invalid("a fillet between faces that share no edge needs one face on each side".into()));
+            };
+            if !edges.is_empty() || !edge_radii.is_empty() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || *tangent_chain {
+                return Err(DocError::Invalid("a fillet between faces that share no edge takes one exact radius and no edge options".into()));
+            }
+            let (at, a) = fillet_face(st, f, body, 0, first)?;
+            let (other, b) = fillet_face(st, f, body, 1, second)?;
+            let needs = || DocError::Invalid("a fillet between faces that share no edge needs two different faces of one solid".into());
+            let mb = st.bodies.get_mut(at).filter(|_| at == other && a != b).ok_or_else(needs)?;
+            if mb.body.is_surface() || mb.body.is_mesh() {
+                return Err(needs());
+            }
+            let round = mb.round_across_gap(doc, [a, b], val(vals, radius, Kind::Length)?, near.as_ref().map(|p| p.0))?;
             *mb = mb.remade(round);
             Ok(())
         }
