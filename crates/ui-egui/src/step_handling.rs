@@ -214,7 +214,8 @@ mod tests {
         let (head, tail) = text.rsplit_once("ENDSEC;").unwrap();
         let class = "#90001=SECURITY_CLASSIFICATION_LEVEL('confidential');\n#90002=SECURITY_CLASSIFICATION('','export controlled',#90001);\n";
         std::fs::write(&path, format!("{head}{class}ENDSEC;{tail}")).unwrap();
-        h.app.open_path_async(&path.to_string_lossy());
+        // As after the import options, which a STEP file asks for first.
+        h.app.open_path_async_with_options(&path.to_string_lossy(), json!({}));
         h.settle();
         let said = "This file states handling rules: security class \"confidential\", purpose \"export controlled\", for no part the file names.";
         assert_eq!(messages(&h.app)[0], said);
