@@ -44,7 +44,8 @@
 //!   lies in the face, and where on that piece it passes through is not determined. An edge tangent
 //!   to the face at either point (`COINCIDENT_TANGENT_SINE`, the coincidence check's angle) runs in
 //!   the face there: those two points are the ends of a stretch the edge and the face share and
-//!   stay two.
+//!   stay two, unless they are as near as those of a crossing at that angle and the edge leaves the
+//!   band on opposite sides of the face just past them.
 //! - **An edge lying in a face, off it by more than the system zone tolerance** (not
 //!   upstream, #17527). Two face pairs at an edge of one B-rep that lies within its tolerance
 //!   of a face of the other (a revolved tool's rim in a hole's wall, its axis 1.2e-5 off the
@@ -3932,7 +3933,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 /// piece: the sine of its tangent against the face's normal there at least
 /// [`COINCIDENT_TANGENT_SINE`]. Tangent to the face at an end (the coincidence check's
 /// angle), the edge runs in the face there, and the two points are the ends of a stretch the
-/// two share, not one crossing.
+/// two share, not one crossing. A smaller sine crosses where the edge is seen to pass through.
+/// Twice the band over the sine is as far as a straight edge goes from one side of the band to
+/// the other. The piece is no longer than that at the least sine above. That far past either end,
+/// at the sine there is, the edge is out of the band, on one side of the face before the piece
+/// and on the other after it. An edge that touches the face comes back out on the same side.
 ///
 /// # Errors
 ///
@@ -3986,31 +3991,61 @@ fn edge_piece_in_face_band<O: ClassObject>(
         return Ok(false);
     };
 
-    // An edge tangent to the face at either end (within the coincidence check's angle) runs
-    // in the face there: the two points are the ends of a stretch the edge and the face
-    // share, not one crossing.
-    let crosses = |t: f64, on: Point2| -> Result<bool> {
-        let Some(tangent) = curve.evaluate(k, t, 1, true, true)?.get(1).copied() else {
-            return Ok(false);
+    // A length the bound does not enclose (a curve kind without one, a width under its
+    // rounding) proves nothing.
+    let length = |a: f64, b: f64| -> Result<f64> {
+        match curve.length_bound(k, &Extent1d::from_min_max(a, b), band) {
+            Ok(bracket) => Ok(bracket.upper),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(f64::INFINITY),
+        }
+    };
+    let tangent = |t: f64| -> Result<Vec3> {
+        let derivatives = curve.evaluate(k, t, 1, true, true)?;
+        Ok(derivatives.get(1).copied().unwrap_or_default())
+    };
+    let sine = |t: f64, on: Point2| -> Result<f64> {
+        let tangent = tangent(t)?;
+        let normal = surface.evaluate_normal(k, on, Side::Right, Side::Right)?;
+        let sine = tangent.dot(normal) / tangent.length();
+        // (a NaN sine, from a vanishing tangent, is no crossing)
+        Ok(if sine.is_finite() { sine } else { 0.0 })
+    };
+    // The side of the surface the edge is on `past` beyond `t`, as the sign of its distance
+    // along the normal; `None` past the edge's end and inside the band.
+    let side = |t: f64, on: Point2, past: f64| -> Result<Option<f64>> {
+        let t = t + past / tangent(t)?.length();
+        let on_edge = |i: Extent1d| i.min() <= t && t <= i.max();
+        if !geometry.edge_interval(edge).is_some_and(on_edge) {
+            return Ok(None);
+        }
+        let Some((_, on)) = distance(t, on)? else {
+            return Ok(None);
         };
         let normal = surface.evaluate_normal(k, on, Side::Right, Side::Right)?;
-        let sine = (tangent.dot(normal) / tangent.length()).abs();
-        // (a NaN sine, from a vanishing tangent, is no crossing)
-        Ok(sine >= COINCIDENT_TANGENT_SINE)
+        let off = (curve.evaluate_point(k, t)? - surface.evaluate_point(k, on)?).dot(normal);
+        Ok((off.abs() > band).then_some(off.signum()))
     };
-    if !crosses(a, at_a.1)? || !crosses(b, at_b.1)? {
-        return Ok(false);
+
+    // An edge tangent to the face at either end (within the coincidence check's angle) runs
+    // in the face there: the two points are the ends of a stretch the edge and the face
+    // share, not one crossing, unless the edge is seen to pass through the face, the same
+    // way at both ends.
+    let (sine_a, sine_b) = (sine(a, at_a.1)?, sine(b, at_b.1)?);
+    let least = min2(sine_a.abs(), sine_b.abs());
+    if least < COINCIDENT_TANGENT_SINE {
+        let way = sine_a.signum();
+        if sine_b.signum() != way || length(a, b)? > 2.0 * band / COINCIDENT_TANGENT_SINE {
+            return Ok(false);
+        }
+        let clear = 2.0 * band / least;
+        if side(a, at_a.1, -clear)? != Some(-way) || side(b, at_b.1, clear)? != Some(way) {
+            return Ok(false);
+        }
     }
     let mut parts = vec![(a, at_a, b, at_b, 0_u32)];
     while let Some((a, at_a, b, at_b, halvings)) = parts.pop() {
-        // A length the bound does not enclose (a curve kind without one, a width under its
-        // rounding) proves nothing: the part stays unproved.
-        let length = match curve.length_bound(k, &Extent1d::from_min_max(a, b), band) {
-            Ok(bracket) => bracket.upper,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => f64::INFINITY,
-        };
-        if 0.5 * (at_a.0 + at_b.0 + length) <= band {
+        if 0.5 * (at_a.0 + at_b.0 + length(a, b)?) <= band {
             continue;
         }
         if halvings == MAX_CROSSING_HALVINGS {
@@ -5041,6 +5076,7 @@ mod tests {
     use crate::intersect::point_class::PointClassType;
     use crate::math::{det, Point2, Point3};
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use crate::surface::cone::Cone;
     use crate::surface::surface::Surface;
     use crate::surface::volume::Volume;
     use crate::topology::{Brep, VertexId};
@@ -5091,6 +5127,8 @@ mod tests {
         seam: Option<(Brep, VertexId, Vec<H>)>,
         /// The face of each use of any edge.
         use_faces: Vec<Option<H>>,
+        /// The surface every face is on.
+        surface: Option<Surface>,
     }
 
     impl Pool {
@@ -5116,6 +5154,7 @@ mod tests {
                 points: Vec::new(),
                 seam: None,
                 use_faces: Vec::new(),
+                surface: None,
             }
         }
     }
@@ -5131,7 +5170,7 @@ mod tests {
                 .flatten()
         }
         fn surface(&self, _o: H) -> Option<&Surface> {
-            None
+            self.surface.as_ref()
         }
         fn volume(&self, _o: H) -> Option<&Volume> {
             None
@@ -5217,13 +5256,17 @@ mod tests {
             Some(1e-5)
         }
         fn face_uv_domain(&self, _face: H) -> Option<Extent2d> {
-            None
+            self.surface
+                .as_ref()
+                .map(Surface::natural_uv_domain_if_built)
         }
         fn set_face_uv_domain(&mut self, _face: H, _domain: Extent2d) -> Option<()> {
             None
         }
         fn face_surface(&self, _face: H) -> Option<Option<H>> {
-            None
+            self.surface
+                .as_ref()
+                .map(|_| Some(H(0, ClassObjectKind::Surface)))
         }
         fn edge_edgeuse_of_face(&self, _edge: H, _face: H) -> Result<Option<H>> {
             Ok(None)
@@ -5510,6 +5553,112 @@ mod tests {
         let (reach, dir) = region(d, copy, Along::Outside);
         assert!((reach - limit).abs() < 1e-12, "{reach}");
         assert!(dir.cross(Vec3::X).length() < 1e-12, "{dir:?}");
+    }
+
+    /// A line runs `depth` inside a cylinder along its side, and ends `end` past the place it
+    /// leaves it. Two points 4e-5 apart there are one crossing at a radius of 10 and a depth of
+    /// 7.5e-4, though it leaves at 0.7°: it is in the cylinder before them and out of it after
+    /// them. They stay two where the line only touches (5e-6 deep, within the band of 2e-5) and
+    /// where it ends before it is out of the band. So do the two crossings of one line, and at a
+    /// sine of 2e-3 two points 5e-3 apart, the ends of a stretch the two share.
+    #[test]
+    fn a_shallow_crossing_is_one_place_and_a_touch_is_not() {
+        let k = Kernel::default();
+        let one_place = |radius: f64, depth: f64, end: f64, apart: Option<f64>| {
+            let x = radius - depth;
+            let leaves = (radius * radius - x * x).sqrt();
+            let (from, to) = (-5.0, leaves + end);
+            let line =
+                Line::create_line_segment(3, Vec3::new(x, from, 5.0), Vec3::new(x, to, 5.0), None);
+            let mut cylinder = Cone::new_cylinder_bounded(
+                Vec3::ZERO,
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                radius,
+                0.0,
+                180.0,
+                10.0,
+                false,
+                false,
+                false,
+            );
+            cylinder.make_nurb(&k).unwrap();
+            let cylinder = Surface::from(cylinder);
+            let mut pool = Pool::new();
+            pool.curves = vec![Curve::from(line.unwrap())];
+            let interval = pool.curves[0].natural_interval();
+            let at = |y: f64| interval.evaluate((y - from) / (to - from));
+            let piece = [at(leaves - apart.unwrap_or(2.0 * leaves)), at(leaves)];
+            let guess = cylinder.natural_uv_domain_if_built().evaluate(0.5, 0.5);
+            pool.surface = Some(cylinder);
+            let face = H(0, ClassObjectKind::Face);
+            edge_piece_in_face_band(&k, &pool, edg(0), piece, face, guess, 2e-5).unwrap()
+        };
+        let near = Some(4e-5);
+        assert!(one_place(10.0, 7.5e-4, 1.0, near));
+        assert!(!one_place(10.0, 5e-6, 1.0, near), "a touch");
+        assert!(!one_place(10.0, 7.5e-4, 1e-3, near), "still in the band");
+        assert!(!one_place(10.0, 7.5e-4, 1.0, None), "the two crossings");
+        assert!(one_place(1000.0, 2e-3, 1.0, near));
+        assert!(!one_place(1000.0, 2e-3, 1.0, Some(5e-3)), "a stretch");
+    }
+
+    /// A curve `z = x (x - 0.1) (x - 2) / 20` touches the plane `z = 0` between its first two
+    /// crossings, at slopes of 0.01 and -0.0095, and passes through it at the third. The first
+    /// two stay two points, though past them the curve is out of the band on opposite sides.
+    #[test]
+    fn a_touch_before_a_crossing_further_on_is_not_one_place() {
+        use crate::math::Vec2;
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let (from, to) = (-3.0, 4.0);
+        // The control heights of a cubic are its polar form at the ends' mixes.
+        let polar = |a: f64, b: f64, c: f64| {
+            0.05 * (a * b * c - 2.1 * (a * b + b * c + c * a) / 3.0 + 0.2 * (a + b + c) / 3.0)
+        };
+        let points: Vec<Point3> = [
+            (from, polar(from, from, from)),
+            ((2.0 * from + to) / 3.0, polar(from, from, to)),
+            ((from + 2.0 * to) / 3.0, polar(from, to, to)),
+            (to, polar(to, to, to)),
+        ]
+        .map(|(x, z)| Point3::new(x, 0.0, z))
+        .to_vec();
+        let cubic = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 4],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        });
+        let mut pool = Pool::new();
+        pool.curves = vec![Curve::from(cubic.unwrap())];
+        let mut plane = Plane::new(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        );
+        plane.make_nurb().unwrap();
+        pool.surface = Some(Surface::from(plane));
+        let at = |x: f64| (x - from) / (to - from);
+        let on = |x: f64| pool.curves[0].evaluate_point(&k, at(x)).unwrap();
+        assert!([0.0, 0.1, 2.0].iter().all(|&x| on(x).z.abs() < 1e-12));
+        let one_place = |x: [f64; 2]| {
+            let face = H(0, ClassObjectKind::Face);
+            let guess = Point2::new(0.0, 0.0);
+            edge_piece_in_face_band(&k, &pool, edg(0), x.map(at), face, guess, 1e-2).unwrap()
+        };
+        assert!(!one_place([0.0, 0.1]), "a touch");
+        assert!(one_place([1.99, 2.01]), "the crossing past it");
     }
 
     fn region_pc(o: H) -> PointClassification<H> {

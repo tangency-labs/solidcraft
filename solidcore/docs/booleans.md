@@ -532,6 +532,20 @@ two (an edge of tolerance 7.6e-3 running 4.5e-3 off a face: two curve ends 0.019
 their distances from the face 4e-5 apart). With two vertices for one crossing the intersection
 loop stayed open between them.
 
+An edge can cross a face below that angle, too. A round of radius 10 that ends 7.5e-4 past a wall
+crosses it at a sine of √(2 · 7.5e-4 / 10) = 0.0122. Below 0.017 the points are one crossing only
+where the edge is seen to pass through the face. `2 band / sine` is as far as a straight edge goes
+from one side of the band to the other. The two points are no farther apart than that at a sine of
+0.017 (2.4e-3 for a band of 2e-5). The edge runs through the face the same way at both. That far past
+either of them, at the sine there is, the edge is out of the band, on one side of the face before
+them and on the other after them. An edge that touches the face goes in at one point and comes back
+out at the other, or is still in the band, and its two points stay two
+(`a_shallow_crossing_is_one_place_and_a_touch_is_not`, `proto_topology/p3.rs`), also where it
+crosses the face farther on (`a_touch_before_a_crossing_further_on_is_not_one_place`). So do points
+farther apart, the ends of a stretch the edge and the face share: a cone's seam that a notch's wall
+crosses at a sine of 2e-4 keeps the 0.2 they share as an edge
+(`a_round_notch_overlapping_a_cones_seam_backwards_is_cut`).
+
 **A spur on an edge in a face.** A tube's hole rim, read at a STEP file's tolerance of 0.01, runs
 within that of an M4 thread's flank over about 80° of the hole, up to 0.0095 below the flank's curve
 across the hole's wall. That curve is classified on the rim where the gap is within the rim's
