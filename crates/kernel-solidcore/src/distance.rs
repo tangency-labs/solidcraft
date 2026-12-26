@@ -18,7 +18,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use cad_geom::facing::{Core, same_way_round};
 use solidcore_ops::eval_curve::ExactCurve;
@@ -29,7 +29,7 @@ use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::api::BackendError;
-use crate::api::body_values::Penetration;
+use crate::api::body_values::{BodyGap, Penetration};
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
@@ -45,7 +45,8 @@ pub struct DistanceShape<'a> {
     /// Optional column-major rigid transform mapping `mesh` into `body`'s world frame (`None`:
     /// identity), so placed occurrences share one definition mesh without cloning it.
     mesh_transform: Option<[[f64; 4]; 4]>,
-    set: TriangleSet,
+    /// Read only once built, so shapes of one mesh where it stands may share it.
+    set: Arc<TriangleSet>,
     chord: f64,
     faces: OnceLock<Vec<OnceLock<Option<ExactSurface>>>>,
     edges: OnceLock<Vec<OnceLock<Option<(ExactCurve, [f64; 2])>>>>,
@@ -86,6 +87,18 @@ impl<'a> DistanceShape<'a> {
         mesh: &'a Mesh,
         mesh_transform: Option<[[f64; 4]; 4]>,
         set: TriangleSet,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_shared_triangle_set(body, mesh, mesh_transform, Arc::new(set), chord)
+    }
+
+    /// [`DistanceShape::with_triangle_set`] with a set another shape may hold too: one built
+    /// before from the same mesh and placement, so it is not built again.
+    pub fn with_shared_triangle_set(
+        body: &'a Body,
+        mesh: &'a Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: Arc<TriangleSet>,
         chord: f64,
     ) -> DistanceShape<'a> {
         let chord = if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
@@ -847,6 +860,51 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
     ops_a.interiors_disjoint(ops_b).ok().flatten()
+}
+
+/// Find the gap between two placed solids to an absolute precision in millimetres.
+/// The returned points are in world coordinates. A gap within the precision of zero
+/// can be reported as zero, including when the two solids overlap.
+pub fn solid_gap_at(
+    (a, frame_a): (&Body, &[[f64; 4]; 4]),
+    (b, frame_b): (&Body, &[[f64; 4]; 4]),
+    precision: f64,
+    cutoff: f64,
+    remaining: &mut usize,
+) -> Result<BodyGap> {
+    guard("solid_gap_at", || {
+        if a.is_mesh() || b.is_mesh() {
+            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
+        }
+        let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
+            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?;
+        if cutoff.is_finite()
+            && placement
+                .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
+                .map_err(|e| KernelError::Failed(format!("measure: {e}")))?
+        {
+            return Ok(BodyGap::Apart);
+        }
+        if *remaining == 0 || !placement.can_measure() {
+            return Ok(BodyGap::WorkLimit);
+        }
+        let [local_a, local_b] = placement.frames();
+        let a = crate::transform_matrix(a, local_a)?;
+        let b = crate::transform_matrix(b, local_b)?;
+        let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
+            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
+        };
+        match a.0.solid_gap(&b.0, &placement, remaining) {
+            Ok(Some(gap)) => {
+                let (distance, error, witness) = gap.into_parts();
+                Ok(BodyGap::Within { distance, error, at: witness.map(Vec3::from) })
+            }
+            Ok(None) => Ok(BodyGap::Apart),
+            Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => Ok(BodyGap::WorkLimit),
+            Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("gap measurement cancelled".into())),
+            Err(e) => Err(failed(&e)),
+        }
+    })
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes

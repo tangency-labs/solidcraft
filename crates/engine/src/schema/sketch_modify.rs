@@ -60,7 +60,10 @@ pub(crate) const MAX_BREAK_POINTS: usize = 1_000;
 /// The most corners one fillet or chamfer takes.
 const MAX_CORNERS: usize = 500;
 /// The most curves one offset takes.
-const MAX_OFFSET_CURVES: usize = 500;
+pub(crate) const MAX_OFFSET_CURVES: usize = 2_000;
+/// The most separate chains those curves may form. Each is offset on its own through the whole
+/// sketch, so the time grows with their number much faster than with the curves in one outline.
+pub(crate) const MAX_OFFSET_CHAINS: usize = 500;
 
 type Read<T> = Result<T, String>;
 
@@ -738,7 +741,8 @@ impl ChamferDistanceAngleParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = offset_required)]
 pub struct OffsetParams {
-    /// The curves to offset, 1 to 500 ids (one id is taken as a list of one).
+    /// The curves to offset, 1 to 2000 ids (one id is taken as a list of one), in at most 500
+    /// separate chains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub curves: Option<Vec<String>>,
@@ -1966,9 +1970,26 @@ pub struct TransformResult {
     pub param_warnings: Vec<String>,
 }
 
+/// A constraint or dimension that went with a sketch pattern's copy.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LostWithCopy {
+    /// The name of the sketch it was in; left out for the sketch being edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<String>,
+    /// Its id.
+    pub constraint: String,
+    /// What it was, such as `Coincident` or `LinearDimension`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
 /// What the `sketch.pattern.*` commands return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PatternResult {
+    /// The constraints and dimensions that were on copies the edited pattern no longer makes: they
+    /// went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<LostWithCopy>,
     /// The pattern's id: give it as `pattern` to edit it.
     pub pattern: String,
     /// A circular pattern's centre point id; `null` for a rectangular one.

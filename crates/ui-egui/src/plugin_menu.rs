@@ -72,6 +72,8 @@ pub(crate) struct State {
     pub(crate) dialogs: Vec<EntryDialog>,
     /// The next dialog's id.
     next_dialog: u64,
+    /// Set while several dropped or handed-over files open: a form holding one keeps it.
+    pub(crate) keeps_form_file: bool,
     /// The runs waiting in the control queue: each one's request serial and the session it is for.
     pending: Vec<(u64, u64)>,
     /// Trusted folder consent keyed by an internal request serial, never by JSON arguments.
@@ -1885,6 +1887,20 @@ fn pick_entry_file(app: &mut SolveApp, plugin: &Listed, entry_name: &str, dialog
     });
 }
 
+/// The entry's form on the design shown already holds a file that is not `path`.
+fn holds_other_file(app: &SolveApp, plugin: &str, entry: &str, path: &str) -> bool {
+    app.plugin_menu
+        .dialogs
+        .iter()
+        .any(|d| d.plugin.id == plugin && d.entry == entry && d.session == app.session.uid && d.source.as_deref().is_some_and(|s| s != path))
+}
+
+/// An importer's form on the design shown waits with its file: the design must not be replaced
+/// under it, which would drop the form and the file unsaid.
+pub(crate) fn form_waits_with_file(app: &SolveApp) -> bool {
+    app.plugin_menu.dialogs.iter().any(|d| d.session == app.session.uid && d.source.is_some())
+}
+
 /// File › Open and drops arrive here with a path. Programmatic requests bypass this UI route.
 pub(crate) fn offer_import(app: &mut SolveApp, path: &str) -> bool {
     if !solidcraft_engine::cmd::runs_plugin_importer(&app.session, "doc.open", &json!({"path":path})) {
@@ -1907,7 +1923,7 @@ pub(crate) fn offer_import(app: &mut SolveApp, path: &str) -> bool {
     let asks = app.plugin_menu.listed.get(p).and_then(|p| p.entries.get(e)).is_some_and(|entry| {
         entry.file_first || (remembered(app, &importer.plugin_id, &importer.entry).is_some() && form(&entry.input_schema).is_some())
     });
-    if !asks {
+    if !asks || (app.plugin_menu.keeps_form_file && holds_other_file(app, &importer.plugin_id, &importer.entry, path)) {
         return false;
     }
     open_entry_at(app, p, e, Some(path.into()), false);
@@ -3100,7 +3116,14 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
         request.plugin_folders = Some(Box::new(consent));
         request.options.insert("format".into(), json!(format!("{}.{}", dialog.plugin.id, dialog.entry)));
         request.options.insert("options".into(), params);
-        crate::file_load::begin_request(app, request)?;
+        // The form hands its file over here, so it no longer holds the design's tab.
+        let held = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id).and_then(|d| d.source.take());
+        if let Err(error) = crate::file_load::begin_request(app, request) {
+            if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
+                dialog.source = held;
+            }
+            return Err(error);
+        }
         app.plugin_menu.dialogs.retain(|d| d.id != id);
         return Ok(());
     }
