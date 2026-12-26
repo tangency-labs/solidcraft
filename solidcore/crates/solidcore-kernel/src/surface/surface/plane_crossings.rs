@@ -108,6 +108,8 @@ struct Excursion {
     far: f64,
     /// The point of the curve at that height.
     at: Point3,
+    /// The point halfway from there to the plane.
+    middle: Point3,
 }
 
 /// Where `curve`, whose control points are `nurb`'s, goes through the plane through `origin`
@@ -163,30 +165,7 @@ pub(super) fn crossings_left_out(
     }) {
         return Ok(none);
     }
-    let mut ends = vec![interval.min()];
-    ends.extend(at);
-    ends.push(interval.max());
-    let mut excursions = Vec::new();
-    for pair in ends.windows(2) {
-        let &[a, b] = pair else { continue };
-        // the height farthest from the plane between the two
-        let (mut far, mut farthest) = (0.0_f64, origin);
-        for i in 1..SAMPLES {
-            let s = f64::from(i) / f64::from(SAMPLES);
-            let p = curve.evaluate_point(k, a + (b - a) * s)?;
-            let h = normal.dot(p - origin);
-            if h.abs() > far.abs() {
-                (far, farthest) = (h, p);
-            }
-        }
-        if far.abs() > 4.0 * tolerance {
-            excursions.push(Excursion {
-                between: [a, b],
-                far,
-                at: farthest,
-            });
-        }
-    }
+    let excursions = excursions(k, curve, interval, at, (origin, normal), tolerance)?;
     let mut left_out = Vec::new();
     for pair in excursions.windows(2) {
         let [before, after] = pair else { continue };
@@ -216,14 +195,86 @@ pub(super) fn crossings_left_out(
         }
         left_out.push(crossing);
     }
-    let dips = excursions
+    Ok((left_out, dips(&excursions, tolerance)))
+}
+
+/// Where `curve`, whose control points are `nurb`'s, is farthest from the plane through `origin`
+/// with unit normal `normal` between each two places inside `interval` where it meets it, whether or
+/// not a crossing was left out there ([`crossings_left_out`]).
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+pub(super) fn dips_between(
+    k: &Kernel,
+    curve: &Curve,
+    nurb: &NlCurve,
+    interval: &Extent1d,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Vec<Dip>> {
+    let Ok(normal) = normal.unitize() else {
+        return Ok(Vec::new());
+    };
+    let Some(at) = meetings(nurb, interval, origin, normal) else {
+        return Ok(Vec::new());
+    };
+    let excursions = excursions(k, curve, interval, at, (origin, normal), tolerance)?;
+    Ok(dips(&excursions, tolerance))
+}
+
+/// `excursions` as the operation's record takes them.
+fn dips(excursions: &[Excursion], tolerance: f64) -> Vec<Dip> {
+    excursions
         .iter()
         .map(|e| Dip {
             at: [e.at.x, e.at.y, e.at.z],
+            middle: [e.middle.x, e.middle.y, e.middle.z],
             tolerances: e.far.abs() / tolerance,
         })
-        .collect();
-    Ok((left_out, dips))
+        .collect()
+}
+
+/// The stretches of `curve` over `interval` between two of the parameters `at` where it meets the
+/// plane, that are farther than four times `tolerance` from it.
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+fn excursions(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    at: Vec<f64>,
+    (origin, normal): (Point3, Vec3),
+    tolerance: f64,
+) -> Result<Vec<Excursion>> {
+    let mut ends = vec![interval.min()];
+    ends.extend(at);
+    ends.push(interval.max());
+    let mut excursions = Vec::new();
+    for pair in ends.windows(2) {
+        let &[a, b] = pair else { continue };
+        // the height farthest from the plane between the two
+        let (mut far, mut farthest) = (0.0_f64, origin);
+        for i in 1..SAMPLES {
+            let s = f64::from(i) / f64::from(SAMPLES);
+            let p = curve.evaluate_point(k, a + (b - a) * s)?;
+            let h = normal.dot(p - origin);
+            if h.abs() > far.abs() {
+                (far, farthest) = (h, p);
+            }
+        }
+        if far.abs() > 4.0 * tolerance {
+            excursions.push(Excursion {
+                between: [a, b],
+                far,
+                at: farthest,
+                middle: farthest - 0.5 * far * normal,
+            });
+        }
+    }
+    Ok(excursions)
 }
 
 #[cfg(test)]
