@@ -899,6 +899,22 @@ fn representative(h: &Harness, command: &str) -> Dialog {
     if let Kind::Thread { designation, .. } = &mut d.kind {
         *designation = "M20x2.5".into();
     }
+    if let Kind::JointPlate(k) = &mut d.kind {
+        // A joint as finding them lists it for the picked face: drawing doesn't find them again.
+        k.found_for = crate::dialogs_joint_plate::face_pick(&d.inputs);
+        let face = k.found_for.clone().unwrap_or_default();
+        let members = vec!["Body1".into(), "Body2".into()];
+        k.joints.push(crate::dialogs_joint_plate::JointRow {
+            face,
+            members,
+            reach: vec![String::new(); 2],
+            on: true,
+            found: true,
+            missing: Vec::new(),
+        });
+        // Eurocode: every row of the Rules section, and the hole shown from the bolt.
+        k.rules.set = 1;
+    }
     if let Kind::Assembly(crate::dialogs_assembly::Asm::Cam(f)) = &mut d.kind {
         f.b = s.doc.assembly.joints[2].id;
     }
@@ -1222,6 +1238,13 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Inset By" | "Extent Type" => Role::ComboBox,
         "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
+        "Edges" | "Reach By" | "Sides" | "Hole Lines" | "Rule Set" | "Mode" | "Bolt" | "Preset" | "Bolt Grade" | "Execution Class" | "Edge Grade"
+            if command == "frame.joint_plate" =>
+        {
+            Role::ComboBox
+        }
+        "Exposed" if command == "frame.joint_plate" => Role::CheckBox,
+        "Plate hole diameter" if command == "frame.joint_plate" => return None, // read-only under a rule set: the bolt's hole
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
@@ -1312,6 +1335,33 @@ fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
 form_case!(mirror, "solid.mirror", ["Operation"]);
 form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Edge Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);
+form_case!(
+    joint_plate,
+    "frame.joint_plate",
+    [
+        "Rule Set",
+        "Mode",
+        "Bolt",
+        "Preset",
+        "Bolt Grade",
+        "Execution Class",
+        "Edge Grade",
+        "Holes",
+        "Exposed",
+        "Edges",
+        "Reach By",
+        "Reach",
+        "Thickness",
+        "Sides",
+        "Corner Cut-back",
+        "Edge Set-back",
+        "Hole Lines",
+        "Plate hole diameter",
+        "Edge Distance",
+        "Pitch",
+        "End Clearance"
+    ]
+);
 
 /// The Motion Study's and Motion Trace's hints read in the user's language: the dialogs drew them
 /// as they got them, in English.

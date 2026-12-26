@@ -117,6 +117,7 @@ impl Walk for std::collections::BTreeMap<String, f64> {}
 impl Walk for std::collections::BTreeMap<String, u64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
+impl Walk for Box<crate::joint_rules::Use> {}
 impl Walk for crate::frame::CornerType {}
 impl Walk for crate::frame::Side {}
 impl Walk for crate::frame::TrimEnd {}

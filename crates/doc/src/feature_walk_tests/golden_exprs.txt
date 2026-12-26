@@ -111,7 +111,12 @@ frame_joint_plate
     Pitch = jp.pitch (Length)
     Gauge = jp.gauge (Length)
     End Clearance = jp.end_clearance (Length)
-  expressions: jp1.angle, jp1.offset, jp.member_reach, jp.reach, jp.thickness, jp.cutback, jp.setback, jp.hole_diameter, jp.edge_distance, jp.pitch, jp.gauge, jp.end_clearance, 0, 0, 0
+    Fillet Leg = jp.leg (Length)
+    Bevel Angle = jp.bevel_angle (Angle)
+    Bevel Land = jp.land (Length)
+    Top Edge Chamfer = jp.top_chamfer (Length)
+    Hole Chamfer = jp.hole_chamfer (Length)
+  expressions: jp1.angle, jp1.offset, jp.member_reach, jp.reach, jp.thickness, jp.cutback, jp.setback, jp.hole_diameter, jp.edge_distance, jp.pitch, jp.gauge, jp.end_clearance, jp.leg, jp.bevel_angle, jp.land, jp.top_chamfer, jp.hole_chamfer, 0, 0, 0
 body_transfer
 sketch
   inputs:
