@@ -13,6 +13,9 @@
 //! (kept in `Preferences::app_targets`), each with its own formats, among them `sc`, a copy of the
 //! design file. "Add app…" asks for a program, a name, an argument template and the formats.
 //!
+//! For a design with cosmetic threads, each of them also asks how the file shows those (#24613): as
+//! the design does, or modeled in the file only, with a clearance for printed parts.
+//!
 //! Every place that saves a mesh opens this dialog: File › Export STL / Export 3MF, the Mesh tab, and the
 //! Save As Mesh item of the body menus. The slicer list (Send to Slicer only) holds the programs the user added (kept
 //! between runs, newest first), then the slicers found on this machine, then "Custom…", which asks
@@ -86,6 +89,55 @@ pub struct SaveMesh {
     separate: bool,
     /// Send to App: what the dialog holds beyond Send to Slicer.
     app: AppMode,
+    /// How the file shows the design's cosmetic threads.
+    threads: ThreadsRow,
+}
+
+/// The Threads rows (#24613), shown only for a design that has cosmetic threads.
+#[derive(Clone, Debug, PartialEq)]
+struct ThreadsRow {
+    /// The design's cosmetic threads and tapped holes, counted on each frame.
+    cosmetic: usize,
+    /// Model them in the file; the design keeps them cosmetic.
+    modeled: bool,
+    /// The clearance as typed.
+    clearance: String,
+    /// `clearance` in mm, or why it is not a length.
+    mm: Result<f64, String>,
+}
+
+impl Default for ThreadsRow {
+    fn default() -> Self {
+        ThreadsRow { cosmetic: 0, modeled: false, clearance: String::new(), mm: Ok(0.0) }
+    }
+}
+
+impl ThreadsRow {
+    /// Count the design's cosmetic threads and read the clearance typed in its units.
+    fn read(&mut self, app: &SolveApp) {
+        self.cosmetic = solidcraft_engine::cosmetic_thread_count(&app.session);
+        self.mm = crate::length_input::no_definition(&self.clearance, tr!("ui.thread_clearance")).and_then(|()| {
+            crate::length_input::eval_or_zero(&app.session.doc, &self.clearance, solidcraft_engine::doc::expr::Kind::Length)
+                .map_err(|e| e.to_string())
+        });
+    }
+
+    /// The commands' keys, added only when there is a thread to model: otherwise the file is asked
+    /// for as before.
+    fn add_to(&self, p: &mut Value) -> Result<(), String> {
+        if self.cosmetic == 0 || !self.modeled {
+            return Ok(());
+        }
+        let mm = self.mm.clone().ok().filter(|mm| *mm >= 0.0).ok_or_else(|| match &self.mm {
+            Err(why) => why.clone(),
+            Ok(_) => tr!("dialog.clearance_invalid").into(),
+        })?;
+        p["model_threads"] = json!("all");
+        if mm > 0.0 {
+            p["thread_clearance"] = json!(mm);
+        }
+        Ok(())
+    }
 }
 
 /// The formats an app can take, as shown and as `file.send_to_app` names them.
@@ -299,6 +351,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     // Only a saved design remembers one: unsaved designs are not told apart by anything but a counter.
     let copy_folder = app.session.path.as_ref().and_then(|path| p.slicer_copy_folders.get(path)).cloned().unwrap_or_default();
     let copy = open && (id == "file.send_to_slicer" || apps_on) && !copy_folder.is_empty();
+    let mut threads = ThreadsRow { modeled: p.save_mesh_threads, clearance: p.save_mesh_thread_clearance.clone(), ..ThreadsRow::default() };
+    threads.read(app);
     let kind = Kind::SaveMesh(SaveMesh {
         format,
         quality,
@@ -313,6 +367,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         copy_overwrite: p.slicer_copy_overwrite,
         separate: p.slicer_separate_objects,
         app: AppMode { on: apps_on, ..AppMode::default() },
+        threads,
     });
     let mut inputs = vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)];
     // The design's only body is the one to export (#13098); with more, nothing says which.
@@ -724,11 +779,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         if !quality_locked {
             k.quality = quality;
         }
-        return false;
+        return thread_rows(app, host, k);
     }
     if k.app.on {
-        app_rows(app, host, k);
-        return false;
+        return app_rows(app, host, k);
     }
     prepare_menu(app, k);
     let locked = app.policy.locks("send_slicer");
@@ -741,11 +795,35 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
             host.show([Field::toggle("separate", tr!("ui.send_separate_objects"), &mut k.separate).with_help(tr!("ui.send_separate_objects_help"))]);
         }
     }
+    let enter = thread_rows(app, host, k);
     // A browser has no folder dialog, and EasyPrint keeps no file.
     if k.slicer != EASYPRINT && app.services.pick_folder.is_some() {
         copy_rows(app, host, k);
     }
-    false
+    enter
+}
+
+/// How the file shows the design's cosmetic threads (#24613): as the design does, or modeled in the
+/// file only, each moved away from its material by a clearance. A design without any has no such
+/// rows. True when Enter was pressed in the clearance.
+fn thread_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) -> bool {
+    let row = &mut k.threads;
+    row.read(app);
+    if row.cosmetic == 0 {
+        return false;
+    }
+    let mut shown = usize::from(row.modeled);
+    let choices = [tr!("ui.save_mesh.threads_design"), tr!("ui.save_mesh.threads_modeled")];
+    host.show([Field::choice("sm_threads", "ui.save_mesh.threads", &mut shown, &choices)]);
+    row.modeled = shown == 1;
+    if !row.modeled {
+        return false;
+    }
+    let enter = host.show([Field::expr("sm_thread_clearance", "ui.thread_clearance", &mut row.clearance, "")]);
+    let note = tr!("ui.save_mesh.threads_note", count = &row.cosmetic.to_string());
+    host.show([Field::hint("sm_threads_note", &note)]);
+    row.read(app);
+    enter
 }
 
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send
@@ -910,6 +988,7 @@ fn commands_for_names(k: &SaveMesh, names: Vec<String>) -> Result<Vec<(String, V
         }
         if !design_copy {
             p["bodies"] = json!(names);
+            k.threads.add_to(&mut p)?;
         }
         if k.copy {
             if k.copy_folder.trim().is_empty() {
@@ -923,6 +1002,7 @@ fn commands_for_names(k: &SaveMesh, names: Vec<String>) -> Result<Vec<(String, V
         return Ok(vec![("file.send_to_app".into(), p)]);
     }
     p["bodies"] = json!(names);
+    k.threads.add_to(&mut p)?;
     if k.open {
         if k.slicer.is_empty() {
             return Err(tr!("ui.save_mesh_no_slicer_open").into());
@@ -1026,6 +1106,14 @@ pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
 /// slicer with it, with no file dialog.
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
     let (_, params) = commands_in(app, k, inputs)?.into_iter().next().ok_or("nothing to save")?;
+    // A design without cosmetic threads showed no choice, so the last one made stays.
+    if k.threads.cosmetic > 0 {
+        // Kept as a Send's other choices are: Cancel in an open Preferences does not take it back.
+        crate::prefs::remember_send_choice(app, |p| {
+            p.save_mesh_threads = k.threads.modeled;
+            p.save_mesh_thread_clearance.clone_from(&k.threads.clearance);
+        });
+    }
     if k.open {
         // Before the send is tried: what was picked here is kept for the next Send window also
         // when this send is refused (a slicer still starting) or fails, as it always was. It was
@@ -1078,14 +1166,32 @@ fn save(app: &mut SolveApp, params: Value, path: &str) {
     let _ = crate::file_load::begin_request(app, request);
 }
 
+/// What a reply says of the threads modeled for the file (#24613), for the end of the status line:
+/// how many of the design's, whichever bodies went into the file, then a line for each that went in otherwise than asked for, which must not go unread.
+/// Empty when none were asked for. A body left out has its own words (`skipped`), and what the
+/// export says of its mesh, face by face, is not for the status line.
+pub(crate) fn thread_lines(result: &Value) -> (String, bool) {
+    let Some(count) = result.get("modelled_threads").and_then(Value::as_u64) else { return Default::default() };
+    let mut lines = format!("\n{}", tr!("ui.save_mesh.threads_written", count = &count.to_string()));
+    let mut unread = false;
+    for warning in solidcraft_engine::thread_warnings(result) {
+        unread = true;
+        lines.push('\n');
+        lines.push_str(warning);
+    }
+    (lines, unread)
+}
+
 /// The status line after a save or a send.
 pub(crate) fn report(app: &mut SolveApp, result: &Value) {
     let path = crate::display_user_path(result.get("path").and_then(Value::as_str).unwrap_or_default());
     let skipped = result.get("skipped").and_then(Value::as_array).map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     // Bodies left out of the file: said plainly, naming each one, in a warning that stays until it is dismissed.
     let skipped_suffix = if skipped.is_empty() { String::new() } else { format!("\n{}", tr!("ui.export_skipped", bodies = &skipped.join(", "))) };
+    let (threads, unread) = thread_lines(result);
     let say = |app: &mut SolveApp, line: String| {
-        if skipped.is_empty() { app.set_localized_status(line, false) } else { app.set_localized_status_sticky(line) }
+        let line = format!("{line}{threads}");
+        if skipped.is_empty() && !unread { app.set_localized_status(line, false) } else { app.set_localized_status_sticky(line) }
     };
     // The slicer's own one-window setting is off, so it opens each file in a new window: name the
     // setting (#22558), whichever way the file went.
@@ -1094,12 +1200,13 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
         None => line,
     };
     match result.get("slicer_error").and_then(Value::as_str) {
-        Some(e) => app.set_status(e.to_string(), true),
+        // The file is written all the same, and may be opened by hand: its threads are named too.
+        Some(e) => app.set_status(format!("{e}{threads}"), true),
         None => match result.get("slicer").and_then(Value::as_str) {
             // A file kept in the user's folder: say where, and skip the hint about the slicer's own folder.
             Some(s) if result.get("copy").and_then(Value::as_bool) == Some(true) => {
                 let line = one_window(tr!("ui.sent_to_slicer_saved", slicer = s, path = path), s);
-                app.set_localized_status(line, false);
+                say(app, line);
             }
             Some(s) => {
                 let mut line = match (result.get("numbered").and_then(Value::as_bool), std::path::Path::new(path).file_name()) {
@@ -1128,8 +1235,8 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
 }
 
 /// The rows of Send to App: the apps the user added, Add app… and Remove, the format, the folder to
-/// keep a copy in. Or, while Add app… is open, its form.
-fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
+/// keep a copy in. Or, while Add app… is open, its form. True when Enter was pressed in a field.
+fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) -> bool {
     if k.stale {
         k.stale = false;
         app.slicer_menu.picked = None;
@@ -1142,7 +1249,7 @@ fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
     }
     if k.app.adding.is_some() {
         add_app_rows(app, host, k);
-        return;
+        return false;
     }
     let targets = app.preferences.app_targets.clone();
     let label = tr!("ui.send_app_label");
@@ -1172,7 +1279,7 @@ fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
             remove_app(app, k, &t.id);
         }
     }
-    let Some(t) = chosen.filter(|t| app.preferences.app_targets.iter().any(|a| a.id == t.id)) else { return };
+    let Some(t) = chosen.filter(|t| app.preferences.app_targets.iter().any(|a| a.id == t.id)) else { return false };
     if apps::resolved(t).is_none() {
         host.show([Field::hint("send_app_note", &tr!("ui.send_app_missing", program = &t.program))]);
     }
@@ -1183,13 +1290,12 @@ fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
     if let Some(f) = offered.get(at) {
         k.app.format = f.1.to_string();
     }
-    if k.app.format == "sc" {
-        host.show([Field::hint("send_app_note", tr!("ui.send_app_sc_note"))]);
-    }
+    let enter = if k.app.format == "sc" { host.show([Field::hint("send_app_note", tr!("ui.send_app_sc_note"))]) } else { thread_rows(app, host, k) };
     // A browser has no folder dialog.
     if app.services.pick_folder.is_some() {
         copy_rows(app, host, k);
     }
+    enter
 }
 
 /// The chosen app's own default format becomes the choice.
@@ -1338,7 +1444,8 @@ fn send_to_app(app: &mut SolveApp, params: Value) {
 fn report_app(app: &mut SolveApp, result: &Value) {
     let path = result.get("path").and_then(Value::as_str).unwrap_or_default();
     if let Some(e) = result.get("app_error").and_then(Value::as_str) {
-        return app.set_status(e.to_string(), true);
+        // As for a slicer that would not start: the file and its threads are there.
+        return app.set_status(format!("{e}{}", thread_lines(result).0), true);
     }
     let Some(name) = result.get("app").and_then(Value::as_str) else { return };
     // What was started, with its real values.
@@ -1355,6 +1462,9 @@ fn report_app(app: &mut SolveApp, result: &Value) {
     };
     if result.get("stl_fallback").and_then(Value::as_bool) == Some(true) {
         line = format!("{line}. {}", tr!("ui.slicer_stl_fallback"));
+    }
+    if let Some(count) = result.get("modelled_threads").and_then(Value::as_u64) {
+        line = format!("{line}\n{}", tr!("ui.save_mesh.threads_written", count = &count.to_string()));
     }
     // Bodies the exporter left out are named, in a warning that stays until it is dismissed.
     let warnings: Vec<&str> =
@@ -2228,6 +2338,7 @@ mod tests {
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: true,
+            threads: ThreadsRow::default(),
             app: AppMode::default(),
             flat_faces: 0,
         };
@@ -2256,6 +2367,7 @@ mod tests {
             copy_overwrite: false,
             separate: false,
             app: AppMode::default(),
+            threads: ThreadsRow::default(),
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
         assert!(commands(&k, std::slice::from_ref(&input)).is_err());
@@ -2307,6 +2419,7 @@ mod tests {
             copy_overwrite: false,
             separate: false,
             app: AppMode::default(),
+            threads: ThreadsRow::default(),
         }
     }
 
@@ -2393,6 +2506,127 @@ mod tests {
         assert_eq!(first_format(None, "3mf", &[]), "3mf");
     }
 
+    /// #24613: Save As Mesh asks about threads only for a design with cosmetic ones. Modeled in the
+    /// file, with a clearance typed in the design's inches, the window writes the file the command
+    /// writes for the same choice, says so, and leaves the design as it was; the choice is there the
+    /// next time. A clearance that is no length, or below 0, is refused before a file is asked for.
+    #[test]
+    fn save_as_mesh_models_the_cosmetic_threads_in_the_file_only() {
+        use crate::dialogs_thread::tests::choose;
+        let mut h = crate::scenario::Harness::new();
+        let out = h.dir.join("stud.stl");
+        let picked = out.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(picked.clone())))));
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        h.app.run("solid.cylinder", json!({"radius": "3 mm", "height": "16 mm", "body_name": "Stud"})).unwrap();
+        let open = |h: &mut crate::scenario::Harness| {
+            h.app.start("file.save_mesh");
+            h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Stud".into() }];
+            h.frames(3);
+        };
+        let asked = |h: &crate::scenario::Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).map(|mut c| c.remove(0).1);
+        // A closed list publishes only the point to click, no rectangle.
+        let row = |id: &str| crate::scenario::handle_at(&format!("dialog:{id}")).is_some();
+        let state = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::SaveMesh(k)) => format!("{:?}, rows {:?}", k.threads, solidcraft_ui_registry::handles("dialog:")),
+            other => format!("{other:?}"),
+        };
+        // No thread: no row, and a choice made in another design asks for nothing here.
+        h.app.preferences.save_mesh_threads = true;
+        open(&mut h);
+        assert!(!row("ui.save_mesh.threads"), "a design without threads is not asked");
+        assert_eq!(asked(&h).unwrap().get("model_threads"), None);
+        crate::dialogs::cancel(&mut h.app);
+        h.app.preferences.save_mesh_threads = false;
+
+        let thread = json!({"face": [3, 0, 8], "designation": "M6", "length": "10 mm", "from": [3, 0, 0], "name": "Thread"});
+        h.app.run("solid.thread", thread).unwrap();
+        let before = h.app.session.doc.clone();
+        open(&mut h);
+        assert!(row("ui.save_mesh.threads"), "a design with a cosmetic thread is asked: {}", state(&h));
+        assert!(!row("ui.thread_clearance"), "as in the design at first, so no clearance: {}", state(&h));
+        assert_eq!(asked(&h).unwrap().get("model_threads"), None);
+        choose(&mut h, "ui.save_mesh.threads", "Modeled in the file");
+        h.frames(2);
+        assert!(row("ui.thread_clearance"), "a thread modeled in the file has a clearance: {}", state(&h));
+        let plain = asked(&h).unwrap();
+        assert_eq!((&plain["model_threads"], plain.get("thread_clearance")), (&json!("all"), None), "no clearance unless typed");
+        let clearance = |h: &mut crate::scenario::Harness, text: &str| {
+            crate::dialogs_thread::tests::type_in(h, "ui.thread_clearance", text);
+            asked(h).map(|p| p["thread_clearance"].as_f64())
+        };
+        assert_eq!(clearance(&mut h, "-0.01"), Err("the clearance must be a length of 0 or more".into()));
+        assert!(clearance(&mut h, "wide").is_err());
+        let typed = clearance(&mut h, "0.005").unwrap().unwrap();
+        assert!((typed - 0.127).abs() < 1e-12, "0.005 in is {typed} mm");
+
+        let mut p = asked(&h).unwrap();
+        let d = h.app.dialog.take().unwrap();
+        let Kind::SaveMesh(k) = &d.kind else { panic!("Save As Mesh is open") };
+        run(&mut h.app, k, &d.inputs).unwrap();
+        h.frames(3);
+        h.settle();
+        let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.ends_with("Threads of the design modeled for the file: 1"), "{status}");
+        assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &before), "the design is not touched");
+        std::fs::create_dir(h.dir.join("direct")).unwrap();
+        let direct = h.dir.join("direct").join("stud.stl");
+        p["path"] = json!(direct);
+        h.app.session.execute("file.save_mesh", &p).unwrap();
+        assert!(std::fs::read(&out).unwrap() == std::fs::read(&direct).unwrap(), "the file the command writes for this choice");
+
+        open(&mut h);
+        assert_eq!(asked(&h).unwrap()["thread_clearance"].as_f64(), Some(typed), "the choice is kept for the next file");
+    }
+
+    /// The Send windows send the choice too, EasyPrint and an app among them; a copy of the design
+    /// file keeps the design as it is, so it is not asked for there.
+    #[test]
+    fn every_send_window_sends_the_choice_of_threads() {
+        let mut input = SelInput::new("Bodies", BODIES, true);
+        input.items = vec![Sel::Body { name: "Stud".into() }];
+        let threads = ThreadsRow { cosmetic: 2, modeled: true, clearance: "0.2".into(), mm: Ok(0.2) };
+        let asks = |k: SaveMesh| {
+            let (id, p) = commands(&SaveMesh { threads: threads.clone(), ..k }, std::slice::from_ref(&input)).unwrap().remove(0);
+            (id, p.get("model_threads").cloned(), p.get("thread_clearance").cloned())
+        };
+        let choice = |id: &str| (id.to_string(), Some(json!("all")), Some(json!(0.2)));
+        assert_eq!(asks(sending("prusa")), choice("file.send_to_slicer"));
+        assert_eq!(asks(sending(EASYPRINT)), choice("file.open_in_easyprint"));
+        assert_eq!(asks(app_dialog("fake", "stl")), choice("file.send_to_app"));
+        assert_eq!(asks(app_dialog("fake", "sc")), ("file.send_to_app".into(), None, None));
+    }
+
+    /// A thread that went into the file otherwise than asked for is named in a warning that stays,
+    /// also when the file was kept in the user's folder; a body left out is named once, and the
+    /// lines a mesh gets for its narrow faces, which every thread has, are not shown.
+    #[test]
+    fn the_status_names_the_threads_that_went_in_otherwise() {
+        let mut h = crate::scenario::Harness::new();
+        let warnings = [
+            "Bad: skipped: it has no faces",
+            "Stud: face 2: smallest angle 3.16°, short of the 25° asked (stopped by: Narrow, Corner)",
+            "Taper is written at its own size, without the clearance: it seals along its taper",
+        ];
+        for kept in [false, true] {
+            let sent = json!({"path": "/kept/out.3mf", "slicer": "OrcaSlicer", "copy": kept, "skipped": ["Bad"], "modelled_threads": 4, "warnings": warnings});
+            report(&mut h.app, &sent);
+            let (status, _, sticky) = h.app.status.clone().unwrap();
+            assert!(status.contains("Threads of the design modeled for the file: 4\nTaper is written at its own size"), "{status}");
+            assert!(sticky && !status.contains("skipped: it has no faces") && !status.contains("face 2"), "{status}");
+        }
+        report(&mut h.app, &json!({"path": "/tmp/out.3mf", "modelled_threads": 4}));
+        assert!(h.app.status.as_ref().is_some_and(|s| !s.2 && s.0.ends_with("Threads of the design modeled for the file: 4")), "{:?}", h.app.status);
+        // The slicer or the app would not start, but the file is there to be opened by hand.
+        type Say = fn(&mut SolveApp, &Value);
+        for (key, say) in [("slicer_error", report as Say), ("app_error", report_app as Say)] {
+            say(&mut h.app, &json!({"path": "/tmp/out.3mf", key: "it did not start", "modelled_threads": 4, "warnings": warnings}));
+            let (status, _, error) = h.app.status.clone().unwrap();
+            assert!(error && status.starts_with("it did not start\nThreads of the design"), "{key}: {status}");
+            assert!(status.contains("Taper is written at its own size"), "{key}: {status}");
+        }
+    }
+
     #[test]
     fn a_remembered_quality_goes_to_save_but_not_to_send() {
         let mut input = SelInput::new("Bodies", BODIES, true);
@@ -2411,6 +2645,7 @@ mod tests {
             copy_overwrite: false,
             separate: false,
             app: AppMode::default(),
+            threads: ThreadsRow::default(),
         };
         let (_, sent) = commands(&k, std::slice::from_ref(&input)).unwrap().remove(0);
         assert_eq!(sent.get("quality"), None, "sending has no quality row: the default applies");
@@ -2448,6 +2683,7 @@ mod tests {
             copy_overwrite: false,
             separate: false,
             app: AppMode::default(),
+            threads: ThreadsRow::default(),
         };
         let offer = |h: &mut crate::scenario::Harness| {
             // One file picker at a time: the STEP export finishes before the mesh asks.
@@ -2634,6 +2870,7 @@ mod tests {
                 copy_overwrite: false,
                 separate: false,
                 app: AppMode::default(),
+                threads: ThreadsRow::default(),
             },
             &h.app.dialog.as_ref().unwrap().inputs,
         )
@@ -2727,6 +2964,7 @@ mod tests {
             copy_overwrite: false,
             separate: false,
             app: AppMode { on: true, format: format.into(), adding: None },
+            threads: ThreadsRow::default(),
         }
     }
 

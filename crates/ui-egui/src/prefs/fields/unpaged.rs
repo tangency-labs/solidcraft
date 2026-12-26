@@ -162,6 +162,14 @@ macro_rules! unpaged_preferences {
             save_mesh_format: String = "stl".into();
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
             save_mesh_quality: String = "standard".into();
+            /// Save as mesh and the Send windows: the clearance last typed for threads modeled in the
+            /// file (#24613), as typed. No Preferences page shows or resets it.
+            save_mesh_thread_clearance: String = String::new();
+            /// Save as mesh and the Send windows: a design's cosmetic threads are modeled in the file
+            /// (#24613). Set in those windows, which show it for a design that has such threads, and
+            /// kept for the next one; no Preferences page shows or resets it. Off (the default): the
+            /// file shows them as the design does.
+            save_mesh_threads: bool = false;
             /// Send to App: the last app used (an app target's id).
             send_app: String = String::new();
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,

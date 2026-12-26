@@ -1,0 +1,65 @@
+{
+  "en": {
+    "ui.save_mesh.threads": "Threads",
+    "ui.save_mesh.threads_design": "As in the design",
+    "ui.save_mesh.threads_modeled": "Modeled in the file",
+    "ui.save_mesh.threads_note": "Cosmetic threads of the design to model for the file: {count}. The design keeps them cosmetic.",
+    "ui.save_mesh.threads_written": "Threads of the design modeled for the file: {count}"
+  },
+  "ar": {
+    "ui.save_mesh.threads": "الأسنان",
+    "ui.save_mesh.threads_design": "كما في التصميم",
+    "ui.save_mesh.threads_modeled": "منمذجة في الملف",
+    "ui.save_mesh.threads_note": "أسنان التصميم الشكلية التي ستُنمذج من أجل الملف: {count}. تبقى شكلية في التصميم.",
+    "ui.save_mesh.threads_written": "أسنان التصميم التي نُمذجت من أجل الملف: {count}"
+  },
+  "de": {
+    "ui.save_mesh.threads": "Gewinde",
+    "ui.save_mesh.threads_design": "Wie im Entwurf",
+    "ui.save_mesh.threads_modeled": "In der Datei modelliert",
+    "ui.save_mesh.threads_note": "Kosmetische Gewinde des Entwurfs, die für die Datei modelliert werden: {count}. Im Entwurf bleiben sie kosmetisch.",
+    "ui.save_mesh.threads_written": "Für die Datei modellierte Gewinde des Entwurfs: {count}"
+  },
+  "he": {
+    "ui.save_mesh.threads": "תבריגים",
+    "ui.save_mesh.threads_design": "כמו בתכנון",
+    "ui.save_mesh.threads_modeled": "ממודלים בקובץ",
+    "ui.save_mesh.threads_note": "תבריגים סמליים של התכנון שימודלו עבור הקובץ: {count}. בתכנון הם נשארים סמליים.",
+    "ui.save_mesh.threads_written": "תבריגים של התכנון שמודלו עבור הקובץ: {count}"
+  },
+  "ja": {
+    "ui.save_mesh.threads": "ねじ",
+    "ui.save_mesh.threads_design": "デザインのまま",
+    "ui.save_mesh.threads_modeled": "ファイル内でモデル化",
+    "ui.save_mesh.threads_note": "ファイル用にモデル化するデザインの簡略表示のねじ: {count}。デザインでは簡略表示のままです。",
+    "ui.save_mesh.threads_written": "ファイル用にモデル化したデザインのねじ: {count}"
+  },
+  "ko": {
+    "ui.save_mesh.threads": "나사산",
+    "ui.save_mesh.threads_design": "디자인과 같게",
+    "ui.save_mesh.threads_modeled": "파일에서 모델링",
+    "ui.save_mesh.threads_note": "파일용으로 모델링할 디자인의 표시용 나사산: {count}. 디자인에는 표시용으로 남습니다.",
+    "ui.save_mesh.threads_written": "파일용으로 모델링된 디자인의 나사산: {count}"
+  },
+  "pl": {
+    "ui.save_mesh.threads": "Gwinty",
+    "ui.save_mesh.threads_design": "Jak w projekcie",
+    "ui.save_mesh.threads_modeled": "Modelowane w pliku",
+    "ui.save_mesh.threads_note": "Gwinty kosmetyczne projektu do wymodelowania na potrzeby pliku: {count}. W projekcie pozostają kosmetyczne.",
+    "ui.save_mesh.threads_written": "Gwinty projektu wymodelowane na potrzeby pliku: {count}"
+  },
+  "vi": {
+    "ui.save_mesh.threads": "Ren",
+    "ui.save_mesh.threads_design": "Như trong thiết kế",
+    "ui.save_mesh.threads_modeled": "Dựng hình trong tệp",
+    "ui.save_mesh.threads_note": "Ren biểu diễn của thiết kế sẽ được dựng hình cho tệp: {count}. Trong thiết kế chúng vẫn là ren biểu diễn.",
+    "ui.save_mesh.threads_written": "Ren của thiết kế đã dựng hình cho tệp: {count}"
+  },
+  "zh": {
+    "ui.save_mesh.threads": "螺纹",
+    "ui.save_mesh.threads_design": "与设计相同",
+    "ui.save_mesh.threads_modeled": "在文件中建模",
+    "ui.save_mesh.threads_note": "设计中将为文件建模的装饰螺纹：{count}。设计中仍为装饰螺纹。",
+    "ui.save_mesh.threads_written": "设计中已为文件建模的螺纹：{count}"
+  }
+}

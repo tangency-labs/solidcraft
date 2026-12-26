@@ -106,6 +106,7 @@ fn schemas_and_the_key_check_agree() {
             "stamp",
             "static",
             "tendons",
+            "thread_clearance",
             "velocity",
             "visible_only",
             "writer",

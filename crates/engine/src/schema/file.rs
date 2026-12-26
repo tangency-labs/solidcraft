@@ -848,9 +848,16 @@ pub struct ExportParams {
     #[serde(default)]
     #[schemars(schema_with = "model_threads_schema")]
     pub model_threads: Option<ModelThreads>,
+    /// With `model_threads`: how far each thread modelled in the file moves away from its material,
+    /// in mm per side, 0 or more, so a printed bolt and nut fit (#4087). A taper pipe thread, a
+    /// thread too shallow for it and a tapped hole are written at their own size, with a warning.
+    /// Default: 0.
+    #[serde(default)]
+    #[schemars(schema_with = "thread_clearance_schema")]
+    pub thread_clearance: Option<f64>,
 }
 
-/// Which cosmetic threads `file.export` writes modelled ([`ExportParams::model_threads`]).
+/// Which cosmetic threads a command writes modelled in the file ([`ExportParams::model_threads`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelThreads {
     /// Every cosmetic thread and tapped hole.
@@ -859,11 +866,62 @@ pub enum ModelThreads {
     Named(Vec<String>),
 }
 
-fn model_threads_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn model_threads_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "null"}, {"enum": ["none", "all"]}, {"type": "array", "items": {"type": "string", "minLength": 1}}]})
 }
 
-/// `model_threads` as `file.export` reads it: `null` and `none` are left out.
+pub(crate) fn thread_clearance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "minimum": 0})
+}
+
+/// The threads a command writes modelled in the file it makes (#24613): which ones, and the
+/// clearance they get there. The one reading of `model_threads` and `thread_clearance`, for every
+/// command that takes them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadsInFile {
+    pub which: ModelThreads,
+    /// Millimetres per side, 0 or more.
+    pub clearance: f64,
+}
+
+impl ThreadsInFile {
+    /// `None` when the file takes its threads as the design has them. A clearance on its own is
+    /// refused: no thread would get it.
+    pub(crate) fn read(which: Option<&Value>, clearance: Option<&Value>, format: Option<Format>) -> Result<Option<Self>, String> {
+        let which = model_threads(which, format)?;
+        let clearance = thread_clearance(clearance)?.unwrap_or(0.0);
+        match which {
+            Some(which) => Ok(Some(ThreadsInFile { which, clearance })),
+            None if clearance > 0.0 => {
+                Err("`thread_clearance` is for the threads modelled in the file: say which in `model_threads` (all, or a list of names)".into())
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// `thread_clearance` as the commands read it: `null` is left out.
+fn thread_clearance(value: Option<&Value>) -> Result<Option<f64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_f64().filter(|c| c.is_finite() && *c >= 0.0) {
+            Some(clearance) => Ok(Some(clearance)),
+            None => Err(format!("`thread_clearance` must be a number of millimetres, 0 or more, not {v}")),
+        },
+    }
+}
+
+/// `model_threads` in a contract that reads its other keys by their types.
+pub(crate) fn model_threads_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ModelThreads>, D::Error> {
+    model_threads(Some(&Value::deserialize(d)?), None).map_err(refuse)
+}
+
+/// `thread_clearance` in a contract that reads its other keys by their types.
+pub(crate) fn thread_clearance_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    thread_clearance(Some(&Value::deserialize(d)?)).map_err(refuse)
+}
+
+/// `model_threads` as the commands read it: `null` and `none` are left out.
 pub(crate) fn model_threads(value: Option<&Value>, format: Option<Format>) -> Result<Option<ModelThreads>, String> {
     let which = match value {
         None | Some(Value::Null) => return Ok(None),
@@ -882,7 +940,9 @@ pub(crate) fn model_threads(value: Option<&Value>, format: Option<Format>) -> Re
         Some(v) => return Err(format!("`model_threads` must be none, all or a list of thread feature names, not {v}")),
     };
     if format == Some(Format::DESIGN) {
-        return Err("`model_threads` writes threads into a mesh or shape file; design JSON keeps the design as it is".into());
+        return Err(
+            "`model_threads` writes threads into a mesh or shape file; design JSON (and a copy of the design file) keeps the design as it is".into(),
+        );
     }
     Ok(Some(which))
 }
@@ -1066,6 +1126,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             tendons: None,
             stamp: None,
             model_threads: None,
+            thread_clearance: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -1098,7 +1159,11 @@ impl<'de> Deserialize<'de> for ExportParams {
         // a dotted `format` may name an installed exporter (`smp.json`), which the handler resolves
         // first; only it can tell that from a design JSON, so the restriction is left to it
         let dotted = out.format.as_deref().is_some_and(|f| f.contains('.'));
-        out.model_threads = model_threads(m.get("model_threads"), (!dotted).then_some(format)).map_err(refuse::<D::Error>)?;
+        if let Some(threads) =
+            ThreadsInFile::read(m.get("model_threads"), m.get("thread_clearance"), (!dotted).then_some(format)).map_err(refuse::<D::Error>)?
+        {
+            (out.model_threads, out.thread_clearance) = (Some(threads.which), Some(threads.clearance));
+        }
         // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,

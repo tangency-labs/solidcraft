@@ -43,6 +43,17 @@ pub struct SendToAppParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 10000))]
     pub wait: Option<u32>,
+    /// The cosmetic threads to model in the file only (#24613): `none`, `all`, or a list of thread
+    /// and tapped hole feature names, as `file.export` takes them. The design keeps them cosmetic.
+    /// Refused for `sc`. Default: none.
+    #[serde(default, deserialize_with = "super::file::model_threads_key")]
+    #[schemars(schema_with = "super::file::model_threads_schema")]
+    pub model_threads: Option<super::file::ModelThreads>,
+    /// With `model_threads`: how far each thread modelled in the file moves away from its material,
+    /// in mm per side, 0 or more. Default: 0.
+    #[serde(default, deserialize_with = "super::file::thread_clearance_key")]
+    #[schemars(schema_with = "super::file::thread_clearance_schema")]
+    pub thread_clearance: Option<f64>,
 }
 
 /// What `file.send_to_app` returns: the file that was written, and what happened when the app was
@@ -73,6 +84,10 @@ pub struct SendToAppResult {
     /// Warnings of the export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// With `model_threads`: how many thread features were modelled in the copy the file is written
+    /// from, those on bodies `bodies` leaves out included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     /// The command that was started (or would have been, when it did not start), with its real
     /// values: the program, then each argument as it was handed over. No shell reads it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
