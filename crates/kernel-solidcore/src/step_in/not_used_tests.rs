@@ -188,6 +188,104 @@ fn saved_views_and_requirements_are_told_by_what_they_say() {
     assert_eq!(counts(views), [(NotUsedKind::Requirement, 3), (NotUsedKind::SavedView, 2)]);
 }
 
+/// An assembly that has a sub-assembly twice, by #11 and #12, and in it a part twice, by #21 and
+/// #22, the part's body #30, one of its faces #31 and the body's grey style #40, with colours and
+/// style lists to use: #51 grey, #52 red, #53 red and see-through, #54 a red line, #55 none.
+fn placed(more: &str) -> Vec<(NotUsedKind, usize, Vec<String>)> {
+    let place = |id: u64| {
+        format!(
+            "#{id}=(REPRESENTATION_RELATIONSHIP('','',$,$)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION($)SHAPE_REPRESENTATION_RELATIONSHIP());\n\
+             #1{id}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{id},$);\n"
+        )
+    };
+    let fill = |id: u64, colour: &str, more: &str| {
+        format!(
+            "#{id}=PRESENTATION_STYLE_ASSIGNMENT((#{id}1));\n#{id}1=SURFACE_STYLE_USAGE(.BOTH.,#{id}2);\n#{id}2=SURFACE_SIDE_STYLE('',(#{id}3{more}));\n\
+             #{id}3=SURFACE_STYLE_FILL_AREA(#{id}4);\n#{id}4=FILL_AREA_STYLE('',(#{id}5));\n#{id}5=FILL_AREA_STYLE_COLOUR('',#{id}6);\n#{id}6=COLOUR_RGB('',{colour});\n"
+        )
+    };
+    let assembly: String = [11, 12, 21, 22].map(place).concat();
+    let styles = fill(51, "0.5,0.5,0.5", "") + &fill(52, "1.,0.,0.", "") + &fill(53, "1.,0.,0.", ",#539");
+    let data = format!(
+        "{assembly}{styles}#539=SURFACE_STYLE_RENDERING_WITH_PROPERTIES($,#536,(#538));\n#538=SURFACE_STYLE_TRANSPARENT(0.5);\n\
+         #54=PRESENTATION_STYLE_ASSIGNMENT((#541));\n#541=CURVE_STYLE('',$,$,#526);\n#55=PRESENTATION_STYLE_ASSIGNMENT((NULL_STYLE(.NULL.)));\n\
+         #40=STYLED_ITEM('',(#51),#30);\n#60=DRAUGHTING_MODEL('view',(),$);\n{more}"
+    );
+    find(&file(&data)).into_iter().map(|n| (n.kind, n.count, n.records)).collect()
+}
+
+/// #40822: a colour a file gives one placement of a part is counted once for the placement, by
+/// the whole way to it, however many styles say so; one that changes nothing is not counted.
+#[test]
+fn the_colour_of_a_single_placement_is_counted_once() {
+    let style = |id: u64, look: u64, item: u64, replaced: u64, context: &str| {
+        format!("#{id}=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#{look}),#{item},#{replaced},({context}));\n")
+    };
+    let coloured = |count: usize| vec![(NotUsedKind::PlacementColor, count, vec!["CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM".to_string()])];
+    assert_eq!(placed(""), []);
+    // One of the four, then the same place of the other sub-assembly, then its other part.
+    let one = style(70, 52, 30, 40, "#11,#21");
+    assert_eq!(placed(&one), coloured(1));
+    let two = one.clone() + &style(71, 52, 30, 40, "#12,#21");
+    assert_eq!(placed(&two), coloured(2));
+    assert_eq!(placed(&(two + &style(72, 52, 30, 40, "#12,#22"))), coloured(3));
+    // A face of the placed body over the body's own, and the placements named by the records that
+    // place them.
+    let again = style(71, 53, 31, 70, "#11,#21") + &style(72, 52, 31, 40, "#111,#121");
+    assert_eq!(placed(&(one.clone() + &again)), coloured(1));
+    // A mapped item places a part too.
+    assert_eq!(placed(&("#23=MAPPED_ITEM('',$,$);\n".to_string() + &style(70, 52, 30, 40, "#23"))), coloured(1));
+    // See-through is a look of its own; the grey it has already, a line's colour and none are not.
+    assert_eq!(placed(&(style(70, 53, 30, 71, "#21") + "#71=STYLED_ITEM('',(#52),#30);\n")), coloured(1));
+    for look in [51, 54, 55] {
+        assert_eq!(placed(&style(70, look, 30, 40, "#11,#21")), [], "#{look}");
+    }
+    // The look of a saved view, not of a placement.
+    assert_eq!(placed(&style(70, 52, 30, 40, "#60")), []);
+}
+
+/// #40822: so is whether a placement is hidden, where the part is not: hidden for good or in one
+/// view, or shown while the part is hidden.
+#[test]
+fn the_visibility_of_a_single_placement_is_counted_once() {
+    use NotUsedKind::{PlacementColor, PlacementVisibility};
+    let style = |look: u64| format!("#70=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#{look}),#30,#40,(#11,#21));\n");
+    let hidden = |record: &str| vec![(PlacementVisibility, 1, vec![record.to_string()])];
+    // The hidden placement repeats the part's own style, as the practice has it, or has none.
+    for look in [51, 55] {
+        assert_eq!(placed(&(style(look) + "#80=INVISIBILITY((#70));\n")), hidden("INVISIBILITY"));
+        assert_eq!(placed(&(style(look) + "#80=CONTEXT_DEPENDENT_INVISIBILITY((#70),#60);\n")), hidden("CONTEXT_DEPENDENT_INVISIBILITY"));
+        let both = "#80=INVISIBILITY((#70));\n#81=CONTEXT_DEPENDENT_INVISIBILITY((#70),#60);\n";
+        assert_eq!(placed(&(style(look) + both)), hidden("INVISIBILITY"));
+    }
+    let own = "CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM";
+    let coloured = (PlacementColor, 1, vec![own.to_string()]);
+    assert_eq!(placed(&(style(52) + "#80=INVISIBILITY((#70));\n")), [vec![coloured.clone()], hidden("INVISIBILITY")].concat());
+    // The part is hidden: shown there alone, or hidden there too.
+    assert_eq!(placed(&(style(55) + "#80=INVISIBILITY((#40));\n")), hidden(own));
+    assert_eq!(placed(&(style(55) + "#80=INVISIBILITY((#40,#70));\n")), []);
+    // The part is hidden in a view, which says nothing of the placement.
+    assert_eq!(placed(&(style(52) + "#80=CONTEXT_DEPENDENT_INVISIBILITY((#40),#60);\n")), [coloured]);
+    assert_eq!(placed("#80=INVISIBILITY((#40));\n"), []);
+}
+
+/// A style for a placement the file does not have is left out, and records that name nothing,
+/// themselves or each other do no harm.
+#[test]
+fn a_look_of_no_placement_is_left_out() {
+    for context in ["(#9999)", "(#11,#9999)", "()", "$", "*", "#21", "(#30)", "('')", "((#21))"] {
+        let style = format!("#70=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#52),#30,#40,{context});\n#80=INVISIBILITY((#70));\n");
+        assert_eq!(placed(&style), [], "{context}");
+    }
+    let one = |values: &str| placed(&format!("#70=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM({values});\n")).len();
+    assert_eq!(["", "$", "'',$,$,$,(#21)", "'',(#9999),#30,#40,(#21)"].map(one), [0; 4]);
+    assert_eq!(["'',(#52),#9999,#9998,(#21)", "'',(#52),$,$,(#21)", "'',(#52),#30,#70,(#21)"].map(one), [1; 3]);
+    let ring = "#70=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#52),#30,#71,(#21));\n#71=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#53),#30,#70,(#21));\n\
+                #80=INVISIBILITY((#80,#70,#9999));\n#81=INVISIBILITY($);\n#82=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION();\n";
+    let counts: Vec<_> = placed(ring).into_iter().map(|(kind, count, _)| (kind, count)).collect();
+    assert_eq!(counts, [(NotUsedKind::PlacementColor, 1), (NotUsedKind::PlacementVisibility, 1)]);
+}
+
 /// The PMI is counted as its reader takes it: every item that reader brings or lists is one.
 #[test]
 fn the_pmi_count_is_what_the_pmi_reader_reads_or_lists() {

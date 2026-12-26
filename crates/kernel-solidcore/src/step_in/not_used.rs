@@ -10,13 +10,14 @@
 //!
 //! When the import learns to read a kind, that kind leaves [`KINDS`]. The PMI is counted by its
 //! own reader ([`pmi::is_item`], [`pmi::notes_and_drawn`]), so what that one learns is counted
-//! the same here.
+//! the same here. A style of a single placement says something only beside the one it over-rides
+//! ([`placement_looks`]).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::p21::{Entity, Exchange, Param, listed_names};
-use super::{NotUsed, NotUsedKind, pmi};
+use super::{NotUsed, NotUsedKind, placement_looks, pmi};
 
 /// How many record names an entry gives, and how many characters of each: ISO's longest has 85.
 const NAMES: usize = 3;
@@ -638,6 +639,7 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
         }
     }
     found.extend(requirements.into_iter().map(|id| (Class::Main(NotUsedKind::Requirement, 0), CATEGORY, id)));
+    found.extend(placement_looks::find(ex).into_iter().map(|(kind, name, id)| (Class::Main(kind, 0), name, id)));
     let same = Same::new(ex, &found);
     let kinds: BTreeSet<NotUsedKind> = found.iter().filter_map(|(class, ..)| class.main_kind()).collect();
     let kind_of = |class: Class, id: u64| match class {

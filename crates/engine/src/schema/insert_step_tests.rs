@@ -596,6 +596,54 @@ fn not_used_names_the_kinds_the_import_left_and_is_absent_for_a_plain_part() {
     }
 }
 
+/// #40822: two equal plates of which the file colours one red and hides the other come in alike,
+/// and the reply says that a colour and a visibility of single placements were not used.
+#[test]
+fn not_used_names_the_colour_and_visibility_of_single_placements() {
+    let dir = folder("placement-looks");
+    let mut s = Session::default();
+    let mut run = |command: &str, p: Value| s.execute(command, &p).unwrap_or_else(|e| panic!("{command}: {e}"));
+    run("component.create", json!({"name": "Plate"}));
+    run("solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate body"}));
+    run("occurrence.copy", json!({"component": "Plate", "translate": [50, 0, 0]}));
+    let path = dir.join("plates.step").to_string_lossy().to_string();
+    run("file.export_step", json!({"path": path}));
+    let plain = std::fs::read_to_string(&path).unwrap();
+    let ids = |record: &str| -> Vec<&str> { plain.lines().filter(|line| line.contains(record)).filter_map(|line| line.split('=').next()).collect() };
+    let ([body], [first, second]) = (&ids("=MANIFOLD_SOLID_BREP(")[..], &ids("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(")[..]) else {
+        panic!("one body, placed twice: {plain}")
+    };
+    let looks = format!(
+        "#900001=COLOUR_RGB('',1.,0.,0.);\n#900002=FILL_AREA_STYLE_COLOUR('',#900001);\n#900003=FILL_AREA_STYLE('',(#900002));\n\
+         #900004=SURFACE_STYLE_FILL_AREA(#900003);\n#900005=SURFACE_SIDE_STYLE('',(#900004));\n#900006=SURFACE_STYLE_USAGE(.BOTH.,#900005);\n\
+         #900007=PRESENTATION_STYLE_ASSIGNMENT((#900006));\n#900008=PRESENTATION_STYLE_ASSIGNMENT((NULL_STYLE(.NULL.)));\n\
+         #900010=STYLED_ITEM('',(#900008),{body});\n\
+         #900011=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#900007),{body},#900010,({first}));\n\
+         #900012=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#900008),{body},#900010,({second}));\n#900013=INVISIBILITY((#900012));\n"
+    );
+    let (head, tail) = plain.rsplit_once("ENDSEC;").unwrap();
+    let styled = dir.join("styled.step").to_string_lossy().to_string();
+    std::fs::write(&styled, format!("{head}{looks}ENDSEC;{tail}")).unwrap();
+    let expected = json!([
+        {"kind": "placement_color", "name": "colours of single placements", "count": 1, "records": ["CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM"]},
+        {"kind": "placement_visibility", "name": "visibility of single placements", "count": 1, "records": ["INVISIBILITY"]},
+    ]);
+    for command in ["file.insert_step", "doc.open"] {
+        // The bodies come in as from the file without the looks: both shown, neither coloured.
+        let read = |path: &str| {
+            let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+            let reply = s.execute(command, &json!({"path": path})).unwrap_or_else(|e| panic!("{command}: {e}"));
+            let world = s.world_state().unwrap();
+            let bodies: Vec<_> = world.bodies.iter().map(|b| (b.body.color(), s.body_visible(&b.name))).collect();
+            (reply, bodies)
+        };
+        let ((plain, before), (reply, after)) = (read(&path), read(&styled));
+        assert!(plain.get("not_used").is_none(), "{command}: {plain}");
+        assert_eq!((&reply["not_used"], &reply["warnings"]), (&expected, &plain["warnings"]), "{command}: {reply}");
+        assert_eq!((after.len(), after), (2, before), "{command}");
+    }
+}
+
 /// The files a split writes hold no PMI, so `split_to_files` lists it as not used also when
 /// `pmi: true` asked for it: it isn't lost without a word (#40678).
 #[test]

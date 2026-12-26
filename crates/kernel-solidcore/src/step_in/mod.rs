@@ -12,6 +12,7 @@ mod free_curves;
 mod not_used;
 pub mod p21;
 mod parallel;
+mod placement_looks;
 mod pmi;
 pub mod records;
 mod store;
@@ -363,6 +364,17 @@ struct SurfaceLook {
     opacity: Option<f32>,
 }
 
+impl SurfaceLook {
+    /// What the style list `styles` of the styled item `id` says of the surface of `item`; none
+    /// without a surface colour.
+    fn read(ex: &Exchange, id: u64, item: u64, styles: Option<&Param>) -> Option<Self> {
+        let (color, name, side) =
+            [Side::Outside, Side::Any].into_iter().find_map(|side| Reader::find_colour(ex, styles, side).map(|(c, name)| (c, name, side)))?;
+        let opacity = Reader::find_transparency(ex, styles, side).map(|t| (1.0 - t).clamp(0.0, 1.0));
+        Some(SurfaceLook { id, item, color, name, side, opacity })
+    }
+}
+
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
@@ -694,12 +706,7 @@ impl Reader {
                         {
                             over_riding.insert(id, named);
                         }
-                        if let Some((color, name, side)) =
-                            [Side::Outside, Side::Any].into_iter().find_map(|side| self.find_colour(p.get(1), side).map(|(c, name)| (c, name, side)))
-                        {
-                            let opacity = self.find_transparency(p.get(1), side).map(|t| (1.0 - t).clamp(0.0, 1.0));
-                            styles.push(SurfaceLook { id, item, color, name, side, opacity });
-                        }
+                        styles.extend(SurfaceLook::read(ex, id, item, p.get(1)));
                     }
                 }
                 "INVISIBILITY" => {
@@ -914,14 +921,14 @@ impl Reader {
     }
 
     /// SURFACE_STYLE_TRANSPARENT under a style list, on `side` (0 = opaque, 1 = invisible).
-    fn find_transparency(&self, styles: Option<&Param>, side: Side) -> Option<f32> {
+    fn find_transparency(ex: &Exchange, styles: Option<&Param>, side: Side) -> Option<f32> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
             if seen.len() > 64 || !seen.insert(id) {
                 continue;
             }
-            let e = self.ex.get(id)?;
+            let e = ex.get(id)?;
             if e.name() == "SURFACE_STYLE_TRANSPARENT" {
                 return e.params().first().and_then(Param::as_f64).filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0) as f32);
             }
@@ -943,14 +950,14 @@ impl Reader {
 
     /// The surface colour a style list gives on `side`, with its name in the file when it has one:
     /// the first one reached (bounded search).
-    fn find_colour(&self, styles: Option<&Param>, side: Side) -> Option<([f32; 3], Option<String>)> {
+    fn find_colour(ex: &Exchange, styles: Option<&Param>, side: Side) -> Option<([f32; 3], Option<String>)> {
         let mut queue: Vec<u64> = styles?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
         let mut seen = HashSet::new();
         while let Some(id) = queue.pop() {
             if seen.len() > 64 || !seen.insert(id) {
                 continue;
             }
-            let e = self.ex.get(id)?;
+            let e = ex.get(id)?;
             // A curve or point style colours the edges or points of the item, not its surface, and
             // a surface style's boundary, silhouette or grid lines are curves drawn on it: their
             // colour must not become the solid's (#12291).

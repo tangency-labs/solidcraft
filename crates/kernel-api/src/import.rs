@@ -264,6 +264,10 @@ pub enum NotUsedKind {
     PointCloud,
     /// A model for a finite element analysis.
     AnalysisModel,
+    /// A placement of a part with a colour or transparency of its own.
+    PlacementColor,
+    /// A placement that is hidden while its part is not, or shown while its part is hidden.
+    PlacementVisibility,
     SavedView,
     /// A document the file refers to.
     Document,
@@ -287,6 +291,8 @@ impl NotUsedKind {
             NotUsedKind::Requirement => "requirement",
             NotUsedKind::PointCloud => "point_cloud",
             NotUsedKind::AnalysisModel => "analysis_model",
+            NotUsedKind::PlacementColor => "placement_color",
+            NotUsedKind::PlacementVisibility => "placement_visibility",
             NotUsedKind::SavedView => "saved_view",
             NotUsedKind::Document => "document",
             NotUsedKind::Pmi => "pmi",

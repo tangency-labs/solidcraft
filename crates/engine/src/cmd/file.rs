@@ -1043,6 +1043,8 @@ fn not_used(import: &solidcraft_kernel::StepImport, pmi: bool) -> Vec<NotUsed> {
         NotUsedKind::Requirement => "requirements",
         NotUsedKind::PointCloud => "point clouds",
         NotUsedKind::AnalysisModel => "analysis models",
+        NotUsedKind::PlacementColor => "colours of single placements",
+        NotUsedKind::PlacementVisibility => "visibility of single placements",
         NotUsedKind::SavedView => "saved views",
         NotUsedKind::Document => "documents",
         NotUsedKind::Pmi => "PMI items",

@@ -1515,6 +1515,8 @@ const NOT_USED_KINDS: &[(&str, &str)] = &[
     ("requirement", "import_not_used.requirement"),
     ("point_cloud", "import_not_used.point_cloud"),
     ("analysis_model", "import_not_used.analysis_model"),
+    ("placement_color", "import_not_used.placement_color"),
+    ("placement_visibility", "import_not_used.placement_visibility"),
     ("saved_view", "import_not_used.saved_view"),
     ("document", "import_not_used.document"),
     ("pmi", "import_not_used.pmi"),
@@ -4850,10 +4852,10 @@ mod header_report_tests {
         say_step_read(&mut app, &json!({"not_used": every}), false);
         assert_eq!(
             said(&app).unwrap().0,
-            "Not used from the file: joints (7), hole features (7), form features (7), wire harness segments (7), further kinds: 10."
+            "Not used from the file: joints (7), hole features (7), form features (7), wire harness segments (7), further kinds: 12."
         );
         let details = app.messages.iter().map(|m| m.text.clone()).rfind(|text| text.starts_with("STEP records")).unwrap();
-        assert_eq!(details.matches("(7): A_RECORD").count(), 14, "{details}");
+        assert_eq!(details.matches("(7): A_RECORD").count(), 16, "{details}");
         let mut other = entry("other", 9, &["A", "B", "C"]);
         other["more_records"] = json!(4);
         say_step_read(&mut app, &json!({"not_used": [other]}), false);

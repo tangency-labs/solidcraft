@@ -501,8 +501,9 @@ pub struct PmiRead {
 pub struct NotUsed {
     /// Its id: `joint`, `hole_feature`, `form_feature`, `wire_harness`, `ply_table`,
     /// `additive_setup`, `process_plan`, `requirement`, `point_cloud`, `analysis_model`,
-    /// `saved_view`, `document`, `pmi` (not with `pmi: true`, which says itself what it did not
-    /// read, unless the parts were split to files) or `other`.
+    /// `placement_color`, `placement_visibility`, `saved_view`, `document`, `pmi` (not with
+    /// `pmi: true`, which says itself what it did not read, unless the parts were split to files)
+    /// or `other`.
     pub kind: String,
     /// The same in plain words, as `hole features`.
     pub name: String,

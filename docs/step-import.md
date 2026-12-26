@@ -79,6 +79,8 @@ A STEP file can hold more than shapes, names, colours, layers and materials. Aft
 | form features | slots, pockets, bosses, threads and other features |
 | wire harness segments, ply tables, additive manufacturing setups, process plans, point clouds, analysis models | one for each |
 | requirements | products of the category `requirement`, and assignments of a requirement the file does not have as such a product |
+| colours of single placements | placements of a part that have a colour or transparency of their own, each once, also when several faces have one |
+| visibility of single placements | placements that are hidden while the part is shown, or shown while it is hidden, each once |
 | saved views | cameras with a name |
 | documents | files the STEP file refers to, and documents without such a file |
 | PMI items | datums, dimensions, tolerances and notes, when the file is read without its PMI ([formats/step-pmi.md](formats/step-pmi.md)) |
@@ -95,7 +97,9 @@ The status line names the first four kinds. Messages lists all of them with the 
 
 `records` has at most three names, the most frequent first, and `more_records` says how many more there are. The command line prints the kinds as a note on stderr. The list is no warning: `--fail-on-import-warnings` goes on, and what came in is as the file has it. With `pmi: true` the PMI is not in it, as the reply's `pmi` lists each item that did not come in; `split_to_files` reads no PMI, so there it stays in the list.
 
-The key is absent when there is nothing to say. A thing written as several records counts once when they refer to each other, such as a pair and its joint. Geometry, units, contexts, styles and the file's papers (approvals, people, dates) are never listed, nor is what already has a warning of its own, such as free curves. A read with `body_index` lists nothing, as the rest was left out on purpose.
+The key is absent when there is nothing to say. A thing written as several records counts once when they refer to each other, such as a pair and its joint. Geometry, units, contexts, the styles of bodies and faces and the file's papers (approvals, people, dates) are never listed, nor is what already has a warning of its own, such as free curves. A read with `body_index` lists nothing, as the rest was left out on purpose.
+
+A file can give one of several equal parts a colour of its own, or hide it (`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`, `INVISIBILITY` and `CONTEXT_DEPENDENT_INVISIBILITY`). SolidCraft does not take these over yet: every placement comes in with the colour of the part, and shown or hidden as the part is. In a nested assembly a placement is told apart by the whole way to it, as the file writes it. A style that only repeats what it replaces, or that names a placement the file does not have, is not counted. A style for a saved view belongs to that view.
 
 ## Files from other CAD systems
 

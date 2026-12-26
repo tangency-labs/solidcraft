@@ -1,0 +1,37 @@
+{
+  "en": {
+    "import_not_used.placement_color": "colors of single placements ({count})",
+    "import_not_used.placement_visibility": "visibility of single placements ({count})"
+  },
+  "en-GB": {
+    "import_not_used.placement_color": "colours of single placements ({count})"
+  },
+  "ar": {
+    "import_not_used.placement_color": "ألوان مواضع مفردة ({count})",
+    "import_not_used.placement_visibility": "رؤية مواضع مفردة ({count})"
+  },
+  "de": {
+    "import_not_used.placement_color": "Farben einzelner Platzierungen ({count})",
+    "import_not_used.placement_visibility": "Sichtbarkeit einzelner Platzierungen ({count})"
+  },
+  "he": {
+    "import_not_used.placement_color": "צבעים של מופעים בודדים ({count})",
+    "import_not_used.placement_visibility": "נראות של מופעים בודדים ({count})"
+  },
+  "ja": {
+    "import_not_used.placement_color": "個別の配置の色 ({count})",
+    "import_not_used.placement_visibility": "個別の配置の表示状態 ({count})"
+  },
+  "ko": {
+    "import_not_used.placement_color": "개별 배치의 색상({count})",
+    "import_not_used.placement_visibility": "개별 배치의 표시 여부({count})"
+  },
+  "vi": {
+    "import_not_used.placement_color": "màu của từng vị trí lắp ({count})",
+    "import_not_used.placement_visibility": "trạng thái hiển thị của từng vị trí lắp ({count})"
+  },
+  "zh": {
+    "import_not_used.placement_color": "单个零件实例的颜色（{count}）",
+    "import_not_used.placement_visibility": "单个零件实例的可见性（{count}）"
+  }
+}
