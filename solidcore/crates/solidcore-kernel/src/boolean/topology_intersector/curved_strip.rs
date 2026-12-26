@@ -2714,13 +2714,12 @@ mod tests {
     ///
     /// The union itself goes on with the real drop at the real tolerance.
     ///
-    /// Since `det` calls the libm crate (#13866) the join's surface/surface intersection no
-    /// longer makes C: the face pairs that are not coincident hold 31 curve intervals where
-    /// they held 32 (MEASURED; `det::sin` and `det::cos` alone account for it), so no run
-    /// finds a curve to drop and every run drops none. The union is the same body either way
-    /// (MEASURED 14 faces, 36 edges and 24 vertices with C dropped and without C), which is
-    /// what the drop is for: C is no event (module docs). The refusals each run checked are
-    /// held by the unit tests above on their own fixtures.
+    /// The join's surface/surface intersection makes C (32 curve intervals on the face pairs
+    /// that are not coincident) since its face/face minimum solve has the derivative of its
+    /// equations as its Jacobian (#23814). With the earlier Jacobian and `det` on the libm
+    /// crate (#13866), the intersection left C out (31 intervals) and every run dropped none. The
+    /// union is the same body either way (MEASURED 14 faces, 36 edges and 24 vertices with C
+    /// dropped and without C), which is what the drop is for: C is no event (module docs).
     #[test]
     fn the_strip_drop_keeps_the_curve_when_a_check_refuses() {
         use crate::boolean::api_brep::boolean_union;
@@ -2747,7 +2746,7 @@ mod tests {
         k.strip_probe.lock().unwrap().runs = runs;
         let joined = boolean_union(&mut k, body, kept).unwrap();
         let dropped = core::mem::take(&mut k.strip_probe.lock().unwrap().dropped);
-        assert_eq!(dropped, [0; 7]);
+        assert_eq!(dropped, [1, 1, 0, 0, 0, 0, 0]);
         assert_eq!(
             (
                 joined.face_list().len(),
