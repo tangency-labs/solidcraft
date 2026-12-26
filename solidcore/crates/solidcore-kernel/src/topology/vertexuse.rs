@@ -2351,11 +2351,6 @@ mod tests {
     use super::*;
     use crate::error::SM_ERR_NULL_POINTER;
 
-    /// [`uv_on_singular_side`] at a sphere's pole, where the seam's two uses meet on the pole
-    /// side a period apart: the edge use's trim start while the vertex lies within the vertex's
-    /// and the face's tolerances of the surface's point there (on the pole, a hair off it, just
-    /// inside that reach), `None` beyond it (just outside, far outside), where the vertex's foot
-    /// decides. The vertex is moved on the B-rep itself, along the sphere at the pole.
     /// #34987: 2e-5 below the apex of a cone with a slant of 25 `IsSingularity` says pole, and
     /// a vertex of tolerance 1e-5 there is clear of it; one of 3e-5 holds it, and so does one
     /// on it. A direction the cone has no pole in is never clear of one.
@@ -2393,6 +2388,11 @@ mod tests {
         assert!(!clear(SurfParamType::V, uv, 1e-5));
     }
 
+    /// [`uv_on_singular_side`] at a sphere's pole, where the seam's two uses meet on the pole
+    /// side a period apart: the edge use's trim start while the vertex lies within the vertex's
+    /// and the face's tolerances of the surface's point there (on the pole, a hair off it, just
+    /// inside that reach), `None` beyond it (just outside, far outside), where the vertex's foot
+    /// decides. The vertex is moved on the B-rep itself, along the sphere at the pole.
     #[test]
     fn a_pole_vertex_takes_its_trim_end_only_within_its_reach() {
         let mut k = Kernel::default();
