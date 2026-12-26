@@ -2981,6 +2981,152 @@ fn lines_leave_the_arc(sk: &Sketch, arc: usize, lines: [usize; 2]) -> bool {
     })
 }
 
+/// A 100 x 60 rectangle of free lines, drawn from (0, 0) counter-clockwise, each corner rounded
+/// with its radius (0: left sharp) by an arc tangent to both sides. Returns the arcs.
+fn rounded_rectangle(radii: [f64; 4]) -> (Sketch, Vec<usize>) {
+    let corners = [v(0.0, 0.0), v(100.0, 0.0), v(100.0, 60.0), v(0.0, 60.0)];
+    let along = [v(1.0, 0.0), v(0.0, 1.0), v(-1.0, 0.0), v(0.0, -1.0)];
+    let mut sk = Sketch::new();
+    // Where the side into each corner ends, and where the side out of it starts.
+    let ends: Vec<(usize, usize)> = (0..4)
+        .map(|i| {
+            let r = radii[i];
+            let into = sk.add_point(corners[i] - along[(i + 3) % 4] * r, None).unwrap();
+            let out = if r > 0.0 { sk.add_point(corners[i] + along[i] * r, None).unwrap() } else { into };
+            (into, out)
+        })
+        .collect();
+    let sides: Vec<usize> = (0..4)
+        .map(|i| {
+            let (a, b) = (ends[i].1, ends[(i + 1) % 4].0);
+            sk.add_line(sk.points[a].pos, sk.points[b].pos, Some(a), Some(b), None).unwrap()
+        })
+        .collect();
+    let mut arcs = Vec::new();
+    for i in (0..4).filter(|i| radii[*i] > 0.0) {
+        let (a, b) = ends[i];
+        let centre = corners[i] + (along[i] - along[(i + 3) % 4]) * radii[i];
+        let arc = sk.add_arc(centre, sk.points[a].pos, sk.points[b].pos, [None, Some(a), Some(b)], None).unwrap();
+        for side in [sides[(i + 3) % 4], sides[i]] {
+            sk.add_constraint(ConstraintKind::Tangent { a: side, b: arc }, None).unwrap();
+        }
+        arcs.push(arc);
+    }
+    (sk, arcs)
+}
+
+/// Edits the first constraint that has a value to `value` and solves from the old one.
+fn edit_first_value(sk: &mut Sketch, value: f64) -> SolveReport {
+    let old = sk.driving_values();
+    sk.constraints.iter_mut().find(|c| c.kind.value().is_some()).unwrap().kind.set_value(value);
+    solve_after_value_edit(sk, &old)
+}
+
+fn assert_same_points(sk: &Sketch, want: &Sketch, what: &str) {
+    for (p, q) in sk.points.iter().zip(&want.points) {
+        assert!(p.pos.dist(q.pos) < 1e-9, "{what}, {}: {:?}, drawn at that radius {:?}", p.id, p.pos, q.pos);
+    }
+}
+
+/// A fillet's radius edit moves the arc and its two ends; the undimensioned lines stay where they
+/// are, as if the corner had been drawn at the new radius (#33363).
+#[test]
+fn a_fillet_radius_edit_leaves_its_free_lines_where_they_are() {
+    for (from, to) in [(10.0, 6.0), (6.0, 10.0), (4.9, 3.0)] {
+        for diameter in [false, true] {
+            let (mut sk, arcs) = rounded_rectangle([0.0, 0.0, from, 0.0]);
+            let (kind, value) = if diameter {
+                (ConstraintKind::Diameter { c: arcs[0], value: 2.0 * from }, 2.0 * to)
+            } else {
+                (ConstraintKind::Radius { c: arcs[0], value: from }, to)
+            };
+            sk.add_constraint(kind, None).unwrap();
+            let dof = solve(&mut sk).dof;
+            let report = edit_first_value(&mut sk, value);
+            assert!(report.ok(), "{report:?}");
+            assert_eq!(report.dof, dof);
+            assert_same_points(&sk, &rounded_rectangle([0.0, 0.0, to, 0.0]).0, &format!("{from} to {to}"));
+        }
+    }
+}
+
+/// Every corner rounded with one radius (Equal): each line is rounded at both ends, and none moves.
+#[test]
+fn an_equal_fillet_radius_edit_leaves_every_free_line_where_it_is() {
+    for (from, to) in [(10.0, 6.0), (6.0, 25.0)] {
+        let (mut sk, arcs) = rounded_rectangle([from; 4]);
+        sk.add_constraint(ConstraintKind::Radius { c: arcs[0], value: from }, None).unwrap();
+        for pair in arcs.windows(2) {
+            sk.add_constraint(ConstraintKind::Equal { a: pair[0], b: pair[1] }, None).unwrap();
+        }
+        assert!(solve(&mut sk).ok());
+        let report = edit_first_value(&mut sk, to);
+        assert!(report.ok(), "{report:?}");
+        assert_same_points(&sk, &rounded_rectangle([to; 4]).0, &format!("{from} to {to}"));
+    }
+}
+
+/// The round end of a tab whose sides are nearly parallel stays where it is when its radius
+/// changes: the lines meet far away, and no point goes toward that place (#33363).
+#[test]
+fn a_radius_edit_leaves_the_round_end_of_a_tapered_tab_in_its_place() {
+    for lean in [2.0_f64, 0.001] {
+        for to in [8.0, 12.0] {
+            let (sin, cos) = (lean.to_radians().det_sin(), lean.to_radians().det_cos());
+            let mut sk = Sketch::new();
+            // The sides run from x = 0 to a round end of radius 10 about (50, 0), leaning in.
+            let [lower, upper] = [-1.0, 1.0].map(|s| {
+                let end = v(50.0 + 10.0 * sin, s * 10.0 * cos);
+                let base = v(0.0, end.y + s * end.x * sin / cos);
+                sk.add_line(base, end, None, None, None).unwrap()
+            });
+            let end_of = |sk: &Sketch, line: usize| match sk.curves[line].kind {
+                CurveKind::Line { b, .. } => b,
+                _ => panic!(),
+            };
+            let (a, b) = (end_of(&sk, lower), end_of(&sk, upper));
+            let arc = sk.add_arc(v(50.0, 0.0), sk.points[a].pos, sk.points[b].pos, [None, Some(a), Some(b)], None).unwrap();
+            for side in [lower, upper] {
+                sk.add_constraint(ConstraintKind::Tangent { a: side, b: arc }, None).unwrap();
+            }
+            sk.add_constraint(ConstraintKind::Radius { c: arc, value: 10.0 }, None).unwrap();
+            assert!(solve(&mut sk).ok());
+            let before = sk.clone();
+            let report = edit_first_value(&mut sk, to);
+            assert!(report.ok(), "{lean} degrees to {to}: {report:?}");
+            assert!((sk.radius(arc).unwrap() - to).abs() < 1e-6);
+            for (p, was) in sk.points.iter().zip(&before.points) {
+                let moved = p.pos.dist(was.pos);
+                assert!(moved < 3.0, "{lean} degrees to {to}: {} moved {moved} mm", p.id);
+            }
+        }
+    }
+}
+
+/// A dimension that holds the fillet's line, or an end that is fixed, still decides where things
+/// go: the edit solves and keeps them.
+#[test]
+fn a_fillet_radius_edit_keeps_what_holds_its_corner() {
+    let (mut sk, arcs) = rounded_rectangle([0.0, 0.0, 10.0, 0.0]);
+    let CurveKind::Arc { a, .. } = sk.curves[arcs[0]].kind else { panic!() };
+    let side = sk.curves.iter().position(|c| matches!(c.kind, CurveKind::Line { b, .. } if b == a)).unwrap();
+    sk.add_constraint(ConstraintKind::Radius { c: arcs[0], value: 10.0 }, None).unwrap();
+    let length = sk.add_constraint(ConstraintKind::Length { l: side, value: 50.0 }, None).unwrap();
+    let report = edit_first_value(&mut sk, 6.0);
+    assert!(report.ok(), "{report:?}");
+    let ci = sk.constraints.iter().position(|c| c.id == length).unwrap();
+    assert!(constraint_residual(&sk, ci).unwrap() < 1e-6);
+    assert!((sk.radius(arcs[0]).unwrap() - 6.0).abs() < 1e-6);
+
+    let (mut sk, arcs) = rounded_rectangle([0.0, 0.0, 10.0, 0.0]);
+    sk.add_constraint(ConstraintKind::Radius { c: arcs[0], value: 10.0 }, None).unwrap();
+    sk.points[a].fixed = true;
+    let report = edit_first_value(&mut sk, 6.0);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(sk.points[a].pos, v(100.0, 50.0));
+    assert!((sk.radius(arcs[0]).unwrap() - 6.0).abs() < 1e-6);
+}
+
 #[test]
 fn a_fillet_follows_its_corner_when_the_corner_mirrors() {
     // Pin the vertical line's far end to a point below the horizontal line: the corner mirrors.

@@ -3182,6 +3182,17 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
         }
     }
     let old_values: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
+    // A fillet's new radius starts between the same lines, so they stay where they are (#33363).
+    // Only a solution that keeps every side and turn is taken from there.
+    if let Some(mut seeded) = crate::fillet_seed::at_new_radii(sk, &old_values) {
+        let mut budget = Budget::full().for_edit(edit_work());
+        let report = solve_from(&mut seeded, &Hold::default(), Some(&drawn), analysis, Some(&old_values), &mut budget);
+        if report.keeps_orientation() {
+            *sk = seeded;
+            keep_sides_at_zero(sk, &drawn);
+            return report;
+        }
+    }
     let before = stored.is_none().then(|| sk.clone());
     let mut budget = Budget::full().for_edit(edit_work());
     let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);

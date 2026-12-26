@@ -23,6 +23,7 @@ mod decompose;
 mod dims;
 mod ends;
 mod equation;
+mod fillet_seed;
 mod fonts;
 mod freeform_offset;
 mod group;

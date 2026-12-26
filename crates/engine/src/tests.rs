@@ -2705,6 +2705,7 @@ fn join_of_two_overlapping_rings_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod fillet_row_saved;
 mod leaning_walls_joined_saved;
 
 /// A disc with a lobe on its rim, patterned six times about its centre: every copy shares the
