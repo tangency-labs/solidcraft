@@ -22,6 +22,8 @@ pub enum Fit {
     Collapsed,
     /// In the » menu at the end of the toolbar.
     More,
+    /// Not drawn: a spare panel ([`fit_with_spare`]) the other panels leave no room for.
+    Hidden,
 }
 
 /// A ribbon button's preferred and minimum widths. The constraint gallery is a fixed-width
@@ -62,6 +64,10 @@ impl Plan {
         Self { fit: Fit::More, shown: 0, widths: Vec::new(), gallery: false }
     }
 
+    fn hidden() -> Self {
+        Self { fit: Fit::Hidden, ..Self::more() }
+    }
+
     /// The gallery is on the toolbar: with at least one large button, or on its own (`shown` 1).
     pub fn gallery_shown(&self) -> bool {
         self.gallery && self.fit == Fit::Buttons && self.shown >= 1
@@ -82,10 +88,10 @@ impl Plan {
         out
     }
 
-    /// The panel's width on the toolbar (0 in the » menu).
+    /// The panel's width on the toolbar (0 in the » menu or hidden).
     pub fn width(&self) -> f32 {
         match self.fit {
-            Fit::More => 0.0,
+            Fit::More | Fit::Hidden => 0.0,
             Fit::Collapsed => COLLAPSED_WIDTH,
             Fit::Buttons => panel_width(&self.visible()),
         }
@@ -150,9 +156,52 @@ pub fn fit(panels: &[PanelSize], room: f32) -> Vec<Plan> {
     panels.iter().map(|_| Plan::more()).collect()
 }
 
+/// [`fit`], except that the panels marked in `spare` only take room the others leave. The others
+/// are fitted exactly as if the spare ones weren't there. A spare panel then shows all its
+/// buttons, narrowed as far as it must, or is [`Fit::Hidden`]: it never trims another panel and
+/// is never in the » menu, so it is only for shortcuts to commands found elsewhere.
+pub fn fit_with_spare(panels: &[PanelSize], spare: &[bool], room: f32) -> Vec<Plan> {
+    let is_spare = |i: usize| spare.get(i).copied().unwrap_or(false);
+    let others: Vec<PanelSize> = panels.iter().enumerate().filter(|(i, _)| !is_spare(*i)).map(|(_, p)| p.clone()).collect();
+    let fitted = fit(&others, room);
+    let mut left = if fitted.iter().any(|p| p.fit == Fit::More) { 0.0 } else { room - used(&fitted) };
+    let mut fitted = fitted.into_iter();
+    panels
+        .iter()
+        .enumerate()
+        .map(|(i, panel)| {
+            if !is_spare(i) {
+                return fitted.next().unwrap_or_else(Plan::more);
+            }
+            let plan = spare_plan(panel, left);
+            if plan.fit != Fit::Hidden {
+                left -= plan.width() + PANEL_GAP;
+            }
+            plan
+        })
+        .collect()
+}
+
+/// A spare panel in `room`: whole, narrowed one pixel at a time, or hidden (as an empty one is).
+fn spare_plan(panel: &PanelSize, room: f32) -> Plan {
+    if panel.buttons.is_empty() {
+        return Plan::hidden();
+    }
+    let mut plan = Plan::full(panel);
+    for reduction in 0..=((BUTTON_WORD_MAX_WIDTH - BUTTON_MIN_WIDTH) as usize) {
+        for (width, button) in plan.widths.iter_mut().zip(&panel.buttons) {
+            *width = (button.width - reduction as f32).max(button.min_width);
+        }
+        if plan.width() + PANEL_GAP <= room {
+            return plan;
+        }
+    }
+    Plan::hidden()
+}
+
 /// The room plans take on the toolbar (each panel and its separator).
 fn used(plans: &[Plan]) -> f32 {
-    plans.iter().filter(|p| p.fit != Fit::More).map(|p| p.width() + PANEL_GAP).sum()
+    plans.iter().filter(|p| !matches!(p.fit, Fit::More | Fit::Hidden)).map(|p| p.width() + PANEL_GAP).sum()
 }
 
 /// Steps 1 and 2 of [`fit`]: every panel on the toolbar, or None when even one button each
@@ -560,6 +609,9 @@ pub struct Group<'a> {
     pub running: Option<&'a str>,
     /// The rows it lists in the » menu.
     pub more: Vec<crate::Item>,
+    /// It only takes room the other groups leave, and is hidden when there is none
+    /// ([`fit_with_spare`]).
+    pub spare: bool,
 }
 
 /// A command button (or a gallery cell).
@@ -753,7 +805,8 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
     let exit_width = exit_plan.as_ref().map_or(0.0, |p| p.width().max(80.0));
     let exit_gap = if exit_plan.is_some() { 4.0 } else { 0.0 };
     let normal = sizes.len().saturating_sub(usize::from(exit_plan.is_some()));
-    let mut plans = fit(sizes.get(..normal).unwrap_or_default(), right - 4.0 - px - exit_width - exit_gap);
+    let spare: Vec<bool> = row.groups.iter().map(|g| g.spare).collect();
+    let mut plans = fit_with_spare(sizes.get(..normal).unwrap_or_default(), &spare, right - 4.0 - px - exit_width - exit_gap);
     let exit_right = plans.iter().any(|p| p.fit == Fit::More);
     plans.extend(exit_plan);
     solidcraft_ui_registry::publish_count(h.collapsed_count, plans.iter().filter(|p| p.fit == Fit::Collapsed).count() as f64);
@@ -766,6 +819,9 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
     let mut overflow = Vec::new();
     let accent = row.accent;
     for (gi, (group, plan)) in row.groups.iter().zip(plans).enumerate() {
+        if plan.fit == Fit::Hidden {
+            continue;
+        }
         if plan.fit == Fit::More {
             overflow.push(gi);
             continue;

@@ -122,6 +122,36 @@ fn variable_width_buttons_narrow_before_rightmost_equal_panels_lose_buttons() {
     assert_eq!(fit(&equal, full - 1.0).iter().map(|p| p.shown).collect::<Vec<_>>(), [3, 2]);
 }
 
+/// A spare panel only takes room the others leave: at every width they are fitted as if it
+/// weren't there, and it shows whole or not at all.
+#[test]
+fn a_spare_panel_never_trims_another_and_shows_only_when_it_fits_whole() {
+    let others = sizes(&[5, 4, 4, 4, 2]);
+    let mut panels = others.clone();
+    panels.extend(sizes(&[2]));
+    let spare = [false, false, false, false, false, true];
+    let (mut shown, mut hidden) = (0, 0);
+    for room in 0..2000 {
+        let room = room as f32;
+        let plans = fit_with_spare(&panels, &spare, room);
+        assert_eq!(plans[..5], fit(&others, room)[..], "room {room}");
+        match plans[5].fit {
+            Fit::Buttons => {
+                assert_eq!(plans[5].shown, 2, "room {room}");
+                assert!(used_with_more(&plans) <= room, "room {room}");
+                shown += 1;
+            }
+            Fit::Hidden => hidden += 1,
+            fit => panic!("room {room}: {fit:?}"),
+        }
+    }
+    assert!(shown > 0 && hidden > 0);
+    // An empty one takes no room at all.
+    assert_eq!(fit_with_spare(&sizes(&[2, 0]), &[false, true], 2000.0)[1].fit, Fit::Hidden);
+    // Without a spare mark it is an ordinary panel.
+    assert_eq!(fit_with_spare(&panels, &[], 600.0), fit(&panels, 600.0));
+}
+
 #[test]
 fn constraint_gallery_stays_fixed_and_hands_all_cells_to_the_menu_together() {
     let panels = vec![PanelSize {
@@ -248,6 +278,7 @@ fn group(key: &'static str, buttons: Vec<Button<'static>>) -> Group<'static> {
         open: false,
         running: None,
         more,
+        spare: false,
     }
 }
 

@@ -387,6 +387,11 @@ pub fn buttons(app: &SolveApp, tab: &str, panel: &str, cmds: &[&'static CommandS
                     }
                 }
             }
+            // These are shortcuts: one the person pinned elsewhere on the tab isn't repeated.
+            if panel == "POWER TRANSMISSION" {
+                let on_tab = key(tab, "");
+                out.retain(|c| !app.toolbar_custom.panels.iter().any(|(k, ids)| k.starts_with(&on_tab) && ids.iter().any(|id| id == c.id)));
+            }
             out
         }
     }
@@ -517,10 +522,12 @@ pub fn pin(app: &mut SolveApp, tab: &str, id: &str) -> Result<(), String> {
 
 /// Remove a command's button from a tab (it stays in its panel's drop-down).
 pub fn remove(app: &mut SolveApp, tab: &str, id: &str) {
-    let Some(panel) = pinned_on(app, tab, id).filter(|panel| !fixed(tab, panel, id)) else { return };
-    let mut ids = own(app, tab, panel);
-    ids.retain(|x| x != id);
-    app.toolbar_custom.panels.insert(key(tab, panel), ids);
+    // Each panel showing it: a shortcut group can show a command again once it is unpinned.
+    while let Some(panel) = pinned_on(app, tab, id).filter(|panel| !fixed(tab, panel, id)) {
+        let mut ids = own(app, tab, panel);
+        ids.retain(|x| x != id);
+        app.toolbar_custom.panels.insert(key(tab, panel), ids);
+    }
 }
 
 /// [`ToolbarCustom::is_small`] with the user's preferences.

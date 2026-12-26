@@ -2053,6 +2053,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gear_links_have_their_own_power_transmission_section() {
+        let specs = solidcraft_engine_app::command_specs();
+        let (commands, promoted) = layout("ASSEMBLE", "POWER TRANSMISSION", &specs).unwrap();
+        assert_eq!(promoted, 2);
+        assert_eq!(panels("ASSEMBLE").last(), Some(&"POWER TRANSMISSION"), "after every other group, so none shifts");
+        assert_eq!(commands.iter().map(|command| command.id).collect::<Vec<_>>(), ["joint.gear", "joint.rack_pinion"]);
+        let joints = layout("ASSEMBLE", "JOINTS", &specs).unwrap().0;
+        for id in ["joint.gear", "joint.rack_pinion"] {
+            assert!(joints.iter().any(|command| command.id == id), "{id} stays in the Joints menu");
+            // Saved toolbars and command search keep the home they had.
+            assert_eq!(destination(solidcraft_engine::find_command(id).unwrap()), Some(("ASSEMBLE", "JOINTS")));
+            assert_eq!(legacy_destination("SOLID", "ASSEMBLE", id), Some(("ASSEMBLE", "JOINTS")));
+        }
+    }
+
     /// The ribbon redesign (#2176) removed the MESH and UTILITIES tabs. A command that still
     /// declares one is advertised at a place the ribbon cannot show, because the generated command
     /// inventory prints the placement a spec declares (#133).

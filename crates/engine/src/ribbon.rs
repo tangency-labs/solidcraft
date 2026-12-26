@@ -233,6 +233,9 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["contact.enable_sets", "contact.check", "contact.enable_all", "contact.disable_all", "contact.create", "contact.edit", "contact.list"],
     },
+    // Shortcuts to the two motion links of a drivetrain. They stay in the JOINTS menu, their home.
+    // Last and spare (`toolbar.rs`), so the group never moves or hides another button.
+    Section { tab: "ASSEMBLE", panel: "POWER TRANSMISSION", promoted: 2, ids: &["joint.gear", "joint.rack_pinion"] },
     // The tab Assemble mode opens while it runs, as SKETCH opens for a sketch: the tools that
     // put parts together, and Finish and Cancel pinned at the right as on SKETCH. After the
     // ASSEMBLE sections, so every command keeps its home there.
@@ -625,6 +628,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("inspect.socket_reach", "Socket Reach"),
     ("inspect.zebra", "Zebra"),
     ("joint.as_built", "As-Built"),
+    ("joint.rack_pinion", "Rack & Pinion"),
     ("material.assign", "Material"),
     // The drawing's Annotate tab says Note; the model's says the same.
     ("note.add", "Note"),

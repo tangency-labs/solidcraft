@@ -22,6 +22,7 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 | SURFACE | CONVERT | **`surface.thicken`**, **`mesh.convert`** |
 | ASSEMBLE | COMPONENTS | **`component.create`**, **`component.from_bodies`**, **`component.insert_design`**, **`parts.library`** |
 | ASSEMBLE | JOINTS | **`joint.create`**, **`joint.as_built`**, **`joint.origin`**, **`joint.rigid_group`**, `assembly.constraint.create`, `joint.limits`, `joint.gear`, `joint.rack_pinion`, `joint.screw`, `joint.cam`, `joint.reach` |
+| ASSEMBLE | POWER TRANSMISSION | **`joint.gear`**, **`joint.rack_pinion`** |
 | ASSEMBLE | POSITION | **`occurrence.ground`**, **`component.capture_position`**, **`component.revert_position`** |
 | ASSEMBLE | MOTION | **`joint.drive`**, **`joint.motion_link`**, **`motion.study`**, **`motion.trace`**, `explode.create` |
 | ASSEMBLE | CONTACT | **`contact.enable_sets`**, **`contact.check`**, `contact.enable_all`, `contact.disable_all`, `contact.create`, `contact.edit`, `contact.list` |
@@ -122,6 +123,10 @@ Explicit command-id lists override the default placement mapping. Shared command
 
 ## Placement decisions and missing commands
 
+- ASSEMBLE / POWER TRANSMISSION holds buttons for the Gear and Rack and Pinion motion links. Both stay
+  in the JOINTS menu, which remains their home for saved toolbars and command search. The group is
+  last on the tab and only takes room the other groups leave: in a window too narrow for it, it is
+  not shown, and no other button moves or goes into a menu for it.
 - Save As Mesh (`file.save_mesh`), previously MESH / MODIFY, is in INSERT / FILES. The existing File menu continues to offer it.
 - The selection filter, previously in SELECT on multiple tabs including UTILITIES, is in VIEW / SELECT. This is a populated control group, although it has no command ids.
 - MODEL’s Pattern button uses the existing `solid.pattern.rectangular` command; Circular and Path stay in its menu. No generic pattern command is registered.

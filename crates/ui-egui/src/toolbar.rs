@@ -1974,6 +1974,8 @@ struct Panel<'a> {
     icon: Option<&'static str>,
     enabled: bool,
     open: bool,
+    /// Shortcuts that only take room the other panels leave.
+    spare: bool,
     large: Vec<PanelButton<'a>>,
     gallery: Vec<PanelButton<'a>>,
 }
@@ -2126,6 +2128,10 @@ impl<'n> RibbonPanels<'n> {
                 enabled: !commands.is_empty() || panel == "SELECT",
                 commands,
                 open: open_menu == Some(popup_id),
+                // Its links are in the Joints menu too, so it gives up its room first, unless the
+                // person added another command to it.
+                spare: panel == "POWER TRANSMISSION"
+                    && large.iter().chain(&gallery).all(|b| matches!(b.pinned.id, "joint.gear" | "joint.rack_pinion")),
                 popup_id,
                 large,
                 gallery,
@@ -2190,6 +2196,7 @@ impl<'n> RibbonPanels<'n> {
                     open: p.open,
                     running: self.running.as_deref(),
                     more: Vec::new(),
+                    spare: p.spare,
                 })
                 .chain(self.plugins.iter().map(|g| {
                     let button = |(b, size): (&'a crate::plugin_menu::RibbonButton, &ButtonSize)| ribbon::Button {
@@ -2234,6 +2241,7 @@ impl<'n> RibbonPanels<'n> {
                                 item
                             })
                             .collect(),
+                        spare: false,
                     }
                 }))
                 .collect(),
@@ -7274,6 +7282,38 @@ mod dropdown_tests {
         h.frames(3);
         assert!(crate::toolbar_custom::pinned_on(&h.app, "MODEL", "solid.box").is_none(), "not pinned");
         assert!(h.app.dialog.is_some() || h.app.tool.is_some(), "the command starts");
+    }
+
+    /// The Power Transmission shortcuts never repeat a button or take another one's room.
+    #[test]
+    fn power_transmission_shortcuts_follow_the_persons_pins() {
+        use crate::toolbar_custom::{pinned_on, remove};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":900}));
+        h.call("ui.set", json!({"tab":"ASSEMBLE"}));
+        h.frames(4);
+        assert_eq!(pinned_on(&h.app, "ASSEMBLE", "joint.gear"), Some("POWER TRANSMISSION"));
+        // A saved layout with Gear pinned in Joints: one Gear button, and removing it removes it.
+        h.app.toolbar_custom.panels.insert("DESIGN/ASSEMBLE/JOINTS".into(), vec!["joint.gear".into()]);
+        assert_eq!(pinned_on(&h.app, "ASSEMBLE", "joint.gear"), Some("JOINTS"));
+        remove(&mut h.app, "ASSEMBLE", "joint.gear");
+        assert_eq!(pinned_on(&h.app, "ASSEMBLE", "joint.gear"), None);
+        h.frames(4);
+        assert!(crate::scenario::handle_at("button:joint.rack_pinion").is_some());
+        // With one shortcut left the group still gives up its room first: at every width the other
+        // buttons are where they are with the group empty.
+        for width in [900, 1280, 1600] {
+            h.call("ui.resize", json!({"width":width,"height":720}));
+            let mut others = |own: Vec<String>| {
+                h.app.toolbar_custom.panels.insert("DESIGN/ASSEMBLE/POWER TRANSMISSION".into(), own);
+                h.frames(8);
+                let mut shown = solidcraft_ui_registry::handles("button:");
+                shown.retain(|(name, _)| name != "button:joint.rack_pinion");
+                shown
+            };
+            assert_eq!(others(vec!["joint.rack_pinion".into()]), others(Vec::new()), "width {width}");
+        }
     }
 
     /// A command pinned from the grid becomes a ribbon button; Remove from Toolbar in the
