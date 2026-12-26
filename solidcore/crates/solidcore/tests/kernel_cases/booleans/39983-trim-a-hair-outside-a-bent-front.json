@@ -1,0 +1,530 @@
+{
+ "area": "booleans",
+ "bodies": {
+  "b11": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b7": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 45.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        12.799041278210577,
+        23.968038348871577,
+        0.0
+       ],
+       "start": [
+        50.0,
+        22.48,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        11.20031974425567,
+        -16.000000000000746,
+        0.0
+       ],
+       "end": 1.5707963267948954,
+       "radius": 40.00000000000075,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 1.5308176396716062
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -11.200319744255713,
+        24.0,
+        0.0
+       ],
+       "start": [
+        11.200319744255713,
+        24.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        -11.200319744255648,
+        -16.000000000000764,
+        0.0
+       ],
+       "end": 1.6107750139181876,
+       "radius": 40.00000000000077,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 1.5707963267948983
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -50.0,
+        22.48,
+        0.0
+       ],
+       "start": [
+        -12.799041278210577,
+        23.968038348871577,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -50.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        -50.0,
+        22.48,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        50.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        -50.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        50.0,
+        22.48,
+        0.0
+       ],
+       "start": [
+        50.0,
+        0.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "loft",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "cap": true,
+    "degree": 1,
+    "homogeneous_spacing": false,
+    "sections": [
+     [
+      {
+       "line": {
+        "end": [
+         25.0,
+         0.0,
+         44.0
+        ],
+        "start": [
+         -25.0,
+         0.0,
+         44.0
+        ]
+       }
+      },
+      {
+       "line": {
+        "end": [
+         25.0,
+         24.0,
+         44.0
+        ],
+        "start": [
+         25.0,
+         0.0,
+         44.0
+        ]
+       }
+      },
+      {
+       "line": {
+        "end": [
+         -25.0,
+         24.0,
+         44.0
+        ],
+        "start": [
+         25.0,
+         24.0,
+         44.0
+        ]
+       }
+      },
+      {
+       "line": {
+        "end": [
+         -25.0,
+         0.0,
+         44.0
+        ],
+        "start": [
+         -25.0,
+         24.0,
+         44.0
+        ]
+       }
+      }
+     ],
+     [
+      {
+       "line": {
+        "end": [
+         25.0,
+         0.0,
+         54.0
+        ],
+        "start": [
+         -25.0,
+         0.0,
+         54.0
+        ]
+       }
+      },
+      {
+       "line": {
+        "end": [
+         25.0,
+         23.0,
+         54.0
+        ],
+        "start": [
+         25.0,
+         0.0,
+         54.0
+        ]
+       }
+      },
+      {
+       "line": {
+        "end": [
+         -25.0,
+         23.0,
+         54.0
+        ],
+        "start": [
+         25.0,
+         23.0,
+         54.0
+        ]
+       }
+      },
+      {
+       "line": {
+        "end": [
+         -25.0,
+         0.0,
+         54.0
+        ],
+        "start": [
+         -25.0,
+         23.0,
+         54.0
+        ]
+       }
+      }
+     ]
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b2",
+    "b5"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "union"
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b9"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 18.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        40.0,
+        22.880000002,
+        0.0
+       ],
+       "start": [
+        12.799041278210577,
+        23.968038350871577,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        40.0,
+        35.0,
+        0.0
+       ],
+       "start": [
+        40.0,
+        22.880000002,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -40.0,
+        35.0,
+        0.0
+       ],
+       "start": [
+        40.0,
+        35.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -40.0,
+        22.880000002,
+        0.0
+       ],
+       "start": [
+        -40.0,
+        35.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -12.799041278210577,
+        23.968038350871577,
+        0.0
+       ],
+       "start": [
+        -40.0,
+        22.880000002,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        -0.0,
+        -0.0,
+        -1.0
+       ],
+       "center": [
+        -11.200319744255648,
+        -15.999999998007862,
+        0.0
+       ],
+       "end": -1.5707963267948983,
+       "radius": 40.00000000000786,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": -1.6107750139181805
+      }
+     },
+     {
+      "line": {
+       "end": [
+        11.200319744255713,
+        24.000000002,
+        0.0
+       ],
+       "start": [
+        -11.200319744255713,
+        24.000000002,
+        0.0
+       ]
+      }
+     },
+     {
+      "arc": {
+       "axis": [
+        -0.0,
+        -0.0,
+        -1.0
+       ],
+       "center": [
+        11.200319744255706,
+        -15.999999998007844,
+        0.0
+       ],
+       "end": -1.5308176396716142,
+       "radius": 40.00000000000784,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": -1.5707963267948963
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b7",
+    "b11"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b12"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  }
+ ],
+ "case": "39983-trim-a-hair-outside-a-bent-front",
+ "expected": {
+  "body_count": 1,
+  "method": "the block's outline integrated over x times its height 45, plus above it the leg, 50 wide up to z = 54, up to the nearer of its back 24 - (z - 44)/10 and the front; Simpson's rule on each smooth piece. The 2e-9 moves the volume by less than 1e-6",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#39983"
+  ],
+  "volume_mm3": 115946.74255219732,
+  "what": "a leg leaning 1 in 10 from a block's front, trimmed along that front (a flat between two bends of radius 40) by a tool 2e-9 outside it: the tool's round wall touches the leg's plane at its lower rim's end, and its section was cut at the rim's crossing 4e-4 beside it (intersection loop left open)"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 42,
+   "faces": 16,
+   "vertices": 28
+  }
+ },
+ "records": "39983-trim-a-hair-outside-a-bent-front.bodies.json.gz",
+ "result": [
+  {
+   "body": "Part",
+   "made": "b12"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 16992.184409329813,
+   "body_count": 1,
+   "edges": 42,
+   "faces": 16,
+   "vertices": 28,
+   "volume_mm3": 115946.74255219742
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#39983"
+ ],
+ "traced_ops": [
+  "extrude",
+  "loft",
+  "boolean_tagged",
+  "extrude",
+  "boolean_tagged"
+ ],
+ "ungraded": [],
+ "what": "a leg leaning 1 in 10 from a block's front, trimmed along that front (a flat between two bends of radius 40) by a tool 2e-9 outside it: the tool's round wall touches the leg's plane at its lower rim's end, and its section was cut at the rim's crossing 4e-4 beside it (intersection loop left open)",
+ "why_not": []
+}

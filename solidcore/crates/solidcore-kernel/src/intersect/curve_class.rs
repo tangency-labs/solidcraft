@@ -7,6 +7,7 @@
 //! each lives in its own submodule and adds methods to [`CurveClassification`] (or
 //! free functions).
 
+pub mod curve_end_contact;
 pub mod p1;
 pub mod p2;
 pub mod p3;

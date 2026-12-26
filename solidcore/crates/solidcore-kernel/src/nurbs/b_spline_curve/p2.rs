@@ -107,7 +107,9 @@ use crate::geom::geom_utility::p1::triangle_area_squared;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::{Planar, PseudoBox};
-use crate::geom::tol::{are_same, is_zero, is_zero_to_tol, ANG_TOL_DEG, ZONE_TOL_3D};
+use crate::geom::tol::{
+    are_same, contact_reach, is_zero, is_zero_to_tol, ANG_TOL_DEG, ZONE_TOL_3D,
+};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
@@ -1690,6 +1692,61 @@ impl BSplineCurve {
         })
     }
 
+    /// Not upstream: the segment the curve runs along at constant speed, over its own
+    /// parameters, to within the rounding of its control points (`contact_reach` at zero).
+    ///
+    /// Proved, not sampled. A spline of degree p reproduces the affine function that has its
+    /// values at the knot averages `g_i = (u_{i+1} + … + u_{i+p}) / p` as coefficients. So the
+    /// curve lies from the segment `L`, at every parameter, within the largest distance
+    /// `|P_i - L(g_i)|` of a control point `P_i`: the basis functions are not negative and sum
+    /// to one. `None` for a rational curve, one with an end knot of less than full
+    /// multiplicity, one over an interval too short for a line, and one that is no such segment.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without a NURB.
+    pub fn as_line_segment(&self) -> Result<Option<Line>> {
+        if self.is_rational()? {
+            return Ok(None);
+        }
+        let Some(nurb) = self.gw_nurb() else {
+            return Err(invalid(OP_IS_LINE, "a curve without a NURB"));
+        };
+        let (points, _) = self.control_polygon()?;
+        let (degree, knots) = (self.degree()?, nurb.knots());
+        let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+            return Ok(None);
+        };
+        let ivl = self.natural_interval();
+        let length = ivl.length();
+        // a line reads an interval of zero length by `is_zero` as no interval
+        if degree == 0
+            || degree >= points.len()
+            || length.is_nan()
+            || length <= 0.0
+            || is_zero(length)
+            || knots.len() != points.len() + degree + 1
+        {
+            return Ok(None);
+        }
+        for (i, &p) in points.iter().enumerate() {
+            let Some(averaged) = knots.get(i + 1..=i + degree) else {
+                return Ok(None);
+            };
+            let average = averaged.iter().map(|u| u - ivl.min()).sum::<f64>() / degree as f64;
+            let on_segment = first + (last - first) * (average / length);
+            let reach = contact_reach(0.0, p.max_dimension().max(first.max_dimension()));
+            let apart = p.distance(on_segment);
+            if apart.is_nan() || apart > reach {
+                return Ok(None);
+            }
+        }
+        if first.distance(last) <= contact_reach(0.0, first.max_dimension()) {
+            return Ok(None);
+        }
+        Ok(Line::create_line_segment(self.dim, first, last, Some(&ivl)).ok())
+    }
+
     /// The line point and vector (start to end) when the curve is a constant-speed line
     /// (`IsLine`; at least 3 samples). A non-rational curve with two control points is
     /// a line unless shorter than `tol`; a Bezier curve with evenly spaced control
@@ -2906,6 +2963,77 @@ mod tests {
         db.open_for_read(text.as_bytes().to_vec(), FileType::Ascii);
         let c = BSplineCurve::read_from_db(&mut db, 2, 30).unwrap();
         assert_eq!(c.dim(), 2);
+    }
+
+    /// A quartic with evenly placed control points on the segment from (0, 0, 0) to (4, 8, 0)
+    /// is that segment over its own parameters, as is a cubic with an inner knot whose control
+    /// points lie at its knot averages. One control point moved along the segment changes the
+    /// speed and one moved off it the shape: neither is the segment.
+    #[test]
+    fn an_evenly_paced_straight_spline_is_a_line_segment() {
+        let spline = |degree: usize, at: &[f64], knots: &[f64], mults: &[usize], bump: Vec3| {
+            let points: Vec<Point3> = at
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    Vec3::new(4.0, 8.0, 0.0) * s + if i == 1 { bump } else { Vec3::ZERO }
+                })
+                .collect();
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: mults,
+                knots,
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap()
+        };
+        let quartic = [0.0, 0.25, 0.5, 0.75, 1.0];
+        // knots 0 (x4), 1, 4 (x4): averages 0, 1/3, 5/3, 3, 4
+        let cubic = [0.0, 1.0 / 12.0, 5.0 / 12.0, 0.75, 1.0];
+        for (degree, at, knots, mults) in [
+            (4, &quartic, &[5.7, 6.0][..], &[5, 5][..]),
+            (3, &cubic, &[0.0, 1.0, 4.0][..], &[4, 1, 4][..]),
+        ] {
+            let c = spline(degree, at, knots, mults, Vec3::ZERO);
+            let line = c.as_line_segment().unwrap().unwrap();
+            let ivl = c.natural_interval();
+            // the parameter is rounded at its own size and the line runs at length / interval
+            let speed = 80.0_f64.sqrt() / ivl.length();
+            let rounding = 4.0 * f64::EPSILON * (ivl.max() * speed + 80.0_f64.sqrt());
+            for f in [0.0, 0.3, 0.8, 1.0] {
+                let on_segment = Vec3::new(4.0, 8.0, 0.0) * f;
+                let got = line.evaluate_point(ivl.evaluate(f));
+                assert!(got.distance(on_segment) < rounding, "{got:?}");
+            }
+            for bump in [Vec3::new(1e-9, 2e-9, 0.0), Vec3::new(0.0, 0.0, 1e-9)] {
+                let c = spline(degree, at, knots, mults, bump);
+                assert!(c.as_line_segment().unwrap().is_none());
+            }
+        }
+    }
+
+    /// A [`Line`] takes an interval shorter than `EFF_ZERO` for none and would not keep the
+    /// spline's parameters: over 1e-13 it ended 1e-13 along a segment of length 1. A degree the
+    /// control points can't have is no segment either, however large it is.
+    #[test]
+    fn a_spline_a_line_cannot_stand_for_is_no_line_segment() {
+        let at = |x: f64| CPoint::new(x, 0.0, 0.0, NOW);
+        let straight = |end: f64| {
+            let nurb = Curve::new(vec![at(0.0), at(1.0)], 1, vec![0.0, 0.0, end, end]).unwrap();
+            BSplineCurve::from_nurb(nurb, 3, true)
+        };
+        assert!(straight(1e-13).as_line_segment().unwrap().is_none());
+        assert!(straight(1.0).as_line_segment().unwrap().is_some());
+        for degree in [2, usize::MAX] {
+            let nurb = Curve::new(vec![at(0.0)], degree, vec![0.0, 1.0]).unwrap();
+            let c = BSplineCurve::from_nurb(nurb, 3, true);
+            assert!(c.as_line_segment().unwrap().is_none());
+        }
     }
 
     #[test]

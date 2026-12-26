@@ -1480,6 +1480,37 @@ What the port does today:
     the vertex, are proved within the tolerance of each other (`coincidence_bound`, at the
     tolerance the solution was found at) is the contact the edges have at the vertex
     (`contact_at_shared_vertex`, `intersect/curve_class/shared_vertex_run.rs`).
+- **A round wall that ends where its rim touches a leaning plane.** A tool's wall that starts
+  at the end of its rim's arc, a hair δ past a plane that leans over the rim, meets the plane
+  in an ellipse that runs past the rim between the two crossings, `√(2rδ)` either side of the
+  touch. The rim and the edges in that plane touch at the arc's end by the rules above, and the
+  ellipse was cut at the crossing (4e-4 mm from the touch at r = 40 and δ = 2e-9), where no
+  other site has a vertex. A sketch traced along the front of a part gives this δ when a
+  dimension is changed and the sketch solved again. Two sites read the contact:
+  - Where an end of the wall's sweep lies between the crossings, and the cap of the section past
+    the rim is no deeper than `contact_tol_3d` (by `within_contact_tol`), the ellipse is not
+    cut at the rim and starts at that end (`ellipse_trim_intervals_in_contact`,
+    `surface/cone/p2.rs`). The cap's depth is that of the section's vertex, exact by symmetry:
+    `δ / |cos φ|` on a cylinder, φ the angle of the plane's normal to the axis. So a plane
+    leaning 1 in 10 is read as a touch up to δ = 9.95e-7, and a deeper one keeps the crossing.
+    A sweep that runs on past both crossings keeps them too.
+  - The curve that starts at the touch crosses the rim and the plane's edge again at the old
+    crossing. A single point there is moved to the curve's end (`contact_at_curve_end`,
+    `intersect/curve_class/curve_end_contact.rs`), where the edge overlaps the other face by no
+    more than the contact tolerance (a circle and a plane, or a line and a cylinder or a cone it
+    crosses square to the axis), the point is no farther from the curve's end than that overlap
+    puts the crossings apart, the curve's end lies on the edge within it, and the stretches
+    of the curve and the edge between the two points are proved within the intersection
+    tolerance of each other. This holds for an edge that ends at the touch and for one that runs
+    on past it: with only the first read so, a wall begun at a crossing gave a wrong solid.
+- **A straight side stored as a spline.** A loft keeps its sections' straight sides as splines of
+  its own degree, evenly paced along the segment. Where a point lies on such an edge and on a
+  circle edge, `touch_of_edges` (`topology/proto_topology/p3.rs`) reads the spline as its line
+  (`BSplineCurve::as_line_segment`, proved from the control points at the knot averages), so the
+  two touch once as a stored line does. Read as a crossing, a loft's lowest side 2e-9 inside a
+  round of r = 40 met it a second time 4e-4 from the corner, and the loop stayed open. A face
+  that is curved across the touch can still give a short intersection curve of its own beside
+  the corner, which this rule does not remove.
 
   Bare surfaces and curves keep upstream's zero contact.
 

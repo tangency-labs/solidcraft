@@ -4735,7 +4735,8 @@ fn on_edge_curve<O: ClassObject>(
 /// line in its plane a hair inside it ([`line_touch`]) or meeting it at one point near which
 /// the surface intersection put its touch ([`meeting_beside`], only with `beside`: a point
 /// with no curve through it), and the touching point lies on both edges within their
-/// intersection tolerance. Any other pair is left as it is.
+/// intersection tolerance. A spline that runs along a straight segment at constant speed is
+/// read as that line (`BSplineCurve::as_line_segment`). Any other pair is left as it is.
 ///
 /// # Errors
 ///
@@ -4766,6 +4767,19 @@ fn touch_of_edges<O: ClassObject>(
         k,
         pc1.obj_zone_tol_3d(k, geometry)?,
         pc2.obj_zone_tol_3d(k, geometry)?,
+    );
+    // a spline that runs along a straight segment is read as one: a skin's straight sections
+    // and rails are splines of the skin's degree
+    let straight = |curve: &Curve| -> Result<Option<Curve>> {
+        match curve.kind() {
+            CurveKind::BSpline(c) => Ok(c.as_line_segment()?.map(Curve::from)),
+            _ => Ok(None),
+        }
+    };
+    let (read1, read2) = (straight(curve1)?, straight(curve2)?);
+    let (curve1, curve2) = (
+        read1.as_ref().unwrap_or(curve1),
+        read2.as_ref().unwrap_or(curve2),
     );
     let touch = match (curve1.kind(), curve2.kind()) {
         (CurveKind::Ellipse(a), CurveKind::Ellipse(b)) if a.is_circle() && b.is_circle() => {

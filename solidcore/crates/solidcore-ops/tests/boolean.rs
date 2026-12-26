@@ -22455,3 +22455,318 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// The front of the block of [`leaning_leg_on_a_bent_front`] at `x` from its middle: flat at 24
+/// up to where a bend of radius 40 begins, then a slope of 1 in 25.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn bent_front(x: f64) -> f64 {
+    let turn = det::atan2(1.0, 25.0);
+    let reach = 40.0 * det::sin(turn / 2.0) / det::cos(turn / 2.0);
+    let x = x.abs();
+    if x <= 12.0 - reach {
+        24.0
+    } else if x <= 12.0 + reach * det::cos(turn) {
+        let along = x - (12.0 - reach);
+        24.0 - 40.0 + (40.0 * 40.0 - along * along).sqrt()
+    } else {
+        24.0 - (x - 12.0) / 25.0
+    }
+}
+
+/// A block 45 high with the front of the tests below, and the tool that trims a leg along that
+/// front, `off` outside it, from z = 44 up.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn bent_front_and_its_tool(off: f64) -> (Body, Body) {
+    let v = Vec2::new;
+    let turn = det::atan2(1.0, 25.0);
+    let reach = 40.0 * det::sin(turn / 2.0) / det::cos(turn / 2.0);
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    // the front from +x to -x, `dy` further out, between the ends `w` from the middle
+    let front = |w: f64, dy: f64| {
+        let (flat, c) = (12.0 - reach, 24.0 - 40.0 + dy);
+        let slope = v(flat + 40.0 * det::sin(turn), c + 40.0 * det::cos(turn));
+        let end = v(w, 24.0 - (w - 12.0) / 25.0 + dy);
+        let m = |p: Vec2| v(-p.x, p.y);
+        let f = v(flat, 24.0 + dy);
+        (
+            end,
+            vec![
+                line(end, slope),
+                arc_through(slope, f, v(flat, c)),
+                line(f, m(f)),
+                arc_through(m(f), m(slope), v(-flat, c)),
+                line(m(slope), m(end)),
+            ],
+        )
+    };
+    let prism = |w: f64, dy: f64, back: f64, z0: f64, z1: f64| {
+        let (end, mut segs) = front(w, dy);
+        let left = v(-end.x, end.y);
+        segs.push(line(left, v(-w, back)));
+        segs.push(line(v(-w, back), v(w, back)));
+        segs.push(line(v(w, back), end));
+        let outer = Loop2 { segs };
+        let outer = if back > 24.0 { reversed(outer) } else { outer };
+        let region = Region2 {
+            outer,
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], z0, z1).unwrap()
+    };
+    (
+        prism(50.0, 0.0, 0.0, 0.0, 45.0),
+        prism(40.0, off, 35.0, 44.0, 62.0),
+    )
+}
+
+/// The block and the tool of [`bent_front_and_its_tool`], the block joined with a leg whose
+/// back leans in from the front's flat at z = 44 to 1 less at z = 54.
+fn leaning_leg_on_a_bent_front(off: f64) -> (Body, Body) {
+    let v = Vec2::new;
+    let (block, tool) = bent_front_and_its_tool(off);
+    let leg = Region2 {
+        outer: Loop2::polygon(&[v(0.0, 44.0), v(24.0, 44.0), v(23.0, 54.0), v(0.0, 54.0)]),
+        holes: vec![],
+    };
+    let leg = extrude_planar_regions(&Plane::YZ, &[leg], -25.0, 25.0).unwrap();
+    let body = boolean(block, leg, BooleanOp::Union).unwrap().unwrap();
+    (body, tool)
+}
+
+/// The volume of [`leaning_leg_on_a_bent_front`]'s body cut by its tool at `off` = 0, by the
+/// midpoint rule: the block's outline over its height, and above the block the leg up to the
+/// nearer of its back and the front.
+fn trimmed_leg_volume() -> f64 {
+    let n = 20_000;
+    let sum = |lo: f64, hi: f64, f: &dyn Fn(f64) -> f64| {
+        let h = (hi - lo) / f64::from(n);
+        (0..n)
+            .map(|i| f(lo + (f64::from(i) + 0.5) * h))
+            .sum::<f64>()
+            * h
+    };
+    let block = 2.0 * sum(0.0, 50.0, &bent_front) * 45.0;
+    // over z the back falls linearly from `a` to 23, so the mean of min(back, front) is exact:
+    let a = 24.0 - (45.0 - 44.0) / 10.0;
+    let above = |x: f64| {
+        let f = bent_front(x).clamp(23.0, a);
+        // the part of the height where the back lies past the front keeps the front
+        let past = (a - f) / (a - 23.0);
+        9.0 * (past * f + (1.0 - past) * (f + 23.0) / 2.0)
+    };
+    block + 2.0 * sum(0.0, 25.0, &above)
+}
+
+/// A sketch traced along a face comes back a few billionths of a millimetre off it. The tool's
+/// round wall then runs past the leg's back at its own lower rim, where it touches it: the
+/// curve the two meet in was cut at the rim's crossing, 4e-4 from the touch at 2e-9.
+#[test]
+fn a_tool_a_hair_outside_the_bent_front_it_follows_trims_a_leaning_leg() {
+    all_fixes();
+    let expected = trimmed_leg_volume();
+    for off in [0.0, 1e-10, 2e-9, 1e-7, 9e-7, -1e-10, -2e-9, -1e-7] {
+        let (body, tool) = leaning_leg_on_a_bent_front(off);
+        let cut = boolean(body, tool, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{off:e}: {e}"))
+            .unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid(), "{off:e}");
+        // the tool moves by `off` over less than 50 x 10, and the midpoint rule is within 1e-5
+        let v = volume(&cut);
+        assert!(
+            (v - expected).abs() < 1e-4 + 500.0 * off.abs(),
+            "{off:e}: {v} {expected}"
+        );
+    }
+}
+
+/// The round tools of the test below, their lower rim's radius `r` about (c, 0) at z = 5.
+#[derive(Clone, Copy, Debug)]
+enum RoundTool {
+    /// A whole cylinder, its wall's ends at +x.
+    Cylinder,
+    /// A whole cone, `0.01 r` wider for each of its 20 of height.
+    Cone,
+    /// A quarter cylinder from +x to +y.
+    Quarter,
+    /// The quarter begun `past` before the first of the rim's two crossings with the plane.
+    FromCrossing { past: f64 },
+}
+
+/// A wedge whose front leans away from a round tool, cut by it a hair `off` past the front at
+/// the height of the tool's lower rim, where the tool's wall ends at the touch or between, at
+/// or just before the two crossings. The rim and the front's edges touch at that end, and the
+/// curve on the front starts there. A wall begun at the crossing gave a wrong solid while only
+/// the edges that end at the touch were read so.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+#[test]
+fn a_round_tool_a_hair_past_a_leaning_front_cuts_it_from_the_touch() {
+    all_fixes();
+    let v = Vec2::new;
+    let front = 24.0;
+    let cases = [
+        (5.0, 3.0, 0.0, RoundTool::Cylinder),
+        (5.0, 0.11, 5.0, RoundTool::Cylinder),
+        (12.0, 0.8, 0.0, RoundTool::Cone),
+        (5.0, 0.11, 5.0, RoundTool::Quarter),
+        (12.0, 0.8, 5.0, RoundTool::FromCrossing { past: 0.0 }),
+        (50.0, 0.12, 5.0, RoundTool::FromCrossing { past: 0.0 }),
+        (50.0, 0.12, 5.0, RoundTool::FromCrossing { past: 1e-9 }),
+        (50.0, 0.12, 5.0, RoundTool::FromCrossing { past: 5e-6 }),
+    ];
+    for (r, lean, bottom, kind) in cases {
+        for off in [1e-10, 2.5e-10, 6.3e-10, 1.6e-9, 1e-8, 1e-7, 1e-6] {
+            let r: f64 = r;
+            let x = |z: f64| front - lean * (z - 5.0);
+            // Plane::XZ has its second axis along -z
+            let wedge = Region2 {
+                outer: Loop2::polygon(&[
+                    v(-90.0, -12.0),
+                    v(x(12.0), -12.0),
+                    v(x(bottom), -bottom),
+                    v(-90.0, -bottom),
+                ]),
+                holes: vec![],
+            };
+            let half_width = 1.5 * r;
+            let wedge =
+                extrude_planar_regions(&Plane::XZ, &[wedge], -half_width, half_width).unwrap();
+            let c = front - r + off;
+            // a wall from `from` before +x to +y
+            let sector = |from: f64| {
+                let at = |a: f64| v(c + r * det::cos(a), r * det::sin(a));
+                let o = v(c, 0.0);
+                let (a, mid, b) = (at(-from), at(0.8), at(PI / 2.0));
+                let segs = vec![
+                    arc_through(a, mid, o),
+                    arc_through(mid, b, o),
+                    Seg2::Line { a: b, b: o },
+                    Seg2::Line { a: o, b: a },
+                ];
+                let region = Region2 {
+                    outer: Loop2 { segs },
+                    holes: vec![],
+                };
+                extrude_planar_regions(&Plane::XY, &[region], 5.0, 25.0).unwrap()
+            };
+            let (tool, share, widening, from) = match kind {
+                RoundTool::Cylinder => (
+                    solidcore_ops::make_cylinder([c, 0.0, 5.0], r, 20.0).unwrap(),
+                    1.0,
+                    0.0,
+                    0.0,
+                ),
+                RoundTool::Cone => (
+                    make_cone([c, 0.0, 5.0], r, 1.2 * r, 20.0).unwrap(),
+                    1.0,
+                    0.01 * r,
+                    0.0,
+                ),
+                RoundTool::Quarter => (sector(0.0), 0.25, 0.0, 0.0),
+                RoundTool::FromCrossing { past } => {
+                    let from = ((2.0 * r * off).sqrt() + past) / r;
+                    (sector(from), 0.25, 0.0, from)
+                }
+            };
+            let whole = volume(&wedge);
+            let cut = boolean(wedge, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{r} {lean} {kind:?} {off:e}: {e}"))
+                .unwrap();
+            assert!(
+                cut.check(CheckLevel::All).unwrap().is_valid(),
+                "{r} {lean} {kind:?} {off:e}"
+            );
+            // over the heights 5 to 12, by the midpoint rule: the disc less its segment of
+            // height h past the front (a quarter disc loses half of it), and the thin sector
+            // before +x up to the front
+            let n = 100_000;
+            let step = 7.0 / f64::from(n);
+            let lost = if share < 1.0 { 0.5 } else { 1.0 };
+            let taken = (0..n)
+                .map(|i| {
+                    let up = (f64::from(i) + 0.5) * step;
+                    let rz = r + widening * up;
+                    let h = (lean * up + widening * up + off).min(2.0 * rz);
+                    let past = rz * rz * det::acos(1.0 - h / rz)
+                        - (rz - h) * (h * (2.0 * rz - h)).max(0.0).sqrt();
+                    let thin = from / 2.0 * (rz - h) * (rz - h);
+                    (share * PI * rz * rz - lost * past + thin) * step
+                })
+                .sum::<f64>();
+            let v = volume(&cut);
+            assert!(
+                (v - (whole - taken)).abs() < 1e-3,
+                "{r} {lean} {kind:?} {off:e}: {v} {}",
+                whole - taken
+            );
+        }
+    }
+}
+
+/// The block of [`leaning_leg_on_a_bent_front`] with a leg lofted through five sections, its
+/// front at the depths below, trimmed along the block's front by a tool that lies `off`
+/// outside it. The loft keeps the sections' straight sides as splines of its own degree. The
+/// lower rim of the tool's round wall touches the lowest one at the end of both, and the
+/// touch was read for stored lines only: the cut had a second meeting beside the corner
+/// (4e-4 from it for an overlap of 2e-9) and was refused.
+///
+/// Moving the tool out by `off` leaves at most a layer `off` thick on the front the tool
+/// follows, 80 long and 18 high, and adds or takes no other material.
+#[test]
+fn a_tool_a_hair_outside_the_bent_front_trims_a_lofted_leg() {
+    use solidcore_ops::sweep::{loft, Curve as C};
+    all_fixes();
+    let section = |z: f64, depth: f64| {
+        let corners = [
+            [-25.0, 0.0, z],
+            [25.0, 0.0, z],
+            [25.0, depth, z],
+            [-25.0, depth, z],
+        ];
+        (0..4)
+            .map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                let at = |f: f64| [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * f);
+                C::Nurbs {
+                    degree: 4,
+                    points: [0.0, 0.25, 0.5, 0.75, 1.0]
+                        .map(|f| {
+                            let [x, y, z] = at(f);
+                            [x, y, z, 1.0]
+                        })
+                        .to_vec(),
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let cut = |off: f64| {
+        let (block, tool) = bent_front_and_its_tool(off);
+        let leg = loft(
+            &[
+                section(44.0, 24.0),
+                section(45.0, 24.0),
+                section(54.0, 23.0),
+                section(63.0, 21.6),
+                section(85.0, 18.0),
+            ],
+            3,
+            true,
+        )
+        .unwrap();
+        let body = boolean(block, leg, BooleanOp::Union).unwrap().unwrap();
+        let cut = boolean(body, tool, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{off:e}: {e}"))
+            .unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid(), "{off:e}");
+        volume(&cut)
+    };
+    let flush = cut(0.0);
+    for off in [1e-10, 5e-10, 2e-9, 1e-8, 1e-7, -2e-9] {
+        let left = cut(off) - flush;
+        // (and the rounding of a volume of 1.5e5)
+        assert!(
+            left.abs() <= 80.0 * 18.0 * off.abs() + 1e-8,
+            "{off:e}: {left:e}"
+        );
+    }
+}
