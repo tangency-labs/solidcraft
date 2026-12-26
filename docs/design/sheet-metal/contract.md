@@ -144,7 +144,7 @@ The sentences are short, with one point in each. Each word in this table has onl
 - K comes from the DIN 6935 curve: K = 0.325 + 0.25 · log₁₀(R/T). K is never less than 0 or more than 0.5.
 - The depth in Rule 7 is K × T from the inside face. Bends and rolled panels use the same curve, with the inside radius
   at each place. If a panel is curved in both directions, use the smaller radius.
-- Nobody types this length. There is no input for a K-factor or a bend deduction.
+- Nobody types this length. There is no input for a K-factor or a bend deduction yet (9.8).
 - h0witzer can replace the curve with a better published or measured model. It can also use the metal and the die. If R
   is large compared with T, it must also give K = 0.5.
 
@@ -408,6 +408,8 @@ The message names the reason each time.
    its inside. The surface has no place there that can keep the end of the cut. The cut is refused. If the corner is
    stored from its outside, the same cut is made. A cut that goes out through the end of the lap is made in both.
 7. **A corner relief that takes the full edge of a bend.** The part is refused.
+8. **A bend length from a shop's own bend chart.** For now, the curve in Rule 8 gives every length. An input for a bend
+   allowance or a bend deduction comes later. It does not change the solid (4.7).
 
 ## 10. What no test can prove
 
