@@ -448,9 +448,12 @@ pub struct NavigatorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<NavigatorStyle>,
     /// A body of the open design for the custom navigator to draw; the app keeps a snapshot of
-    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body over
-    /// 10,000 triangles, or whose thinnest width is under a fifth of its widest, is refused.
-    /// Default: unchanged.
+    /// it, so it stays when the design closes. `null`: no body (the signed axes again). A body of
+    /// up to 10,000 triangles is kept exactly. A body with more is thinned to fit when it can be
+    /// (outlines lose their collinear points and flat faces are triangulated again, then outlines
+    /// move by at most 0.025%, 0.05% and 0.1% of its longest side, the least that fits; every face
+    /// and its colour stays), and is refused when it cannot be. A body whose thinnest width is
+    /// under a fifth of its widest is refused. Default: unchanged.
     #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub body: Option<Option<String>>,
