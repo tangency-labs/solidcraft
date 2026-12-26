@@ -10198,7 +10198,7 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     h.frames(4);
     assert!(h.widget("Untick a body or a component to leave it out of this view.").is_some(), "the list shows");
     assert!(h.widget("Carcass").is_some(), "with every body of the source, the drawn ones too");
-    assert!(h.widget("ⓘ From the parent view").is_some(), "and says the list is the parent's");
+    assert!(h.widget("From the parent view").is_some(), "and says the list is the parent's");
     let tick = h.widget("Door").expect("the door has a row");
     h.step(&json!({"click": tick})).unwrap();
     h.frames(2);
@@ -10209,7 +10209,7 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     assert_eq!(hidden_bodies(&h, top), Some(Vec::new()), "the projected view's own list hides none");
     assert_eq!(hidden_bodies(&h, view), Some(vec![door]), "its parent still leaves the door out");
     assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
-    assert!(h.widget("ⓘ From the parent view").is_none(), "the list is the view's own now");
+    assert!(h.widget("From the parent view").is_none(), "the list is the view's own now");
 
     // Unticking the carcass in the base view leaves it out on its own, the door already being out.
     crate::drawing_workspace::edit_object(&mut h.app, "view", view);
