@@ -509,10 +509,10 @@ pub struct FittedPlane {
 /// The plane nearest three or more points, in the world frame, and how far they are from it.
 ///
 /// Three points have one plane, which holds them: [`plane_through_points`] with its frame, and
-/// distances of 0. More have a least-squares one, its origin the points' centroid. It has no side
-/// or direction of its own, so they are given: the normal's largest component is positive (z
-/// before y before x where they are equal), and x is the world x axis laid into the plane, or the
-/// world y axis for a plane nearly square to x.
+/// distances of 0. More have a least-squares one, its origin the points' centroid. Its side and
+/// direction come from the order of the points too, so the whole frame turns with them: x runs
+/// from the first point towards the next one well away from it, and the normal is on the side
+/// from which the next point well off that line lies to its left.
 ///
 /// # Errors
 /// `invalid_input` for fewer than three points or a coordinate not finite;
@@ -520,11 +520,12 @@ pub struct FittedPlane {
 /// [`DatumFailure::CoincidentPoints`] for two of three.
 pub fn plane_nearest_points(points: &[Point3], tol: &Tolerances) -> Result<FittedPlane> {
     const OP: &str = "geom::datum::plane_nearest_points";
-    // The cosine past which a normal counts as along x: any bound well off 1 keeps x defined.
-    const ALONG_X: f64 = 0.9;
-    if points.len() < 3 {
+    // The share of the largest distance that counts as well away: a point nearer than that would
+    // turn the frame by its noise. Not a half or a third, which points on a grid often are at.
+    const WELL_AWAY: f64 = 0.37;
+    let [first, _, _, ..] = points else {
         return Err(SolidError::invalid_input(OP, "fewer than three points"));
-    }
+    };
     if let [a, b, c] = points {
         return Ok(FittedPlane {
             plane: plane_through_points(*a, *b, *c, tol)?,
@@ -540,16 +541,18 @@ pub fn plane_nearest_points(points: &[Point3], tol: &Tolerances) -> Result<Fitte
     ) {
         return Err(SolidError::datum(OP, DatumFailure::CollinearPoints));
     }
-    let n = fit.normal;
-    let main = [n.z, n.y, n.x]
-        .into_iter()
-        .fold(0.0_f64, |m, c| if c.abs() > m.abs() { c } else { m });
-    let normal = unit_or_no_direction(if main < 0.0 { n * -1.0 } else { n }, OP)?;
-    let along = if normal.x.abs() > ALONG_X {
-        Vec3::new(0.0, 1.0, 0.0)
-    } else {
-        Vec3::new(1.0, 0.0, 0.0)
+    // The first of `of` at least `WELL_AWAY` as long as the longest.
+    let well_away = |of: &dyn Fn(Vec3) -> Vec3| {
+        let sizes = || points.iter().map(|p| of(*p - *first));
+        let longest = sizes().fold(0.0_f64, |m, v| m.max(v.length()));
+        sizes()
+            .find(|v| v.length() >= WELL_AWAY * longest)
+            .ok_or_else(|| SolidError::datum(OP, DatumFailure::CollinearPoints))
     };
+    let along = well_away(&|v| v)?;
+    let side = well_away(&|v| along.cross(v))?;
+    let n = fit.normal;
+    let normal = unit_or_no_direction(if n.dot(side) < 0.0 { n * -1.0 } else { n }, OP)?;
     let x = unit_or_no_direction(along - normal * normal.dot(along), OP)?;
     let (mut sum, mut count, mut largest) = (0.0_f64, 0.0_f64, 0.0_f64);
     for p in points {

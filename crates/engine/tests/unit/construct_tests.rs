@@ -3743,7 +3743,7 @@ fn a_best_fit_plane_through_scan_points_follows_the_cloud() {
     at(&s, Vec3::new(5.0, 5.0, 5.0), Vec3::Z);
 
     // A quarter turn about X and a move: (x, y, z) to (x, -z, y + 100).
-    let turned = json!([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 100, 1]]);
+    let turned = json!([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 100], [0, 0, 0, 1]]);
     run(&mut s, "pointcloud.edit", json!({"cloud": "Scan", "matrix": turned}));
     at(&s, Vec3::new(5.0, -5.0, 105.0), -Vec3::Y);
     run(&mut s, "edit.undo", json!({}));
@@ -3766,7 +3766,7 @@ fn a_best_fit_plane_through_scan_points_follows_the_cloud() {
 fn a_best_fit_plane_stays_where_it_was_when_the_scan_loses_a_point() {
     let dir = tempfile::tempdir().unwrap();
     let path = square_scan(dir.path(), "");
-    let up = |z: f64| json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, z, 1]]);
+    let up = |z: f64| json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, z], [0, 0, 0, 1]]);
     let stays = |s: &Session, lost: &str| {
         let p = plane(s, "Fit");
         assert!(p.origin.dist(Vec3::new(5.0, 5.0, 25.0)) < 1e-5 && p.normal().dist(Vec3::Z) < 1e-6, "{p:?}");

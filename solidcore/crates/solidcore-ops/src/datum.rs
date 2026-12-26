@@ -523,8 +523,8 @@ pub fn plane_through_points(a: Point, b: Point, c: Point) -> Result<Plane> {
 
 /// The plane nearest three or more points, with the root mean square and the largest of their
 /// distances from it. Three points: [`plane_through_points`], and 0. More: the least-squares
-/// plane, origin their centroid, the normal's largest component positive, x along the world x axis
-/// laid into the plane (y for a plane nearly square to x).
+/// plane, origin their centroid, facing and turned by the order of the points as that of three is,
+/// so its frame turns with them.
 ///
 /// # Errors
 /// [`Error::Argument`] for fewer than three points, or a number not finite;
