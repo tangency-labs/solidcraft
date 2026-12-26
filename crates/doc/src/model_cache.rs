@@ -594,13 +594,14 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A Split Face piece's former name follows (only then, so other records read as before).
+        // A face's former names follow (only then, so other records read as before).
         let info: Vec<Json> = names
             .info
             .iter()
-            .map(|i| match &i.former {
-                Some(former) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
-                None => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
+            .map(|i| match (&i.former, &i.edge_former) {
+                (former, Some(edge_former)) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former, edge_former]),
+                (Some(former), None) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
+                (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
             .collect();
         self.names.push(json!({"faces": *names.faces, "info": info}));
@@ -1041,6 +1042,9 @@ impl Model {
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
+                // An import is saved as it was read: opening finds the repaired parts again.
+                let r = self.repaired_imports.as_read(r);
+                let r: &FeatureResult = &r;
                 if let Some(error) = &r.error {
                     let mut f = json!({
                         "id": r.id,
@@ -1204,7 +1208,14 @@ impl PendingChecks {
 /// A face's [`FaceInfo`] as the model cache keeps it: its aliases, bounds, whether exact, its
 /// synonyms and, for a Split Face piece, the name it had before (absent in records without one).
 #[derive(serde::Deserialize)]
-struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
+struct SavedFaceInfo(
+    Vec<String>,
+    std::collections::BTreeSet<String>,
+    bool,
+    Vec<String>,
+    #[serde(default)] Option<String>,
+    #[serde(default)] Option<String>,
+);
 
 /// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
 /// record's whole JSON first.
@@ -1264,7 +1275,14 @@ impl SavedModel {
             }
             let info = info
                 .into_iter()
-                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo { aliases, synonyms, bounds, verified, former })
+                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former)| FaceInfo {
+                    aliases,
+                    synonyms,
+                    bounds,
+                    verified,
+                    former,
+                    edge_former,
+                })
                 .collect();
             names.push(Arc::new(Names::new(faces, info)));
         }
@@ -2616,7 +2634,7 @@ impl Model {
                             eval_doc,
                             &vals,
                             f,
-                            r,
+                            &model.repaired_imports.as_read(r),
                             ctx,
                             shared,
                             &before,
@@ -2641,6 +2659,7 @@ impl Model {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
+        model.leave_out_repaired_imports(doc);
         Ok(model)
     }
 }

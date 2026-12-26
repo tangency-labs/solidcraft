@@ -14724,6 +14724,31 @@ pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: V
     named_refill_in(s, Some(body), name, point, false, true)
 }
 
+/// The face named `name` that a feature takes as its tool (Surface Trim, Split Face, Surface Extend),
+/// on the body it names only, found as the feature finds it and at a point clear of the face's edges:
+/// the command finds the face again by that point. `saved` places the stored `point` where it is shown;
+/// `None` when the point is kept in the body's own frame.
+pub(crate) fn tool_face_refill(s: &Session, body: &str, name: &str, point: Vec3, saved: Option<&solidcraft_engine::doc::Mat>) -> Option<Sel> {
+    use solidcraft_engine::doc::{apply_point, mat_inverse, naming};
+
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let placed = s
+        .placed_document()
+        .body_frames_with_source(&st)
+        .into_iter()
+        .find(|(_, definition, ..)| definition == source.definition_name())
+        .map(|(world, .., frame)| (world, frame));
+    let own = match (saved, &placed) {
+        (Some(saved), Some((_, frame))) => apply_point(&mat_inverse(frame)?, apply_point(saved, point)),
+        _ => point,
+    };
+    let (index, own) = naming::level_face_pick_on_body(source, name, own)?;
+    let (body, point) = placed.map_or_else(|| (source.name.clone(), own), |(world, frame)| (world, apply_point(&frame, own)));
+    crate::open_meshing::session_world(s).body(&body)?;
+    Some(Sel::Face { body, index, point })
+}
+
 fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool, strict: bool) -> Option<Sel> {
     use solidcraft_engine::doc::naming;
 
@@ -15904,6 +15929,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 match style {
                     FilletStyle::Constant => {}
+                    FilletStyle::AcrossChamfer => {
+                        d.extra.insert("between_faces".into(), json!(true));
+                    }
                     FilletStyle::FullRound => {
                         d.extra.insert("type".into(), json!("full_round"));
                         dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
@@ -15934,6 +15962,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                 d.extra.insert("radii".into(), json!(radii));
                             }
                             FilletStyle::Constant
+                            | FilletStyle::AcrossChamfer
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
                             | FilletStyle::Curvature
@@ -16001,7 +16030,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { faces, .. } = &f.kind
                 && let Some(input) = d.inputs.first_mut()
             {
-                for (i, face) in faces.iter().enumerate() {
+                // The third face is the saved bevel, never an additional user pick.
+                let count = if d.extra.contains_key("between_faces") { 2 } else { faces.len() };
+                for (i, face) in faces.iter().take(count).enumerate() {
                     if let Some(sel) = f
                         .face_names
                         .get(i)
