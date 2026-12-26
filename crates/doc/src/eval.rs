@@ -11128,14 +11128,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, other);
             }
         }
-        // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
-        // the two are placed relative to that.
         FeatureKind::SurfaceFillet { a, b, trim, .. } | FeatureKind::SurfaceChamfer { a, b, trim, .. } => {
-            if *trim != crate::FilletTrim::None {
-                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
-            }
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
+            // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
+            // the two are placed relative to that. A hold line's curves are read from their
+            // sketches, where they and the surfaces are shown: moving both surfaces together moves
+            // them along the line. The placements of both are read from the feature's own frame,
+            // not the first's.
+            if *trim != crate::FilletTrim::None && !matches!(f.kind, FeatureKind::SurfaceFillet { hold: Some(_), .. }) {
+                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            }
+            if let FeatureKind::SurfaceFillet { hold: Some(line), .. } = &f.kind {
+                for sketch in line.sketches() {
+                    read_mapped_sketch(&mut reads, sketch.0);
+                }
+            }
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
@@ -26607,6 +26615,18 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_within(doc, st, rails, consumer, start, 1e-2)
+}
+
+/// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
+pub(crate) fn rail_polylines_within(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    chord: f64,
+) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -26629,7 +26649,11 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
             match path_points(&curves, start)? {
                 Some(path) => Ok(kernel::point_path_points(&path)),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
+                None => {
+                    let segs = path_segments_at(&curves, start, None)?;
+                    let from = segs.first().map(kernel::PathSeg::start);
+                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+                }
             }
         })
         .collect()
