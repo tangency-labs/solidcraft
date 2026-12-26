@@ -171,6 +171,8 @@ fn a_seam_edge_a_hair_off_the_seam_keeps_its_side() {
             let e = b
                 .edges()
                 .ids()
+                .collect::<Vec<_>>()
+                .into_iter()
                 .find(|&e| edge::is_seam(&k, &mut b, e).unwrap())
                 .expect("the cylinder's seam");
             // along the tangent at the seam: off the surface by the square of the step only

@@ -4097,13 +4097,7 @@ fn blend_impl(
         )
     });
     let made = match made {
-        Err(refused)
-            if setbacks.is_empty()
-                && !matches!(
-                    refused,
-                    Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
-                ) =>
-        {
+        Err(refused) if setbacks.is_empty() && a_seam_can_refuse(&refused) => {
             let asked = AskedPieces {
                 edges,
                 sizes,
@@ -4144,6 +4138,30 @@ struct AskedPieces<'a> {
     edge_turns: &'a [EdgeTurn],
 }
 
+/// Whether a seam in the way of a blend can be behind its refusal `refused`
+/// ([`with_end_seams_turned`]): a size said not to fit where a contact line or a corner was not
+/// found, a step that failed, or a result that is no solid. A refusal that names what is wrong
+/// with the shape itself is not one: a hole or boss in the band, bands that overlap, a round that
+/// fades to nothing or anything else the kernel says it does not build.
+fn a_seam_can_refuse(refused: &Error) -> bool {
+    match refused {
+        Error::BlendFailed {
+            class: solidcore::error::ErrorKind::Unsupported,
+            ..
+        } => false,
+        Error::NotSolid | Error::NotSolidBecause(_) => true,
+        Error::TooLarge { why, .. } => matches!(
+            why,
+            None | Some(
+                RoomReason::RailLeavesFace
+                    | RoomReason::CornerNotBuilt
+                    | RoomReason::EndOverflowsSideEdge
+            )
+        ),
+        failed => failed.is_failed_operation(),
+    }
+}
+
 /// (solidcraft#41231) A blend refused as `refused` made by `build` on a copy of `body` whose
 /// cylinders have their seams turned as far from the ends of the edges asked for as they go
 /// ([`seam_turns_off_chain_ends`]); `body` takes the result. `refused`, `body` untouched, where
@@ -4153,7 +4171,7 @@ struct AskedPieces<'a> {
 /// the stretch the ball covers past an end of the edges asked for, the round's contact line or its
 /// end row meets an edge that is in two pieces there, and the refusal says anything: that the
 /// round is too large, that a face could not be made, or that a loop of the finished body is
-/// turned over. So no refusal is told from another here. The whole blend runs on the turned copy,
+/// turned over ([`a_seam_can_refuse`]). The whole blend runs on the turned copy,
 /// with every route and check it has, since some of its routes take the edges one at a time. The
 /// seams stay where they were turned: put back, they would split the blend where they did not
 /// before.
