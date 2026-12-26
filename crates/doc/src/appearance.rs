@@ -1954,6 +1954,7 @@ mod tests {
             look: stripe_look.clone(),
             name: Some(stripe_faces[0].1.clone()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let single_colors = doc.face_colors(body);
@@ -1975,6 +1976,7 @@ mod tests {
                     look: stripe_look.clone(),
                     name: Some(stripe_faces[0].1.clone()),
                     strict_name: false,
+                    name_only: false,
                     certificate: None,
                 },
                 FaceLook {
@@ -1983,6 +1985,7 @@ mod tests {
                     look: black_look.clone(),
                     name: Some(stripe_faces[1].1.clone()),
                     strict_name: false,
+                    name_only: false,
                     certificate: None,
                 },
             ];
@@ -2001,6 +2004,7 @@ mod tests {
             look: stripe_look.clone(),
             name: Some(stripe_faces[1].1.clone()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let colors = doc.face_colors(body);
@@ -2020,6 +2024,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some(former),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             });
         }
@@ -2054,6 +2059,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some("F2:side:c1#2".into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
             FaceLook {
@@ -2062,6 +2068,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some("F2:side:c1#3".into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
         ];
@@ -2079,6 +2086,7 @@ mod tests {
             look: black_look.clone(),
             name: Some("F2:side:c1#1".into()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         });
         let after_black = numbered_doc.face_colors(&numbered_body);
@@ -2097,6 +2105,7 @@ mod tests {
             look: stripe_look.clone(),
             name: Some("F2:side:c1".into()),
             strict_name: false,
+            name_only: false,
             certificate: None,
         }];
         let whole_colors = whole_doc.face_colors(&numbered_body);
@@ -2113,6 +2122,7 @@ mod tests {
                 look: black_look.clone(),
                 name: Some("F2:side:c1".into()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
             FaceLook {
@@ -2121,6 +2131,7 @@ mod tests {
                 look: stripe_look.clone(),
                 name: Some(stripe_faces[0].1.clone()),
                 strict_name: false,
+                name_only: false,
                 certificate: None,
             },
         ];
