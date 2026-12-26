@@ -361,16 +361,18 @@ pub enum CornerEnds {
 }
 
 /// The [`ContactReading`], [`NodeEnds`], [`PoleReadings`], [`HookTurns`] and [`CornerEnds`] an
-/// operation's intersections use, and what was in doubt: which readings
-/// [`ContactReading::Measured`] and [`CornerEnds::Measured`] gave, whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the two [`HookTurns`]
-/// differed. A clone notes into the same record, so what an operation's worker threads read is
-/// known to the caller that made it.
+/// operation's intersections use, whether a dip of a curve through a plane that is as thin as the
+/// tolerance is two crossings or one contact ([`ContactReadings::taking_thin_dips`]), and what was
+/// in doubt: which readings [`ContactReading::Measured`] and [`CornerEnds::Measured`] gave, whether
+/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, whether the two
+/// [`HookTurns`] differed, and whether there was such a dip. A clone notes into the same record, so
+/// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     poles: PoleReadings,
+    thin_dips: bool,
     hook_turns: HookTurns,
     given: Arc<AtomicU32>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
@@ -640,6 +642,35 @@ impl ContactReadings {
     /// Whether `note` was kept.
     fn has(&self, note: Note) -> bool {
         self.given.load(Ordering::Relaxed) & note as u32 != 0
+    }
+
+    /// These readings, with a curve's dip through a plane read as two crossings also where it is
+    /// past the tolerance only over part of the way between them (not upstream,
+    /// tangency-labs/solidcraft#31834), and none given yet. Without this such a dip is one contact.
+    #[must_use]
+    pub fn taking_thin_dips(self) -> Self {
+        Self {
+            thin_dips: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether a thin dip is two crossings ([`Self::taking_thin_dips`]).
+    pub(crate) const fn takes_thin_dips(&self) -> bool {
+        self.thin_dips
+    }
+
+    /// Notes that a curve had a thin dip ([`Self::taking_thin_dips`]).
+    pub(crate) fn note_thin_dip(&self) {
+        self.keep(Note::ThinDip);
+    }
+
+    /// Whether some curve had a thin dip, so an operation that failed with these may succeed with
+    /// [`Self::taking_thin_dips`].
+    #[must_use]
+    pub fn had_thin_dip(&self) -> bool {
+        self.has(Note::ThinDip)
     }
 
     /// How contacts are read.

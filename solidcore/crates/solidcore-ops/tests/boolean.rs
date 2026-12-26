@@ -10761,6 +10761,156 @@ fn a_plane_a_hair_below_a_large_toruss_top_cuts_its_ring() {
     assert_eq!(left.counts().unwrap()[0], 1);
 }
 
+/// `a` op `b` as the application asks for it: done again with what was in doubt read the other way
+/// where the first answer is refused or fails the check.
+fn boolean_settled(a: &Body, b: &Body, op: BooleanOp) -> solidcore_ops::Result<Option<Body>> {
+    session::settling_contacts(
+        || boolean(a.copy()?, b.copy()?, op),
+        |made| match made {
+            Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
+            Ok(None) => true,
+            Err(_) => false,
+        },
+    )
+}
+
+/// solidcraft#31834: a block 2.2e-5 deep in a torus's top whose side stands 0.9 inside the tube's
+/// middle, beside the thin ring the two share (0.6 either side of the middle) and across it where
+/// the ring curves away. With the ring's two circles always taken for two crossings, the cut and
+/// the common part were refused; taken for a touch first they build, as they did before. What the
+/// block takes off is at most the ring, whose volume is 2 pi R times its section, two thirds of its
+/// width times its depth.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_block_whose_side_crosses_a_toruss_thin_ring_still_cuts_it() {
+    all_fixes();
+    let (major, r, deep) = (30000.0, 8000.0, 2.2e-5_f64);
+    let h = (2.0 * r * deep).sqrt();
+    let ring = TAU * major * (2.0 / 3.0) * (2.0 * h) * deep;
+    let whole = 2.0 * PI * PI * major * r * r;
+    let (x, reach) = (major - 1.5 * h, 3.0 * (major + r));
+    let size = [reach - x, 2.0 * reach, r];
+    let torus = solidcore_ops::make_torus([0.0; 3], major, r).unwrap();
+    let block = make_box([x, -reach, r - deep], size).unwrap();
+    let solid = size[0] * size[1] * size[2];
+    for (op, most) in [
+        (BooleanOp::Union, whole + solid),
+        (BooleanOp::Subtract, whole),
+        (BooleanOp::Intersect, ring),
+    ] {
+        let made = boolean_settled(&torus, &block, op).unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        let got = made.as_ref().map_or(0.0, volume);
+        assert!(
+            (most - ring - 1e-14 * most..=most + 1e-14 * most).contains(&got),
+            "{op:?}: {got}, at most {most}, and the ring {ring}"
+        );
+        if let Some(made) = made {
+            assert_eq!(made.check(CheckLevel::All).unwrap().failures, 0, "{op:?}");
+            assert_eq!(made.solid_count().unwrap(), 1, "{op:?}");
+        }
+    }
+}
+
+/// solidcraft#31834: the common part of a ring and a block 2.2e-5 deep in its top whose side runs
+/// through the ring's axis is half of the thin ring there, 1.6402 of the first. An intersection of
+/// their faces is missed, and the whole ring, or the whole block, came back as a valid body. It is
+/// the thin part or a refusal, in either order.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_torus_and_a_block_through_its_axis_never_share_a_whole_body() {
+    all_fixes();
+    let (r, deep) = (8000.0, 2.2e-5_f64);
+    let h = (2.0 * r * deep).sqrt();
+    for major in [30000.0, 24000.0, 12000.0] {
+        let half = PI * major * (2.0 / 3.0) * (2.0 * h) * deep;
+        let reach = 3.0 * (major + r);
+        let torus = solidcore_ops::make_torus([0.0; 3], major, r).unwrap();
+        let block = make_box([0.0, -reach, r - deep], [reach, 2.0 * reach, r]).unwrap();
+        for (a, b) in [(&torus, &block), (&block, &torus)] {
+            match boolean_settled(a, b, BooleanOp::Intersect) {
+                Ok(made) => {
+                    let got = made.as_ref().map_or(0.0, volume);
+                    // (faces as large as the torus's: a few roundings of its volume)
+                    let rounding = 4e-15 * 2.0 * PI * PI * major * r * r;
+                    assert!((got - half).abs() <= rounding, "{major}: {got}, not {half}");
+                }
+                Err(e) => assert!(!matches!(e, Error::Internal(..)), "{major}: {e}"),
+            }
+        }
+    }
+}
+
+/// solidcraft#31834: planes only just deeper than the intersection tolerance (2e-5). The meridian's
+/// middle is past the tolerance and the points a quarter of the way in from either crossing, at
+/// three quarters of that depth, are not. The two crossings were called one, and the boolean was
+/// refused.
+///
+/// The bodies stand at the origin with the base's height as the block has it, so the circles are
+/// held to where that height puts them, h = sqrt(g (2 r - g)) either side of the tube's middle.
+///
+/// The ring's volume is that of the test above, pi R r^2 (x - sin x) with sin (x / 2) = h / r, 0.05
+/// to 4 of a torus of 2 pi^2 R r^2 = 2e9 to 4e13. Both volumes come from faces as large as the
+/// torus's, so they are held to a few roundings of its volume, at most 3 % of the ring.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_plane_just_past_the_tolerance_below_a_toruss_top_cuts_its_ring() {
+    all_fixes();
+    for (major, r) in [(30000.0, 8000.0), (3000.0, 1000.0), (3000.0, 200.0)] {
+        for deep in [2.02e-5, 2.2e-5, 2.5e-5] {
+            let base: f64 = r - deep;
+            let depth = r - base;
+            let h = (depth * (2.0 * r - depth)).sqrt();
+            let x = 2.0 * det::asin(h / r);
+            // x - sin x as its series: x is under 0.002
+            let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0;
+            let ring = PI * major * r * r * x_less_sin;
+            let whole = 2.0 * PI * PI * major * r * r;
+            let reach = 2.0 * (major + r);
+            for op in [BooleanOp::Intersect, BooleanOp::Subtract] {
+                let what = format!("{major} {r} {deep} {op:?}");
+                let torus = solidcore_ops::make_torus([0.0; 3], major, r).unwrap();
+                let block =
+                    make_box([-reach, -reach, base], [2.0 * reach, 2.0 * reach, r]).unwrap();
+                let d = boolean_settled(&torus, &block, op)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"))
+                    .unwrap_or_else(|| panic!("{what}: nothing left"));
+                assert!(d.is_manifold_solid().unwrap(), "{what}");
+                assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+                assert_eq!(d.solid_count().unwrap(), 1, "{what}");
+                let kept = op == BooleanOp::Intersect;
+                assert_eq!(d.counts().unwrap()[0], if kept { 2 } else { 3 }, "{what}");
+                // the two circles, and round the rest the torus's own seam, each with one vertex;
+                // the other edges are the slit along a meridian in each of the torus's faces
+                let (circles, tube) = if kept { (2, 1) } else { (3, 2) };
+                assert_eq!(
+                    d.counts().unwrap()[1..],
+                    [circles + tube, circles],
+                    "{what}"
+                );
+                let got = if kept { volume(&d) } else { whole - volume(&d) };
+                assert!(
+                    (got - ring).abs() <= 2e-15 * whole,
+                    "{what}: {got}, closed form {ring}"
+                );
+                let (_, brep) = common::kernel_copy(&d);
+                let off: Vec<f64> = brep
+                    .vertices()
+                    .ids()
+                    .map(|v| brep.vertex(v).unwrap().point)
+                    .filter(|p| (p.z - base).abs() < 1e-8)
+                    .map(|p| det::hypot(p.x, p.y) - major)
+                    .collect();
+                for side in [-h, h] {
+                    assert!(
+                        off.iter().any(|x| (x - side).abs() < 1e-5),
+                        "{what}: no vertex {side} off {major}: {off:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
 /// two full discs and top annulus make five faces. Four circles and two cylinder seams make
 /// six edges and put one vertex on each circle.
