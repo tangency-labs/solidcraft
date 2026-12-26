@@ -1139,7 +1139,7 @@ fn on_surface(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::{det, Vec3};
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::p1::BSplineSurface;
 
     /// The plane z = `z` over `[0, 10]^2` as a bilinear B-spline in `[0, 1]^2`.
@@ -1335,7 +1335,7 @@ mod tests {
     /// A circle of radius `r` about the point 7 up the axis `z = x X y` from `at`, the flat net
     /// it lies in (its border 5% outside the circle's box) and the net of the cylinder it is
     /// a section of, all as a kernel's extended offset faces are stored.
-    fn rim_on_nets(at: Vec3, x: Vec3, y: Vec3, r: f64) -> (Curve, Surface, Surface) {
+    fn rim_on_nets(at: Point3, x: Point3, y: Point3, r: f64) -> (Curve, Surface, Surface) {
         let z = x.cross(y);
         let h = 0.5_f64.sqrt();
         let k01 = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
@@ -1389,15 +1389,15 @@ mod tests {
         let k = Kernel::default();
         let tol = 1e-5;
         let third = 1.0 / 3.0;
-        let square = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let square = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
         let leaning = (
-            Vec3::new(2.0 * third, -2.0 * third, third),
-            Vec3::new(third, 2.0 * third, 2.0 * third),
+            Point3::new(2.0 * third, -2.0 * third, third),
+            Point3::new(third, 2.0 * third, 2.0 * third),
         );
         for (x, y) in [square, leaning] {
             for far in [0.0, 10_000.0] {
                 for r in [8.0, 200.0, 20_000.0] {
-                    let at = Vec3::new(far, -far, 0.3 * far);
+                    let at = Point3::new(far, -far, 0.3 * far);
                     let (_, flat, wall) = rim_on_nets(at, x, y, r);
                     let on = |c: &Curve, s: &Surface| {
                         let path = CheckedPath::of(c, c.natural_interval()).expect("path");
@@ -1428,11 +1428,11 @@ mod tests {
     fn a_circle_past_a_flat_nets_border_is_not_proved() {
         let k = Kernel::default();
         // (the square to the world [-1.05 r, 1.05 r]^2, the circle's own control square turned)
-        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        let turned = (Vec3::new(0.6, 0.8, 0.0), Vec3::new(-0.8, 0.6, 0.0));
-        let (_, flat, _) = rim_on_nets(Vec3::ZERO, x, y, 100.0);
+        let (x, y) = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
+        let turned = (Point3::new(0.6, 0.8, 0.0), Point3::new(-0.8, 0.6, 0.0));
+        let (_, flat, _) = rim_on_nets(Point3::ZERO, x, y, 100.0);
         for (r, proved) in [(100.0, true), (104.99, true), (105.01, false)] {
-            let (rim, _, _) = rim_on_nets(Vec3::ZERO, turned.0, turned.1, r);
+            let (rim, _, _) = rim_on_nets(Point3::ZERO, turned.0, turned.1, r);
             let ivl = rim.natural_interval();
             let got = curve_on_surfaces(&k, &rim, ivl, [&flat, &flat], 1e-6).expect("check");
             assert_eq!(got, proved, "radius {r}");
