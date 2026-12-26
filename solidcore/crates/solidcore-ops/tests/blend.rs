@@ -45675,3 +45675,98 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A radius that turns so near the round's end that the middle of the ball's touch circle there
+/// reaches a few thousandths of a millimetre past the end's plane, while its two ends lie under it:
+/// the shell's end wall still holds the round's last piece (#41522). With the turn near either
+/// end, one or two turns, open below and closed, as made, and turned and far from the origin.
+///
+/// The volumes are the solid's less the cavity's. The section of a round of radius `r` takes
+/// `(1 - pi / 4) r^2` off the corner, and a radius that runs straight from `a` to `b` has the mean
+/// square `(a^2 + a b + b^2) / 3`.
+#[test]
+fn a_shell_holds_a_last_piece_whose_middle_reaches_past_the_end() {
+    all_fixes();
+    let [lx, ly, lz] = [48.388, 16.649, 20.681];
+    let radius = 2.507;
+    let near_both: &[(f64, f64)] = &[(0.0096, 2.5062), (0.9896, 2.4773)];
+    // where the radius is given and what it is, the wall, open below or closed
+    #[allow(clippy::type_complexity)]
+    let cases: [(&[(f64, f64)], f64, bool); 7] = [
+        (near_both, 0.4, true),
+        (near_both, 0.6, true),
+        (near_both, 0.621, true),
+        (near_both, 0.622, false),
+        (&[(0.9896, 2.4773)], 0.621, true),
+        (&[(0.0104, 2.4773)], 0.621, true),
+        (&[(0.0104, 2.4773)], 0.4, false),
+    ];
+    let mut failures = Vec::new();
+    let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
+    for ((turns, wall, opened), far) in each {
+        let case = format!("{turns:?}, wall {wall}, open {opened}, far {far}");
+        let mut law = vec![(0.0, radius)];
+        law.extend_from_slice(turns);
+        law.push((1.0, radius));
+        // what the round of the box, or that of the cavity, takes off: from `y0` to `y1` along the
+        // edge, the radius less `less`
+        let taken = |y0: f64, y1: f64, less: f64| -> f64 {
+            law.windows(2)
+                .map(|w| {
+                    let ((t0, r0), (t1, r1)) = (w[0], w[1]);
+                    let (from, to) = ((t0 * ly).max(y0), (t1 * ly).min(y1));
+                    if to <= from {
+                        return 0.0;
+                    }
+                    let at = |y: f64| r0 + (r1 - r0) * (y / ly - t0) / (t1 - t0) - less;
+                    let (a, b) = (at(from), at(to));
+                    (1.0 - PI / 4.0) * (to - from) * (a * a + a * b + b * b) / 3.0
+                })
+                .sum()
+        };
+        let floor = if opened { 0.0 } else { wall };
+        let cavity = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - wall - floor)
+            - taken(wall, ly - wall, wall);
+        let want = lx * ly * lz - taken(0.0, ly, 0.0) - cavity;
+
+        let b = make_box([0.0; 3], [lx, ly, lz]).unwrap();
+        let e = edge_at(&b, [0.0, ly / 2.0, lz]);
+        let start = vertex_at(&b, [0.0, 0.0, lz]);
+        let mut knots = vec![0.0];
+        knots.extend(law.iter().map(|&(t, _)| t));
+        knots.push(1.0);
+        let radii: Vec<f64> = law.iter().map(|&(_, r)| r).collect();
+        fillet_variable(&b, e, start, 1, &knots, &radii).unwrap();
+        let order = b.own_order();
+        let open: Vec<usize> = b
+            .face_boxes(&order)
+            .unwrap()
+            .iter()
+            .position(|[_, high]| high[2] < 0.1)
+            .filter(|_| opened)
+            .into_iter()
+            .collect();
+        if far {
+            b.transform(
+                &solidcore_ops::affine::rotation([0.0; 3], [0.36, 0.48, 0.8], 0.7).unwrap(),
+            )
+            .unwrap();
+            b.transform(&solidcore_ops::affine::translation([310.0, -170.0, 95.0]).unwrap())
+                .unwrap();
+        }
+        let shelled = solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&b, &order, &open, -wall),
+            Result::is_ok,
+        );
+        if let Err(e) = shelled {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        let got = volume(&b);
+        if !report.is_valid() || (got - want).abs() > 2e-3 {
+            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
