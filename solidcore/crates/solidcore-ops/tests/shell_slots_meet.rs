@@ -332,3 +332,53 @@ fn two_short_walls_beside_each_other_are_hollowed() {
         );
     }
 }
+
+/// A 60 x 40 x 24 block with a pocket 20 x 20 from the top down to 14, and in it a square pocket
+/// 10 x 10, turned by an eighth, whose corner stands 0.2 short of the first pocket's side and
+/// whose floor is `step` lower, shelled 1 with the bottom open. Moved out by the wall, the corner
+/// passes that side by h = sqrt 2 - 1.2, so the side cuts it off, down to the lower pocket's
+/// floor. The side was carried on by one wall only, and a step longer than that was refused.
+/// The body is 57600 - 4000 - 100 step, the hollow 58 x 38 x 23 - 22 x 22 x 10 less the lower
+/// pocket's, step x (12 x 12 - h h). As it is, turned and small, and turned, large and far away.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_deeper_pockets_corner_that_passes_the_wall_beside_it_is_cut_off_to_its_floor() {
+    let half = 50.0_f64.sqrt();
+    let x = 29.8 - half;
+    let block = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [0.0, 40.0]];
+    let pocket = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];
+    let deeper = [
+        [x - half, 20.0],
+        [x, 20.0 - half],
+        [x + half, 20.0],
+        [x, 20.0 + half],
+    ];
+    let h = 2.0_f64.sqrt() - 1.2;
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let mut failed = Vec::new();
+    // the turn as a cosine and a sine, the size and the place
+    for ([c, s], size, far) in [
+        ([1.0, 0.0], 1.0, 0.0),
+        ([0.6, 0.8], 0.05, 0.0),
+        ([-0.28, 0.96], 40.0, 5000.0),
+    ] {
+        let place = |[x, y]: [f64; 2]| [far + size * (c * x - s * y), size * (s * x + c * y) - far];
+        for step in [0.5, 2.0, 4.0, 8.0] {
+            let mut body = prism(&block.map(place), 0.0, 24.0 * size);
+            body = less(body, prism(&pocket.map(place), 14.0 * size, 10.0 * size));
+            let floor = 14.0 - step;
+            body = less(
+                body,
+                prism(&deeper.map(place), floor * size, (24.0 - floor) * size),
+            );
+            let hollow = 58.0 * 38.0 * 23.0 - 22.0 * 22.0 * 10.0 - step * (144.0 - h * h);
+            let want = (57_600.0 - 4000.0 - 100.0 * step - hollow) * size * size * size;
+            let [u, v] = place([5.0, 5.0]);
+            let got = shelled(&body, [u, v, 0.0], size);
+            if !got.as_ref().is_ok_and(|v| (v - want).abs() < 1e-7 * want) {
+                failed.push(format!("size {size}, step {step}: {got:?}, not {want}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}

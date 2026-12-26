@@ -66,11 +66,13 @@ use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod deep_corner;
 mod net;
 mod opening;
 mod opening_sides;
 mod quadric;
 
+pub(in crate::offset) use deep_corner::walls_past_deep_corners;
 pub(in crate::offset) use opening::{opening_crossing, smooth_openings, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
