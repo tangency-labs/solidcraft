@@ -2383,6 +2383,20 @@ does not change. Scripts and control clients can use `plugin.precompile` with
 
 Entry dialogs with supported fields offer **Restore defaults**: it resets schema values and user edits without running the entry. If the entry declares a dialog hook, it refreshes the hook once to apply suggestions. Live preview updates after the hook completes, or directly if there is no hook.
 
+### Sliders in entry dialogs
+
+A `number` property can opt into a slider with `"x-solidcraft-widget": "slider"`.
+Supply finite `minimum` and `maximum` values in ascending order, for example:
+
+```json
+{"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}
+```
+
+The field uses the app’s own slider control, including its editable value and
+live updates while dragging. Without valid bounds the field remains a number box and
+manifest checking warns with the field name. Fields without the annotation keep
+their existing controls.
+
 ### Reading usage during a command
 
 A command guest can call `control.usage()` to stop a search before exhausting its

@@ -2852,6 +2852,18 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
     );
 }
 
+/// Stepped slider ends are multiples of `multipleOf` counted from zero. 0.3 / 0.1 rounds to just
+/// under 3, yet 0.3 is a valid value, so it stays the top; 1 to 9 in steps of 2 becomes 2 to 8.
+#[test]
+fn slider_bounds_keep_ends_that_are_multiples_of_the_step() {
+    let slider = |min: f64, max: f64, step: f64| {
+        slider_bounds(&json!({"type":"number", WIDGET_KEY:"slider", "minimum":min, "maximum":max, "multipleOf":step}))
+    };
+    assert_eq!(slider(0.0, 0.3, 0.1), Some((0.0, 0.3)));
+    assert_eq!(slider(0.1, 0.7, 0.1), Some((0.1, 0.7)));
+    assert_eq!(slider(1.0, 9.0, 2.0), Some((2.0, 8.0)));
+}
+
 #[test]
 fn entry_review_metadata_is_optional_bounded_and_round_trips() {
     let mut value = manifest();

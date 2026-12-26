@@ -7001,6 +7001,133 @@ fn every_plugin_dialog_message_has_text() {
     assert!(missing.is_empty(), "no text for {missing:?}");
 }
 
+#[test]
+fn entry_number_slider_annotation_requires_bounds_and_preserves_plain_fields() {
+    let bounded = json!({"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"});
+    let (slider, input) = field("randomness", &bounded, true).unwrap();
+    assert_eq!(slider.slider, Some((0.0, 100.0)));
+    assert_eq!(input, Input::Number(20.0));
+    let mut plain = bounded.clone();
+    plain.as_object_mut().unwrap().remove(craft_plugin::WIDGET_KEY);
+    assert_eq!(field("randomness", &plain, true).unwrap().0.slider, None);
+    for missing in ["minimum", "maximum"] {
+        let mut property = bounded.clone();
+        property.as_object_mut().unwrap().remove(missing);
+        assert_eq!(field("randomness", &property, true).unwrap().0.slider, None);
+        let mut command = entry("texture", "edit", json!([]));
+        command.input_schema = json!({"type":"object","properties":{"randomness":property}});
+        let warnings = craft_plugin::widget_warnings(&[command]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("texture.randomness"));
+        assert!(warnings[0].contains("minimum and maximum"));
+    }
+}
+
+#[test]
+fn entry_number_slider_uses_the_builtin_control() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_ui_intent::form::{Control, Element, Field as ToolField};
+
+    struct Sliders(usize, bool);
+    impl ToolBody for Sliders {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                let Element::Control(Control::Slider { value, range, logarithmic, format, changed, .. }) = field.element else {
+                    panic!("expected the built-in slider");
+                };
+                self.0 += 1;
+                assert_eq!(range, 2.0..=8.0);
+                assert!(!logarithmic);
+                assert_eq!(format(4.0), "4");
+                if self.1 {
+                    *value = 6.0;
+                    *changed = true;
+                }
+            }
+        }
+    }
+
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("slider", Vec::new());
+    for unit in [None, Some("mm"), Some("deg")] {
+        let mut schema = json!({"type":"number","minimum":1,"maximum":9,"multipleOf":2,"x-solidcraft-widget":"slider"});
+        if let Some(unit) = unit {
+            schema["unit"] = json!(unit);
+        }
+        let (field, _) = field("n", &schema, true).unwrap();
+        for mut input in [Input::Number(4.0), Input::Typed(String::new())] {
+            let before = input.clone();
+            let mut host = Sliders(0, false);
+            assert!(!form_fields::describe_field(&app, &mut host, &plugin, &field, &mut input, Vec::new()).1);
+            assert_eq!(input, before, "rendering alone does not supply a value");
+            host.1 = true;
+            assert!(form_fields::describe_field(&app, &mut host, &plugin, &field, &mut input, Vec::new()).1);
+            assert_eq!(host.0, 2);
+            assert_eq!(input, Input::Number(6.0));
+        }
+    }
+}
+
+#[test]
+fn entry_number_slider_hides_conditionally_hidden_fields() {
+    let ctx = crate::fonts::test_context();
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("slider", Vec::new());
+    let (mut field, mut input) =
+        field("randomness", &json!({"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}), true).unwrap();
+    field.visible = false;
+    form_frame(&ctx, |ui| {
+        let before = ui.min_rect();
+        assert_eq!(form_fields::field_row(&app, ui, &plugin, &field, &mut input), (false, false, None));
+        assert_eq!(ui.min_rect(), before, "a hidden slider must not allocate a row");
+    });
+    assert_eq!(input, Input::Number(20.0));
+}
+
+#[test]
+fn entry_number_slider_multiple_grid_starts_at_zero() {
+    // Multiples of two in [1, 9] are 2, 4, 6, 8, so the endpoints are 2 and 8.
+    let (slider, _) = field("n", &json!({"type":"number","minimum":1,"maximum":9,"multipleOf":2,"x-solidcraft-widget":"slider"}), true).unwrap();
+    assert_eq!(slider.slider, Some((2.0, 8.0)));
+    assert!(params(&[(slider, Input::Number(2.0))]).is_ok());
+    // No multiple of two lies between 0.1 and 0.9: retain the ordinary numeric editor.
+    let (slider, _) = field("n", &json!({"type":"number","minimum":0.1,"maximum":0.9,"multipleOf":2,"x-solidcraft-widget":"slider"}), true).unwrap();
+    assert_eq!(slider.slider, None);
+}
+
+#[test]
+fn entry_number_slider_snaps_dragged_values_to_the_step() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_ui_intent::form::{Control, Element, Field as ToolField};
+
+    struct Drag;
+    impl ToolBody for Drag {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                let Element::Control(Control::Slider { value, range, changed, .. }) = field.element else {
+                    panic!("expected the built-in slider");
+                };
+                assert_eq!(range, 2.0..=8.0);
+                *value = 4.37;
+                *changed = true;
+            }
+        }
+    }
+
+    let app = SolveApp::new(Default::default(), Default::default());
+    let plugin = listed("slider", Vec::new());
+    let (field, _) = field("n", &json!({"type":"number","minimum":1,"maximum":9,"multipleOf":2,"x-solidcraft-widget":"slider"}), true).unwrap();
+    for mut input in [Input::Number(6.0), Input::Typed(String::new())] {
+        assert!(form_fields::describe_field(&app, &mut Drag, &plugin, &field, &mut input, Vec::new()).1);
+        // round(4.37 / 2) * 2 = 4, within the permitted multiples 2, 4, 6, 8.
+        assert_eq!(input, Input::Number(4.0));
+        let values = params(&[(field.clone(), input)]).unwrap();
+        assert_eq!(values["n"], json!(4.0));
+    }
+}
+
 /// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not
 /// the wall clock (#34316): a scripted run settles in the same frames however loaded the machine
 /// is, and an open plugin dialog at rest stops redrawing. On the wall clock the wait outlived the
