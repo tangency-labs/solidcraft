@@ -40887,6 +40887,69 @@ fn a_half_pocket_s_floor_rounds_past_its_wall_onto_the_rim_round_wherever_the_se
     }
 }
 
+/// Regression for #33639: chamfering an outer corner whose chamfer plane (`x + y = 5`)
+/// passes exactly through a pocket's upright edge at `(2.5, 2.5, 5..10)` leaves a
+/// non-manifold pinch along that edge and must be refused rather than returning a
+/// non-manifold body that passes validation. Clean clearances before the corner
+/// (`d = 4.0`, `d = 4.9`) must still build valid manifold solids with exact closed-form volumes.
+#[test]
+fn issue_33639_chamfer_through_pocket_corner_refuses_non_manifold() {
+    all_fixes();
+    let make_body = || {
+        built(|k| {
+            let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+            let pocket = create_box(k, Vec3::new(2.5, 2.5, 5.0), 4.0, 4.0, 6.0)?;
+            boolean_difference(k, block, pocket)
+        })
+    };
+
+    // Exact non-manifold graze: chamfer plane x + y = 5 holds the pocket corner (2.5, 2.5).
+    let b = make_body();
+    let edge = edge_at(&b, [0.0, 0.0, 2.0]);
+    let res = blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled);
+    assert!(
+        res.is_err(),
+        "chamfer grazing pocket corner at (2.5, 2.5) must be refused as non-manifold, got Ok (vol={:?}, counts={:?}, check={:?})",
+        b.volume(1e-7),
+        b.counts(),
+        b.check(CheckLevel::All).map(|r| r.is_valid()),
+    );
+
+    // Through-pocket variant: both ends of the grazed edge lie on the chamfer's top/bottom edges.
+    let through = built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0)?;
+        let pocket = create_box(k, Vec3::new(2.5, 2.5, -1.0), 4.0, 4.0, 12.0)?;
+        boolean_difference(k, block, pocket)
+    });
+    let through_edge = edge_at(&through, [0.0, 0.0, 2.0]);
+    assert!(
+        blend(
+            &through,
+            Blend::Chamfer,
+            &[through_edge],
+            &[5.0],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "chamfer grazing through-pocket corner must be refused as non-manifold"
+    );
+
+    // Positive controls cleanly clearing the pocket corner (x + y = d < 5):
+    // d = 4.0: 4000 - 80 - 0.5*16*10 = 3840.0
+    // d = 4.9: 4000 - 80 - 0.5*24.01*10 = 3799.95
+    for (d, want) in [(4.0, 3840.0), (4.9, 3799.95)] {
+        let b = make_body();
+        let edge = edge_at(&b, [0.0, 0.0, 2.0]);
+        blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d={d}: chamfer failed: {e:?}"));
+        let chk = b.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "d={d}: invalid:\n{}", chk.text);
+        let v = b.volume(1e-9).unwrap();
+        assert!(rel(v, want) < 1e-9, "d={d}: vol={v} vs want={want}");
+    }
+}
+
 /// T-6526: a concave round where a cylinder R11 stands out of a block's front face, the
 /// cylinder's ends rounded R3 into the block's end faces. The round's chain runs along the
 /// cylinder, then on along each end's rim round (a torus) down to the end face x = -50 (and
