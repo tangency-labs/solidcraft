@@ -5809,6 +5809,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "sketch-curves-unnamed".hash(&mut h);
     }
+    // A projection whose new ids the rest of the design names is made anew rather than kept
+    // ([`crate::projected_ids`]): a sketch that may do so is another result.
+    if let Some(ids) = steps.projection_ids.get(&f.id) {
+        ("projection-ids-named", ids).hash(&mut h);
+    }
     // A plane's offset or origin like `1 - w` reads its bare number in the design's unit, where
     // it read millimetres before #31221: in a design in other units, a saved feature holding such
     // a plane rebuilds once, so a design saved before opens showing its saved model and says what
@@ -6149,6 +6154,9 @@ struct ImportDigests {
     /// evaluations, only those with no result of their own. Not in a fingerprint: the file is the
     /// same.
     last: std::collections::HashMap<u64, LastImport>,
+    /// The sketches with a projection that may be made anew, and the ids the design names in them
+    /// ([`Document::named_in_projections`]).
+    projection_ids: Arc<BTreeMap<u64, std::collections::BTreeSet<String>>>,
     /// The texts the evaluator's features were last written out as ([`FingerprintTexts`]),
     /// carried from one evaluation's digests to the next and shared with the evaluator's copies.
     texts: Arc<FingerprintTexts>,
@@ -6347,6 +6355,7 @@ impl ImportDigests {
             heals: std::collections::HashMap::new(),
             heal_off: false,
             last: std::collections::HashMap::new(),
+            projection_ids: Arc::default(),
             texts,
         }
     }
@@ -6354,12 +6363,13 @@ impl ImportDigests {
     /// No digests (as [`ImportDigests::default`]), with these texts: for a fingerprint taken
     /// without the imports' digests, which still finds the features written out already.
     fn texts_only(&self) -> ImportDigests {
-        ImportDigests::with_texts(self.texts.clone())
+        ImportDigests { projection_ids: self.projection_ids.clone(), ..ImportDigests::with_texts(self.texts.clone()) }
     }
 
     fn of(doc: &Document, known: &ImportDigests, heal: bool) -> ImportDigests {
         known.texts.forget_removed(doc);
-        let mut out = ImportDigests { heal_off: !heal, ..ImportDigests::with_texts(known.texts.clone()) };
+        let mut out =
+            ImportDigests { heal_off: !heal, projection_ids: Arc::new(doc.named_in_projections()), ..ImportDigests::with_texts(known.texts.clone()) };
         for f in &doc.features {
             match &f.kind {
                 FeatureKind::Import { step, records, body_index, .. } => {

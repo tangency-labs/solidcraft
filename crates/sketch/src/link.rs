@@ -2172,6 +2172,16 @@ impl Sketch {
         self.update_link_read_checked(id, geom, false, &[], false, None, false).map(|(update, _)| update)
     }
 
+    /// Whether link `id` holds a spline and `geom` is one with another number of points, or closed
+    /// where that is open: what [`Sketch::update_link`] makes a new spline for.
+    pub fn link_spline_changes(&self, id: &str, geom: &[LinkGeom]) -> bool {
+        let [LinkGeom::Spline { pts, control, periodic, .. }] = geom else { return false };
+        self.link_curves(id).iter().filter_map(|i| self.curves.get(*i)).any(|c| match &c.kind {
+            CurveKind::Spline { pts: held, control: poles, periodic: closed, .. } => (held.len(), poles, closed) != (pts.len(), control, periodic),
+            _ => false,
+        })
+    }
+
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
     /// name of the edge `geom[i]` was projected from, `geom` the geometry the link was just made
     /// or refreshed from. Only a link whose curves are `geom` one for one keeps them; any other
@@ -2387,7 +2397,7 @@ impl Sketch {
         if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
             return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
         }
-        self.rebuild_link(id, &lay, &points, &curves, None, &[], false, None)?;
+        self.rebuild_link(id, &lay, &points, &curves, None, &[], rebuild::PairedBy::Edge, None)?;
         self.set_link_curve_edges(id, geom, names);
         self.set_link_lost(id, false);
         Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
@@ -2619,6 +2629,7 @@ impl Sketch {
         // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
         let saved = self.is_closed_group_text_link(id).then(|| self.clone());
         let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
+        self.named_outside.0.clear();
         let result = result.and_then(|updated| {
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
                 return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
@@ -3166,7 +3177,11 @@ impl Sketch {
         // Curves that are the same geometry as held ones are those (a junction the reading left
         // open is still made again, #20280), whatever their names say.
         let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
-        let identities = if geometric.is_some() { by_place.as_slice() } else { identities };
+        let (identities, by) = if geometric.is_some() {
+            (by_place.as_slice(), rebuild::PairedBy::Edge)
+        } else {
+            (identities, if by_face { rebuild::PairedBy::Face } else { rebuild::PairedBy::Edge })
+        };
         // A picked face can have a hole where the old one had its outer side: outer sides only
         // become outer sides. Where the loops of a boundary taken only because it was picked can't
         // be told apart, nothing is matched, and the constraints on it are reported.
@@ -3175,16 +3190,25 @@ impl Sketch {
             loops::depths(cur, &old).zip(loops::depths(&lay.curves, &lay.pts))
         });
         let cur = cur.as_deref().filter(|_| depths.is_some() || !(ambiguous || unmatched));
-        self.rebuild_link(
-            id,
-            &lay,
-            &points,
-            &curves,
-            cur,
-            if one_for_one { identities } else { &[] },
-            by_face && geometric.is_none(),
-            depths.as_ref(),
-        )?;
+        // A link to one curve of another sketch follows that curve by its id, so while it reads as
+        // a spline, its one spline is the one held before however many points it was given or
+        // lost. One of the same number of points is updated in place above. Where the source was
+        // picked anew (Repair Link) the spline stands for the old one, but nothing says that it
+        // runs the same way. A spline that is now a line, or the other way round, is another
+        // curve: what is constrained on it may not fit it. So is one whose new ids the design uses
+        // already ([`Sketch::new_ids_named`]).
+        let one_spline = one_for_one
+            && geometric.is_none()
+            && matches!(cur, Some([LCurve::Spline(..)]))
+            && matches!(lay.curves.as_slice(), [LCurve::Spline(..)])
+            && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
+        let followed = if picked { rebuild::PairedBy::PickedCurve } else { rebuild::PairedBy::SketchCurve };
+        let (identities, by) = if one_spline && !self.new_ids_named(id, &lay, &points, &curves, cur, followed, depths.as_ref()) {
+            (rebuild::ONE_CURVE, followed)
+        } else {
+            (identities, by)
+        };
+        self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, by, depths.as_ref())?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
         let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();

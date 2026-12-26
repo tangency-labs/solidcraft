@@ -132,7 +132,7 @@ impl Document {
 
 /// A loft's connectors and the sketch each of its sections is drawn in (`None` for a section
 /// picked from a body's edges).
-fn connector_sections(kind: &FeatureKind) -> Option<(&[LoftConnector], Vec<Option<u64>>)> {
+pub(crate) fn connector_sections(kind: &FeatureKind) -> Option<(&[LoftConnector], Vec<Option<u64>>)> {
     match kind {
         FeatureKind::Loft { sections, connectors, .. } => Some((connectors, sections.iter().map(|s| Some(s.sketch.0)).collect())),
         FeatureKind::SurfaceLoft { sections, connectors, .. } => {

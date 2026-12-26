@@ -191,6 +191,7 @@ pub use model::MAX_CONSTRAINTS;
 pub use model::MAX_COORD;
 pub use model::MAX_CURVES;
 pub use model::MAX_POINTS;
+pub use model::NamedOutside;
 pub use model::PointExprs;
 pub use model::SPoint;
 pub use model::SharedVec;

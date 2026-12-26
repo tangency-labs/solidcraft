@@ -152,6 +152,7 @@ mod print_face;
 pub use print_face::PrintFace;
 pub mod project;
 mod project3d;
+mod projected_ids;
 pub mod render_aging;
 pub mod render_coat;
 pub mod render_job;

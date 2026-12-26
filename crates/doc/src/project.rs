@@ -4426,6 +4426,13 @@ pub(crate) fn refresh_sketch_links_with(
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
+                    // A spline with other points than before may be named by a new id elsewhere.
+                    if matches!(l.source, LinkSource::SketchCurve { .. })
+                        && let Some(id) = sketch_id
+                        && sk.link_spline_changes(&l.id, &geom)
+                    {
+                        sk.named_outside = doc.named_outside(id);
+                    }
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {

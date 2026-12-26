@@ -1105,6 +1105,19 @@ impl PartialEq for SketchFrame {
     }
 }
 
+/// The ids that the rest of a design names in a sketch and the sketch doesn't have
+/// ([`Sketch::named_outside`]). A projection that builds up to 0.73.0 made anew had such ids
+/// ([`Sketch::update_link`]). Read from the design, not a part of the sketch, so two sketches
+/// compare equal whatever they are.
+#[derive(Clone, Debug, Default)]
+pub struct NamedOutside(pub std::collections::BTreeSet<String>);
+
+impl PartialEq for NamedOutside {
+    fn eq(&self, _: &NamedOutside) -> bool {
+        true
+    }
+}
+
 /// A sketch array shared by unchanged document and undo snapshots.
 /// Mutable access detaches the array, preserving independent sketch edits.
 #[cfg_attr(not(test), derive(Clone))]
@@ -1237,6 +1250,11 @@ pub struct Sketch {
     /// Not saved; set when the sketch's links are refreshed.
     #[serde(skip)]
     pub frame: SketchFrame,
+    /// The ids of splines and points that this sketch doesn't have but that the rest of the design
+    /// names in it, for the next [`Sketch::update_link`] or [`Sketch::relink`], which takes them.
+    /// Not saved: whoever updates a link of a design's sketch reads them from the design then.
+    #[serde(skip)]
+    pub named_outside: NamedOutside,
     /// Curves drawn from formulas (#8352): the fit point splines they place, with their formulas.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::equation::saved_equations")]
     pub equations: Vec<crate::equation::EquationCurve>,
@@ -1268,6 +1286,7 @@ impl Sketch {
             wire_constraints,
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
+            named_outside: _,     // Taken when a link is updated, before the solve.
             equations,
             counters: _,
             view: _,
@@ -1325,6 +1344,7 @@ impl Sketch {
             wires_joined: false,
             plane_translation: None,
             frame: SketchFrame(None),
+            named_outside: NamedOutside::default(),
             equations: Vec::new(),
             counters: Default::default(),
             view: SketchView::default(),

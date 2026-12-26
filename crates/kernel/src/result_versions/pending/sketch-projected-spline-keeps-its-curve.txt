@@ -1,0 +1,1 @@
+sketch: a projection of a spline of another sketch keeps its curve, and what is constrained to it, when that spline gains or loses a point, so a circle held on it follows it where it stayed behind
