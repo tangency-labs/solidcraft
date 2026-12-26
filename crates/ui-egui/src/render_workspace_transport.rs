@@ -74,6 +74,7 @@ pub(super) fn glass_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         cpu_glass_controls(app, ui);
         return;
     }
+    see_through_controls(app, ui);
     let before = (app.render_workspace.view.studio.nested_media, app.render_workspace.view.studio.transmission_samples);
     let mut strata = match before.1 {
         2 => 1,
@@ -95,6 +96,47 @@ pub(super) fn glass_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::text(ui, tr!(app, "render.nested_help"), ui_kit::Text::Note("render.nested_help"));
     app.render_workspace.view.dirty |=
         before != (app.render_workspace.view.studio.nested_media, app.render_workspace.view.studio.transmission_samples);
+}
+
+/// What a see-through look without glass settings renders as. The choices are in the order of
+/// [`SeeThrough`]'s variants, thin glass first: it is the default.
+fn see_through_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use solidcraft_engine::render::see_through::SeeThrough;
+    const CHOICES: [SeeThrough; 3] = [SeeThrough::ThinGlass, SeeThrough::Opaque, SeeThrough::Refuse];
+    let before = app.render_workspace.view.studio.see_through;
+    let mut selected = CHOICES.iter().position(|choice| *choice == before).unwrap_or(0);
+    let labels = [tr!(app, "render.see_through.thin_glass"), tr!(app, "render.see_through.opaque"), tr!(app, "render.see_through.refuse")];
+    let response = ui_kit::choice_row(ui, tr!(app, "render.see_through.label"), "render_see_through", &mut selected, &labels);
+    crate::scenario::publish_target("render:see-through", response.rect);
+    if let Some(choice) = CHOICES.get(selected) {
+        app.render_workspace.view.studio.see_through = *choice;
+    }
+    ui_kit::text(ui, tr!(app, "render.see_through.help"), ui_kit::Text::Note("render.see_through.help"));
+    app.render_workspace.view.dirty |= before != app.render_workspace.view.studio.see_through;
+}
+
+/// The note for a started job whose reply says see-through looks without glass settings were
+/// rendered as thin glass or opaque: the first body, how many more, and where glass settings are.
+/// `None` when the reply reports none.
+pub(super) fn see_through_note(reply: &serde_json::Value) -> Option<String> {
+    see_through_looks_note(reply.get("see_through_looks")?)
+}
+
+/// The note for a reply's `see_through_looks`, in this thread's language: call it where the text
+/// is shown, not on a worker thread, which has no language of its own.
+pub(super) fn see_through_looks_note(looks: &serde_json::Value) -> Option<String> {
+    let body = looks.get("body")?.as_str()?;
+    let others = looks.get("others")?.as_u64()?;
+    let key = match (looks.get("rendered_as")?.as_str()?, others) {
+        ("thin_glass", 0) => "render.see_through.note_thin_glass_one",
+        ("thin_glass", _) => "render.see_through.note_thin_glass_other",
+        ("opaque", 0) => "render.see_through.note_opaque_one",
+        ("opaque", _) => "render.see_through.note_opaque_other",
+        ("thin_glass_and_opaque", 0) => "render.see_through.note_both_one",
+        ("thin_glass_and_opaque", _) => "render.see_through.note_both_other",
+        _ => return None,
+    };
+    Some(solidcraft_ui_text::format(key, &[("body", body), ("count", &others.to_string())]))
 }
 
 fn caustics_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
