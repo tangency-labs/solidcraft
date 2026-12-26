@@ -150,6 +150,15 @@ thread_local! {
     /// The area round the section, the arrows and the arc whose presses the hot points took last
     /// frame (screen), for [`contains_pointer`].
     static OWNED: RefCell<Vec<egui::Rect>> = const { RefCell::new(Vec::new()) };
+    /// `DRAWN` and `OWNED` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: RefCell<crate::per_view::Kept<Pos2>> = const { RefCell::new(crate::per_view::Kept::new()) };
+    static OWNED_KEPT: RefCell<crate::per_view::Kept<egui::Rect>> = const { RefCell::new(crate::per_view::Kept::new()) };
+}
+
+/// The handles and their area are those view `to` drew ([`crate::per_view`]).
+pub(super) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
+    crate::per_view::turn(&OWNED, &OWNED_KEPT, from, to);
 }
 
 /// Is `p` on a handle of the open Frame Member dialog's section, or in the area round the section,

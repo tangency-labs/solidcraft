@@ -1094,6 +1094,8 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
 
 thread_local! {
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+    /// `DRAWN` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: RefCell<crate::per_view::Kept<Drawn>> = const { RefCell::new(crate::per_view::Kept::new()) };
     /// What each view (`View`: its window and canvas, and its tile) drew the last time it
     /// painted: with Model tiles side by side, or two windows, another view paints between a
     /// view's press and its own paint, so `DRAWN` then holds that view's values, not the pressed
@@ -1449,6 +1451,11 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// A view: the window it is in and its canvas. Two windows can have canvases at the same place
 /// in their own coordinates, so the canvas alone does not tell them apart.
 pub(crate) type View = (egui::ViewportId, Rect);
+
+/// The sketch's dimensions are those view `to` drew ([`crate::per_view`]).
+pub(crate) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
+}
 
 /// Remember what `view` drew this frame, for picking (see `DRAWN_IN`).
 #[cfg(test)]

@@ -95,6 +95,8 @@ thread_local! {
     static TIE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Where each symbol was drawn last (screen), what a press picks.
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+    /// `DRAWN` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: RefCell<crate::per_view::Kept<Drawn>> = const { RefCell::new(crate::per_view::Kept::new()) };
 }
 
 /// One symbol as it was drawn last (screen).
@@ -309,6 +311,11 @@ pub(crate) fn drawn_arrow(id: u64) -> Option<Pos2> {
 #[cfg(test)]
 pub(crate) fn drawn_glow(id: u64) -> bool {
     DRAWN.with(|d| d.borrow().iter().any(|drawn| drawn.id == id && drawn.glow))
+}
+
+/// The symbols are those view `to` drew ([`crate::per_view`]).
+pub(crate) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
 }
 
 /// The symbol drawn last under `at` (screen), the top one where symbols overlap.

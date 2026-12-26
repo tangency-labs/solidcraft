@@ -246,8 +246,16 @@ thread_local! {
     /// [`contains_pointer`]: navigation and Select Other's press-and-hold run before the handles
     /// are drawn. A place held still is drawn (the value box keeps off it) but takes no press.
     static DRAWN: std::cell::RefCell<Vec<(Pos2, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `DRAWN` of the other views ([`crate::per_view`]).
+    static DRAWN_KEPT: std::cell::RefCell<crate::per_view::Kept<(Pos2, bool)>> = const { std::cell::RefCell::new(crate::per_view::Kept::new()) };
     /// The ring's screen centre last frame, for [`yield_box`].
     static RING_ABOUT: std::cell::Cell<Option<Pos2>> = const { std::cell::Cell::new(None) };
+}
+
+/// The handles are those view `to` drew ([`crate::per_view`]).
+pub(crate) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&DRAWN, &DRAWN_KEPT, from, to);
+    frame_anchor::turn_view(from, to);
 }
 
 /// Is `p` on a placement handle of the open dialog (as drawn last frame)?

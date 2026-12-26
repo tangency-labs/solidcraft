@@ -268,6 +268,7 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         tile.set_clip_rect(ui.clip_rect().intersect(if is_ground && !render_ground { area } else { frame }));
         app.viewport.tile = Some(slot(id));
         app.viewport.card = !is_ground;
+        crate::per_view::turn_to((ui.ctx().viewport_id(), slot(id)));
         if is_ground {
             app.viewport.bleed = (!render_ground).then_some(area);
             // A point short of them, in the gap: what the views drew is told apart by rectangles that don't touch
