@@ -72,8 +72,9 @@ pub trait CarryOnOps {
         b: &Self::Body,
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
-    /// The sheet of the asked body's face `c`, whole over the feet of the pins and bosses that
-    /// stand on it, as a round that covers one fills the space above it, and what stands there
+    /// The sheet of the asked body's face `c` and the faces it runs on into in its own plane
+    /// ([`Raised::faces`]), whole over the feet of the pins and bosses that stand on them, as a
+    /// round that covers one fills the space above it, and what stands there
     /// ([`super::raised_ordered`]).
     ///
     /// # Errors

@@ -16,6 +16,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
+use solidcraft_kernel_api::picks::{EdgeBeside, EdgeSought};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -1022,18 +1023,22 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
             // it is.
             Err(_) => solidcore_ops::Raised::default(),
         };
+        // the face itself and the pieces of it a split left, by their indices, for one sheet
+        let picked: Vec<(usize, bool)> =
+            if raised.faces.is_empty() { vec![(c.face, false)] } else { raised.faces.iter().map(|&f| (f, false)).collect() };
         if raised.rims.is_empty() {
-            // the face itself, by its index, for its sheet
-            return Ok((crate::surfaces::taken(self.body, &rec.rec, &[(c.face, false)])?, raised));
+            return Ok((crate::surfaces::taken(self.body, &rec.rec, &picked)?, raised));
         }
         let mut whole = Brep::clone(&rec.rec);
-        if let Some(f) = whole.faces.get_mut(c.face) {
-            f.loops.retain(|l| match l {
-                solidcore_record::brep::Loop::Edges { edges } => !edges.iter().any(|u| raised.rims.contains(&(u.edge as usize))),
-                solidcore_record::brep::Loop::Vertex { .. } => true,
-            });
+        for &(face, _) in &picked {
+            if let Some(f) = whole.faces.get_mut(face) {
+                f.loops.retain(|l| match l {
+                    solidcore_record::brep::Loop::Edges { edges } => !edges.iter().any(|u| raised.rims.contains(&(u.edge as usize))),
+                    solidcore_record::brep::Loop::Vertex { .. } => true,
+                });
+            }
         }
-        Ok((crate::surfaces::taken(self.body, &whole, &[(c.face, false)])?, raised))
+        Ok((crate::surfaces::taken(self.body, &whole, &picked)?, raised))
     }
 
     fn pieces(&self, b: &Body) -> Result<Vec<Body>> {
@@ -1679,25 +1684,94 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
 /// chamfer of the edges, as for [`chamfer_max_why`]: where SMLib fails a chamfer too large for
 /// the faces beside its edges inside the blend (status 1001) instead of refusing it as too large,
 /// a candidate that builds says it was its size (#18545).
+///
+/// By an angle the candidates are sampled, not proved ([`solidcore_ops::session::trying_sizes`]):
+/// near the largest that fits the proof takes seconds a strip, and the search builds about ten.
+/// The first that is proved of the sizes 5, 10, 20 and 50% below the one found is the answer. The
+/// one found itself is not tried: that near the limit its proof ran half a minute to two minutes
+/// and failed. Where no size builds, or none is proved, the search ends without one.
 pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<FitSearch> {
     let first = first.into();
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
     let a = attempts::begin("app.fit.chamfer_sides_max");
-    let blend = |scale: f64| {
+    let build = |scale: f64| {
         let side = match side {
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
-        chamfer_sides_carrying_face(body, edges, d1 * scale, side, first)
+        chamfer_sides_in_full(body, edges, d1 * scale, side, first)
     };
-    // As the equal chamfer: on a post's rim the largest size is known (#38749).
-    let out = match largest_on_a_rim(1.0, blend) {
-        Ok(Some((_, round))) => Ok(round),
-        Ok(None) => largest_that_fits(1.0, None, |scale| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || blend(scale))),
-        Err(e) => Err(e),
+    let out = match side {
+        // As the equal chamfer: on a post's rim the largest size is known (#38749).
+        ChamferSide::Distance(_) => match largest_on_a_rim(1.0, build) {
+            Ok(Some((_, round))) => Ok(round),
+            Ok(None) => largest_that_fits(1.0, None, |scale| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || build(scale))),
+            Err(e) => Err(e),
+        },
+        // The rim knows no largest size by an angle.
+        ChamferSide::Angle(_) => largest_tried_then_proved(build),
     };
     a.end(&out);
     out
+}
+
+/// Whether the chamfer of `distance` and `angle`, a distance a refusal named, builds: the kernel
+/// names its estimate there, not a size it built. One held station by station is tried sampled
+/// first, and 5% larger too: named closer than that to the largest that fits, it takes a minute
+/// and more to prove or to fail, so it does not count as building and
+/// [`chamfer_sides_max_why`] looks for one that does.
+pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f64, first: impl Into<FirstFace>) -> bool {
+    use solidcore_ops::session::{chamfers_held_stationwise, trying_sizes};
+    let first = first.into();
+    let builds = |d: f64| chamfer_sides_in_full(body, edges, d, ChamferSide::Angle(angle), first).is_ok();
+    let held = chamfers_held_stationwise();
+    if !trying_sizes(|| builds(distance)) {
+        return false;
+    }
+    // any other chamfer is built in full either way
+    chamfers_held_stationwise() == held || (trying_sizes(|| builds(1.05 * distance)) && builds(distance))
+}
+
+/// How far below the largest size tried the proof starts, and where it goes on when it fails. At
+/// 1% and 2% below, one proof took up to ten times as long as at 5%, and then failed.
+const PROVED_BELOW: [f64; 4] = [0.95, 0.9, 0.8, 0.5];
+
+/// [`chamfer_sides_max_why`]'s search by an angle: the sizes tried, then the first of
+/// [`PROVED_BELOW`] that is proved. Where none is, or the size found is so small that its first
+/// step down is less than one of the search's, it names no size: the refusal stands as it was.
+fn largest_tried_then_proved(build: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    let mut tried = solidcore_ops::session::trying_sizes(|| largest_that_fits(1.0, None, &build))?;
+    // sampling accepts what the proof does and more: where no size passes it, none is proved
+    let Some((largest, _)) = tried.found.take() else {
+        return Ok(tried);
+    };
+    let step = solidcore_ops::fit_step(1.0);
+    if largest * (1.0 - PROVED_BELOW[0]) >= step {
+        for back in PROVED_BELOW {
+            let scale = (largest * back / step * (1.0 + 1e-12)).floor() * step;
+            match solidcore_ops::with_estimated_sizes(|| fit_candidate(scale, &build)) {
+                Ok(proved) => return Ok(FitSearch { found: Some((scale, proved)), smallest_refused: None, tried: tried.tried }),
+                Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
+                Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(FitSearch { found: None, smallest_refused: None, tried: tried.tried })
+}
+
+/// One candidate of a search, checked as it is built whatever the evaluation's validation mode
+/// (`crate::validation`): it fits only as a body SMLib's check accepts.
+fn fit_candidate(at: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Body> {
+    let mut a = attempts::begin("app.fit.candidate");
+    a.note("size", &at);
+    let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(at)).0;
+    a.end(&outcome);
+    outcome
+}
+
+fn search_cancelled() -> KernelError {
+    crate::watch::cancelled_error("the search for the largest size that fits")
 }
 
 /// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
@@ -1750,7 +1824,7 @@ fn searched(
     let stopped = std::cell::Cell::new(false);
     let cancelled = || {
         stopped.set(true);
-        crate::watch::cancelled_error("the search for the largest size that fits")
+        search_cancelled()
     };
     let candidate = |at: f64| -> Result<Body> {
         // Stopped by its watch (the user or an agent cancelled the evaluation): no further
@@ -1758,12 +1832,7 @@ fn searched(
         if crate::watch::cancelled() {
             return Err(cancelled());
         }
-        // A candidate fits only as a body SMLib's check accepts: each is checked as it is built,
-        // whatever the evaluation's validation mode (`crate::validation`).
-        let mut a = attempts::begin("app.fit.candidate");
-        a.note("size", &at);
-        let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(at)).0;
-        a.end(&outcome);
+        let outcome = fit_candidate(at, &blend);
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
             return Err(cancelled());
@@ -2262,12 +2331,35 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
 /// ([`first_face_normal`]), and the angle is from that face: the body with the face carried on
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
+///
+/// By an angle the size is sampled first: a little past the largest that fits, the proof of one
+/// held station by station ran for a minute before it failed (28 s a try, two tries), and
+/// sampling refuses it as too large in 0.2 s. That refusal is the answer. One the sampling
+/// builds, or refuses otherwise, is built and proved.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+    use solidcore_ops::session::{chamfers_held_stationwise, tries_sizes, trying_sizes};
+    let first = first.into();
+    if matches!(side, ChamferSide::Angle(_)) && !tries_sizes() {
+        let held = chamfers_held_stationwise();
+        let tried = trying_sizes(|| chamfer_sides_in_full(body, edges, d1, side, first));
+        // any other chamfer is built in full either way
+        if chamfers_held_stationwise() == held || matches!(tried, Err(KernelError::TooLarge(_))) {
+            return tried;
+        }
+        if crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("chamfer"));
+        }
+    }
+    chamfer_sides_in_full(body, edges, d1, side, first)
+}
+
+/// [`chamfer_sides_carrying_face`] without the sampling first.
+fn chamfer_sides_in_full(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Result<Body> {
     let mut op = attempts::begin("app.chamfer_sides");
     op.note("picks", &edges.len());
     op.note("d1", &d1);
     op.note("side", &format_args!("{side:?}"));
-    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, first.into());
+    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, first);
     op.end(&out);
     out
 }
@@ -2390,6 +2482,265 @@ fn face_singled_out(ops: &solidcore_ops::Body, order: &solidcore_ops::Order, e: 
 /// edge (a cylinder's seam at its rim), the sharp edge. Picks that find no edge are refused.
 pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     crate::blend_smlib::picked_edges(body, picks).map(|(edges, _)| edges)
+}
+
+/// The least cosine between the direction an edge runs in and the one sought for the two to run
+/// the same way ([`blend_edges_along`]): 30 degrees. An edge that crosses the one sought, as the
+/// arc at the end of a round crosses the corner it rounded, is far past it. A rim moved off its
+/// own hole's axis turns by less while it is moved by no more than half its radius.
+const SAME_WAY: f64 = 0.866_025_403_784_438_6;
+
+/// The same for an edge that lies beside the point sought and is the nearest one there: 60 degrees.
+/// A boss that stands turned has its edge there; the edges that end at the copied one's corner
+/// cross it at a right angle.
+const TURNED: f64 = 0.5;
+
+/// How far along the copied edge, as a part of the way to its farther end, an edge turned further may
+/// lie. One that ends at the copied one's corner lies about the whole way off.
+const BEFORE_ITS_END: f64 = 0.75;
+
+/// How wide a chamfer may be beside the narrower of the two faces it joins ([`left_by_a_chamfer`]).
+/// The sides of an octagon are as wide as each other, and none of them is a chamfer.
+const NARROWER: f64 = 0.9;
+
+/// The least cosine for the two sides of a chamfer to run alike ([`left_by_a_chamfer`]): 10 degrees,
+/// as one that widens has them.
+const ALONG: f64 = 0.984_807_753_012_208;
+
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at. That is
+/// the edge [`blend_edges`] takes at the point sought, blended there, where it runs through that
+/// point and the same way. Otherwise it is the edge nearest across it, its line or circle
+/// continued past its ends, of the edges that are no seam and no smooth join, are within a blend's
+/// reach of a pick, and either:
+/// - lie beside the point and are turned from the copied edge by no more than [`TURNED`];
+/// - are nearer than any of those and turned further, about the normal of a face of theirs, as on a
+///   boss that stands turned, or a whole rim. Out at the copied edge's end ([`BEFORE_ITS_END`]), or
+///   beside a blend that is there already ([`blended_beside`]), such an edge is not taken, and
+///   neither is the next one: `None`;
+/// - run the same way ([`SAME_WAY`]) and lie beside some of the copied edge, not wholly past its
+///   end, where the next edge along one line begins.
+///
+/// An edge that lies past its end from the point and runs on smoothly into one that lies beside it is
+/// left out: the round end of a short slot, near its straight side, is not another edge to choose.
+///
+/// Of edges along one line it is the nearer, and it is blended at its middle. `None` where there is
+/// no such edge, where two are equally near (unless one runs on smoothly into the other), and where
+/// the nearest one is what a chamfer left of the edge sought ([`left_by_a_chamfer`]). Picks near no
+/// edge at all are refused, as [`blend_edges`] refuses them.
+pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+    let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
+    let mut found = Vec::with_capacity(sought.len());
+    for (s, e) in sought.iter().zip(blend_edges(body, &at)?) {
+        found.push(if edge_runs_through(body, e, s)? { Some((e, s.at)) } else { None });
+    }
+    let missing: Vec<Vec3> = sought.iter().zip(&found).filter(|(_, f)| f.is_none()).map(|(s, _)| s.at).collect();
+    if missing.is_empty() {
+        return Ok(found);
+    }
+    let mut near = crate::blend_smlib::edges_near(body, &missing)?.into_iter();
+    for (s, slot) in sought.iter().zip(&mut found) {
+        if slot.is_none() {
+            *slot = nearest_across(body, &near.next().unwrap_or_default(), s)?;
+        }
+    }
+    Ok(found)
+}
+
+/// Whether edge `e` runs through the point sought, within the body's and that edge's tolerance and
+/// the rounding of moving it there, and the way sought.
+fn edge_runs_through(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
+    let allowed = body.tolerance() + body.edge_tolerance(e).unwrap_or(0.0) + 1e-12 * (1.0 + s.at.len());
+    if crate::curvature_comb::edge_distance(body, e, s.at)?.is_none_or(|d| d > allowed) {
+        return Ok(false);
+    }
+    Ok(crate::curvature_comb::edge_beside(body, e, s.at)?.is_none_or(|b| same_way(&b, s)))
+}
+
+fn same_way(b: &EdgeBeside, s: &EdgeSought) -> bool {
+    within(b, s, SAME_WAY)
+}
+
+/// Whether the edge runs within the angle of cosine `least` of the way sought.
+fn within(b: &EdgeBeside, s: &EdgeSought, least: f64) -> bool {
+    s.along.is_none_or(|a| solidcore_ops::measure::directions_aligned(a.direction.into(), b.direction.into(), least, true))
+}
+
+/// Whether the edge has a face that looks the same way as one of the copied edge's faces: the two
+/// are turned from each other about that face's normal.
+fn turned_about_a_face(b: &EdgeBeside, s: &EdgeSought) -> bool {
+    let (Some(own), Some(sought)) = (b.normals, s.along.and_then(|a| a.normals)) else { return false };
+    own.iter().any(|n| sought.iter().any(|m| solidcore_ops::measure::directions_aligned((*n).into(), (*m).into(), ALONG, true)))
+}
+
+/// Whether edge `e` is a side of a chamfer that took the edge sought away: another edge runs along the
+/// far side of one of its faces, and the faces beyond the two meet at an angle nearer the copied
+/// edge's own than the faces of `e` do. Where `e` runs the way sought, the line where those two would
+/// meet is also nearer to the point than `e`: over the narrow top of a ridge it is far off. Where `e`
+/// is turned, the point may lie well beside the old edge, and that face is narrower than both instead.
+/// A face that looks the way of one of the copied edge's own faces is no chamfer, however narrow: the
+/// top of a ridge.
+fn left_by_a_chamfer(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
+    let turn = |[a, b]: [Vec3; 2]| solidcore_ops::measure::cosine_between(a.into(), b.into());
+    let Some(sought) = s.along.and_then(|a| a.normals) else { return Ok(false) };
+    let want = turn(sought);
+    let Some([one, two]) = crate::curvature_comb::edge_normals(body, e, s.at)? else { return Ok(false) };
+    let Some(own) = crate::curvature_comb::edge_beside(body, e, s.at)? else { return Ok(false) };
+    let Some(on) = crate::curvature_comb::edge_closest_point(body, e, s.at)? else { return Ok(false) };
+    let off = (turn([one.1, two.1]) - want).abs();
+    for ((chamfer, looks), (beside, normal)) in [(one, two), (two, one)] {
+        if sought.iter().any(|n| turn([looks, *n]) >= ALONG) {
+            continue;
+        }
+        for other in edges_of_face(body, chamfer) {
+            if other == e {
+                continue;
+            }
+            let Some(far) = crate::curvature_comb::edge_beside(body, other, s.at)? else { continue };
+            if !solidcore_ops::measure::directions_aligned(own.direction.into(), far.direction.into(), ALONG, true) {
+                continue;
+            }
+            let Some([a, b]) = crate::curvature_comb::edge_normals(body, other, s.at)? else { continue };
+            let (beyond, far_normal) = if a.0 == chamfer { b } else { a };
+            // equally near is no sign: a side of a hexagon between two others
+            if (turn([normal, far_normal]) - want).abs() + 1e-6 >= off {
+                continue;
+            }
+            let Some(foot) = crate::curvature_comb::edge_closest_point(body, other, s.at)? else { continue };
+            if within(&own, s, ALONG) {
+                let meeting =
+                    solidcore_ops::measure::distance_to_meeting_line(s.at.into(), (on.into(), normal.into()), (foot.into(), far_normal.into()));
+                if meeting.is_some_and(|d| d < own.across) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let width = solidcore_ops::measure::distance_to_line(on.into(), own.direction.into(), foot.into());
+            let narrower = width_from(body, beside, on, own.direction)?.min(width_from(body, beyond, foot, far.direction)?);
+            if width < NARROWER * narrower {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn edges_of_face(body: &Body, face: usize) -> Vec<usize> {
+    let loops = body.topology().face_edge_loops(face).unwrap_or_default();
+    loops.into_iter().flatten().filter_map(|(e, _)| usize::try_from(e).ok()).collect()
+}
+
+/// How far face `face` reaches from the line through `on` along `direction`, by points of its edges.
+fn width_from(body: &Body, face: usize, on: Vec3, direction: Vec3) -> Result<f64> {
+    let mut most = 0.0_f64;
+    for e in edges_of_face(body, face) {
+        for p in crate::curvature_comb::edge_quarters(body, e)?.into_iter().flatten() {
+            most = most.max(solidcore_ops::measure::distance_to_line(on.into(), direction.into(), p.into()));
+        }
+    }
+    Ok(most)
+}
+
+/// Whether edge `e` lies out at the end of the copied edge, seen from the point sought. A closed edge
+/// ends nowhere.
+fn at_the_end(body: &Body, e: usize, b: &EdgeBeside, s: &EdgeSought) -> Result<bool> {
+    let Some((along, end)) = s.along.and_then(|a| Some((a.direction, a.to_end?))) else { return Ok(false) };
+    if b.to_end.is_none() {
+        return Ok(false);
+    }
+    let Some(foot) = crate::curvature_comb::edge_closest_point(body, e, s.at)? else { return Ok(true) };
+    Ok(solidcore_ops::measure::distance_along(s.at.into(), along.into(), foot.into()) >= BEFORE_ITS_END * end)
+}
+
+/// Whether something beside the point sought tells that the edge there is blended already, for an
+/// edge `across` from it that is turned past [`TURNED`]: a smooth join nearer than that edge or
+/// running the way sought, or a side of a chamfer among `fit`.
+fn blended_beside(body: &Body, hidden: &[usize], fit: &[(usize, EdgeBeside)], across: f64, s: &EdgeSought) -> Result<bool> {
+    let tie = (body.size() * 1e-6).max(1e-6);
+    for &e in hidden {
+        // (a seam has one face)
+        if crate::curvature_comb::edge_normals(body, e, s.at)?.is_none() {
+            continue;
+        }
+        let Some(b) = crate::curvature_comb::edge_beside(body, e, s.at)? else { continue };
+        if b.past <= tie && (b.across <= across || same_way(&b, s)) {
+            return Ok(true);
+        }
+    }
+    for (e, _) in fit {
+        if left_by_a_chamfer(body, *e, s)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether edge `e` lies on the line or circle of edge `of`, continued past its ends: three points
+/// of `e` do, within `tie`. One could be where the two cross.
+fn on_the_curve_of(body: &Body, of: usize, e: usize, tie: f64) -> Result<bool> {
+    let Some(points) = crate::curvature_comb::edge_quarters(body, e)? else { return Ok(false) };
+    for p in points {
+        if crate::curvature_comb::edge_beside(body, of, p)?.is_none_or(|b| b.across > tie) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Of the edges `near`, the one [`blend_edges_along`] takes for `s`, with its middle.
+fn nearest_across(body: &Body, near: &crate::blend_smlib::EdgesNear, s: &EdgeSought) -> Result<Option<(usize, Vec3)>> {
+    let tie = (body.size() * 1e-6).max(1e-6);
+    let mut fit: Vec<(usize, EdgeBeside)> = Vec::new();
+    let mut turned: Option<(usize, EdgeBeside)> = None;
+    for &e in &near.sharp {
+        let Some(b) = crate::curvature_comb::edge_beside(body, e, s.at)? else { continue };
+        let takes = if b.past <= tie {
+            within(&b, s, TURNED)
+        } else {
+            same_way(&b, s) && s.along.and_then(|a| a.to_end).is_none_or(|end| b.past + tie < end)
+        };
+        if takes {
+            fit.push((e, b));
+        } else if b.past <= tie && turned_about_a_face(&b, s) && turned.is_none_or(|(_, t)| b.across < t.across) {
+            turned = Some((e, b));
+        }
+    }
+    // An edge past its end that runs on smoothly from one beside the point is that one's next piece.
+    if fit.len() > 1 {
+        let mut next: Vec<usize> = Vec::new();
+        for &(e, _) in fit.iter().filter(|(_, b)| b.past <= tie) {
+            next.extend(chain_of(body, &[e], &[])?);
+        }
+        fit.retain(|(e, b)| b.past <= tie || !next.contains(e));
+    }
+    let nearest = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)).copied();
+    if let Some((e, b)) = turned.filter(|(_, t)| nearest.is_none_or(|(_, n)| t.across + tie < n.across)) {
+        if at_the_end(body, e, &b, s)? || left_by_a_chamfer(body, e, s)? || blended_beside(body, &near.hidden, &fit, b.across, s)? {
+            return Ok(None);
+        }
+        return Ok(crate::curvature_comb::edge_middle(body, e)?.map(|middle| (e, middle)));
+    }
+    let Some((nearest, near)) = nearest else { return Ok(None) };
+    // the pieces of the nearest edge's own line or circle, and how far past each the point lies
+    let mut pieces = vec![(nearest, near.past)];
+    for &(e, b) in fit.iter().filter(|(e, _)| *e != nearest) {
+        if on_the_curve_of(body, nearest, e, tie)? {
+            pieces.push((e, b.past));
+        } else if b.across <= near.across + tie {
+            return Ok(None);
+        }
+    }
+    let Some(&(taken, past)) = pieces.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return Ok(None) };
+    if pieces.iter().any(|(e, p)| *e != taken && *p <= past + tie) {
+        // as near to two pieces: one blend takes both where they join smoothly, else it is a guess
+        let chain = chain_of(body, &[taken], &[])?;
+        if pieces.iter().any(|(e, p)| *p <= past + tie && !chain.contains(e)) {
+            return Ok(None);
+        }
+    }
+    if left_by_a_chamfer(body, taken, s)? {
+        return Ok(None);
+    }
+    Ok(crate::curvature_comb::edge_middle(body, taken)?.map(|middle| (taken, middle)))
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
@@ -3703,6 +4054,43 @@ mod tests {
         let added = m.volume - crate::measure(&body).unwrap().volume;
         assert!(m.shells == 1 && added > 0.0 && added < 2.0 * length * d * d / 2.0, "added {added}");
         assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
+    }
+
+    /// #40403: a wall split into flat pieces, as a cut across a bend line leaves it on an unfolded
+    /// sheet, is one wall: a chamfer or round of 3 in the inside corner `d` before the split keeps
+    /// all it adds, 3 x 3 / 2 a mm of the corner's height, or (1 - pi / 4) x 3 x 3. It stopped at the
+    /// split (d = 1: 5 of 9 mm³ on a plate 2 thick). Where the split is past the blend it is
+    /// SMLib's own.
+    #[test]
+    fn a_concave_blend_runs_on_past_a_split_of_its_wall() {
+        let corner = [[-20.0, -20.0], [30.0, -20.0], [30.0, 0.0], [0.0, 0.0], [0.0, 20.0], [-20.0, 20.0]];
+        let corner = corner.map(|[x, y]| Vec2::new(x, y));
+        let region = Region2 { outer: Loop2::polygon(&corner), holes: vec![] };
+        let floor = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        for h in [2.0, 12.0] {
+            let whole = crate::build::extrude(&floor, std::slice::from_ref(&region), 0.0, h).unwrap().remove(0);
+            let before = crate::measure(&whole).unwrap().volume;
+            let pick = Vec3::new(0.0, 0.0, h / 2.0);
+            for d in [4.0, 2.0, 1.0, 0.5] {
+                let across = Plane { origin: Vec3::new(0.0, d, 0.0), x: Vec3::Z, y: Vec3::X };
+                let across = crate::splitface::SplitTool::Plane(across);
+                let crossed: Vec<usize> = (0..whole.face_count()).filter(|&f| crate::splitface::split_faces(&whole, &[f], &across).is_ok()).collect();
+                let body = crate::splitface::split_faces(&whole, &crossed, &across).unwrap();
+                assert_eq!(body.face_count(), whole.face_count() + 4, "h {h}, d {d}");
+                let blends = [
+                    ("chamfer", chamfer_carrying_face(&body, &[pick], 3.0), 4.5),
+                    ("round", fillet_carrying(&body, &[pick], 3.0, FilletTurn::Mitre).map(|(b, _)| b), (1.0 - std::f64::consts::FRAC_PI_4) * 9.0),
+                ];
+                for (what, out, section) in blends {
+                    let out = out.unwrap_or_else(|e| panic!("{what}, h {h}, d {d}: {e}"));
+                    assert!(out.validity().is_empty(), "{what}, h {h}, d {d}: {:?}", out.validity());
+                    let added = crate::measure(&out).unwrap().volume - before;
+                    assert!((added - section * h).abs() < 1e-6 * h, "{what}, h {h}, d {d}: {added}");
+                    // (the wall behind stays in its two pieces)
+                    assert!(out.face_count() > whole.face_count() + 1, "{what}, h {h}, d {d}: {} faces", out.face_count());
+                }
+            }
+        }
     }
 
     /// The carried-on sequence checks each step as it is built, whatever the evaluation around it
@@ -5110,6 +5498,72 @@ mod tests {
             assert_eq!(search.found.map(|f| f.0), Some(0.001), "hint {hint:?}");
             assert!(search.tried <= 22, "{} blends", search.tried);
         }
+    }
+
+    /// The search by an angle proves no size twice and no more than four, the first 5% below the
+    /// largest that passed the sampling. Where none is proved, or that one is within a step or two
+    /// of nothing, no size is named and no refusal is given for one: the caller's own stands.
+    #[test]
+    fn a_search_by_an_angle_proves_a_few_sizes_below_the_one_it_found() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let run = |sampled: f64, proved: f64| {
+            let proofs = std::cell::RefCell::new(Vec::new());
+            let search = largest_tried_then_proved(|scale| {
+                let trying = solidcore_ops::session::tries_sizes();
+                if !trying {
+                    proofs.borrow_mut().push((scale * 1000.0).round());
+                }
+                if scale <= (if trying { sampled } else { proved }) + 1e-9 { Ok(body.clone()) } else { Err(KernelError::Failed("not proved".into())) }
+            })
+            .unwrap();
+            (search.found.map(|(scale, _)| (scale * 1000.0).round()), search.smallest_refused.is_some(), proofs.into_inner())
+        };
+        assert_eq!(run(0.3, 0.3), (Some(285.0), false, vec![285.0]));
+        assert_eq!(run(0.3, 0.25), (Some(240.0), false, vec![285.0, 270.0, 240.0]));
+        assert_eq!(run(0.3, 0.0), (None, false, vec![285.0, 270.0, 240.0, 150.0]));
+        assert_eq!(run(0.003, 0.0), (None, false, vec![]));
+        assert_eq!(run(0.0, 0.0), (None, true, vec![]), "none builds even sampled: the smallest tried is given");
+    }
+
+    /// A rounded rectangle's prism (19.01 x 12.47, corners 0.5) leaning 2 degrees, cut square at
+    /// the heights 0 and 10, its rim at the top chamfered by a distance and 30 degrees. 0.8 is a little past the largest that fits: the proof of it ran 28 s
+    /// on two cores before it failed, twice. It is refused by the sampling alone, for no more than
+    /// the work the sampling takes; 0.7, which fits, is proved.
+    #[test]
+    fn a_distance_angle_chamfer_a_little_too_large_is_refused_without_the_proof() {
+        use solidcore_ops::{fuel, session::trying_sizes};
+        let (x, y, r) = (9.505645770165177, 6.233228692674415, 0.5);
+        let corner = |cx: f64, cy: f64, start: f64| Seg2::Arc { center: Vec2::new(cx, cy), radius: r, start, sweep: PI / 2.0 };
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let outer = Loop2 {
+            segs: vec![
+                line([x, r - y], [x, y - r]),
+                corner(x - r, y - r, 0.0),
+                line([x - r, y], [r - x, y]),
+                corner(r - x, y - r, PI / 2.0),
+                line([-x, y - r], [-x, r - y]),
+                corner(r - x, r - y, PI),
+                line([r - x, -y], [x - r, -y]),
+                corner(x - r, r - y, 1.5 * PI),
+            ],
+        };
+        let (sin, cos) = (0.03489949670250097, 0.9993908270190958);
+        let plane = Plane { origin: Vec3::new(-40.0 * sin, 0.0, -40.0 * cos), x: Vec3::new(cos, 0.0, -sin), y: Vec3::Y };
+        let prism = crate::build::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, 120.0).unwrap().pop().unwrap();
+        let slab = crate::box_solid(Vec3::new(-60.0, -60.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
+        let post = crate::boolean(&prism, &slab, crate::BoolOp::Intersect).unwrap().unwrap();
+        // the middles of the walls and rounds, carried along the prism to the height 10
+        let k = r * (1.0 - 0.5_f64.sqrt());
+        let rim = [[x, 0.0], [0.0, y], [-x, 0.0], [0.0, -y], [x - k, y - k], [k - x, y - k], [k - x, k - y], [x - k, k - y]]
+            .map(|[a, b]| Vec3::new((a + 10.0 * sin) / cos, b, 10.0));
+        let chamfer = |d: f64| chamfer_sides_carrying_face(&post, &rim, d, ChamferSide::Angle(PI / 6.0), true);
+        let (sampled, sampling) = fuel::counting(|| trying_sizes(|| chamfer(0.8)));
+        let (refused, work) = fuel::counting(|| chamfer(0.8));
+        assert!(matches!(sampled, Err(KernelError::TooLarge(_))), "{:?}", sampled.map(|_| ()));
+        assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{:?}", refused.map(|_| ()));
+        assert!(work <= sampling + sampling / 10, "{work} against the sampling's {sampling}");
+        let built = chamfer(0.7).unwrap();
+        assert!(crate::measure(&built).unwrap().volume < crate::measure(&post).unwrap().volume);
     }
 
     #[test]

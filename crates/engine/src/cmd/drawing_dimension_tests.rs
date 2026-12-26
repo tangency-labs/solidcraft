@@ -800,6 +800,106 @@ fn a_linear_dimension_measures_from_a_holes_centre() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// The centre of an edge the view sees as a circle, though the model's curve is not one (where a
+/// cross hole meets a cylinder): a Ø20 post 30 tall on the origin with a Ø6 hole through it along
+/// Y at height 15. On the front view the hole's rim on the post's near side is drawn as a circle
+/// of radius 3 about (0, 15), and `radial` reads its Ø6.00 (#25975 family). `{centre}` of it must
+/// work too: its centre sits at height 15, so a linear dimension from the centre of the post's
+/// foot circle (0, 0, 0) up to it, vertical, reads 15 - 0 = 15.00.
+#[test]
+fn a_centre_of_an_edge_round_in_the_view_though_not_in_the_model_is_measured_from() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let rim = json!([3.0, -(91f64).sqrt(), 15.0]);
+    reads(&add(&mut s, view, json!({"radial": {"edge": rim, "diameter": true}})), 6.0, "⌀6.00");
+    let foot = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}});
+    let up = add(&mut s, view, json!({"linear": {"a": foot, "b": {"centre": rim}, "direction": "vertical"}}));
+    reads(&up, 15.0, "15.00");
+}
+
+/// The issue's other case (#35510): a post of radius 10 on the Z axis cut by a plane tilted 30°
+/// about X (the plane z cos 30° - y sin 30° = 20). Its cut edge is an ellipse in the model, but
+/// the top view, looking along the post's axis, draws it as the post's circle: Ø20.00, centred on
+/// the axis at (0, 0) whatever the tilt. A `{centre}` from that edge to the centre of a pin of
+/// radius 2 standing at (25, 7) reads the closed-form 25.00 across and 7.00 up the view.
+#[test]
+fn a_slanted_cuts_edge_seen_along_the_post_is_measured_from_the_posts_axis() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 30, "center": [0, 0, 35], "body_name": "Cut", "operation": "new"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cut"], "origin": [0, 0, 0], "axis": [1, 0, 0], "angle": "30 deg"}));
+    run(&mut s, "solid.combine", json!({"operation": "cut", "target": "Box", "tools": ["Cut"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 40, "base": [25, 7, 0], "body_name": "Pin", "operation": "new"}));
+    let (mut s, top) = drawn_from(s, NamedView::Top);
+    // Where the cut edge crosses y = 0 (off the +X seam): z = 20 / cos 30°.
+    let slant = json!([-10.0, 0.0, 20.0 / 30f64.to_radians().det_cos()]);
+    reads(&add(&mut s, top, json!({"radial": {"edge": slant, "diameter": true}})), 20.0, "⌀20.00");
+    let pin = json!({"centre": [23.0, 7.0, 40.0]});
+    let across = add(&mut s, top, json!({"linear": {"a": {"centre": slant}, "b": pin, "direction": "horizontal"}}));
+    reads_about(&across, 25.0);
+    assert_eq!(across["text"].as_str(), Some("25.00"), "{across}");
+    let up = add(&mut s, top, json!({"linear": {"a": {"centre": slant}, "b": pin, "direction": "vertical"}}));
+    reads_about(&up, 7.0);
+    assert_eq!(up["text"].as_str(), Some("7.00"), "{up}");
+}
+
+/// The same post and cross hole: the rim's centre as the front view reads it has no depth of its
+/// own (it is where the kernel starts the edge, about y = -10 to -9.54), so a true (aligned) length
+/// from the foot's centre (0, 0, 0) to it would read about 17.9 from an arbitrary depth. It is
+/// refused as needing 3D points (#35510); on the top view the rim is no circle at all, and its
+/// `{centre}` stays refused as before.
+#[test]
+fn a_centre_read_only_in_the_view_has_no_true_length_and_none_where_the_view_sees_no_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let rim = json!([3.0, -(91f64).sqrt(), 15.0]);
+    let foot = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}});
+    let aligned = json!({"view": ids::encode(view), "kind": {"linear": {"a": foot, "b": {"centre": rim}, "reading": "true"}}});
+    match s.execute(ADD, &aligned) {
+        Err(e) => assert!(e.to_string().contains("3D points"), "{e}"),
+        Ok(reply) => assert_ne!(reply["status"].as_str(), Some("ok"), "an arbitrary depth was read as true: {reply}"),
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let foot = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}});
+    let (mut s, top) = drawn_from(s, NamedView::Top);
+    let e = refused(&mut s, json!({"view": ids::encode(top), "kind": {"linear": {"a": foot, "b": {"centre": rim}}}}));
+    assert!(e.contains("isn't a circle or an arc"), "{e}");
+}
+
+/// The same post and cross hole, measured up from the foot of a pin that is then deleted. The
+/// rim's centre, a circle only in the view, is still found, so a repair of that slot is refused and
+/// changes nothing. The lost slot takes the post's foot (0, 0, 0), and reads 15 - 0 = 15.00 again.
+#[test]
+fn a_centre_read_only_in_the_view_is_not_repaired_while_it_is_found() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [25, 0, 0], "body_name": "Pin", "operation": "new", "name": "Pin"}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    let rim = json!({"centre": [3.0, -(91f64).sqrt(), 15.0]});
+    let up = add(&mut s, view, json!({"linear": {"a": {"centre": [23, 0, 0]}, "b": rim, "direction": "vertical"}}));
+    reads(&up, 15.0, "15.00");
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Pin"}));
+    run(&mut s, "drawing.open", drawing);
+    let id = up["dimension"].clone();
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": id}))["status"], "lost");
+    let foot = json!({"corner": {"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}}});
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let kept = json!({"dimension": id, "slot": "b", "pick": foot});
+    let e = s.execute(REPAIR, &kept).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {kept}"));
+    assert!(e.contains("this reference still finds what it names"), "{e}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    reads(&run(&mut s, REPAIR, json!({"dimension": id, "slot": "a", "pick": foot})), 15.0, "15.00");
+}
+
 /// A chain from the box's bottom front corner through the centres of holes at 10, 30 and 60 along
 /// it reads 10, 20 and 30, adding up to its overall 60 within 1e-9, and shows its members' numbers,
 /// not one of its own. Its direction is its one setting. It keeps its rules: its points in order
