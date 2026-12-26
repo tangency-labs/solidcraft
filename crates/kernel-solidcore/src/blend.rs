@@ -3564,10 +3564,10 @@ mod tests {
                 if let Some(from) = hole {
                     pin(from, 2.5, wide, crate::BoolOp::Cut);
                 }
-                let w = [tx / tx.hypot(h), h / tx.hypot(h)];
+                let w = [tx / tx.det_hypot(h), h / tx.det_hypot(h)];
                 let s = f * w[0] + (f * f * w[0] * w[0] - f * f + 2.0 * f * r * w[1]).sqrt();
                 let (cx, cy) = (s * w[0] + r * w[1], s * w[1] - r * w[0]);
-                let turn = 2.0 * ((f - s * w[0]).hypot(s * w[1]) / (2.0 * r)).det_asin();
+                let turn = 2.0 * ((f - s * w[0]).det_hypot(s * w[1]) / (2.0 * r)).det_asin();
                 let area = 0.5 * f * s * w[1] - 0.5 * r * r * (turn - turn.det_sin());
                 // what stands on a circle of `radius` in the floor, up to the round and to `most`
                 let column = |radius: f64, most: f64| -> f64 {
