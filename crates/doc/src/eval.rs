@@ -8634,6 +8634,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
     )
@@ -8872,7 +8873,7 @@ impl Feature {
             }
         };
         match &self.kind {
-            // A cylinder placed by reference edges reads the faces they lie on.
+            // A cylinder or cone placed by reference edges reads the faces they lie on.
             k if numeric_tool(k) && hole_references(self).is_empty() => bodies(operated(self, feature_op(self))?),
             FeatureKind::Pattern { bodies: copied, pattern, join, .. } if !copied.is_empty() && fixed_pattern(pattern) => {
                 let mut read = named(&crate::plain::<String, _>(copied))?;

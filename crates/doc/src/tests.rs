@@ -2183,6 +2183,37 @@ fn a_combine_reads_only_its_target_and_tools() {
     assert_eq!(summary(&m.state()), from_scratch(&doc));
 }
 
+/// A cone reads only what its operation works on, as the other primitives do: a parameter of an
+/// earlier body leaves a cone of its own, a cone joined to another body and what follows them
+/// restored.
+#[test]
+fn a_cone_reads_only_its_targets() {
+    let mut doc = Document::new("cones");
+    doc.set_param("w", "20 mm", None, None).unwrap();
+    let c = doc.add_component(Some("Cones"), 0).unwrap();
+    let cone = |x: &str, r: &str, operation: &str| serde_json::json!({"type": "cone", "base": [x, "7.5", "5"], "axis": [0.0, 0.0, 1.0], "radius": r, "top_radius": "1", "height": "6", "operation": operation});
+    let plate = |x: &str, length: &str| serde_json::json!({"type": "box", "corner": [x, "0", "0"], "length": length, "width": "15", "height": "5", "operation": "new_body"});
+    add_in(&mut doc, c, "Edited", plate("0", "w"));
+    add_in(&mut doc, c, "Plate", plate("50", "20"));
+    add_in(&mut doc, c, "Cone", cone("80", "4", "new_body"));
+    for f in &mut doc.features {
+        f.body_names = vec![f.name.clone()];
+    }
+    add_in(&mut doc, c, "Boss", cone("60", "5", "join"));
+    if let Some(f) = doc.features.iter_mut().find(|f| f.name == "Boss") {
+        f.participants = vec!["Plate".into()];
+    }
+    add_in(&mut doc, c, "Joined", serde_json::json!({"type": "combine", "target": "Plate", "tools": ["Cone"], "operation": "join"}));
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert_eq!(m.last_recomputed, 5);
+    doc.set_param("w", "32 mm", None, None).unwrap();
+    m.evaluate(&doc);
+    assert_eq!((m.last_recomputed, m.last_restored), (1, 4), "only the edited box");
+    assert_eq!(summary(&m.state()), from_scratch(&doc));
+}
+
 /// A circle sketch on `plane` in `component`, extruded by `distance` (`operation`), named
 /// after `name`.
 fn circle_extrude(doc: &mut Document, component: u64, name: &str, plane: PlaneRef, center: Vec2, r: f64, distance: &str, operation: &str) {
