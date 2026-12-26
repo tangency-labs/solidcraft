@@ -118,6 +118,7 @@ fn a_loft_whose_walls_cross_by_a_hair_builds() {
         run(&mut s, "sketch.finish", json!({}));
     }
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S30"}, {"sketch": "S60"}], "body_name": "Bar"}));
+    assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{:?}", s.model.results);
     let bar = run(&mut s, "inspect.measure", json!({"bodies": ["Bar"]}))["bodies"][0].clone();
     assert_eq!(bar["closed"], json!(true), "{bar}");
     assert!((bar["volume_mm3"].as_f64().unwrap() - 72_893.1).abs() < 0.5, "{bar}");
@@ -294,7 +295,8 @@ fn a_loft_whose_walls_cross_slightly_is_made_and_says_so() {
 /// first section and 0.4 mm in the two after it, 40 mm apart. The gap follows a parabola, lowest at
 /// three quarters of the way: -0.05 mm, so the lips run into each other by that on a body 94 mm
 /// across. It is made as in 0.72.0, 30,240 mm³, and its warning says so. With 0.6 mm the gap stays
-/// open and there is none.
+/// open and there is none. Nor is there one where the lips overlap by less than 0.01 mm, which
+/// nobody can see (#40474): 0.02 is said, 0.004 is not, and both are made.
 #[test]
 fn a_loft_whose_lips_run_slightly_into_each_other_is_made_and_says_so() {
     let loft = |gap: f64| {
@@ -316,6 +318,14 @@ fn a_loft_whose_lips_run_slightly_into_each_other_is_made_and_says_so() {
     assert!((volume - 30_240.0).abs() < 0.01, "{volume}");
     let (made, _) = loft(0.6);
     assert!(made["warning"].is_null(), "{made}");
+    for (overlap, said) in [(0.02, true), (0.004, false)] {
+        // The gap at its lowest is (9 g - 4) / 8 for the gap `g`; the volume is the integral of the
+        // outline's area, 279 + 3 (34 - gap), over the 80 mm.
+        let gap = (4.0 - 8.0 * overlap) / 9.0;
+        let (made, volume) = loft(gap);
+        assert_eq!(made["warning"].as_str().is_some_and(|w| w.contains("walls cross each other slightly")), said, "{overlap}: {made}");
+        assert!((volume - (30_480.0 - 40.0 * (4.0 + 5.0 * gap))).abs() < 0.01, "{overlap}: {volume}");
+    }
 }
 
 /// `loft-comb-circle-comb-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the comb,

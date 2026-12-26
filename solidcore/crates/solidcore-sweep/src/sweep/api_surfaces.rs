@@ -321,8 +321,9 @@ pub fn refuse_folded_wall(
 const WALL_STATIONS: i32 = 32;
 
 /// How thick (mm) the piece two crossing walls turn inside out must be for the loft to be refused
-/// ([`turned_piece`], [`gap_beside`]). A thinner one cannot be seen, and the body still closes.
-const TURNED_PIECE: f64 = 0.01;
+/// ([`turned_piece`], [`gap_beside`]), and the piece two walls cut off to be noted or refused at all
+/// ([`skin_walls_cross`]). A thinner one cannot be seen, and the body still closes.
+pub(crate) const TURNED_PIECE: f64 = 0.01;
 
 /// The part of `p` square to the unit direction `d`.
 fn square_to(p: Vec3, d: Vec3) -> Vec3 {
