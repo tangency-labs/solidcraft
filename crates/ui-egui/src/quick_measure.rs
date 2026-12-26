@@ -147,7 +147,8 @@ fn start(app: &SolveApp, selection: &[Sel]) -> Option<std::sync::mpsc::Receiver<
 
 /// One or two items as the Measure tool measures them; more, their count and total length (edges
 /// and sketch curves) or area (faces and sketch regions). Two edges or sketch curves also give
-/// their total length, beside their distance and angle (#6560). A whole circle picked as the
+/// their total length, beside their distance and angle (#6560), and edges that make a closed flat
+/// loop the area inside (#37717). A whole circle picked as the
 /// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
 /// `None`: nothing to show.
 fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
@@ -177,7 +178,12 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
     }
     if lengths {
         let edges = distinct_edges(session, selection)?;
-        return Some(json!({"count": edges.len(), "total_length_mm": edges.iter().map(|(_, length)| length).sum::<f64>()}));
+        let mut r = json!({"count": edges.len(), "total_length_mm": edges.iter().map(|(_, length)| length).sum::<f64>()});
+        // Edges that close a flat loop: the area inside too (#37717).
+        if let Some(enclosed) = session.measure_items(selection).get("enclosed") {
+            r["enclosed"] = enclosed.clone();
+        }
+        return Some(r);
     }
     let mut total = 0.0;
     for sel in selection {
@@ -313,10 +319,11 @@ fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
         Some((label, value)) => (label.to_string(), value.to_string()),
         None => (String::new(), line),
     };
+    let enclosed = r["enclosed"]["area_mm2"].as_f64().map(|a| (tr!("measure.enclosed_area").to_string(), crate::prefs::show_mm(app, a, 2)));
     if let Some(n) = r["count"].as_u64() {
         let n = n.to_string();
         return match (r["total_length_mm"].as_f64(), r["total_area_mm2"].as_f64()) {
-            (Some(l), _) => vec![(tr!("measure.quick_edges", count = &n), crate::prefs::show_mm(app, l, 1))],
+            (Some(l), _) => std::iter::once((tr!("measure.quick_edges", count = &n), crate::prefs::show_mm(app, l, 1))).chain(enclosed).collect(),
             (_, Some(a)) => vec![(tr!("measure.quick_faces", count = &n), crate::prefs::show_mm(app, a, 2))],
             _ => Vec::new(),
         };
@@ -330,6 +337,7 @@ fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
     if let (Some(n), Some(l)) = (r["edges"].as_u64(), r["edges_length_mm"].as_f64()) {
         rows.push((tr!("measure.quick_edges", count = &n.to_string()), crate::prefs::show_mm(app, l, 1)));
     }
+    rows.extend(enclosed);
     if let Some(d) = r["center_distance"].as_f64() {
         rows.push((centre_distance_label(r).to_string(), crate::prefs::show_mm(app, d, 1)));
     }

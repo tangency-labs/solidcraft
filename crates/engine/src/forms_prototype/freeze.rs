@@ -16,7 +16,7 @@ const MOVED: f64 = 1e-6;
 /// How many point IDs a refusal names before it counts the rest.
 const NAMED: usize = 8;
 /// How many points one refined solve moves or holds at most.
-const SOLVED: usize = 256;
+pub(super) const SOLVED: usize = 256;
 
 /// Point IDs for a message: the first [`NAMED`], then how many more.
 fn named(ids: &[usize]) -> String {
@@ -42,7 +42,7 @@ fn refuse(mut removed: Vec<usize>, mut moved: Vec<usize>) -> Result<()> {
 
 impl Form {
     /// A drag's targets without the frozen points. A drag of frozen points only is refused.
-    pub(super) fn without_frozen<'a>(&self, indices: &'a [usize], positions: &'a [[f64; 3]]) -> Result<(Cow<'a, [usize]>, Cow<'a, [[f64; 3]]>)> {
+    pub(crate) fn without_frozen<'a>(&self, indices: &'a [usize], positions: &'a [[f64; 3]]) -> Result<(Cow<'a, [usize]>, Cow<'a, [[f64; 3]]>)> {
         if indices.len() != positions.len() || !indices.iter().any(|id| self.frozen.contains(id)) {
             return Ok((Cow::Borrowed(indices), Cow::Borrowed(positions)));
         }
@@ -132,11 +132,15 @@ impl Form {
 
     /// The response of a refined solve. Its columns are the `requested` controls, then every frozen
     /// control one of them would carry along; the rows of the frozen ones hold them in place. With
-    /// nothing frozen it is the plain response of the requested controls.
+    /// nothing frozen it is the plain response of the requested controls. Interpolate's
+    /// (`HierarchicalThrough`) is the surface's answer with every other control put back where it
+    /// shows, as [`Form::put_back`] then does. The frozen ones are among those, so there none is
+    /// reached and none gets a column.
     pub(super) fn held_response(&self, h: &Hierarchy, requested: &[usize], space: ResponseSpace) -> Result<ResponseCache> {
-        let order = match space {
-            ResponseSpace::HierarchicalSurface(order) => Some(order),
-            _ => None,
+        let (order, back) = match space {
+            ResponseSpace::HierarchicalSurface(order) => (Some(order), Vec::new()),
+            ResponseSpace::HierarchicalThrough(order) => (Some(order), interpolate::left_in_place(h, requested)),
+            _ => (None, Vec::new()),
         };
         // The caller keeps the requested controls within both budgets; held ones count too.
         let limit = SOLVED.min(4_000_000 / self.surface_solve_cost(1).max(1));
@@ -151,7 +155,10 @@ impl Form {
                     "this edit would hold more than {limit} moved and frozen points at once; unfreeze some of the frozen points near it"
                 )));
             }
-            let basis = h.basis(vertex).map_err(error)?;
+            let mut basis = h.basis(vertex).map_err(error)?;
+            for &id in &back {
+                *basis.points.get_mut(id).ok_or_else(|| error("invalid hierarchical control"))? = Vec3::ZERO;
+            }
             let evaluated =
                 order.map(|order| solidcraft_feature_forms::matching::evaluated_vertices(&basis, order, self.levels)).transpose().map_err(error)?;
             let at = evaluated.as_ref().unwrap_or(&basis.points);
