@@ -148,3 +148,36 @@ fn a_blend_over_a_hole_at_an_angle_is_the_blend_made_first() {
         assert!((made[0] - made[1]).abs() < 1e-5, "{what}: {made:?}");
     }
 }
+
+/// `chamfer-` and `fillet-over-a-hole-at-an-angle-0.72.0.sc`, saved by SolidCraft 0.72.0: [`step`]
+/// with a hole of radius 0.4 that leans 0.3 towards the wall for each unit up, and a chamfer or a
+/// round of 4 over it. 0.72.0 left the opening straight over the hole's mouth. Opened, the design is
+/// kept as saved and says that it came out differently; Undo shows the rebuilt one, which is the
+/// blend made first and the holes after it.
+#[test]
+fn a_blend_0_72_0_opened_straight_over_a_leaning_hole_is_kept_as_saved_and_right_when_rebuilt() {
+    let params = [json!({"edges": [[3, -10, 10]], "distance": 4}), json!({"edges": [[3, -10, 10]], "radius": 4})];
+    for ((name, command, saved), params) in
+        [("chamfer", "solid.chamfer", 17078.443694), ("fillet", "solid.fillet", 16896.611783)].into_iter().zip(params)
+    {
+        let mut first = Session::default();
+        run(&mut first, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "S"}));
+        run(&mut first, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        run(&mut first, command, params);
+        run(&mut first, "solid.box", json!({"corner": [25, -16.5, 6], "length": 3, "width": 2.7, "height": 40, "operation": "cut"}));
+        slanted(&mut first, [8.0, 2.0, 0.3], 0.4);
+        let whole = volume(&mut first);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/{name}-over-a-hole-at-an-angle-0.72.0.sc"));
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            let reply = run(&mut s, "doc.open", json!({"path": path})).to_string();
+            assert!(reply.contains("S came out differently"), "{name}: {reply}");
+            let kept = volume(&mut s);
+            assert!((kept - saved).abs() < 1e-4, "{name}, as saved: {kept}");
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: a step failed");
+            let rebuilt = volume(&mut s);
+            assert!((rebuilt - whole).abs() < 1e-5, "{name}, rebuilt: {rebuilt} against {whole}");
+        });
+    }
+}

@@ -927,6 +927,12 @@ const BORE_ASIDE: f64 = 0.01;
 
 /// The middle of the box round `outline`.
 fn middle(outline: &Loop2) -> Point2 {
+    let [lo, hi] = box_of(outline);
+    Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
+}
+
+/// The least and the greatest corner of the box round `outline`.
+fn box_of(outline: &Loop2) -> [[f64; 2]; 2] {
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for seg in &outline.segs {
         for i in 0..FOOT_SAMPLES {
@@ -936,7 +942,7 @@ fn middle(outline: &Loop2) -> Point2 {
             hi = [hi[0].max(p.x), hi[1].max(p.y)];
         }
     }
-    Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
+    [lo, hi]
 }
 
 /// How much wider than an open bore its outline is taken, as a share of its size: what the blend
@@ -1112,6 +1118,21 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         crate::math::det::hypot(a.x - b.x, a.y - b.y) <= BORE_ASIDE * depth
     };
     let square = |hole: &Loop2| half.iter().any(|o| still(hole, o));
+    // One that moves aside whole, both its sides by as much. (A pocket with one sloping wall moves
+    // its middle too, but narrows: it is open straight over its mouth, as on its other sides.)
+    let moves_whole = |hole: &Loop2| {
+        let [lo, hi] = box_of(hole);
+        half.iter().any(|o| {
+            let [olo, ohi] = box_of(o);
+            let as_wide = |i: usize| -> Option<bool> {
+                let size = |lo: &[f64; 2], hi: &[f64; 2]| Some(hi.get(i)? - lo.get(i)?);
+                Some((size(&lo, &hi)? - size(&olo, &ohi)?).abs() <= BORE_ASIDE * depth)
+            };
+            let (a, b) = (middle(hole), middle(o));
+            let near = crate::math::det::hypot(a.x - b.x, a.y - b.y) <= depth / LEAST_STEEP;
+            near && as_wide(0) == Some(true) && as_wide(1) == Some(true)
+        })
+    };
     for hole in deep {
         if let Some(foot) = foot_of(&hole) {
             let way = round_bore(k, b, c, &hole, depth, tol)?;
@@ -1147,7 +1168,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 outer,
                 holes: Vec::new(),
             });
-        } else {
+        } else if moves_whole(&hole) {
             out.slanted.push(Slanted {
                 mouth: outer_region(hole)?,
                 bore: None,
