@@ -16,7 +16,7 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 | Reference 1 and Distance 1 | An edge of the face, and how far the hole center is from it. | The left edge, 0.75 in. |
 | Reference 2 and Distance 2 | A second edge, and how far the hole center is from it. | The front edge, 0.75 in. |
 | Extents | How the depth is set. Distance drills to the Depth you type, measured from the face the hole enters (a counterbore's depth is measured from the same face). | Use Distance for a blind hole. |
-| Hole Type | Simple is a straight hole. Counterbore and Countersink add a bore or a cone at the top. | Counterbore for a socket head cap screw. Countersink for a flat head screw: 82° for inch screws, 90° for metric. |
+| Hole Type | Simple is a straight hole. Counterbore and Countersink add a bore or a cone at the top. Type its sizes, or pull them in the model: the diameter at its edge, a counterbore's depth at its floor, a countersink's angle on the arc between its sides. | Counterbore for a socket head cap screw. Countersink for a flat head screw: 82° for inch screws, 90° for metric. |
 | Hole Tap Type | Simple is a plain drilled hole with a Diameter you type. Clearance sizes the hole for a metric bolt to pass through. Tapped drills the tap drill size and shows the thread settings, which come from the app's thread catalogue. | Clearance for a bolt hole. Tapped for any tapped hole. |
 | Size (Clearance) | The bolt size, M1.6 to M64, from the ISO 273 clearance hole table. There are no inch sizes yet: for an inch bolt, use Simple and type the drill. | M6 for an M6 cap screw. |
 | Fit (Clearance) | Close, Normal or Loose: how much room the bolt gets in the hole. | Normal for most bolt holes. Close when the bolts also locate the part. Loose when the hole positions may not line up exactly. |
@@ -35,7 +35,7 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 | Drill Point | The bottom of the hole. Angle leaves a drill point. | Use Angle for a hole made with a twist drill. |
 | Depth | How deep the hole goes. | Measured to the end of the full diameter, not the tip of the drill point. |
 | Tip Angle | The angle of the drill point. Default is 118°. | 118° for a standard jobber drill. 135° for most carbide and split-point drills. |
-| Diameter (Simple) | The drill size for a plain hole. | Type the drill size, such as 0.201 in. |
+| Diameter (Simple) | The drill size for a plain hole. Type it, or pull the arrow on the hole's wall in the model: 1 mm outwards is 2 mm more. | Type the drill size, such as 0.201 in. |
 
 #### Try it: a 1/4-20 tapped hole 0.75 in from two edges
 

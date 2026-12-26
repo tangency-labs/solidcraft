@@ -31,7 +31,7 @@ use cad_geom::det::DetMath;
 mod boss;
 mod emboss;
 pub(crate) mod frame_anchor;
-mod hole;
+pub(crate) mod hole;
 mod look;
 pub(crate) mod primitive;
 mod rest;

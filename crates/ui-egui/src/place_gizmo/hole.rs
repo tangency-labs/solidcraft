@@ -21,6 +21,8 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
 
+pub(crate) mod sizes;
+
 pub(super) static SPEC: Spec = Spec {
     name: "hole",
     serves: |app, d| app.preferences.hole_moves && matches!(&d.kind, Kind::Hole { opts, .. } if !opts.multiple),

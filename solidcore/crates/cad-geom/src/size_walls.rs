@@ -1,10 +1,14 @@
-//! The walls that the sizes of a base shape (a box, a cylinder, a coil …) move: where each stands,
-//! which way it goes and how far it goes with its size. An application stands a drag arrow on each
-//! ([`SizeWall`]); which size a wall belongs to, and how far it may be pulled, are its choices.
+//! The walls that the sizes of a base shape (a box, a cylinder, a coil …) or of a hole ([`Bore`])
+//! move: where each stands, which way it goes and how far it goes with its size. An application
+//! stands a drag arrow on each ([`SizeWall`]); which size a wall belongs to, and how far it may be
+//! pulled, are its choices.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 use cad_values::Vec3;
+
+use crate::det::DetMath;
+use crate::vec_geom::Vec3Geom;
 
 /// One wall a size moves. It stands `share` of the size from `base` along `dir` (unit), so moving
 /// the wall changes the size by `1 / share` of the way. `base` does not depend on the size itself.
@@ -247,6 +251,131 @@ pub fn ring_walls(centre: Vec3, axis: Vec3, side: Vec3, major: f64, minor: f64) 
     ]
 }
 
+/// A hole from the face it starts on, and where its sizes move its walls: the bore's own, and those
+/// of a recess about its mouth (a counterbore, or a countersink's [`Cone`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bore {
+    /// The middle of its mouth, on the face.
+    pub centre: Vec3,
+    /// Out of the face (unit).
+    pub out: Vec3,
+    /// The way the bore's wall is pulled (unit), square to `out`.
+    pub side: Vec3,
+    /// The bore's diameter.
+    pub diameter: f64,
+}
+
+/// How square to the face an eye must look into a hole for a way across the face to be seen at a
+/// useful length: the sine of 20°.
+const SEEN_ACROSS: f64 = 0.342;
+
+impl Bore {
+    /// The wall of the bore, `depth` below the face.
+    #[must_use]
+    pub fn wall(&self, depth: f64) -> SizeWall {
+        SizeWall {
+            base: self.centre - self.out * depth,
+            dir: self.side,
+            share: 0.5,
+        }
+    }
+
+    /// The edge of the recess on the face, for an eye that looks along `sight` (unit), `up` on its
+    /// screen: a quarter turn from [`Bore::side`], on the half where a line out of the face goes
+    /// on the screen, so away from the hole's depth. Seen straight into the hole it is the half
+    /// toward `up`. Along the face, where that quarter turn points at the eye or away from it, it
+    /// is `side` too.
+    #[must_use]
+    pub fn edge(&self, sight: Vec3, up: Vec3) -> SizeWall {
+        let across = self.out.cross(self.side);
+        let (into, along) = (self.out.dot(sight), across.dot(sight));
+        let way = if along.abs() > 1e-3 {
+            -into * along
+        } else {
+            across.dot(up)
+        };
+        let dir = if into.abs() < SEEN_ACROSS {
+            self.side
+        } else if way < 0.0 {
+            -across
+        } else {
+            across
+        };
+        SizeWall {
+            base: self.centre,
+            dir,
+            share: 0.5,
+        }
+    }
+
+    /// The floor of a counterbore `top` wide, which its depth moves from the face: at the middle of
+    /// the floor, on the side away from [`Bore::side`].
+    #[must_use]
+    pub fn floor(&self, top: f64) -> SizeWall {
+        SizeWall {
+            base: self.centre - self.side * ((self.diameter + top) * 0.25),
+            dir: -self.out,
+            share: 1.0,
+        }
+    }
+
+    /// The cone of a countersink `top` wide whose sides are `angle` (radians) apart, `pocket` below
+    /// the face. `None` for an angle that makes no cone.
+    #[must_use]
+    pub fn cone(&self, top: f64, angle: f64, pocket: f64) -> Option<Cone> {
+        let half = angle * 0.5;
+        let (radius, tan) = (top * 0.5, half.det_tan());
+        let given = [radius, pocket, tan].iter().all(|v| v.is_finite());
+        if !(given && half > 0.0 && half < FRAC_PI_2 && tan > 0.0) {
+            return None;
+        }
+        let middle = self.centre - self.out * pocket;
+        Some(Cone {
+            edge: middle - self.side * radius,
+            apex: middle - self.out * (radius / tan),
+            out: self.out,
+            away: -self.side,
+            half,
+            end: pocket + ((radius - self.diameter * 0.5) / tan).max(0.0),
+        })
+    }
+}
+
+/// The cone of a countersink, cut through its axis. As its angle changes at the same diameter, each
+/// side turns about its point on the upper edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cone {
+    /// Its upper edge, on the side away from [`Bore::side`].
+    pub edge: Vec3,
+    /// Its point, where its sides would meet on the axis.
+    pub apex: Vec3,
+    /// Along the axis, out of the face (unit).
+    pub out: Vec3,
+    /// From the axis to `edge` (unit). The side through `edge` goes on past it `half` from `out`
+    /// toward `away`.
+    pub away: Vec3,
+    /// Half the angle between its sides (radians).
+    pub half: f64,
+    /// How far below the face it is as wide as the bore.
+    pub end: f64,
+}
+
+impl Cone {
+    /// The arc between the cone's two sides, about its point, that crosses them `past` beyond the
+    /// upper edge: from the side through [`Cone::edge`] to the other.
+    #[must_use]
+    pub fn arc(&self, past: f64) -> Vec<Vec3> {
+        const STEPS: u32 = 32;
+        let radius = (self.edge - self.apex).len() + past;
+        (0..=STEPS)
+            .map(|i| {
+                let turn = self.half * (1.0 - 2.0 * f64::from(i) / f64::from(STEPS));
+                self.apex + (self.out * turn.det_cos() + self.away * turn.det_sin()) * radius
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +546,85 @@ mod tests {
         let [major, minor] = ring_walls(v(1.0, 0.0, 0.0), Vec3::Z, Vec3::X, 20.0, 6.0);
         assert_eq!((major.at(20.0), major.dir), (v(27.0, 0.0, 0.0), Vec3::X));
         assert_eq!((minor.at(6.0), minor.dir), (v(21.0, 0.0, 6.0), Vec3::Z));
+    }
+
+    /// A hole of 6 down from the top of a plate, pulled along X.
+    const HOLE: Bore = Bore {
+        centre: Vec3::new(20.0, 20.0, 10.0),
+        out: Vec3::Z,
+        side: Vec3::X,
+        diameter: 6.0,
+    };
+
+    fn close(a: Vec3, b: Vec3) -> bool {
+        a.dist(b) < 1e-9
+    }
+
+    #[test]
+    fn a_holes_walls_stand_at_their_sizes() {
+        // The bore below a recess of 4: 1 out is 2 more of the diameter.
+        assert_eq!(HOLE.wall(4.0).at(6.0), v(23.0, 20.0, 6.0));
+        assert_eq!(HOLE.wall(4.0).at(8.0), v(24.0, 20.0, 6.0));
+        // The floor of a counterbore of 11, half way between the two walls, on the other side.
+        assert_eq!(HOLE.floor(11.0).at(4.0), v(15.75, 20.0, 6.0));
+    }
+
+    #[test]
+    fn the_edge_of_a_recess_is_pulled_a_quarter_turn_from_the_bore_and_away_from_its_depth() {
+        let look = |x: f64, y: f64, z: f64| v(x, y, z).normalized().expect("a way to look");
+        let edge = |hole: Bore, sight: Vec3, up: Vec3| hole.edge(sight, up).dir;
+        // From above and the front, the back of the edge goes up on the screen as Z does.
+        assert_eq!(edge(HOLE, look(0.0, 1.0, -1.0), Vec3::Z), Vec3::Y);
+        // From behind, the front does.
+        assert_eq!(edge(HOLE, look(0.0, -1.0, -1.0), Vec3::Z), -Vec3::Y);
+        // A hole in the underside seen from below: its depth goes up, so the edge goes down.
+        let under = Bore {
+            out: -Vec3::Z,
+            ..HOLE
+        };
+        assert_eq!(edge(under, look(0.0, 1.0, 1.0), Vec3::Z), Vec3::Y);
+        // Straight down, the half that is up.
+        assert_eq!(edge(HOLE, -Vec3::Z, Vec3::Y), Vec3::Y);
+        assert_eq!(edge(HOLE, -Vec3::Z, -Vec3::Y), -Vec3::Y);
+        // Along the face a quarter turn would point at the eye.
+        assert_eq!(edge(HOLE, Vec3::Y, Vec3::Z), Vec3::X);
+        assert_eq!(edge(HOLE, look(0.0, 1.0, -0.2), Vec3::Z), Vec3::X);
+    }
+
+    #[test]
+    fn a_countersinks_side_turns_about_its_upper_edge() {
+        let cone = |angle: f64, pocket: f64| HOLE.cone(12.0, angle.to_radians(), pocket);
+        let right = cone(90.0, 0.0).expect("a cone");
+        assert!(close(right.edge, v(14.0, 20.0, 10.0)), "{right:?}");
+        assert!(close(right.apex, v(20.0, 20.0, 4.0)), "{right:?}");
+        assert!((right.end - 3.0).abs() < 1e-9, "{right:?}");
+        // Another angle, or a pocket for the head above: the edge keeps its place on the side.
+        let sharp = cone(60.0, 0.0).expect("a cone");
+        assert!(close(sharp.edge, right.edge) && sharp.apex.z < right.apex.z);
+        let sunk = cone(90.0, 2.0).expect("a cone");
+        assert!(close(sunk.edge, v(14.0, 20.0, 8.0)) && (sunk.end - 5.0).abs() < 1e-9);
+        // The arc's ends are on the two sides, as far past the edge on both.
+        let arc = right.arc(2.0);
+        let past = 2.0 / 2f64.sqrt();
+        assert!(close(arc[0], v(14.0 - past, 20.0, 10.0 + past)), "{arc:?}");
+        assert!(
+            close(arc[arc.len() - 1], v(26.0 + past, 20.0, 10.0 + past)),
+            "{arc:?}"
+        );
+        // One as wide as the bore, or narrower, ends where it starts.
+        let flush = HOLE.cone(6.0, 1.5, 0.0).expect("a cone");
+        assert_eq!(flush.end, 0.0);
+        for (top, angle) in [
+            (12.0, 0.0),
+            (12.0, 180.0),
+            (12.0, f64::NAN),
+            (f64::INFINITY, 90.0),
+        ] {
+            assert_eq!(
+                HOLE.cone(top, f64::to_radians(angle), 0.0),
+                None,
+                "{top} {angle}"
+            );
+        }
     }
 }

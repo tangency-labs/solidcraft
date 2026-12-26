@@ -1,0 +1,248 @@
+//! The sizes of the open Hole window that are pulled in the model (#41261): which field each is,
+//! the wall it moves and how far that wall may go, so that a pull never ends in a hole that cannot
+//! be built. `cad_geom::size_walls::Bore` stands the walls, and `canvas::size_arrows::hole` draws
+//! and pulls them. With several holes the walls are the first one's, and a pull changes them all.
+//!
+//! The limits are the command's own (`solid.hole`): a counterbore is wider than its hole and ends
+//! above its bottom, a countersink is at least as wide.
+
+use cad_geom::size_walls::{Bore, Cone, SizeWall};
+use cad_geom::symmetry::MirrorPlane;
+use cad_values::Vec3;
+use solidcraft_engine::Sel;
+use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
+
+use crate::SolveApp;
+use crate::dialogs::{Dialog, Kind, TO_OBJECT, to_object_on};
+use crate::dialogs_hole::{Dim, bore_diameter, far_side_offered};
+use crate::place_gizmo::primitive::sizes::{Range, Size};
+
+/// The sizes: the bore's diameter, then those of a counterbore and of a countersink.
+pub(crate) const DIAMETER: &str = "diameter";
+pub(crate) const CB_DIAMETER: &str = "cb_diameter";
+pub(crate) const CB_DEPTH: &str = "cb_depth";
+pub(crate) const CS_DIAMETER: &str = "cs_diameter";
+pub(crate) const CS_ANGLE: &str = "cs_angle";
+pub(crate) const KEYS: [&str; 5] = [DIAMETER, CB_DIAMETER, CB_DEPTH, CS_DIAMETER, CS_ANGLE];
+
+/// Seats nearer to each other than this (mm) meet, and leave no bore between them.
+const TOUCHING: f64 = 1e-3;
+
+/// How much wider (mm) than its hole a counterbore with bridge layers is at least: the layers
+/// need an edge to lie on.
+const BRIDGED: f64 = 0.04;
+
+/// The angle between the sides of a countersink, and how far a pull may take it (radians).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sides {
+    pub cone: Cone,
+    pub range: (f64, f64),
+}
+
+/// The angles between a countersink's sides a pull makes go from the first of these (degrees), or
+/// the first whose cone the hole has room for, to the last: between a needle and a flat cone.
+const ANGLES: [f64; 10] = [5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 150.0];
+const FLATTEST: f64 = 175.0;
+
+/// A counterbore or a countersink, at the entry or on the far side: how deep it goes in a hole of
+/// a given diameter (mm).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Seat {
+    /// A counterbore's depth, or the head clearance above a countersink's cone.
+    flat: f64,
+    /// The cone's diameter, and how much deeper it goes for each mm it is wider than the hole.
+    wide: f64,
+    slope: f64,
+}
+
+impl Seat {
+    /// A countersink of the diameter `wide` whose sides are at `angle` (radians), below `flat`.
+    fn cone(bore: &Bore, wide: f64, angle: f64, flat: f64) -> Option<Seat> {
+        let slope = bore.cone(bore.diameter + 1.0, angle, 0.0)?.end;
+        Some(Seat { flat, wide, slope })
+    }
+
+    fn depth(self, bore: f64) -> f64 {
+        self.flat + (self.wide - bore).max(0.0) * self.slope
+    }
+}
+
+/// The narrowest hole in which two seats leave a bore between them in the length `room`: their
+/// cones go deeper the narrower it is.
+fn narrowest(seats: [Seat; 2], room: f64) -> f64 {
+    let (flat, slope) = seats.iter().fold((0.0, 0.0), |(flat, slope), s| (flat + s.flat + s.wide * s.slope, slope + s.slope));
+    if slope > 0.0 { (flat - room) / slope } else { 0.0 }
+}
+
+/// How far below the face a hole at `centre` that goes through comes out: at the last face its
+/// axis meets.
+fn exit(app: &SolveApp, centre: Vec3, out: Vec3) -> Option<f64> {
+    let (from, along) = ([centre.x, centre.y, centre.z], [-out.x, -out.y, -out.z]);
+    let state = app.session.world_state().ok()?;
+    let hits = state.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(|b| b.body.face_hits_by_ray(from, along).ok());
+    hits.flatten().map(|hit| hit.distance).filter(|v| *v > 0.0).max_by(f64::total_cmp)
+}
+
+/// How far below the face the object picked for To Object ends a hole at `centre`: level with the
+/// point it was picked at. None for a plane or another sketch's point, which `exit` stands in for.
+fn object(d: &Dialog, centre: Vec3, out: Vec3) -> Option<f64> {
+    let picked = d.inputs.iter().find(|i| i.label == TO_OBJECT)?.items.first()?;
+    let (Sel::Face { point, .. } | Sel::Vertex { point, .. } | Sel::Edge { point, .. }) = picked else { return None };
+    MirrorPlane::through(centre, -out).map(|face| face.height(*point)).filter(|v| *v > 0.0)
+}
+
+/// How the view sees the hole: the way its bore's wall is pulled, the line of the eye and the way
+/// up on the screen (unit).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    pub side: Vec3,
+    pub sight: Vec3,
+    pub up: Vec3,
+}
+
+/// The text of the size `key` of the Hole window.
+pub(crate) fn text<'a>(kind: &'a Kind, key: &str) -> Option<&'a str> {
+    let Kind::Hole { diameter, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } = kind else { return None };
+    match key {
+        DIAMETER => Some(diameter),
+        CB_DIAMETER => Some(cb_diameter),
+        CB_DEPTH => Some(cb_depth),
+        CS_DIAMETER => Some(cs_diameter),
+        CS_ANGLE => Some(cs_angle),
+        _ => None,
+    }
+}
+
+/// [`text`], for a pull or a value box to write.
+pub(crate) fn text_mut<'a>(kind: &'a mut Kind, key: &str) -> Option<&'a mut String> {
+    let Kind::Hole { diameter, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } = kind else { return None };
+    match key {
+        DIAMETER => Some(diameter),
+        CB_DIAMETER => Some(cb_diameter),
+        CB_DEPTH => Some(cb_depth),
+        CS_DIAMETER => Some(cs_diameter),
+        CS_ANGLE => Some(cs_angle),
+        _ => None,
+    }
+}
+
+/// The name of the size `key`, as the window has it.
+pub(crate) fn label(kind: &Kind, key: &str) -> &'static str {
+    let Kind::Hole { kind, .. } = kind else { return "" };
+    let size = match key {
+        CB_DIAMETER | CS_DIAMETER => Dim::TopDiameter,
+        CB_DEPTH => Dim::CbDepth,
+        CS_ANGLE => Dim::CsAngle,
+        _ => Dim::Diameter,
+    };
+    size.label(*kind)
+}
+
+/// The open Hole window's sizes for their handles: the walls to pull, and a countersink's sides.
+#[derive(Default)]
+pub(crate) struct Sizes {
+    pub walls: Vec<Size>,
+    pub sides: Option<Sides>,
+}
+
+/// The sizes of a hole at `centre` on a face that `out` (unit) points out of, with the handles
+/// where the view sees them best. None for any other window.
+pub(crate) fn sizes(app: &SolveApp, d: &Dialog, centre: Vec3, out: Vec3, seen: Seen) -> Sizes {
+    let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else { return Sizes::default() };
+    let doc = &app.session.doc;
+    let plain = |text: &str, kind: ValueKind| crate::hole_params::plain(doc, &d.kind, text, kind);
+    // The other fields as the parameters pulled so far leave them; one that reads what only the
+    // design itself knows is as it is there.
+    let changed = crate::hole_params::values(doc, &d.kind);
+    let read = |doc: &Document, text: &str, kind: ValueKind| crate::length_input::eval(doc, text, kind).ok().filter(|v| v.is_finite());
+    let eval = |text: &str, kind: ValueKind| changed.as_ref().and_then(|now| read(now, text, kind)).or_else(|| read(doc, text, kind));
+    let length = |text: &str| eval(text, ValueKind::Length).filter(|v| *v > 0.0);
+    let mut sizes = Sizes::default();
+    let mut add = |key: &'static str, text: &str, mm: Option<f64>, wall: SizeWall, range: Range| {
+        sizes.walls.push(Size { key, wall, range, mm, plain: mm.is_some() && plain(text, ValueKind::Length) });
+    };
+    let wide = bore_diameter(doc, diameter, opts, &eval);
+    let bore = Bore { centre, out, side: seen.side, diameter: wide.unwrap_or(0.0) };
+    let to_object = to_object_on(&d.inputs);
+    let layers = 2.0 * length(&opts.bridge).filter(|_| *kind == 1).unwrap_or(0.0);
+    let far = (opts.far != 0 && far_side_offered(opts, to_object)).then(|| {
+        let wide = length(&opts.far_diameter);
+        let cone = || Seat::cone(&bore, wide?, eval(&opts.far_angle, ValueKind::Angle)?, 0.0);
+        let seat = if opts.far == 1 { length(&opts.far_depth).map(|flat| Seat { flat, ..Seat::default() }) } else { cone() };
+        (wide, seat.unwrap_or_default())
+    });
+    let far_seat = far.map_or(Seat::default(), |(_, seat)| seat);
+    // The length the hole has for its seats: down to its bottom, or to where it comes out, asked
+    // only where the seat there or a bridge needs it. The counterbore of a hole through all that is
+    // deeper than the part is only a wider hole.
+    let long = if opts.all || to_object {
+        // A pull in steps ends a step short of it, a free one much nearer.
+        let short = if crate::tool_modifiers::manipulator_free() { TOUCHING } else { 0.0 };
+        let end = to_object.then(|| object(d, centre, out)).flatten();
+        end.or_else(|| (to_object || far.is_some() || layers > 0.0).then(|| exit(app, centre, out)).flatten()).map(|end| end - short)
+    } else {
+        length(depth)
+    };
+    let room = long.map(|long| long - layers - far_seat.depth(bore.diameter));
+    // Where the bore starts below the face, and the widest its recesses leave it.
+    let mut from = 0.0;
+    let mut range = Range::ABOVE_ZERO;
+    let mut sides = None;
+    let mut near = None;
+    match *kind {
+        1 => {
+            let (top, deep) = (length(cb_diameter), length(cb_depth));
+            let (edge, reached) = if layers > 0.0 { (BRIDGED, true) } else { (0.0, false) };
+            add(CB_DIAMETER, cb_diameter, top, bore.edge(seen.sight, seen.up), Range::ABOVE_ZERO.from(bore.diameter + edge, reached));
+            // The hole goes on below its counterbore, under the two layers of a bridge.
+            let floor = room.map_or(Range::ABOVE_ZERO, |room| Range::ABOVE_ZERO.to(room, false));
+            add(CB_DEPTH, cb_depth, deep, bore.floor(top.unwrap_or(bore.diameter)), floor);
+            from = deep.unwrap_or(0.0);
+            near = Some(Seat { flat: from, ..Seat::default() });
+            if let Some(top) = top {
+                range = range.to(top - edge, reached);
+            }
+        }
+        2 => {
+            let top = length(cs_diameter);
+            let pocket = length(&opts.head_clearance).unwrap_or(0.0);
+            let angle = eval(cs_angle, ValueKind::Angle);
+            let seat = angle.and_then(|angle| Seat::cone(&bore, top?, angle, pocket));
+            // Only a seat on the far side holds the cone: one deeper than a blind hole ends there.
+            let room = room.filter(|_| far.is_some());
+            let mut edge = Range::ABOVE_ZERO.from(bore.diameter, wide.is_some());
+            if let (Some(seat), Some(room)) = (seat, room) {
+                edge = edge.to(bore.diameter + ((room - pocket) / seat.slope).max(0.0), false);
+            }
+            add(CS_DIAMETER, cs_diameter, top, bore.edge(seen.sight, seen.up), edge);
+            from = pocket;
+            if let Some(top) = top {
+                range = range.to(top, true);
+                let cone = angle.and_then(|angle| bore.cone(top, angle, pocket));
+                from = cone.map_or(pocket, |cone| cone.end);
+                let fits = |degrees: &f64| match (bore.cone(top, degrees.to_radians(), pocket), room) {
+                    (Some(cone), Some(room)) => cone.end < room,
+                    (cone, _) => cone.is_some(),
+                };
+                let sharpest = ANGLES.into_iter().find(fits).unwrap_or(FLATTEST);
+                let turns = cone.filter(|_| plain(cs_angle, ValueKind::Angle));
+                sides = turns.map(|cone| Sides { cone, range: (sharpest.to_radians(), FLATTEST.to_radians()) });
+            }
+            near = seat;
+        }
+        _ => {}
+    }
+    if let Some((Some(wide), _)) = far {
+        range = range.to(wide, opts.far == 2);
+    }
+    if let (Some(_), Some(long)) = (far, long) {
+        range = range.from(narrowest([near.unwrap_or_default(), far_seat], long), false);
+    }
+    // A tapped hole's diameter comes from its thread, a clearance hole's from its bolt.
+    if !opts.tapped && !opts.clearance {
+        add(DIAMETER, diameter, wide, bore.wall(from), range);
+    }
+    sizes.sides = sides;
+    sizes
+}

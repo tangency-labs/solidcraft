@@ -39,22 +39,35 @@ pub(crate) struct Size {
 pub(crate) struct Range {
     low: f64,
     high: f64,
-    /// The ends can be reached themselves; else a pull stops short of them.
-    ends: bool,
+    /// Whether each end can be reached itself; else a pull stops short of it.
+    ends: [bool; 2],
 }
 
 impl Range {
-    const ABOVE_ZERO: Range = Range { low: 0.0, high: f64::INFINITY, ends: false };
+    pub(crate) const ABOVE_ZERO: Range = Range { low: 0.0, high: f64::INFINITY, ends: [false; 2] };
 
     /// Longer than `low`, along the axis or, where `way` is below zero, against it.
     fn beyond(low: f64, way: f64) -> Range {
-        if way < 0.0 { Range { low: f64::NEG_INFINITY, high: -low, ends: false } } else { Range { low, ..Range::ABOVE_ZERO } }
+        if way < 0.0 { Range { low: f64::NEG_INFINITY, high: -low, ends: [false; 2] } } else { Range { low, ..Range::ABOVE_ZERO } }
+    }
+
+    /// The range from `low` on, where that is further in; `reached`: `low` itself too.
+    pub(crate) fn from(self, low: f64, reached: bool) -> Range {
+        let [was, high] = self.ends;
+        if low < self.low { self } else { Range { low, ends: [reached && (low > self.low || was), high], ..self } }
+    }
+
+    /// The range up to `high`, where that is further in; `reached`: `high` itself too.
+    pub(crate) fn to(self, high: f64, reached: bool) -> Range {
+        let [low, was] = self.ends;
+        if high > self.high { self } else { Range { high, ends: [low, reached && (high < self.high || was)], ..self } }
     }
 
     /// `v` held in the range, `gap` short of an end it may not reach, and whether it was held.
     pub(crate) fn hold(self, v: f64, gap: f64) -> (f64, bool) {
-        let gap = if self.ends { 0.0 } else { gap.min((self.high - self.low) * 0.5).max(0.0) };
-        let (low, high) = (self.low + gap, self.high - gap);
+        let gap = gap.min((self.high - self.low) * 0.5).max(0.0);
+        let [low, high] = self.ends.map(|reached| if reached { 0.0 } else { gap });
+        let (low, high) = (self.low + low, self.high - high);
         if v < low {
             (low, true)
         } else if v > high {
@@ -80,7 +93,7 @@ fn text<'a>(d: &'a Dialog, key: &str) -> Option<&'a str> {
     fields.iter().find(|f| f.0 == key).map(|f| f.1.as_str())
 }
 
-/// [`text`], for a pull or the value box to write.
+/// [`text`], or a hole's size, for a pull or the value box to write.
 pub(crate) fn text_mut<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut String> {
     if key == COIL_HEIGHT {
         return match d.extra.get_mut(key) {
@@ -88,8 +101,10 @@ pub(crate) fn text_mut<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut Strin
             _ => None,
         };
     }
-    let Kind::Primitive { fields, .. } = &mut d.kind else { return None };
-    fields.iter_mut().find(|f| f.0 == key).map(|f| &mut f.1)
+    match &mut d.kind {
+        Kind::Primitive { fields, .. } => fields.iter_mut().find(|f| f.0 == key).map(|f| &mut f.1),
+        kind => crate::place_gizmo::hole::sizes::text_mut(kind, key),
+    }
 }
 
 /// The length (mm) the field `key` holds, read as OK reads it.
@@ -279,7 +294,7 @@ impl<'a> Shape<'a> {
         for (min, max, walls, [low, high], across) in
             [("top_x_min", "top_x_max", (x_min, x_max), x, z), ("top_z_min", "top_z_max", (z_min, z_max), z, x)]
         {
-            let ends = across[1] - across[0] > POINT;
+            let ends = [across[1] - across[0] > POINT; 2];
             self.add(min, walls.0, Range { low: f64::NEG_INFINITY, high, ends });
             self.add(max, walls.1, Range { low, high: f64::INFINITY, ends });
         }
@@ -304,7 +319,7 @@ impl<'a> Shape<'a> {
         let foot = self.size("diameter").max(self.size("radius"));
         self.add_round(["diameter", "radius"], rise.base, Some(rise.axis), Range::ABOVE_ZERO)?;
         self.add("height", rise.wall(), Range::beyond(0.0, rise.way()));
-        self.add_round(["top_diameter", "top_radius"], rise.at(1.0), Some(rise.axis), Range { ends: foot > POINT, ..Range::ABOVE_ZERO })
+        self.add_round(["top_diameter", "top_radius"], rise.at(1.0), Some(rise.axis), Range { ends: [foot > POINT; 2], ..Range::ABOVE_ZERO })
     }
 
     /// The centre of a shape that is placed by it.
