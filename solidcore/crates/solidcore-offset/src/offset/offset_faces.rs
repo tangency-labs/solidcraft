@@ -629,16 +629,16 @@ fn rail_over(
     let mut reached = end_vertices(b, first)?;
     loop {
         let mut next = None;
-        for (at, &(e, _)) in left.iter().enumerate() {
+        for &(e, _) in &left {
             if end_vertices(b, e)?.iter().any(|v| reached.contains(v)) {
-                next = Some(at);
+                next = Some(e);
                 break;
             }
         }
-        let Some(at) = next else {
+        let Some(e) = next else {
             break;
         };
-        let (e, _) = left.swap_remove(at);
+        left.retain(|&(x, _)| x != e);
         reached.extend(end_vertices(b, e)?);
     }
     Ok((!left.iter().any(|&(_, piece)| piece)).then_some(first))
