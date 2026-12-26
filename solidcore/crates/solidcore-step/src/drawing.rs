@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use solidcore_record::Vec3;
 use solidcore_record::step::drawing::{DataKind, Drawing, DrawingData, Drawings, Drawn};
 use solidcore_record::step::model::Frame;
 
@@ -103,7 +104,7 @@ fn data_kind(e: &Entity) -> Option<DataKind> {
     }
 }
 
-/// The annotations `ex` draws.
+/// The annotations `ex` draws. Their points, lines and triangles are gone through, not kept.
 pub fn read(ex: &Exchange) -> Drawings {
     let mut file = File::new(ex);
     let mut drawings = Vec::new();
@@ -158,6 +159,8 @@ struct File<'a> {
     points: usize,
     triangles: usize,
     steps: usize,
+    /// Which points of a tessellated set were gone through, kept so that each set need not start one.
+    places: tessellated::Places,
     not_read: Vec<String>,
     /// Lines over [`MAX_LINES`].
     unsaid: usize,
@@ -180,6 +183,7 @@ impl<'a> File<'a> {
             points: MAX_POINTS,
             triangles: MAX_TRIANGLES,
             steps: MAX_STEPS,
+            places: tessellated::Places::default(),
             not_read: Vec::new(),
             unsaid: 0,
         };
@@ -633,6 +637,10 @@ impl Extent {
         }
     }
 
+    fn point(&mut self, p: P3) {
+        self.add(p, [0.0; 3], [0.0; 3]);
+    }
+
     /// The least and greatest coordinates and the size on the plane; `None` with nothing taken in.
     fn boxed(self) -> Option<(P3, P3, Option<[f64; 2]>)> {
         let ([x0, y0], [x1, y1]) = (self.flat.min, self.flat.max);
@@ -641,7 +649,8 @@ impl Extent {
     }
 }
 
-/// Walks the geometry of one annotation.
+/// Walks the geometry of one annotation and keeps none of it: the list and the import's line only
+/// need what it adds up to.
 struct Walk<'a, 'f> {
     reader: Reader<'a>,
     file: &'f mut File<'a>,
@@ -682,9 +691,10 @@ impl Walk<'_, '_> {
         if e.has("TESSELLATED_CURVE_SET") {
             let p = own(e, "TESSELLATED_CURVE_SET", 1);
             self.entries(p.get(1))?;
-            let points = tessellated::drawn_lines(ex, p, len).map_err(|why| format!("#{id}: {why}"))?;
-            self.count(points.len(), 0)?;
-            points.into_iter().for_each(|p| self.point([p.x, p.y, p.z]));
+            let Walk { file, placed, extent, .. } = self;
+            let each = |p: Vec3| extent.point(place(placed, [p.x, p.y, p.z]));
+            let points = tessellated::drawn_lines((ex, len), p, &mut file.places, each).map_err(|why| format!("#{id}: {why}"))?;
+            self.count(points, 0)?;
             let [_, lines, ..] = &mut self.drawn;
             *lines += p.get(1).and_then(Param::as_list).map_or(0, <[Param]>::len);
             return Ok(());
@@ -695,9 +705,11 @@ impl Walk<'_, '_> {
             for p in of_set {
                 self.entries(Some(p))?;
             }
-            let read = tessellated::drawn_triangles(ex, common, of_set, runs, len).map_err(|why| format!("#{id}: {why}"))?;
-            self.count(read.positions.len(), read.triangles.len())?;
-            read.positions.into_iter().for_each(|p| self.point([p.x, p.y, p.z]));
+            let Walk { file, placed, extent, .. } = self;
+            let each = |p: Vec3| extent.point(place(placed, [p.x, p.y, p.z]));
+            let read = tessellated::drawn_triangles((ex, len), (common, of_set), runs, &mut file.places, each);
+            let (points, triangles) = read.map_err(|why| format!("#{id}: {why}"))?;
+            self.count(points, triangles)?;
             return Ok(());
         }
         let members = [("TESSELLATED_GEOMETRIC_SET", 1), ("GEOMETRIC_SET", 1), ("GEOMETRIC_CURVE_SET", 1), ("ANNOTATION_FILL_AREA", 1)]
@@ -715,14 +727,16 @@ impl Walk<'_, '_> {
             "CARTESIAN_POINT" => {
                 let p = self.reader.point(id)?;
                 self.count(1, 0)?;
-                self.point(p);
+                self.extent.point(place(&self.placed, p));
             }
-            "POLYLINE" => {
+            "POLYLINE" if !e.is_complex() => {
                 self.entries(e.params().get(1))?;
-                let curve = self.reader.curve(id)?;
-                let Curve::Polyline(points) = curve.as_ref() else { return Err(format!("#{id} is no line")) };
-                self.count(points.len(), 0)?;
-                points.iter().for_each(|p| self.point(*p));
+                let points = self.reader.polyline(e)?;
+                let count = points.len();
+                for p in points {
+                    self.extent.point(place(&self.placed, p?));
+                }
+                self.count(count, 0)?;
                 let [_, lines, ..] = &mut self.drawn;
                 *lines += 1;
             }
@@ -733,8 +747,8 @@ impl Walk<'_, '_> {
                     Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => (position, *semi_axis_1, *semi_axis_2),
                     _ => return Err(format!("#{id} is no circle")),
                 };
-                let middle = self.place(at.origin);
-                let half = |p: P3| sub(self.place(p), middle);
+                let middle = place(&self.placed, at.origin);
+                let half = |p: P3| sub(place(&self.placed, p), middle);
                 let (a, b) = (half(at.at(a, 0.0, 0.0)), half(at.at(0.0, b, 0.0)));
                 self.extent.add(middle, a, b);
                 let [_, _, circles, _] = &mut self.drawn;
@@ -766,15 +780,11 @@ impl Walk<'_, '_> {
         *t += triangles;
         Ok(())
     }
+}
 
-    /// `p` of the item being read, in the part's axes.
-    fn place(&self, p: P3) -> P3 {
-        self.placed.iter().rev().fold(p, |[x, y, z], at| at.at(x, y, z))
-    }
-
-    fn point(&mut self, p: P3) {
-        self.extent.add(self.place(p), [0.0; 3], [0.0; 3]);
-    }
+/// `p` of an item in the sets `placed`, the outermost first, in the part's axes.
+fn place(placed: &[Placement], p: P3) -> P3 {
+    placed.iter().rev().fold(p, |[x, y, z], at| at.at(x, y, z))
 }
 
 #[cfg(test)]
