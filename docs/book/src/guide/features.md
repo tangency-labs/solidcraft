@@ -280,7 +280,8 @@ that would lie on another one stands a little further out.
 Ctrl (Cmd on a Mac) or Alt drags freely, and Esc during a drag puts the value back. With many
 copies the handle and the value follow at once, and the copies as soon as they are ready. If the
 field holds only a parameter's name, the drag changes that parameter when you click OK. A formula
-has no handle, and neither has a pattern spread evenly along its path. Quantity is typed.
+has no handle, and neither has a pattern spread evenly along its path. While **Instances to skip** is
+on, its markers take the handle's place. Quantity is typed.
 
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making

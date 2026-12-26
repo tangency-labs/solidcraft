@@ -5045,8 +5045,6 @@ struct PathMark {
     at: Pos2,
     /// Where a press takes it.
     grip: egui::Rect,
-    /// It is held, whether it has moved or not.
-    held: bool,
     /// The position on the path nearest the pointer that drags it, once it moved since the press.
     /// A press that has not moved keeps what was typed, though the pointer moved on its way to it.
     moved: Option<f64>,
@@ -5079,10 +5077,13 @@ fn path_mark(
     if hot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
-    let held = response.dragged();
-    let moved = held && ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|delta| delta != egui::Vec2::ZERO);
+    if response.dragged() {
+        // A handle drag, not a click: its release picks nothing and it is one undo step.
+        crate::tool_modifiers::set_manipulator_dragging(true);
+    }
+    let moved = response.dragged() && ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|delta| delta != egui::Vec2::ZERO);
     let moved = response.interact_pointer_pos().filter(|_| moved).and_then(|pointer| path_position_near(screen, pointer));
-    Some(PathMark { at, grip, held, moved })
+    Some(PathMark { at, grip, moved })
 }
 
 /// Plane Along Path: the handle that slides the plane along its path (#26900), as a [`path_mark`]
@@ -5098,10 +5099,6 @@ fn draw_path_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     if let (Some(samples), Some(now)) = (samples, now) {
         let screen = path_on_screen(proj, &samples);
         if let Some(mark) = path_mark(ui, painter, proj, &screen, now, egui::Id::unique("sc_path_plane_handle"), "path_plane") {
-            if mark.held {
-                // A handle drag, not a click: its release picks nothing and it is one undo step.
-                crate::tool_modifiers::set_manipulator_dragging(true);
-            }
             if let Some(moved) = mark.moved {
                 let digits: usize = if crate::tool_modifiers::manipulator_free() { 5 } else { 2 };
                 let typed = format!("{moved:.digits$}").trim_end_matches('0').trim_end_matches('.').to_string();

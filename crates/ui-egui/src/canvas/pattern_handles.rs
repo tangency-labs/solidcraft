@@ -56,11 +56,6 @@ fn handle_id(kind: &Kind) -> Option<Id> {
     }
 }
 
-/// Whether `id` is the handle of the open pattern window `kind`.
-pub(super) fn is_handle(kind: &Kind, id: Id) -> bool {
-    handle_id(kind) == Some(id)
-}
-
 /// The text of the value the window's handle moves.
 fn text(kind: &Kind) -> Option<&String> {
     match kind {
@@ -210,7 +205,7 @@ pub(crate) fn guides_read() -> usize {
 /// the pattern still misses a pick or can't be read.
 fn guide(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Arc<PatternGuide>> {
     let any = if matches!(d.kind, Kind::PatternCirc { .. }) { "360 deg" } else { "1 mm" };
-    let (command, params) = crate::dialogs::pattern_skip_params(app, &with_text(d, any.into())?)?;
+    let (command, params) = crate::dialogs::pattern_params(app, &with_text(d, any.into())?)?;
     let session = &app.session;
     let editing = d.editing.map(|(id, _)| id);
     let component = editing.and_then(|id| session.doc.feature(id)).map_or(session.active_component, |feature| feature.component);
@@ -260,13 +255,10 @@ fn follow(ctx: &egui::Context, d: &mut Dialog, id: Id, now: f64, pointed: Option
         ctx.data_mut(|m| m.remove::<Pull>(pull_slot()));
         return None;
     }
-    // A drag of the handle, not a click: its release picks nothing and it is one undo step. A pull
-    // Esc took back stays the handle's until the button comes up.
+    // The press is the handle's: its release picks nothing and the drag is one undo step.
+    crate::tool_modifiers::set_manipulator_dragging(true);
     let under_way = pull_under_way(ctx, d);
     let moves = ctx.input(|i| i.pointer.is_decidedly_dragging() && i.pointer.total_drag_delta().is_some_and(|delta| delta != egui::Vec2::ZERO));
-    if d.drag_undo.rests() || under_way.is_some() || moves {
-        crate::tool_modifiers::set_manipulator_dragging(true);
-    }
     if d.drag_undo.rests() || (under_way.is_none() && !moves) {
         return None;
     }

@@ -11907,8 +11907,14 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
 
 /// The unwrapped pattern command, with every member enabled for viewport picking.
 pub(crate) fn pattern_skip_params(app: &SolveApp, d: &Dialog) -> Option<(&'static str, Value)> {
-    let pattern = d.pattern_skip_command()?;
-    // The markers stand where a pulled parameter's new value puts the copies (#41262).
+    d.pattern_skip_command()?;
+    pattern_params(app, d)
+}
+
+/// The unwrapped command of a pattern's window, of whatever it copies, with no copy left out.
+pub(crate) fn pattern_params(app: &SolveApp, d: &Dialog) -> Option<(&'static str, Value)> {
+    let pattern = dense::command(&d.kind).filter(|_| is_pattern(&d.kind))?;
+    // The copies stand where a pulled parameter's new value puts them (#41262).
     let valued = crate::canvas::pattern_handles::with_pulled_value(app, d);
     let (cmd, mut params) = apply_commands(app, valued.as_ref().unwrap_or(d)).ok()?.into_iter().next()?;
     if cmd == "timeline.redefine" && params.get("command")?.as_str() == Some(pattern) {

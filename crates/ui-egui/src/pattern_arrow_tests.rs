@@ -353,7 +353,7 @@ fn ring(edit: bool, params: serde_json::Value) -> Harness {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.run("solid.box", json!({"corner": [18, -2, 0], "length": 4, "width": 4, "height": 4, "name": "Peg", "body_name": "Peg"})).unwrap();
-    let mut all = json!({"bodies": ["Peg"], "axis": "Z", "count": 6, "angle": 360, "name": "Ring"});
+    let mut all = json!({"bodies": ["Peg"], "axis": "Z", "count": 6, "angle": "360 deg", "name": "Ring"});
     all.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
     for name in ["sweep", "worked_out"] {
         if all["angle"].as_str().is_some_and(|angle| angle.contains(name)) {
@@ -366,8 +366,8 @@ fn ring(edit: bool, params: serde_json::Value) -> Harness {
         h.call("ui.editFeature", json!({"feature": "Ring"}));
     } else {
         h.app.set_origin_shown(true);
-        view_from_top(&mut h, [0.0; 3], 110.0);
         h.run(&json!([
+            {"call": "ui.view", "params": {"view": "iso"}},
             {"start": "solid.pattern.circular"},
             {"click": {"world": [20, 0, 4]}},
             {"call": "ui.dialogInput", "params": {"index": 1}},
@@ -375,10 +375,11 @@ fn ring(edit: bool, params: serde_json::Value) -> Harness {
         ]))
         .unwrap();
         let d = h.app.dialog.as_mut().expect("the window");
-        assert!(d.inputs.iter().all(|input| input.items.len() == 1), "{:?}", d.inputs);
+        assert!(matches!(d.inputs[0].items[..], [solidcraft_engine::Sel::Body { .. }]), "{:?}", d.inputs);
+        assert_eq!(d.inputs[1].items, [solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None }]);
         let Kind::PatternCirc { count, angle } = &mut d.kind else { panic!("{:?}", d.kind) };
         *count = all["count"].to_string();
-        *angle = all["angle"].as_str().map_or_else(|| format!("{} deg", all["angle"]), str::to_owned);
+        *angle = all["angle"].as_str().expect("an angle").to_owned();
     }
     view_from_top(&mut h, [0.0; 3], 110.0);
     h
@@ -497,7 +498,7 @@ fn turning_the_total_angle_to_half_a_turn_puts_a_copy_at_both_ends() {
 /// goes back past the original does not come out at 360°.
 #[test]
 fn the_total_angle_stops_at_a_full_turn_and_above_nothing_without_a_jump() {
-    let mut h = ring(false, json!({"angle": 340}));
+    let mut h = ring(false, json!({"angle": "340 deg"}));
     let read = turn(&mut h, 340.0, &[350.0, 358.0, 362.0, 380.0, 420.0, 540.0, 730.0, 420.0, 362.0, 350.0]);
     assert_eq!(read, ["350 deg", "360 deg", "360 deg", "360 deg", "360 deg", "360 deg", "360 deg", "360 deg", "360 deg", "350 deg"]);
     release(&mut h);
@@ -517,7 +518,7 @@ fn the_total_angles_grip_follows_the_alignment() {
     for (alignment, count, end, to, reads, stand) in
         [("left", 4, -90.0, -120.0, "120 deg", vec![-120, -80, -40, 0]), ("center", 5, 45.0, 60.0, "120 deg", vec![-60, -30, 0, 30, 60])]
     {
-        let mut h = ring(true, json!({"alignment": alignment, "count": count, "angle": 90}));
+        let mut h = ring(true, json!({"alignment": alignment, "count": count, "angle": "90 deg"}));
         let (grip, at) = (handle_at("pattern_angle").expect("the grip"), round_the_ring(&mut h, end));
         assert!(grip.distance(at) < 1.0, "{alignment}: {grip:?} {at:?}");
         assert_eq!(turn(&mut h, end, &[to]), [reads], "{alignment}");
@@ -561,6 +562,10 @@ fn turning_an_angle_that_names_a_parameter_changes_the_parameter() {
 #[test]
 fn escape_puts_a_turned_angle_back_and_skipped_copies_stay_out() {
     let mut h = ring(true, json!({"skip": [3]}));
+    // While copies are picked to leave out, their markers take the handles' place.
+    assert!(handle_at("pattern_angle").is_none() && handle_at("pattern:instance:2").is_some());
+    h.step(&json!({"widget": "Instances to skip"})).unwrap();
+    h.settle();
     let skipped = |h: &Harness| crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
     assert_eq!(skipped(&h), [3]);
     assert_eq!(turn(&mut h, 360.0, &[200.0]), ["200 deg"]);
@@ -598,15 +603,38 @@ fn the_grip_of_two_hundred_copies_follows_the_pointer_at_once() {
     assert_eq!(middles(&h).len(), 200);
 }
 
-/// A click on the grip is the view's: only a pull is the grip's. The last copy lies under it.
+/// A click on the grip without a pull changes nothing: at a full turn the original lies under it,
+/// and stays picked.
 #[test]
-fn a_click_on_the_grip_leaves_out_the_copy_under_it() {
-    let mut h = ring(true, json!({"angle": 180}));
+fn a_click_on_the_grip_leaves_the_objects_picked() {
+    let mut h = ring(true, json!({}));
+    let picks = |h: &Harness| h.app.dialog.as_ref().map(|d| d.inputs.iter().map(|input| input.items.clone()).collect::<Vec<_>>());
+    let before = picks(&h);
     let grip = handle_at("pattern_angle").expect("the grip");
     h.step(&json!({"click": [grip.x, grip.y]})).unwrap();
     h.settle();
+    assert_eq!((field(&h), picks(&h)), ("360 deg".into(), before));
+}
+
+/// Copies of picked faces turn about the axis as any others do.
+#[test]
+fn a_circular_pattern_of_faces_has_the_grip_too() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.cylinder", json!({"diameter": 60, "height": 6, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [20, 0, 6], "diameter": 6, "depth": 6})).unwrap();
+    h.app.run("solid.pattern.circular", json!({"faces": [[23, 0, 3]], "axis": "Z", "count": 3, "angle": "90 deg", "name": "Holes"})).unwrap();
+    h.call("ui.editFeature", json!({"feature": "Holes"}));
+    view_from_top(&mut h, [0.0; 3], 110.0);
+    assert_eq!(field(&h), "90 deg");
+    take(&mut h, "pattern_angle");
+    let to = on_screen(&mut h, [-20.0, 0.0, 3.0]);
+    let from = h.ctx.input(|i| i.pointer.latest_pos()).unwrap();
+    for k in 1..=8 {
+        pointer(&mut h, from.lerp(to, k as f32 / 8.0), None);
+    }
+    release(&mut h);
     assert_eq!(field(&h), "180 deg");
-    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [6]);
 }
 
 /// A peg on a straight path of 100 mm along X, or on a square loop of 25 mm sides, with the window
@@ -770,7 +798,7 @@ fn a_path_pattern_has_no_mark_where_its_value_places_no_copy() {
     for params in [
         json!({"even_spacing": true}),
         json!({"spacing": "pitch * 2"}),
-        json!({"distance": "40 mm", "straight_spacing": true}),
+        json!({"distance": "40 mm", "spacing_measured": "straight"}),
         json!({"spacing": "10 mm", "count": 1}),
     ] {
         let h = track(true, false, params.clone());

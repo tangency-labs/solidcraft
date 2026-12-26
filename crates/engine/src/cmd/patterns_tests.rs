@@ -16492,7 +16492,7 @@ fn the_guide_of_a_path_pattern_runs_through_the_copies() {
         (track(json!({"spacing": 30, "start": 0})), 30.0, 0, (0.0, total / 3.0)),
         (track(json!({"distance": 60, "start": 20})), 60.0, 2, (-20.0, total - 20.0)),
         (track(json!({"spacing": 30, "flip": true, "start": 0})), 30.0, 0, (0.0, total / 3.0)),
-        (track(json!({"spacing": 45, "straight_spacing": true, "count": 2})), 45.0, 0, (0.0, f64::NAN)),
+        (track(json!({"spacing": 45, "spacing_measured": "straight", "count": 2})), 45.0, 0, (0.0, f64::NAN)),
         (around(json!({"spacing": 30})), 30.0, 0, (-100.0, 100.0)),
         (around(json!({"distance": 60, "start": 90})), 60.0, 1, (-100.0, 100.0)),
         (around(json!({"distance": -60})), -60.0, 1, (-100.0, 100.0)),
@@ -16510,9 +16510,11 @@ fn the_guide_of_a_path_pattern_runs_through_the_copies() {
     let last = |extra: f64| track(json!({"spacing": total / 3.0 + extra, "start": 0}));
     assert!(s.pattern_marker_info_for_edit(command, &last(0.0), None).is_ok());
     assert!(s.pattern_marker_info_for_edit(command, &last(0.1), None).is_err());
-    for none in
-        [track(json!({"even_spacing": true})), track(json!({"spacing": 30, "count": 1})), track(json!({"distance": 60, "straight_spacing": true}))]
-    {
+    for none in [
+        track(json!({"even_spacing": true})),
+        track(json!({"spacing": 30, "count": 1})),
+        track(json!({"distance": 60, "spacing_measured": "straight"})),
+    ] {
         assert_eq!(s.pattern_guide_for_edit(command, &none, None).unwrap(), None, "{none}");
     }
 }

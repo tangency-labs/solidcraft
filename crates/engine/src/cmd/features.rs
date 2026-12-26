@@ -6864,8 +6864,11 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
-        let Some(form) = self.pattern_form(command, p, editing)? else { return Ok(solidcraft_doc::PatternMarkerInfo::default()) };
+        let form = self.pattern_form(command, p, editing)?;
         let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        if features.is_empty() && bodies.is_empty() {
+            return Ok(solidcraft_doc::PatternMarkerInfo::default());
+        }
         let mut info =
             solidcraft_doc::pattern_marker_info_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
         for marker in &mut info.markers {
@@ -6877,11 +6880,16 @@ impl Session {
     /// What a drag handle on a circular pattern's total angle, or on a Pattern on Path's spacing or
     /// distance, moves on, in world coordinates: the axis or the path as the pattern in `p` builds
     /// on it, a new one or an edit of `editing`. `None` where that value places no copy by itself
-    /// (one instance, even spacing) and for a pattern of components.
+    /// (one instance, even spacing) and for components on a path.
     pub fn pattern_guide_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<Option<solidcraft_doc::PatternGuide>> {
         use solidcraft_doc::PatternGuide;
-        let Some(form) = self.pattern_form(command, p, editing)? else { return Ok(None) };
+        let form = self.pattern_form(command, p, editing)?;
         let PatternForm { features, pattern, bodies, placements, frame, state, copier } = &form;
+        // Copies turn about an axis alike, whatever they are of. Along a path they start where the
+        // original sits, which only features and bodies tell.
+        if command == PATH_PATTERN && features.is_empty() && bodies.is_empty() {
+            return Ok(None);
+        }
         let guide = solidcraft_doc::pattern_guide_within(&self.doc, state, self.active_component, pattern, features, bodies, placements, *copier)?;
         Ok(guide.map(|guide| match guide {
             PatternGuide::Turn(mut turn) => {
@@ -6899,8 +6907,8 @@ impl Session {
     }
 
     /// The pattern that `command` makes from `p`, or that it makes of `editing`, as its feature
-    /// holds it. `None` for one of components, which has no features or bodies.
-    fn pattern_form(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<Option<PatternForm>> {
+    /// holds it. One of components or of faces has no features or bodies.
+    fn pattern_form(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<PatternForm> {
         // The preview of an edit takes a listed body that is left out for now as the edit itself
         // does (#37850).
         if editing.is_some() && self.redefining.is_none() {
@@ -6916,9 +6924,6 @@ impl Session {
             PATH_PATTERN => path_pattern_input(self, p)?,
             _ => return Err(bad(command, "this command has no selectable pattern copies")),
         };
-        if features.is_empty() && bodies.is_empty() {
-            return Ok(None);
-        }
         if let Some(feature) = editing.and_then(|id| self.doc.feature(id)) {
             keep_path_pattern_placement(&feature.kind, &mut pattern);
         }
@@ -6960,7 +6965,7 @@ impl Session {
             Some(id) if copier.is_some() => self.model.state_before(id),
             _ => self.model.state(),
         };
-        Ok(Some(PatternForm { features, pattern, bodies, placements, frame, state, copier }))
+        Ok(PatternForm { features, pattern, bodies, placements, frame, state, copier })
     }
 }
 
