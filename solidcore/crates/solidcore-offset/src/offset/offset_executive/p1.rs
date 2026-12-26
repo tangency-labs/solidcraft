@@ -6270,7 +6270,7 @@ pub(super) fn extension_of(
     let made = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
         // (work given up, a cancel or a proof's budget spent, never becomes another surface)
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Ok(made) if !radius_runs_out(base, &made)? => return Ok(made),
+        Ok(made) if !radius_runs_out(kernel, base, &made)? => return Ok(made),
         made => made,
     };
     // the offset of a blend, as the offset of its net
@@ -6284,32 +6284,70 @@ pub(super) fn extension_of(
 }
 
 /// Whether `made`, the offset of a blend carried on past its edge's ends from `base`, has a
-/// radius there that comes down to the offset's distance where `base`'s radius never does
-/// (solidcraft#40953). A varying radius runs on past the edge as the polynomial it is near the
-/// end, which can fall steeply. Where it comes down to the wall's thickness, the round inside the
-/// wall is drawn into a point, and its net is one the check refuses.
+/// radius there that comes down to the offset's distance where `base`'s radius never does, the
+/// offset being the one towards the balls' centres (solidcraft#40953). A varying radius runs on
+/// past the edge as the polynomial it is near the end, which can fall steeply. Where it comes down
+/// to the wall's thickness, the round inside the wall is drawn into a point, and its net is one
+/// the check refuses.
 ///
 /// # Errors
 ///
-/// Those of reading the radius laws.
-fn radius_runs_out(base: &Surface, made: &Surface) -> Result<bool> {
-    let least = |s: &Surface| -> Result<Option<(f64, f64)>> {
-        let (distance, at) = offset_and_base(s);
-        let SurfaceKind::ProceduralBlend(pb) = at.kind() else {
-            return Ok(None);
-        };
-        let Some(law) = &pb.def.law else {
-            return Ok(None);
-        };
-        // (the radius is the law's x: never below its least control point)
-        let (points, _) = law.control_polygon()?;
-        let radius = points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-        Ok(Some((radius, distance.abs())))
+/// Those of evaluating the radius laws and the surfaces.
+fn radius_runs_out(kernel: &Kernel, base: &Surface, made: &Surface) -> Result<bool> {
+    let (distance, _) = offset_and_base(base);
+    let (Some(before), Some(after)) = (least_radius(base)?, least_radius(made)?) else {
+        return Ok(false);
     };
-    Ok(match (least(base)?, least(made)?) {
-        (Some((before, distance)), Some((after, _))) => before > distance && after <= distance,
-        _ => false,
-    })
+    if before <= distance.abs() || after > distance.abs() {
+        return Ok(false);
+    }
+    // towards the centres: the section across the middle is shorter than the blend's
+    let (_, blend) = offset_and_base(base);
+    let SurfaceKind::ProceduralBlend(pb) = blend.kind() else {
+        return Ok(false);
+    };
+    let domain = pb.net.natural_uv_domain();
+    let (u, v) = (domain.u_interval(), domain.v_interval());
+    let ends = if pb.def.swapped {
+        [Point2::new(u.min(), v.mid()), Point2::new(u.max(), v.mid())]
+    } else {
+        [Point2::new(u.mid(), v.min()), Point2::new(u.mid(), v.max())]
+    };
+    let across = |s: &Surface| -> Result<f64> {
+        Ok(s.evaluate_point(kernel, ends[0])?
+            .distance(s.evaluate_point(kernel, ends[1])?))
+    };
+    Ok(across(base)? < across(blend)?)
+}
+
+/// The least radius of the blend that `s` is an offset of, over the stretch of the edge its net
+/// covers (the law may be given past it), read at the law's knots; `None` for any other surface or
+/// a blend with no radius law.
+///
+/// # Errors
+///
+/// Those of evaluating the law.
+fn least_radius(s: &Surface) -> Result<Option<f64>> {
+    let SurfaceKind::ProceduralBlend(pb) = offset_and_base(s).1.kind() else {
+        return Ok(None);
+    };
+    let Some(law) = &pb.def.law else {
+        return Ok(None);
+    };
+    let domain = pb.net.natural_uv_domain();
+    let [a, b] = [
+        Point2::new(domain.u_min(), domain.v_min()),
+        Point2::new(domain.u_max(), domain.v_max()),
+    ]
+    .map(|uv| pb.definition_parameters(uv).x);
+    let (from, to) = (a.min(b), a.max(b));
+    let mut least = law.evaluate_point(from)?.x.min(law.evaluate_point(to)?.x);
+    for t in law.knots(None)?.0 {
+        if from < t && t < to {
+            least = least.min(law.evaluate_point(t)?.x);
+        }
+    }
+    Ok(Some(least))
 }
 
 /// How far `s` is offset in all, and the surface under its offsets.
