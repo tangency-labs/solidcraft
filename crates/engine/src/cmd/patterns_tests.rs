@@ -8936,6 +8936,192 @@ fn pattern_of_a_combine_with_a_piece_a_cut_used_to_split_off_copies_its_body() {
     assert!(rel(slab(&s), 16000.0 - 3000.0) < 1e-9, "{}", slab(&s));
 }
 
+/// Each body's name, the least x of its bounds, and its volume (whole mm and mm³), in the order of
+/// their places.
+fn bodies_by_place(s: &Session) -> Vec<(i64, String, i64)> {
+    let round = |v: f64| v.round() as i64;
+    let mut found: Vec<_> = s
+        .model
+        .state()
+        .bodies
+        .iter()
+        .map(|b| (round(b.body.exact_bounds().unwrap().min.x), b.name.clone(), round(b.measure().unwrap().volume)))
+        .collect();
+    found.sort();
+    found
+}
+
+/// A 40 × 40 × 5 plate (`PlateBox`) and a 6 × 7 post through it with a 2 × 2 hole (`PegCut`).
+fn plate_and_hollow_post(s: &mut Session) {
+    run(s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+    run(
+        s,
+        "solid.box",
+        json!({"corner": [22, 21, -5], "length": 6, "width": 7, "height": 20, "operation": "new_body", "body_name": "Peg", "name": "PegF"}),
+    );
+    run(
+        s,
+        "solid.box",
+        json!({"corner": [24, 24, -6], "length": 2, "width": 2, "height": 40, "operation": "cut", "targets": ["Peg"], "name": "PegCut"}),
+    );
+}
+
+/// [`plate_and_hollow_post`] with the post cut out of the plate by a Combine (`C1`): the material
+/// in the post's hole stays as a loose block.
+fn plate_with_a_loose_block(s: &mut Session) {
+    plate_and_hollow_post(s);
+    cut_the_post(s);
+}
+
+fn cut_the_post(s: &mut Session) {
+    run(s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": "cut", "keep_tools": false, "name": "C1"}));
+}
+
+fn row_of_plates(s: &mut Session, count: &str) {
+    run(
+        s,
+        "solid.pattern.rectangular",
+        json!({"features": ["PlateBox", "C1"], "dir1": [1, 0, 0], "count1": count, "spacing1": 100, "join": false, "name": "Row"}),
+    );
+}
+
+/// The bodies of [`row_of_plates`] with `count` plates: each plate is 40 · 40 · 5 = 8000 less the
+/// post's 6 · 7 · 5 = 210, so 7790 mm³, and its loose block, 24 from the plate's side, 2 · 2 · 5 =
+/// 20 mm³.
+fn plates_in_a_row(count: i64) -> Vec<(i64, String, i64)> {
+    (0..count)
+        .flat_map(|k| {
+            let plate = if k == 0 { "Plate".to_string() } else { format!("Plate ({})", k + 1) };
+            let block = format!("{plate} (1)");
+            [(100 * k, plate, 7790), (100 * k + 24, block, 20)]
+        })
+        .collect()
+}
+
+fn no_errors(s: &Session, when: &str) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (r.name.clone(), e.clone()))).collect();
+    assert!(errors.is_empty(), "{when}: {errors:?}");
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// #38529: with two copies or more, a rebuild handed the second copy of the plate the name of the
+/// first copy's loose block. Every piece keeps the name it had when the pattern was made, through
+/// Compute All, a save, and a step that changes the third plate: a 5 × 5 hole through its 5 mm
+/// leaves 7790 - 125 = 7665 mm³.
+#[test]
+fn copies_of_a_combine_that_leaves_two_pieces_keep_their_names_through_a_rebuild() {
+    for count in [2, 3, 4] {
+        let mut s = Session::default();
+        plate_with_a_loose_block(&mut s);
+        row_of_plates(&mut s, &count.to_string());
+        let mut want = plates_in_a_row(count);
+        assert_eq!(bodies_by_place(&s), want, "{count} plates, made");
+        for pass in ["computed", "computed again"] {
+            run(&mut s, "timeline.compute_all", json!({}));
+            assert_eq!(bodies_by_place(&s), want, "{count} plates, {pass}");
+        }
+        assert_eq!(bodies_by_place(&reopened(&s)), want, "{count} plates, reopened");
+        if count < 3 {
+            continue;
+        }
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [205, 5, -1], "length": 5, "width": 5, "height": 10, "operation": "cut", "targets": ["Plate (3)"], "name": "Hole3"}),
+        );
+        want[4].2 = 7665;
+        assert_eq!(bodies_by_place(&s), want, "{count} plates, the third with a hole");
+        run(&mut s, "timeline.compute_all", json!({}));
+        no_errors(&s, "the hole, computed");
+        assert_eq!(bodies_by_place(&s), want, "{count} plates, the third with a hole, computed");
+        let again = reopened(&s);
+        no_errors(&again, "the hole, reopened");
+        assert_eq!(bodies_by_place(&again), want, "{count} plates, the third with a hole, reopened");
+    }
+}
+
+/// The names of [`row_of_plates`] while the pattern changes: a higher count leaves the plates there
+/// were alone and numbers the new one on, a renamed loose block keeps its new name, and names
+/// stored while the Combine still left one piece stay on the plates once it leaves two.
+#[test]
+fn copies_of_a_combine_keep_their_names_when_the_count_or_the_pieces_change() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
+    plate_with_a_loose_block(&mut s);
+    row_of_plates(&mut s, "n");
+    assert_eq!(bodies_by_place(&s), plates_in_a_row(2), "made");
+    for count in [3, 4] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": count.to_string()}));
+        assert_eq!(bodies_by_place(&s), plates_in_a_row(count), "raised to {count}");
+    }
+    run(&mut s, "body.rename", json!({"body": "Plate (2) (1)", "name": "Chip"}));
+    let mut want = plates_in_a_row(4);
+    want[3].1 = "Chip".to_string();
+    assert_eq!(bodies_by_place(&s), want, "renamed");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(bodies_by_place(&s), want, "renamed, computed");
+
+    // With the post solid the Combine leaves the plate alone, and the pattern stores two names.
+    let mut s = Session::default();
+    plate_with_a_loose_block(&mut s);
+    run(&mut s, "timeline.suppress", json!({"feature": "PegCut", "suppressed": true}));
+    row_of_plates(&mut s, "3");
+    let whole: Vec<_> = plates_in_a_row(3).into_iter().step_by(2).collect();
+    assert_eq!(bodies_by_place(&s), whole, "one piece each");
+    run(&mut s, "timeline.suppress", json!({"feature": "PegCut", "suppressed": false}));
+    assert_eq!(bodies_by_place(&s), plates_in_a_row(3), "two pieces each");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(bodies_by_place(&s), plates_in_a_row(3), "two pieces each, computed");
+}
+
+/// A mirror makes one copy of each source, but its sources can be several: the copy of a second
+/// body took the name of the first copy's loose block. Mirrored across x = -10, the plate at
+/// 0..40 lands at -60..-20, its block at 24..26 at -46..-44, and the slab at 60..70 (10 · 10 · 5 =
+/// 500 mm³) at -90..-80.
+#[test]
+fn mirrored_copies_of_a_split_plate_and_a_second_body_keep_their_names() {
+    let mut s = Session::default();
+    plate_and_hollow_post(&mut s);
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 5, "operation": "new_body", "body_name": "Slab", "name": "SlabBox"}),
+    );
+    cut_the_post(&mut s);
+    run(
+        &mut s,
+        "solid.mirror",
+        json!({"features": ["PlateBox", "SlabBox", "C1"], "plane": {"origin": [-10, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}),
+    );
+    let made = bodies_by_place(&s);
+    let places: Vec<_> = made.iter().map(|(x, _, volume)| (*x, *volume)).collect();
+    assert_eq!(places, [(-90, 500), (-60, 7790), (-46, 20), (0, 7790), (24, 20), (60, 500)], "{made:?}");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(bodies_by_place(&s), made, "computed");
+    assert_eq!(bodies_by_place(&reopened(&s)), made, "reopened");
+}
+
+/// `pattern-of-a-splitting-combine-0.69.0.sc`, saved by the 0.69.0 release CLI, holds
+/// [`plate_with_a_loose_block`] and [`row_of_plates`] with three plates (#38529). It opened with
+/// a seventh body, a second loose block at x = 124, and said that `Plate (2) (1)` came out
+/// differently and `Plate (3)` is no longer built. It opens as saved, with nothing said.
+#[test]
+fn a_pattern_of_a_splitting_combine_saved_by_0_69_0_opens_with_its_six_bodies() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-of-a-splitting-combine-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(bodies_by_place(&s), plates_in_a_row(3), "shown as saved");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    no_errors(&s, "rebuilt on open");
+    assert_eq!(bodies_by_place(&s), plates_in_a_row(3), "rebuilt on open");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(bodies_by_place(&s), plates_in_a_row(3), "computed");
+}
+
 /// #18048: a pattern of a Draft drafts the copied face where the draft finds it now. The pad's
 /// side at x = 30 is drafted 5 deg about its bottom edge and the pad and draft are patterned
 /// 50 apart; making the pad 30 long moves that side to x = 40, so the copy's side is at x = 90,
