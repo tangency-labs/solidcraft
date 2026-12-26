@@ -22016,7 +22016,7 @@ fn delete_fillet_chain_fills_a_cone_cut_groove_round_a_plug() {
     all_fixes();
     let made = |a: Body, b: Body, op| solidcore_ops::boolean::boolean(a, b, op).unwrap().unwrap();
     // a tool turned about its own axis, the z axis, so that its seam is elsewhere: (cos, sin)
-    let turned = |mut tool: Body, [c, s]: [f64; 2]| {
+    let turned = |tool: Body, [c, s]: [f64; 2]| {
         tool.transform(&[
             [c, s, 0.0, 0.0],
             [-s, c, 0.0, 0.0],
