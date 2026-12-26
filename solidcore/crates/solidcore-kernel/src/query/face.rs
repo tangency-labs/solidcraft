@@ -18,6 +18,7 @@ pub mod p1;
 pub mod p2;
 pub mod p3;
 pub mod p4;
+pub(crate) mod reach;
 
 // Supported public paths; numbered modules are implementation partitions.
 pub use bounds_memo::key_of_face;

@@ -2241,6 +2241,135 @@ mod tests {
         }
     }
 
+    /// `b` turned by `degrees` about x, then by 37 degrees about z.
+    fn turned(b: Body, degrees: f64) -> Body {
+        let ((s, c), (t, d)) = (sin_cos(degrees), sin_cos(37.0));
+        b.transform(&[
+            [d, t, 0.0, 0.0],
+            [-t * c, d * c, s, 0.0],
+            [t * s, -d * s, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        b
+    }
+
+    /// The sine and cosine of `degrees`.
+    #[allow(clippy::disallowed_methods)]
+    fn sin_cos(degrees: f64) -> (f64, f64) {
+        let a = degrees / 180.0 * std::f64::consts::PI;
+        (solidcore::math::det::sin(a), solidcore::math::det::cos(a))
+    }
+
+    const TILTS: [f64; 4] = [0.001, 23.0, 45.0, 89.9];
+
+    /// Two bodies side by side on a turned plane, whose boxes along the world's axes overlap, are
+    /// proved apart along a direction of their own, and their union side by side is the one the
+    /// boolean gives, bit for bit and in the same order: pins of radius 1 with 0.2 between them
+    /// (whose control points overlap at 45 degrees to the grid), cutters ten times as deep, a pin
+    /// beside a post, cones, and two holes of a ring towards its axis.
+    #[test]
+    fn solids_side_by_side_on_a_turned_plane_are_proved_apart() {
+        all_fixes();
+        let post = |x: f64, y: f64| make_box([x, y, 0.0], [1.0, 1.0, 3.0]).unwrap();
+        let pin = |x: f64, y: f64, h: f64| make_cylinder([x, y, 0.0], 1.0, h).unwrap();
+        let spoke = |degrees: f64| {
+            let b = make_cylinder([0.0, 0.0, 4.0], 0.5, 9.0).unwrap();
+            let (s, c) = sin_cos(degrees);
+            b.transform(&[
+                [c, 0.0, -s, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [s, 0.0, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            b
+        };
+        let across = 2.2 * std::f64::consts::FRAC_1_SQRT_2;
+        let pairs = || {
+            vec![
+                ("pins", pin(0.0, 0.0, 1.0), pin(2.2, 0.0, 1.0)),
+                ("pins across", pin(0.0, 0.0, 3.0), pin(across, across, 3.0)),
+                ("deep cutters", pin(0.0, 0.0, 10.0), pin(0.0, 2.2, 10.0)),
+                ("a pin and a post", pin(0.0, 0.0, 3.0), post(1.2, -0.5)),
+                (
+                    "cones",
+                    crate::make_cone([0.0; 3], 1.0, 0.5, 4.0).unwrap(),
+                    { crate::make_cone([2.2, 0.0, 0.0], 1.0, 0.5, 4.0).unwrap() },
+                ),
+                ("spokes", spoke(0.0), spoke(20.0)),
+            ]
+        };
+        for tilt in TILTS {
+            for (name, a, b) in pairs() {
+                let (a, b) = (turned(a, tilt), turned(b, tilt));
+                let Some([(beside, br), (_, mr)]) = both_routes(&a, &b) else {
+                    panic!("{name} at {tilt}: not proved apart");
+                };
+                assert!(
+                    br == mr,
+                    "{name} at {tilt}: another body than the boolean's"
+                );
+                assert_eq!(beside.check(CheckLevel::All).unwrap().failures, 0, "{name}");
+            }
+        }
+    }
+
+    /// On a turned plane as on a level one, pins nearer than the tolerances, touching or
+    /// overlapping are not proved apart, and pins 1e-3 apart are.
+    #[test]
+    fn turned_pins_are_proved_apart_only_past_their_tolerances() {
+        all_fixes();
+        for tilt in TILTS {
+            for (gap, apart) in [(1e-3, true), (4e-5, false), (5e-6, false), (0.0, false)]
+                .into_iter()
+                .chain([(-0.1, false)])
+            {
+                let pin = |x: f64| turned(make_cylinder([x, 0.0, 0.0], 1.0, 2.0).unwrap(), tilt);
+                let proved = both_routes(&pin(0.0), &pin(2.0 + gap)).is_some();
+                assert_eq!(proved, apart, "gap {gap} at {tilt} degrees");
+            }
+        }
+    }
+
+    /// 25 pins on a turned plane take no boolean, and with one of them moved into its neighbour
+    /// only the one pair of groups that holds the two takes one: 24 pieces of pi r^2 h, less the
+    /// lens two circles of radius r at distance r have in common,
+    /// r^2 (2 pi / 3 - sin 60 degrees).
+    #[test]
+    fn one_overlapping_pair_in_a_turned_pattern_takes_one_boolean() {
+        use solidcore::kernel::WorkCounters;
+        all_fixes();
+        let pins = |tilt: f64, moved: bool| -> Vec<Body> {
+            (0..25)
+                .map(|i| {
+                    let (x, y) = (f64::from(i % 5) * 2.5, f64::from(i / 5) * 2.5);
+                    let x = if moved && i == 12 { x + 1.5 } else { x };
+                    turned(make_cylinder([x, y, 0.0], 1.0, 2.0).unwrap(), tilt)
+                })
+                .collect()
+        };
+        let pi = std::f64::consts::PI;
+        let lens = 2.0 * pi / 3.0 - sin_cos(60.0).0;
+        for tilt in TILTS {
+            for (moved, pieces, want) in
+                [(false, 25, 50.0 * pi), (true, 24, 50.0 * pi - 2.0 * lens)]
+            {
+                let operands = pins(tilt, moved);
+                let (u, ran) =
+                    session::counted(WorkCounters::booleans, || union_all(operands).unwrap());
+                assert_eq!(ran, u64::from(moved), "booleans at {tilt} degrees");
+                assert_eq!(u.solid_count().unwrap(), pieces);
+                let v = u.volume(1e-10).unwrap();
+                assert!(
+                    (v - want).abs() <= 1e-9 * want,
+                    "{tilt} degrees: {v} {want}"
+                );
+                assert_eq!(u.check(CheckLevel::All).unwrap().failures, 0);
+            }
+        }
+    }
+
     /// Cubes 2 mm apart at B-rep tolerances 1e-4 and 1e-5 are not put side by side: the second
     /// cube's faces and edges would sit in a B-rep of the first's tolerance below it, which the
     /// check refuses (`SmBrep` tests #6 and #60), where a boolean reconciles the two. Their union
