@@ -796,6 +796,7 @@ mod tests {
             color: Rgb(255, 0, 0),
             face_colors: Vec::new(),
             finish: None,
+            turns: Vec::new(),
             opacity: front_opacity,
             shown: 1.0,
             closed: true,

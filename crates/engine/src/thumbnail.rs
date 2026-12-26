@@ -226,6 +226,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             color,
             face_colors,
             finish: None,
+            turns: Vec::new(),
             opacity,
             shown,
             closed: body.is_closed(),
