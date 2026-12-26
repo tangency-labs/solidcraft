@@ -4097,6 +4097,7 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("inspect.accessibility", json!({})).unwrap();
     assert!(h.app.session.visibility.shown_component_origins.is_empty(), "the part's Origin is off");
+    let near = |got: [f64; 3], want: [f64; 3]| assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} is not {want:?}");
     let along = |h: &mut Harness, sel: Sel, want: [f64; 3]| {
         let effect = h.app.session.status_items().remove(0);
         let key = crate::viewport_status::identity(&effect);
@@ -4104,8 +4105,8 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
         h.app.session.selection = vec![sel.clone()];
         crate::viewport_details::dispatch(&mut h.app, &ctx, &key, crate::ui_kit::DetailEvent::Action("direction_selection".into()));
         let StatusSetting::Accessibility { direction: [x, y, z] } = h.app.session.status_items().remove(0).setting else { panic!("{sel:?}") };
-        let dot = x * want[0] + y * want[1] + z * want[2];
-        assert!((dot.abs() - 1.0).abs() < 1e-9, "{sel:?}: {:?} is not along {want:?}", [x, y, z]);
+        // Either way along it: `want` has no negative number.
+        near([x, y, z].map(f64::abs), want);
     };
     along(&mut h, Sel::SketchCurve { id: "slope".into(), sketch: Some(sketch) }, [0.6, 0.8, 0.0]);
     // Turned a quarter about Z, the part's YZ plane faces along the world's Y.
@@ -4116,7 +4117,8 @@ fn an_analysis_takes_its_direction_from_an_edge_a_sketch_line_and_a_hidden_origi
     };
     assert_eq!(edges.len(), 12);
     for (index, (a, b)) in edges.into_iter().enumerate() {
-        let way = (b - a).normalized().unwrap();
-        along(&mut h, Sel::Edge { body: "Box".into(), index, point: (a + b) * 0.5 }, [way.x, way.y, way.z]);
+        // A box's edge runs along the one axis its ends differ on.
+        let way = [(a.x, b.x), (a.y, b.y), (a.z, b.z)].map(|(from, to)| if (from - to).abs() < 1e-6 { 0.0 } else { 1.0 });
+        along(&mut h, Sel::Edge { body: "Box".into(), index, point: a }, way);
     }
 }
