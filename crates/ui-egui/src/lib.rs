@@ -255,6 +255,15 @@ mod timeline_marks_tests;
 #[cfg(test)]
 mod status_tests {
     #[test]
+    fn a_refusal_passed_on_as_it_is_names_the_tool() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_status("invalid parameters for `drawing.view.break`: not supported yet", true);
+        let shown = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert_eq!(shown, super::friendly_error("drawing.view.break", "not supported yet"));
+        assert!(!shown.contains("drawing.view"), "{shown}");
+    }
+
+    #[test]
     fn the_status_bar_names_commands_by_label() {
         crate::i18n::install();
         assert_eq!(super::command_label("solid.fillet"), "Fillet");
@@ -5607,7 +5616,12 @@ impl SolveApp {
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+        let mut s = s.into();
+        // A command's refusal passed on as it is names the command by its id (#40129).
+        if let Some((id, _)) = s.strip_prefix("invalid parameters for `").filter(|_| error).and_then(|rest| rest.split_once("`: ")) {
+            s = friendly_error(id, &s);
+        }
+        self.set_localized_status(i18n::tr_diagnostic(&s), error);
     }
 
     /// Show text exactly as built. A status that carries a file path or a name the user chose
