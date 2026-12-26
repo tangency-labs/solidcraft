@@ -126,12 +126,12 @@ fn a_sheet_trimmed_by_a_spline_thickens_to_six_faces() {
     assert_eq!(faces_volume(&mut s, "P").0, 6);
 }
 
-/// A wavy trim whose one side wall the check refuses: the wall is ruled between the cut's edge
-/// and its offset, and turns sharply at a span's end. It thickens with a wall per span. The
-/// sheet is flat, so the slab's volume is exactly its area, measured before Thicken, times the
-/// thickness.
+/// A wavy trim: ruled between the cut's edge and its offset, the side wall turned sharply at a
+/// span's end and was refused. The sheet is flat, so the wall is the edge moved straight along the
+/// thickness, one face, and the slab's volume is exactly its area, measured before Thicken, times
+/// the thickness.
 #[test]
-fn a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span() {
+fn a_wavy_trim_of_a_flat_sheet_thickens_with_one_wall_along_the_cut() {
     let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
     run(&mut s, "sketch.line", json!({"points": [[-25.35, 0], [25.35, 0]]}));
@@ -157,8 +157,8 @@ fn a_wavy_trim_whose_one_wall_is_refused_thickens_with_a_wall_per_span() {
     let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
     run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": 2.47, "body_name": "P"}));
     let (faces, volume) = faces_volume(&mut s, "P");
-    // Two caps and the sheet's three straight sides are five faces; the cut has a wall per span.
-    assert!(faces > 6, "{faces}");
+    // Two caps, the sheet's three straight sides and the cut's one wall.
+    assert_eq!(faces, 6);
     assert!((volume - area * 2.47).abs() < 1e-6 * volume, "{volume} {area}");
 }
 
