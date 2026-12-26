@@ -93,7 +93,7 @@ The status line names the first four kinds. Messages lists all of them with the 
 ]
 ```
 
-`records` has at most three names, the most frequent first, and `more_records` says how many more there are. The command line prints the kinds as a note on stderr. The list is no warning: `--fail-on-import-warnings` goes on, and what came in is as the file has it. With `pmi: true` the PMI is not in it, as the reply's `pmi` lists each item that did not come in.
+`records` has at most three names, the most frequent first, and `more_records` says how many more there are. The command line prints the kinds as a note on stderr. The list is no warning: `--fail-on-import-warnings` goes on, and what came in is as the file has it. With `pmi: true` the PMI is not in it, as the reply's `pmi` lists each item that did not come in; `split_to_files` reads no PMI, so there it stays in the list.
 
 The key is absent when there is nothing to say. A thing written as several records counts once when they refer to each other, such as a pair and its joint. Geometry, units, contexts, styles and the file's papers (approvals, people, dates) are never listed, nor is what already has a warning of its own, such as free curves. A read with `body_index` lists nothing, as the rest was left out on purpose.
 
