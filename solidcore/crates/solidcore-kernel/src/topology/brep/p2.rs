@@ -118,7 +118,7 @@ use crate::query::face::p1 as qface1;
 use crate::query::face::p2::{curve_on_classify_mut, CurveOnClassifyBrep};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::trim_srf_cache::TrimSrfCache;
-use crate::topology::brep::p1;
+use crate::topology::brep::{cone_tip, p1};
 use crate::topology::brep_cache::{self, BrepCache, CacheObject, CacheSource};
 use crate::topology::edge::{
     self, AttributeFilter, NotificationStores, NotifyEnv, NotifyState, SetCurveOptions,
@@ -1988,7 +1988,8 @@ fn edgeuse_region(b: &Brep, eu: EdgeuseId) -> Result<Option<RegionId>> {
 /// `SM_ERR` for a hit that is not a face, edge or vertex, for an edge whose sectoring
 /// finds no edge use, and for a vertex use that is neither an edge nor a loop vertex
 /// use; (not upstream) [`QueryFailure::VertexSectorsDisagree`] for a vertex hit whose
-/// votes name more than one region; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
+/// votes name more than one region, or at a cone's tip one of whose edges reads the curve on the
+/// wrong side of the cone (`cone_tip`); errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
 /// where upstream dereferences null; [`SolidError::Unported`] from
 /// the sectoring callees.
 ///
@@ -2078,6 +2079,21 @@ pub fn local_curve_sector<'e>(
             let mut regions: Vec<Option<RegionId>> = Vec::new();
             let mut votes: Vec<u64> = Vec::new();
 
+            // Not upstream (#37969): the faces that come to a tip here, whose edges can read the
+            // curve on the wrong side of it (`cone_tip`)
+            let tips = tips_at(k, &b, v)?;
+            let back = test_dir.length_and_unit().map(|(_, d)| d);
+            // one whole cone tells its side itself, and a tip that is not round none
+            if let (&[(f, tip)], 1) = (tips.as_slice(), vertex::faces(&b, v)?.len()) {
+                let Some(outside) = back.and_then(|d| tip.outside(d)) else {
+                    return Err(SolidError::query(OP, QueryFailure::VertexSectorsDisagree));
+                };
+                let side = tip.outward() * if outside { 1.0 } else { -1.0 };
+                let (_dist, region) =
+                    p1::find_sector_of_face(k, b.reborrow(), f, Some(tip.beside), test_pnt, side)?;
+                return Ok(region);
+            }
+
             // for every vertexuse
             for vu in vertex::vertexuses(&b, v)? {
                 if vu1::is_edge_vertexuse(&b, vu)? {
@@ -2092,11 +2108,23 @@ pub fn local_curve_sector<'e>(
                         .edge
                         .ok_or(null_deref("edge use without edge"))?;
                     let ivl = b.edge(e)?.interval;
-                    let edge_t = if b.edgeuse(eu)?.orientation == OrientType::Same {
-                        ivl.min()
-                    } else {
-                        ivl.max()
-                    };
+                    let at_start = b.edgeuse(eu)?.orientation == OrientType::Same;
+                    let mut edge_t = if at_start { ivl.min() } else { ivl.max() };
+                    if !tips.is_empty() {
+                        let ruling = edge_leaves_along(k, &b, e, at_start)?;
+                        // a face has no normal at its tip: the edge's sectors are read beside it
+                        edge_t = ivl.evaluate(if at_start { 1e-3 } else { 1.0 - 1e-3 });
+                        if let (Some(ruling), Some(back)) = (ruling, back) {
+                            // (the other edges there may not know of the cone either, as the
+                            // one between two flat cuts through its axis: no vote is left out)
+                            if tips.iter().any(|(_, tip)| tip.misread_by(ruling, back)) {
+                                return Err(SolidError::query(
+                                    OP,
+                                    QueryFailure::VertexSectorsDisagree,
+                                ));
+                            }
+                        }
+                    }
                     let sector = edge::find_radial_sector_of_curve(
                         k,
                         b.edit()?,
@@ -2152,6 +2180,55 @@ pub fn local_curve_sector<'e>(
         }
         _ => Err(SolidError::topology(OP, TopologyFailure::HitNotOnBoundary)),
     }
+}
+
+/// The faces of `b` whose surface comes to a tip at `v`, each with it ([`cone_tip`]). A face
+/// whose surface does not evaluate has none.
+///
+/// # Errors
+///
+/// Those of the topology reads; port errors of the evaluation.
+fn tips_at(k: &Kernel, b: &Brep, v: VertexId) -> Result<Vec<(FaceId, cone_tip::Tip)>> {
+    let point = vertex::point(b, v)?;
+    let tolerance = vertex::tolerance(b, v)?.max(b.tolerance());
+    let mut tips = Vec::new();
+    for f in vertex::faces(b, v)? {
+        let Some(surface) = face2::surface(b, f)? else {
+            continue;
+        };
+        if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            continue;
+        }
+        let domain = face2::uv_domain(b, f)?;
+        let tip = cone_tip::tip_of_face(k, surface, &domain, point, tolerance);
+        if let Some(tip) = native_failure(tip)?.flatten() {
+            tips.push((f, tip));
+        }
+    }
+    Ok(tips)
+}
+
+/// The unit direction edge `e` leaves one of its ends along, its start or else its end; `None`
+/// where its curve gives none.
+///
+/// # Errors
+///
+/// Those of the topology reads; port errors of the evaluation.
+fn edge_leaves_along(k: &Kernel, b: &Brep, e: EdgeId, start: bool) -> Result<Option<Vec3>> {
+    let record = b.edge(e)?;
+    let Some(curve) = record.curve.as_ref() else {
+        return Ok(None);
+    };
+    let (t, sign) = if start {
+        (record.interval.min(), 1.0)
+    } else {
+        (record.interval.max(), -1.0)
+    };
+    let along = native_failure(curve.evaluate(k, t, 1, start, true))?;
+    Ok(along
+        .and_then(|d| d.get(1).copied())
+        .and_then(|d| (d * sign).length_and_unit())
+        .map(|(_, unit)| unit))
 }
 
 /// Where a point on faces' common boundary lies: an edge of the faces or a vertex of it.

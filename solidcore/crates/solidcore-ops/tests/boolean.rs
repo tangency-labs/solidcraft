@@ -21503,6 +21503,223 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
 
+/// #37969: two upright cylinders of one radius and height, side by side and overlapping by less
+/// than the contact tolerance (2e-5), the second one's seam near the line they touch along. The
+/// join came back as one of the two cylinders, the intersection as a whole cylinder or the cut as
+/// nothing, all without an error: the rim of one was drawn on the other's end cap where it runs
+/// hundreds of millimetres outside it.
+///
+/// They share at most the two circular segments of the overlap, each `r^2 (t - sin t cos t) h`
+/// with `sin(t / 2) = sqrt(d / (4 r))`: under 1e-9 of a cylinder for every row here. So the join
+/// holds two cylinders, the cut one, and the intersection none or that sliver, within 1e-7 of a
+/// cylinder. Anything else is a wrong body; a refusal leaves the operands as they were.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn cylinders_overlapping_by_a_hair_never_lose_one_of_them() {
+    all_fixes();
+    // radius, height, overlap, where the contact lies from the seam (in half widths of the
+    // overlap), whether on the first cylinder's far side, and which of join, cut and
+    // intersection must build
+    let rows = [
+        (450.0, 1390.0, 1e-5, 1.5, false, [false; 3]),
+        (450.0, 1390.0, 1e-6, 0.5, true, [true; 3]),
+        (
+            1921.3125969128625,
+            5389.439565025137,
+            7.553149631670139e-6,
+            1.3923616997922892,
+            true,
+            [true; 3],
+        ),
+        (
+            757.7642510651418,
+            668.3529685304006,
+            2.293469316644518e-6,
+            1.2477479114824916,
+            true,
+            [true; 3],
+        ),
+        (
+            171.79541758603798,
+            603.5414767027772,
+            5.446354001072822e-6,
+            1.273806323552904,
+            true,
+            [true; 3],
+        ),
+        (
+            793.8732808678758,
+            2769.2714347212623,
+            7.795706998700937e-6,
+            1.8302239652180248,
+            true,
+            [false; 3],
+        ),
+        (
+            795.1667498782712,
+            1127.7072275590092,
+            6.54250691208194e-6,
+            -1.954629767206948,
+            false,
+            [false; 3],
+        ),
+        // the lost cylinder's faces were all there, with no material on either side
+        (
+            118.15748987536062,
+            187.8983752833526,
+            2.355835312051616e-6,
+            -0.3130676336973437,
+            true,
+            [false, true, true],
+        ),
+        (
+            42.20799297590776,
+            138.98634036355242,
+            8.852456694106446e-6,
+            -0.9954133365681823,
+            false,
+            [false, true, true],
+        ),
+    ];
+    for (r, h, d, share, far, must) in rows {
+        let half = 2.0 * det::asin((d / (4.0_f64 * r)).sqrt());
+        let turn = if far { PI } else { 0.0 };
+        let (s, c) = det::sin_cos(0.6131 + share * half + turn);
+        let at = [(2.0 * r - d) * c, (2.0 * r - d) * s, 0.0];
+        let whole = PI * r * r * h;
+        let ops = [
+            (BooleanOp::Union, 2.0),
+            (BooleanOp::Subtract, 1.0),
+            (BooleanOp::Intersect, 0.0),
+        ];
+        for ((op, want), must) in ops.into_iter().zip(must) {
+            let case = format!("radius {r}, overlap {d:e}, {op:?}");
+            match boolean(rod([0.0; 3], r, h), rod(at, r, h), op) {
+                Ok(got) => {
+                    let share = got.map_or(0.0, |b| volume(&b) / whole);
+                    assert!(
+                        (share - want).abs() < 1e-7,
+                        "{case}: {share} cylinders, not {want}"
+                    );
+                }
+                Err(e) => assert!(!must, "{case}: {e}"),
+            }
+        }
+    }
+}
+
+/// The ring from 11.5 to 29 past a shaft's end (radius 14, z 0 to 60, its end chamfered by 1), as
+/// Shaft Spline asks what stands past the shaft's round face: it starts and ends 1.5e-5 above the
+/// chamfer's foot and tip. The chamfer's material in it is a ring with as many faces, edges and
+/// vertices as the tool has: that is no whole operand kept (#37969), and the intersection builds.
+/// By hand its volume is the frustum's, pi h (R^2 + R r + r^2) / 3 with R = 14 - 1.5e-5, r = 13
+/// and h = R - r, less the bore's pi 11.5^2 h.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn a_ring_past_a_chamfered_end_meets_the_chamfer() {
+    use std::f64::consts::PI;
+    all_fixes();
+    let clear = 1.5e-5;
+    let shaft = solidcore_ops::make_cylinder([0.0; 3], 14.0, 59.0).unwrap();
+    let tip = make_cone([0.0, 0.0, 59.0], 14.0, 13.0, 1.0).unwrap();
+    let shaft = boolean(shaft, tip, BooleanOp::Union).unwrap().unwrap();
+    let disc = solidcore_ops::make_cylinder([0.0, 0.0, 59.0 + clear], 29.0, 1.0).unwrap();
+    let hole = solidcore_ops::make_cylinder([0.0, 0.0, 58.0], 11.5 - clear, 3.0).unwrap();
+    let ring = boolean(disc, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let met = boolean(shaft, ring, BooleanOp::Intersect).unwrap().unwrap();
+    let (big, small, bore) = (14.0 - clear, 13.0, 11.5 - clear);
+    let height = big - small;
+    let want = PI * height * ((big * big + big * small + small * small) / 3.0 - bore * bore);
+    let got = met.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+}
+
+/// The section `points` (distance from the Z axis, height) turned about Z.
+fn turned_about_z(points: &[[f64; 2]]) -> Body {
+    let at = |i: usize| {
+        let [r, z] = points[i % points.len()];
+        [r, 0.0, z]
+    };
+    let sides: Vec<Curve> = (0..points.len())
+        .map(|i| Curve::Line {
+            start: at(i),
+            end: at(i + 1),
+        })
+        .collect();
+    revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+}
+
+/// A ray that ends on a cone's tip tells the side of the cone it came from, not that of the plane
+/// tangent to the cone along its seam: points on the axes through the tip at the origin, of a cone
+/// below it and of a block with such a cone taken out, whole and cut to a half and a quarter
+/// through the axis (#37969). The points level with the tip were read on the wrong side.
+#[test]
+fn points_on_the_axes_through_a_cone_s_tip_are_read_on_their_own_side() {
+    all_fixes();
+    let cone = || turned_about_z(&[[0.0, 0.0], [0.0, -5.0], [3.0, -5.0]]);
+    let pit = || turned_about_z(&[[0.0, 0.0], [3.0, -5.0], [6.0, -5.0], [6.0, 4.0], [0.0, 4.0]]);
+    let cut = |b: Body, from: [f64; 3]| {
+        let half = make_box(from, [40.0, 40.0, 40.0]).unwrap();
+        boolean(b, half, BooleanOp::Intersect).unwrap().unwrap()
+    };
+    let half = [0.0, -20.0, -20.0];
+    let quarter = [0.0, 0.0, -20.0];
+    // off the cut planes, so no point is on a face
+    let level: Vec<[f64; 3]> = [0.02, 1.0, 4.5]
+        .into_iter()
+        .flat_map(|r| [[r, 0.0, 0.0], [-r, 0.0, 0.0], [0.0, r, 0.0], [0.0, -r, 0.0]])
+        .collect();
+    let read = |b: &Body, p: [f64; 3], want: PointClass| {
+        assert_eq!(b.classify_point(p).unwrap(), want, "{p:?}");
+    };
+    let (whole_cone, whole_pit) = (cone(), pit());
+    for &p in &level {
+        read(&whole_cone, p, PointClass::Outside);
+        read(&whole_pit, p, PointClass::Inside);
+    }
+    for b in [&whole_cone, &cut(cone(), half), &cut(cone(), quarter)] {
+        read(b, [0.0, 0.0, 2.0], PointClass::Outside);
+        read(b, [0.1, 0.1, -2.0], PointClass::Inside);
+        read(b, [2.0, 2.0, -2.0], PointClass::Outside);
+        read(b, [2.0, 2.0, 0.0], PointClass::Outside);
+    }
+    for b in [&whole_pit, &cut(pit(), half), &cut(pit(), quarter)] {
+        read(b, [0.1, 0.1, -2.0], PointClass::Outside);
+        read(b, [2.0, 2.0, -2.0], PointClass::Inside);
+        read(b, [2.0, 2.0, 0.0], PointClass::Inside);
+    }
+}
+
+/// A radius 10 ball cut flat at z = 6 meets a turned tool whose cone has its tip in the middle of
+/// the flat, 45 degrees down: the two share all of the ball's part above that cone. The middle of
+/// the flat's rim, level with the tip, was read outside the tool, and the intersection refused as
+/// a whole operand kept (#37969).
+///
+/// The part has 16 pi 16 (30 - 16) / 3 mm^3 (a cap of height 16). The cone z = 6 - r meets the
+/// ball at r = 3 + sqrt(41); below it stay the cone, pi r^3 / 3, and the cap of height
+/// h = 16 - r, pi h^2 (30 - h) / 3.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own volume, not ops computing geometry
+fn a_ball_s_flat_end_meets_a_turned_tool_with_its_tip_in_the_flat() {
+    all_fixes();
+    let block = make_box([-20.0, -20.0, 6.0], [40.0, 40.0, 20.0]).unwrap();
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    let part = boolean(ball, block, BooleanOp::Subtract).unwrap().unwrap();
+    let tool = turned_about_z(&[[0.0, 6.0], [14.0, -8.0], [14.0, 9.0], [0.0, 9.0]]);
+    let cap = |h: f64| PI * h * h * (30.0 - h) / 3.0;
+    let r = 3.0 + 41.0_f64.sqrt();
+    let left = PI * r * r * r / 3.0 + cap(16.0 - r);
+    let common = boolean(
+        part.copy().unwrap(),
+        tool.copy().unwrap(),
+        BooleanOp::Intersect,
+    );
+    let common = volume(&common.unwrap().unwrap());
+    assert!(near(common, cap(16.0) - left), "{common}");
+    let rest = volume(&boolean(part, tool, BooleanOp::Subtract).unwrap().unwrap());
+    assert!(near(rest, left), "{rest}, not {left}");
+}
+
 /// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
 /// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
 /// and both—just as they do at 60 mm and 0.6 mm, and crossed cylinders must also union,

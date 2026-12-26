@@ -95,7 +95,7 @@
 
 use crate::boolean::merge::MergeOptions;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
@@ -1748,6 +1748,95 @@ fn faces_loops_apart(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
 
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {
     crate::topology::brep::p2::is_manifold_solid(brep)
+}
+
+/// Not upstream (#37969): the faces of `b` with void on both sides, and the others, which bound
+/// material (a region the kernel is unsure of counts as material). The first bound nothing and
+/// are left out of the body later: a hair's sliver of a wall between two that touch does no harm.
+fn faces_between_voids(b: &Brep) -> Result<[Vec<crate::topology::FaceId>; 2]> {
+    let (mut hollow, mut bounding) = (Vec::new(), Vec::new());
+    for &f in b.face_list() {
+        let (one, other) = crate::topology::face::p2::faceuses(b, f)?;
+        let mut void_sides = 0;
+        for fu in [one, other].into_iter().flatten() {
+            if let Some(r) = crate::topology::edgeuse::p1::faceuse_region(b, fu)? {
+                void_sides += i32::from(b.region(r)?.is_void() == 1);
+            }
+        }
+        if void_sides == 2 {
+            hollow.push(f);
+        } else {
+            bounding.push(f);
+        }
+    }
+    Ok([hollow, bounding])
+}
+
+/// Not upstream (#37969): whether the point `at` lies on one of `faces` of `b` within `tol`. A
+/// point that cannot be classified on a face is not on it.
+fn on_one_of(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[crate::topology::FaceId],
+    (at, tol): (crate::math::Point3, f64),
+) -> Result<bool> {
+    for &f in faces {
+        if ignored(crate::query::face::p1::point_on_face(k, b, f, at, tol))?
+            .flatten()
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Not upstream (#37969): which of `points`, each with its tolerance, lie only on faces of `b`
+/// that have void on both sides, and on no face that bounds material: a point of an operand that
+/// is on nothing else shows that the operand was lost. Without such a face, the common case, no
+/// point is looked at.
+///
+/// # Errors
+///
+/// The B-rep walks'; a cancellation or an unported step of the classifications.
+pub fn held_between_voids_only(
+    k: &Kernel,
+    b: &Brep,
+    points: &[(crate::math::Point3, f64)],
+) -> Result<Vec<bool>> {
+    let [hollow, bounding] = faces_between_voids(b)?;
+    if hollow.is_empty() {
+        return Ok(vec![false; points.len()]);
+    }
+    let mut scratch = b.clone_sharing_surface_caches();
+    points
+        .iter()
+        .map(|&p| {
+            Ok(on_one_of(k, &mut scratch, &hollow, p)?
+                && !on_one_of(k, &mut scratch, &bounding, p)?)
+        })
+        .collect()
+}
+
+/// Not upstream (#37969): the first of `points`, each with its tolerance, that lies on a face of
+/// `b` that bounds material.
+///
+/// # Errors
+///
+/// Those of [`held_between_voids_only`].
+pub fn first_on_boundary(
+    k: &Kernel,
+    b: &Brep,
+    points: &[(crate::math::Point3, f64)],
+) -> Result<Option<usize>> {
+    let [_, bounding] = faces_between_voids(b)?;
+    let mut scratch = b.clone_sharing_surface_caches();
+    for (i, &p) in points.iter().enumerate() {
+        if on_one_of(k, &mut scratch, &bounding, p)? {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
 }
 
 /// Not upstream: the post-condition of the union, intersection or difference of two manifold

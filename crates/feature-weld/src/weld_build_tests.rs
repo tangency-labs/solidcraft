@@ -2337,8 +2337,7 @@ fn a_fillet_along_sides_and_their_rounded_corner_is_one_joined_bead() {
 
 /// pg2 group 5c: a straight fillet with tapered ends is laid in passes: laid out in its middle's
 /// section and each pass cut to the bead, so the passes end as the bead does and add up to it.
-/// Legs 12, GMAW in PB (AWS D1.1:2025 Table 5.3): 1, 2. With rounded ends the kernel's boolean
-/// cannot cut the passes to the bead (pg2-5c probe 1): drawn whole, with the notice.
+/// Legs 12, GMAW in PB (AWS D1.1:2025 Table 5.3): 1, 2.
 #[test]
 fn a_fillet_with_tapered_or_rounded_ends_is_laid_in_passes_cut_to_its_ends() {
     let volume = |b: &[Body]| b.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
@@ -2356,11 +2355,6 @@ fn a_fillet_with_tapered_or_rounded_ends_is_laid_in_passes_cut_to_its_ends() {
         let whole = build(Some("141"));
         assert_eq!(whole.bodies.len(), 1, "{ends}");
         let laid = build(Some("135"));
-        if ends == "rounded" {
-            assert_eq!(laid.bodies.len(), 1, "{ends}");
-            assert!(laid.notices.contains(&WeldNotice::PassesNotShown), "{ends}: {:?}", laid.notices);
-            continue;
-        }
         assert!(!laid.notices.contains(&WeldNotice::PassesNotShown), "{ends}: {:?}", laid.notices);
         assert_eq!(laid.bodies.len(), 3, "{ends}: {:?}", laid.notices);
         let (got, want) = (volume(&laid.bodies), volume(&whole.bodies));

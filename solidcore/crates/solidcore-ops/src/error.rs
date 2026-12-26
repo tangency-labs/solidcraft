@@ -77,6 +77,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// An intersection of solids whose result is a whole operand, though the point `at` of that
+    /// operand's boundary lies outside the other: an intersection of the operands was missed
+    /// (#37969).
+    IntersectionKeptOutside {
+        /// The operand's point the result must not hold.
+        at: [f64; 3],
+    },
     /// A union of solids whose result leaves the point `at` of an operand's boundary outside its
     /// material, though a union holds all of both: the result lost material of that operand,
     /// and an intersection of the operands was missed (#35905).
@@ -900,6 +907,7 @@ impl Error {
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
+            Error::IntersectionKeptOutside { .. } => "IntersectionKeptOutside",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::PieceLost { .. } => "PieceLost",
@@ -1033,6 +1041,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::IntersectionKeptOutside { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
             | Error::PieceLost { .. }
@@ -2215,7 +2224,11 @@ impl std::fmt::Display for Error {
             Error::Empty => write!(f, "the result is empty"),
             Error::EmptyRefuted { at: [x, y, z] } => write!(
                 f,
-                "the result is empty, but the operand's vertex ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+                "the result is empty, but the operand's point ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+            ),
+            Error::IntersectionKeptOutside { at: [x, y, z] } => write!(
+                f,
+                "the intersection is a whole operand, but the operand's point ({x}, {y}, {z}) lies outside the other: an intersection was missed"
             ),
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
@@ -3891,6 +3904,8 @@ mod remedy_tests {
             (Error::Empty, None),
             // an intersection was missed: the kernel's fault
             (Error::EmptyRefuted { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::IntersectionKeptOutside { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault

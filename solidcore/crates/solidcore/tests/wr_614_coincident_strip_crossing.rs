@@ -26,6 +26,7 @@
 )] // test helpers
 
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
+use solidcore::error::boolean::BooleanFailure;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
@@ -558,14 +559,14 @@ fn wr_614_union_below_the_collapse_offsets_is_two_touching_solids() {
 }
 
 /// The narrow strip at d = 1e-6, on the collapse boundary (B's corner P0 and A's corner C
-/// 20.02 d = 2.002e-5 apart, just past the intersection tolerance 2e-5, so two points). An
-/// earlier imprint at this offset makes an edge 4 mm long with tolerance 8 (its curve dropped
-/// 4 mm off its face), a separate defect. The topology intersector cannot evaluate a point
-/// class of the face intersection on its face (no single nearest point on the face's
-/// surface), and `SetPointClassParameters` fails. C++ SMLib ignores that status and goes on
-/// with the point unevaluated; the fork passes it on (WR-658, tangency-labs/smlib e7ebc8d),
-/// so each Boolean is refused there, before any vertex tolerance is sized from the
-/// unevaluated point. No valid body is returned either way.
+/// 20.02 d = 2.002e-5 apart, just past the intersection tolerance 2e-5, so two points). The
+/// imprint still makes one vertex of the two, whose tolerance would have to cover twice their
+/// gap (4.0e-5), and a ball that size reaches a vertex it does not bound: each Boolean is
+/// refused with `MergedVertexReaches`. Before #37969 each was refused a stage earlier, by
+/// `SetPointClassParameters` (WR-658): an edge 4 mm long had been imprinted on a face it runs
+/// up to 4 mm outside of, read as inside from one end alone, and a point of it had no nearest
+/// point on that face's surface. That crossing is no longer drawn on the face. No valid body is
+/// returned either way.
 #[test]
 fn wr_614_strip_at_its_collapse_boundary_is_refused() {
     use solidcore::SolidError;
@@ -580,11 +581,12 @@ fn wr_614_strip_at_its_collapse_boundary_is_refused() {
         let Err(e @ SolidError::Failed(_)) = &r else {
             panic!("{op}: a refusal, got {:?}", r.map(|b| shape(&b)));
         };
+        let Some(BooleanFailure::MergedVertexReaches { needed, fits_below }) = e.boolean_failure()
+        else {
+            panic!("{op}: {e:?}");
+        };
         assert!(
-            e.operation()
-                == "intersect::point_class::PointClassification::compute_point_parameters"
-                && e.sm_status() == Some(1001)
-                && e.to_string().contains("no single nearest point"),
+            (needed - 2.0 * 20.02e-6).abs() < 2e-7 && fits_below.is_some_and(|fits| fits < *needed),
             "{op}: {e:?}"
         );
     }

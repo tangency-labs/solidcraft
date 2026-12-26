@@ -1147,9 +1147,16 @@ fn keeps_named_faces(doc: &Document, saved: &ModelBody, rebuilt: &ModelBody) -> 
 /// would lose something: a feature of `doc` fails in the rebuild `model` (a Split Face that no
 /// longer divides leaves the shape as it was), a face's appearance finds no face on it, or a face
 /// that something else in the design names is not the same there ([`keeps_named_faces`]).
+///
+/// A body that came out the same differs too where the rebuild separated pieces from it that the
+/// saved model does not have: a join saved with only one of its two bodies, the other lost, gives
+/// both (#37969).
 fn differing<'a>(saved: &'a ModelState, model: &solidcraft_doc::Model, doc: &Document) -> Vec<(&'a ModelBody, Option<String>, bool)> {
     let rebuilt = model.state();
     let failed = model.results.iter().any(|r| r.error.is_some());
+    // The bodies there only because a step that would use them up fails are no pieces.
+    let failing = model.results.iter().filter(|r| !r.skipped && r.error.is_some()).map(|r| r.id);
+    let used = all_used_up(doc, failing, saved, &rebuilt);
     saved
         .bodies
         .iter()
@@ -1162,9 +1169,23 @@ fn differing<'a>(saved: &'a ModelState, model: &solidcraft_doc::Model, doc: &Doc
                 (fails || (counts(&body.body) != counts(&now.body) && !keeps_named_faces(doc, body, now)))
                     .then(|| format!("{was} faces saved, {is} rebuilt"))
             };
-            difference(body, now).or_else(|| now.and_then(lost)).map(|why| (body, Some(why), now.is_some()))
+            difference(body, now)
+                .or_else(|| more_pieces(saved, &rebuilt, &body.name, &used))
+                .or_else(|| now.and_then(lost))
+                .map(|why| (body, Some(why), now.is_some()))
         })
         .collect()
+}
+
+/// The pieces `rebuilt` separated from the body `name` that `saved` does not have, in plain words;
+/// `None` where there are none. A body a step of its own makes is no piece, also where it lies in
+/// the saved `name`: it is said to be new ([`new_bodies`]). Neither is one in `used`, which a
+/// failing step had used up: that is said of the step ([`keep_bodies`]).
+fn more_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str, used: &BTreeSet<String>) -> Option<String> {
+    let mut pieces = BTreeSet::from([name.to_string()]);
+    add_split_pieces(&mut pieces, saved, rebuilt);
+    let names: Vec<String> = pieces.into_iter().filter(|piece| piece != name && !used.contains(piece)).collect();
+    (!names.is_empty()).then(|| format!("rebuilt, it is in more pieces: also {}", names.join(", ")))
 }
 
 /// What came out differently in the press-in hardware the sheets of a design's saved model keep
@@ -2945,6 +2966,35 @@ mod tests {
         assert_eq!(bases.len(), 1, "A is kept as saved: {said}");
         assert!(said.contains("B is left out: Combine1 had used it up"), "{said}");
         assert_eq!(volumes(&s), [("A".to_string(), 1125.0)]);
+    }
+
+    /// A join that built when the design was saved and fails now, its tool B wholly inside A: A is as
+    /// it was saved, and B is loose for the join's failure alone. A is not said to be in more pieces.
+    #[test]
+    fn a_tool_left_loose_by_a_refused_join_is_no_piece_of_the_target() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "corner": [2, 2, 2], "length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
+        let model = s.model.saved(&s.doc).unwrap();
+        let saved = s.model.state();
+        assert_eq!(shown(&s), ["A"]);
+        let built: std::collections::BTreeSet<u64> = s.model.results.iter().map(|r| r.id).collect();
+        // The Combine refused: here, for the target listed as its own tool too.
+        let mut doc = (*s.doc).clone();
+        let combine = doc.features.last().unwrap().id;
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("A".into()));
+        }
+        s.set_doc(doc);
+        s.refresh();
+        assert_eq!(shown(&s), ["A", "B"]);
+
+        let differs: Vec<_> = super::differing(&saved, &s.model, &s.doc).into_iter().map(|(body, why, _)| (body.name.clone(), why)).collect();
+        assert!(differs.is_empty(), "{differs:?}");
+        let opened = s.doc.clone();
+        let said = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None).0.join(" ");
+        assert!(!said.contains("more pieces"), "{said}");
     }
 
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
