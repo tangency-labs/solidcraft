@@ -1433,3 +1433,38 @@ fn a_volume_a_cancel_stopped_is_measured_again() {
     assert!(matches!(bom.total.mass, Mass::Grams(g) if g > 0.0), "{:?}", bom.total.mass);
     assert!(state.bodies.iter().all(|b| b.volume().is_some_and(|v| (v - 1000.0).abs() < 1e-6)));
 }
+
+#[test]
+fn a_bodyless_subassembly_with_an_add_override_keeps_its_flat_row_and_mass_total() {
+    let mut doc = Document::default();
+    let (sub, _) = add(&mut doc, "Sub", 0);
+    let (part, _) = add(&mut doc, "Bolt", sub);
+    boxed(&mut doc, part, false);
+    doc.components.iter_mut().find(|c| c.id == sub).unwrap().physical_note = Some(crate::PhysicalNote {
+        addition: Some(crate::PhysicalOverride { mass: 2.0, com: None, inertia: None }),
+        ..crate::PhysicalNote::default()
+    });
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+
+    // Without overrides, the bodyless subassembly stays omitted from flat view.
+    let plain = list(&mut Tree::new(&doc, &state), &Request { view: View::PartsOnly, mass: true, ..Request::default() }).unwrap();
+    assert_eq!(rows(&plain), vec![row("1", "Bolt", Normal, 1, 1)]);
+
+    // With overrides enabled, its 2 kg Add override gives it a flat row so rows sum to total.mass.
+    let with_ovr =
+        list(&mut Tree::new(&doc, &state).with_overrides(true), &Request { view: View::PartsOnly, mass: true, ..Request::default() }).unwrap();
+    assert_eq!(rows(&with_ovr), vec![row("1", "Bolt", Normal, 1, 1), row("2", "Sub", Normal, 1, 1)]);
+    let row_sum: f64 = with_ovr
+        .rows
+        .iter()
+        .filter_map(|r| match r.mass {
+            Mass::Grams(g) => Some(g * r.count as f64),
+            _ => None,
+        })
+        .sum();
+    let Mass::Grams(total) = with_ovr.total.mass else { panic!("{:?}", with_ovr.total.mass) };
+    assert!((row_sum - total).abs() < 1e-9, "row_sum={row_sum} total={total}");
+    assert!(with_ovr.rows.iter().any(|r| r.names == ["Sub"] && matches!(r.mass, Mass::Grams(g) if (g - 2000.0).abs() < 1e-9)));
+}

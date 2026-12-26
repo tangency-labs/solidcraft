@@ -1,18 +1,23 @@
 //! Physical properties of an assembly placement, with original body material assignments.
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::{BomType, CollisionShape, Document, Mat, PhysicalOverride};
+use solidcraft_doc::{
+    BomType, CollisionShape, Component, Document, MAX_DENSITY, MAX_USER_MATERIALS, Mat, OverrideMode, OverrideSource, PhysicalNote, PhysicalOverride,
+    UserMaterial, valid_density,
+};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
 
+use super::super::mass_properties::{MassBody, gap_reason, ignored_override, impossible_inertia, overridden};
 use crate::params::bad;
 use crate::schema::component::{
     BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
     PlacementPose, PlacementRow, PropertiesResult, TotalProperties,
 };
+use crate::schema::mass_properties::IncompleteMassBody;
 use crate::{Result, Session};
 
 fn descendants(p: &Value, cmd: &str) -> Result<bool> {
@@ -71,11 +76,23 @@ pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).ok_or_else(|| bad(cmd, "no active component"))?
     };
-    let properties = measure(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
-    let physical_override = doc.components.iter().find(|c| c.id == id).and_then(|c| c.physical_override).map(|o| PhysicalOverrideSaved {
-        mass: o.mass,
-        com: o.com,
-        inertia: o.inertia,
+    let apply = crate::params::apply_overrides(cmd, p)?;
+    let properties = measure(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, apply, cmd)?;
+    let physical_override = doc.components.iter().find(|c| c.id == id).and_then(|c| {
+        // An addition is kept apart from `physical_override`; either reads as the component's mass values.
+        let (values, mode) = match c.physical_note.as_ref().and_then(|n| n.addition) {
+            Some(added) => (added, OverrideMode::Add),
+            None => (c.physical_override?, OverrideMode::Replace),
+        };
+        let (source, reference) = c.mass_provenance();
+        Some(PhysicalOverrideSaved {
+            mass: values.mass,
+            mode: (mode == OverrideMode::Add).then(|| mode.as_str().to_string()),
+            source: source.map(|s| s.as_str().to_string()),
+            reference: reference.map(str::to_string),
+            com: values.com,
+            inertia: values.inertia,
+        })
     });
     super::reply(PropertiesResult { component: id, name, properties, physical_override, param_warnings: Vec::new() })
 }
@@ -95,8 +112,9 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(cmd, "occurrence has multiple placements; supply its `path`")),
         }
     };
+    let apply = crate::params::apply_overrides(cmd, p)?;
     let with = with_placements(s, p, &path, cmd)?;
-    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, about(p, cmd)?, apply, cmd)?;
     let placements = if with.is_empty() { Vec::new() } else { placement_rows(&doc, &properties, std::iter::once(&path).chain(&with)) };
     let name = doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone());
     // Where the occurrence is shown and measured: pending moves, and inside a flexible occurrence
@@ -488,34 +506,186 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("mass").is_some_and(|v| !v.is_null()) && crate::params::num(p, "mass").is_none() {
         return Err(bad(cmd, "`mass` must be a usable number"));
     }
+    let words = |key: &str, what: &str| bad(cmd, format!("`{key}` must be {what}"));
+    let mode = match p.get("mode") {
+        None | Some(Value::Null) => OverrideMode::Replace,
+        Some(Value::String(word)) => OverrideMode::parse(word).ok_or_else(|| words("mode", "replace or add"))?,
+        Some(_) => return Err(words("mode", "replace or add")),
+    };
+    let source = match p.get("source") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(word)) => Some(OverrideSource::parse(word).ok_or_else(|| words("source", "catalogue, weighed or computed"))?),
+        Some(_) => return Err(words("source", "catalogue, weighed or computed")),
+    };
+    let reference = match p.get("reference") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !PhysicalNote::reference_ok(text) => {
+            return Err(bad(
+                cmd,
+                format!("`reference` must be text of at most {} characters without control characters", PhysicalNote::MAX_REFERENCE_CHARS),
+            ));
+        }
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) => Some(text.trim().to_string()),
+        Some(_) => {
+            return Err(bad(
+                cmd,
+                format!("`reference` must be text of at most {} characters without control characters", PhysicalNote::MAX_REFERENCE_CHARS),
+            ));
+        }
+    };
+    let fit_material = match p.get("fit_material") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) if !name.trim().is_empty() && name.trim().chars().count() <= 128 => Some(name.trim().to_string()),
+        Some(_) => return Err(bad(cmd, "`fit_material` must be the name of a new material, 1–128 characters")),
+    };
+    let fit_density = match p.get("fit_density") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`fit_density` must be true or false")),
+    };
+    let fit = fit_density || fit_material.is_some();
+    let extras = p.get("mode").is_some_and(|v| !v.is_null()) || source.is_some() || reference.is_some() || fit;
     let saved = match crate::params::num(p, "mass") {
         Some(mass) => {
             let o = PhysicalOverride { mass, com, inertia };
-            if !o.is_sane() {
+            // Which of the values is wrong: each is judged with the others in order.
+            let held = PhysicalOverride { mass: 1.0, com: None, inertia: None };
+            if !(PhysicalOverride { mass, ..held }).is_sane() {
+                return Err(bad(cmd, format!("`mass` must be above 0 and at most {}", PhysicalOverride::MAX_MASS)));
+            }
+            if !(PhysicalOverride { com, ..held }).is_sane() {
+                return Err(bad(cmd, format!("`com` must be usable numbers of at most {} either way", solidcraft_doc::format::MAX_REAL)));
+            }
+            if !(PhysicalOverride { inertia, ..held }).is_sane() {
+                return Err(bad(
+                    cmd,
+                    format!("`inertia` must be usable numbers of at most {} either way, the first three above 0", solidcraft_doc::format::MAX_REAL),
+                ));
+            }
+            if !o.inertia_is_possible() {
+                return Err(bad(
+                    cmd,
+                    "`inertia` is not one a body can have: it gives a negative moment about some axis. Check `xy`, `xz` and `yz` against `xx`, `yy` and `zz`",
+                ));
+            }
+            // A linked subassembly's parts are weighed on their own: a mass standing for all of it
+            // would count them twice (#5526 made such components; reports leave one saved before out).
+            if mode == OverrideMode::Replace && s.doc.keeps_linked_components(id) {
+                let name = s.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
                 return Err(bad(
                     cmd,
                     format!(
-                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers of at most {} either way, with the inertia's first three above 0",
-                        PhysicalOverride::MAX_MASS,
-                        solidcraft_doc::format::MAX_REAL
+                        "{name} keeps the components of its linked design, each weighed by its own bodies: a replacing mass would count them twice. Give the mass to its parts here (component.physical_override on each; overrides in the linked design affect reports run on that design), save what comes on top with mode add, or make it one component (component.link_mode with structure: false)"
                     ),
                 ));
             }
-            if inertia.is_none() && !solidcraft_io::urdf::has_mass(&s.doc, &s.model.state(), id).map_err(|e| bad(cmd, e.to_string()))? {
+            // An addition is a point mass without an inertia of its own; only a replacement needs the bodies'.
+            if mode == OverrideMode::Replace
+                && inertia.is_none()
+                && !solidcraft_io::urdf::has_mass(&s.doc, &s.model.state(), id).map_err(|e| bad(cmd, e.to_string()))?
+            {
                 return Err(bad(cmd, "this component has no closed body to work the inertia out from: give `inertia` too"));
+            }
+            if fit && mode == OverrideMode::Add {
+                return Err(bad(cmd, "`fit_density` and `fit_material` fit the bodies to a replacing mass: use mode replace"));
             }
             Some(o)
         }
         None if com.is_some() || inertia.is_some() => return Err(bad(cmd, "give `mass` with `com` or `inertia`")),
+        None if extras => return Err(bad(cmd, "give `mass` with `mode`, `source`, `reference`, `fit_density` or `fit_material`")),
         None => None,
     };
-    let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
-    c.physical_override = saved;
-    Ok(json!({"component": id, "mass": saved.map(|o| o.mass)}))
+    // The density one material would need to weigh `mass` over the component's closed bodies.
+    let mut fitted: Option<(f64, f64, Vec<String>)> = None;
+    if fit && let Some(o) = saved {
+        let state = s.model.state();
+        let mut volume = 0.0;
+        let mut bodies = Vec::new();
+        for (body, owner) in state.bodies.iter().zip(s.doc.model_body_components(&state)) {
+            if owner != id || !body.is_closed() {
+                continue;
+            }
+            let scale = s.doc.model_body_offset(body).map_or(1.0, solidcraft_doc::mat_volume_scale);
+            let mut model_volume = body.volume();
+            // A sheet's perforation holes are not in the model's volume: they come off it, as the
+            // properties take them off (#732), so the density fits the mass the reports weigh.
+            if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name() && !sheet.perforations.is_empty()) {
+                let mut measured = body.measure()?;
+                sheet.correct_perforation_properties(&mut measured, &solidcraft_doc::IDENTITY)?;
+                model_volume = Some(measured.volume);
+            }
+            if let Some(v) = model_volume.map(|v| v * scale).filter(|v| v.is_finite() && *v > 0.0) {
+                volume += v;
+                bodies.push(body.name.to_string());
+            }
+        }
+        if !(volume > 0.0 && volume.is_finite()) {
+            return Err(bad(cmd, "this component has no closed solid body to fit a density to"));
+        }
+        // kg over mm³ in g/cm³: ×1000 g/kg, ×1000 mm³/cm³.
+        let density = o.mass * 1e6 / volume;
+        if !valid_density(density) {
+            return Err(bad(
+                cmd,
+                format!("the equivalent density, {density} g/cm³, is not one a material can have (above 0, at most {MAX_DENSITY})"),
+            ));
+        }
+        fitted = Some((volume, density, bodies));
+    }
+    if let Some(name) = &fit_material {
+        if s.doc.material_name(name).is_some() {
+            return Err(bad(cmd, format!("there is a material `{name}` already: `fit_material` names a new one")));
+        }
+        if s.doc.user_materials.len() >= MAX_USER_MATERIALS {
+            return Err(bad(cmd, format!("a design defines at most {MAX_USER_MATERIALS} materials")));
+        }
+    }
+    {
+        let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
+        let note = PhysicalNote { addition: saved.filter(|_| mode == OverrideMode::Add), source, reference: reference.clone() };
+        c.physical_override = saved.filter(|_| mode == OverrideMode::Replace);
+        // A component with nothing to say beyond a replacing mass saves no note, as before.
+        c.physical_note = (!note.is_empty()).then_some(note);
+    }
+    if let (Some(name), Some((_, density, bodies))) = (&fit_material, &fitted) {
+        let doc = s.doc_mut();
+        doc.user_materials.push(UserMaterial { name: name.clone(), density: *density, origin: None, appearance: None, physical_card: None });
+        for body in bodies {
+            doc.materials.insert(body.clone(), name.clone());
+        }
+    }
+    let mut out = json!({"component": id, "mass": saved.map(|o| o.mass)});
+    if saved.is_some() && mode == OverrideMode::Add {
+        out["mode"] = json!(mode.as_str());
+    }
+    if let Some(source) = source {
+        out["source"] = json!(source.as_str());
+    }
+    if let Some(reference) = &reference {
+        out["reference"] = json!(reference);
+    }
+    if let Some((volume, density, bodies)) = fitted {
+        out["closed_volume_mm3"] = json!(volume);
+        out["equivalent_density_g_cm3"] = json!(density);
+        if let Some(name) = fit_material {
+            out["fit_material"] = json!(name);
+            out["fitted_bodies"] = json!(bodies);
+        }
+    }
+    Ok(out)
 }
 
-fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<Vec3>, cmd: &str) -> Result<PhysicalProperties> {
-    measure_together(s, doc, selected, &[], descendants, about, cmd)
+fn measure(
+    s: &Session,
+    doc: &Document,
+    selected: &[u64],
+    descendants: bool,
+    about: Option<Vec3>,
+    apply_overrides: bool,
+    cmd: &str,
+) -> Result<PhysicalProperties> {
+    measure_together(s, doc, selected, &[], descendants, about, apply_overrides, cmd)
 }
 
 /// [`measure`] of the placement `selected` and the placements `with` as one: every body under
@@ -527,6 +697,7 @@ fn measure_together(
     with: &[Vec<u64>],
     descendants: bool,
     about: Option<Vec3>,
+    apply_overrides: bool,
     cmd: &str,
 ) -> Result<PhysicalProperties> {
     let state = s.model.state();
@@ -543,6 +714,11 @@ fn measure_together(
     // Closed bodies whose inertia is unknown (a mesh body whose mesh does not close, or a failed
     // exact integration): they leave the total's null.
     let mut inertia_omitted: Vec<String> = Vec::new();
+    // The placement (an index of `active_paths`) each of `inertia_omitted` belongs to.
+    let mut omitted_placement: Vec<usize> = Vec::new();
+    // Set when saved mass values leave a placement's inertia unknown: the total then has no
+    // partial tensor, as no tensor of the bodies alone completes it.
+    let mut partial_unknown = false;
     // Each placement with how long the path of the placement it was asked under is.
     let mut selected_placements: Vec<(u64, Vec<u64>, Mat, usize)> = Vec::new();
     if selected.is_empty() {
@@ -606,6 +782,8 @@ fn measure_together(
         transform: Mat,
     }
     let mut active_paths: Vec<Vec<u64>> = Vec::new();
+    // Each active placement's component and world transform, as `active_paths` lists them.
+    let mut active_placements: Vec<(u64, Mat)> = Vec::new();
     let mut tasks: Vec<BodyTask<'_>> = Vec::new();
     for (component, path, transform, asked) in selected_placements {
         if path.iter().skip(asked).any(|id| reference.contains(id)) {
@@ -614,6 +792,7 @@ fn measure_together(
         placement_count += 1;
         let path_index = active_paths.len();
         active_paths.push(path);
+        active_placements.push((component, transform));
         for &(index, body) in by_component.get(&component).into_iter().flatten() {
             let transform: Mat = doc.model_body_offset(body).map(|offset| solidcraft_doc::mat_mul(&transform, offset)).unwrap_or(transform);
             tasks.push(BodyTask { component, path_index, body_index: index, body, transform });
@@ -683,6 +862,8 @@ fn measure_together(
     let mut done = 0;
     // Closed bodies' (mass, centre of mass, inertia about it), all in world axes.
     let mut parts: Vec<(f64, Vec3, Option<Tensor3>)> = Vec::new();
+    // The placement (an index of `active_placements`) each of `parts` belongs to.
+    let mut part_placement: Vec<usize> = Vec::new();
     for (task, pre) in tasks.into_iter().zip(precomputed) {
         if let Some(w) = &watch {
             if w.cancelled() {
@@ -737,8 +918,10 @@ fn measure_together(
             mass += body_mass;
             moment += measured.centroid * body_mass;
             parts.push((body_mass, measured.centroid, body_inertia));
+            part_placement.push(path_index);
             if body_inertia.is_none() {
                 inertia_omitted.push(body.name.to_string());
+                omitted_placement.push(path_index);
             }
         } else {
             skipped += 1;
@@ -767,6 +950,68 @@ fn measure_together(
     if let Some(w) = &watch {
         w.progress("measuring", done, total_bodies);
     }
+    // Mass values saved for a placed component (`component.physical_override`), for a call that
+    // asks for them: at each of its placements they replace what its own bodies gave, or come on
+    // top of it, at the saved centre of mass (else the bodies') and with the saved inertia.
+    let mut mass_gaps: Vec<IncompleteMassBody> = Vec::new();
+    if apply_overrides {
+        let records: HashMap<u64, &Component> = doc.components.iter().map(|c| (c.id, c)).collect();
+        // Each placement's parts, sorted out in one pass: an override reads and replaces its own
+        // placement's alone, however many placements there are.
+        let mut by_placement: Vec<Vec<(f64, Vec3, Option<Tensor3>)>> = vec![Vec::new(); active_placements.len()];
+        for (part, at) in parts.drain(..).zip(&part_placement) {
+            if let Some(bucket) = by_placement.get_mut(*at) {
+                bucket.push(part);
+            }
+        }
+        let omitted: HashSet<usize> = omitted_placement.iter().copied().collect();
+        // Placements whose bodies of unknown inertia a replacing mass with a saved inertia stands for.
+        let mut stood_for: HashSet<usize> = HashSet::new();
+        let mut changed = false;
+        for (at, ((component, transform), bucket)) in active_placements.iter().zip(&mut by_placement).enumerate() {
+            let Some((values, mode)) = records.get(component).copied().and_then(|c| doc.mass_values_of(c)) else { continue };
+            let own: Vec<MassBody> =
+                bucket.iter().map(|(mass, center, spread)| MassBody { mass: *mass, center: *center, inertia: *spread }).collect();
+            // Grams and g·mm², as every figure of this reply.
+            let new = overridden(&values, mode, MassBody::combine(&own), transform, 1000.0)
+                .ok_or_else(|| bad(cmd, "mass override exceeds supported numeric range"))?;
+            *bucket = vec![(new.mass, new.center, new.inertia)];
+            changed = true;
+            // Its bodies whose inertia is unknown: a replacing mass with a saved inertia stands for
+            // them (as in `assembly.mass_properties`); otherwise the total's inertia stays unknown.
+            if omitted.contains(&at) {
+                if mode == OverrideMode::Replace && values.inertia.is_some() {
+                    stood_for.insert(at);
+                } else {
+                    partial_unknown = true;
+                }
+            }
+            // A replacing mass whose inertia is unknown (none saved, and no closed body to scale one
+            // from) is not a body whose tensor is just missing: no tensor of the others completes it.
+            if mode == OverrideMode::Replace && new.inertia.is_none() {
+                partial_unknown = true;
+            }
+        }
+        // Back in placement order.
+        parts = by_placement.into_iter().flatten().collect();
+        if !stood_for.is_empty() {
+            let mut kept = omitted_placement.iter().map(|at| !stood_for.contains(at));
+            inertia_omitted.retain(|_| kept.next().unwrap_or(true));
+        }
+        if changed {
+            mass = parts.iter().map(|part| part.0).sum();
+            moment = parts.iter().fold(Vec3::ZERO, |sum, part| sum + part.1 * part.0);
+        }
+        let counted: HashSet<u64> = active_placements.iter().map(|(component, _)| *component).collect();
+        // A linked subassembly's component counted here whose saved replacing mass is left out.
+        warnings.extend(doc.ignored_replacing_masses().filter(|c| counted.contains(&c.id)).map(|c| ignored_override(&c.name)));
+        warnings.extend(doc.impossible_inertias().filter(|c| counted.contains(&c.id)).map(|c| impossible_inertia(&c.name)));
+        mass_gaps = doc
+            .mass_gaps(&state, |component| counted.contains(&component))
+            .into_iter()
+            .map(|gap| IncompleteMassBody { component: gap.component, body: gap.body, reason: gap_reason(gap.reason).to_string() })
+            .collect();
+    }
     if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite()) {
         return Err(bad(cmd, "physical properties exceed supported numeric range"));
     }
@@ -785,7 +1030,7 @@ fn measure_together(
     let at_centre = at_centre.filter(|i| i.iter().flatten().all(|x| x.is_finite()));
     // With some closed body's inertia unknown: the tensor of the others about the same centre of
     // mass (that of all the closed bodies), each moved there by the parallel-axis theorem.
-    let partial_inertia = centroid.filter(|_| !inertia_omitted.is_empty()).and_then(|c| {
+    let partial_inertia = centroid.filter(|_| !inertia_omitted.is_empty() && !partial_unknown).and_then(|c| {
         let mut sum = [[0.0f64; 3]; 3];
         let mut any = false;
         for (m, at, i) in &parts {
@@ -829,6 +1074,8 @@ fn measure_together(
             edges,
             vertices,
             inertia_about,
+            mass_complete: (!mass_gaps.is_empty()).then_some(false),
+            incomplete_mass_bodies: mass_gaps,
         },
     })
 }

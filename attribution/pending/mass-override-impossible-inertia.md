@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/mass-override-impossible-inertia-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: two steel boxes on a revolute joint, one with a mass override whose inertia no body can have, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

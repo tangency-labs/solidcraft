@@ -680,7 +680,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::Component,
     handled: [id, name, parent, metadata, properties, name_split],
-    reported: [identification_color, identification_color_index, physical_override],
+    reported: [identification_color, identification_color_index, physical_override, physical_note],
     other: [history_hidden],
 }
 script_fields! {
@@ -730,7 +730,10 @@ fn timeline_steps(
         (doc.weld_standard.is_none(), "weld standard (weld.standard)"),
         (doc.weld_symbol_look.is_none(), "weld symbol appearance (weld.symbol.look)"),
         (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
-        (doc.components.iter().all(|c| c.physical_override.is_none()), "component mass overrides (component.physical_override)"),
+        (
+            doc.components.iter().all(|c| c.physical_override.is_none() && c.physical_note.is_none()),
+            "component mass overrides (component.physical_override)",
+        ),
         (doc.assembly.joints.iter().all(|j| j.dynamics.iter().all(Option::is_none)), "joint dynamics (joint.dynamics)"),
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
         (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),
