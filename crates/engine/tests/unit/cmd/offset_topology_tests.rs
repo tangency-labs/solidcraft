@@ -411,3 +411,121 @@ fn drawing_from_an_offset_corner_keeps_the_offset_and_follows_it() {
     assert!(corner(&session).2.dist(at) > 1.0, "the offset moved");
     tied(&session);
 }
+
+/// A 60 x 40 outline with 3 mm corners, the first corner's centre `e` mm off in x and y (its ends
+/// exact), in the active sketch, whose number it returns too. The centre moves along the ends'
+/// bisector, the only way both ends stay on the arc: inward the corner flattens, outward (e < 0) it
+/// bulges.
+fn inexact_outline(e: f64) -> (Session, u64) {
+    use solidcraft_kernel::api::record::Vec2;
+    use std::f64::consts::FRAC_1_SQRT_2;
+    let mut session = crate::session();
+    run(&mut session, "sketch.create", json!({"plane":"XY","name":"Board"}));
+    let sketch = session.active_sketch.unwrap();
+    let centre = Vec2::new(57.0 - e, 3.0 + e);
+    let middle = centre + Vec2::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2) * centre.dist(Vec2::new(57.0, 0.0));
+    let c = 3.0 * (1.0 - FRAC_1_SQRT_2);
+    run(&mut session, "sketch.line", json!({"points":[[3,0],[57,0]],"closed":false}));
+    run(&mut session, "sketch.arc.three_point", json!({"start":[57,0],"through":[middle.x,middle.y],"end":[60,3]}));
+    run(&mut session, "sketch.line", json!({"points":[[60,3],[60,37]],"closed":false}));
+    run(&mut session, "sketch.arc.three_point", json!({"start":[60,37],"through":[60.0 - c,40.0 - c],"end":[57,40]}));
+    run(&mut session, "sketch.line", json!({"points":[[57,40],[3,40]],"closed":false}));
+    run(&mut session, "sketch.arc.three_point", json!({"start":[3,40],"through":[c,40.0 - c],"end":[0,37]}));
+    run(&mut session, "sketch.line", json!({"points":[[0,37],[0,3]],"closed":false}));
+    run(&mut session, "sketch.arc.three_point", json!({"start":[0,3],"through":[c,c],"end":[3,0]}));
+    {
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let solidcraft_sketch::CurveKind::Arc { c, .. } = sk.curves[sk.curve_index("a1").unwrap()].kind else { panic!("a1 is an arc") };
+        assert!(sk.points[c].pos.dist(centre) < 1e-9, "the corner keeps its error of {e}");
+    }
+    (session, sketch)
+}
+
+/// #37972: joints off by less than a millionth of a radian could refuse the offset, while smaller
+/// and larger errors built.
+#[test]
+fn a_rounded_outline_with_an_inexact_corner_offsets_at_every_error() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    for e in [0.0, 1e-8, 5e-7, 1.26e-6, 2.9e-6, 1e-4, -1e-8, -5e-7, -1.26e-6, -2.9e-6, -1e-4] {
+        let (mut session, sketch) = inexact_outline(e);
+        // Negative distances are inward. 3 mm inward the corners have no radius left: only the exact
+        // outline is offset there, to a sharp rectangle, and the others stop at 2.5 mm.
+        let inward = if e == 0.0 { -3.0 } else { -2.5 };
+        for out in [0.05, 0.3, 3.0, -0.05, -0.3, inward] {
+            let what = format!("centre off by {e}, {out} mm out");
+            let side = if out > 0.0 { [30, -50] } else { [30, 20] };
+            let distance = f64::abs(out);
+            let params = json!({"curves":["l1"],"distance":distance,"side":side});
+            session.execute("sketch.offset", &params).unwrap_or_else(|error| panic!("{what}: {error}"));
+            let state = session.model.state();
+            let mut sk = state.sketch(sketch).unwrap().sketch.clone();
+            let outputs = sk.offsets.last().unwrap().outputs.clone();
+            assert_eq!(outputs.len(), if out == -3.0 { 4 } else { 8 }, "{what}");
+            // The straight sides lie `out` outside the source's: x = 0 and 60, y = 0 and 40.
+            let mut lines = 0;
+            for id in &outputs {
+                let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { continue };
+                let (a, b) = (sk.points[a].pos, sk.points[b].pos);
+                let level = (a.y - b.y).abs() < (a.x - b.x).abs();
+                for (at, far) in if level { [(a.y, 40.0), (b.y, 40.0)] } else { [(a.x, 60.0), (b.x, 60.0)] } {
+                    assert!((at + out).abs().min((at - far - out).abs()) < 1e-9, "{what}: {id} runs from {a:?} to {b:?}");
+                }
+                lines += 1;
+            }
+            assert_eq!(lines, 4, "{what}");
+            // A rectangle less its four corners. The error moves one corner by at most sqrt(2) e and
+            // its radius by e, less than 2.5 e together, along a quarter circle.
+            let r = 3.0 + out;
+            let expected = (60.0 + 2.0 * out) * (40.0 + 2.0 * out) - (4.0 - PI) * r * r;
+            let tolerance = 2.5 * f64::abs(e) * r * FRAC_PI_2 + 1e-8;
+            sk.constraints.clear();
+            sk.offsets.clear();
+            sk.curves.retain(|curve| outputs.contains(&curve.id));
+            let profiles = solidcraft_sketch::find_profiles(&sk);
+            assert_eq!(profiles.len(), 1, "{what}");
+            assert!((profiles[0].area - expected).abs() < tolerance, "{what}: area {}, not {expected}", profiles[0].area);
+        }
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+        assert!(reopened.model.results.iter().all(|result| result.error.is_none()), "centre off by {e}");
+    }
+}
+
+/// #37972: at 0.05 mm the exact offset takes the inexact outline, at 0.3 mm and more the ordinary
+/// one does. A line drawn from a corner of the ordinary one shares the corner's point, so it stays
+/// ordinary at every distance, and the line follows it.
+#[test]
+fn a_line_from_a_corner_of_an_inexact_outlines_offset_follows_every_distance() {
+    let (mut session, sketch) = inexact_outline(1.26e-6);
+    let offset = run(&mut session, "sketch.offset", json!({"curves":["l1"],"distance":"0.3 mm","side":[30,-50]}));
+    let param = offset["param"].as_str().unwrap().to_string();
+    // The offset's curve below the source's y = 0, from x = 3 to 57.
+    let below = |session: &Session, out: f64| {
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let ends = |id: &String| match sk.curves[sk.curve_index(id).unwrap()].kind {
+            solidcraft_sketch::CurveKind::Line { a, b } => Some((sk.points[a].pos, sk.points[b].pos)),
+            _ => None,
+        };
+        let found = sk.offsets[0].outputs.iter().find(|id| ends(id).is_some_and(|(a, b)| (a.y + out).abs() < 1e-9 && (b.y + out).abs() < 1e-9));
+        let id = found.unwrap_or_else(|| panic!("no side {out} mm below the outline")).clone();
+        let (a, b) = ends(&id).unwrap();
+        (id, if a.x > b.x { ("start", a) } else { ("end", b) })
+    };
+    let (side, (end, _)) = below(&session, 0.3);
+    let line = run(&mut session, "sketch.line", json!({"points":[format!("{side}.{end}"),[70,-60]]}))["curves"][0].as_str().unwrap().to_string();
+    for out in [0.05, 3.0, 0.3, 0.05] {
+        session
+            .execute("parameters.change", &json!({"name":param,"expression":format!("{out} mm")}))
+            .unwrap_or_else(|error| panic!("{out} mm: {error}"));
+        let (id, (_, corner)) = below(&session, out);
+        assert_eq!(id, side, "{out} mm");
+        let state = session.model.state();
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        sk.validate_offset_topologies().unwrap();
+        let solidcraft_sketch::CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&line).unwrap()].kind else { panic!("a line") };
+        assert!(sk.points[a].pos.dist(corner) < 1e-7, "{out} mm: the line starts at {:?}, not {corner:?}", sk.points[a].pos);
+    }
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&session.doc.to_json()).unwrap());
+    assert!(reopened.model.results.iter().all(|result| result.error.is_none()));
+}

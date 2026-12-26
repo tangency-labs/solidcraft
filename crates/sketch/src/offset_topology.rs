@@ -67,6 +67,17 @@ pub struct OffsetCreated {
     pub curves: Vec<String>,
 }
 
+/// How far the exact convex offset carries an outline at one distance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvexOffsetFit {
+    /// The outline is no closed convex boundary of lines and arcs with tangent joints.
+    Unsuitable,
+    /// It is one, but its joints are drawn too far off tangent to certify the exact offset at
+    /// this distance: the ordinary offset takes it.
+    Uncertified,
+    Certified,
+}
+
 #[derive(Clone, Copy)]
 struct Arc {
     centre: Vec2,
@@ -230,12 +241,17 @@ impl Sketch {
         }
         Ok(Some(Boundary { source, orientation, pad }))
     }
-    pub fn convex_offset_supported(&self, sources: &[(String, bool)]) -> Result<bool> {
-        Ok(self.convex_boundary(sources)?.is_some())
+    /// Which offset takes `sources` at `distance`. An error is a refusal of the offset itself.
+    pub fn convex_offset_fit(&self, sources: &[(String, bool)], distance: f64) -> Result<ConvexOffsetFit> {
+        let Some(boundary) = self.convex_boundary(sources)? else { return Ok(ConvexOffsetFit::Unsuitable) };
+        Ok(if boundary.build(distance)?.is_some() { ConvexOffsetFit::Certified } else { ConvexOffsetFit::Uncertified })
     }
 }
 impl Boundary {
-    fn build(&self, distance: f64) -> Result<Vec<Span>> {
+    /// The exact offset at `distance`. An error means there is none, or not one this path can
+    /// tell. `None` means there may be one, but the drawn joints miss tangency by more than `pad`
+    /// allows at this distance, so it is not certified (#37972).
+    fn build(&self, distance: f64) -> Result<Option<Vec<Span>>> {
         if !distance.is_finite() || distance.abs() <= 1e-9 || distance.abs() >= 1e9 {
             return Err(invalid("invalid convex offset distance"));
         }
@@ -271,8 +287,11 @@ impl Boundary {
             let b = *spans.get(j).ok_or_else(|| invalid("missing offset span"))?;
             let next = (i + 1) % spans.len();
             let joint = if next == j {
+                // Both ends are the same joint moved by the same distance along the two pieces'
+                // normals: only a joint drawn off tangent, or an arc whose ends differ in radius,
+                // parts them.
                 if a.b.dist(b.a) > self.pad {
-                    return Err(invalid("offset tangent junction no longer meets"));
+                    return Ok(None);
                 }
                 a.b
             } else {
@@ -307,16 +326,23 @@ impl Boundary {
                 s.a = joint;
             }
         }
-        let mut work = 0usize;
-        for (index, span) in spans.iter().enumerate().filter(|(_, s)| !s.retired) {
+        // Why active span `index` leaves the offset no region, if it does.
+        let vanished = |index: usize, span: &Span| -> Result<Option<&'static str>> {
             if span.a.dist(span.b) <= self.pad {
-                return Err(invalid("the convex offset region disappears"));
+                return Ok(Some("the convex offset region disappears"));
             }
             if span.arc.is_none() {
                 let source = self.source.get(index).ok_or_else(|| invalid("missing source span"))?;
                 if (span.b - span.a).dot(source.b - source.a) <= self.pad * source.a.dist(source.b) {
-                    return Err(invalid("offset line is overrun by its neighbours"));
+                    return Ok(Some("offset line is overrun by its neighbours"));
                 }
+            }
+            Ok(None)
+        };
+        let mut work = 0usize;
+        for (index, span) in spans.iter().enumerate().filter(|(_, s)| !s.retired) {
+            if let Some(why) = vanished(index, span)? {
+                return Err(invalid(why));
             }
             for source in &self.source {
                 work += 1;
@@ -344,11 +370,22 @@ impl Boundary {
                     }
                 };
                 if !maximum.is_finite() || maximum > limit + self.pad {
-                    return Err(invalid("convex offset fails whole-boundary normal support certificate"));
+                    // Joined spans that all keep their direction turn once round, as their sources
+                    // do, so they bound the exact offset and only the sources' own errors can break
+                    // a support (a joint turned slightly inward does at the far end of a long line).
+                    // A span that is gone means that no region is left.
+                    let mut gone = !maximum.is_finite();
+                    for (other, span) in spans.iter().enumerate().filter(|(_, s)| !s.retired) {
+                        gone |= vanished(other, span)?.is_some();
+                    }
+                    if gone {
+                        return Err(invalid("convex offset fails whole-boundary normal support certificate"));
+                    }
+                    return Ok(None);
                 }
             }
         }
-        Ok(spans)
+        Ok(Some(spans))
     }
 }
 
@@ -574,7 +611,7 @@ impl Sketch {
     pub fn add_convex_offset(&mut self, sources: Vec<(String, bool)>, distance: f64) -> Result<OffsetCreated> {
         let mut candidate = self.clone();
         let boundary = candidate.convex_boundary(&sources)?.ok_or_else(|| invalid("offset source is not a closed convex G1 analytic boundary"))?;
-        let spans = boundary.build(distance)?;
+        let spans = boundary.build(distance)?.ok_or_else(|| invalid("offset source joints are too inexact for a certified convex offset"))?;
         if candidate.offsets.iter().filter(|r| r.topology.is_some()).count() >= MAX_GROUPS {
             return Err(SketchError::TooLarge);
         }
@@ -651,13 +688,13 @@ impl Sketch {
             return Ok(false);
         }
         let boundary = self.convex_boundary(&record.sources)?;
-        let Some(boundary) = boundary else {
-            if record.topology.is_some() {
-                return Err(invalid("topology-aware offset source is no longer convex G1"));
-            }
-            return Ok(false);
+        let spans = boundary.as_ref().map(|b| b.build(record.distance)).transpose()?.flatten();
+        let (Some(boundary), Some(spans)) = (&boundary, spans) else {
+            // The ordinary offset places an uncertified boundary's curves too, one for each source,
+            // so it needs every one of them: it cannot bring back a retired arc.
+            let ordinary = record.topology.as_ref().is_none_or(|t| boundary.is_some() && t.roles.iter().all(|r| !r.retired));
+            return if ordinary { Ok(false) } else { Err(invalid("topology-aware offset source is no longer convex G1")) };
         };
-        let spans = boundary.build(record.distance)?;
         let mut topology = match record.topology.clone() {
             Some(t) => t,
             None => {
@@ -689,6 +726,12 @@ impl Sketch {
                         retired: false,
                         flags: OffsetRoleFlags::of(curve),
                     });
+                }
+                // The exact offset keeps its corners to itself. One that another curve was drawn
+                // from stays an ordinary offset.
+                let corners: BTreeSet<_> = roles.iter().flat_map(|r| [&r.start, &r.end]).filter_map(|id| self.point_index(id)).collect();
+                if self.curves.iter().any(|c| !record.outputs.contains(&c.id) && corners.iter().any(|&p| c.kind.uses(p))) {
+                    return Ok(false);
                 }
                 OffsetTopology { version: 1, id: self.fresh("o")?, roles }
             }
