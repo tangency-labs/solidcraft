@@ -3656,7 +3656,8 @@ pub(crate) fn arrow_ends(base: Vec3, n: Vec3, l: f64, min: f64, head_on_value: b
 /// Where the arrow drawn from `tail` to its tip `ts` starts: at the tail, or past what it leaves
 /// clear there.
 fn arrow_start(tail: Pos2, ts: Pos2, clear_px: f32) -> Pos2 {
-    if clear_px > 0.0 && (ts - tail).length() > clear_px { tail + (ts - tail).normalized() * clear_px } else { tail }
+    let length = (ts - tail).length();
+    if clear_px > 0.0 && length > clear_px { tail.lerp(ts, clear_px / length) } else { tail }
 }
 
 /// Whether the window is a Fillet or Chamfer of one size, which its main arrow drags (a variable

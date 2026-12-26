@@ -383,7 +383,7 @@ impl<'a> Shape<'a> {
             let world = crate::open_meshing::session_world(&self.app.session);
             let sketch = world.sketch(sketch)?;
             let middle = sketch.plane.to_world(sketch.profiles.get(index)?.centroid);
-            base += axis * (middle - base).dot(axis);
+            base += axis * solidcraft_kernel::affine::distance_along(base.into(), axis.into(), middle.into());
         }
         // What the height counts past the climb of the wire's centre line, and the least climb of
         // a turn: neighbouring turns may not touch.

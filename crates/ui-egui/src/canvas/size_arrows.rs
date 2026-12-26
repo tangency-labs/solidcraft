@@ -51,7 +51,7 @@ fn pulled_id() -> Id {
 
 /// The fields that can have an arrow, and the name it is published under for scenarios and the
 /// control channel.
-const HANDLES: [(&str, &str); 15] = [
+const HANDLES: &[(&str, &str)] = &[
     ("length", "size:length"),
     ("width", "size:width"),
     ("height", "size:height"),
@@ -202,7 +202,7 @@ fn stands(app: &SolveApp, ctx: &egui::Context, proj: &Proj, d: &Dialog, sizes: &
             let tip = proj.to_screen(at + size.dir * super::px_length(proj, half_height, super::ARROW_STUB + clear))?;
             Some((super::arrow_start(tail, tip, clear), tip))
         };
-        if line(0.0).is_none_or(|(_, tip)| tail.distance(tip) < SHORTEST) && !held(size) {
+        if line(0.0).is_none_or(|(_, tip)| (tip - tail).length() < SHORTEST) && !held(size) {
             continue;
         }
         // On a small shape the wall is at the placement marker: the arrow starts past it.
