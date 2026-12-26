@@ -816,13 +816,21 @@ pub(super) fn beside_opening(
         let (Some(n1), Some(n2)) = (plane(b, f1)?, plane(b, f2)?) else {
             continue;
         };
+        let (Some(r1), Some(r2)) = (rail_from(strip, n1, n2), rail_from(strip, n2, n1)) else {
+            continue;
+        };
+        // N1's rail outside N2 (a reflex corner at N2), N2's rail outside N1 too (another at N1)
+        if r1 > tolerance && r2 > tolerance {
+            let planes = [strip, n1, n2];
+            if between_reflex_corners(k, b, p, [f1, f2], planes, [r2, parallel], d, unmoved)? {
+                return Ok(Some(BesideOpening::Mated([e1, e2])));
+            }
+            continue;
+        }
         // the three planes parallel to one direction
         if strip.normal.dot(n1.normal.cross(n2.normal)).abs() > gamma(64) {
             continue;
         }
-        let (Some(r1), Some(r2)) = (rail_from(strip, n1, n2), rail_from(strip, n2, n1)) else {
-            continue;
-        };
         // N1's rail outside N2 (a reflex corner at N2), N2's rail inside N1 (convex at N1)
         if !(r1 > tolerance && r2 < -tolerance) {
             continue;
@@ -858,6 +866,88 @@ pub(super) fn beside_opening(
         ));
     }
     Ok(None)
+}
+
+/// Not upstream (solidcraft#41046): whether the inset `d` closes the strip `p` between the open
+/// face `f2` and the face `f1`, with a reflex corner at both, and the inset of `f1` meets the open
+/// face instead. `strip`, `n1` and `n2` are the planes of `p`, `f1` and `f2`, `outside` is how far
+/// the edge between `p` and `f2` stands outside `n1`, and `parallel` is the sine of the angle under
+/// which two planes are parallel.
+///
+/// Such a wall leans out over the opening, and leans on more steeply past `p`. The corner at `f1`
+/// lets P' grow as the wall does, so its width is
+/// `L - d (n·n2 / |n × n2| - |n × n1| / (1 + n·n1))`: [`beside_opening`]'s with the term of N1
+/// turned round. Below zero, P' runs backwards, through the hollow under the opening. Kept, it
+/// parts the hollow in two, and the merge can keep the sliver between P' and N1' for the cavity
+/// and fill the rest.
+///
+/// N1' has to keep a width between the open face's plane and the face `q` across `f1`; where it
+/// closes too, the next wall is the one to meet the open face. The opening has to remain on its
+/// other side ([`clear_of_sides`]). `false` where any of this cannot be told: `p` then keeps its
+/// inset, as it did.
+///
+/// The planes are parallel to one direction, the edge of `f1` with the open plane, where none
+/// leaves that line by more than the tolerance over the body's size. Far from the origin their
+/// normals are rounded by more than unit vectors are.
+fn between_reflex_corners(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    [f1, f2]: [FaceId; 2],
+    [strip, n1, n2]: [Plane; 3],
+    [outside, parallel]: [f64; 2],
+    d: f64,
+    unmoved: &[FaceId],
+) -> Result<bool> {
+    let tolerance = b.tolerance();
+    let s1 = strip.normal.cross(n1.normal).length();
+    let s2 = strip.normal.cross(n2.normal).length();
+    let c1 = strip.normal.dot(n1.normal);
+    if s1 <= parallel || s2 <= parallel || 1.0 + c1 <= parallel {
+        return Ok(false);
+    }
+    let Ok(along) = n1.normal.cross(n2.normal).unitize() else {
+        return Ok(false);
+    };
+    let input = brep_bounding_box(k, b, false)?;
+    let size = (input.max() - input.min()).length();
+    let level = (tolerance / size).max(gamma(64));
+    if !(level.is_finite() && strip.normal.dot(along).abs() <= level) {
+        return Ok(false);
+    }
+    let rate = strip.normal.dot(n2.normal) / s2 - s1 / (1.0 + c1);
+    if !(rate > 0.0 && outside / s1 - d * rate < -tolerance) {
+        return Ok(false);
+    }
+    let Some((far, edge, _)) = across(b, p, f1)? else {
+        return Ok(false);
+    };
+    // a point of either edge of `p`
+    let (Some(near), Some(corner)) = (end_point(b, far)?, end_point(b, edge)?) else {
+        return Ok(false);
+    };
+    let Some(z) = meet_on_open(corner, n1, n2, d) else {
+        return Ok(false);
+    };
+    let Some((_, _, q)) = across(b, f1, p)? else {
+        return Ok(false);
+    };
+    let Some(side) = plane(b, q)?.filter(|side| side.normal.dot(along).abs() <= level) else {
+        return Ok(false);
+    };
+    let inset = if unmoved.contains(&q) { 0.0 } else { d };
+    // N1' runs from `z` towards `q`: inside of `q`'s inset plane up to a convex edge with `q`,
+    // outside of it up to a reflex one
+    let past = side.normal.dot(z - side.origin) + inset;
+    let keeps_width = if side.normal.dot(near - side.origin) > tolerance {
+        past > tolerance
+    } else {
+        past < -tolerance
+    };
+    if !keeps_width {
+        return Ok(false);
+    }
+    clear_of_sides(b, p, f2, z, (along, level), d, unmoved, Some(corner))
 }
 
 /// Where the inset by `inset` of a plane face `n` meets the plane `n2` of an open face, in the
@@ -999,6 +1089,25 @@ fn inside_sides(
     d: f64,
     unmoved: &[FaceId],
 ) -> Result<bool> {
+    clear_of_sides(b, p, open, x, (along, gamma(64)), d, unmoved, None)
+}
+
+/// [`inside_sides`], where a face beside `open` that leans out over the opening is no limit to `x`
+/// if `x` lies on or past the edge between `open` and `p`, away from the opening: `rail` is then a
+/// point of that edge. Such a face has a reflex corner with `open`, so that edge lies outside its
+/// plane, and its inset meets the plane of `open` on its own side of the opening
+/// (solidcraft#41046). A face runs along `along` where its normal's part along it is at most
+/// `level`.
+fn clear_of_sides(
+    b: &Brep,
+    p: FaceId,
+    open: FaceId,
+    x: Point3,
+    (along, level): (Vec3, f64),
+    d: f64,
+    unmoved: &[FaceId],
+    rail: Option<Point3>,
+) -> Result<bool> {
     let tolerance = b.tolerance();
     let Some(fu) = face2::outer_faceuse(b, open)? else {
         return Ok(false);
@@ -1018,10 +1127,12 @@ fn inside_sides(
             return Ok(false);
         };
         // an end of the section, not a side of it
-        if side.normal.dot(along).abs() > gamma(64) {
+        if side.normal.dot(along).abs() > level {
             continue;
         }
-        if unmoved.contains(&g) || side.normal.dot(x - side.origin) >= -d - tolerance {
+        let leans_out = rail.is_some_and(|rail| side.normal.dot(rail - side.origin) > tolerance);
+        if unmoved.contains(&g) || !leans_out && side.normal.dot(x - side.origin) >= -d - tolerance
+        {
             return Ok(false);
         }
         bounded = true;

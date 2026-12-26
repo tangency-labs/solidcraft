@@ -24798,6 +24798,150 @@ fn a_shell_open_beside_a_short_flat_ends_the_next_wall_on_the_open_face_or_is_re
     }
 }
 
+/// solidcraft#41046: an opening whose wall leans out over it and leans on more steeply past a first
+/// strip, a reflex corner at both edges of that strip. Each section is worked out by hand: the
+/// outline's sides moved in by the wall `t`, the open side left where it is, and a strip whose
+/// length reaches zero before `t` left out.
+///
+/// The first is the issue's: walls lean out at both ends of the opening. The strip from (0, 5.18) is
+/// 1.6136 long and loses 4.1704 for each unit of wall, so it is gone from 0.3869 on, and the next
+/// wall's inset meets the opening's plane at x = -3.5456. It is made just before that, just past
+/// it, and with the issue's wall. The second has a third reflex corner past the two, its strip gone
+/// from 0.5797 on; the third loses a strip at each end, at 0.4559 and 0.6003. On the fourth only the
+/// far end is another leaning wall, which stays. Each is made where it is drawn, and turned and
+/// moved 100 m away, where its planes' normals are rounded by more than unit vectors are.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own expected value, not ops geometry
+fn a_shell_open_between_two_leaning_walls_is_hollow() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let area = |at: &[[f64; 2]]| {
+        let twice: f64 = at
+            .iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+            .sum();
+        0.5 * twice.abs()
+    };
+    // where the lines through `a` and `b`, each a pair of points, cross once moved in by `t`
+    // and `u`; the material is on the left
+    let meet = |a: [[f64; 2]; 2], t: f64, b: [[f64; 2]; 2], u: f64| {
+        let line = |[p, q]: [[f64; 2]; 2], t: f64| {
+            let (x, y) = (q[0] - p[0], q[1] - p[1]);
+            let n = [-y / x.hypot(y), x / x.hypot(y)];
+            (n, n[0] * p[0] + n[1] * p[1] + t)
+        };
+        let ((n, c), (m, d)) = (line(a, t), line(b, u));
+        let across = n[0] * m[1] - n[1] * m[0];
+        [
+            (c * m[1] - n[1] * d) / across,
+            (n[0] * d - c * m[0]) / across,
+        ]
+    };
+    let issue = [
+        [-5.361, 0.0],
+        [13.665, 0.0],
+        [13.665, 6.499],
+        [11.641, 8.1],
+        [9.617, 7.014],
+        [9.301, 5.18],
+        [0.0, 5.18],
+        [-1.572, 5.544],
+        [-3.455, 6.627],
+        [-5.361, 6.219],
+    ];
+    let third = [
+        [-5.457, 0.0],
+        [10.648, 0.0],
+        [10.648, 4.838],
+        [7.581, 5.173],
+        [0.0, 5.173],
+        [-1.396, 5.696],
+        [-3.325, 6.887],
+        [-3.651, 7.174],
+        [-5.457, 6.265],
+    ];
+    let both = [
+        [-5.273, 0.0],
+        [10.412, 0.0],
+        [10.412, 6.801],
+        [8.896, 7.146],
+        [7.458, 6.325],
+        [6.906, 4.645],
+        [5.514, 4.269],
+        [0.0, 4.269],
+        [-1.312, 4.814],
+        [-2.231, 5.287],
+        [-3.307, 6.174],
+        [-5.273, 6.855],
+    ];
+    let one = [
+        [0.0, 0.0],
+        [12.646, 0.0],
+        [12.646, 9.104],
+        [11.986, 8.609],
+        [7.833, 7.371],
+        [6.982, 7.164],
+        [0.0, 7.164],
+    ];
+    // the open side by its first corner, the strips that are gone, the height and the wall
+    let parts = [
+        (issue.as_slice(), 5, [6].as_slice(), 15.582, 1.2995),
+        (issue.as_slice(), 5, [].as_slice(), 15.582, 0.386),
+        (issue.as_slice(), 5, [6].as_slice(), 15.582, 0.388),
+        (third.as_slice(), 3, [4].as_slice(), 10.344, 0.7104),
+        (both.as_slice(), 6, [5, 7].as_slice(), 6.986, 0.6939),
+        (one.as_slice(), 5, [4].as_slice(), 8.0, 0.3494),
+    ];
+    for (at, open, gone, height, t) in parts {
+        let side = |i: usize| [at[i % at.len()], at[(i + 1) % at.len()]];
+        let moves = |i: usize| if i == open { 0.0 } else { t };
+        let left: Vec<usize> = (0..at.len()).filter(|i| !gone.contains(i)).collect();
+        let cavity: Vec<[f64; 2]> = left
+            .iter()
+            .zip(left.iter().cycle().skip(1))
+            .map(|(&i, &j)| meet(side(i), moves(i), side(j), moves(j)))
+            .collect();
+        let want = area(at) * height - area(&cavity) * (height - 2.0 * t);
+        let profile: Vec<Curve> = (0..at.len())
+            .map(|i| {
+                let [a, b] = side(i);
+                Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                }
+            })
+            .collect();
+        let [p, q] = side(open);
+        let middle = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, height / 2.0];
+        // turned by 3-4-5 about z and by 5-12-13 about x, the rows the images of the axes
+        let far = [
+            [0.6, 0.8, 0.0, 0.0],
+            [-4.0 / 13.0, 3.0 / 13.0, 12.0 / 13.0, 0.0],
+            [9.6 / 13.0, -7.2 / 13.0, 5.0 / 13.0, 0.0],
+            [100_000.0, -70_000.0, 40_000.0, 1.0],
+        ];
+        for moved in [false, true] {
+            let up = [0.0, 0.0, 1.0];
+            let b = extrude(&profile, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+            let mut at_open = middle;
+            if moved {
+                b.transform(&far).unwrap();
+                let [x, y, z] = middle;
+                at_open =
+                    [0, 1, 2].map(|i| x * far[0][i] + y * far[1][i] + z * far[2][i] + far[3][i]);
+            }
+            let o = order(&b);
+            shell(&b, &o, &[through(&b, &o, at_open)], -t).unwrap();
+            let within = if moved { 1e-7 } else { 1e-9 };
+            let got = volume(&b);
+            assert!(rel(got, want) < within, "{t} {moved}: {got} {want}");
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            assert_eq!(failures, 0, "{t} {moved}");
+        }
+    }
+}
+
 /// solidcraft#37821: where the end past a short flat is narrower than two walls, the cavity
 /// stops before the end and the flat's inset is no part of it.
 ///
