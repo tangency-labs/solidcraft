@@ -206,8 +206,8 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
 
 /// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
 /// display units. Before such a feature meets other units, write the old `units` into it: its
-/// lengths, the points that place it, and a sketch's typed point and text places. `values` are
-/// the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
+/// lengths, the points that place it, and a sketch's typed point (2D and 3D) and text places.
+/// `values` are the parameters it reads. A formula's `=` (`=w`, #4681) is read only at the start, so it stays
 /// out of `(…)`. Replies whether anything was written.
 pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> bool {
     use solidcraft_doc::expr::{self, Kind};
@@ -229,6 +229,12 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
         }
     }
     let FeatureKind::Sketch { sketch, .. } = kind else { return changed };
+    for e in sketch.wire_point_exprs_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new;
+            changed = true;
+        }
+    }
     let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
     let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
         solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
