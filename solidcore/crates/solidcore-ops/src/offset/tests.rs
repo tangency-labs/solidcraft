@@ -25726,7 +25726,7 @@ fn shell_keeps_both_cross_hole_walls_on_the_same_side_face() {
 #[test]
 fn shell_at_a_cross_hole_touching_the_side_is_independent_of_the_seam() {
     all_fixes();
-    for degrees in [0.0, 35.1, -54.9, 60.0, 90.0, 180.0] {
+    for degrees in [0.0, 35.1, -54.9, 60.0, 90.0, 180.0, 270.0] {
         let (b, o, top) = rim_bar(20.0, 4.0, &[16.0], 2.0, degrees * PI / 180.0, 0.0);
         check_rim_shell(&b, &o, top, 9_403.140_819);
     }
@@ -25761,6 +25761,7 @@ fn shell_at_a_centred_cross_hole_follows_the_open_face_in_both_drill_directions(
 fn shell_rim_bore_clips_the_floor_or_lies_beyond_the_inset_side() {
     all_fixes();
     for (height, offset, depth, wall, want) in [
+        (7.0, 12.0, 2.0, 2.0, 3_877.637_550),
         (8.0, 12.0, 2.0, 3.0, 5_641.735_886),
         (9.0, 12.0, 2.0, 2.0, 4_809.838_426),
         (10.0, 12.0, 2.0, 3.0, 6_828.882_386),
@@ -25816,4 +25817,103 @@ fn shell_rim_bore_above_another_cross_hole() {
     let bar = turned_cylinder([0.0; 3], 20.0, 30.0);
     let mid = lying_cylinder([-40.0, 0.0, 14.0], 3.0, 80.0, false);
     check_rim_bore_above(less(bar, mid), 11_615.313_178);
+
+    // The enlarged holes overlap in height but their axes remain
+    // 15 apart, more than the sum of their inset radii, 6 + 5.
+    let bar = turned_cylinder([0.0; 3], 20.0, 30.0);
+    let mid = lying_cylinder([-40.0, 0.0, 19.0], 3.0, 80.0, false);
+    check_rim_bore_above(less(bar, mid), 11_615.313_178);
+}
+
+/// A blind pocket in the other end removes a cylinder of radius 5 and depth 4.
+/// It excludes radius 7 over the same height from the inset, starting at z = 2.
+/// The milled flat removes a disc segment over the full height on each body.
+#[test]
+fn shell_rim_bore_with_a_bottom_pocket_or_opposite_flat() {
+    all_fixes();
+    let section = |t: f64| {
+        let (r, a) = (20.0 - t, 4.0 + t);
+        let segment = |h: f64, y: f64| disc_short_of(r, y - det::sqrt((a * a - h * h).max(0.0)));
+        PI * r * r * (28.0 - a - t)
+            + integral(-a, 2.0, |h| segment(h, 12.0))
+            + integral(-a, 2.0 - t, |h| segment(h, -12.0))
+    };
+    let plain = section(0.0) - section(2.0);
+    let stock = || turned_cylinder([0.0; 3], 20.0, 30.0);
+    // The chamfer removes a triangle of leg c revolved about the axis.
+    // The offset cone r - z = 20 - c - 2√2 meets r = 18 and z = 2
+    // only if the remaining leg c - 4 + 2√2 is positive.
+    for c in [1.0, 3.0] {
+        let bar = stock();
+        let edge = edge_at(&bar, [20.0, 0.0, 0.0]);
+        blend(&bar, Blend::Chamfer, &[edge], &[c], &[], Corners::Filled).unwrap();
+        let ring = |r: f64, leg: f64| PI * leg * leg * (r - leg / 3.0);
+        let inset = (c - 4.0 + 2.0 * std::f64::consts::SQRT_2).max(0.0);
+        check_rim_bore_above(bar, plain - ring(20.0, c) + ring(18.0, inset));
+    }
+    let pocket = turned_cylinder([0.0, 0.0, -1.0], 5.0, 5.0);
+    check_rim_bore_above(less(stock(), pocket), plain + 4.0 * PI * (49.0 - 25.0));
+    let mill = make_box([-25.0, -26.0, -1.0], [50.0, 10.0, 32.0]).unwrap();
+    check_rim_bore_above(
+        less(stock(), mill),
+        plain - 30.0 * disc_short_of(20.0, -16.0) + 28.0 * disc_short_of(18.0, -14.0),
+    );
+}
+
+#[test]
+fn shell_rim_bore_history_names_the_inset_supports() {
+    use crate::history::{recorded, Change, FaceOrigin, Made};
+    use solidcore::surface::surface::SurfaceKind;
+
+    all_fixes();
+    for d in [11.0, 16.0] {
+        let (b, o, top) = rim_bar(20.0, 4.0, &[d], 2.0, 0.6131, 0.0);
+        let cylinders = |o: &Order, radius: f64| {
+            let body = b.lock();
+            o.faces.iter().enumerate().filter_map(|(i, &f)| {
+                let surface = body.face(f).unwrap().surface.as_ref().unwrap();
+                matches!(surface.kind(), SurfaceKind::Cone(c) if c.is_cylinder() && (c.base_radius() - radius).abs() < 1e-8)
+                    .then_some(i)
+            }).collect::<Vec<_>>()
+        };
+        let side = cylinders(&o, 20.0);
+        let bore = cylinders(&o, 4.0);
+        if d == 16.0 {
+            assert!(side.len() > 1, "{side:?}");
+        }
+        let floor = face(&b, &o, |bx| bx.max().z < 1e-8);
+        let cap = face(&b, &o, |bx| bx.min().z > 30.0 - 1e-8 && bx.min().y > d);
+        let history = recorded(&b, &o, Made::Offset, || shell(&b, &o, &[top], -2.0)).unwrap();
+        let out = order(&b);
+        let check = |i: usize, sources: &[usize]| {
+            let h = &history.faces[i];
+            assert!(!sources.is_empty());
+            assert_eq!(h.change, Change::Generated, "{history:?}");
+            assert_eq!(
+                h.origins,
+                sources
+                    .iter()
+                    .copied()
+                    .map(FaceOrigin::OffsetOf)
+                    .collect::<Vec<_>>(),
+                "{history:?}"
+            );
+        };
+        for (r, sources) in [(18.0, side), (6.0, bore)] {
+            let walls = cylinders(&out, r);
+            assert!(!walls.is_empty(), "r {r}, {history:?}");
+            for i in walls {
+                check(i, &sources);
+            }
+        }
+        let horizontal = |z: f64| {
+            face(&b, &out, |bx| {
+                (bx.min().z - z).abs() < 1e-8 && (bx.max().z - z).abs() < 1e-8
+            })
+        };
+        check(horizontal(2.0), &[floor]);
+        if d == 11.0 {
+            check(horizontal(28.0), &[cap]);
+        }
+    }
 }
