@@ -30,7 +30,8 @@
 //! sequences.
 
 use cad_geom::stepped_lines::{
-    Stretch, ahead, cut_in_the_way, cut_strips, line_changes, nearest_on_line, offset_from_line, same_direction, span_on_line, spans_overlap,
+    Foot, Stretch, ahead, cut_in_the_way, cut_strips, leading_feet, line_changes, nearest_on_line, offset_from_line, same_direction, same_side,
+    span_across_line, span_on_line, spans_overlap,
 };
 use cad_geom::vector::distance_along;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -3961,6 +3962,10 @@ const MOVED_OFF: &str = "this sheet's edge there was moved onto its joint with a
 /// that side up: the sheet touches the line at a point only.
 const CLOSED_BESIDE: &str = "a later move of the edge beside this sheet's edge there closed it up to a point, so the two sheets meet at a point only";
 
+/// Why a joint is not made with a wall another one stands out of line with, across the sheet
+/// ([`out_of_line`]).
+const OUT_OF_LINE: &str = "a wall on this sheet's other side stands slightly out of line with that one, and this sheet is joined to it instead: this sheet runs on under the other, and the two lie together there but are not sewn";
+
 /// Why a side is not moved onto the line its halfway plane meets the face closing the wall in,
 /// when it is not parallel to that line ([`EdgeMove::NotParallel`]).
 const RIM_NOT_PARALLEL: &str = "it is not parallel to the line the halfway plane meets that face in (further from it than the angular tolerance), or an edge beside it is parallel to that line and never reaches it, so the sheet keeps its own edge there";
@@ -4604,6 +4609,149 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
     Ok(Some(merged))
 }
 
+/// For (a wall, a wall standing on it): the wall to join the first to in place of the second, and
+/// the line to join it on ([`out_of_line`]).
+type OutOfLine = HashMap<(usize, usize), (usize, Line)>;
+
+/// The walls standing on one side of a flat wall that others, on its other side, stand slightly
+/// out of line with: their feet lie over each other or touch, so that no part of the wall between
+/// them has both its faces. Were each side of the wall's sheet moved onto the halfway plane of the
+/// wall beside it, the strip between two halfway planes would be in no sheet, though the wall runs
+/// through there. Every side is moved onto one of them instead, that of the wall whose foot is
+/// longest, the thickest of those as long ([`leading_feet`]): the wall is covered whole, and runs on
+/// under the others. Walls in line with it are not listed: their own line is the same.
+///
+/// A wall stands on a face when both its own faces end on that face, or on others level with it
+/// (the parts a wall right across cuts the face into). The flat walls in one plane are read
+/// together, so that the two parts either side of such a wall are moved onto the same line.
+/// `pairs_of` gives the pairs each face is in and `borders` the faces it borders, as
+/// [`join_flat`] reads them.
+fn out_of_line(body: &Body, q: &Query, pairs: &[Pair], pairs_of: &[Vec<usize>], borders: &[Vec<usize>], tol: f64) -> Result<OutOfLine> {
+    /// The walls in one plane and, along one direction of lines, what stands on them.
+    struct Standing {
+        mid: OutwardPlane,
+        line: Line,
+        walls: Vec<usize>,
+        /// Each wall standing there, with where its line lies across the lines.
+        pairs: Vec<(usize, f64)>,
+        feet: Vec<Foot>,
+    }
+    let none: &[usize] = &[];
+    let mut planes: HashMap<usize, Option<OutwardPlane>> = HashMap::new();
+    let mut plane_of = |f: usize| -> Option<OutwardPlane> {
+        *planes
+            .entry(f)
+            .or_insert_with(|| planar_face(body, q, f, tol).map(|(plane, out)| OutwardPlane { point: array(plane.origin), outward: array(out) }))
+    };
+    let mut groups: Vec<Standing> = Vec::new();
+    for (w, wall) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none()) {
+        // The other flat walls with a face next to each face of this one.
+        let beside = wall.faces.map(|a| {
+            let mut found: Vec<usize> = Vec::new();
+            for r in borders.get(a).map_or(none, Vec::as_slice).iter().flat_map(|g| pairs_of.get(*g).map_or(none, Vec::as_slice)) {
+                let other = |p: &Pair| p.round.is_none() && !p.faces.iter().any(|f| wall.faces.contains(f));
+                if *r != w && !found.contains(r) && pairs.get(*r).is_some_and(other) {
+                    found.push(*r);
+                }
+            }
+            found
+        });
+        if beside.iter().any(Vec::is_empty) {
+            continue;
+        }
+        // Those of them that stand on it, by side, with the ends of the edges their faces end on.
+        let mut stand: [Vec<(usize, Vec<[f64; 3]>)>; 2] = [Vec::new(), Vec::new()];
+        for ((a, near_it), on_side) in wall.faces.into_iter().zip(&beside).zip(&mut stand) {
+            let Some(face) = plane_of(a) else { continue };
+            for r in near_it {
+                let Some(rib) = pairs.get(*r) else { continue };
+                let mut ends: Vec<[f64; 3]> = Vec::new();
+                let mut both = true;
+                for f in rib.faces {
+                    let before = ends.len();
+                    for e in face_edges(q, f) {
+                        let on_it = q.edge_faces(e).iter().filter(|g| **g != f).any(|g| {
+                            *g == a
+                                || plane_of(*g).is_some_and(|p| {
+                                    same_direction(p.outward, face.outward)
+                                        && same_side(p.outward, face.outward)
+                                        && distance_along(p.point, face.point, face.outward).abs() <= tol
+                                })
+                        });
+                        if on_it && let Some([t0, t1]) = q.edge_interval(e) {
+                            ends.extend([t0, t1].into_iter().filter_map(|t| q.edge_at(e, t)).map(|(p, _)| array(p)));
+                        }
+                    }
+                    both &= ends.len() > before;
+                }
+                if both {
+                    on_side.push((*r, ends));
+                }
+            }
+        }
+        if stand.iter().any(Vec::is_empty) {
+            continue;
+        }
+        for (a, on_side) in wall.faces.into_iter().zip(&stand) {
+            let Some(face) = plane_of(a) else { continue };
+            for (r, ends) in on_side {
+                let Some(rib) = pairs.get(*r) else { continue };
+                let line = match planes_meeting(&wall.mid, &rib.mid) {
+                    Ok(Some(line)) => line,
+                    Err(e) if stops(&e) => return Err(ops_error("where a wall meets those standing on it", e)),
+                    Ok(None) | Err(_) => continue,
+                };
+                let known = groups.iter().position(|g| {
+                    same_direction(g.mid.outward, wall.mid.outward)
+                        && distance_along(wall.mid.point, g.mid.point, g.mid.outward).abs() <= tol
+                        && same_direction(g.line.direction, line.direction)
+                });
+                let at = known.unwrap_or(groups.len());
+                if known.is_none() {
+                    groups.push(Standing { mid: wall.mid, line, walls: Vec::new(), pairs: Vec::new(), feet: Vec::new() });
+                }
+                let Some(group) = groups.get_mut(at) else { continue };
+                if !group.walls.contains(&w) {
+                    group.walls.push(w);
+                }
+                let (origin, along, normal) = (group.line.point, group.line.direction, group.mid.outward);
+                let (Some(across), Some(run), Some([place, _])) = (
+                    span_across_line(ends, origin, along, normal),
+                    span_on_line(ends, origin, along),
+                    span_across_line(&[line.point], origin, along, normal),
+                ) else {
+                    continue;
+                };
+                if !group.pairs.iter().any(|(x, _)| x == r) {
+                    group.pairs.push((*r, place));
+                    group.feet.push(Foot { front: same_side(face.outward, normal), across, along: run });
+                }
+            }
+        }
+    }
+    let mut out = OutOfLine::new();
+    for g in &groups {
+        for ((r, place), lead) in g.pairs.iter().zip(leading_feet(&g.feet, tol)) {
+            let Some((lead, on)) = g.pairs.get(lead) else { continue };
+            if (place - on).abs() <= tol {
+                continue;
+            }
+            let Some(leading) = pairs.get(*lead) else { continue };
+            for w in &g.walls {
+                let Some(wall) = pairs.get(*w) else { continue };
+                match planes_meeting(&wall.mid, &leading.mid) {
+                    Ok(Some(line)) => {
+                        out.insert((*w, *r), (*lead, line));
+                    }
+                    Err(e) if stops(&e) => return Err(ops_error("where a wall meets those standing on it", e)),
+                    Ok(None) | Err(_) => {}
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The joints between flat walls, and the faces closing them: one rule for every side of a flat
 /// sheet. A sheet's side lies along a solid edge between one of its pair's faces and a face
 /// across (seen on its halfway plane, within the edge's ends; a side that is such an edge end
@@ -4615,8 +4763,9 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
 /// edge is matched against the sheets' corners as they were before any joint moved them (at a
 /// corner where three walls meet, the first joint moves the corner the second's edge ends at);
 /// the move is made on the corners as they are now, at the same place (a move keeps the number
-/// of corners). A move the kernel does not make (it would fold the sheet, or a side beside it
-/// has no length) waits until the others are made, as one may move the side's neighbour out of
+/// of corners). Beside walls that stand on its two sides slightly out of line, a sheet is moved
+/// onto one line for all of them ([`out_of_line`]). A move the kernel does not make (it would
+/// fold the sheet, or a side beside it has no length) waits until the others are made, as one may move the side's neighbour out of
 /// the way (a corner two moves bring to one place, whichever comes first); tried again while any
 /// is made, what is still not made leaves the side where it is, said why. A side moved onto a
 /// second joint's line, off the first's, is not joined to the first, nor is one a move beside it
@@ -4666,6 +4815,7 @@ fn join_flat(
             }
         }
     }
+    let aside = out_of_line(body, q, pairs, &pairs_of, &borders, tol)?;
     let none: &[usize] = &[];
     // Which sides of the sheets lie along each edge between two faces, read once on the corners
     // before any joint: (sheet, its sides). A side lies along an edge seen on its halfway plane
@@ -4801,6 +4951,8 @@ fn join_flat(
             }
             for (owner_index, other) in [(ia, ib), (ib, ia)] {
                 let mut joined = false;
+                // Which wall the sheet is joined to here: the other, or the one it is out of line with.
+                let (line, with) = aside.get(&(owner_index, other)).map_or((joint, other), |(lead, line)| (*line, *lead));
                 for n in sheets_of.get(owner_index).map_or(none, Vec::as_slice).iter().copied() {
                     let (Some(before), Some((_, sheet))) = (original.get(n), built.get_mut(n)) else { continue };
                     // A piece cut at a step is not joined to a wall that runs beside another piece.
@@ -4808,9 +4960,9 @@ fn join_flat(
                         continue;
                     }
                     for k in sides_of(n).iter().copied() {
-                        match join_side(sheet, before, k, (&joint, Target::Joint), matching, by_joint.get(n).copied().unwrap_or(false)) {
+                        match join_side(sheet, before, k, (&line, Target::Joint), matching, by_joint.get(n).copied().unwrap_or(false)) {
                             Ok(Side::Moved) => {
-                                joined = true;
+                                joined |= with == other;
                                 if let Some(b) = by_joint.get_mut(n) {
                                     *b = true;
                                 }
@@ -4818,15 +4970,18 @@ fn join_flat(
                                     m.push((k, joint, Target::Joint));
                                 }
                                 moved_off(&mut placed, sheet, n, k, &mut out)?;
-                                placed.entry((n, k)).or_default().push((joint, (owner_index, other)));
+                                placed.entry((n, k)).or_default().push((line, (owner_index, with)));
                             }
-                            Ok(Side::Joined) => joined = true,
-                            Ok(Side::Apart) => out.keep(owner_index, other, NOT_PARALLEL),
-                            Ok(Side::Kept(_)) => waiting.push(Waiting { n, k, line: joint, on: WaitingFor::Joint(owner_index, other) }),
+                            Ok(Side::Joined) => joined |= with == other,
+                            Ok(Side::Apart) => out.keep(owner_index, with, NOT_PARALLEL),
+                            Ok(Side::Kept(_)) => waiting.push(Waiting { n, k, line, on: WaitingFor::Joint(owner_index, with) }),
                             Err(e) if survey && !stopped(&e) => out.refused(ia, ib, e.to_string()),
                             Err(e) => return Err(e),
                         }
                     }
+                }
+                if with != other {
+                    out.keep(owner_index, other, OUT_OF_LINE);
                 }
                 match out.meets.iter_mut().find(|(o, w, _)| *o == owner_index && *w == other) {
                     Some(slot) => slot.2 |= joined,

@@ -1390,6 +1390,108 @@ fn a_wall_thick_on_opposite_sides_in_turn_has_the_floor_covered_once() {
     }
 }
 
+/// A plate 80 x 80 x 2 under a wall 80 long, 2 thick and 20 high, on y = 0, with a rib 2 thick and 40
+/// long on each side of it, each (x of its middle, height).
+fn wall_between_ribs(front: (f64, f64), back: (f64, f64)) -> Session {
+    let rib = |(x, height): (f64, f64), y: f64| json!({"corner": [x - 1.0, y, 0], "length": 2, "width": 40, "height": height, "operation": "join", "targets": ["Part"]});
+    design(&[
+        ("solid.box", json!({"corner": [-40, -40, -2], "length": 80, "width": 80, "height": 2, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [-40, -1, 0], "length": 80, "width": 2, "height": 20, "operation": "join", "targets": ["Part"]})),
+        ("solid.box", rib(front, -40.0)),
+        ("solid.box", rib(back, 0.0)),
+    ])
+}
+
+/// #38571: ribs on a wall's two sides, out of line by less than their thickness or just by it. The
+/// wall runs through between them, so its sheet covers it all, 80 x 21 from the plate's halfway
+/// plane z = -1 to z = 20, wherever the ribs stand: with the plate's 6400 and each rib's 40 x (its
+/// height + 1), whether the ribs are as high as each other, as the wall, or neither. The sheet had
+/// a slot from one rib's halfway plane to the other's, as high as the lower rib. The rib the
+/// wall's sheet is not joined to is named; with the ribs in line none is.
+#[test]
+fn ribs_out_of_line_on_a_walls_two_sides_leave_no_slot_in_it() {
+    let cases = [
+        ((0.0, 12.0), (0.0, 12.0)),
+        ((0.0, 12.0), (0.2, 12.0)),
+        ((0.0, 12.0), (1.0, 12.0)),
+        ((0.0, 12.0), (1.9, 12.0)),
+        ((0.0, 12.0), (2.0, 12.0)),
+        ((0.0, 12.0), (1.0, 16.0)),
+        ((0.0, 16.0), (1.0, 12.0)),
+        ((0.0, 20.0), (1.0, 20.0)),
+        ((0.0, 12.0), (1.0, 20.0)),
+        ((0.0, 20.0), (1.0, 12.0)),
+    ];
+    for (front, back) in cases {
+        let mut s = wall_between_ribs(front, back);
+        let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+        let want = 6400.0 + 80.0 * 21.0 + 40.0 * (front.1 + 1.0) + 40.0 * (back.1 + 1.0);
+        assert!((area - want).abs() < 1e-6, "{front:?}, {back:?}: {area}, not {want}; {warning}");
+        assert_eq!(warning.contains("slightly out of line"), back.0 > 0.0, "{front:?}, {back:?}: {warning}");
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("no body Mid"));
+        assert_eq!(solidcraft_kernel::failing_check(&mid.body), Ok(solidcraft_kernel::Checked::Passed), "{front:?}, {back:?}");
+    }
+}
+
+/// The same for a plate, 100 x 60 x 4, with a rib 3 thick and 20 high across it above and one below,
+/// 2 out of line: the plate's sheet is its 6000 mm², and each rib's 60 x 22 to its halfway plane.
+#[test]
+fn a_plate_between_ribs_out_of_line_above_and_below_is_covered_whole() {
+    let mut s = design(&[
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"})),
+        ("solid.box", json!({"corner": [40, 0, 4], "length": 3, "width": 60, "height": 20, "operation": "join", "targets": ["Part"]})),
+        ("solid.box", json!({"corner": [42, 0, -20], "length": 3, "width": 60, "height": 20, "operation": "join", "targets": ["Part"]})),
+    ]);
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - 8640.0).abs() < 1e-6, "{area}, {warning}");
+}
+
+/// #38577: a wall that ends on a taller one left a slit in the taller one's sheet, refused as it was
+/// sewn. A box 102 x 82 outside, its floor and walls 2 thick and 20 high, with a wall 16 high across
+/// its middle: the floor's sheet is 100 x 80, the outer walls' 360 x 21 and the middle one's 80 x 17,
+/// 16920 mm². And a wall 80 x 20 on its own with ribs 12 and 16 high, 40 long, in line on its two
+/// sides: 1600 + 40 x 28 = 2720.
+#[test]
+fn a_wall_that_ends_on_a_taller_wall_builds() {
+    let join = |corner: [f64; 3], length: f64, width: f64, height: f64| {
+        ("solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "join", "targets": ["Part"]}))
+    };
+    let mut tray = design(&[
+        ("solid.box", json!({"corner": [-1, -1, -2], "length": 102, "width": 82, "height": 2, "body_name": "Part"})),
+        join([-1.0, -1.0, 0.0], 102.0, 2.0, 20.0),
+        join([-1.0, 79.0, 0.0], 102.0, 2.0, 20.0),
+        join([-1.0, -1.0, 0.0], 2.0, 82.0, 20.0),
+        join([99.0, -1.0, 0.0], 2.0, 82.0, 20.0),
+        join([49.0, 0.0, 0.0], 2.0, 80.0, 16.0),
+    ]);
+    let mut ribs = design(&[
+        ("solid.box", json!({"corner": [-40, -1, 0], "length": 80, "width": 2, "height": 20, "body_name": "Part"})),
+        join([-1.0, -40.0, 0.0], 2.0, 40.0, 12.0),
+        join([-1.0, 0.0, 0.0], 2.0, 40.0, 16.0),
+    ]);
+    for (what, s, want) in [("tray", &mut tray, 16_920.0), ("ribs", &mut ribs, 2_720.0)] {
+        let (area, warning) = midsurface_area(s, "Part", json!({}));
+        assert!((area - want).abs() < 1e-6, "{what}: {area}, {warning}");
+    }
+}
+
+/// `midsurface-ribs-out-of-line-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI from the
+/// script of #38571 (the ribs 12 high and 1 out of line): the wall's sheet has a slot 1 x 13, 9107
+/// mm² in all. The pending result version rebuilds it on open; the rebuild says the midsurface came
+/// out differently and keeps it, and Undo shows it rebuilt, 9120 mm².
+#[test]
+fn ribs_out_of_line_saved_by_0_70_0_say_their_midsurface_came_out_differently() {
+    let mut opened = open_saved("midsurface-ribs-out-of-line-0.70.0.sc");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 9107.0).abs() < 1e-6, "shown as 0.70.0 saved it at first: {area}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, _) = saved_mid(&opened);
+    assert!((area - 9120.0).abs() < 1e-6, "rebuilt: {area}");
+}
+
 /// `midsurface-stepped-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI from the
 /// script of #38552 (the wall above, flush at y = -1.5, with `include_review_pairs`): its two
 /// floor sheets lie over each other beside the thin ends, 13720 mm². The pending result version

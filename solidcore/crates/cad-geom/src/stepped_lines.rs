@@ -1,16 +1,23 @@
 //! Parallel lines that take over from one another along their length: where walls beside a flat
 //! mid-surface sheet meet its plane, a wall thicker over part of its length gives a line that
 //! steps aside there. The stretch each wall runs, how far its line stands from another, where one
-//! gives way to the next, and the strips that cut the sheet at those places.
+//! gives way to the next, and the strips that cut the sheet at those places. Also the feet of
+//! walls standing on the two sides of a sheet, slightly out of line with one another.
 
 use cad_values::{Loop2, Region2, Vec2};
 
-use crate::vector::{add, cross, distance_along, length_squared, scaled, sub};
+use crate::vector::{add, cross, distance_along, dot, length_squared, scaled, sub};
 
 /// Whether two unit directions lie along one line, either way round.
 #[must_use]
 pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
     length_squared(cross(a, b)) <= 1e-18
+}
+
+/// Whether two directions point to the same side of the plane square to either.
+#[must_use]
+pub fn same_side(a: [f64; 3], b: [f64; 3]) -> bool {
+    dot(a, b) > 0.0
 }
 
 /// The point one `direction` on from `point`.
@@ -30,6 +37,18 @@ pub fn span_on_line(points: &[[f64; 3]], origin: [f64; 3], along: [f64; 3]) -> O
             let [lo, hi] = span.unwrap_or([t, t]);
             Some([lo.min(t), hi.max(t)])
         })
+}
+
+/// The stretch `points` cover square to the line through `origin` in the unit direction `along`,
+/// in a plane that holds the line and has the unit normal `normal`; `None` for no points.
+#[must_use]
+pub fn span_across_line(
+    points: &[[f64; 3]],
+    origin: [f64; 3],
+    along: [f64; 3],
+    normal: [f64; 3],
+) -> Option<[f64; 2]> {
+    span_on_line(points, origin, cross(normal, along))
 }
 
 /// The part of `point - origin` square to the unit direction `along`: how far, and which way,
@@ -129,6 +148,67 @@ pub fn cut_strips(origin: Vec2, toward: Vec2, cuts: &[f64], far: f64) -> Vec<Reg
         .collect()
 }
 
+/// The foot of a wall standing on a plane: a strip along one of several parallel lines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Foot {
+    /// Which side of the plane the wall stands on.
+    pub front: bool,
+    /// Where the strip starts and ends square to the lines ([`span_across_line`]).
+    pub across: [f64; 2],
+    /// Where it starts and ends along them ([`span_on_line`]).
+    pub along: [f64; 2],
+}
+
+/// For each of `feet` (an index into them) the one that leads its group. Two feet on opposite
+/// sides of the plane are in one group when they lie over each other or touch, within
+/// `tolerance`: nothing between them is seen from both sides. So are feet joined through others.
+/// The longest leads; of those as long within `tolerance` the widest (a narrower one may lie wholly
+/// over it), then the first. A foot alone leads itself.
+#[must_use]
+pub fn leading_feet(feet: &[Foot], tolerance: f64) -> Vec<usize> {
+    let met = |a: &Foot, b: &Foot| {
+        a.front != b.front
+            && spans_overlap(a.along, b.along, tolerance)
+            && spans_overlap(a.across, b.across, -tolerance)
+    };
+    let length = |i: usize| feet.get(i).map_or(0.0, |f| f.along[1] - f.along[0]);
+    let width = |i: usize| feet.get(i).map_or(0.0, |f| f.across[1] - f.across[0]);
+    let mut leads: Vec<Option<usize>> = vec![None; feet.len()];
+    for first in 0..feet.len() {
+        if leads.get(first).is_some_and(Option::is_some) {
+            continue;
+        }
+        let mut group = vec![first];
+        let mut read = 0;
+        while let Some(foot) = group.get(read).and_then(|i| feet.get(*i)) {
+            for (i, other) in feet.iter().enumerate() {
+                if met(foot, other) && !group.contains(&i) {
+                    group.push(i);
+                }
+            }
+            read += 1;
+        }
+        group.sort_unstable();
+        let mut lead = first;
+        for i in &group {
+            let longer = length(*i) - length(lead);
+            if longer > tolerance || (longer >= -tolerance && width(*i) > width(lead) + tolerance) {
+                lead = *i;
+            }
+        }
+        for i in group {
+            if let Some(slot) = leads.get_mut(i) {
+                *slot = Some(lead);
+            }
+        }
+    }
+    leads
+        .into_iter()
+        .enumerate()
+        .map(|(i, lead)| lead.unwrap_or(i))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +255,48 @@ mod tests {
         assert_eq!(ahead([1.0, 2.0, 3.0], X), [2.0, 2.0, 3.0]);
         assert!(spans_overlap([0.0, 41.0], [40.0, 80.0], 1e-4));
         assert!(!spans_overlap([0.0, 40.0], [40.0, 80.0], 1e-4));
+    }
+
+    #[test]
+    fn feet_over_each_other_on_opposite_sides_follow_the_longest() {
+        let foot = |front, x: f64, width: f64, height: f64| Foot {
+            front,
+            across: [x, x + width],
+            along: [0.0, height],
+        };
+        // In front from -1 to 1, 12 high; behind from 0 to 2, 16 high: the higher one leads. As
+        // high as each other, the first does.
+        let pair = |h| [foot(true, -1.0, 2.0, 12.0), foot(false, 0.0, 2.0, h)];
+        assert_eq!(leading_feet(&pair(16.0), 1e-4), vec![1, 1]);
+        assert_eq!(leading_feet(&pair(12.0), 1e-4), vec![0, 0]);
+        // As high, a foot wholly over a wider one follows it, whichever comes first.
+        let within = [foot(true, 0.5, 1.0, 12.0), foot(false, 0.0, 3.0, 12.0)];
+        assert_eq!(leading_feet(&within, 1e-4), vec![1, 1]);
+        // Touching at x = 1 they follow one, a tenth apart each its own.
+        let beside = |x| [foot(true, -1.0, 2.0, 12.0), foot(false, x, 2.0, 16.0)];
+        assert_eq!(leading_feet(&beside(1.0), 1e-4), vec![1, 1]);
+        assert_eq!(leading_feet(&beside(1.1), 1e-4), vec![0, 1]);
+        // On one side of the plane, or one past the other's end along the lines: each its own.
+        let mut apart = pair(16.0);
+        apart[1].front = true;
+        assert_eq!(leading_feet(&apart, 1e-4), vec![0, 1]);
+        let mut above = pair(16.0);
+        above[1].along = [12.0, 16.0];
+        assert_eq!(leading_feet(&above, 1e-4), vec![0, 1]);
+        // Three in a row, the first and last joined only through the middle one behind them.
+        let row = [
+            foot(true, -1.0, 2.0, 12.0),
+            foot(true, 2.0, 2.0, 20.0),
+            foot(false, 0.5, 2.0, 16.0),
+        ];
+        assert_eq!(leading_feet(&row, 1e-4), vec![1, 1, 1]);
+        assert!(leading_feet(&[], 1e-4).is_empty());
+        // Square to a line up through (1, 0, 0) in the plane y = 0: x from there, either way.
+        let up = [0.0, 0.0, 1.0];
+        let points = [[4.0, 0.0, 9.0], [2.0, 0.0, 3.0]];
+        let across = span_across_line(&points, [1.0, 0.0, 0.0], up, [0.0, 1.0, 0.0]);
+        assert_eq!(across, Some([1.0, 3.0]));
+        assert!(same_side(up, [0.0, 0.6, 0.8]) && !same_side(up, [0.0, 0.0, -1.0]));
     }
 
     #[test]
