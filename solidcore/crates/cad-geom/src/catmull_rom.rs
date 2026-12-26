@@ -153,9 +153,11 @@ fn pieces(spans: Vec<Span>) -> Option<Vec<[Vec3; 4]>> {
 pub fn open_beziers(points: &[Vec2], arrives: Option<Vec2>) -> Option<Vec<[Vec2; 4]>> {
     let mut out: Vec<[Vec2; 4]> = match points {
         [] | [_] => return None,
-        [a, b] => vec![hermite_bezier(*a, *b, &[*b - *a], &[*b - *a])?
-            .try_into()
-            .ok()?],
+        [a, b] => vec![
+            hermite_bezier(*a, *b, &[*b - *a], &[*b - *a])?
+                .try_into()
+                .ok()?,
+        ],
         _ => {
             let fit: Vec<Vec3> = points.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
             let flat = |piece: [Vec3; 4]| piece.map(|q| Vec2::new(q.x, q.y));
