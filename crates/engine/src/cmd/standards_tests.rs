@@ -126,6 +126,85 @@ fn a_components_own_standard_is_listed_apart() {
     );
 }
 
+/// A component that the drawing's views leave out isn't compared with the drawing: hidden with its
+/// occurrence, body by body, in the browser for a view that follows it, or not the one a flat or a
+/// chosen source draws. Each view here draws the design's own box, which reads as the drawing does.
+#[test]
+fn a_component_the_views_leave_out_is_not_compared() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 5, "corner": [0, 0, 50], "body_name": "Sheet"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": plate, "on": {"view": "front"}}))["plane"].clone();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 50]}, "at": [0, -10]}));
+    run(&mut s, "annotation.standard", json!({"component": plate, "standard": "asme"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let occurrence = s.doc.occurrences.iter().find(|o| o.component == plate).unwrap().id;
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let mut differs = |set: Value| {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": set}));
+        let r = read_all(&mut s);
+        r.findings.iter().map(|f| f.components.clone()).collect::<Vec<_>>()
+    };
+    let compared = [vec![plate]];
+    let body = json!([{"path": [occurrence], "body": "Sheet"}]);
+    assert_eq!(differs(json!({"scale": "1:1"})), compared, "a view that leaves nothing out draws the plate");
+    assert!(differs(json!({"hide": [[occurrence]]})).is_empty(), "its occurrence is hidden");
+    assert!(differs(json!({"hide": null, "hide_bodies": body})).is_empty(), "its only body is hidden");
+    assert!(differs(json!({"source": {"occurrences": [[], [occurrence]]}})).is_empty(), "chosen and hidden is hidden");
+    assert_eq!(differs(json!({"hide_bodies": null})), compared, "chosen");
+    assert!(differs(json!({"source": {"occurrences": [[]]}})).is_empty(), "only the design's own bodies are chosen");
+    assert_eq!(differs(json!({"source": null, "shows": "design"})), compared, "the browser shows the plate");
+    run(&mut s, "browser.visibility", json!({"paths": [[occurrence]], "visible": false}));
+    assert_eq!(kinds(&read_all(&mut s)), [], "the browser hides the plate, and the view follows it");
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"shows": "all"}}));
+    assert_eq!(kinds(&read_all(&mut s)), [StandardFindingKind::DrawingDiffersFromModel], "this view draws what the browser hides");
+}
+
+/// A drawing whose weld symbols are drawn to another standard than the design's welds names each of
+/// them, and what the finding says to do makes them match: a system of ISO 2553 is each symbol's own
+/// choice, AWS or ISO the drawing's profile.
+#[test]
+fn a_drawings_weld_symbols_are_compared_with_the_welds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "weld.standard", json!({"standard": "iso2553_2019_b"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+    let fillet = json!({"arrow_side": {"kind": "fillet", "size": {"kind": "leg", "mm": 5}, "length_mm": null, "intermittent": null, "contour": null},
+        "other_side": null, "all_round": false, "field": false, "tail": null});
+    let mut add = |system_b: bool, at: [f64; 2]| {
+        let weld = json!({"view": view, "controls": {"edge": {"body": "Box", "index": 0}}, "at": at, "weld": fillet, "system_b": system_b});
+        run(&mut s, "drawing.manual_weld.add", weld)["weld"].as_str().unwrap().to_owned()
+    };
+    let (first, right, second) = (add(false, [10.0, 25.0]), add(true, [20.0, 25.0]), add(false, [30.0, 25.0]));
+    let sorted = |ids: &[&String]| ids.iter().map(|id| (*id).clone()).collect::<BTreeSet<_>>();
+    let differs = |s: &mut Session| {
+        let r = read_all(s);
+        let found = r.findings.iter().filter(|f| f.kind == StandardFindingKind::WeldSymbolsDifferFromModel);
+        found.map(|f| (f.value.clone(), f.weld_symbols.iter().cloned().collect::<BTreeSet<_>>(), f.fix.clone())).collect::<Vec<_>>()
+    };
+    let found = differs(&mut s);
+    let [(value, symbols, fix)] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!((value.as_str(), symbols), ("iso2553_2019_a", &sorted(&[&first, &second])), "the one drawn by system B matches");
+    assert!(fix.contains("drawing.manual_weld.edit {weld, set: {system_b: true}} for each of weld_symbols"), "{fix}");
+    for weld in symbols {
+        run(&mut s, "drawing.manual_weld.edit", json!({"weld": weld, "set": {"system_b": true}}));
+    }
+    assert_eq!(differs(&mut s), []);
+
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    let found = differs(&mut s);
+    let [(value, symbols, fix)] = found.as_slice() else { panic!("{found:?}") };
+    assert_eq!((value.as_str(), symbols), ("aws_a2_4_2020", &sorted(&[&first, &right, &second])));
+    assert!(fix.contains("drawing.set {profile} with an ISO profile, such as iso_decimal_point, then run"), "{fix}");
+    run(&mut s, "drawing.set", json!({"profile": "iso_decimal_point"}));
+    assert_eq!(differs(&mut s), []);
+}
+
 /// The design's weld standard is chosen and its limits follow it; a weld whose quality names the
 /// aluminium standard has limits of its own, and welds of two standards list each with its welds.
 #[test]

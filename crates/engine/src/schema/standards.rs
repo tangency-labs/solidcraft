@@ -95,10 +95,14 @@ pub struct StandardFinding {
     pub value: String,
     /// What it is compared with, in the words of that row's `value`.
     pub against: String,
-    /// The components whose annotations read by `against` (0 is the design itself), for
-    /// `drawing_differs_from_model`.
+    /// The components whose annotations read by `against` (0 is the design itself) and that the
+    /// drawing draws, for `drawing_differs_from_model`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<u64>,
+    /// The ids of the drawing's weld symbols that are drawn as `value`, for
+    /// `weld_symbols_differ_from_model`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_symbols: Vec<String>,
     pub why: String,
     /// What makes the two match, with the commands that do it.
     pub fix: String,

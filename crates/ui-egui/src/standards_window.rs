@@ -5,8 +5,11 @@
 //! `engine.execute` still only returns the JSON. The window follows edits, undo and a switch to
 //! another design.
 
+use std::sync::Arc;
+
 use serde_json::json;
 use solidcraft_engine::doc::ids;
+use solidcraft_engine::occurrences::DesignHidden;
 use solidcraft_engine::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsResult};
 
 use crate::ui_kit;
@@ -17,13 +20,16 @@ const OPEN_DRAWINGS: usize = 3;
 
 /// The open window: the last `document.standards` result, or why there is none.
 pub struct StandardsWindow {
-    /// The design and its revision the result was read at.
-    read: (u64, u64),
+    /// What the result was read from.
+    read: State,
     pub result: Result<StandardsResult, String>,
 }
 
-fn state(app: &SolveApp) -> (u64, u64) {
-    (app.session.uid, app.session.revision)
+/// The design, its revision and what the browser hides, which a drawing's view may leave out too.
+type State = (u64, u64, Arc<DesignHidden>);
+
+fn state(app: &SolveApp) -> State {
+    (app.session.uid, app.session.revision, app.session.design_hidden())
 }
 
 fn read(app: &mut SolveApp) -> StandardsWindow {
@@ -50,10 +56,12 @@ fn name(value: &str, edition: Option<&str>) -> String {
     }
 }
 
-/// The name of the standard `value` in the list, which a finding gives by its word only.
-fn listed(all: &[StandardInUse], value: &str) -> String {
-    let edition = all.iter().find(|s| s.value.as_deref() == Some(value)).and_then(|s| s.edition.as_deref());
-    name(value, edition)
+/// The name of the standard `value`, which a finding gives by its word only: as its row of `area`
+/// has it, on `drawing` for a drawing's. Two drawings can save number styles of one name that follow
+/// different editions, so the word alone doesn't say which.
+fn listed(all: &[StandardInUse], area: StandardArea, drawing: Option<&str>, value: &str) -> String {
+    let row = all.iter().find(|s| s.area == area && s.drawing.as_deref() == drawing && s.value.as_deref() == Some(value));
+    name(value, row.and_then(|s| s.edition.as_deref()))
 }
 
 fn area(area: StandardArea) -> &'static str {
@@ -91,7 +99,13 @@ fn drawing_name(app: &SolveApp, id: &str) -> String {
 }
 
 fn finding(app: &SolveApp, all: &[StandardInUse], f: &StandardFinding) -> String {
-    let (drawing, value, against) = (&drawing_name(app, &f.drawing), &listed(all, &f.value), &listed(all, &f.against));
+    let on = Some(f.drawing.as_str());
+    let (uses, (area, of)) = match f.kind {
+        StandardFindingKind::DrawingDiffersFromModel => (StandardArea::DrawingTolerances, (StandardArea::ModelTolerances, None)),
+        StandardFindingKind::NumbersDifferFromTolerances => (StandardArea::DrawingNumbers, (StandardArea::DrawingTolerances, on)),
+        StandardFindingKind::WeldSymbolsDifferFromModel => (StandardArea::DrawingWeldSymbols, (StandardArea::WeldSymbols, None)),
+    };
+    let (drawing, value, against) = (&drawing_name(app, &f.drawing), &listed(all, uses, on, &f.value), &listed(all, area, of, &f.against));
     match f.kind {
         StandardFindingKind::DrawingDiffersFromModel => {
             tr!("ui.standards.drawing_differs", drawing = drawing, value = value, against = against)
@@ -185,7 +199,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use solidcraft_engine::schema::standards::StandardsResult;
+    use solidcraft_engine::schema::standards::{StandardFindingKind, StandardsResult};
 
     use crate::scenario::{Harness, handle_at, rect_of};
 
@@ -240,6 +254,46 @@ mod tests {
         h.step(&json!({"key": "Escape"})).unwrap();
         h.frames(2);
         assert!(h.app.standards_window.is_none(), "Esc closes it");
+    }
+
+    /// Two drawings can save number styles of one name that follow different editions: what the
+    /// window says about each names its own.
+    #[test]
+    fn a_finding_names_the_edition_of_its_own_drawing() {
+        let mut h = design();
+        let editions = ["ASME Y14.5-2009", "ASME Y14.5-2018"];
+        for edition in editions {
+            h.app.run("drawing.create", json!({"name": edition})).unwrap();
+            let profile = h.app.run("drawing.inspect", json!({})).unwrap()["profile"].clone();
+            let mut profile = profile.as_object().unwrap().clone();
+            profile.insert("id".into(), json!("shop"));
+            profile.insert("edition".into(), json!(edition));
+            h.app.run("drawing.set", json!({"profile": profile})).unwrap();
+            h.app.run("drawing.close", json!({})).unwrap();
+        }
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        h.frames(2);
+        let r = listed(&h);
+        let numbers = r.findings.iter().filter(|f| f.kind == StandardFindingKind::NumbersDifferFromTolerances);
+        let said: Vec<String> = numbers.map(|f| super::finding(&h.app, &r.standards, f)).collect();
+        let want = editions.map(|e| format!("{e}: its number style follows {e}, its tolerances read by ISO 1101:2017, ISO 5459:2024."));
+        assert_eq!(said, want);
+    }
+
+    /// A view that shows only what the browser shows leaves out what it hides, and the open window
+    /// follows the browser's eyes.
+    #[test]
+    fn the_window_follows_what_the_browser_hides() {
+        let mut h = design();
+        h.app.run("drawing.create", json!({"name": "Seen"})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [150, 150], "shows": "design"})).unwrap();
+        h.app.run("drawing.close", json!({})).unwrap();
+        h.step(&json!({"start": "document.standards"})).unwrap();
+        for (visible, found) in [(true, 2), (false, 1), (true, 2)] {
+            h.app.run("browser.visibility", json!({"items": ["Box"], "visible": visible})).unwrap();
+            h.frames(2);
+            assert_eq!(listed(&h).findings.len(), found, "the box is shown: {visible}");
+        }
     }
 
     /// In a small window its card stays inside the screen, its list scrolls and Close is in reach.
