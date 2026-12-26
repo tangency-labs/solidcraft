@@ -560,7 +560,8 @@ pub struct IntersectionCurveParams {
     /// the curve is the one without the option, run on where an edge facing the other cut it short; an edge
     /// elsewhere that stops short is continued no farther than the smaller of the two is large.
     /// An edge faces the other when it heads toward it, within half a right angle of the line (or leans
-    /// least, where all lean more). The curve still ends at the sides of the narrower one, and at holes.
+    /// least, where all lean more and the two don't meet at all). The curve still ends at the sides of the
+    /// narrower one, and at holes.
     /// Bodies and faces only, not sketch curves.
     /// Default `false`: as they are, and refused where they don't meet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
