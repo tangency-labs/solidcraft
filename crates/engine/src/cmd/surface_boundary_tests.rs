@@ -739,7 +739,7 @@ fn g1_between_cut_edges_is_measurable_or_refused() {
         }
         Err(e) => {
             let e = e.to_string();
-            assert!(e.contains("past the kernel's limit of 1 mm"), "{e}");
+            assert!(e.contains("past the kernel's limit of 0.5 mm") && e.contains("Try another continuity"), "{e}");
         }
     }
 }
@@ -813,11 +813,12 @@ fn splines_that_run_past_the_crossings_bound_the_surface_between_them() {
 /// along an arc of radius 60; a drawn path is read as the smooth curve through its points, and
 /// the line has only its two ends, so the surface bows millimetres off it (0.71.0 made that
 /// surface, reaching y = −13.7 where the curves have y ≥ 0). The curves run about 9 mm past V2 in
-/// the second case, or end on it. Both are
-/// refused, naming U1.
+/// the second case, or end on it. Both are refused, naming U1 and what helps, and it does help: with
+/// the line drawn as a spline with a point in the middle, the surface is the strip along the curves,
+/// 30 mm wide and 100 + 60 · 0.9 mm long.
 #[test]
 fn a_side_too_far_from_the_surface_is_refused_past_a_crossing_too() {
-    for spans in [6, 7] {
+    for (spans, redrawn) in [(6, false), (7, false), (6, true), (7, true)] {
         let mut s = Session::default();
         let arc = |k: i32, z: f64| {
             let turn = 0.15 * f64::from(k);
@@ -825,15 +826,27 @@ fn a_side_too_far_from_the_surface_is_refused_past_a_crossing_too() {
         };
         for (name, z) in [("U1", 0.0), ("U2", 30.0)] {
             run(&mut s, "sketch.create3d", json!({"name": name}));
-            run(&mut s, "sketch.line3d", json!({"points": [[0.0, 0.0, z], [100.0, 0.0, z]]}));
+            if redrawn {
+                run(&mut s, "sketch.spline3d", json!({"points": [[0.0, 0.0, z], [50.0, 0.0, z], [100.0, 0.0, z]]}));
+            } else {
+                run(&mut s, "sketch.line3d", json!({"points": [[0.0, 0.0, z], [100.0, 0.0, z]]}));
+            }
             run(&mut s, "sketch.spline3d", json!({"points": (0..=spans).map(|k| arc(k, z)).collect::<Vec<_>>()}));
             run(&mut s, "sketch.finish", json!({}));
         }
         drawn3d(&mut s, "V1", "sketch.line3d", &[[0.0, 0.0, 0.0], [0.0, 0.0, 30.0]]);
         drawn3d(&mut s, "V2", "sketch.line3d", &[arc(6, 0.0), arc(6, 30.0)]);
         let refused = s.execute("surface.boundary", &network([&["w1", "w2"], &["w1", "w2"], &["w1"], &["w1"]]));
+        if redrawn {
+            let made = refused.unwrap_or_else(|e| panic!("{spans} spans, redrawn: {e}"));
+            let (face, total) = areas(&mut s, &first(&made["created_bodies"]));
+            let want = 30.0 * (100.0 + 60.0 * 0.9);
+            assert!((face - want).abs() < 1e-2 * want && (total - want).abs() < 1e-3 * want, "{face} / {total} vs {want}");
+            continue;
+        }
         let e = refused.map_or_else(|e| e.to_string(), |made| panic!("{spans} spans: made {made}"));
-        assert!(e.contains("U1: the surface can't be built closely enough along it") && e.contains("past the kernel's limit of 1 mm"), "{e}");
+        assert!(e.contains("U1: the surface can't be built closely enough along it") && e.contains("past the kernel's limit of 0.5 mm"), "{e}");
+        assert!(e.contains("draw the line as a spline with a point between its ends") && !e.contains("continuity"), "{e}");
     }
 }
 
@@ -842,13 +855,12 @@ fn a_side_too_far_from_the_surface_is_refused_past_a_crossing_too() {
 /// 6 mm past the crossings and the height z = x·y/100 · `rise`, `rise` = 10 mm. 0.72.0 could not
 /// make the surface, so it kept the saved one, which followed no edit. It opens as that design
 /// again: the same features, none failed, Net there once with the paraboloid's area, and Net
-/// follows `rise`.
+/// follows `rise`. So does `boundary-curves-run-past-saved-by-0.72.0.sc`, the same design opened
+/// and saved in 0.72.0, which holds that kept copy: it is left out as part of the open, so Undo
+/// takes the change of `rise` back and then has nothing left to take back (#40040).
 #[test]
 fn a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live() {
     let area = |rise: f64| simpson2(|x, y| (1.0 + (rise / 100.0).det_powi(2) * (x * x + y * y)).sqrt(), 10.0, 200);
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-curves-run-past-0.71.0.sc");
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path}));
     let holds = |s: &mut Session, rise: f64| {
         let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["U1", "U2", "V1", "V2", "Boundary1"], "no saved model is kept beside the features");
@@ -858,9 +870,17 @@ fn a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live() {
         let (got, want) = (m["total"]["area_mm2"].as_f64().unwrap_or(f64::NAN), area(rise));
         assert!((got - want).abs() < 1e-3 * want, "rise {rise}: {got} vs {want}");
     };
-    holds(&mut s, 10.0);
-    run(&mut s, "parameters.change", json!({"name": "rise", "expression": "20 mm"}));
-    holds(&mut s, 20.0);
+    for file in ["boundary-curves-run-past-0.71.0.sc", "boundary-curves-run-past-saved-by-0.72.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        holds(&mut s, 10.0);
+        run(&mut s, "parameters.change", json!({"name": "rise", "expression": "20 mm"}));
+        holds(&mut s, 20.0);
+        run(&mut s, "edit.undo", json!({}));
+        holds(&mut s, 10.0);
+        assert!(s.undo.is_empty(), "{file}: opening it leaves nothing to undo");
+    }
 }
 
 #[cfg(feature = "solidcore")]

@@ -1,0 +1,1 @@
+boolean: a slanted cut from the corner of a bend relief keeps the wedge beside it, and an intersect there that the sheet read wrong is refused (#36777)
