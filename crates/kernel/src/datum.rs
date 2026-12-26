@@ -150,8 +150,9 @@ pub fn plane_through_points(a: Vec3, b: Vec3, c: Vec3) -> Result<Plane> {
     }
 }
 
-/// The plane nearest three or more points (least squares), and the root mean square and the
-/// largest of their distances from it.
+/// The plane nearest three or more points, and the root mean square and the largest of their
+/// distances from it: for three points [`plane_through_points`] and 0, for more the least-squares
+/// plane.
 ///
 /// # Errors
 /// The construction's refusal ([`KernelError::Datum`]), or a number not finite.

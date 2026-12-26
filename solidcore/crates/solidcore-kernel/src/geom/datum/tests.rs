@@ -241,7 +241,27 @@ fn points_off_a_square_by_turns_give_the_squares_plane() {
     assert!((fit.largest - 0.1).abs() < 1e-12, "largest {}", fit.largest);
 }
 
-/// The frame does not depend on the order of the points, and a plane square to x has its x along
+/// Three points: the plane through them as it always was, at the first, x towards the second,
+/// facing by their order, with nothing off it.
+#[test]
+fn three_points_are_fitted_by_the_plane_through_them() {
+    let tol = tol();
+    let [a, b, c] = [v(1.0, 2.0, 3.0), v(1.0, 9.0, 3.0), v(8.0, 2.0, 3.0)];
+    let fit = plane_nearest_points(&[a, b, c], &tol).expect("three points");
+    assert_eq!(
+        fit,
+        FittedPlane {
+            plane: plane_through_points(a, b, c, &tol).expect("three points"),
+            rms: 0.0,
+            largest: 0.0
+        }
+    );
+    assert_close(fit.plane.origin, a, 0.0);
+    assert_close(fit.plane.x, Y, 1e-15);
+    assert_close(fit.plane.normal, v(0.0, 0.0, -1.0), 1e-15);
+}
+
+/// The frame does not depend on the order of four or more points, and a plane square to x has its x along
 /// the world y.
 #[test]
 fn a_fitted_planes_frame_is_the_same_for_any_order_of_the_points() {
@@ -265,14 +285,16 @@ fn a_fitted_planes_frame_is_the_same_for_any_order_of_the_points() {
 #[test]
 fn a_fitted_plane_refuses_a_line_a_spot_and_two_points() {
     let tol = tol();
-    let line = [v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0), v(5.0, 5.0, 5.0)];
-    assert_refuses(
-        plane_nearest_points(&line, &tol),
-        DatumFailure::CollinearPoints,
-    );
+    let line = [1.0, 2.0, 5.0, 9.0].map(|t| v(t, t, t));
+    for points in [&line[..], &line[..3], &[X, X, X, X]] {
+        assert_refuses(
+            plane_nearest_points(points, &tol),
+            DatumFailure::CollinearPoints,
+        );
+    }
     assert_refuses(
         plane_nearest_points(&[X, X, X], &tol),
-        DatumFailure::CollinearPoints,
+        DatumFailure::CoincidentPoints,
     );
     assert!(plane_nearest_points(&[X, Y], &tol).is_err());
 }

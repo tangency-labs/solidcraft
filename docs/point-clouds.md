@@ -236,8 +236,10 @@ squares), to sketch on a scanned face. It is a command only for now, without a b
   points, sketch points and fixed points do as well. Up to 1000 points.
 - The reply says how well the plane fits: `points`, how many; `rms`, the root mean square of their
   distances from it; and `largest`, the largest of them (mm).
-- The plane's origin is the middle of the points. Its normal points up, or along Y or X for an
-  upright plane, unless `reverse` turns it round.
+- Three points give the plane `construct.plane.three_points` makes: it starts at the first, its X
+  runs towards the second, it faces by the order of the picks, and nothing is off it. From four
+  points on, its origin is the middle of the points and its normal points up, or along Y or X for
+  an upright plane, whatever their order. `reverse` turns either round.
 - A scan point is known by its place in the cloud's file. The plane follows the cloud when it is
   moved, aligned or given another unit or up axis, and a reload finds the points again whatever
   their order and whichever others came or went.

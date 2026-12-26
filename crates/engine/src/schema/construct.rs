@@ -233,8 +233,8 @@ pub struct PlaneThreePointsParams {
     pub common: PlaneCommon,
 }
 
-/// Add a construction plane nearest three or more points (least squares), as those picked on a
-/// scanned face.
+/// Add a construction plane nearest three or more points, as those picked on a scanned face:
+/// through three, as `construct.plane.three_points` makes it, and the least-squares plane of more.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneBestFitParams {

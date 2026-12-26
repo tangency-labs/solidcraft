@@ -506,20 +506,31 @@ pub struct FittedPlane {
     pub largest: f64,
 }
 
-/// The plane nearest three or more points (least squares), in the world frame: origin the
-/// points' centroid. A fit has no side or direction of its own, so they are given: the normal's
-/// largest component is positive (z before y before x where they are equal), and x is the world x
-/// axis laid into the plane, or the world y axis for a plane nearly square to x.
+/// The plane nearest three or more points, in the world frame, and how far they are from it.
+///
+/// Three points have one plane, which holds them: [`plane_through_points`] with its frame, and
+/// distances of 0. More have a least-squares one, its origin the points' centroid. It has no side
+/// or direction of its own, so they are given: the normal's largest component is positive (z
+/// before y before x where they are equal), and x is the world x axis laid into the plane, or the
+/// world y axis for a plane nearly square to x.
 ///
 /// # Errors
 /// `invalid_input` for fewer than three points or a coordinate not finite;
-/// [`DatumFailure::CollinearPoints`] for points within `tol.linear` of a point or a line.
+/// [`DatumFailure::CollinearPoints`] for points within `tol.linear` of a point or a line, or
+/// [`DatumFailure::CoincidentPoints`] for two of three.
 pub fn plane_nearest_points(points: &[Point3], tol: &Tolerances) -> Result<FittedPlane> {
     const OP: &str = "geom::datum::plane_nearest_points";
     // The cosine past which a normal counts as along x: any bound well off 1 keeps x defined.
     const ALONG_X: f64 = 0.9;
     if points.len() < 3 {
         return Err(SolidError::invalid_input(OP, "fewer than three points"));
+    }
+    if let [a, b, c] = points {
+        return Ok(FittedPlane {
+            plane: plane_through_points(*a, *b, *c, tol)?,
+            rms: 0.0,
+            largest: 0.0,
+        });
     }
     check_finite(points, OP)?;
     let fit = p2::best_fit_plane_to_points(points, tol.linear)?;
