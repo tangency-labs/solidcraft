@@ -783,12 +783,12 @@ pub(crate) fn read_offset(v: Option<&Value>) -> std::result::Result<Option<usize
     }
 }
 
-fn page_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+pub(super) fn page_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
     let v = Value::deserialize(d)?;
     read_limit(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
 }
 
-fn page_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+pub(super) fn page_offset<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
     let v = Value::deserialize(d)?;
     read_offset(Some(&v)).map_err(|e| D::Error::custom(whole(e)))
 }

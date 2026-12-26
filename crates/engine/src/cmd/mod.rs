@@ -351,6 +351,7 @@ mod gear_profile;
 mod gears;
 mod generator;
 mod hole_callout;
+mod identities;
 pub(crate) mod inspect;
 mod intended_contacts;
 pub(crate) mod interference;
@@ -1105,6 +1106,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(print_face::COMMANDS.iter());
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
+    v.extend(identities::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
