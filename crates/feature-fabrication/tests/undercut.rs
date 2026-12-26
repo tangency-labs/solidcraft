@@ -329,6 +329,18 @@ fn drafted_walls_come_free() {
     }
 }
 
+/// The coarser pass has coarser outlines, so it must not count what is as narrow as their error:
+/// it would find the same slivers beside a hole that leans, and make them sure.
+#[test]
+fn the_coarser_pass_does_not_confirm_a_sliver() {
+    let tube = cut(&rod(0.0, 0.0, [0.0, 30.0], 20.0), &rod(0.0, 0.0, [-1.0, 39.0], 3.0));
+    let report = check(&tube, [0.05, 0.02, 1.0]);
+    // The hole is stuck in part. Nothing lies over the two flat ends.
+    let stuck = faces(&report, |f| f.undercut > 0.0);
+    let [hole] = stuck[..] else { panic!("{stuck:?}: {report:#?}") };
+    near(report.faces[hole].area.unwrap(), 180.0 * PI, 1e-6);
+}
+
 /// A wall that is not quite upright is looked up from its outermost corner, so at its other end
 /// "free" is as much coarser as it leans.
 #[test]
@@ -413,7 +425,8 @@ fn bad_input_is_refused() {
 /// Two damaged files. One has lost two of its box's faces, so it is open. The other is closed: a
 /// block 40 × 30 × 10 with a pocket 20 × 10 and 0.3 deep, whose floor has the pocket's rim for its
 /// outline and no walls round it. Across the pull the floor is a flat face; along it, a wall that
-/// is stuck but, looked up from its outline, has nothing in its way.
+/// is stuck but, looked up from its outline, has nothing in its way. That the outline lies beside
+/// the plane shows only against the kernel's own point of the plane, not against a corner.
 #[test]
 fn a_damaged_import_is_never_clear() {
     let open = import(&fixture("crates/kernel-solidcore/tests/fixtures/loose_step_part.step"));
