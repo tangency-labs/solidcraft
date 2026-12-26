@@ -178,8 +178,10 @@ impl Band {
             return Ok(None);
         };
         let ring = old_minor > 0.0 && old_major > old_minor && minor > 0.0 && major > minor;
-        if !(ring && old_axis == axis && found.apart.is_empty())
-            || !torus.base().have_polar_conversion()
+        if !(ring
+            && old_axis == axis
+            && found.apart.is_empty()
+            && torus.base().have_polar_conversion())
         {
             return Ok(None);
         }
