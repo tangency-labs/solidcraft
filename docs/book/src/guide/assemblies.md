@@ -732,7 +732,12 @@ the assembly; links inside the linked design are broken the same way, so nothing
 When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
-is not brought in (it would add its components a second time; the reply's notices say so). One
+is not brought in (it would add its components a second time; the reply's notices say so, and that
+any configuration table stays in the linked file). A
+[configuration table](../../../configurations.md) of the linked design comes in too when the
+assembly has none, with the link's row active. The reply's notices name anything that could not
+be carried over (folder, placement and weld suppression columns, for one), or, when the assembly has a
+table already, the rows that stay behind in the linked file. One
 undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
 `state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
@@ -750,7 +755,9 @@ To send a design with everything it links, use **File → Package…** (`file.pa
 saves a copy as one plain `.sc`: every linked design, and every design those link, comes in as a
 component with its own history, as **Break Link** brings it, the links are cut and the rebuild
 cache is left out (the file rebuilds when it opens), so the file is small. Imported bodies stay,
-since they are the source. The open design, its file and its linked files are not changed, and
+since they are the source. A design has one configuration table: the package keeps its own, or
+takes that of the first linked design that has one, and the reply's notices name the rows of the
+others. The open design, its file and its linked files are not changed, and
 Package refuses to write over the design's own file or a file it links. A linked design that
 can't be read keeps the bodies it last read, without history, and the reply's `not_included`
 (the status line in the app) names it. With **Keep history** off (`keep_history: false`) the
