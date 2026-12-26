@@ -21998,12 +21998,22 @@ fn drilled_block(z: f64, h: f64, r: f64, [x, y]: [f64; 2]) -> Body {
 /// direction and both orders. Past 1e-6 the bores stay two faces.
 #[test]
 fn stacked_bores_a_hair_apart_join_into_one() {
+    const D: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    const EIGHTHS: [[f64; 2]; 8] = [
+        [1.0, 0.0],
+        [D, D],
+        [0.0, 1.0],
+        [-D, D],
+        [-1.0, 0.0],
+        [-D, -D],
+        [0.0, -1.0],
+        [D, -D],
+    ];
     all_fixes();
     let (r, low, high) = (1.25, 3.0, 1.5);
     let want = (400.0 - PI * r * r) * (low + high);
     for apart in [0.0, 1e-9, 1e-8, 1e-7, 1e-6] {
-        for eighth in 0..8 {
-            let (s, c) = det::sin_cos(f64::from(eighth) * PI / 4.0);
+        for (eighth, [c, s]) in EIGHTHS.into_iter().enumerate() {
             let lower = || drilled_block(-low, low, r, [apart * c, apart * s]);
             let upper = || drilled_block(0.0, high, r, [0.0, 0.0]);
             for (a, b) in [(lower(), upper()), (upper(), lower())] {
