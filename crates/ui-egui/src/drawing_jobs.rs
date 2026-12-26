@@ -86,6 +86,44 @@ mod tests {
     use solidcraft_engine::drawing_scene;
     use solidcraft_engine::geom::drawing_view::NamedView;
 
+    #[test]
+    fn startup_recovery_wakes_after_the_last_drawing_job_finishes() {
+        use crate::recovery_ui::{Startup, app_up};
+        use std::time::Duration;
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20})).unwrap();
+        let dir = h.dir.join("recovery");
+        let mut saver = solidcraft_engine::recovery::Autosaver::new(&dir, Duration::ZERO).unwrap();
+        assert!(saver.save(&h.app.session).unwrap());
+        drop(saver);
+        Startup::scan(&dir).install(&mut h.app, Duration::MAX);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "position_mm": [140, 180]})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+
+        // Hold a real result until all startup repaints have expired. The sheet
+        // consumes it after recovery has already checked for work in that frame.
+        let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+        drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        let job = drawing_scene::begin(&mut h.app.session).unwrap();
+        let (tx, done) = std::sync::mpsc::channel();
+        h.app.drawing_job = Some(super::Drawing { done, view: job.view(), asked: web_time::Instant::now() });
+        app_up(&mut h.app);
+        h.frames_at_rest(2.0, 0.05);
+        assert!(!super::idle(&h.app) && h.widget("Later").is_none());
+        tx.send((job.run(), Duration::from_secs(2))).unwrap();
+        h.frames_at_rest(0.99, 0.01);
+        assert!(super::idle(&h.app));
+        h.frame();
+        assert!(!crate::recovery_ui::offer_ready(&h.app), "still within the quiet second after the sheet finished");
+        h.frame();
+        assert!(!crate::recovery_ui::offer_ready(&h.app), "the first frame past the deadline lets the sheet settle");
+        h.frames_at_rest(0.2, 0.01);
+        assert!(h.widget("Later").is_some(), "no input needed after the sheet finished");
+    }
+
     /// Ticked until nothing is being drawn, the window ends at the sheet built at once, byte for
     /// byte, its dimension read too, with the design and its undo steps as they were.
     #[test]
