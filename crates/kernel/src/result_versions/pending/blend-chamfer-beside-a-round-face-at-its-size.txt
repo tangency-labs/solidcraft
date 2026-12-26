@@ -1,0 +1,1 @@
+blend: a chamfer by two distances, or by a distance and an angle, on one straight outside edge at a time, beside a round face, has the size asked wherever that fits (#40686)
