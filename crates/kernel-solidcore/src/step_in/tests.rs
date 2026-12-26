@@ -14771,7 +14771,7 @@ fn a_security_class_names_its_part_once_with_every_placement() {
             name: String::new(),
             purpose: "export controlled".into(),
             items: vec![marked(MarkedKind::Part, "Block", "C", 10)],
-            more_items: 0,
+            ..SecurityClass::default()
         }],
         ..Handling::default()
     };
@@ -14853,9 +14853,83 @@ fn hostile_marks_are_bounded() {
     many += &contracts.iter().map(|id| format!("{id}=CONTRACT('','',$);\n")).collect::<String>();
     many += &security_class(19_000, "secret", &"x".repeat(70_000), "", &contracts.join(","));
     let imp = unreached_file(&many);
-    assert_eq!(imp.handling.security.len(), 100);
-    assert!(imp.warnings.iter().any(|w| w == "the file states 31 more security classes than the 100 listed"), "{:?}", imp.warnings);
+    assert_eq!((imp.handling.security.len(), imp.handling.more_security), (100, 31));
+    assert_eq!(imp.warnings, unreached_file("").warnings, "what a file states about its handling is no import warning");
     let first = &imp.handling.security[0];
     assert_eq!((first.items.len(), first.more_items), (100, 30));
-    assert_eq!((first.name.chars().count(), first.name.ends_with("x…")), ((1 << 16) + 1, true));
+    assert_eq!((first.name.len(), first.shortened), (70_000, false));
+}
+
+/// A file of 200 kB whose level is on 130 classes and whose product's name is on the 120 versions
+/// each of them is given to: what is kept holds each text once for every place it is in, so it
+/// stops at a limit for all of them, 300 MB before the end. A text past it is cut and says so.
+#[test]
+fn texts_on_many_classes_and_items_are_kept_up_to_one_limit() {
+    let long = "x".repeat(30_000);
+    let mut entities = format!("#900=PRODUCT('P','{long}','',());\n#901=SECURITY_CLASSIFICATION_LEVEL('{long}');\n");
+    let versions: Vec<String> = (0..120).map(|k| format!("#{}", 1_000 + k)).collect();
+    entities += &versions.iter().map(|id| format!("{id}=PRODUCT_DEFINITION_FORMATION('C','',#900);\n")).collect::<String>();
+    for k in 0..130 {
+        entities += &format!("#{}=SECURITY_CLASSIFICATION('Rule {k}','',#901);\n", 2_000 + k);
+        entities += &format!("#{}=APPLIED_SECURITY_CLASSIFICATION_ASSIGNMENT(#{},({}));\n", 3_000 + k, 2_000 + k, versions.join(","));
+    }
+    assert!(entities.len() < 200_000);
+    let handling = unreached_file(&entities).handling;
+    assert_eq!((handling.security.len(), handling.more_security), (100, 30));
+    let mut kept = Vec::new();
+    for class in &handling.security {
+        assert_eq!((class.items.len(), class.more_items), (100, 20));
+        kept.extend([&class.level, &class.name, &class.purpose]);
+        kept.extend(class.items.iter().flat_map(|item| [&item.name, &item.revision]));
+    }
+    let bytes: usize = kept.iter().map(|text| text.len()).sum();
+    assert_eq!(kept.len(), 100 * (3 + 2 * 100));
+    assert!(bytes < (1 << 20) + kept.len() * 103, "{bytes} bytes");
+    let (first, last) = (&handling.security[0], &handling.security[99]);
+    assert_eq!((first.level.len(), last.level.as_str(), last.shortened), (30_000, format!("{}…", "x".repeat(100)).as_str(), true));
+    assert_eq!(last.name, "Rule 99", "a short text is always whole");
+}
+
+/// Assemblies that contain one another: the import leaves an assembly out inside itself and places
+/// the rest, and the counts are of what it places. Here Top has A and B, A has B, and B has A and
+/// C: Top/A/B/C and Top/B/A and Top/B/C.
+#[test]
+fn placements_in_a_loop_are_those_the_import_makes() {
+    let usage = |id: u64, parent: u64, component: u64| format!("#{id}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{id}','','',#{parent},#{component},$);\n");
+    let loops = usage(190, 90, 50) + &usage(191, 90, 70) + &usage(192, 50, 70) + &usage(193, 70, 50) + &usage(194, 70, 110) + &product(110, "C");
+    let imp = unreached_file(&format!("{loops}{}", security_class(910, "secret", "x", "", "#90,#50,#70,#110,#193")));
+    assert_eq!(imp.bodies.len(), 2, "A is the only part with a body");
+    assert_eq!(
+        imp.handling.security[0].items,
+        [
+            marked(MarkedKind::Part, "Top", "", 1),
+            marked(MarkedKind::Part, "A", "", 2),
+            marked(MarkedKind::Part, "B", "", 2),
+            marked(MarkedKind::Part, "C", "", 2),
+            marked(MarkedKind::Placement, "A", "", 1),
+        ]
+    );
+
+    // C has A, and C and D contain one another where nothing leads to them: Top/A/B is placed once
+    // all the same.
+    let beside = usage(190, 90, 50) + &usage(191, 50, 70) + &usage(192, 110, 50) + &usage(193, 110, 130) + &usage(194, 130, 110);
+    let beside = beside + &product(110, "C") + &product(130, "D");
+    let imp = unreached_file(&format!("{beside}{}", security_class(910, "secret", "x", "", "#50,#70,#110")));
+    assert_eq!(imp.bodies.len(), 1);
+    assert_eq!(
+        imp.handling.security[0].items,
+        [marked(MarkedKind::Part, "A", "", 1), marked(MarkedKind::Part, "B", "", 1), marked(MarkedKind::Part, "C", "", 0)]
+    );
+
+    // Twenty levels of two each, the last with the first in it: a million placements aren't walked.
+    let mut deep = usage(190, 90, 1_000) + &usage(191, 1_200, 1_000);
+    for level in 0..=20 {
+        deep += &product(1_000 + level * 10, &format!("L{level}"));
+    }
+    for level in 0..20 {
+        let (parent, component) = (1_000 + level * 10, 1_010 + level * 10);
+        deep += &(usage(2_000 + level * 2, parent, component) + &usage(2_001 + level * 2, parent, component));
+    }
+    let imp = unreached_file(&format!("{deep}{}", security_class(910, "secret", "x", "", "#1200")));
+    assert_eq!(imp.handling.security[0].items, [marked(MarkedKind::Part, "L20", "", 0)]);
 }

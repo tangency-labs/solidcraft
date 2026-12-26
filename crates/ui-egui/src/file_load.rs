@@ -2874,6 +2874,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             let name = std::path::Path::new(&request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             app.set_localized_status(tr!("file_load.opened_behind", name = &name), false);
             app.say_link_open_warning(&result);
+            crate::step_handling::say(app, &result, true);
             request.answer(Ok(result));
         }
         Err(e) => {
@@ -3256,8 +3257,6 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         if request.reply.is_none() {
                             crate::import_report::offer(app, &made.result);
                         }
-                        // Last, so it stands above what else is said about the file.
-                        crate::step_handling::say(app, &made.result, true);
                     }
                     if request.kind == Kind::Open {
                         crate::documents::design_opened(app, &request.path);
@@ -3271,6 +3270,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if !request.insert() {
                         app.say_link_open_warning(&made.result);
                     }
+                    // Last, so it stands above what else is said about the file.
+                    crate::step_handling::say(app, &made.result, true);
                     request.answer(Ok(made.result));
                 }
                 Ok(_) => {
@@ -6386,6 +6387,27 @@ M30
         assert_eq!(status_line(&app), older);
         assert!(app.status_sticky_at.is_some(), "it must not be missed");
         assert_eq!(errors_said(&app), [older]);
+    }
+
+    /// #40825: what a STEP file states about its handling stands above the warning about linked
+    /// files, which an open that splits the file can end with, and stays there.
+    #[test]
+    fn handling_stands_above_the_link_warning_of_an_open() {
+        let _language = solidcraft_ui_text::scope("en");
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.language = "en".into();
+        completed_open(&mut app, Request::new("part.step", Kind::Open), solidcraft_engine_app::session());
+        let mut running = app.file_load.running.take().expect("the open is running");
+        let result = json!({
+            "handling": [{"kind": "security_class", "text": "", "level": "secret", "purpose": "drawings only"}],
+            "link_warning": "pin.sc was not found",
+        });
+        running.ready = Some(Ok(Made { session: solidcraft_engine_app::session(), result, thumbnail: false, configurations: None }));
+        land_now(&mut app, running);
+        let status = status_line(&app);
+        assert!(status.starts_with("This file states handling rules: security class \"secret\""), "{status}");
+        assert!(status.contains("pin.sc was not found"), "{status}");
+        assert_eq!(app.status_sticky_at, app.status.as_ref().map(|(_, at, _)| *at));
     }
 
     #[test]

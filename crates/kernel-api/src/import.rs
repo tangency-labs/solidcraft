@@ -251,6 +251,8 @@ pub struct Handling {
     /// The security classes, each once with everything it is given to. Those with a name or a
     /// purpose come first, then the ones without, each in file order.
     pub security: Vec<SecurityClass>,
+    /// How many security classes `security` leaves out.
+    pub more_security: usize,
     /// How many digital signatures the file has.
     pub signatures: usize,
     /// How many `ANCHOR` sections it has: names for records of this file.
@@ -270,6 +272,9 @@ pub struct SecurityClass {
     pub items: Vec<MarkedItem>,
     /// How many things `items` leaves out.
     pub more_items: usize,
+    /// Whether a text of the class or of its items is only the start of the file's, and ends in `…`:
+    /// the texts of a file are kept whole up to a limit for all of them together.
+    pub shortened: bool,
 }
 
 impl SecurityClass {
@@ -289,8 +294,10 @@ pub struct MarkedItem {
     /// The product's version; empty when the file gives none.
     pub revision: String,
     /// How many times the file places the part, 1 for a top-level product; for
-    /// [`MarkedKind::Placement`], how many of its placements have the mark. 0 when no top-level
-    /// product leads to it, and for what is not placed.
+    /// [`MarkedKind::Placement`], how many of its placements have the mark. An assembly inside
+    /// itself is not placed again, as the import leaves it out. 0 when no top-level product leads
+    /// to it, for what is not placed, and when assemblies that contain one another have too many
+    /// placements to count.
     pub placements: usize,
 }
 

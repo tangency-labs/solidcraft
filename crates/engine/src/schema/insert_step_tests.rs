@@ -649,3 +649,34 @@ fn handling_tells_bare_classes_and_names_what_a_class_is_on() {
     assert_eq!(rules[1]["targets"][0], json!({"kind": "document", "name": "D-7"}));
     assert_eq!(read["skipped_sections"], json!({"anchor": 1, "reference": 0}));
 }
+
+/// The reply says what it leaves out: a class past the first 100, and the end of a text that is
+/// longer than what is kept of a file's texts. Neither is a warning.
+#[test]
+fn handling_says_what_it_leaves_out() {
+    let dir = folder("handling-limits");
+    let frame = frame_file(&dir);
+    let mut marks = String::from("#90001=SECURITY_CLASSIFICATION_LEVEL('secret');\n");
+    for k in 0..101 {
+        let purpose = if k == 0 { "x".repeat(1_100_000) } else { "drawings only".into() };
+        marks += &format!("#{}=SECURITY_CLASSIFICATION('Rule {k}','{purpose}',#90001);\n", 90_010 + k);
+    }
+    let marked = stating(&frame, "marked.step", &marks, "");
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let plain = s.execute("file.insert_step", &json!({"path": frame})).unwrap();
+    let read = s.execute("file.insert_step", &json!({"path": marked})).unwrap();
+    matches(&read);
+    assert_eq!(read["warnings"], plain["warnings"]);
+    let rules = read["handling"].as_array().unwrap();
+    assert_eq!(rules.len(), 101);
+    assert_eq!((&rules[0]["purpose"], &rules[0]["shortened"]), (&json!(format!("{}…", "x".repeat(100))), &json!(true)));
+    let whole = json!({
+        "kind": "security_class",
+        "text": "security class \"secret\", name \"Rule 99\", purpose \"drawings only\", for no part the file names",
+        "level": "secret",
+        "name": "Rule 99",
+        "purpose": "drawings only",
+    });
+    assert_eq!(rules[99], whole);
+    assert_eq!(rules[100], json!({"kind": "more_security_classes", "text": "1 more security class, not listed", "count": 1}));
+}

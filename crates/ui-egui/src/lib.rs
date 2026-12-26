@@ -3377,6 +3377,11 @@ impl SolveApp {
                         documents::design_opened(self, &path);
                     }
                 }
+                // Every open and insert run here says it, a script's too. What is then said about the
+                // file goes behind it ([`step_handling::keep_in_front`]).
+                if matches!(id, "doc.open" | "file.insert_step") {
+                    step_handling::say(self, v, false);
+                }
                 if matches!(id, "file.save" | "file.save_as") {
                     history_folds::remember(self);
                 }
@@ -5726,7 +5731,7 @@ impl SolveApp {
         self.say_plugin_data();
         self.say_signature(&r);
         self.say_link_open_warning(&r);
-        step_handling::say(self, &r, said || r.get("pmi").is_some_and(Value::is_object));
+        step_handling::keep_in_front(self, &r);
         Ok(())
     }
 
@@ -5859,7 +5864,7 @@ impl SolveApp {
             self.set_status(summary, false);
         }
         toolbar::say_pmi_read(self, &r, said);
-        step_handling::say(self, &r, said || r.get("pmi").is_some_and(Value::is_object));
+        step_handling::keep_in_front(self, &r);
         Ok(())
     }
 

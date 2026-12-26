@@ -486,9 +486,10 @@ pub struct StepInserted {
 }
 
 /// One thing a STEP file states about how it or its parts may be handled.
-#[derive(Debug, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
+#[derive(Debug, Default, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
 pub struct HandlingRule {
-    /// `security_class`, or `signature` for all of the file's digital signatures together.
+    /// `security_class`; `more_security_classes` for those past the first 100, which are not listed;
+    /// or `signature` for all of the file's digital signatures together.
     pub kind: String,
     /// The rule in one line, with long texts and lists shortened.
     pub text: String,
@@ -510,7 +511,13 @@ pub struct HandlingRule {
     /// How many `targets` leaves out, when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub more_targets: Option<usize>,
-    /// How many signatures the file has. SolidCraft checks none of them.
+    /// True when a text of the security class or of its `targets` is only the start of the file's: it
+    /// ends in `…`. The texts of a file are kept whole up to 1 MiB for all of them together, and past
+    /// that the first 100 characters of each.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shortened: bool,
+    /// How many signatures the file has, none of which SolidCraft checks, or how many security
+    /// classes are not listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
 }
@@ -527,7 +534,8 @@ pub struct HandlingTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     /// How many times the file places the part, or for `placement` how many of its placements have
-    /// the class. Absent when no top-level product leads to it.
+    /// the class. An assembly inside itself is not placed again. Absent when no top-level product
+    /// leads to it, and when assemblies that contain one another have too many placements to count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placements: Option<usize>,
 }

@@ -33,21 +33,18 @@ fn short(text: &str) -> String {
     quote(text, TEXT_CHARS)
 }
 
-/// The rules as a reply lists them: the security classes, then the signatures.
+/// The rules as a reply lists them: the security classes, how many more there are, then the
+/// signatures.
 pub(super) fn rules(handling: &Handling) -> Vec<HandlingRule> {
     let mut rules: Vec<HandlingRule> = handling.security.iter().map(security_class).collect();
-    if handling.signatures > 0 {
-        rules.push(HandlingRule {
-            kind: "signature".into(),
-            text: format!("{} signature{}, not checked", handling.signatures, if handling.signatures == 1 { "" } else { "s" }),
-            level: None,
-            name: None,
-            purpose: None,
-            bare: false,
-            targets: Vec::new(),
-            more_targets: None,
-            count: Some(handling.signatures),
-        });
+    let counted = |kind: &str, count: usize, text: String| HandlingRule { kind: kind.into(), text, count: Some(count), ..HandlingRule::default() };
+    match handling.more_security {
+        0 => {}
+        n => rules.push(counted("more_security_classes", n, format!("{n} more security class{}, not listed", if n == 1 { "" } else { "es" }))),
+    }
+    match handling.signatures {
+        0 => {}
+        n => rules.push(counted("signature", n, format!("{n} signature{}, not checked", if n == 1 { "" } else { "s" }))),
     }
     rules
 }
@@ -77,6 +74,7 @@ fn security_class(class: &SecurityClass) -> HandlingRule {
             })
             .collect(),
         more_targets: Some(class.more_items).filter(|n| *n > 0),
+        shortened: class.shortened,
         count: None,
     }
 }
