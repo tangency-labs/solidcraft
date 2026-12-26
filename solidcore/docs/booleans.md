@@ -550,6 +550,20 @@ two (an edge of tolerance 7.6e-3 running 4.5e-3 off a face: two curve ends 0.019
 their distances from the face 4e-5 apart). With two vertices for one crossing the intersection
 loop stayed open between them.
 
+An edge can cross a face below that angle, too. A round of radius 10 that ends 7.5e-4 past a wall
+crosses it at a sine of √(2 · 7.5e-4 / 10) = 0.0122. Below 0.017 the points are one crossing only
+where the edge is seen to pass through the face. `2 band / sine` is as far as a straight edge goes
+from one side of the band to the other. The two points are no farther apart than that at a sine of
+0.017 (2.4e-3 for a band of 2e-5). The edge runs through the face the same way at both. That far past
+either of them, at the sine there is, the edge is out of the band, on one side of the face before
+them and on the other after them. An edge that touches the face goes in at one point and comes back
+out at the other, or is still in the band, and its two points stay two
+(`a_shallow_crossing_is_one_place_and_a_touch_is_not`, `proto_topology/p3.rs`), also where it
+crosses the face farther on (`a_touch_before_a_crossing_further_on_is_not_one_place`). So do points
+farther apart, the ends of a stretch the edge and the face share: a cone's seam that a notch's wall
+crosses at a sine of 2e-4 keeps the 0.2 they share as an edge
+(`a_round_notch_overlapping_a_cones_seam_backwards_is_cut`).
+
 **A spur on an edge in a face.** A tube's hole rim, read at a STEP file's tolerance of 0.01, runs
 within that of an M4 thread's flank over about 80° of the hole, up to 0.0095 below the flank's curve
 across the hole's wall. That curve is classified on the rim where the gap is within the rim's
@@ -848,6 +862,35 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+A self-loop that runs from a corner, where a line edge of each operand cross, to a point not proved
+apart from it is that corner. A bar goes through a slab's lower edge, which is rounded at r = 8. The
+bar's own lower edge is chamfered, and the two undersides lie on one plane. The round meets the
+chamfer in an ellipse. It passes the crossing of the chamfer's lower edge, along x, and the round's
+lower edge, along y, tangent to the first and square to the second. With the bar lifted by 1e-9, a
+rounding, the ellipse meets the chamfer's edge √(2 · 8 · 1e-9) = 1.3e-4 along x from there. The two
+crossings are one proto vertex, and the ellipse's piece between them is a self-loop there. Upstream
+splits a self-loop longer than twice its tolerance into two definitions, one at each end. Both lay on
+the same two edges, and the merge refused the vertex for both ends (`MergedVertexReaches`). The
+piece's ends are one place along the round's edge, and it is absorbed into the corner's definition,
+as a piece grazing a face is (`grazing_self_loop_absorbable`, `proto_topology/p2.rs`;
+`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). A stretch
+whose ends lie apart along both edges still splits: a boss's arc that crosses a block's edge twice,
+2.8e-3 apart, keeps the sliver between the crossings
+(`a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid`).
+
+A corner whose own tolerance is wider than the gap beside it takes the other operand's edge for its
+own. Each blend widens the corners it touches: a post's corner stands at 3.2e-4 once a round and a
+chamfer have both ended there, while the body's tolerance is still 1e-5. Its front 3.4e-4 past a
+slab's wall, the post's edges cross the slab's edge beside that corner, the crossing takes the
+corner for its vertex, and the merge refuses the vertex for both (`MergedVertexReaches`). Before a
+boolean, operands are tightened for the narrowest feature between them (`tighten_for_clearance`,
+`boolean/operand_tolerances.rs`), but by the bodies' tolerances alone. So after such a refusal, the
+last try tightens an operand that has a corner wider than the feature needs beside a line edge of the
+other, no farther than twice the two tolerances and no nearer than half the feature
+(`tighten_grown_corners`; `a_post_whose_corners_reach_past_its_shift_off_a_wall_joins`). It is a
+retry, not a step before the first try: tightened first, joins of such posts that build as they are
+were refused (`LoopLeftOpen`). A refusal of the last try leaves the first error.
 
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,

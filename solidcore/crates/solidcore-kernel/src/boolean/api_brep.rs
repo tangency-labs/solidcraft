@@ -1383,25 +1383,83 @@ fn run_merge_boolean_with_driver(
             Err(error) if stopped(&error) => return Err(error),
             prepared => prepared.unwrap_or(None),
         };
+        // (not upstream) as the last try, where a grown corner stands beside an edge of the
+        // other operand, with that corner tightened to the gap between them
+        let third = match grown_corner_try(k, &brep1, &brep2, &driver) {
+            Err(error) if stopped(&error) => return Err(error),
+            prepared => prepared.unwrap_or(None),
+        };
         let first =
             merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
         let Err(error) = first else {
             return first;
         };
-        let Some((brep1, brep2, driver)) = second else {
-            return Err(error);
-        };
         if !merged_vertex_reaches(&error) {
             return Err(error);
         }
-        k.check_cancelled(OP_BOOLEAN)?;
-        match k.with_loose_vertex_reach(|k| {
-            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
-        }) {
-            Err(again) if !stopped(&again) => Err(error),
-            built_or_stopped => built_or_stopped,
+        if let Some((brep1, brep2, driver)) = second {
+            k.check_cancelled(OP_BOOLEAN)?;
+            match k.with_loose_vertex_reach(|k| {
+                merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+            }) {
+                Err(again) if !stopped(&again) => {}
+                built_or_stopped => return built_or_stopped,
+            }
         }
+        if let Some((mut brep1, mut brep2, driver)) = third {
+            k.check_cancelled(OP_BOOLEAN)?;
+            let tightened = crate::boolean::operand_tolerances::tighten_grown_corners(
+                k, &mut brep1, &mut brep2,
+            );
+            let again = match tightened {
+                Ok(false) => return Err(error),
+                Ok(true) => merge_boolean_with_driver_in(
+                    k, brep1, brep2, operation, options, method, driver,
+                ),
+                Err(e) => Err(e),
+            };
+            match again {
+                Err(again) if !stopped(&again) => {}
+                built_or_stopped => return built_or_stopped,
+            }
+        }
+        Err(error)
     })
+}
+
+type Retry = (Brep, Brep, crate::boolean::merge::p3::DependencyMerge);
+
+fn retry_copies(
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Retry> {
+    Ok((
+        brep1.clone_standing_for_self_keeping_definitions()?,
+        brep2.clone_standing_for_self_keeping_definitions()?,
+        driver,
+    ))
+}
+
+/// Copies for the try with [`crate::boolean::operand_tolerances::tighten_grown_corners`];
+/// `None` where it has no corner to tighten.
+///
+/// # Errors
+///
+/// Those of the corner search and of the copies.
+fn grown_corner_try(
+    k: &Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<Retry>> {
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    if !crate::boolean::operand_tolerances::has_grown_corner(k, brep1, brep2)? {
+        return Ok(None);
+    }
+    retry_copies(brep1, brep2, again).map(Some)
 }
 
 /// Copies of the operands and of the driver for a second try with
@@ -1415,7 +1473,7 @@ fn second_try(
     brep1: &Brep,
     brep2: &Brep,
     driver: &crate::boolean::merge::p3::DependencyMerge,
-) -> Result<Option<(Brep, Brep, crate::boolean::merge::p3::DependencyMerge)>> {
+) -> Result<Option<Retry>> {
     use crate::intersect::curve_class::p5::has_loose_vertex;
 
     let Some(again) = driver.unstarted_copy() else {
@@ -1424,11 +1482,7 @@ fn second_try(
     if !has_loose_vertex(k, brep1)? && !has_loose_vertex(k, brep2)? {
         return Ok(None);
     }
-    Ok(Some((
-        brep1.clone_standing_for_self_keeping_definitions()?,
-        brep2.clone_standing_for_self_keeping_definitions()?,
-        again,
-    )))
+    retry_copies(brep1, brep2, again).map(Some)
 }
 
 /// Whether `error`, or an error it comes from, is a cancellation or a spent work limit.
