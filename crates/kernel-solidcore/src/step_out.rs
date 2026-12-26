@@ -70,6 +70,15 @@ fn kernel_error(e: ExportError) -> KernelError {
 /// STEP text (AP242) for products with bodies and assembly placements; `root` is the top product.
 /// A mesh body is refused before anything is written.
 pub fn step_export_products(products: &[ExportProduct], root: usize, header: &StepHeader) -> Result<String> {
+    step_export_products_with_pmi(products, root, header, &[])
+}
+
+/// [`step_export_products`] with AP242 semantic PMI: `pmi[i]` on the bodies of product `i`,
+/// addressed by body and source record index, written once however often the product is placed. A
+/// product past the end of `pmi` has none. Datum letters are each product's own. Refused, with
+/// nothing written, when a product with PMI is not one `root` reaches or a PMI record cannot be
+/// written as given ([`pmi::write_pmi`]).
+pub fn step_export_products_with_pmi(products: &[ExportProduct], root: usize, header: &StepHeader, pmi: &[StepPmi]) -> Result<String> {
     let _span = solidcraft_profile::span("kernel", "step_export_products");
     for b in products.iter().flat_map(|p| &p.bodies) {
         b.body.require_brep("STEP export")?;
@@ -84,7 +93,11 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
             children: p.children.clone(),
         })
         .collect();
-    product::products(&list, root, &product_header(header)).map_err(kernel_error)
+    let records: Vec<Vec<&Brep>> = products.iter().map(|p| p.bodies.iter().map(|b| b.body.record()).collect()).collect();
+    let kept: Vec<_> = records.iter().zip(pmi).map(|(records, pmi)| pmi::edges_named(records, pmi)).collect();
+    let keep = |product: usize, body, edge| kept.get(product).is_some_and(|edges| edges.contains(&(body, edge)));
+    let written = product::products_keeping_edges(&list, root, &product_header(header), |_, _, _| String::new(), keep).map_err(kernel_error)?;
+    Ok(pmi::write_pmi(written, &records, pmi)?.text)
 }
 
 /// STEP text for bodies of one part, named after the file.
@@ -103,7 +116,7 @@ pub fn step_export_bodies_with_face_names(
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
 ) -> Result<StepExport> {
-    export_bodies_keeping(bodies, header, face_name, |_, _| false)
+    first_part(export_bodies_keeping(bodies, header, face_name, |_, _| false)?)
 }
 
 /// [`step_export_bodies_with_face_names`], each edge `keep_edge` picks (by body and record edge
@@ -113,13 +126,16 @@ fn export_bodies_keeping(
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
-) -> Result<StepExport> {
+) -> Result<product::Exported> {
     let _span = solidcraft_profile::span("kernel", "step_export_bodies");
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    let written = product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge)
-        .map_err(kernel_error)?;
+    product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge).map_err(kernel_error)
+}
+
+/// The text and the ids of the one product of a flat export.
+fn first_part(written: product::Exported) -> Result<StepExport> {
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
     let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
@@ -140,8 +156,7 @@ pub fn step_export_bodies_with_pmi(
     let kept = pmi::edges_named(&records, pmi);
     let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
     let _span = solidcraft_profile::span("kernel", "step_export_pmi");
-    let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
-    Ok(StepExport { text, ..written })
+    first_part(pmi::write_pmi(written, &[records], std::slice::from_ref(pmi))?)
 }
 
 #[cfg(test)]
@@ -1297,6 +1312,79 @@ mod tests {
         for (what, edit) in refused {
             assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
+    }
+
+    /// #36565: each product of an assembly has PMI of its own, on its own shape and with its own
+    /// datum A, written once however often the product is placed. The assembly around it is the one
+    /// written without PMI, to the byte. PMI for a product the root does not reach is refused.
+    #[test]
+    fn each_product_of_an_assembly_has_its_own_pmi() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let pin = crate::box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 20.0)).unwrap();
+        let product = |name: &str, body, children: &[(usize, f64)]| ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: name.into(),
+            bodies: vec![ExportBody { name: name.into(), body, color: None }],
+            children: children
+                .iter()
+                .map(|(child, x)| {
+                    (*child, [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [*x, 0.0, 10.0, 1.0]], format!("at {x}"))
+                })
+                .collect(),
+        };
+        // The pin twice, its body again in a product of its own, and a product nothing places.
+        let products = [
+            product("Block", &block, &[(1, 5.0), (1, 25.0), (2, 15.0)]),
+            product("Pin", &pin, &[]),
+            product("Bent pin", &pin, &[]),
+            product("Unused", &pin, &[]),
+        ];
+        let header = StepHeader::default();
+        let parallel = |body: &Body, name: &str| StepPmi {
+            datums: vec![PmiDatum { label: "A".into(), items: vec![PmiItem::Face(PmiFace { body: 0, face: box_face(body, 2, false) })] }],
+            tolerances: vec![PmiTolerance {
+                kind: PmiToleranceKind::Parallelism,
+                name: name.into(),
+                value_mm: 0.02,
+                zone: PmiZone::Width,
+                material: None,
+                datums: vec![PmiDatumRef { label: "A".into(), material: None }],
+                items: vec![PmiItem::Face(PmiFace { body: 0, face: box_face(body, 2, true) })],
+            }],
+            dimensions: vec![],
+        };
+        let pmi = [parallel(&block, "of the block"), parallel(&pin, "of the pin"), parallel(&pin, "of the bent pin"), StepPmi::default()];
+        let plain = step_export_products(&products, 0, &header).unwrap();
+        assert!(plain == step_export_products_with_pmi(&products, 0, &header, &[StepPmi::default(), StepPmi::default()]).unwrap());
+        let text = step_export_products_with_pmi(&products, 0, &header, &pmi).unwrap();
+        let data_end = plain.rfind("ENDSEC;").unwrap();
+        assert!(text[..data_end] == plain[..data_end] && text.ends_with(&plain[data_end..]), "{text}");
+        let ex = p21::parse(&text).unwrap();
+        let param = |id: u64, at: usize| ex.get(id).unwrap().params().get(at).unwrap();
+        let refer = |id: u64, at: usize| param(id, at).as_ref_id().unwrap();
+        let first = |id: u64, at: usize| param(id, at).as_list().unwrap()[0].as_ref_id().unwrap();
+        // The product a shape aspect belongs to: its shape's product definition, formation and product.
+        let owner = |aspect: u64| param(refer(refer(refer(refer(aspect, 2), 2), 2), 2), 1).as_str().unwrap().to_owned();
+        let of = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, _)| *id).collect::<Vec<_>>();
+        let tolerances: Vec<[String; 5]> = of("PARALLELISM_TOLERANCE")
+            .into_iter()
+            .map(|t| {
+                let system = first(t, 4);
+                let datum = refer(first(system, 4), 4);
+                let feature = of("SHAPE_ASPECT_RELATIONSHIP").into_iter().find(|r| refer(*r, 3) == datum).map(|r| refer(r, 2)).unwrap();
+                [param(t, 0).as_str().unwrap().to_owned(), owner(refer(t, 3)), owner(system), owner(datum), owner(feature)]
+            })
+            .collect();
+        let on = |name: &str, product: &str| [name, product, product, product, product].map(str::to_owned);
+        assert_eq!(tolerances, [on("of the block", "Block"), on("of the pin", "Pin"), on("of the bent pin", "Bent pin")], "{text}");
+        assert_eq!((of("DATUM").len(), of("NEXT_ASSEMBLY_USAGE_OCCURRENCE").len(), of("PRODUCT").len()), (3, 3, 3));
+        let read = crate::step_import(&text).unwrap();
+        assert!(read.bodies.len() == 4 && read.warnings.is_empty(), "{:?}", read.warnings);
+
+        let unused = [StepPmi::default(), StepPmi::default(), StepPmi::default(), parallel(&pin, "of nothing")];
+        let refused = step_export_products_with_pmi(&products, 0, &header, &unused).unwrap_err().to_string();
+        assert!(refused.contains("product 3 was not written"), "{refused}");
     }
 
     /// A closed surface (a full turn of a profile from the axis back to the axis, as a surface:

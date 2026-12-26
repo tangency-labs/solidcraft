@@ -781,7 +781,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             let scale = solidcraft_doc::display_units::unit_scale(&s.doc.units).0;
             let saved = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension());
             for (sketch, c) in saved.filter_map(|c| now.dimension(plane, &c.id)) {
-                let links = dimension_links(sketch, c);
+                let links = sketch.constraint_links(&c.kind);
                 let gone = now.is_lost(&c.id);
                 let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
                 let mut attention = Vec::new();
@@ -876,22 +876,12 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     let marked = sketch.links.iter().filter(|l| l.lost).map(|l| l.id.as_str());
     let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).chain(marked).collect();
     let is_lost = |saved: &solidcraft_sketch::Constraint| match sketch.constraints.iter().find(|c| c.id == saved.id) {
-        Some(c) => dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())),
+        Some(c) => sketch.constraint_links(&c.kind).iter().any(|l| lost_links.contains(&l.id.as_str())),
         // What it measures went from an outline that is found again without it.
         None => true,
     };
     let lost = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && is_lost(c)).map(|c| c.id.clone()).collect();
     PlaneNow { sketch, lost }
-}
-
-/// The links (projected model geometry) dimension `c` of `sketch` measures.
-fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
-    let (points, curves) = c.kind.indices();
-    let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
-    ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));
-    ids.sort_unstable();
-    ids.dedup();
-    sketch.links.iter().filter(|l| ids.contains(&l.id.as_str())).collect()
 }
 
 /// The face or edge `link` projects, by persistent name, when it names one.

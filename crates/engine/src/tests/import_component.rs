@@ -541,8 +541,8 @@ fn step_component_export_refuses_to_drop_bodies_placements_or_flat_options() {
     run(&mut s, "component.activate", json!({"component": "root"}));
     let body = s.world_state().unwrap().bodies[0].name.clone();
     refuse(&mut s, json!({"bodies": [body]}));
-    refuse(&mut s, json!({"pmi": true}));
     refuse(&mut s, json!({"persistent_face_names": true}));
+    refuse(&mut s, json!({"persistent_face_names": true, "pmi": true}));
     refuse(&mut s, json!({"face_names": {(body.as_str()): {"F2:top": "inlet"}}}));
     refuse(&mut s, json!({"named_selections": true}));
     for mut params in [json!({"translate": [1, 0, 0]}), json!({"axis": [0, 0, 1], "angle": "90 deg"})] {

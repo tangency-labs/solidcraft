@@ -279,7 +279,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names and named selections, and products omits PMI; pmi?: bool (default false; true: the datums, geometric tolerances and dimensions on the model as AP242 semantic PMI. A design with components keeps its STEP assembly, each requirement once on the part it belongs to; with bodies or visible_only the file is flat → pmi: {datums, tolerances, dimensions, not_written}; docs/formats/step-pmi.md); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -5405,17 +5405,66 @@ fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
 }
 
-fn export_step_assembly(s: &Session, cmd: &str, path: &str, stamp: bool, root: StepAssemblyRoot, options: StepAssemblyOptions) -> Result<Value> {
+/// The design's annotations as the model is now (RFC 0025: worked out when read), so each dimension
+/// writes what it measures on the geometry exported, and for each dimension whose geometry is gone
+/// its component and a line that says so.
+fn annotations_now(s: &Session) -> (solidcraft_doc::annotations::Annotations, Vec<(u64, String)>) {
+    let mut now = s.doc.annotations.clone();
+    let mut gone = Vec::new();
+    for plane in &mut now.planes {
+        let fresh = super::annotation::plane_now(s, plane);
+        gone.extend(
+            fresh.lost.iter().map(|id| (plane.component, format!("dimension {id} on {}: the model geometry it measures is gone", plane.name))),
+        );
+        plane.sketch = fresh.sketch;
+        plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
+    }
+    (now, gone)
+}
+
+/// A STEP reply's `pmi`: what `report` says was written, and what was not, the dimensions `gone`
+/// from the model included.
+fn pmi_reply(s: &Session, report: solidcraft_io::PmiReport, gone: impl IntoIterator<Item = String>) -> Result<Value> {
+    let mut not_written = report.not_written;
+    not_written.extend(gone);
+    // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
+    // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
+    match s.doc.notes.len() {
+        0 => {}
+        1 => not_written.push("1 note: notes are not written to STEP".to_owned()),
+        n => not_written.push(format!("{n} notes: notes are not written to STEP")),
+    }
+    let written =
+        crate::schema::file::PmiWritten { datums: report.datums, tolerances: report.tolerances, dimensions: report.dimensions, not_written };
+    serde_json::to_value(written).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The design as a STEP assembly from `root`, each component's requirements on its part with `pmi`.
+fn export_step_assembly(
+    s: &Session,
+    cmd: &str,
+    path: &str,
+    stamp: bool,
+    pmi: bool,
+    root: StepAssemblyRoot,
+    options: StepAssemblyOptions,
+) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
     let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
-    let (bytes, mut warnings) =
-        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_from(&s.doc, &painted, &name, root, options))?;
+    let (annotations, gone) = if pmi { annotations_now(s) } else { Default::default() };
+    let (bytes, mut warnings, report) =
+        solidcraft_profile::scope("export", "write", || solidcraft_io::step_assembly_with_pmi(&s.doc, &painted, &name, root, options, &annotations))?;
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
     }
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-    write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)
+    let mut reply = write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)?;
+    if pmi {
+        let gone = gone.into_iter().map(|(component, line)| format!("{}: {line}", solidcraft_io::pmi_component(&s.doc, component)));
+        reply["pmi"] = pmi_reply(s, report, gone)?;
+    }
+    Ok(reply)
 }
 
 /// The STEP of `bodies`, chosen in a design with components: they keep the components they are
@@ -5473,7 +5522,7 @@ fn export_to_stamped(
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, stamp, bodies, options);
         }
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
+        return export_step_assembly(s, cmd, path, stamp, false, StepAssemblyRoot::Design, options);
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
@@ -6249,14 +6298,14 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                     "`structure: component` writes every body of the component, and a body is hidden: show it, or leave out `visible_only` or `structure`",
                 ));
             }
-            if !bodies.is_empty() || pmi || persistent || selections || !names.is_empty() {
+            if !bodies.is_empty() || persistent || selections || !names.is_empty() {
                 return Err(bad(
                     cmd,
-                    "`structure: component` cannot be combined with `bodies`, `pmi`, `face_names`, `persistent_face_names` or `named_selections`",
+                    "`structure: component` cannot be combined with `bodies`, `face_names`, `persistent_face_names` or `named_selections`",
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, StepAssemblyOptions { instance_suffix, edition });
+            return export_step_assembly(s, cmd, path, stamp, pmi, StepAssemblyRoot::Component, StepAssemblyOptions { instance_suffix, edition });
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
     };
@@ -6270,43 +6319,24 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     if products && !instance_suffix {
         return Err(bad(cmd, "`structure: products` cannot be combined with `instance_suffix: false`"));
     }
-    if pmi {
-        // `visible_only` says which bodies too, also when that is every one of them.
-        if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && !visible_only(p, cmd)? {
-            return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
+    // Without a choice of bodies a design with components keeps its tree. `visible_only` chooses
+    // bodies too, also when that is every one of them.
+    if pmi && !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && !visible_only(p, cmd)? {
+        if persistent || !names.is_empty() {
+            return Err(bad(cmd, "face names need a flat STEP file: supply bodies to export PMI and face names for an assembly"));
         }
+        return export_step_assembly(s, cmd, path, stamp, true, StepAssemblyRoot::Design, StepAssemblyOptions { instance_suffix, edition });
+    }
+    if pmi {
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
         let state = s.doc.painted(&*s.world_state()?);
-        // The planes as the model is now (RFC 0025: worked out when read), so each dimension
-        // writes what it measures on the geometry exported; one whose geometry is gone is listed.
-        let mut now = s.doc.annotations.clone();
-        let mut gone = Vec::new();
-        for plane in &mut now.planes {
-            let fresh = super::annotation::plane_now(s, plane);
-            gone.extend(fresh.lost.iter().map(|id| format!("dimension {id} on {}: the model geometry it measures is gone", plane.name)));
-            plane.sketch = fresh.sketch;
-            plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
-        }
-        let (bytes, warnings, mut report) =
-            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, edition, &now, &s.doc.units)?;
-        report.not_written.extend(gone);
-        // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
-        // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
-        match s.doc.notes.len() {
-            0 => {}
-            1 => report.not_written.push("1 note: notes are not written to STEP".to_owned()),
-            n => report.not_written.push(format!("{n} notes: notes are not written to STEP")),
-        }
+        let (now, gone) = annotations_now(s);
+        let (bytes, warnings, report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc, &s.model.state(), edition, &now)?;
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::STEP, &bytes, warnings, proof_notes, stamped)?;
-        reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
-            datums: report.datums,
-            tolerances: report.tolerances,
-            dimensions: report.dimensions,
-            not_written: report.not_written,
-        })
-        .map_err(|e| EngineError::Other(e.to_string()))?;
+        reply["pmi"] = pmi_reply(s, report, gone.into_iter().map(|(_, line)| line))?;
         return Ok(reply);
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
@@ -6315,7 +6345,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, stamp, &bodies, options);
         }
-        return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Design, options);
+        return export_step_assembly(s, cmd, path, stamp, false, StepAssemblyRoot::Design, options);
     }
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
@@ -9656,8 +9686,12 @@ Shape { geometry Box { size 2 2 2 } }",
             assert!(s.doc.annotations.has_pmi());
             let out = dir.join(file);
             let path = out.to_string_lossy();
-            let refused = s.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap_err().to_string();
-            assert!(refused.contains("supply bodies") && !out.exists(), "{refused}");
+            // Without a choice of bodies the file keeps the tree. What came in is on a plane of the
+            // design and reaches the part, so each of the five is listed.
+            let tree = s.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap();
+            assert_eq!((tree["pmi"]["datums"].as_u64(), tree["pmi"]["tolerances"].as_u64()), (Some(0), Some(0)), "{tree}");
+            let listed = tree["pmi"]["not_written"].as_array().unwrap();
+            assert!(listed.len() == 5 && listed.iter().all(|l| l.as_str().unwrap().contains("another component's body")), "{tree}");
             let wrote = s.execute("file.export_step", &json!({"path": path, "pmi": true, "visible_only": true})).unwrap();
             assert_eq!((wrote["pmi"]["datums"].as_u64(), wrote["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{wrote}");
         }
@@ -9683,6 +9717,9 @@ Shape { geometry Box { size 2 2 2 } }",
         let mut placed = Session::default();
         placed.execute("component.create", &json!({"name": "Arm"})).unwrap();
         placed.execute("solid.box", &json!({"length": 10, "width": 4, "height": 4, "body_name": "Pin"})).unwrap();
+        let arm = placed.doc.components[0].id;
+        let plane = placed.execute("annotation.plane.add", &json!({"component": arm, "on": {"view": "front"}})).unwrap()["plane"].clone();
+        placed.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [5, 2, 0]}, "at": [0, -10]})).unwrap();
         for (assembly, params) in [
             (false, json!({})),
             (false, json!({"bodies": ["Pin"]})),
@@ -9692,6 +9729,8 @@ Shape { geometry Box { size 2 2 2 } }",
             (true, json!({})),
             (true, json!({"bodies": ["Pin"]})),
             (true, json!({"structure": "component"})),
+            (true, json!({"pmi": true})),
+            (true, json!({"structure": "component", "pmi": true})),
         ] {
             let s = if assembly { &mut placed } else { &mut flat };
             let mut write = |command: &str, edition: Value| {

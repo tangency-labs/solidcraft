@@ -814,6 +814,7 @@ pub use step_out::step_export_bodies_with_face_ids;
 pub use step_out::step_export_bodies_with_face_names;
 pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
+pub use step_out::step_export_products_with_pmi;
 pub use stitch_split::stitch_split;
 pub use surface_extend::ExtendLimit;
 pub use surface_extend::ExtendMode;

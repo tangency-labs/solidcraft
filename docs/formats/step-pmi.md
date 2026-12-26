@@ -36,11 +36,21 @@ What is written:
 | ISO 286 class (`H7`, `g6`) | `PLUS_MINUS_TOLERANCE` of a `LIMITS_AND_FITS` with the deviation letters, `hole` or `shaft` by their case, and the grade |
 | Exact (basic) or auxiliary dimension | a `DESCRIPTIVE_REPRESENTATION_ITEM` named `dimensional note`, `theoretical` or `auxiliary`, among the items of its `SHAPE_DIMENSION_REPRESENTATION`; a basic dimension has no tolerance |
 
-Not written yet, each listed in `not_written`: frames on a dimension other than ⌀ or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than ⌀ or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
+Not written yet, each listed in `not_written`: frames on a dimension other than ⌀ or R, projected zones, annotations on one placed copy of a part or across components, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than ⌀ or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
 
-Datum letters belong to a component, so two components can each have a datum A. The file holds each letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
+## Designs with components
 
-The export is flat: for a design with components, list the bodies in `bodies`, or give `visible_only: true` (the app lists every placed body). `face_names` and `stamp` work with `pmi`.
+A design with components keeps its tree: the products, names and placements are the same as in the export without `pmi`. This is also so with `structure: component`.
+
+- A requirement is written once, on the part its annotation plane belongs to, however often that part is placed.
+- Each part has its own datum letters, so two parts can each have a datum A.
+- A subassembly posed differently in two places is two products in the file. Its requirements are written on both and counted once in the reply.
+- A requirement that reaches another component is not written. That is one on a plane of the bracket that points at the pin, and also one on a plane of the design itself that points at a part. It is listed in `not_written` with the body and component it points at. A requirement on one placed copy of a part is listed too.
+- Each line of `not_written` about an annotation starts with the component's name, or `the design` for a plane that belongs to no component: `Pin: datum A on Front: …`. The line that counts the design's notes has no such start: `2 notes: notes are not written to STEP`.
+
+With `bodies` or `visible_only: true` the file is flat: one part with every body where it is placed. The app exports this way, with every placed body listed. `structure: component` always keeps the tree: it refuses `bodies`, and takes `visible_only: true` only when no body is hidden. A flat file holds each datum letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
+
+`stamp` and `ap242_edition` work with `pmi` in both. `face_names`, `persistent_face_names` and `named_selections` need the flat file, and `structure: products` does not take `pmi`.
 
 [samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a ⌀ position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
 

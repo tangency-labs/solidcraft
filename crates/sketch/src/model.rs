@@ -2591,6 +2591,16 @@ impl Sketch {
         pts
     }
 
+    /// The links (projected model geometry) a constraint touches: those of its curves and points.
+    pub fn constraint_links(&self, k: &ConstraintKind) -> Vec<&crate::link::Link> {
+        let (_, curves) = k.indices();
+        let mut ids: Vec<&str> = curves.iter().filter_map(|i| self.curves.get(*i).and_then(|c| c.link.as_deref())).collect();
+        ids.extend(self.constraint_points(k).iter().filter_map(|i| self.points.get(*i).and_then(|p| p.link.as_deref())));
+        ids.sort_unstable();
+        ids.dedup();
+        self.links.iter().filter(|l| ids.contains(&l.id.as_str())).collect()
+    }
+
     /// What a solve holding `points` and the radii of `radii` moves with them, as the solver
     /// couples its variables: (per point, per curve radius). The held points, and the free
     /// points and free circle/ellipse radii joined to them through curves and driving

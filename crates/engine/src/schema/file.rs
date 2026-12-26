@@ -179,15 +179,17 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub stamp: Option<bool>,
     /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
-    /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
-    /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
+    /// PMI on the faces and edges they control. A design with components keeps its assembly: each
+    /// requirement is written once, on the part it belongs to. With `bodies` or `visible_only` the
+    /// file is flat, one part. What can't be written yet is listed in the reply's
+    /// `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
     /// `component` exports the only top-level occurrence as the root. It must have no rotation
     /// or translation, the design must have no root bodies, no bodies may be selected, and with
-    /// `visible_only` no body may be hidden. Face names, named selections and PMI need a flat
-    /// export, so omit them with either choice.
+    /// `visible_only` no body may be hidden. Face names and named selections need a flat export, so
+    /// omit them with either choice, and `pmi` with `products`.
     /// `instance_suffix: false` is refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,
@@ -247,8 +249,9 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why, and one line with how many notes
-    /// were left out (notes are not written to STEP).
+    /// Each datum, frame or dimension not written, with why (led by its component's name when the
+    /// file keeps the components), and one line with how many notes were left out (notes are not
+    /// written to STEP).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }

@@ -1,6 +1,11 @@
-//! Model annotations (RFC 0025) as AP242 semantic PMI for a flat STEP export: which datum and
-//! which frame becomes which record. The kernel's STEP writer writes the entities
-//! (`solidcraft_kernel::step_export_bodies_with_pmi`).
+//! Model annotations (RFC 0025) as AP242 semantic PMI for a STEP export: which datum and which
+//! frame becomes which record. The kernel's STEP writer writes the entities
+//! (`solidcraft_kernel::step_export_bodies_with_pmi` for a flat file,
+//! `solidcraft_kernel::step_export_products_with_pmi` for a component tree).
+//!
+//! In a component tree ([`step_pmi_by_component`]) each component's annotations are written on its
+//! own part, with its own datum letters, once however often it is placed. One that reaches another
+//! component, or one placed copy, is listed with why.
 //!
 //! - A datum on a face, or on a Ø or R dimension's cylinder, cone or sphere, becomes a datum
 //!   feature and its datum.
@@ -18,21 +23,24 @@
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
-//!   assembly, a datum whose letter another component's datum took (the file holds each letter
-//!   once), frames naming a datum of their component that is not written, frames the standard's
+//!   assembly, in a flat file a datum whose letter another component's datum took (one part holds
+//!   each letter once), frames naming a datum of their component that is not written, frames the standard's
 //!   grammar refuses,
 //!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
-use solidcraft_doc::ModelBody;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
 use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
+use solidcraft_doc::{Document, ModelBody, ModelState, WorldNames};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
     PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
-use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkKind, LinkSource, Sketch};
+use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, Link, LinkKind, LinkSource};
 
 /// How far a Ø or R dimension's saved model point may lie off its face and still find it, mm.
 const ON_FACE: f64 = 1e-4;
@@ -79,30 +87,88 @@ fn kind(c: Characteristic, on_size: bool) -> PmiToleranceKind {
     }
 }
 
+/// A body of a STEP file.
+#[derive(Clone, Copy)]
+pub(crate) enum FileBody<'a> {
+    /// The model's body, as it is before placing occurrences.
+    Own(&'a ModelBody),
+    /// A further placement of a body, where it stands in the design. Only a projected curve is on one.
+    Placed(&'a ModelBody),
+}
+
+/// The exact bodies a STEP file has PMI on. An index is a body's place in the file, and a face, an
+/// edge or a vertex has one index wherever its body stands. A name does not: edges between the same
+/// two faces are numbered along the axis they spread on (`~n`), so a turned body can have the
+/// numbers the other way round.
+pub(crate) struct Bodies<'a> {
+    doc: &'a Document,
+    /// The model before placing occurrences.
+    local: &'a ModelState,
+    /// The bodies of the file, in its order.
+    file: Vec<FileBody<'a>>,
+    /// Bodies as a component sees them, by the component and their place in the file.
+    moved: RefCell<HashMap<(u64, usize), ModelBody>>,
+}
+
+impl<'a> Bodies<'a> {
+    pub(crate) fn new(doc: &'a Document, local: &'a ModelState, file: Vec<FileBody<'a>>) -> Self {
+        Bodies { doc, local, file, moved: RefCell::default() }
+    }
+
+    /// The body a datum's or a frame's own face or edge is on. The model names those on the body
+    /// before placing occurrences.
+    fn named(&self, body: &str, origin_feature: u64) -> Result<(usize, &'a ModelBody), String> {
+        let own = self.file.iter().enumerate().filter_map(|(i, b)| match b {
+            FileBody::Own(b) => Some((i, *b)),
+            FileBody::Placed(_) => None,
+        });
+        let mut found = own.filter(|(_, b)| b.name == body && b.feature == origin_feature);
+        found.next().ok_or_else(|| format!("body `{body}` is not in the export"))
+    }
+
+    /// The body `body` a projected curve or point of `plane` comes from, where `link`'s name and
+    /// saved point are taken: on the body itself for one read from a placement of its own, else in
+    /// the frame of the plane's component.
+    fn linked(&self, plane: &AnnotationPlane, link: &Link, body: &str) -> Result<(usize, ModelBody), String> {
+        let missing = || format!("body `{body}` is not in the export");
+        let find = |name: &str| self.file.iter().position(|b| matches!(b, FileBody::Own(b) | FileBody::Placed(b) if b.name == name));
+        if let Some(placement) = &link.placement {
+            let own = self.local.body(body).ok_or_else(missing)?;
+            let name = WorldNames::new(self.doc, self.local).name(&own.name, self.doc.model_body_component(own), &placement.source);
+            return Ok((find(&name).ok_or_else(missing)?, own.clone()));
+        }
+        let index = find(body).ok_or_else(missing)?;
+        let (b, in_world) = match self.file.get(index).ok_or_else(missing)? {
+            FileBody::Own(b) => (b, false),
+            FileBody::Placed(b) => (b, true),
+        };
+        let seen = (plane.component, index);
+        if let Some(moved) = self.moved.borrow().get(&seen) {
+            return Ok((index, moved.clone()));
+        }
+        let moved = solidcraft_doc::body_seen_from(self.doc, self.local, plane.component, b, in_world);
+        let moved = moved.map_err(|e| format!("body `{body}` cannot be moved: {e}"))?;
+        self.moved.borrow_mut().insert(seen, moved.clone());
+        Ok((index, moved))
+    }
+}
+
 /// The export's body and face that `face` names.
-fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
+fn face_of(bodies: &Bodies, face: &ModelFace) -> Result<PmiFace, String> {
     if !face.path.is_empty() {
         return Err("it is on a part placed in an assembly; a flat export writes PMI for the design's own bodies".into());
     }
-    let (index, b) = bodies
-        .iter()
-        .enumerate()
-        .find(|(_, b)| b.name == face.body && b.feature == face.origin_feature)
-        .ok_or_else(|| format!("body `{}` is not in the export", face.body))?;
+    let (index, b) = bodies.named(&face.body, face.origin_feature)?;
     let found = annotated_face(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
     Ok(PmiFace { body: index, face: found })
 }
 
 /// The export's body and record edge that `edge` names: the one edge with that persistent name.
-fn edge_of(bodies: &[&ModelBody], edge: &ModelEdge) -> Result<PmiEdge, String> {
+fn edge_of(bodies: &Bodies, edge: &ModelEdge) -> Result<PmiEdge, String> {
     if !edge.path.is_empty() {
         return Err("it is on a part placed in an assembly; a flat export writes PMI for the design's own bodies".into());
     }
-    let (index, b) = bodies
-        .iter()
-        .enumerate()
-        .find(|(_, b)| b.name == edge.body && b.feature == edge.origin_feature)
-        .ok_or_else(|| format!("body `{}` is not in the export", edge.body))?;
+    let (index, b) = bodies.named(&edge.body, edge.origin_feature)?;
     let names = solidcraft_doc::naming::edge_names(b);
     let mut named = names.iter().enumerate().filter(|(_, n)| **n == edge.name).map(|(i, _)| i);
     match (named.next(), named.next()) {
@@ -114,23 +180,24 @@ fn edge_of(bodies: &[&ModelBody], edge: &ModelEdge) -> Result<PmiEdge, String> {
 /// The faces of the feature of size a Ø or R dimension on `plane` measures: the faces of the
 /// linked body that are not planes, found by the persistent names the projected circle keeps (an
 /// edge's name is its faces' names), else through the model point it was projected from.
-fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) -> Result<Vec<PmiFace>, String> {
+fn size_faces(bodies: &Bodies, plane: &AnnotationPlane, constraint: &str) -> Result<Vec<PmiFace>, String> {
     let sketch = &plane.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
         return Err("its dimension is not a ⌀ or R; other sizes are not written yet".into());
     };
-    circle_faces(bodies, sketch, curve)
+    circle_faces(bodies, plane, curve)
 }
 
-/// The faces a projected circle `curve` of `sketch` lies on, as [`size_faces`] finds them.
-fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<Vec<PmiFace>, String> {
+/// The faces a projected circle `curve` of `plane`'s sketch lies on, as [`size_faces`] finds them.
+fn circle_faces(bodies: &Bodies, plane: &AnnotationPlane, curve: usize) -> Result<Vec<PmiFace>, String> {
+    let sketch = &plane.sketch;
     let link = sketch.curves.get(curve).and_then(|x| x.link.as_deref()).and_then(|id| sketch.links.iter().find(|l| l.id == id));
     let Some(link) = link else { return Err("its dimension's circle is not projected from the model".into()) };
     let (LinkSource::Edge { body, at } | LinkSource::Face { body, at }) = &link.source else {
         return Err("its dimension's circle is not projected from a model edge or face".into());
     };
-    let (index, b) = bodies.iter().enumerate().find(|(_, b)| b.name == *body).ok_or_else(|| format!("body `{body}` is not in the export"))?;
+    let (index, b) = bodies.linked(plane, link, body)?;
     let name = match &link.source {
         LinkSource::Face { .. } => link.face_name.clone(),
         _ => link.edge_name.clone().or_else(|| link.curve_edges.first().cloned()),
@@ -139,7 +206,7 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
     let named: Vec<usize> = name
         .iter()
         .flat_map(|n| n.split('~').next().unwrap_or_default().split('|').map(str::to_owned).collect::<Vec<_>>())
-        .filter_map(|n| annotated_face(b, &n))
+        .filter_map(|n| annotated_face(&b, &n))
         .collect();
     let candidates: Vec<usize> = if named.is_empty() {
         (0..b.body.face_count()).filter(|f| b.body.point_lies_on_face(*f, *at, ON_FACE).ok().flatten().is_some()).collect()
@@ -163,9 +230,9 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
 /// The like features of the feature whose faces a `n×` Ø or R measures, each by its faces: the
 /// kernel finds them (`solidcraft_kernel::like_features`, whole round holes or bosses of one
 /// radius and length); the count names how many there are.
-fn like_features(bodies: &[&ModelBody], faces: &[PmiFace], n: u32) -> Result<Vec<Vec<PmiItem>>, String> {
+fn like_features(bodies: &Bodies, faces: &[PmiFace], n: u32) -> Result<Vec<Vec<PmiItem>>, String> {
     let Some(first) = faces.first() else { return Err("its feature has no faces".into()) };
-    let b = bodies.get(first.body).ok_or_else(|| "its body is not in the export".to_owned())?;
+    let Some(FileBody::Own(b) | FileBody::Placed(b)) = bodies.file.get(first.body) else { return Err("its body is not in the export".into()) };
     let groups = solidcraft_kernel::like_features(&b.body).map_err(|e| format!("its like features are not found: {e}"))?;
     let group = groups
         .iter()
@@ -179,7 +246,8 @@ fn like_features(bodies: &[&ModelBody], faces: &[PmiFace], n: u32) -> Result<Vec
 
 /// The model edge a dimension's end lies on: the edge a projected edge names, or for a projected
 /// face's boundary, the edge its curve `curve` (of the link's curves) was projected from.
-fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<usize>) -> Result<PmiItem, String> {
+fn end_edge(bodies: &Bodies, plane: &AnnotationPlane, link: &str, curve: Option<usize>) -> Result<PmiItem, String> {
+    let sketch = &plane.sketch;
     let link = sketch.links.iter().find(|l| l.id == link).ok_or_else(|| "one of its ends is not projected from the model".to_owned())?;
     let (body, at, name) = match &link.source {
         LinkSource::Edge { body, at } => (body, *at, link.edge_name.clone()),
@@ -187,11 +255,11 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
             let index = curve.and_then(|c| sketch.link_curves(&link.id).iter().position(|x| *x == c));
             (body, *at, index.and_then(|i| link.curve_edges.get(i)).filter(|n| !n.is_empty() && link.kind != LinkKind::Intersect).cloned())
         }
-        LinkSource::Vertex { body, at } => return end_vertex(bodies, body, *at, link.vertex_name.as_deref()),
+        LinkSource::Vertex { body, at } => return end_vertex(bodies, plane, link, body, *at),
         _ => return Err("one of its ends is not on a model edge or face".into()),
     };
-    let (index, b) = bodies.iter().enumerate().find(|(_, b)| b.name == *body).ok_or_else(|| format!("body `{body}` is not in the export"))?;
-    let names = solidcraft_doc::naming::edge_names(b);
+    let (index, b) = bodies.linked(plane, link, body)?;
+    let names = solidcraft_doc::naming::edge_names(&b);
     let named: Vec<usize> = name.iter().flat_map(|n| names.iter().enumerate().filter(move |(_, x)| *x == n).map(|(i, _)| i)).collect();
     let edge = match (named.as_slice(), &link.source) {
         ([edge], _) => *edge,
@@ -211,15 +279,15 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
     Ok(PmiItem::Edge(PmiEdge { body: index, edge }))
 }
 
-/// The model vertex a dimension's end was projected from: the one vertex with its persistent name,
-/// else the vertex at its saved point.
-fn end_vertex(bodies: &[&ModelBody], body: &str, at: cad_values::Vec3, name: Option<&str>) -> Result<PmiItem, String> {
-    let (index, b) = bodies.iter().enumerate().find(|(_, b)| b.name == body).ok_or_else(|| format!("body `{body}` is not in the export"))?;
-    let names = solidcraft_doc::naming::vertex_names(b);
-    let mut named = names.iter().enumerate().filter(|(_, n)| Some(n.as_str()) == name).map(|(i, _)| i);
+/// The model vertex a dimension's end on `plane` was projected from: the one vertex with its
+/// persistent name, else the vertex at its saved point.
+fn end_vertex(bodies: &Bodies, plane: &AnnotationPlane, link: &Link, body: &str, at: cad_values::Vec3) -> Result<PmiItem, String> {
+    let (index, b) = bodies.linked(plane, link, body)?;
+    let names = solidcraft_doc::naming::vertex_names(&b);
+    let mut named = names.iter().enumerate().filter(|(_, n)| Some(*n) == link.vertex_name.as_ref()).map(|(i, _)| i);
     let vertex = match (named.next(), named.next()) {
         (Some(found), None) => found,
-        _ => solidcraft_doc::naming::vertex_index_at(b, at)
+        _ => solidcraft_doc::naming::vertex_index_at(&b, at)
             .ok_or_else(|| format!("no corner of `{body}` is found where one of its ends was projected from"))?,
     };
     Ok(PmiItem::Vertex(PmiVertex { body: index, vertex }))
@@ -227,7 +295,7 @@ fn end_vertex(bodies: &[&ModelBody], body: &str, at: cad_values::Vec3, name: Opt
 
 /// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance or
 /// an angle between the model edges its two ends lie on.
-fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
+fn dimension(bodies: &Bodies, plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
     let qualifier = match c.role {
         DimensionRole::Normal => None,
         DimensionRole::Exact => Some(PmiQualifier::Theoretical),
@@ -249,7 +317,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     let point_end = |p: usize| -> Result<PmiItem, String> {
         // A circle's centre: the axis of the hole or boss the circle was projected from.
         if let Some(curve) = centre(p) {
-            let faces = circle_faces(bodies, sketch, curve)?;
+            let faces = circle_faces(bodies, plane, curve)?;
             let [face] = faces.as_slice() else {
                 return Err("one of its ends is a circle's centre whose circle lies on more than one curved face".into());
             };
@@ -262,11 +330,11 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
         let (link, curve) = ended
             .or_else(|| sketch.points.get(p).and_then(|x| x.link.clone()).map(|link| (link, None)))
             .ok_or_else(|| "one of its ends is not projected from the model".to_owned())?;
-        end_edge(bodies, sketch, &link, curve)
+        end_edge(bodies, plane, &link, curve)
     };
     let curve_end = |l: usize| -> Result<PmiItem, String> {
         let link = sketch.curves.get(l).and_then(|x| x.link.clone()).ok_or_else(|| "one of its ends is not projected from the model".to_owned())?;
-        end_edge(bodies, sketch, &link, Some(l))
+        end_edge(bodies, plane, &link, Some(l))
     };
     let (measured, value) = match c.kind {
         ConstraintKind::Diameter { value, .. } | ConstraintKind::Radius { value, .. } => {
@@ -318,7 +386,7 @@ fn fit_class(fit: &str) -> Result<PmiFit, String> {
 }
 
 /// The faces or edge a datum or frame controls.
-fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiItem>, String> {
+fn items(bodies: &Bodies, plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiItem>, String> {
     match controls {
         ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![PmiItem::Face(f)]),
         ModelControls::Edge { edge, .. } => edge_of(bodies, edge).map(|e| vec![PmiItem::Edge(e)]),
@@ -331,9 +399,8 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
     }
 }
 
-/// The PMI for `annotations` on the export's `bodies` (in export order), and the report of what
-/// it leaves out.
-pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
+/// The PMI for `annotations` on the export's `bodies`, and the report of what it leaves out.
+pub(crate) fn step_pmi(annotations: &Annotations, bodies: &Bodies) -> (StepPmi, PmiReport) {
     let mut pmi = StepPmi::default();
     let mut report = PmiReport::default();
     // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
@@ -377,7 +444,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
         }
     }
     for plane in &annotations.planes {
-        let standard = annotations.standard_in_use(plane.component, units);
+        let standard = annotations.standard_in_use(plane.component, &bodies.doc.units);
         for f in &plane.frames {
             let what = format!("{} frame {} on {}", f.characteristic.text(), f.id, plane.name);
             let written = (|| {
@@ -430,4 +497,110 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
     report.tolerances = pmi.tolerances.len();
     report.dimensions = pmi.dimensions.len();
     (pmi, report)
+}
+
+/// The parts of a component tree that PMI goes on.
+pub(crate) struct Tree<'a> {
+    /// The exact bodies of each component in the file, in export order, as the model has them.
+    pub(crate) bodies: HashMap<u64, Vec<&'a ModelBody>>,
+    /// The component each body of the design belongs to, by body name.
+    pub(crate) owners: HashMap<&'a str, u64>,
+    pub(crate) doc: &'a Document,
+    /// The model before placing occurrences.
+    pub(crate) local: &'a ModelState,
+}
+
+/// What a report calls `component`, whose datum letters are its own: its name, or `the design` for
+/// what belongs to no component.
+pub fn pmi_component(doc: &Document, component: u64) -> String {
+    match doc.components.iter().find(|c| c.id == component) {
+        Some(c) => c.name.clone(),
+        None if component == 0 => "the design".into(),
+        None => format!("component {component}"),
+    }
+}
+
+impl Tree<'_> {
+    /// Why what `controls` names on `plane` is not the plane's own component's alone: it is on
+    /// another component's body, or on one placed copy of a part.
+    fn reaches_out(&self, plane: &AnnotationPlane, controls: &ModelControls) -> Option<String> {
+        // Each body it is on, and whether as one placed copy.
+        let on: Vec<(&str, bool)> = match controls {
+            ModelControls::Face { face, .. } => vec![(&face.body, !face.path.is_empty())],
+            ModelControls::Edge { edge, .. } => vec![(&edge.body, !edge.path.is_empty())],
+            ModelControls::Dimension { constraint } => {
+                let c = plane.sketch.constraints.iter().find(|c| c.id == *constraint)?;
+                let links = plane.sketch.constraint_links(&c.kind);
+                links.into_iter().flat_map(|l| l.source.bodies().into_iter().map(|b| (b, l.placement.is_some()))).collect()
+            }
+        };
+        let elsewhere = on.iter().find_map(|(body, _)| self.owners.get(body).filter(|owner| **owner != plane.component).map(|owner| (body, owner)));
+        if let Some((body, owner)) = elsewhere {
+            return Some(format!(
+                "it is on body `{body}` of {}; a requirement on another component's body is not written yet",
+                pmi_component(self.doc, *owner)
+            ));
+        }
+        on.iter()
+            .find(|(_, copy)| *copy)
+            .map(|(body, _)| format!("it is on one placed copy of `{body}`; a requirement on one copy is not written yet"))
+    }
+}
+
+/// Takes every datum, frame and dimension `why_not` has a reason against off `plane`, with a line
+/// for each.
+fn take_off(plane: &mut AnnotationPlane, why_not: impl Fn(&AnnotationPlane, &ModelControls) -> Option<String>) -> Vec<String> {
+    let whole = plane.clone();
+    let mut lines = Vec::new();
+    let mut keeps = |what: String, controls: &ModelControls| match why_not(&whole, controls) {
+        Some(why) => {
+            lines.push(format!("{what} on {}: {why}", whole.name));
+            false
+        }
+        None => true,
+    };
+    plane.datums.retain(|d| keeps(format!("datum {}", d.letters), &d.controls));
+    plane.frames.retain(|f| keeps(format!("{} frame {}", f.characteristic.text(), f.id), &f.controls));
+    plane
+        .sketch
+        .constraints
+        .retain(|c| !c.kind.is_dimension() || keeps(format!("dimension {}", c.id), &ModelControls::Dimension { constraint: c.id.clone() }));
+    lines
+}
+
+/// The PMI of each component of `tree` for `annotations`, on that component's own bodies as
+/// [`step_pmi`] writes it, and the report of all of them: each annotation is counted once, and each
+/// line of what is left out names its component.
+pub(crate) fn step_pmi_by_component(annotations: &Annotations, tree: &Tree) -> (HashMap<u64, StepPmi>, PmiReport) {
+    let mut written = HashMap::new();
+    let mut report = PmiReport::default();
+    let mut components: Vec<u64> = Vec::new();
+    for plane in &annotations.planes {
+        if !components.contains(&plane.component) {
+            components.push(plane.component);
+        }
+    }
+    for component in components {
+        let mut own = Annotations {
+            standards: annotations.standards.clone(),
+            planes: annotations.planes.iter().filter(|p| p.component == component).cloned().collect(),
+        };
+        let bodies = tree.bodies.get(&component);
+        let mut lines = Vec::new();
+        for plane in &mut own.planes {
+            lines.extend(take_off(plane, |plane, controls| {
+                let out = tree.reaches_out(plane, controls);
+                out.or_else(|| bodies.is_none().then(|| "its component is not in the export".to_owned()))
+            }));
+        }
+        let bodies = bodies.into_iter().flatten().map(|b| FileBody::Own(b)).collect();
+        let (pmi, of) = step_pmi(&own, &Bodies::new(tree.doc, tree.local, bodies));
+        report.datums += of.datums;
+        report.tolerances += of.tolerances;
+        report.dimensions += of.dimensions;
+        let name = pmi_component(tree.doc, component);
+        report.not_written.extend(lines.into_iter().chain(of.not_written).map(|line| format!("{name}: {line}")));
+        written.insert(component, pmi);
+    }
+    (written, report)
 }
