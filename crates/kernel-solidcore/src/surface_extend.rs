@@ -1092,6 +1092,52 @@ struct Grown {
     free: BTreeSet<(usize, usize, u32)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`ask_smooth`] asked the kernel on this thread.
+    static SMOOTH_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether each of `sides` not in `smooth` yet is smooth ([`crate::blend::smooth_joins`]), put
+/// there: all in one call, since each call copies the whole body (#38872).
+fn ask_smooth(body: &Body, sides: impl IntoIterator<Item = usize>, smooth: &mut BTreeMap<usize, bool>) -> Result<()> {
+    let new: BTreeSet<usize> = sides.into_iter().filter(|side| !smooth.contains_key(side)).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    SMOOTH_ASKED.with(|asked| asked.set(asked.get() + 1));
+    let new: Vec<usize> = new.into_iter().collect();
+    smooth.extend(new.iter().copied().zip(crate::blend::smooth_joins(body, &new)?));
+    Ok(())
+}
+
+/// The sides, each between two faces, that growing past `from` (edge, face) lengthens; with
+/// `on`, also those lengthened if every one of them is smooth, so that the growth goes on from
+/// face to face. A side whose place in its face can't be read is left out: [`grown`] says why
+/// when it comes to it.
+fn sides_ahead(r: &brep::Brep, from: &[(usize, usize)], on: bool) -> BTreeSet<usize> {
+    let (mut sides, mut seen) = (BTreeSet::new(), BTreeSet::new());
+    let mut todo = from.to_vec();
+    while let Some((e, f)) = todo.pop() {
+        if seen.len() >= MAX_PICKS || !seen.insert((e, f)) {
+            continue;
+        }
+        for (side, at) in next_to(r, f, e).unwrap_or_default() {
+            let Some([a, b]) = r.edges.get(side).map(|edge| edge.uses.as_slice()) else { continue };
+            let Some(g) = [a.face, b.face].into_iter().map(|g| g as usize).find(|g| *g != f) else { continue };
+            sides.insert(side);
+            if on
+                && let Ok(cont) = continuing(r, g, side, at)
+                && r.edges.get(cont).is_some_and(|edge| edge.uses.len() == 1)
+            {
+                todo.push((cont, g));
+            }
+        }
+    }
+    sides
+}
+
 /// The boundary edges each face grows past (by face): the `picked` ones (edge, face), and those
 /// that continue a grown edge across a side it lengthens onto a face meeting its own tangent
 /// there (solidcore's exact test, [`crate::blend::smooth_joins`]). A side lengthening along a
@@ -1108,6 +1154,7 @@ struct Grown {
 /// that corner (the two extensions would cross: that is two faces extended at each other).
 fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown> {
     let mut smooth: BTreeMap<usize, bool> = BTreeMap::new();
+    ask_smooth(body, sides_ahead(r, picked, false), &mut smooth)?;
     let mut grow: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     let mut free: BTreeSet<(usize, usize, u32)> = BTreeSet::new();
     let mut todo = picked.to_vec();
@@ -1133,13 +1180,14 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown
             // A seam: the face lengthens along it on both sides at once.
             let Some(g) = other else { continue };
             let cont = continuing(r, g, side, at)?;
-            let is_smooth = match smooth.get(&side) {
-                Some(&known) => known,
-                None => {
-                    let known = crate::blend::smooth_joins(body, &[side])?.first().copied().unwrap_or(false);
-                    *smooth.entry(side).or_insert(known)
-                }
-            };
+            if !smooth.contains_key(&side) {
+                // The growth has gone on across a smooth side: ask for the rest of its way too.
+                let mut from = todo.clone();
+                from.push((e, f));
+                let ahead = sides_ahead(r, &from, true);
+                ask_smooth(body, ahead.into_iter().chain([side]), &mut smooth)?;
+            }
+            let is_smooth = smooth.get(&side).copied().unwrap_or(false);
             // `g` goes on past the corner into an edge it shares with another face: it can't grow
             // there, so the face grows alone, its side running on free.
             if !matches!(record_edge(r, cont)?.uses.as_slice(), [only] if only.r#loop == 0) {
@@ -4210,6 +4258,47 @@ mod tests {
         let both = extend_surface(&s, &[Vec3::new(5.0, 0.0, 20.0), Vec3::new(10.0, 5.0, 20.0)], &natural(5.0)).unwrap();
         assert!(rel(area(&both), 500.0) < 1e-9, "{}", area(&both));
         assert_eq!((both.face_count(), edges(&both)), (2, edges(&s)));
+    }
+
+    /// #38872: which sides are smooth is asked in one call however many edges are picked, and in one
+    /// more where the growth goes on across smooth sides by itself, however far. A zigzag of 40
+    /// faces √2 by 10, every top edge 1 up; and a wave of 40 tangent arcs, one top edge 1 up,
+    /// which takes the rest along.
+    #[test]
+    fn smooth_sides_are_asked_for_together() {
+        let asked = || SMOOTH_ASKED.with(|asked| asked.replace(0));
+        let point = |k: usize| Vec2::new(k as f64, (k % 2) as f64);
+        let zigzag = (0..40).map(|k| Seg2::Line { a: point(k), b: point(k + 1) }).collect();
+        let s = crate::extrude_sheet(&Plane::XY, &[zigzag], 0.0, 10.0).unwrap();
+        assert_eq!(s.face_count(), 40);
+        let tops: Vec<Vec3> = (0..40).map(|k| Vec3::new(k as f64 + 0.5, 0.5, 10.0)).collect();
+        asked();
+        let out = extend_surface(&s, &tops, &natural(1.0)).unwrap();
+        assert_eq!(asked(), 1);
+        assert!(rel(area(&out), 40.0 * SQRT_2 * 11.0) < 1e-9, "{}", area(&out));
+        assert_eq!((out.face_count(), edges(&out)), (40, edges(&s)));
+
+        // Arcs of radius 10 and half a radian, turning left and right by turns, each 5 long.
+        let (mut at, mut heading) = (Vec2::ZERO, 0.0);
+        let mut middles = Vec::new();
+        let wave = (0..40)
+            .map(|k| {
+                let left = if k % 2 == 0 { 1.0 } else { -1.0 };
+                let on = |from: Vec2, angle: f64| from + Vec2::new(angle.det_cos(), angle.det_sin()) * 10.0;
+                let (start, sweep) = (heading - left * FRAC_PI_2, left * 0.5);
+                let center = on(at, start + PI);
+                middles.push(on(center, start + 0.5 * sweep));
+                (at, heading) = (on(center, start + sweep), heading + sweep);
+                Seg2::Arc { center, radius: 10.0, start, sweep }
+            })
+            .collect();
+        let wave = crate::extrude_sheet(&Plane::XY, &[wave], 0.0, 10.0).unwrap();
+        assert_eq!(wave.face_count(), 40);
+        let pick = middles[20];
+        asked();
+        let out = extend_surface(&wave, &[Vec3::new(pick.x, pick.y, 10.0)], &natural(1.0)).unwrap();
+        assert_eq!(asked(), 2);
+        assert!(rel(area(&out), 40.0 * 5.0 * 11.0) < 1e-4, "{}", area(&out)); // (measured on meshes)
     }
 
     /// The issue's corner (#31079): a floor (the 20 square on XY), wall A on x = 0 and a spline
