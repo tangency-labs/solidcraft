@@ -13936,4 +13936,22 @@ fn a_groin_round_builds_where_its_refined_skin_is_refused() {
     run(&mut s, "solid.fillet", json!({"body": "V0", "edges": edges, "radius": 1.2, "tangent_chain": false}));
     let rounded = volume(&mut s);
     assert!(rounded < sharp && (rounded - 2.818584).abs() < 1e-4, "{sharp} {rounded}");
+
+    // All four groins of an arc's vault across a spline's: refused at some of these sizes both
+    // with the refined skin and with the ordinary one where that was not the skin of before point
+    // ends were refined, its spans split where they miss the radius. The volumes are that skin's.
+    let first = (15.401, 3.3381999999999996, 107.807, [10.8446, 10.46175789349184, 9.264366418281316, 7.068029854431659, 3.3381999999999987]);
+    let second = (6.561, 2.7799, 45.927, [4.9199, 4.798347095119192, 4.425354411200077, 3.772771163903629, 2.7798999999999996]);
+    for ((w, foot, long, heights), radius, expected) in
+        [(first, 1.22562, 6995.441918), (first, 1.238, 6995.383131), (first, 1.25038, 6995.323725), (second, 1.078, 668.719361)]
+    {
+        let mut s = Session::default();
+        let arc = json!({"start": [-w, foot], "through": [0, heights[0]], "end": [w, foot]});
+        vaults(&mut s, w, foot, long, ("sketch.arc.three_point", arc), spline(w, heights));
+        let (a, z) = (w / 2., heights[2]);
+        let edges = json!([[a, a, z], [a, -a, z], [-a, a, z], [-a, -a, z]]);
+        run(&mut s, "solid.fillet", json!({"body": "V0", "edges": edges, "radius": radius, "tangent_chain": false}));
+        let rounded = volume(&mut s);
+        assert!((rounded - expected).abs() < 1e-3, "{radius}: {rounded}");
+    }
 }

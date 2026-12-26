@@ -127,7 +127,8 @@
 //!   B-spline curves changed in place as upstream (knot insertion and synchronisation),
 //!   except that the circular generator's synchronisation keeps every curve's shape and
 //!   knots (`synchronize_section_curves`, where upstream removes and moves knots) and
-//!   refuses a knot union closer than `EFF_ZERO_PARAM`, leaving the curves as they were.
+//!   refuses a knot union closer than `EFF_ZERO_PARAM`, leaving the curves as they were
+//!   (upstream's where the ordinary skin is asked for, `with_ordinary_point_skins`).
 //!   The circular generator's `CreateSurfaceFromCurves` takes the centre line as a
 //!   [`Curve`] of an `SmBSplineCurve` kind, so `GetDegree` / `IsLine` / `IsArc` /
 //!   `Evaluate` / `GetNaturalInterval` dispatch on its kind as upstream's virtual calls
@@ -156,6 +157,7 @@ use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
 use crate::blend::fillet_solver::p1::{
     ExtensionCorners, FilletSolverOps, FilletSphereSolveEnfo, FilletSurfaceGenerator,
 };
+use crate::blend::fillet_standard_solver::p2::refines_point_skins;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p5::is_arc_base;
 use crate::curve::curve::{Curve, CurveKind};
@@ -2547,6 +2549,9 @@ fn nurb_part_mut(c: &mut Curve) -> Result<Option<&mut BSplineCurve>> {
 /// moves a knot under its curve, by as much as that changes the curve. The curves are
 /// replaced only once all three are made and accepted: the centre line's NURB is read
 /// without editing it (an analytic line's is made on a copy), and is installed only then.
+///
+/// Where the ordinary skin is asked for ([`refines_point_skins`]) this is upstream's: rails of
+/// different knot counts through `SyncronizeKnotsOfCurves`, the others as they are.
 fn synchronize_section_curves(
     rail1: &mut BSplineCurve,
     rail2: &mut BSplineCurve,
@@ -2557,6 +2562,27 @@ fn synchronize_section_curves(
     let axis = bspline_part(centre)?.ok_or_else(not_kind)?;
     let domain = rail1.natural_interval();
     let span = axis.natural_interval();
+    let knots = rail1.knots(None)?;
+    let same_domain = domain == rail2.natural_interval();
+    let covered = !(same_domain
+        && (span.min() > domain.min() || span.max() < domain.max())
+        // A line extrapolates analytically even when its backing NURB clamps.
+        && !matches!(centre.kind(), CurveKind::Line(_))
+        && !axis.is_out_of_bounds_enabled());
+    let shared = same_domain && knots == rail2.knots(None)? && rail1.degree()? == rail2.degree()?;
+    if covered && shared {
+        return Ok(knots.0);
+    }
+    if !refines_point_skins() {
+        if knots.0.len() != rail2.knots(None)?.0.len() {
+            let axis = nurb_part_mut(centre)?.ok_or_else(not_kind)?;
+            let mut curves = [&mut *rail1, &mut *rail2, &mut *axis].map(core::mem::take);
+            let made = BSplineCurve::synchronize_knots_of_curves(&mut curves, EFF_ZERO_SQRT);
+            [*rail1, *rail2, *axis] = curves;
+            made?;
+        }
+        return Ok(knots.0);
+    }
     // Rails already sharing a domain use the centre at their parameters.
     // Reparameterising a longer or shorter centre changes even sections
     // inside the common interval. Keep its original evaluation law.
@@ -2564,23 +2590,12 @@ fn synchronize_section_curves(
     // its internal breaks into their union can merge distinct stations.
     // A single span contributes no internal knots and can still be
     // refined onto the common knot vector as before.
-    let same_domain = domain == rail2.natural_interval();
-    if same_domain
-        && (span.min() > domain.min() || span.max() < domain.max())
-        // A line extrapolates analytically even when its backing NURB clamps.
-        && !matches!(centre.kind(), CurveKind::Line(_))
-        && !axis.is_out_of_bounds_enabled()
-    {
+    // Even rails that need no knot union must be covered by their centre.
+    if !covered {
         return Err(SolidError::invalid_input(
             OP_CIRC,
             "the centre does not cover the rail parameters",
         ));
-    }
-    // Even rails that need no knot union must be covered by their centre.
-    // Equal knot counts alone do not imply equal stations or multiplicities.
-    let knots = rail1.knots(None)?;
-    if same_domain && knots == rail2.knots(None)? && rail1.degree()? == rail2.degree()? {
-        return Ok(knots.0);
     }
     let keep_centre = same_domain
         && (span != domain
@@ -4400,7 +4415,12 @@ impl CircularCrossSectionFsg {
                 let (_, w) = rail.control_point(ControlPointForm::EuclideanRational, idx)?;
                 rail.set_control_point(ControlPointForm::EuclideanRational, idx, meet, w)?;
             }
-            *point_end = !ball_radius_varies && !self.approximate_arcs && !self.complement;
+            // The ordinary skin (`with_ordinary_point_skins`) takes none of what a point end
+            // is given below.
+            *point_end = !ball_radius_varies
+                && !self.approximate_arcs
+                && !self.complement
+                && refines_point_skins();
         }
         let refine_ends = |left: &mut BSplineCurve,
                            right: &mut BSplineCurve,
@@ -4444,9 +4464,12 @@ impl CircularCrossSectionFsg {
         let close = if (sweep || revolve) && !need_g1_continuity {
             None
         } else {
-            knots_fixup_would_move(original.0.nurb_ref()?.knots(), EFF_ZERO_PARAM).or(
-                knots_fixup_would_move(original.1.nurb_ref()?.knots(), EFF_ZERO_PARAM),
-            )
+            knots_fixup_would_move(original.0.nurb_ref()?.knots(), EFF_ZERO_PARAM)
+                .or(knots_fixup_would_move(
+                    original.1.nurb_ref()?.knots(),
+                    EFF_ZERO_PARAM,
+                ))
+                .filter(|_| refines_point_skins())
         };
         // A grouped last knot can precede the end it represents.
         // Always build the last analytic section at the actual end.
@@ -4566,7 +4589,9 @@ impl CircularCrossSectionFsg {
         // Every surface must span both rails. Interior stations can be omitted
         // for unequal radii, but no section can replace a missing end.
         let ivl = rail1.natural_interval();
-        if params.first() != Some(&ivl.min()) || params.last() != Some(&ivl.max()) {
+        if (params.first() != Some(&ivl.min()) || params.last() != Some(&ivl.max()))
+            && refines_point_skins()
+        {
             return Err(SolidError::blend_trace(
                 OP,
                 TraceFailure::TooFewCrossSections {
@@ -4590,7 +4615,8 @@ impl CircularCrossSectionFsg {
                         &[t],
                         centre,
                         approx_tol_3d,
-                    )?)
+                    )?
+                    && refines_point_skins())
             })?;
             // Each tip has its own weight limit by now. Keep the join of two
             // equal arcs C1 between the stations too (#3750).
@@ -4797,6 +4823,7 @@ impl CircularCrossSectionFsg {
                             .at_most(approx_tol_3d * 0.5)
                             .is_yes()
                     })
+                    && refines_point_skins()
                 {
                     return Err(SolidError::blend(
                         OP_CIRC,
@@ -4938,6 +4965,7 @@ impl CircularCrossSectionFsg {
                     && arcs.most == 2
                     && (radius1 - radius2).abs() > ANALYTIC_TOL
                     && Self::has_point_end([rail1, rail2], approx_tol_3d)?
+                    && refines_point_skins()
                 {
                     current.insert_one_knot(current.natural_interval().evaluate(0.5), 2)?;
                     continue;

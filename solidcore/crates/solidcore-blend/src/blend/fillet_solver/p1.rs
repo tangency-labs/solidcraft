@@ -129,6 +129,7 @@ use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_standard_solver::p1::{
     CircularCrossSectionFsg, LinearCrossSectionFsg, VariableRadiusFs,
 };
+use crate::blend::fillet_standard_solver::p2::ordinary_point_skins_asked;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::iso_curve::IsoCurve;
 use crate::error::blend::{BaseSolverMethod, BlendFailure, SolverFailure};
@@ -483,7 +484,8 @@ impl FilletSurfaceGenerator {
             // contact wants a radius bound. Between two such supports take the
             // full refinement. Opposite an analytic wall a rail need not be the
             // foot of the ball (WR-698), so there try only a short one. Without
-            // a proof the ordinary skin stands either way (#3750).
+            // a proof the ordinary skin stands either way (#3750). Where that one is asked
+            // for, its spans are split as they were before either refinement.
             if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
                 let fitted = surfaces.map(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
@@ -493,7 +495,9 @@ impl FilletSurfaceGenerator {
                 if let Some([r, _]) = radius.filter(|_| fitted.contains(&true)) {
                     if CircularCrossSectionFsg::has_point_end([rail1, rail2], approx_tol_3d)? {
                         let rails = [rail1, rail2];
-                        let skin = if fitted == [true; 2] {
+                        let skin = if ordinary_point_skins_asked() {
+                            g.create_radius_split_skin(k, approx_tol_3d, r, center, rails)?
+                        } else if fitted == [true; 2] {
                             let [a, b] = rails;
                             let ends = [&mut *a, &mut *b];
                             match g.create_radius_checked_skin(k, approx_tol_3d, r, center, ends) {
