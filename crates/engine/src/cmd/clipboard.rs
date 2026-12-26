@@ -295,8 +295,76 @@ fn pasted_participants(
     (taken, left)
 }
 
+/// The construction planes and faces that `f`'s 3D constraints are held to, for its copy (#40172): the
+/// copied one when the paste copied it before `f`, else the same one while it is there before the
+/// marker. The paste moves the wires by `translate` after `frame`, which takes them to the target's
+/// coordinates; one left behind stays where it is.
+fn held_planes(
+    s: &Session,
+    f: &Feature,
+    (frame, moved): (&solidcraft_doc::Mat, &solidcraft_doc::Mat),
+    translate: Option<Vec3>,
+    (sketches, bodies): (&BTreeMap<u64, u64>, &BTreeMap<String, String>),
+    renames: &BTreeMap<String, String>,
+) -> super::clipboard_foreign::HeldPlanes {
+    use solidcraft_sketch::{LinkSource, PlaneOf};
+    let FeatureKind::Sketch { sketch, .. } = &f.kind else { return Default::default() };
+    let state = s.model.state();
+    let built = state.sketch(f.id);
+    // A further placement's body (`Block (Part:2)`) is in the placed model only.
+    let world = std::cell::OnceCell::new();
+    let placed = |name: &str| world.get_or_init(|| s.world_state().ok()).as_ref().and_then(|w| w.body(name));
+    let there = |id: u64| s.doc.features.iter().take(s.doc.marker.unwrap_or(usize::MAX)).any(|x| x.id == id);
+    let keep = |c: &solidcraft_sketch::WireConstraint| {
+        let original = c.kind.model_plane()?;
+        let mut plane = original.clone();
+        let copied = match &mut plane.source {
+            LinkSource::ConstructionPlane { feature } => match sketches.get(feature) {
+                Some(copy) => {
+                    *feature = *copy;
+                    true
+                }
+                None if there(*feature) => false,
+                None => return None,
+            },
+            LinkSource::Face { body, at } => {
+                let now = renames.get(body).unwrap_or(body);
+                // A copied body whose original is gone is in `bodies` by the name it was copied with.
+                match bodies.get(now).or_else(|| bodies.get(body).filter(|_| state.body(now).is_none())) {
+                    Some(copy) => {
+                        plane.face_name = plane.face_name.map(|name| solidcraft_doc::remap_topology(&name, sketches, bodies));
+                        *at = solidcraft_doc::apply_point(moved, *at);
+                        *body = copy.clone();
+                        true
+                    }
+                    None => {
+                        *at = solidcraft_doc::apply_point(frame, *at);
+                        solidcraft_doc::naming::face_on_body(state.body(now).or_else(|| placed(now))?, plane.face_name.as_ref()?, *at)?;
+                        *body = now.clone();
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        let shift = match translate.filter(|&t| !copied && t != Vec3::ZERO) {
+            None => 0.0,
+            Some(by) => {
+                // Where the plane is: as the original is built, else as it was when it was copied.
+                let live = built.and_then(|b| b.sketch.wire_constraints.iter().find(|x| x.id == c.id)).and_then(|x| x.kind.model_plane());
+                let at = live.filter(|p| *p == original && p.resolved.is_some()).unwrap_or(original);
+                let (_, normal) = PlaneOf::Model(Box::new(at.clone())).frame()?;
+                solidcraft_kernel::affine::distance_along([0.0; 3], solidcraft_doc::apply_vector(frame, normal).into(), by.into())
+            }
+        };
+        (plane.resolved, plane.resolved_face) = (None, None);
+        Some((c.id.clone(), (plane, shift)))
+    };
+    sketch.wire_constraints.iter().filter_map(keep).collect()
+}
+
 /// `names` in one line, the first five by name.
-fn short_list(names: &[String]) -> String {
+pub(super) fn short_list(names: &[String]) -> String {
     let shown = names.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
     if names.len() > 5 { format!("{shown} and {} more", names.len() - 5) } else { shown }
 }
@@ -545,6 +613,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 name
             })
             .collect();
+        let held = held_planes(s, &f, (frame, &m), translate, (&sketches, &bodies), &renames);
+        let mut dropped = Vec::new();
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
             // Each dimension of the copy gets its own parameter, with the same expression.
@@ -578,7 +648,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     *param = Some(fresh);
                 }
             }
-            super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
+            dropped = super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift, held)?;
         }
         if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
@@ -639,6 +709,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
+        notices.extend(super::clipboard_foreign::dropped_notice(&new_name, &f.name, &dropped));
         // Moved away from the bodies it is held to, it may lie over others it leaves alone.
         if translate.is_some_and(|t| t != Vec3::ZERO) && !left.is_empty() {
             notices.push(format!("{new_name} changes only the bodies {} does: {}", f.name, short_list(&left)));
