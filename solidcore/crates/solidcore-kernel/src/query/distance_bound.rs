@@ -34,6 +34,9 @@ pub use crate::surface::distance_bound::{
 /// distance and winding checks.
 const MAX_CURVE_SPLITS: usize = 256;
 
+/// Operation label for cancellation errors during trimmed-planar boundary proofs.
+const TRIMMED_OP: &str = "query::distance_bound::trimmed_planar_face_distance_lower_bound";
+
 /// A certified lower bound of the distance from `p` to face `f` of `b`: no point of the face
 /// is nearer to `p`. The face is bounded by its surface over the face's UV box (its trims
 /// lie inside it): [`surface_distance_lower_bound`] on them; when a planar face's untrimmed UV
@@ -91,6 +94,7 @@ pub fn trimmed_planar_face_distance_lower_bound(
     p: Point3,
     want: f64,
 ) -> Result<Option<f64>> {
+    k.check_cancelled(TRIMMED_OP)?;
     if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && want.is_finite() && want >= 0.0) {
         return Ok(None);
     }
@@ -115,7 +119,8 @@ pub fn trimmed_planar_face_distance_lower_bound(
     let mut min_dist = f64::INFINITY;
     for lp in &closed_loops {
         for seg in lp {
-            let Some(d) = seg_3d_distance_lower_bound(seg, p, want) else {
+            k.check_cancelled(TRIMMED_OP)?;
+            let Some(d) = seg_3d_distance_lower_bound(k, seg, p, want)? else {
                 return Ok(None);
             };
             min_dist = min_dist.min(d);
@@ -129,7 +134,8 @@ pub fn trimmed_planar_face_distance_lower_bound(
     }
     // 2. Certify that `q` is strictly outside `f` via exact integer winding on 4 Pythagorean rays.
     for (rc, rs) in WINDING_RAYS {
-        match certified_winding(&closed_loops, &proj, q, rc, rs) {
+        k.check_cancelled(TRIMMED_OP)?;
+        match certified_winding(k, &closed_loops, &proj, q, rc, rs)? {
             RayOutcome::Exact(0) => return Ok(Some(min_dist)),
             RayOutcome::Exact(_) => return Ok(None),
             RayOutcome::Ambiguous => {}
@@ -247,6 +253,7 @@ fn collect_closed_loops(
     for &count in &loops.edge_counts {
         let mut raw_segs = Vec::new();
         for _ in 0..count {
+            k.check_cancelled(TRIMMED_OP)?;
             let Some((e, orient)) = iter.next() else {
                 return Ok(None);
             };
@@ -261,6 +268,7 @@ fn collect_closed_loops(
         let mut closed = Vec::new();
         let n = raw_segs.len();
         for i in 0..n {
+            k.check_cancelled(TRIMMED_OP)?;
             let Some(cur) = raw_segs.get(i) else {
                 return Ok(None);
             };
@@ -390,7 +398,10 @@ fn nurb_to_bezier_segs(
             Err(_) => return Ok(None),
         }
     };
-    let mut net_size = 0.0_f64;
+    let mut hom_size = 0.0_f64;
+    let mut w_min = f64::INFINITY;
+    let mut w_max = 0.0_f64;
+    let mut euclid_size = 0.0_f64;
     let mut hom = Vec::new();
     for cp in trimmed.cpts() {
         if cp.z == NOZ {
@@ -400,21 +411,19 @@ fn nurb_to_bezier_segs(
         if !(cp.x.is_finite() && cp.y.is_finite() && cp.z.is_finite() && w.is_finite() && w > 0.0) {
             return Ok(None);
         }
-        net_size = net_size
+        let (ex, ey, ez) = (cp.x / w, cp.y / w, cp.z / w);
+        if !(ex.is_finite() && ey.is_finite() && ez.is_finite()) {
+            return Ok(None);
+        }
+        hom_size = hom_size
             .max(cp.x.abs())
             .max(cp.y.abs())
             .max(cp.z.abs())
-            .max(w.abs());
+            .max(w);
+        w_min = w_min.min(w);
+        w_max = w_max.max(w);
+        euclid_size = euclid_size.max(ex.abs()).max(ey.abs()).max(ez.abs());
         hom.push([cp.x, cp.y, cp.z, w]);
-    }
-    let mut form_err = gamma(16 * (deg + 1)) * net_size;
-    if let Some(o) = analytic_origin {
-        let far = o.x.abs().max(o.y.abs()).max(o.z.abs());
-        form_err += gamma(32) * (2.0 * net_size + far);
-    }
-    let pad = round_up(tol_e + form_err);
-    if !pad.is_finite() {
-        return Ok(None);
     }
     let mut spans = match bezier_spans(deg, trimmed.knots(), &hom) {
         Ok(s) => s,
@@ -422,6 +431,35 @@ fn nurb_to_bezier_segs(
         Err(_) => return Ok(None),
     };
     if spans.is_empty() {
+        return Ok(None);
+    }
+    for span in &spans {
+        for &[hx, hy, hz, w] in span {
+            if !(hx.is_finite() && hy.is_finite() && hz.is_finite() && w.is_finite() && w > 0.0) {
+                return Ok(None);
+            }
+            let (ex, ey, ez) = (hx / w, hy / w, hz / w);
+            if !(ex.is_finite() && ey.is_finite() && ez.is_finite()) {
+                return Ok(None);
+            }
+            hom_size = hom_size.max(hx.abs()).max(hy.abs()).max(hz.abs()).max(w);
+            w_min = w_min.min(w);
+            w_max = w_max.max(w);
+            euclid_size = euclid_size.max(ex.abs()).max(ey.abs()).max(ez.abs());
+        }
+    }
+    let mut hom_err = gamma(16 * (deg + 1)) * hom_size;
+    if let Some(o) = analytic_origin {
+        let far = o.x.abs().max(o.y.abs()).max(o.z.abs());
+        hom_err += gamma(32) * (2.0 * hom_size + far * w_max.max(1.0));
+    }
+    let Some(coord_err) = quotient_error(hom_err, w_min, euclid_size) else {
+        return Ok(None);
+    };
+    // Per-coordinate L_inf error converted to Euclidean L2 error by an upper bound on sqrt(3).
+    let form_err = round_up(1.732_050_807_568_877_4 * coord_err);
+    let pad = round_up(tol_e + form_err);
+    if !(pad.is_finite() && pad >= 0.0) {
         return Ok(None);
     }
     if orient == OrientType::Opposite {
@@ -436,16 +474,27 @@ fn nurb_to_bezier_segs(
 }
 
 /// Certified 3D distance lower bound from `p` to a segment `seg`, minus `seg.pad`.
-fn seg_3d_distance_lower_bound(seg: &Seg3D, p: Point3, want: f64) -> Option<f64> {
+fn seg_3d_distance_lower_bound(
+    k: &Kernel,
+    seg: &Seg3D,
+    p: Point3,
+    want: f64,
+) -> Result<Option<f64>> {
     let raw = match seg.ctrl.as_slice() {
-        &[a, c] => line_3d_distance_lower_bound(a, c, p)?,
+        &[a, c] => match line_3d_distance_lower_bound(a, c, p) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
         ctrl if ctrl.len() >= 3 => {
-            bezier_3d_distance_lower_bound(ctrl, p, round_up(want + seg.pad))?
+            match bezier_3d_distance_lower_bound(k, ctrl, p, round_up(want + seg.pad))? {
+                Some(v) => v,
+                None => return Ok(None),
+            }
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     let d = round_down(raw - seg.pad);
-    d.is_finite().then_some(d.max(0.0))
+    Ok(d.is_finite().then_some(d.max(0.0)))
 }
 
 /// Exact interval lower bound on the Euclidean distance from `p` to the straight line segment
@@ -556,24 +605,40 @@ fn split_ivl_bezier<const K: usize>(ctrl: &[[Ivl; K]]) -> Option<SplitBezier<K>>
 
 /// Certified 3D distance lower bound from `p` to a rational 3D Bézier curve via interval
 /// de Casteljau subdivision.
-fn bezier_3d_distance_lower_bound(ctrl: &[[f64; 4]], p: Point3, want: f64) -> Option<f64> {
+fn bezier_3d_distance_lower_bound(
+    k: &Kernel,
+    ctrl: &[[f64; 4]],
+    p: Point3,
+    want: f64,
+) -> Result<Option<f64>> {
     let pv = box3::boxed(p.to_array());
     let init: Vec<[Ivl; 4]> = ctrl
         .iter()
         .map(|&[x, y, z, w]| [Ivl::from(x), Ivl::from(y), Ivl::from(z), Ivl::from(w)])
         .collect();
-    let lower = bez3_hull_lower(&init, pv)?;
+    let Some(lower) = bez3_hull_lower(&init, pv) else {
+        return Ok(None);
+    };
     let mut heap = BinaryHeap::new();
     heap.push(Bez3Node { ctrl: init, lower });
     for _ in 0..MAX_CURVE_SPLITS {
-        let top = heap.peek()?;
+        k.check_cancelled(TRIMMED_OP)?;
+        let Some(top) = heap.peek() else {
+            return Ok(None);
+        };
         if top.lower >= want {
-            return Some(top.lower);
+            return Ok(Some(top.lower));
         }
-        let node = heap.pop()?;
-        let (left, right) = split_ivl_bezier(&node.ctrl)?;
-        let l_lo = bez3_hull_lower(&left, pv)?;
-        let r_lo = bez3_hull_lower(&right, pv)?;
+        let Some(node) = heap.pop() else {
+            return Ok(None);
+        };
+        let Some((left, right)) = split_ivl_bezier(&node.ctrl) else {
+            return Ok(None);
+        };
+        let (Some(l_lo), Some(r_lo)) = (bez3_hull_lower(&left, pv), bez3_hull_lower(&right, pv))
+        else {
+            return Ok(None);
+        };
         heap.push(Bez3Node {
             ctrl: left,
             lower: l_lo,
@@ -583,7 +648,7 @@ fn bezier_3d_distance_lower_bound(ctrl: &[[f64; 4]], p: Point3, want: f64) -> Op
             lower: r_lo,
         });
     }
-    heap.peek().map(|n| n.lower)
+    Ok(heap.peek().map(|n| n.lower))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,29 +660,31 @@ enum RayOutcome {
 /// Certified integer winding number of `q` with respect to all closed loops on ray direction
 /// `(rc, rs)`.
 fn certified_winding(
+    k: &Kernel,
     loops: &[Vec<Seg3D>],
     proj: &PlaneProj,
     q: [Ivl; 2],
     rc: f64,
     rs: f64,
-) -> RayOutcome {
+) -> Result<RayOutcome> {
     let c_ivl = Ivl::from(rc);
     let s_ivl = Ivl::from(rs);
     let mut total = 0_i32;
     for lp in loops {
         for seg in lp {
-            match seg_ray_winding(seg, proj, q, c_ivl, s_ivl, rc, rs) {
+            k.check_cancelled(TRIMMED_OP)?;
+            match seg_ray_winding(k, seg, proj, q, c_ivl, s_ivl, rc, rs)? {
                 RayOutcome::Exact(delta) => {
                     let Some(sum) = total.checked_add(delta) else {
-                        return RayOutcome::Ambiguous;
+                        return Ok(RayOutcome::Ambiguous);
                     };
                     total = sum;
                 }
-                RayOutcome::Ambiguous => return RayOutcome::Ambiguous,
+                RayOutcome::Ambiguous => return Ok(RayOutcome::Ambiguous),
             }
         }
     }
-    RayOutcome::Exact(total)
+    Ok(RayOutcome::Exact(total))
 }
 
 /// Widens interval `x` symmetrically by `pad >= 0` using outward rounding.
@@ -631,6 +698,7 @@ fn widen_ivl(x: Ivl, pad: f64) -> Option<Ivl> {
 }
 
 fn seg_ray_winding(
+    k: &Kernel,
     seg: &Seg3D,
     proj: &PlaneProj,
     q: [Ivl; 2],
@@ -638,11 +706,11 @@ fn seg_ray_winding(
     s_ivl: Ivl,
     rc: f64,
     rs: f64,
-) -> RayOutcome {
+) -> Result<RayOutcome> {
     let pad_u = round_up((rc.abs() * proj.scale_u + rs.abs() * proj.scale_v) * seg.pad);
     let pad_v = round_up((rs.abs() * proj.scale_u + rc.abs() * proj.scale_v) * seg.pad);
     if !(pad_u.is_finite() && pad_v.is_finite()) {
-        return RayOutcome::Ambiguous;
+        return Ok(RayOutcome::Ambiguous);
     }
     let project_rot = |cp: [f64; 4]| -> Option<([Ivl; 2], f64)> {
         let pt = dehomogenize_ivl(cp)?;
@@ -657,7 +725,7 @@ fn seg_ray_winding(
     // Fast exact path for degree-1 line segments.
     if let &[a, c] = seg.ctrl.as_slice() {
         let (Some(([su, sv], _)), Some(([eu, ev], _))) = (project_rot(a), project_rot(c)) else {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         };
         let (Some(su_w), Some(sv_w), Some(eu_w), Some(ev_w)) = (
             widen_ivl(su, pad_u),
@@ -665,62 +733,62 @@ fn seg_ray_winding(
             widen_ivl(eu, pad_u),
             widen_ivl(ev, pad_v),
         ) else {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         };
         let bu = su_w.hull(eu_w);
         let bv = sv_w.hull(ev_w);
         if bv.hi < 0.0 || bv.lo > 0.0 || bu.hi < 0.0 {
-            return RayOutcome::Exact(0);
+            return Ok(RayOutcome::Exact(0));
         }
         let s_below = sv_w.hi < 0.0;
         let s_above = sv_w.lo > 0.0;
         let e_below = ev_w.hi < 0.0;
         let e_above = ev_w.lo > 0.0;
         if (s_below && e_below) || (s_above && e_above) {
-            return RayOutcome::Exact(0);
+            return Ok(RayOutcome::Exact(0));
         }
         if !((s_below && e_above) || (s_above && e_below)) {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         }
         if bu.lo > 0.0 {
-            return RayOutcome::Exact(if s_below { 1 } else { -1 });
+            return Ok(RayOutcome::Exact(if s_below { 1 } else { -1 }));
         }
         // Segment crosses `v' = 0` while straddling `u' = 0`: solve exact crossing `u_cross`.
         let denom = ev.sub_ulp(sv);
         if !(denom.lo > 0.0 || denom.hi < 0.0) {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         }
         let neg_sv_w = Ivl::checked(-sv_w.hi, -sv_w.lo);
         let t = neg_sv_w.div_ulp(denom);
         if !t.is_finite() {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         }
         let t = Ivl::checked(t.lo.clamp(0.0, 1.0), t.hi.clamp(0.0, 1.0));
         let one_minus_t = Ivl::from(1.0).sub_ulp(t);
         let u_cross = one_minus_t.mul_ulp(su_w).add_ulp(t.mul_ulp(eu_w));
         if !u_cross.is_finite() {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         }
-        return if u_cross.lo > 0.0 {
+        return Ok(if u_cross.lo > 0.0 {
             RayOutcome::Exact(if s_below { 1 } else { -1 })
         } else if u_cross.hi < 0.0 {
             RayOutcome::Exact(0)
         } else {
             RayOutcome::Ambiguous
-        };
+        });
     }
 
     // General degree >= 2 rational 2D Bézier segment via interval de Casteljau subdivision.
     let mut hom2 = Vec::new();
     for &cp in &seg.ctrl {
         let Some(([ur, vr], hw)) = project_rot(cp) else {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         };
         let w = Ivl::from(hw);
         let hu = ur.mul_ulp(w);
         let hv = vr.mul_ulp(w);
         if !(hu.is_finite() && hv.is_finite() && w.lo > 0.0 && w.is_finite()) {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         }
         hom2.push([hu, hv, w]);
     }
@@ -728,8 +796,9 @@ fn seg_ray_winding(
     let mut splits = 0usize;
     let mut delta = 0_i32;
     while let Some(piece) = stack.pop() {
+        k.check_cancelled(TRIMMED_OP)?;
         let Some((bu, bv, sv, ev)) = bez2_widened_bounds(&piece, pad_u, pad_v) else {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         };
         if bv.hi < 0.0 || bv.lo > 0.0 || bu.hi < 0.0 {
             continue;
@@ -744,31 +813,31 @@ fn seg_ray_winding(
             }
             if s_below && e_above {
                 let Some(next) = delta.checked_add(1) else {
-                    return RayOutcome::Ambiguous;
+                    return Ok(RayOutcome::Ambiguous);
                 };
                 delta = next;
                 continue;
             }
             if s_above && e_below {
                 let Some(next) = delta.checked_sub(1) else {
-                    return RayOutcome::Ambiguous;
+                    return Ok(RayOutcome::Ambiguous);
                 };
                 delta = next;
                 continue;
             }
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         }
         if splits >= MAX_CURVE_SPLITS {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         }
         splits += 1;
         let Some((left, right)) = split_ivl_bezier(&piece) else {
-            return RayOutcome::Ambiguous;
+            return Ok(RayOutcome::Ambiguous);
         };
         stack.push(right);
         stack.push(left);
     }
-    RayOutcome::Exact(delta)
+    Ok(RayOutcome::Exact(delta))
 }
 
 /// Widened 2D bounding box `(bu, bv)` and widened start/end `v` intervals `(sv, ev)` for a
@@ -885,5 +954,70 @@ mod tests {
         let under_pad = Point3::new(15.0, 3.0, 5.0);
         let d = face_distance_lower_bound(&k, &b, plate_top, under_pad, 2.5).unwrap();
         assert!(d > 2.99 && d <= 3.0, "expected ~3.0, got {d}");
+    }
+
+    /// Trimmed-planar boundary proof observes cancellation even when all edges are straight lines.
+    #[test]
+    fn trimmed_planar_face_observes_cancellation_on_line_loops() {
+        let mut k = Kernel::default();
+        let plate = create_box(&mut k, Point3::ZERO, 30.0, 40.0, 5.0).unwrap();
+        let pad = create_box(&mut k, Point3::new(10.0, 15.0, 5.0), 8.0, 10.0, 3.0).unwrap();
+        let b = boolean_union(&mut k, plate, pad).unwrap();
+        let plate_top = brep_p1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let bx = face_bounding_box(&k, &b, f, true).unwrap();
+                (bx.min().z - 5.0).abs() < 1e-6 && (bx.max().z - 5.0).abs() < 1e-6
+            })
+            .unwrap();
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k.set_cancel_token(cancel);
+        let err = trimmed_planar_face_distance_lower_bound(
+            &k,
+            &b,
+            plate_top,
+            Point3::new(14.0, 20.0, 5.0),
+            3.5,
+        )
+        .unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
+    }
+
+    /// Small rational weights amplify the certified Euclidean rounding pad, and weights too small
+    /// to certify positivity under `quotient_error` are refused (`Ok(None)`).
+    #[test]
+    fn nurb_to_bezier_segs_accounts_for_rational_weight_conditioning() {
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::CPoint;
+
+        let make_curve = |w_mid: f64| {
+            let cpts = vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(5.0 * w_mid, 5.0 * w_mid, 0.0, w_mid),
+                CPoint::new(10.0, 0.0, 0.0, 1.0),
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            Curve::new(cpts, 2, knots).unwrap()
+        };
+        let unit = nurb_to_bezier_segs(&make_curve(1.0), 0.0, 1.0, OrientType::Same, 0.0, None)
+            .unwrap()
+            .expect("unit weights certified");
+        let small = nurb_to_bezier_segs(&make_curve(1e-3), 0.0, 1.0, OrientType::Same, 0.0, None)
+            .unwrap()
+            .expect("small positive weight certified");
+        assert!(
+            small[0].pad > unit[0].pad * 100.0,
+            "small weight pad ({}) should scale with 1/w_min relative to unit pad ({})",
+            small[0].pad,
+            unit[0].pad
+        );
+        let tiny =
+            nurb_to_bezier_segs(&make_curve(1e-18), 0.0, 1.0, OrientType::Same, 0.0, None).unwrap();
+        assert!(
+            tiny.is_none(),
+            "weight smaller than homogeneous rounding error must not be certified"
+        );
     }
 }
