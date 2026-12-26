@@ -569,3 +569,61 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
         assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
     }
 }
+
+/// Another call's edit of the body right after the picks' places were read, before the rims are
+/// rounded on a copy: the places would name edges of the body as it was, so the blend is
+/// refused for it. A bar's top rim and the foot of a post on it that touches that side.
+#[test]
+fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
+    let bar = crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
+    let post = crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap();
+    let body = crate::boolean::boolean(bar, post, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the edges at the bar's top on the post's half: the long rim and the post's foot
+    let picks = measure_body("top_edges", &body, |k, b| {
+        let mut picks = Vec::new();
+        for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+            let along = edge::interval(b, e)?;
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let mut level = true;
+            for s in [0.25, 0.5, 0.75] {
+                let at = curve.evaluate_point(k, along.evaluate(s))?;
+                level &= (at.z - 10.0).abs() < 1e-6 && at.y > -1e-6;
+            }
+            if level {
+                picks.push(i);
+            }
+        }
+        Ok(picks)
+    })
+    .unwrap();
+    let each = vec![1.0; picks.len()];
+    let asked = Asked {
+        order: None,
+        edges: &picks,
+        each: &each,
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let alone = body.copy().unwrap();
+    assert!(
+        rims_before_feet(&alone, asked, BlendOptions::default())
+            .unwrap()
+            .is_some(),
+        "the rims are rounded first"
+    );
+    AFTER_RIM_PLACES.with(|c| {
+        c.set(Some(|b| {
+            with_body("the other edit", b, |_, _| Ok(())).unwrap();
+        }));
+    });
+    let before = body.edits_now();
+    assert_eq!(
+        rims_before_feet(&body, asked, BlendOptions::default()),
+        Err(Error::ChangedMeanwhile)
+    );
+    assert_eq!(body.edits_now(), before + 1, "only the other edit was kept");
+}
