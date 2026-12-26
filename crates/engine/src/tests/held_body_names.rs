@@ -169,6 +169,40 @@ fn a_growing_pattern_leaves_a_suppressed_body_its_name() {
     }
 }
 
+/// One parameter grows two patterns, and the name each new copy would get is held: they get two names, each
+/// numbered on, and the bodies out of the model come back as they were.
+#[test]
+fn two_patterns_growing_together_get_different_names() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "2", "unit": ""}));
+    peg(&mut s, "Peg", "Peg", 10, 0);
+    let row = |s: &mut Session, name: &str, spacing: i32| {
+        run(s, "solid.pattern.rectangular", json!({"bodies": ["Peg"], "dir1": [1, 0, 0], "count1": "k", "spacing1": spacing, "name": name}));
+    };
+    row(&mut s, "Right", 20);
+    copy(&mut s, "Peg", "First", 20);
+    row(&mut s, "Left", -20);
+    copy(&mut s, "Peg", "Second", 40);
+    steel(&mut s, "Peg (3)");
+    steel(&mut s, "Peg (5)");
+    suppress(&mut s, &["First", "Second"], true);
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "3"}));
+    suppress(&mut s, &["First", "Second"], false);
+    builds(&s, "both grown");
+    let all = bodies(&s);
+    let at: BTreeMap<_, _> = all.iter().map(|(name, (at, material))| (name.as_str(), (at[0], at[1], material == "Steel"))).collect();
+    let want = [
+        ("Peg", (5.0, 5.0, false)),
+        ("Peg (2)", (25.0, 5.0, false)),
+        ("Peg (3)", (5.0, 25.0, true)),
+        ("Peg (4)", (-15.0, 5.0, false)),
+        ("Peg (5)", (5.0, 45.0, true)),
+        ("Peg (6)", (45.0, 5.0, false)),
+        ("Peg (7)", (-35.0, 5.0, false)),
+    ];
+    assert_eq!(at, BTreeMap::from(want));
+}
+
 /// Only new names change: one stored before stays, even where two features have the same one, as designs saved
 /// by an earlier version can; so does one the user asked for, and those of a feature that is edited.
 #[test]

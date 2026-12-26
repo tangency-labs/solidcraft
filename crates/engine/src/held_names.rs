@@ -45,9 +45,11 @@ impl Session {
             }
             // What was read here is not read again as the names are pinned.
             let mut known = std::mem::take(&mut self.made_bodies);
+            // The names given in this pass: two features that grow together choose different ones.
+            let mut given = BTreeSet::new();
             let features = self.doc.features.iter().enumerate().filter(|(_, f)| made.is_none_or(|id| f.id == id));
             let renumbered: Vec<Feature> =
-                features.filter_map(|(at, f)| self.renumbered(f, self.result_at(at, f)?, &mut known, &held, made.is_some())).collect();
+                features.filter_map(|(at, f)| self.renumbered(f, self.result_at(at, f)?, &mut known, &held, &mut given, made.is_some())).collect();
             self.made_bodies = known;
             if renumbered.is_empty() {
                 break;
@@ -69,8 +71,17 @@ impl Session {
 
     /// `f` with other names stored for its new bodies, where one of them has a name in `held`; `None`
     /// where none has. `just_made`: all its bodies are new. The names of its bodies are taken from `known`
-    /// ([`Session::made_bodies`]) while it was read from the same state.
-    fn renumbered(&self, f: &Feature, r: &FeatureResult, known: &mut MadeBodies, held: &BTreeSet<String>, just_made: bool) -> Option<Feature> {
+    /// ([`Session::made_bodies`]) while it was read from the same state. None of `given` is chosen; the
+    /// names chosen are added to it.
+    fn renumbered(
+        &self,
+        f: &Feature,
+        r: &FeatureResult,
+        known: &mut MadeBodies,
+        held: &BTreeSet<String>,
+        given: &mut BTreeSet<String>,
+        just_made: bool,
+    ) -> Option<Feature> {
         // Frame Members keep their names by line. An import's bodies are put in their components by name
         // as they are read, and are numbered there.
         if r.skipped
@@ -108,7 +119,7 @@ impl Session {
             return None;
         }
         let mine: BTreeSet<String> = new.iter().map(|name| (**name).clone()).collect();
-        let mut taken: BTreeSet<String> = held.union(&self.doc.reserved_body_names).cloned().collect();
+        let mut taken: BTreeSet<String> = held.union(&self.doc.reserved_body_names).chain(given.iter()).cloned().collect();
         taken.extend(self.doc.features.iter().filter(|g| g.id != f.id).flat_map(stored_names).cloned());
         let shown = self.model.state();
         taken.extend(r.state.bodies.iter().chain(&shown.bodies).map(|b| b.name.clone()).filter(|name| !mine.contains(name)));
@@ -119,6 +130,7 @@ impl Session {
             if free != *name {
                 changed[usize::from(k >= bodies_new) + usize::from(k >= kept_new)] = true;
                 *name = free.clone();
+                given.insert(free.clone());
             }
             taken.insert(free);
         }
