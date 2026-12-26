@@ -39,8 +39,8 @@ const STATIONS: u32 = 64;
 /// come from beyond the other wall's rim, where it stands on nothing.
 const LINES: [f64; 7] = [0.0, 0.0025, 0.01, 0.04, 0.125, 0.5, 0.875];
 
-/// Every how many stations a line is looked at first.
-const COARSE: usize = 8;
+/// The places along the sections at which a line is looked at first.
+const FIRST_STATIONS: u32 = 8;
 
 /// How often the way between two stations is halved to find where a line goes through.
 const HALVINGS: u32 = 40;
@@ -141,8 +141,8 @@ fn goes_through(k: &Kernel, wall: &Wall, other: &Wall, near: f64) -> Result<bool
             Ok(found)
         };
         let mut first = Vec::new();
-        for i in (0..=STATIONS).step_by(COARSE) {
-            first.push(stand_at(f64::from(i) / f64::from(STATIONS))?.map(|s| s.off));
+        for i in 0..=FIRST_STATIONS {
+            first.push(stand_at(f64::from(i) / f64::from(FIRST_STATIONS))?.map(|s| s.off));
         }
         if stays_clear(&first) {
             continue;
@@ -151,14 +151,13 @@ fn goes_through(k: &Kernel, wall: &Wall, other: &Wall, near: f64) -> Result<bool
         let mut run: Vec<(f64, f64)> = Vec::new();
         for i in 0..=STATIONS {
             let share = f64::from(i) / f64::from(STATIONS);
-            match stand_at(share)? {
-                Some(s) => run.push((share, s.off)),
-                None => {
-                    if crossed(&run, &mut stand_at, near)? {
-                        return Ok(true);
-                    }
-                    run.clear();
+            if let Some(s) = stand_at(share)? {
+                run.push((share, s.off));
+            } else {
+                if crossed(&run, &mut stand_at, near)? {
+                    return Ok(true);
                 }
+                run.clear();
             }
         }
         if crossed(&run, &mut stand_at, near)? {
