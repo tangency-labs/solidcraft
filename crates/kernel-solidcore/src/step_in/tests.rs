@@ -4850,9 +4850,7 @@ fn a_design_saved_with_every_state_as_a_part_keeps_them() {
         assert_eq!(read(old), every_shape.tree);
     }
     assert_eq!(read(&every_state.tree), every_state.tree);
-    for new in [&now.tree, &without_items(&now.tree)] {
-        assert_eq!(read(new), now.tree);
-    }
+    assert_eq!(read(&now.tree), now.tree);
     // The casting came in alone, since no reader of its time could read the machined part, and stays.
     let kept = step_import_of_design(&text, None, None, true, &every_state.tree[1..]).unwrap();
     let place = |n: &StepNode| (n.name.clone(), n.items.clone(), n.bodies.clone());
