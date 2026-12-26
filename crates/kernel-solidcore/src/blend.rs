@@ -1013,6 +1013,21 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         crate::boolean(a, b, op)
     }
 
+    fn closing(&self, lids: &[solidcore_ops::Lids], close: impl FnOnce() -> Result<Option<Body>>) -> Result<Option<Body>> {
+        let known = self.body.known.lock().ok();
+        let before = known.and_then(|k| k.unclosed.iter().find(|(tried, _)| tried == lids).map(|(_, e)| e.clone()));
+        if let Some(e) = before {
+            return Err(e);
+        }
+        close().inspect_err(|e| {
+            if !crate::smlib_boolean::stopped(e)
+                && let Ok(mut known) = self.body.known.lock()
+            {
+                known.unclosed.push((lids.to_vec(), e.clone()));
+            }
+        })
+    }
+
     fn raised(&self, c: &solidcore_ops::CarriedFace) -> Result<solidcore_ops::Raised> {
         let (_, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
         let raised = match self.body.ops_body() {
@@ -6988,6 +7003,39 @@ mod tests {
             let expected = expected_added_volume(9.0, 4.5, 13.0, r);
             assert!((added - expected).abs() < 1e-3, "r={r}: added {added:.6} != expected {expected:.6}");
         }
+    }
+
+    /// solidcraft#39498: a wall lower than the round at its foot, with a countersunk hole in it that
+    /// leans half a degree, so that part of its rim is the hole's and part the countersink's: no lid
+    /// closes it, and the round is refused. A fillet that is refused is run more than once, and the
+    /// lid's boolean takes seconds to give up, so the next run takes the failure from the first. Not
+    /// a round of another radius, whose lids are as thick as it makes them.
+    #[test]
+    fn a_hole_no_lid_closes_is_tried_once_for_a_round() {
+        let plate = crate::box_solid(Vec3::new(0.0, -13.476, -10.0), Vec3::new(105.447, 3.64, 0.0)).unwrap();
+        let wall = crate::box_solid(Vec3::ZERO, Vec3::new(105.447, 3.64, 3.399)).unwrap();
+        let axis = Vec3::new(0.0, -0.99995396, -0.009595673);
+        let hole = crate::cylinder(Vec3::new(73.165, 58.771294073, 2.146776083), axis, 0.5786, 117.548).unwrap();
+        let sunk = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(0.5786, 0.0), Vec2::new(0.7369, 0.1583), Vec2::new(0.0, 0.1583)]),
+            holes: vec![],
+        };
+        let half = Plane { origin: Vec3::new(73.165, 0.158292712, 1.584318995), x: Vec3::X, y: axis };
+        let sunk = crate::revolve(&half, &[sunk], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let part = crate::boolean(&plate, &wall, crate::BoolOp::Union).unwrap().unwrap();
+        let part = crate::boolean(&part, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        let part = crate::boolean(&part, &sunk, crate::BoolOp::Cut).unwrap().unwrap();
+        let run = |r: f64| {
+            let before = crate::smlib_boolean::tries();
+            let refused = fillet_removing(&part, &[Vec3::new(8.43576, 0.0, 0.0)], r, FilletTurn::Mitre).unwrap_err().to_string();
+            (refused, crate::smlib_boolean::tries() - before, part.known.lock().unwrap().unclosed.len())
+        };
+        let (first, again) = (run(4.492), run(4.492));
+        assert!(first.0.contains("closing the holes in the flat faces"), "{}", first.0);
+        assert_eq!((first.2, again.2), (1, 1), "the lid's failure is kept once");
+        assert_eq!(again.0, first.0);
+        assert!(again.1 < first.1, "{} booleans, then {}", first.1, again.1);
+        assert_eq!(run(4.6).2, 2, "another radius tries its own lids");
     }
 }
 

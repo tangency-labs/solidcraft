@@ -147,7 +147,7 @@ pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
-    OverHoles, StepCause, StepFailure,
+    Lids, OverHoles, StepCause, StepFailure,
 };
 pub use past_voids::with_voids_kept;
 pub use resize::{
