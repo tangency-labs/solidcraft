@@ -1050,6 +1050,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
                 }
                 .map_err(said)?,
             );
+            doc.follow_joined_curve(id, [std::slice::from_ref(a), std::slice::from_ref(b)], &[], &made.arc);
             arcs.push(made.arc);
             corners.extend(made.corner);
             // A constraint that held two of the corners (the length of the line between them)
