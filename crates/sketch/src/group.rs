@@ -1297,9 +1297,7 @@ impl Sketch {
         if factor == 1.0 {
             return Ok(());
         }
-        let initial: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let mut effective: Vec<String> =
-            ids.iter().filter(|id| self.pattern_copy_group(id).is_none_or(|(_, seed)| initial.contains(seed))).cloned().collect();
+        let mut effective: Vec<String> = ids.iter().filter(|id| self.pattern_copy_group(id).is_none()).cloned().collect();
         let mut head = 0;
         while head < effective.len() {
             let cur = effective[head].clone();
@@ -2138,15 +2136,14 @@ impl Sketch {
             let Some(seed_group) = self.groups.iter().find(|b| b.id == cur_seed && !b.is_open()).cloned() else {
                 continue;
             };
-            let pat_indices: Vec<usize> = self
+            let pat_ids: Vec<String> = self
                 .patterns
                 .iter()
-                .enumerate()
-                .filter(|(_, p)| p.groups.iter().any(|g| g == &cur_seed) || p.instances.iter().any(|i| i.groups.iter().any(|(s, _)| s == &cur_seed)))
-                .map(|(i, _)| i)
+                .filter(|p| p.groups.iter().any(|g| g == &cur_seed) || p.instances.iter().any(|i| i.groups.iter().any(|(s, _)| s == &cur_seed)))
+                .map(|p| p.id.clone())
                 .collect();
-            for pat_idx in pat_indices {
-                let Some(mut pat) = self.patterns.get(pat_idx).cloned() else { continue };
+            for pat_id in pat_ids {
+                let Some(mut pat) = self.patterns.iter().find(|p| p.id == pat_id).cloned() else { continue };
                 // Reconstruct the old seed curve ids for `cur_seed` from `pat.entities` by
                 // excluding curves owned by other seed groups and plain entities outside `cur_seed`.
                 let other_seed_curves: HashSet<String> = pat
@@ -2267,7 +2264,10 @@ impl Sketch {
                 }
 
                 // Update every instance cleanly, resolving fresh indices from stable ids on each
-                // pass so removals in an earlier instance never invalidate a later one.
+                // pass, and defer removals until all instances of `pat` are written back so
+                // `remove_curves` / `remove_points` never prune `pat` mid-update.
+                let mut deferred_drop_curves: Vec<String> = Vec::new();
+                let mut deferred_drop_pts: Vec<String> = Vec::new();
                 for inst_idx in 0..pat.instances.len() {
                     let Some(copy_id) =
                         pat.instances.get(inst_idx).and_then(|inst| inst.groups.iter().find(|(s, _)| s == &cur_seed)).map(|(_, c)| c.clone())
@@ -2493,32 +2493,34 @@ impl Sketch {
                         inst.points = next_inst_points;
                     }
 
-                    // Remove dropped copy curves and orphaned copy points without running
-                    // `prune_patterns` against the in-flight pattern (write `pat` first below).
-                    let drop_curves: Vec<usize> = old_copy_curves_set
-                        .iter()
-                        .filter(|cid| !reused_curves.contains(cid.as_str()))
-                        .filter_map(|cid| self.curve_index(cid))
-                        .collect();
-                    let drop_pts: Vec<String> = old_copy_pts_set.iter().filter(|pid| !reused_pts.contains(pid.as_str())).cloned().collect();
-                    if let Some(slot) = self.patterns.get_mut(pat_idx) {
-                        *slot = pat.clone();
+                    // Defer dropping removed copy curves/points until every instance of `pat`
+                    // has been updated and written back.
+                    for cid in &old_copy_curves_set {
+                        if !reused_curves.contains(cid.as_str()) {
+                            deferred_drop_curves.push(cid.clone());
+                        }
                     }
-                    if !drop_curves.is_empty() {
-                        self.remove_curves(&drop_curves);
-                    }
-                    let used: HashSet<usize> = self.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
-                    let orphan_pts: Vec<usize> =
-                        drop_pts.iter().filter_map(|pid| self.point_index(pid)).filter(|pi| *pi != 0 && !used.contains(pi)).collect();
-                    if !orphan_pts.is_empty() {
-                        self.remove_points(&orphan_pts);
+                    for pid in &old_copy_pts_set {
+                        if !reused_pts.contains(pid.as_str()) {
+                            deferred_drop_pts.push(pid.clone());
+                        }
                     }
                     if visited.insert(copy_id.clone()) {
                         queue.push_back(copy_id);
                     }
                 }
-                if let Some(slot) = self.patterns.get_mut(pat_idx) {
+                if let Some(slot) = self.patterns.iter_mut().find(|p| p.id == pat_id) {
                     *slot = pat;
+                }
+                let drop_curves: Vec<usize> = deferred_drop_curves.iter().filter_map(|cid| self.curve_index(cid)).collect();
+                if !drop_curves.is_empty() {
+                    self.remove_curves(&drop_curves);
+                }
+                let used: HashSet<usize> = self.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+                let orphan_pts: Vec<usize> =
+                    deferred_drop_pts.iter().filter_map(|pid| self.point_index(pid)).filter(|pi| *pi != 0 && !used.contains(pi)).collect();
+                if !orphan_pts.is_empty() {
+                    self.remove_points(&orphan_pts);
                 }
             }
         }

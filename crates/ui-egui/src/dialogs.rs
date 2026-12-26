@@ -2427,6 +2427,17 @@ impl Dialog {
                         Vec::new()
                     }
                     (Kind::Measure { .. }, _) => vec![crate::viewport::measurement_selection(s, sel)],
+                    (
+                        Kind::SketchModify(
+                            crate::sketch_modify_ui::Mod::PatternRect { .. }
+                            | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                            | crate::sketch_modify_ui::Mod::Move { .. }
+                            | crate::sketch_modify_ui::Mod::Transform { .. }
+                            | crate::sketch_modify_ui::Mod::Scale { .. }
+                            | crate::sketch_modify_ui::Mod::Mirror,
+                        ),
+                        _,
+                    ) if inp.multi => crate::sketch_group_tree::whole_groups(s, crate::viewport::grouped_selection(s, sel)),
                     _ if inp.multi => crate::viewport::grouped_selection(s, sel),
                     _ => vec![sel.clone()],
                 };
@@ -4018,6 +4029,17 @@ impl Dialog {
             }
             // A marquee over members in Trim/Extend's To takes the members, not each edge's line.
             Kind::FrameTrim(_) if self.active == 1 => crate::dialogs_frame::trim_window(s, sels),
+            Kind::SketchModify(
+                crate::sketch_modify_ui::Mod::PatternRect { .. }
+                | crate::sketch_modify_ui::Mod::PatternCirc { .. }
+                | crate::sketch_modify_ui::Mod::Move { .. }
+                | crate::sketch_modify_ui::Mod::Transform { .. }
+                | crate::sketch_modify_ui::Mod::Scale { .. }
+                | crate::sketch_modify_ui::Mod::Mirror,
+            ) if self.active == 0 => {
+                let in_sketch: Vec<Sel> = sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect();
+                crate::sketch_group_tree::whole_groups(s, in_sketch)
+            }
             Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
             _ => sels,
         };

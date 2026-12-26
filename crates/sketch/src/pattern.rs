@@ -566,6 +566,7 @@ impl Sketch {
             let copy_axis_id = self.curves.get(copy_axis_idx).map(|c| c.id.clone()).unwrap_or_default();
             for (p, q) in [(seed_o, copy_o), (seed_x, copy_x)] {
                 point_map.insert(p, q);
+                group_placed_points.insert(q);
                 if let (Some(pid), Some(qid)) = (self.points.get(p).map(|x| x.id.clone()), self.points.get(q).map(|x| x.id.clone())) {
                     instance_points.push((pid, qid));
                 }

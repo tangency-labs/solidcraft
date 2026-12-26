@@ -4540,7 +4540,7 @@ fn text_on_a_circle_in_a_turned_group_saved_by_0_72_0_opens_as_saved_and_says_it
 #[test]
 fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
     let mut s = new_sketch();
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 6]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 11]}));
     let pat = run(
         &mut s,
         "sketch.pattern.rectangular",
@@ -4850,11 +4850,11 @@ fn patterning_a_closed_group_keeps_shape_syncs_edits_and_round_trips() {
         back.sketch.validate_groups().unwrap();
     }
 
-    // A closed group carrying `sketch.text` with a parameter-driven height updates both seed and
-    // copy groups when the parameter changes, and round-trips through save/open.
+    // A closed group carrying `sketch.text` with a parameter-driven text expression rebuilds its
+    // outlines in both seed and copy groups when the parameter changes, and round-trips cleanly.
     let mut ts = new_sketch();
-    run(&mut ts, "parameters.add", json!({"name": "h", "expression": "8 mm"}));
-    let txt = run(&mut ts, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": "h"}));
+    run(&mut ts, "parameters.add", json!({"name": "tag", "expression": "\"I\"", "unit": "text"}));
+    let txt = run(&mut ts, "sketch.text", json!({"at": [0, 0], "text_expression": "tag", "height": 8}));
     let text_link = txt["link"].as_str().unwrap().to_string();
     let t_curve = ids(&txt["curves"])[0].clone();
     let tmade = run(&mut ts, "sketch.group.make", json!({"curves": [&t_curve], "scale": "fixed", "name": "Badge"}));
@@ -4862,62 +4862,54 @@ fn patterning_a_closed_group_keeps_shape_syncs_edits_and_round_trips() {
     let tpat = run(&mut ts, "sketch.pattern.rectangular", json!({"entities": [&tseed], "count": 2, "spacing": 40}));
     let tcopy = ids(&tpat["groups"])[0].clone();
     assert_eq!(tpat["sketch"]["solved"], json!(true), "{tpat}");
+    let seed_curves_before = sketch(&ts).groups.iter().find(|b| b.id == tseed).unwrap().curves.len();
+    let copy_curves_before = sketch(&ts).groups.iter().find(|b| b.id == tcopy).unwrap().curves.len();
+    assert_eq!(seed_curves_before, copy_curves_before);
 
-    let group_y_span = |session: &Session, gid: &str| -> f64 {
-        let sk = sketch(session);
-        let grp = sk.groups.iter().find(|b| b.id == gid).unwrap();
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (pid, _) in &grp.points {
-            let p = sk.point(sk.point_index(pid).unwrap()).unwrap();
-            lo = lo.min(p.y);
-            hi = hi.max(p.y);
-        }
-        hi - lo
-    };
-    let seed_span_before = group_y_span(&ts, &tseed);
-    let copy_span_before = group_y_span(&ts, &tcopy);
-    assert!((seed_span_before - copy_span_before).abs() < 1e-6, "{seed_span_before} vs {copy_span_before}");
-
-    run(&mut ts, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+    run(&mut ts, "parameters.change", json!({"name": "tag", "expression": "\"AB\""}));
     {
         let state = ts.model.state();
         let entry = state.sketch(ts.active_sketch.unwrap()).unwrap();
         assert!(entry.report.ok(), "{:?}", entry.report);
         assert!(entry.report.redundant.is_empty(), "{:?}", entry.report);
-        let solidcraft_sketch::LinkSource::Text { height, .. } = &entry.sketch.link(&text_link).unwrap().source else {
+        let solidcraft_sketch::LinkSource::Text { text, .. } = &entry.sketch.link(&text_link).unwrap().source else {
             panic!("expected text link");
         };
-        assert!((*height - 12.0).abs() < 1e-6, "seed text height updated to 12: {height}");
+        assert_eq!(text, "AB", "seed text words updated to AB");
+        let seed_curves_after = entry.sketch.groups.iter().find(|b| b.id == tseed).unwrap().curves.len();
+        let copy_curves_after = entry.sketch.groups.iter().find(|b| b.id == tcopy).unwrap().curves.len();
+        assert!(seed_curves_after > seed_curves_before, "rebuilt AB has more curves than I: {seed_curves_before} -> {seed_curves_after}");
+        assert_eq!(seed_curves_after, copy_curves_after, "copy group rebuilt to match seed text outlines");
         entry.sketch.validate_groups().unwrap();
+        entry.sketch.validate_patterns().unwrap();
     }
-    let seed_span_after = group_y_span(&ts, &tseed);
-    let copy_span_after = group_y_span(&ts, &tcopy);
-    assert!((seed_span_after - seed_span_before * 1.5).abs() < 1e-3, "seed text grew 1.5x: {seed_span_before} -> {seed_span_after}");
-    assert!((copy_span_after - copy_span_before * 1.5).abs() < 1e-3, "copy text grew 1.5x: {copy_span_before} -> {copy_span_after}");
-    assert!((seed_span_after - copy_span_after).abs() < 1e-6, "{seed_span_after} vs {copy_span_after}");
 
-    // Simultaneous text height + pattern spacing update via a shared parameter `h` on a patterned
-    // text group must adopt both the rebuilt text outlines and the new pattern spacing cleanly.
+    // Simultaneous text outline rebuild + pattern spacing update via a shared parameter `sp` on a
+    // patterned text group must adopt both the rebuilt outlines and the new pattern spacing cleanly.
     let mut both = new_sketch();
-    run(&mut both, "parameters.add", json!({"name": "h", "expression": "8 mm"}));
-    let btxt = run(&mut both, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": "h"}));
+    run(&mut both, "parameters.add", json!({"name": "sp", "expression": "10 mm"}));
+    let btxt = run(&mut both, "sketch.text", json!({"at": [0, 0], "text_expression": "'P' + number(sp)", "height": 8}));
     let bcurve = ids(&btxt["curves"])[0].clone();
     let bmade = run(&mut both, "sketch.group.make", json!({"curves": [&bcurve], "scale": "fixed"}));
     let bseed = bmade["group"].as_str().unwrap().to_string();
-    let bpat = run(&mut both, "sketch.pattern.rectangular", json!({"entities": [&bseed], "count": 2, "spacing": "h * 5"}));
+    let bpat = run(&mut both, "sketch.pattern.rectangular", json!({"entities": [&bseed], "count": 2, "spacing": "sp * 4"}));
     let bcopy = ids(&bpat["groups"])[0].clone();
-    run(&mut both, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+    run(&mut both, "parameters.change", json!({"name": "sp", "expression": "15 mm"}));
     {
         let sk = sketch(&both);
         let so = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == bseed).unwrap().axis)).unwrap()).unwrap();
         let co = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == bcopy).unwrap().axis)).unwrap()).unwrap();
-        assert!((co.x - so.x - 60.0).abs() < 1e-4, "pattern spacing updated to 5*12=60: {so:?} -> {co:?}");
+        assert!((co.x - so.x - 60.0).abs() < 1e-4, "pattern spacing updated to 4*15=60: {so:?} -> {co:?}");
+        let sc = sk.groups.iter().find(|b| b.id == bseed).unwrap().curves.len();
+        let cc = sk.groups.iter().find(|b| b.id == bcopy).unwrap().curves.len();
+        assert_eq!(sc, cc, "rebuilt text outlines match across seed and copy after simultaneous spacing update");
         sk.validate_groups().unwrap();
         sk.validate_patterns().unwrap();
     }
 
     // Saving a design while a group is open with a newly added pattern inside it must still pass
-    // format validation and close/capture cleanly on reopen.
+    // format validation and close cleanly on reopen without splitting the untrusted pattern across
+    // the group boundary (`close_open_groups_as_saved` takes nothing drawn while open).
     let mut open_save = new_sketch();
     let open_made = plate_group(&mut open_save, "fixed");
     let open_gid = open_made["group"].as_str().unwrap().to_string();
@@ -4926,7 +4918,8 @@ fn patterning_a_closed_group_keeps_shape_syncs_edits_and_round_trips() {
     let reopened_doc = solidcraft_doc::format::read(&open_save.doc.to_json()).unwrap();
     let reopened_sk = reopened_doc.sketch(open_save.active_sketch.unwrap()).unwrap();
     assert!(!reopened_sk.groups[0].is_open(), "saved open group closes on reopen");
-    assert_eq!(reopened_sk.groups[0].patterns.len(), 1, "pattern added while open is captured on reopen");
+    assert_eq!(reopened_sk.patterns.len(), 1, "pattern stays intact on reopen");
+    assert!(reopened_sk.groups[0].patterns.is_empty(), "untrusted open-group pattern stays whole outside the group");
     reopened_sk.validate_groups().unwrap();
     reopened_sk.validate_patterns().unwrap();
 
