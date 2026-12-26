@@ -12,7 +12,7 @@
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
 use super::bead::BeadFace;
-use super::chamfer::{ChamferDefinition, ChamferSize};
+use super::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
 use super::record::{
@@ -84,6 +84,12 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
     let d = pb.definition();
     let [s0, s1] = pb.supports();
     let supports = [support_record(k, s0, depth)?, support_record(k, s1, depth)?];
+    if let Some(StationSize::Angle(_)) = d.chamfer.and_then(ChamferDefinition::station_size) {
+        return Err(SolidError::Unsupported {
+            operation: OP_TO,
+            reason: "a chamfer of a distance and an angle held at every station has no record",
+        });
+    }
     let radius = match &d.law {
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
@@ -875,7 +881,7 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
                 None => analytic(SupportKind::Torus, form)?,
             }
         }
-        ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
+        ExactNetKindRecord::Revolution => AnalyticSupport::derive_labelled_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
     };
@@ -1316,6 +1322,48 @@ pub fn offset_record_bound(
     let definition = OffsetDefinition::from_record(k, d)?;
     let sheet = surface_of(net)?;
     proved_offset(k, d, &definition, &sheet)
+}
+
+/// The bound to store for an offset face whose definition is `d` and whose net goes to a record
+/// as `net` through arrays that carry a rational net's points divided by their weights: one that
+/// holds for the numbers a reader has. The record, and the net read back from it, are each a
+/// rounding off the net the kernel proved its bound on. The proof on those numbers can come out a
+/// hair above the bound, and the reader then refuses the body (solidcraft#39525: 5.62436e-12 mm
+/// proved against 5.62409e-12 stated). Only a difference the rounding explains is taken: past
+/// that, or where nothing is proved, the stated bound stays, and the reader refuses the net as it
+/// should. A net without weights is carried exactly.
+///
+/// # Errors
+///
+/// A cancel.
+pub fn offset_record_bound_as_read(
+    k: &Kernel,
+    d: &OffsetDefinitionRecord,
+    net: &NurbsSurfaceRecord,
+) -> Result<f64> {
+    let Some(weights) = &net.weights else {
+        return Ok(d.bound);
+    };
+    let mut read = net.clone();
+    let mut size = 0.0_f64;
+    for (p, &w) in read.points.iter_mut().zip(weights) {
+        for x in p {
+            let divided = *x / w;
+            size = size.max(divided.abs());
+            *x = divided * w;
+        }
+    }
+    // each way there and back moves a coordinate by at most two roundings
+    let rounding = 16.0 * f64::EPSILON * size;
+    let mut bound = d.bound;
+    for net in [net, &read] {
+        match offset_record_bound(k, d, net) {
+            Ok(proved) if proved <= d.bound + rounding => bound = bound.max(proved),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(bound)
 }
 
 /// Give each face of `faces` its definition back: its net is the face's surface as it was

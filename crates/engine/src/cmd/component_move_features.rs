@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, ModelBody, is_identity, mat_inverse, mat_mul};
 use solidcraft_sketch::LinkSource;
 
-use super::super::clipboard::explicit_planes;
+use super::super::clipboard::{CopiedProfile, Turned, explicit_planes, external_plane_placement, keep_axes_with_profiles};
 use super::*;
 use crate::params::name_or_id_values;
 
@@ -109,6 +109,17 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         Some(made.and_then(|id| s.doc.feature(id)).map_or_else(|| delta(f), delta))
     };
 
+    let turned: Vec<Turned> = {
+        let state = s.model.state();
+        let of = |old: &Feature| Turned {
+            id: old.id,
+            original: old.kind.clone(),
+            before: CopiedProfile::of(&s.doc, &state, old),
+            moved: mat_mul(&to_dest, &s.doc.component_transform(old.component)),
+        };
+        moved.iter().filter(|old| old.kind.turning_axis().is_some()).map(of).collect()
+    };
+
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
     for old in &moved {
@@ -181,6 +192,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
         }
     }
+    // A Surface Chamfer's up turns with the surface whose frame it is in, whichever feature moves (#38421).
+    for f in &mut doc.features {
+        let FeatureKind::SurfaceChamfer { a, b, .. } = &f.kind else { continue };
+        let turned = s.model.state_before(f.id).seam_frame_body(a, b).and_then(|body| body_delta(&body.name));
+        if let Some(m) = turned {
+            f.kind.turn_chamfer_up(&m);
+        }
+    }
     // A Boundary Fill made of another component's tools or planes keeps its place by the components
     // its inputs end up in.
     let mut fill_frames = Vec::new();
@@ -251,6 +270,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 let author_delta = delta(f.id);
                 if authored_here && dest == 0 {
                     // In the root the links read their sources live, so they follow the joints.
+                    if let Some(placement) = external_plane_placement(plane, |id| moving.contains(&id)) {
+                        *placement = None;
+                    }
                     solidcraft_doc::project::release_link_sketch_placements(sketch, &author_delta, |link| match &link.source {
                         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => moving.contains(sketch),
                         LinkSource::Body { body }
@@ -334,6 +356,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_doc::project::capture_missing_sketch_references(doc, sketch, None)?;
     }
     scratch.refresh();
+    keep_axes_with_profiles(&mut scratch, &turned);
     // Any feature that gains an error, moved or left behind, stops the move.
     let broken = scratch
         .doc

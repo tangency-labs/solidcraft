@@ -962,10 +962,15 @@ const TEE_NUT: &[(&str, f64, f64, f64, &[f64])] = &[
     ("M10", 12.0, 25.5, 1.5, &[14.5]),
 ];
 
-/// A size written as a plain number (`4`, `3.5`, with or without a leading `d` or `Ø`), as the
-/// table lists it, or None.
+/// Parse an unthreaded catalogue size, including a diameter copied from a measurement.
+/// Older drawings and part configurations used the letter Ø.
+pub fn part_diameter_mm(size: &str) -> Option<f64> {
+    size.trim().trim_start_matches(['d', 'D', '⌀', 'Ø']).trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// A size written as a plain number, as the table lists it.
 fn numbered<'a, T>(table: &'a [T], size: &str, key: impl Fn(&T) -> f64) -> Option<&'a T> {
-    let v: f64 = size.trim().trim_start_matches(['d', 'D', 'Ø']).trim().parse().ok()?;
+    let v = part_diameter_mm(size)?;
     table.iter().find(|r| (key(r) - v).abs() < 1e-9)
 }
 
@@ -1177,6 +1182,11 @@ fn metric_listed(size: &str) -> Option<String> {
     thread_forms::series_sizes(ThreadItem::IsoMetricCoarse).into_iter().find(|s| s.eq_ignore_ascii_case(size))
 }
 
+/// These families have historically saved the spelling of a pin or shoulder diameter.
+fn keeps_diameter_spelling(family: &str) -> bool {
+    matches!(family, "dowel_pin" | "dowel_pin_gost" | "shoulder_screw")
+}
+
 /// A part's size as its standard writes it, whatever the spelling it was asked for in: `M6` for
 /// `m6`, `1/4-20 UNC` for `1/4-20 unc`, and no stray spaces. A part's name, part number and
 /// bill-of-materials row come from it, so two spellings of one size are one part, not two.
@@ -1185,13 +1195,9 @@ fn canonical_size(family: &str, size: &str) -> String {
         "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
         // A size written as a plain number is the row it matches: `4.0` and `d4` are `4`.
         "wood_screw" => numbered(WOOD_SCREW, size, |r| r.1).map(|r| r.0.to_string()),
-        "parallel_pin_unhardened" => size
-            .trim()
-            .trim_start_matches(['d', 'D', 'Ø'])
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .and_then(|d| ISO_PIN.iter().find(|r| r.0 == d).map(|r| format!("{}", r.0))),
+        "parallel_pin_unhardened" => part_diameter_mm(size).and_then(|d| ISO_PIN.iter().find(|r| r.0 == d).map(|r| format!("{}", r.0))),
+        // Save a copied ⌀6 as the catalogue's 6 so earlier versions can edit it.
+        _ if keeps_diameter_spelling(family) && size.contains('⌀') => part_diameter_mm(size).map(|d| d.to_string()),
         "bearing" => BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).map(|r| r.0.to_string()),
         _ => metric_listed(size),
     };
@@ -1508,7 +1514,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             Shape::SpringWasher { inner, outer, width, thickness, free_height }
         }
         "shoulder_screw" => {
-            let shoulder: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("shoulder screw"))?;
+            let shoulder = part_diameter_mm(size).ok_or_else(|| need("shoulder screw"))?;
             let r = SHOULDER.iter().find(|r| r.shoulder == shoulder).copied().ok_or_else(|| need("ISO 7379"))?;
             Shape::Shoulder {
                 shoulder: r.shoulder,
@@ -1565,7 +1571,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             Shape::Ring { d_in: d1, d_out: d2, h }
         }
         "dowel_pin_gost" => {
-            let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("dowel pin"))?;
+            let d = part_diameter_mm(size).ok_or_else(|| need("dowel pin"))?;
             let Some((_, crown)) = GOST_PIN.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("GOST 3128-70"));
             };
@@ -1622,14 +1628,14 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             }
         }
         "dowel_pin" => {
-            let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("dowel pin"))?;
+            let d = part_diameter_mm(size).ok_or_else(|| need("dowel pin"))?;
             let Some((_, crown)) = DOWEL.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("ISO 8734"));
             };
             Shape::Rod { d, pitch: None, len: len(d * 1.6), socket: None, foot: Foot::Crowned { crown } }
         }
         "parallel_pin_unhardened" => {
-            let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("parallel pin"))?;
+            let d = part_diameter_mm(size).ok_or_else(|| need("parallel pin"))?;
             let Some((_, crown)) = ISO_PIN.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("ISO 2338"));
             };
@@ -4073,7 +4079,11 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let part = s.doc.parts.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not a standard part"))?;
     let size = str_(p, "size").map(|s| canonical_size(&part.family, s)).unwrap_or(part.size.clone());
     // A part saved with another spelling (`m6`) is still that size: it keeps its length.
-    let same_size = canonical_size(&part.family, &size) == canonical_size(&part.family, &part.size);
+    let same_size = if keeps_diameter_spelling(&part.family) {
+        part_diameter_mm(&size).is_some_and(|d| part_diameter_mm(&part.size) == Some(d))
+    } else {
+        canonical_size(&part.family, &size) == canonical_size(&part.family, &part.size)
+    };
     let length = length_param(p, cmd)?.or(if same_size { part.length } else { None });
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
@@ -4733,6 +4743,24 @@ mod tests {
         // A nut is named by its standard's size too.
         let out = run(&mut s, "parts.insert", json!({"family": "hex_nut_inch", "size": "1/4-20 unc"}));
         assert_eq!(out["name"].as_str().map(|n| n.starts_with("Hex Nut 1/4-20 UNC")), Some(true), "{out}");
+    }
+
+    #[test]
+    fn a_copied_diameter_keeps_the_length_only_for_the_same_size() {
+        // At 8 mm the first standard length at least 4d (pins) or 2.5d (shoulder) differs by family.
+        for (family, default_at_8) in [("dowel_pin", 35.0), ("shoulder_screw", 20.0), ("dowel_pin_gost", 32.0)] {
+            let mut s = Session::default();
+            let inserted = run(&mut s, "parts.insert", json!({"family": family, "size": "⌀6", "length": 40}));
+            let comp = inserted["component"].as_u64().unwrap();
+            assert_eq!(s.doc.parts[&comp].size, "6", "{family}");
+            for size in ["⌀6", "Ø6", "6.0", "6"] {
+                run(&mut s, "parts.resize", json!({"component": comp, "size": size}));
+                assert_eq!(s.doc.parts[&comp].length, Some(40.0), "{family} {size}");
+            }
+            run(&mut s, "parts.resize", json!({"component": comp, "size": "⌀8"}));
+            let part = &s.doc.parts[&comp];
+            assert_eq!((part.size.as_str(), part.length), ("8", Some(default_at_8)), "{family}");
+        }
     }
 
     #[test]

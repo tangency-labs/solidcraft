@@ -1,0 +1,31 @@
+{
+  "es": {
+    "cmd.drawing.manual_weld.add": "Añadir símbolo de soldadura manual",
+    "cmd.drawing.manual_weld.edit": "Editar símbolo de soldadura manual",
+    "cmd.drawing.manual_weld.inspect": "Inspeccionar símbolo de soldadura manual",
+    "cmd.drawing.manual_weld.remove": "Quitar símbolo de soldadura manual",
+    "cmd.inspect.section.measure": "Medir sección",
+    "thread.automatic_tip": "Mantiene el tamaño acorde con la cara: una designación hecha con este diálogo sigue a su diámetro. Desactívalo para conservar la designación que has escrito.",
+    "thread.class_tip": "La clase de tolerancia de la rosca, como 6H para una rosca métrica interior o 6g para una exterior. Ninguna la deja sin especificar.",
+    "thread.designation_tip": "El nombre de la rosca tal como se escribe en un plano, como M8, M8x1 o 1/4-20 UNC. Escríbelo aquí o elige un tamaño arriba; la serie, el tamaño y el paso lo siguen.",
+    "thread.extent_tip": "Hasta dónde llega la rosca a lo largo de la cara: una longitud dada, toda su longitud o hasta una cara elegida.",
+    "thread.modeled_tip": "Corta la hélice de la rosca en el cuerpo. Desactivado, la rosca solo se anota en la cara, lo que se reconstruye mucho más rápido.",
+    "thread.series_tip": "El estándar al que pertenece la rosca, como métrica ISO o UNC. La serie decide qué tamaños ofrece la lista Tamaño.",
+    "thread.size_tip": "El tamaño nominal de la rosca en la serie elegida, por ejemplo M8 para una rosca métrica. Su paso y su broca de roscado se deducen de él.",
+    "ui.cable_routes": "Rutas de cables",
+    "ui.drawing_panel.hatch_thin_faces": "Rayar caras delgadas",
+    "ui.material_review.poisson_ratio": "Coeficiente de Poisson",
+    "ui.material_review.reduction_of_area": "Reducción de área",
+    "ui.material_review.secondary_compression_modulus": "Módulo de compresión secundario",
+    "ui.material_review.secondary_modulus": "Módulo secundario",
+    "update.others_at_work": "Los programas en funcionamiento también se cierran, lo que detiene lo que están haciendo.",
+    "update.quit_at_work": "Siguen en funcionamiento desde esta instalación: {what}. Hay una actualización de SolidCraft pendiente y no puede sustituir a SolidCraft mientras se ejecutan. Cerrarlos detiene lo que están haciendo; las aplicaciones de IA vuelven a iniciar sus servidores MCP la próxima vez que los necesiten.",
+    "update.quit_at_work_title": "Hay programas de SolidCraft en funcionamiento",
+    "update.quit_end_them": "Cerrarlos y salir",
+    "update.quit_leave_them": "Dejarlos en marcha",
+    "update.running_busy": "{count} programas de SolidCraft en funcionamiento",
+    "update.running_busy_one": "1 programa de SolidCraft en funcionamiento",
+    "update.running_quick_look": "{count} extensiones de Vista rápida",
+    "update.running_quick_look_one": "1 extensión de Vista rápida"
+  }
+}
