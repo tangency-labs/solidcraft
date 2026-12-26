@@ -156,7 +156,7 @@ impl Tool {
     }
 
     /// Whether the next click in the view places it: once what it controls is known, until placed.
-    fn placing(&self, inputs: &[SelInput]) -> bool {
+    pub(crate) fn placing(&self, inputs: &[SelInput]) -> bool {
         if self.what == What::Plane {
             return false;
         }
@@ -564,7 +564,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     let naming = own
         .as_ref()
         .map_or(0, |old| app.session.doc.annotations.frames_of(component).filter(|f| f.datums.iter().any(|d| &d.identifier == old)).count());
-    let given = Given { standard, letters: &letters, own, naming, on_model: true };
+    let given = Given { standard, letters: &letters, own, naming, on_model: true, old_zones: false };
     k.fields.refused = None;
     if let Some(chosen) = host.gdt_fields(&mut k.fields, &given)
         && let Err(error) = app.run("annotation.standard", json!({"component": component, "standard": chosen}))
@@ -831,7 +831,11 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
     let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    model_annotations::paint_box(painter, rect, end, kind, &layout, Tokens::get().accent, 1.0, scale);
+    let on_face = match selection::items(&d.inputs, 0).first() {
+        Some(sel) => matches!(sel, Sel::Face { .. }),
+        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id)),
+    };
+    model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
 }
 
@@ -916,6 +920,28 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.annotations.planes.is_empty(), "undo takes the plane and the datum");
+    }
+
+    /// #39530: before the text is placed OK waits, and neither it nor Enter reports a failure.
+    #[test]
+    fn ok_waits_for_the_place_without_an_error() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.ui.tab = "ANNOTATE".into();
+        h.app.start(DIMENSION);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(40.0, 0.0, 30.0) }];
+        h.frames(2);
+        crate::dialogs::confirm(&mut h.app);
+        h.frames(3);
+        let d = h.app.dialog.as_ref().expect("the tool stays open");
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert!(!h.app.viewport.corner_ok, "OK is greyed out");
+        if let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            k.at = Some([40.0, -10.0]);
+            k.on = Some(On::View("top"));
+        }
+        h.frames(2);
+        assert!(h.app.viewport.corner_ok, "placed: OK is offered");
     }
 
     /// An annotation plane on a picked construction plane is named after it, as before the pick
