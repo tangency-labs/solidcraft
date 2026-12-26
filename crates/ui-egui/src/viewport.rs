@@ -397,6 +397,9 @@ pub struct ViewportState {
     /// greys out with it.
     pub(crate) corner_ok: bool,
     pub gpu: Option<GpuTarget>,
+    /// The GPU rounds depth off (OpenGL and WebGL): the perspective near plane stays further out
+    /// ([`Camera::clip_bounds_rounded`]).
+    pub(crate) rounded_depth: bool,
     /// The view's pipelines could not be built (the thread compiling them at start failed): the
     /// view says so where the model would be, instead of staying empty (#1210).
     pub gpu_unavailable: bool,
@@ -1123,12 +1126,9 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
     let cam = drawn_camera(app);
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let bounds = scene_bounds(app);
-    Proj {
-        cam,
-        vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)),
-        rect,
-        bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))),
-    }
+    let seen = solidcraft_engine::render::view_bounds(&bounds);
+    let vp = if app.viewport.rounded_depth { cam.view_proj_bounds_rounded(aspect, &seen) } else { cam.view_proj_bounds(aspect, &seen) };
+    Proj { cam, vp, rect, bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))) }
 }
 
 /// The far plane the picture's projection uses: the grid's fade ends before that plane cuts the
@@ -8157,7 +8157,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 // A ring the selection filter turns off (Sketch points or Sketch curves) is left
                 // out here, not after the pick: nearer than a construction point, it would take
                 // that point's place and then be dropped, so neither could be picked.
-                crate::selection_mode::allowed(app, &hit).then_some((hit, source.at, LOST_SOURCE_RING + 3.0))
+                crate::pick_policy::idle_takes(app, &hit).then_some((hit, source.at, LOST_SOURCE_RING + 3.0))
             })
             .collect(),
         _ => Vec::new(),
@@ -10017,7 +10017,7 @@ pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 /// What lights up under the pointer while a tool runs: the nearest hit its click takes.
 fn tool_hover(app: &SolveApp, hits: &[Hit]) -> Option<Hit> {
     let cmd = app.tool.as_ref()?.cmd;
-    hits.iter().find(|h| crate::sketch_tools::takes(cmd, h)).cloned()
+    hits.iter().find(|h| crate::pick_policy::tool_takes(app, cmd, h)).cloned()
 }
 
 /// Whether the left and the right button's latest presses went down under the held middle button
@@ -10220,7 +10220,7 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
         let behind = behind || picking_member_ends(app) && matches!(first, Some((Hit::Face { .. }, _)));
         return (first, behind);
     }
-    (hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).find_map(|h| hit_candidate(app, h, asked)), false)
+    (hits.iter().filter(|h| crate::pick_policy::idle_takes(app, h)).find_map(|h| hit_candidate(app, h, asked)), false)
 }
 
 /// Whether the view fills the profiles of `sketch`, as the sketch scene decides it: not when the
@@ -10259,7 +10259,7 @@ pub fn candidates(app: &SolveApp, hits: &[Hit]) -> Vec<(Hit, Sel)> {
             })
             .collect();
     }
-    hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).filter_map(|h| hit_candidate(app, h, For::Click)).collect()
+    hits.iter().filter(|h| crate::pick_policy::idle_takes(app, h)).filter_map(|h| hit_candidate(app, h, For::Click)).collect()
 }
 
 /// What the selection filter lets a joint origin or trace point take (`snaps`: the dialog's active
@@ -11059,6 +11059,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     if !matches!(&app.viewport.hover, Some(Hit::Face { .. })) || !brush_face_hover(app) {
         hover_drawn(&app.viewport.hover).hash(&mut h);
     }
+    // The same face is lit under one tool and not under another.
+    app.viewport.hover.as_ref().is_some_and(|hit| crate::pick_policy::lights(app, hit)).hash(&mut h);
     app.viewport.hover_profile_behind.hash(&mut h);
     if let Some(input) = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(0)) {
         for item in input.items.iter().filter(|item| matches!(item, Sel::Face { .. })) {
@@ -11814,7 +11816,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Component hover expands through the same occurrence selection as a Browser row.
     // Render's appearance drop target; a whole-object selection mode lights its pick below.
     let component_hover = crate::render_workspace::assign::hover(app).map(|sel| displayed_selection(app, sel));
-    let hover = app.viewport.hover.as_ref().filter(|_| component_hover.is_none());
+    // A face the running sketch tool does nothing with is not lit (`pick_policy::lights`).
+    let hover = app.viewport.hover.as_ref().filter(|hit| component_hover.is_none() && crate::pick_policy::lights(app, hit));
     // The faces, edges and planes of the joint whose row or symbol is under the pointer (#27919).
     let joint_refs = crate::joint_references::hovered_joint(app).map(|id| crate::joint_references::references(app, id)).unwrap_or_default();
     // What the model scene sizes its reference geometry by (construction axes and points), at the target.

@@ -5460,6 +5460,25 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And where that cut's inner corner is rounded by about the bend's size.
         "sheet-bend-end-beside-a-rounded-cut-38093".hash(&mut h);
     }
+    let tears = |shape: &str| crate::sheet::BendReliefShape::parse(shape) == Some(crate::sheet::BendReliefShape::Tear);
+    let slit = match &f.kind {
+        FeatureKind::SheetFlange { bend_relief_shape, edges, .. } => {
+            edges.iter().any(|e| !e.segments.is_empty()) || bend_relief_shape.as_deref().is_some_and(tears)
+        }
+        FeatureKind::SheetBase { rule, .. }
+        | FeatureKind::SheetContour { rule, .. }
+        | FeatureKind::SheetConvert { rule, .. }
+        | FeatureKind::SheetSurfaceConvert { rule, .. }
+        | FeatureKind::SheetRecognize { rule, .. } => tears(&doc.sheet_rule(rule.as_deref()).bend_relief_shape),
+        _ => false,
+    };
+    if slit {
+        // Saved sheets whose flat is cut with no width, by a tear bend relief (the rule of the
+        // sheet, or a flange's own) or between the segments of a split edge, predating the cut
+        // leaving out what the outline holds already (#39416) rebuild once, with the features
+        // after them: the flat they keep holds a flange's free side, or a hole's, as a cut too.
+        "sheet-slit-along-the-outline-39416".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
         // in a closed cavity facing the cavity (#32517) rebuild once: a plate standing on such a
@@ -27775,11 +27794,15 @@ fn grown_cut_tools(
             (false, true) => Ok(t),
             (all, _) => {
                 let faces = if all { None } else { Some(at.as_slice()) };
-                let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| match e {
-                    kernel::KernelError::Failed(detail) => {
-                        DocError::Invalid(format!("the {} mm {style} offset of `{name}` gives an invalid body: {detail}", show_mm(offset)))
-                    }
-                    other => DocError::Kernel(other),
+                // A failure and a refusal passed on whole from the kernel's wrapper (a grown
+                // body that does not contain the tool) both say which offset of which tool.
+                let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| {
+                    let detail = match e {
+                        kernel::KernelError::Failed(detail) => detail,
+                        e @ kernel::KernelError::Wrapper { .. } => e.to_string(),
+                        other => return DocError::Kernel(other),
+                    };
+                    DocError::Invalid(format!("the {} mm {style} offset of `{name}` gives an invalid body: {detail}", show_mm(offset)))
                 })?;
                 // Under `EachFeature` validation, `offset_tool` defers SMLib's check on the grown
                 // copy. Because the grown copy is a temporary cutter and never enters

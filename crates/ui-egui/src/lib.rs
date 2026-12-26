@@ -378,6 +378,7 @@ pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
+pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
 mod plane_resize;
 mod plugin_events;
@@ -2108,6 +2109,8 @@ impl SolveApp {
         self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
+        // wgpu rewrites each depth as `2z - w` there.
+        self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);
@@ -2897,6 +2900,13 @@ impl SolveApp {
                 "component.break_link" => {
                     for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
+                    }
+                }
+                // What a paste left out (a body transfer) or left attached outside the copy: the
+                // features are pasted, so nothing else would say it.
+                "timeline.paste" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(n.to_string(), false);
                     }
                 }
                 "mesh.reduce" => {

@@ -2624,6 +2624,7 @@ mod round_over_two_holes_saved;
 mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
+mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
@@ -13247,6 +13248,43 @@ fn combine_cut_offset_round_edges() {
     assert!(rel(v, 32000.0 - grown) < 1e-9, "{v} vs {}", 32000.0 - grown);
     let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
     assert_eq!(saved["offset_edges"], "round", "{saved}");
+}
+
+/// #37280: a 3 x 2 x 4 box with one edge chamfered 0.5 by 1, grown 3 mm with rounded edges, came
+/// back as a leftover piece of a few mm³ instead of the grown body (536.479 mm³). Until such a
+/// body is grown whole, the cut is refused, naming the offset and the tool.
+#[test]
+fn combine_cut_offset_round_never_cuts_a_leftover_piece_of_a_chamfered_tool() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 2, "height": 4, "body_name": "T"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[1.5, 0, 4]], "distance": 0.5, "distance2": 1}));
+    run(&mut s, "solid.box", json!({"corner": [-60, -60, -60], "length": 120, "width": 120, "height": 120, "operation": "new", "body_name": "BIG"}));
+    let refused = s
+        .execute("solid.combine", &json!({"target": "BIG", "tools": ["T"], "operation": "cut", "offset": 3, "offset_edges": "round"}))
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("offset of `T` gives an invalid body"), "{refused}");
+}
+
+/// #37280: a block with a slot across its top, grown a thousandth of a millimetre with rounded
+/// edges, is a right body and is cut. So near its corners the new surface leaves in doubt which
+/// side they are on, but the grown body is larger than the block.
+///
+/// The 8 x 6 x 5 block less the 2 x 6 x 2 slot has V = 216 and S = 236 + 24 - 8 = 252. Its
+/// convex edges, 96 long together, each add a quarter round, and along the slot's two inner
+/// edges, 12 together, the walls grown from both sides overlap in a square:
+/// V + S d + (96 pi / 4 - 12) d^2, but for corners of the order of d^3.
+#[test]
+fn combine_cut_offset_round_grows_a_slotted_tool_by_a_hair() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 8, "width": 6, "height": 5, "operation": "new", "body_name": "T"}));
+    run(&mut s, "solid.box", json!({"corner": [3, -1, 3], "length": 2, "width": 8, "height": 3, "operation": "cut", "targets": ["T"]}));
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -20], "length": 60, "width": 60, "height": 60, "operation": "new", "body_name": "BIG"}));
+    run(&mut s, "solid.combine", json!({"target": "BIG", "tools": ["T"], "operation": "cut", "offset": 0.001, "offset_edges": "round"}));
+    let d = 0.001;
+    let grown = 216.0 + 252.0 * d + (24.0 * PI - 12.0) * d * d;
+    let v = solidcraft_kernel::measure(&s.model.state().body("BIG").unwrap().body).unwrap().volume;
+    assert!((v - (216_000.0 - grown)).abs() < 1e-3, "{v} against {}", 216_000.0 - grown);
 }
 
 /// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
