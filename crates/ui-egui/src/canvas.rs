@@ -4104,18 +4104,18 @@ fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
 /// the other side where that one is not free. A label that shows in the view stays in it.
 fn clear_of_heads(proj: &Proj, heads: &[egui::Rect], at: Pos2, along: egui::Vec2, own: egui::Rect) -> egui::Rect {
     let clear = |rect: &egui::Rect| heads.iter().all(|head| !head.intersects(*rect));
-    let normal = along.normalized().rot90();
-    if clear(&own) || !normal.is_finite() {
+    if clear(&own) {
         return own;
     }
-    let normal = if normal.dot(vec2(1.0, -2.0)) < 0.0 { -normal } else { normal };
+    let plain = |v: egui::Vec2| Vec2::new(f64::from(v.x), f64::from(v.y));
     // An arrowhead's length off the line, no arrowhead on it reaches the label at any angle.
-    let reach = (normal.abs() * own.size()).dot(egui::Vec2::splat(0.5)) + MEASURE_ARROW;
-    let beside = |side: f32| {
-        let rect = egui::Rect::from_center_size(at + normal * side * reach, own.size());
+    let gap = f64::from(MEASURE_ARROW);
+    let places = cad_geom::label_place::beside_line(plain(at.to_vec2()), plain(along), plain(own.size()), gap, Vec2::new(1.0, -2.0));
+    let shown = |middle: Vec2| {
+        let rect = egui::Rect::from_center_size(egui::pos2(middle.x as f32, middle.y as f32), own.size());
         if proj.rect.intersects(own) { label_in_view(proj, rect) } else { rect }
     };
-    [1.0, -1.0].map(beside).into_iter().find(clear).unwrap_or(own)
+    places.into_iter().flatten().map(shown).find(clear).unwrap_or(own)
 }
 
 /// The measured distance: a line between the ends of the shown measure (the centres for
