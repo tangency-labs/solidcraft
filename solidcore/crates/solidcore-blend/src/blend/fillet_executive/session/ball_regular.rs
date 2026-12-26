@@ -1175,6 +1175,61 @@ fn seed_guesses(
         *dropped = drop.success;
         *g = drop.result_uv;
     }
+    // For a constant-chord solver (`|F - G|^2 = L^2`), seeding both rails at the same point on
+    // the filleted edge (or at a nearby rolled-over seam) makes `F - G` vanish or lie far short
+    // of `L`, causing a singular or ill-conditioned chord row in the Jacobian on iteration 0.
+    // Offset any close seed pair to the tangent-plane contacts of chord `L` before solving.
+    if *dropped
+        && ops.solver_type()? == crate::blend::fillet_solver::p1::FilletSolverType::ConstDist
+        && ops.solver().station_size().is_none()
+    {
+        if let Ok(distance) = ops.constant_distance() {
+            if distance.is_finite() && distance > 0.0 {
+                let p0 = bases[0].evaluate_point(k, guesses[0])?;
+                let p1 = bases[1].evaluate_point(k, guesses[1])?;
+                if p0.distance(p1) < 0.5 * distance {
+                    let [o0, o1] = ops.solver().orientations;
+                    let n0 = bases[0].evaluate_normal(k, guesses[0], Side::Left, Side::Left)? * o0;
+                    let n1 = bases[1].evaluate_normal(k, guesses[1], Side::Left, Side::Left)? * o1;
+                    if let (Ok(n0), Ok(n1)) = (n0.unitize(), n1.unitize()) {
+                        let dn = (n1 - n0).length();
+                        let dot = n0.dot(n1);
+                        let denom = 1.0 + dot;
+                        if dn.is_finite()
+                            && dn > crate::math::EFF_ZERO_SQRT
+                            && denom.is_finite()
+                            && denom > crate::math::EFF_ZERO_SQRT
+                        {
+                            let scale = (distance / dn) / denom;
+                            let targets =
+                                [p0 + (n1 - n0 * dot) * scale, p1 + (n0 - n1 * dot) * scale];
+                            for (rail, (((base, domain), g), tgt)) in bases
+                                .iter()
+                                .zip(domains)
+                                .zip(guesses.iter_mut())
+                                .zip(targets)
+                                .enumerate()
+                            {
+                                let seam_side = seeds.get(rail).and_then(|s| s.seam_side);
+                                let drop = base.drop_point::<NoObject>(
+                                    k,
+                                    tgt,
+                                    domain,
+                                    &DropPointOptions {
+                                        tgt_seam_side: seam_side,
+                                        ..DropPointOptions::default()
+                                    },
+                                )?;
+                                if drop.success {
+                                    *g = drop.result_uv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 

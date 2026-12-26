@@ -526,6 +526,15 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         let cos = normal.dot(other).clamp(-1.0, 1.0);
         let half_tan = ((1.0 - cos) / (1.0 + cos).max(f64::MIN_POSITIVE)).sqrt();
         let need = radius * half_tan.max(1.0);
+        // A face that turns back smoothly into a round within the blend's reach is not carried
+        // on as a flat plane past that smooth seam: carrying it straight on would invent a flat
+        // ledge where the blend rolls over smoothly onto the round beyond or is refused (#40751).
+        let into_face = across * (-other_side);
+        if turns_back(k, b, (face, e), origin, [normal, into_face], tol)?
+            .is_some_and(|[from, _]| from <= need + tol)
+        {
+            continue;
+        }
         let Some(outline) = slab_outline(length, at_start, at_end, need, reach)? else {
             continue;
         };

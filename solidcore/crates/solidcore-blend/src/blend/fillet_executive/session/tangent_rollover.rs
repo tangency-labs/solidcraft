@@ -52,6 +52,7 @@ use crate::blend::fillet_solver::p1::{
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
+use crate::blend::fillet_standard_solver::p1::SolverRails;
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
@@ -184,6 +185,12 @@ pub(super) struct Inputs {
     /// one, where a concave chamfer keeps the cliff edge and ends flush with the wall continued
     /// (docs/generic-blend.md §3.4).
     pub(super) chamfer: bool,
+    /// Rolls over smooth far edges only, never onto a sharp far edge: chamfers, G2
+    /// curvature-continuous rounds (`BlendCurve`) and constant-chord rounds (`ConstantDistance`).
+    pub(super) smooth_only: bool,
+    /// For a constant-chord round (`ConstantDistanceFs` without station-size weights), the
+    /// fixed chord distance between the two rails; `None` for a constant-radius solver.
+    pub(super) chord: Option<f64>,
     /// The session builds the pieces of edges split where their ball's contact crosses a
     /// tangent seam (`FilletSession::set_seam_split`): only then does a piece's end on that
     /// seam roll over as such (the section walk, [`end_contact_beside`], [`end_on_far_edge`],
@@ -251,7 +258,7 @@ impl FilletSession<'_> {
         let mut own_decisions: Vec<Option<Result<Decision>>> = all_inputs
             .iter()
             .map(|own| {
-                own.as_ref().map(|own| {
+                own.as_ref().filter(|own| own.chord.is_none()).map(|own| {
                     tangent_rollover_supports(
                         k,
                         &mut *self.objects.target,
@@ -295,7 +302,7 @@ impl FilletSession<'_> {
             } else {
                 self.round_apart(k, i, ends.as_deref(), inputs, &decided, &mut tangency)?
             };
-            let closed = if lone || apart != Apart::No {
+            let closed = if inputs.chord.is_none() && (lone || apart != Apart::No) {
                 match own_decisions.get_mut(i).and_then(Option::take) {
                     Some(decision) => decision?,
                     None => {
@@ -312,7 +319,7 @@ impl FilletSession<'_> {
             // a round main leaves unrolled (its closed form rolls no side, or a straight
             // edge it does not decide) goes to its sections only by a sharp far edge
             let sharp = !self.executive.classify_only
-                && !inputs.chamfer
+                && !inputs.smooth_only
                 && (lone || apart != Apart::No)
                 && match &closed {
                     Some(r) => r.iter().all(Option::is_none),
@@ -334,7 +341,9 @@ impl FilletSession<'_> {
                 rollovers
             } else if lone
                 && (self.executive.classify_only
-                    || (!sharp && !edge_is_curved(k, &*self.objects.target, inputs.edge)?))
+                    || (inputs.chord.is_none()
+                        && !sharp
+                        && !edge_is_curved(k, &*self.objects.target, inputs.edge)?))
             {
                 [None, None]
             } else {
@@ -551,11 +560,27 @@ impl FilletSession<'_> {
             .fsg
             .as_ref()
             .map(FilletSurfaceGenerator::fillet_surface_generator_type);
-        let rolls = matches!(
-            section,
-            Some(FilletSurfaceGeneratorType::Circular | FilletSurfaceGeneratorType::Linear)
-        );
-        if !matches!(object, SolverObject::ConstantRadius(_)) || !rolls {
+        let (rolls, chord) = match object {
+            SolverObject::ConstantRadius(_) => (
+                matches!(
+                    section,
+                    Some(
+                        FilletSurfaceGeneratorType::Circular
+                            | FilletSurfaceGeneratorType::Linear
+                            | FilletSurfaceGeneratorType::BlendCurve
+                    )
+                ),
+                None,
+            ),
+            SolverObject::ConstantDistance(cd) if cd.solver.station_size().is_none() => (
+                section == Some(FilletSurfaceGeneratorType::Circular)
+                    && cd.distance().is_finite()
+                    && cd.distance() > 0.0,
+                Some(cd.distance()),
+            ),
+            _ => (false, None),
+        };
+        if !rolls {
             return Ok(None);
         }
         let tangency = base.tangency_tolerance;
@@ -589,12 +614,17 @@ impl FilletSession<'_> {
                 })
         };
         let faces = [face_of(u0)?, face_of(u1)?];
+        let chamfer = section == Some(FilletSurfaceGeneratorType::Linear);
+        let smooth_only =
+            chamfer || section == Some(FilletSurfaceGeneratorType::BlendCurve) || chord.is_some();
         Ok(Some(Inputs {
             edge,
             faces,
             offsets,
             tangency,
-            chamfer: section == Some(FilletSurfaceGeneratorType::Linear),
+            chamfer,
+            smooth_only,
+            chord,
             seam_split: self.executive.seam_split,
         }))
     }
@@ -737,6 +767,7 @@ fn sections(
     target: &mut Brep,
     solver: &mut SolverObject,
     offsets: &[f64; 2],
+    chord: Option<f64>,
     past_domain: [bool; 2],
     curve: &Curve,
     ts: &[f64],
@@ -760,6 +791,7 @@ fn sections(
                 target,
                 solver,
                 offsets,
+                chord,
                 curve,
                 t,
                 previous_t.zip(out.last()),
@@ -778,7 +810,17 @@ fn sections(
         let Some(section) = solved else {
             return Ok(None);
         };
-        if !is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
+        if !is_section_at(
+            k,
+            target,
+            solver,
+            offsets,
+            chord,
+            past_domain,
+            curve,
+            t,
+            &section,
+        )? {
             return Ok(None);
         }
         out.push(section);
@@ -804,11 +846,13 @@ const WALK_HALVINGS: u32 = 4;
 ///
 /// # Errors
 /// Those of the solves and evaluations.
+#[allow(clippy::too_many_arguments)]
 fn section_walked(
     k: &Kernel,
     target: &mut Brep,
     solver: &mut SolverObject,
     offsets: &[f64; 2],
+    chord: Option<f64>,
     curve: &Curve,
     t: f64,
     previous: Option<(f64, &TsectPnt)>,
@@ -825,7 +869,11 @@ fn section_walked(
     let Some((t0, start)) = previous else {
         return Ok(first);
     };
-    let reach = 2.0 * offsets.iter().fold(0.0_f64, |m, o| m.max(o.abs()));
+    let reach = 2.0
+        * chord
+            .and_then(|_| start.user_doubles.first().copied())
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or_else(|| offsets.iter().fold(0.0_f64, |m, o| m.max(o.abs())));
     let near = |k: &Kernel,
                 solver: &mut SolverObject,
                 from: &TsectPnt,
@@ -833,12 +881,30 @@ fn section_walked(
                 to: &TsectPnt,
                 to_t: f64|
      -> Result<bool> {
+        if chord.is_some() {
+            let Some(&r_from) = from.user_doubles.first() else {
+                return Ok(false);
+            };
+            if !r_from.is_finite() || r_from <= 0.0 {
+                return Ok(false);
+            }
+            solver.base_mut().set_offsets(r_from)?;
+        }
         let a = crate::blend::fillet_solver::p2::eval_offset(
             k,
             solver.base_mut(),
             0,
             from.uv_pos(side_of(0)),
         )?;
+        if chord.is_some() {
+            let Some(&r_to) = to.user_doubles.first() else {
+                return Ok(false);
+            };
+            if !r_to.is_finite() || r_to <= 0.0 {
+                return Ok(false);
+            }
+            solver.base_mut().set_offsets(r_to)?;
+        }
         let b = crate::blend::fillet_solver::p2::eval_offset(
             k,
             solver.base_mut(),
@@ -916,6 +982,34 @@ pub(super) fn is_ball_at(
     t: f64,
     section: &TsectPnt,
 ) -> Result<bool> {
+    is_section_at(
+        k,
+        target,
+        solver,
+        offsets,
+        None,
+        past_domain,
+        curve,
+        t,
+        section,
+    )
+}
+
+/// [`is_ball_at`], and for a constant-chord solver (`chord: Some(distance)`) verifying the
+/// section at its solved rolling radius (`section.user_doubles[0]`) and proving that the
+/// distance between the two contacts matches `distance` within tolerance.
+#[allow(clippy::too_many_arguments)]
+fn is_section_at(
+    k: &Kernel,
+    target: &Brep,
+    solver: &mut SolverObject,
+    offsets: &[f64; 2],
+    chord: Option<f64>,
+    past_domain: [bool; 2],
+    curve: &Curve,
+    t: f64,
+    section: &TsectPnt,
+) -> Result<bool> {
     let pv = curve.evaluate(k, t, 1, true, false)?;
     let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
         return Ok(false);
@@ -929,8 +1023,21 @@ pub(super) fn is_ball_at(
     if !tol.is_finite() {
         return Ok(false);
     }
+    let solved_radius = if chord.is_some() {
+        let Some(&r) = section.user_doubles.first() else {
+            return Ok(false);
+        };
+        if !r.is_finite() || r <= 0.0 {
+            return Ok(false);
+        }
+        solver.base_mut().set_offsets(r)?;
+        Some(r)
+    } else {
+        None
+    };
     let mut centres = [Point3::default(); 2];
-    for (rail, centre) in centres.iter_mut().enumerate() {
+    let mut contacts = [Point3::default(); 2];
+    for (rail, (centre, contact_out)) in centres.iter_mut().zip(contacts.iter_mut()).enumerate() {
         let uv = section.uv_pos(side_of(rail));
         let Some(slot) = solver.base().surface(rail)? else {
             return Ok(false);
@@ -941,10 +1048,18 @@ pub(super) fn is_ball_at(
             uv,
             past_domain.get(rail) == Some(&true),
         )?;
+        *contact_out = contact;
         *centre = crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
-        let radius = offsets.get(rail).map_or(f64::NAN, |o| o.abs());
+        let radius =
+            solved_radius.unwrap_or_else(|| offsets.get(rail).map_or(f64::NAN, |o| o.abs()));
         let miss = ((*centre - contact).length() - radius).abs();
         if miss.is_nan() || miss > tol {
+            return Ok(false);
+        }
+    }
+    if let Some(distance) = chord {
+        let gap = ((contacts[0] - contacts[1]).length() - distance).abs();
+        if gap.is_nan() || gap > tol {
             return Ok(false);
         }
     }
@@ -1016,7 +1131,12 @@ fn end_contact_beside(
         return Ok(false);
     };
     let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
-    let want = offset.abs() * crate::math::det::tan(inputs.tangency) + target.tolerance();
+    let radius = if inputs.chord.is_some() {
+        slot.surface.surface.offset_distance().abs()
+    } else {
+        offset.abs()
+    };
+    let want = radius * crate::math::det::tan(inputs.tangency) + target.tolerance();
     if !want.is_finite() {
         return Ok(false);
     }
@@ -1287,7 +1407,7 @@ fn rolled_end_unbuilt(
     let Some(ends) = ends else {
         return Ok(None);
     };
-    if inputs.chamfer {
+    if inputs.chamfer || inputs.chord.is_some() {
         return Ok(None);
     }
     let own = inputs.offsets.iter().fold(0.0_f64, |m, d| m.max(d.abs()));
@@ -1397,6 +1517,8 @@ fn rolled_end_unbuilt(
             offsets: inputs.offsets.map(|d| d * (mid / own)),
             tangency: inputs.tangency,
             chamfer: inputs.chamfer,
+            smooth_only: inputs.smooth_only,
+            chord: inputs.chord,
             seam_split: inputs.seam_split,
         };
         let off = probe(sides_wholly_off(
@@ -1804,9 +1926,8 @@ fn sides_wholly_off(
     let mut concave: Option<bool> = None;
     let mut candidates: [Vec<Rollover>; 2] = [Vec::new(), Vec::new()];
     for (found, &face) in candidates.iter_mut().zip(&inputs.faces) {
-        // (#6478) a chamfer rolls over smooth edges only, and so does a convex round: each reads
-        // just those
-        let mut smooth_only = inputs.chamfer || concave == Some(false);
+        // (#6478) a chamfer rolls over smooth edges only, and so do convex, G2 and chord rounds
+        let mut smooth_only = inputs.smooth_only || concave == Some(false);
         let edges = if smooth_only {
             Rc::from([])
         } else {
@@ -1998,14 +2119,25 @@ fn sides_wholly_off(
                 SeamDomain::Extended,
             )?;
             if let Some(found) = found {
-                if is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &found)? {
+                if is_section_at(
+                    k,
+                    on,
+                    solver,
+                    &inputs.offsets,
+                    inputs.chord,
+                    past,
+                    &curve,
+                    t,
+                    &found,
+                )? {
                     past_a_wall = past_a_wall
                         || (past != boxed
-                            && !is_ball_at(
+                            && !is_section_at(
                                 k,
                                 on,
                                 solver,
                                 &inputs.offsets,
+                                inputs.chord,
                                 boxed,
                                 &curve,
                                 t,
@@ -2167,7 +2299,17 @@ fn clear_rails_entering_face_past_ends(
             else {
                 break;
             };
-            if !is_ball_at(k, on, solver, &inputs.offsets, past, &line, s, &section)? {
+            if !is_section_at(
+                k,
+                on,
+                solver,
+                &inputs.offsets,
+                inputs.chord,
+                past,
+                &line,
+                s,
+                &section,
+            )? {
                 break;
             }
             for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
@@ -2215,7 +2357,12 @@ fn end_on_far_edge(
         return Ok(false);
     };
     let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
-    let want = offset.abs() * crate::math::det::tan(inputs.tangency) + target.tolerance();
+    let radius = if inputs.chord.is_some() {
+        slot.surface.surface.offset_distance().abs()
+    } else {
+        offset.abs()
+    };
+    let want = radius * crate::math::det::tan(inputs.tangency) + target.tolerance();
     if !want.is_finite() {
         return Ok(false);
     }
@@ -2436,6 +2583,7 @@ fn carried_rolled(
         target,
         solver,
         &inputs.offsets,
+        inputs.chord,
         past_domain,
         &sides.curve,
         &sides.ts,
@@ -2554,21 +2702,52 @@ fn carried_rolled(
     let Some(first) = rolled.first() else {
         return Ok(false);
     };
+    let chord_radii = if inputs.chord.is_some() {
+        let mut r_min = f64::INFINITY;
+        let mut r_max = 0.0_f64;
+        for s in &rolled {
+            let Some(&r) = s.user_doubles.first() else {
+                return Ok(false);
+            };
+            if !r.is_finite() || r <= 0.0 {
+                return Ok(false);
+            }
+            r_min = r_min.min(r);
+            r_max = r_max.max(r);
+        }
+        Some((r_min, r_max))
+    } else {
+        None
+    };
     for (rail, rollover) in rollovers.iter().enumerate() {
         let (Some(rollover), Some(&offset)) = (rollover, inputs.offsets.get(rail)) else {
             continue;
-        };
-        let offset_beyond = if rollover.opposite_normals {
-            -offset
-        } else {
-            offset
         };
         if rollover.onto_edge {
             continue;
         }
         let uv = first.uv_pos(side_of(rail));
-        if !offset_proved_regular(k, target, rollover.face, offset_beyond, uv)? {
-            return Ok(false);
+        if let Some((r_min, r_max)) = chord_radii {
+            let Some(&orient) = solver.base().orientations.get(rail) else {
+                return Ok(false);
+            };
+            // `I - d II` is affine in `d`, so positive definiteness at both endpoints of
+            // `[r_min, r_max]` proves regularity for every solved radius along the edge.
+            if !offset_proved_regular(k, target, rollover.face, r_min * orient, uv)?
+                || (r_max != r_min
+                    && !offset_proved_regular(k, target, rollover.face, r_max * orient, uv)?)
+            {
+                return Ok(false);
+            }
+        } else {
+            let offset_beyond = if rollover.opposite_normals {
+                -offset
+            } else {
+                offset
+            };
+            if !offset_proved_regular(k, target, rollover.face, offset_beyond, uv)? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -4424,7 +4603,7 @@ fn crossed_contacts(
     picks: &[Option<Inputs>],
 ) -> Result<Option<[Rollover; 2]>> {
     let radius = link.offsets[0].abs();
-    if link.chamfer
+    if link.smooth_only
         || !radius.is_finite()
         || radius != link.offsets[1].abs()
         || radius <= b.tolerance()
@@ -4462,7 +4641,7 @@ fn crossed_contacts(
             return Ok(None);
         };
         if neighbors.next().is_some()
-            || next.chamfer
+            || next.smooth_only
             || next.offsets.iter().any(|x| x.abs() != radius)
         {
             return Ok(None);
