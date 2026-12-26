@@ -185,11 +185,16 @@ fn round_foot(b: &Body, wall: f64, r: f64) -> Result<(), Error> {
 fn a_wall_moved_over_a_low_boss_keeps_the_holes_in_it_open() {
     // the round, how far the wall moves, the boss's middle from the wall it had, its radius and
     // height, and each hole's place beside the boss's middle, radius and floor
-    let cases: [(&str, [f64; 5], &[Hole]); 4] = [
+    let cases: [(&str, [f64; 5], &[Hole]); 5] = [
         (
             "the issue's part",
             [3.358, 3.402, 4.869_412, 1.054_41, 0.099],
             &[[0.0, 0.577_82, 0.036_036]],
+        ),
+        (
+            "a boss 0.4 high well inside a round of 6",
+            [6.0, 5.0, 7.7, 1.0, 0.4],
+            &[[0.0, 0.5, 0.2]],
         ),
         (
             "a hole that ends in the floor",
@@ -210,7 +215,7 @@ fn a_wall_moved_over_a_low_boss_keeps_the_holes_in_it_open() {
     for (what, [r, d, from_wall, boss, high], holes) in cases {
         let b = walled_boss(WALL, WALL + from_wall, (boss, high), holes);
         round_foot(&b, WALL, r).unwrap();
-        let got = moved(b, [1.0, WALL, 18.0], d)
+        let got = moved(b, [1.0, WALL, 18.5], d)
             .unwrap_or_else(|e| panic!("{what}: {e}"))
             .volume(1e-10)
             .unwrap();

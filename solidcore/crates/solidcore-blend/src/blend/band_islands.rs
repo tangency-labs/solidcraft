@@ -647,27 +647,37 @@ pub fn lost_island<'w>(
 ) -> Result<Option<&'w WatchedIsland>> {
     for island in watched {
         let now = in_material(k, b, &island.probes)?;
-        if now.into_iter().flatten().any(|m| m != island.boss) || left_open(k, b, &island.brim)? {
+        if now.into_iter().flatten().any(|m| m != island.boss) || open_over(k, b, &island.brim)? {
             return Ok(Some(island));
         }
     }
     Ok(None)
 }
 
-/// Whether a round on `b` covers most of the points beside a boss but, over most of those, not the
-/// boss's own top (`brim`, by [`BandIsland::brim`]): it is left open over the whole boss. One that
-/// covers a boss in part differs only where it meets the top's edge.
-fn left_open(k: &Kernel, b: &Brep, brim: &[[Point3; 2]]) -> Result<bool> {
+/// [`left_open`] of a boss's `brim`, read on `b`.
+fn open_over(k: &Kernel, b: &Brep, brim: &[[Point3; 2]]) -> Result<bool> {
     let points: Vec<Point3> = brim.iter().flatten().copied().collect();
     let mut read = in_material(k, b, &points)?.into_iter();
-    let (mut covered, mut open) = (0_usize, 0_usize);
-    while let (Some(beside), Some(over)) = (read.next(), read.next()) {
-        if beside == Some(true) {
-            covered += 1;
-            open += usize::from(over == Some(false));
-        }
-    }
-    Ok(covered * 2 > brim.len() && open * 2 > covered)
+    let sides: Vec<[Option<bool>; 2]> = brim
+        .iter()
+        .map(|_| [read.next().flatten(), read.next().flatten()])
+        .collect();
+    Ok(left_open(&sides))
+}
+
+/// Whether a round covers most of the points beside a boss but, over most of those, not the boss's
+/// own top: it is left open over the whole boss. One that covers a boss in part differs only where
+/// it meets the top's edge. `brim` is, for each pair of [`BandIsland::brim`], whether the point
+/// beside the boss and the one over it lie in the rounded body's material, `None` where that
+/// cannot be told.
+#[must_use]
+pub fn left_open(brim: &[[Option<bool>; 2]]) -> bool {
+    let covered = brim.iter().filter(|pair| pair[0] == Some(true)).count();
+    let open = brim
+        .iter()
+        .filter(|&&pair| pair == [Some(true), Some(false)])
+        .count();
+    covered * 2 > brim.len() && open * 2 > covered
 }
 
 /// Whether each of `points` lies in `b`'s material, `None` on its boundary or where that cannot
@@ -692,7 +702,18 @@ pub(crate) fn in_material(k: &Kernel, b: &Brep, points: &[Point3]) -> Result<Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{band_width, probe_step, radius_of_chord};
+    use super::{band_width, left_open, probe_step, radius_of_chord};
+
+    /// Most points beside the boss covered, and most of those with none over the boss.
+    #[test]
+    fn a_round_is_left_open_over_a_boss_only_where_most_of_its_brim_says_so() {
+        let (open, shut) = ([Some(true), Some(false)], [Some(true); 2]);
+        let (clear, unread) = ([Some(false); 2], [None, Some(false)]);
+        assert!(left_open(&[open, open, shut, unread]));
+        assert!(!left_open(&[open, open, clear, unread]), "half covered");
+        assert!(!left_open(&[open, shut]), "half open");
+        assert!(!left_open(&[]));
+    }
 
     /// A twentieth of the depth, clear of the far face's zone where that is too little, and
     /// never past the middle.

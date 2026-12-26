@@ -33,7 +33,9 @@
 
 use std::cell::Cell;
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band, BandIsland};
+use solidcore::blend::band_islands::{
+    chord_radius, holds_more, islands_in_band, left_open, BandIsland,
+};
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
@@ -161,6 +163,15 @@ fn side(read: Option<Result<PointClass>>) -> Result<Option<PointClass>> {
     }
 }
 
+/// Whether a point read by [`side`] lies in the material: `None` where it cannot be told.
+fn in_material(read: Option<Result<PointClass>>) -> Result<Option<bool>> {
+    Ok(match side(read)? {
+        Some(PointClass::Inside) => Some(true),
+        Some(PointClass::Outside) => Some(false),
+        _ => None,
+    })
+}
+
 /// The probes of `islands` on `body`, each on the side it must stay on: a hole's in its void, a
 /// boss's in its material; `pieces`, whether the bosses' pieces are watched. `None` where there is
 /// none, or none can be read.
@@ -276,9 +287,8 @@ fn lost(made: &Body, watch: &Watch) -> Result<Vec<Watched>> {
     Ok(lost)
 }
 
-/// The first of `watch`'s bosses with a hole in its top that `made`'s round has left open over: it
-/// covers most of the points beside the boss, and over most of those none over the boss itself (a
-/// boss that stands partly out of the round differs only where the round meets its top).
+/// The first of `watch`'s bosses with a hole in its top that `made`'s round has left open over
+/// ([`left_open`]).
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
@@ -290,15 +300,11 @@ fn pitted(made: &Body, watch: &Watch) -> Result<Option<Watched>> {
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => continue,
         };
-        let (mut covered, mut open) = (0_usize, 0_usize);
+        let mut sides = Vec::new();
         for _ in brim {
-            let (beside, over) = (side(read.next())?, side(read.next())?);
-            if beside == Some(PointClass::Inside) {
-                covered += 1;
-                open += usize::from(over == Some(PointClass::Outside));
-            }
+            sides.push([in_material(read.next())?, in_material(read.next())?]);
         }
-        if covered * 2 > brim.len() && open * 2 > covered {
+        if left_open(&sides) {
             return Ok(Some(Watched {
                 part: Part::Bore,
                 ..*boss
