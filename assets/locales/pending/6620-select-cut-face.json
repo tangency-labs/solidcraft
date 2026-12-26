@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cut_face.name": "Cut face",
+    "cut_face.of_body": "Cut face of {body}",
+    "cut_face.no_model_face": "This is a cut face of the section, not a face of the body. Pick a face of the body itself.",
+    "status.selected.cut_face_one": "{count} cut face",
+    "status.selected.cut_face_other": "{count} cut faces"
+  },
+  "ar": {
+    "cut_face.name": "وجه القطع",
+    "cut_face.of_body": "وجه القطع في {body}",
+    "cut_face.no_model_face": "هذا وجه قطع للمقطع وليس وجهًا للجسم. حدد وجهًا من الجسم نفسه.",
+    "status.selected.cut_face_one": "{count} وجه قطع",
+    "status.selected.cut_face_other": "{count} أوجه قطع"
+  },
+  "de": {
+    "cut_face.name": "Schnittfläche",
+    "cut_face.of_body": "Schnittfläche von {body}",
+    "cut_face.no_model_face": "Das ist eine Schnittfläche des Schnitts, keine Fläche des Körpers. Wählen Sie eine Fläche des Körpers selbst.",
+    "status.selected.cut_face_one": "{count} Schnittfläche",
+    "status.selected.cut_face_other": "{count} Schnittflächen"
+  },
+  "he": {
+    "cut_face.name": "פאת חתך",
+    "cut_face.of_body": "פאת חתך של {body}",
+    "cut_face.no_model_face": "זו פאת חתך של החתך, לא פאה של הגוף. בחרו פאה של הגוף עצמו.",
+    "status.selected.cut_face_one": "{count} פאת חתך",
+    "status.selected.cut_face_other": "{count} פאות חתך"
+  },
+  "ja": {
+    "cut_face.name": "切断面",
+    "cut_face.of_body": "{body} の切断面",
+    "cut_face.no_model_face": "これは断面の切断面で、ボディの面ではありません。ボディ自体の面を選択してください。",
+    "status.selected.cut_face_one": "切断面 {count}",
+    "status.selected.cut_face_other": "切断面 {count}"
+  },
+  "ko": {
+    "cut_face.name": "절단면",
+    "cut_face.of_body": "{body}의 절단면",
+    "cut_face.no_model_face": "이것은 단면의 절단면이며 바디의 면이 아닙니다. 바디 자체의 면을 선택하세요.",
+    "status.selected.cut_face_one": "절단면 {count}개",
+    "status.selected.cut_face_other": "절단면 {count}개"
+  },
+  "vi": {
+    "cut_face.name": "Mặt cắt",
+    "cut_face.of_body": "Mặt cắt của {body}",
+    "cut_face.no_model_face": "Đây là mặt cắt của phép cắt, không phải mặt của thân. Hãy chọn một mặt của chính thân đó.",
+    "status.selected.cut_face_one": "{count} mặt cắt",
+    "status.selected.cut_face_other": "{count} mặt cắt"
+  },
+  "zh": {
+    "cut_face.name": "剖切面",
+    "cut_face.of_body": "{body} 的剖切面",
+    "cut_face.no_model_face": "这是剖切产生的剖切面，不是实体的面。请选择实体自身的面。",
+    "status.selected.cut_face_one": "{count} 个剖切面",
+    "status.selected.cut_face_other": "{count} 个剖切面"
+  }
+}
