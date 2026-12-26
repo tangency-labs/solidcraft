@@ -175,7 +175,7 @@ pub(super) fn node_reach(tol: f64, size: f64) -> f64 {
 /// direction cluster) of one line through the point: one curve passing through it, not
 /// branches meeting there. Two branches crossing at less than 30 degrees fall in it too:
 /// the probe's clusters cannot tell them from one curve.
-fn along_one_line(dirs: &[Vec3]) -> bool {
+pub(super) fn along_one_line(dirs: &[Vec3]) -> bool {
     let cos30 = det::cos(deg2rad(30.0));
     dirs.first()
         .is_none_or(|&d0| dirs.iter().all(|d| d.dot(d0).abs() > cos30))

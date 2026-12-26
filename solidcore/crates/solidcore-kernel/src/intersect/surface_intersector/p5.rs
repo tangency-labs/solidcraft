@@ -1224,7 +1224,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut curves_3d,
                 &mut surface1_uv_curves,
                 &mut surface2_uv_curves,
-                &curve_types,
+                &mut curve_types,
                 &mut deviations,
             )?;
         }
