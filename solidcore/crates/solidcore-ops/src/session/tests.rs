@@ -1362,6 +1362,45 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     set_thread_second_try(own);
 }
 
+/// #41551: where a thin crossing was withheld, an answer that does not stand or is wrong at a dip of
+/// that curve is made again with it. That answer is taken only where it is right at the dips too, and
+/// else the first is, or its refusal where the dip it lost is far from thin.
+#[test]
+fn an_answer_wrong_at_a_dip_is_made_again_with_the_thin_crossing() {
+    use solidcore::kernel::Dip;
+    let run = |tolerances: f64, falls: &[u8], wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    if ran == 1 {
+                        c.borrow().crossings().note_withheld(&[Dip {
+                            at: [0.0; 3],
+                            middle: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |r| !falls.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(500.0, &[], &[]), 1);
+    assert_eq!(run(50.0, &[], &[1]), 1);
+    assert_eq!(run(500.0, &[], &[1]), 2);
+    assert_eq!(run(50.0, &[1], &[]), 2);
+    // (a third time with the touches of a curve taken for on the plane)
+    assert_eq!(run(50.0, &[1], &[2]), 3);
+    assert_eq!(run(500.0, &[2], &[1]), 3);
+    assert_eq!(run(500.0, &[], &[1, 2]), 3);
+    assert_eq!(run(50.0, &[1, 3], &[2]), 1);
+    assert_eq!(run(500.0, &[], &[1, 2, 3]), 1);
+    assert_eq!(run(5000.0, &[], &[1, 2, 3]), 101);
+}
+
 /// #35484: work tried again because the body check refused it does not settle for the answer
 /// without the added crossings, which nothing holds against the dips here: its refusal stands.
 #[test]
