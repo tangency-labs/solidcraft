@@ -443,22 +443,34 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // parts stay closed (two bars that merge so narrowly that each passes through the other's
     // end), those parts are tried opened as well (#40915).
     let rest = match &first {
-        Err(refusal) if !stands(&first) && refusal.1.as_ref().is_some_and(room_was_left) => {
-            tagged.rest_of_flat_ends(&opened, thickness).unwrap_or_default()
-        }
+        Err(refusal) if !stands(&first) && refusal.1.as_ref().is_some_and(room_was_left) => match tagged.rest_of_flat_ends(&opened, thickness) {
+            Err(e) if crate::smlib_stopped(&e) => return Err(failed("shell", "rest of the opened ends", e)),
+            rest => rest.unwrap_or_default(),
+        },
         _ => (Vec::new(), false),
     };
-    let whole_ends = || {
-        let (at, mut picks) = (points_on_faces(b, &sb, order.as_ref(), &rest.0)?, open.to_vec());
+    // The refusal that names those parts, once a shell with them open has built; work stopped
+    // meanwhile is passed on as stopped, not read as a shell that doesn't build.
+    let whole_ends = || -> Result<Option<KernelError>> {
+        let Some(at) = points_on_faces(b, &sb, order.as_ref(), &rest.0)? else { return Ok(None) };
+        let mut picks = open.to_vec();
         picks.extend(&at);
-        let opened = picked_faces("shell", b, &sb, order.as_ref(), &picks, true).ok()?.smlib;
-        let all = rest.0.iter().all(|f| opened.contains(f));
-        (all && once_open_at(&opened, thickness, ShellRules::Usual).is_ok()).then(|| flat_ends_refusal(thickness, &at))
+        let opened = picked_faces("shell", b, &sb, order.as_ref(), &picks, true)?.smlib;
+        if !rest.0.iter().all(|f| opened.contains(f)) {
+            return Ok(None);
+        }
+        once_open_at(&opened, thickness, ShellRules::Usual).map_err(|refusal| refusal.0)?;
+        Ok(Some(flat_ends_refusal(thickness, &at)))
+    };
+    let whole_ends = || match whole_ends() {
+        Err(e) if matches!(e, KernelError::Stopped(_)) => Err(e),
+        Err(_) | Ok(None) if crate::watch::stopped() => Err(KernelError::Stopped("shell: stopped".into())),
+        tried => Ok(tried.unwrap_or_default()),
     };
     // No wall this thick can close those parts, however its bounds are proved: the answer is final
     // at once, with no certified run and no thinner wall tried after it.
     if let (true, Err(refusal)) = (rest.1, &first)
-        && let Some(error) = whole_ends()
+        && let Some(error) = whole_ends()?
     {
         return Err(crate::failure::remember(error, crate::failure::code_for(&refusal.0)));
     }
@@ -472,7 +484,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                     crate::rigor::worded_by_rigor();
                 }
-                if let Some(error) = whole_ends() {
+                if let Some(error) = whole_ends()? {
                     return Err(crate::failure::remember(error, code));
                 }
             }
@@ -553,21 +565,28 @@ const MOST_FACES_NAMED: usize = 12;
 /// A point on each of `faces` (SMLib's order), in as few decimals as still pick that face: what a
 /// refusal prints, and what is tried before it is printed. `None` for no face, for more than
 /// [`MOST_FACES_NAMED`], or where a face has no such point.
-fn points_on_faces(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Option<Vec<Vec3>> {
+fn points_on_faces(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Result<Option<Vec<Vec3>>> {
     if faces.is_empty() || faces.len() > MOST_FACES_NAMED {
-        return None;
+        return Ok(None);
     }
-    let inside = sb.face_points().ok()?;
-    let printed = |face: &usize| {
-        let &[x, y, z] = inside.get(*face)?;
-        [1e3, 1e6, 1e9].into_iter().find_map(|k: f64| {
+    let inside = sb.face_points().map_err(|e| failed("shell", "points on faces", e))?;
+    let mut at = Vec::with_capacity(faces.len());
+    for face in faces {
+        let Some(&[x, y, z]) = inside.get(*face) else { return Ok(None) };
+        let mut printed = None;
+        for k in [1e3, 1e6, 1e9] {
             let c = |v: f64| (v * k).round() / k + 0.0;
             let p = Vec3::new(c(x), c(y), c(z));
-            let picked = picked_faces("shell", b, sb, order, &[p], false).ok()?;
-            (picked.smlib == [*face]).then_some(p)
-        })
-    };
-    faces.iter().map(printed).collect()
+            // rounded off a tiny part, the point is on no face: more decimals are tried
+            if b.face_within(p, exact_pick_reach(b))?.is_some() && picked_faces("shell", b, sb, order, &[p], false)?.smlib == [*face] {
+                printed = Some(p);
+                break;
+            }
+        }
+        let Some(p) = printed else { return Ok(None) };
+        at.push(p);
+    }
+    Ok(Some(at))
 }
 
 /// The refusal of a shell of `thickness` that builds once the faces at `at` are opened as well:

@@ -1913,11 +1913,50 @@ mod smlib {
         for (wall, last) in [(0.9, false), (0.95, true), (2.0, true)] {
             let retry = CertifiedRetry::follows(true);
             let e = with_rigor(Rigor::Fast, || offset_backend::shell(&body, &open, wall)).unwrap_err();
-            assert_eq!(!retry.worded_by_rigor() && points_named(&e.to_string()).len() == 2, last, "{wall}: {e}");
+            assert_eq!(retry.worded_by_rigor(), !last, "{wall}: {e}");
+            assert_eq!(points_named(&e.to_string()).len(), if last { 2 } else { 0 }, "{wall}: {e}");
         }
         let (body, open) = merging_bars(18.0, 13.0, 80.0);
-        let made = offset_backend::shell(&body, &open, 0.05).unwrap();
-        assert!(made.validity().is_empty(), "{:?}", made.validity());
+        // the lids stay: both small faces and the strips beside them are walls, with an inside, so
+        // it has more faces and holds more than the shell with those faces open
+        let lidded = offset_backend::shell(&body, &open, 0.05).unwrap();
+        assert!(lidded.validity().is_empty(), "{:?}", lidded.validity());
+        let small = Vec3::new(12.9, 0.0, 80.0);
+        let (s, c) = 18f64.to_radians().det_sin_cos();
+        let other = Vec3::new(80.0 * s - 12.9 * c, 0.0, 80.0 * c + 12.9 * s);
+        let opened = offset_backend::shell(&body, &[open[0], open[1], small, other], 0.05).unwrap();
+        let volume = |b: &Body| crate::measure_mass(b).unwrap().volume;
+        assert_eq!((lidded.face_count(), opened.face_count()), (28, 22));
+        assert!((volume(&lidded) - volume(&opened) - 0.101934).abs() < 1e-5, "{} {}", volume(&lidded), volume(&opened));
+        for p in [small, other] {
+            assert!(lidded.nearest_face(p).unwrap().0 < 1e-6 && opened.nearest_face(p).unwrap().0 > 1e-3, "{p}");
+        }
+    }
+
+    /// A stop during the extra try, or anywhere before it, comes back as the stop, never as a
+    /// refusal: both where the fast answer is final (2 mm) and where no wall was left out (0.5 mm).
+    #[test]
+    fn a_shell_stopped_while_the_rest_of_a_flat_end_is_tried_is_a_stop() {
+        use crate::rigor::{Rigor, with_rigor};
+        use solidcraft_smlib::stop::within_polls;
+        let (body, open) = merging_bars(12.7, 13.0, 80.0);
+        for wall in [2.0, 0.5] {
+            let shell = |polls| within_polls(polls, || with_rigor(Rigor::Fast, || offset_backend::shell(&body, &open, wall)).unwrap_err());
+            // how many times a whole run checks for a stop, to a twenty-fifth
+            let (mut runs, mut whole) = (0u64, 1u64);
+            while shell(whole).1 {
+                (runs, whole) = (whole, whole * 2);
+            }
+            while whole - runs > whole / 25 + 1 {
+                let mid = runs + (whole - runs) / 2;
+                if shell(mid).1 { runs = mid } else { whole = mid }
+            }
+            for hundredths in [5, 10, 15] {
+                let polls = whole - whole * hundredths / 100;
+                let (e, stopped) = shell(polls);
+                assert!(stopped && matches!(e, crate::KernelError::Stopped(_)), "{wall} mm, stopped at check {polls} of {whole}: {e}");
+            }
+        }
     }
 
     /// A tube of outer radius 1 shelled open at the top by 2 mm cannot fit; whatever wall the
