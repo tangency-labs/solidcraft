@@ -11,7 +11,8 @@
 //!    (`eval::form::surface_on_own_arcs`) with no seam at all.
 //! 2. **Full-period faces** (wrapping a whole turn):
 //!    - If an existing seam edge is slightly misaligned from the surface seam, aligns the surface
-//!      frame onto the seam edge.
+//!      frame onto the seam edge, or, where the edge runs at a slant to the seam, puts the edge
+//!      on the seam within its tolerance.
 //!    - If a seam edge is missing or near-missed by another feature, moves the seam to the widest
 //!      vertex/feature-free parameter gap (relocating an existing seam edge if needed) and splits
 //!      the boundary edges and face cleanly at the new seam.
@@ -79,7 +80,8 @@ const MIN_EDGE_SAMPLES: usize = 64;
 /// How a periodic-seam defect on a face was repaired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeamHealKind {
-    /// Rotated/reseamed the periodic surface away from non-seam boundary edges/vertices.
+    /// Rotated/reseamed the periodic surface away from non-seam boundary edges/vertices, or put
+    /// the face's own seam edge back on the seam.
     MovedSeam,
     /// Rebuilt a partial analytic face on an open NURBS form with no periodic seam.
     OpenedAnalytic,
@@ -246,8 +248,10 @@ pub fn heal_periodic_seams(k: &mut Kernel, b: &mut Brep) -> Result<PeriodicSeamH
 
 /// Moves the seam of each of `faces` that fails a seam or vertex-sector check (as
 /// [`heal_periodic_seams`] finds them) into the widest gap its boundary leaves round the turn,
-/// and nothing else: the face keeps its id, its edges and its vertices, and only its surface's
-/// parameterisation and its trims change ([`SeamHealKind::MovedSeam`]). A face with no such gap,
+/// or puts its own seam edge, where that strays from the seam, back on it, and nothing else: the
+/// face keeps its id, its edges and its vertices, and only its surface's parameterisation, its
+/// trims and the curve of that seam edge (within the edge's tolerance) change
+/// ([`SeamHealKind::MovedSeam`]). A face with no such gap,
 /// or whose moved seam would not pass the checks or would grow a tolerance, is left as it was
 /// and listed in [`PeriodicSeamHealed::refused_faces`]. For an operation whose result names its
 /// faces and edges (a boolean, #4280): a seam is the surface's parameterisation, not a feature of
@@ -308,6 +312,65 @@ pub fn runs_along_seam(k: &Kernel, b: &Brep, e: EdgeId, f: FaceId) -> Result<boo
         }
     }
     Ok(false)
+}
+
+/// The face that edge `e` is a seam of (it bounds the face on both sides) where the edge lies
+/// beside the seam of the face's surface, not on it: past a tenth of the `1000 * EFF_ZERO` within
+/// which the seam test takes an edge as on the seam (the test itself decides, in [`move_seams_of`];
+/// this only finds what to ask it about), and within the face's and the edge's tolerances. Read at
+/// the edge's ends and middle. `None` for every other edge, and where the surface has no
+/// closed-form seam.
+///
+/// A merge of two faces on one surface leaves such an edge (tangency-labs/solidcraft#24636): the
+/// merged face takes one operand's surface and keeps a seam edge of the other's, whose axis may
+/// lie a hair beside it.
+///
+/// # Errors
+/// An edge or face that is gone; the surface's domain.
+pub fn seam_edge_beside_seam(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<FaceId>> {
+    let edge = b.edge(e)?;
+    let Some(&eu) = edge.edgeuses.first() else {
+        return Ok(None);
+    };
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(None);
+    };
+    let (Some(surface), Some(curve)) = (b.face(f)?.surface.as_ref(), edge.curve.as_ref()) else {
+        return Ok(None);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) || !edge::face_on_both_sides(b, e, f)? {
+        return Ok(None);
+    }
+    let reach = b.face(f)?.tolerance + edge.tolerance;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let (t0, t1) = (edge.interval.min(), edge.interval.max());
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        let Some(space) = ParamSpace::of(surface, dir, &domain) else {
+            continue;
+        };
+        if matches!(space, ParamSpace::SurfaceParam { .. })
+            || !surface.is_periodic(k, &domain, dir)?
+        {
+            continue;
+        }
+        let (mut near, mut beside) = (true, false);
+        for t in [t0, 0.5 * (t0 + t1), t1] {
+            let at = curve.evaluate_point(k, t)?;
+            // (a pad of one length unit: the parameter a unit spans there, at most half a turn)
+            let Some((a, unit, _)) =
+                space.project_point(k, surface, &domain, dir, at, 1.0, None, None)?
+            else {
+                continue;
+            };
+            let off = a.min(TAU - a) / unit;
+            near &= off <= reach;
+            beside |= off > 100.0 * EFF_ZERO;
+        }
+        if near && beside {
+            return Ok(Some(f));
+        }
+    }
+    Ok(None)
 }
 
 /// Which repairs [`heal_seams_of`] may make.
@@ -516,6 +579,8 @@ enum PlanStep {
     SplitAtSeam,
     /// Replace surface with a rotated/reseamed surface, rebuild trims, then split edges & face at seam.
     ReplaceAndSplit(Surface),
+    /// Give a seam edge that strays from the surface's seam this curve on the seam, then rebuild trims.
+    SeatSeamEdge(EdgeId, Curve),
     /// Delete an existing misaligned/interfering seam edge, replace surface, rebuild trims, then split at seam.
     DeleteSeamReplaceAndSplit(EdgeId, Surface),
 }
@@ -608,7 +673,11 @@ fn heal_face_direction(
     let mut plans = build_candidate_plans(k, b, f, dir)?;
     if allowed == Plans::MoveOnly {
         plans.retain(|(kind, step)| {
-            *kind == SeamHealKind::MovedSeam && matches!(step, PlanStep::ReplaceSurface(_))
+            *kind == SeamHealKind::MovedSeam
+                && matches!(
+                    step,
+                    PlanStep::ReplaceSurface(_) | PlanStep::SeatSeamEdge(..)
+                )
         });
     }
     if plans.is_empty() {
@@ -685,6 +754,12 @@ fn map_plan_step(step: &PlanStep, map: &CopyBrepMap<EntityRef>) -> Result<Option
         PlanStep::ReplaceSurface(s) => Some(PlanStep::ReplaceSurface(s.clone())),
         PlanStep::SplitAtSeam => Some(PlanStep::SplitAtSeam),
         PlanStep::ReplaceAndSplit(s) => Some(PlanStep::ReplaceAndSplit(s.clone())),
+        PlanStep::SeatSeamEdge(e, c) => {
+            let Some(EntityRef::Edge(ce)) = map.get_at(Some(EntityRef::Edge(*e)))? else {
+                return Ok(None);
+            };
+            Some(PlanStep::SeatSeamEdge(ce, c.clone()))
+        }
         PlanStep::DeleteSeamReplaceAndSplit(e, s) => {
             let Some(EntityRef::Edge(ce)) = map.get_at(Some(EntityRef::Edge(*e)))? else {
                 return Ok(None);
@@ -710,6 +785,14 @@ fn apply_plan_step(
         PlanStep::ReplaceAndSplit(new_surface) => {
             replace_surface_and_trims(k, b, env, f, new_surface)?;
             split_face_cleanly(k, b, env, f)
+        }
+        PlanStep::SeatSeamEdge(seam_edge, curve) => {
+            let Some(surface) = b.face(f)?.surface.clone() else {
+                return Ok(Vec::new());
+            };
+            edge::replace_3d_curve(b, seam_edge, Some(curve), env)?;
+            replace_surface_and_trims(k, b, env, f, surface)?;
+            Ok(Vec::new())
         }
         PlanStep::DeleteSeamReplaceAndSplit(seam_edge, new_surface) => {
             let mut del_env = brep_p4::DeleteEnv::from_notify(env);
@@ -1050,6 +1133,14 @@ fn build_candidate_plans(
             if let Some(rotated) = reframe_surface_to(k, b, f, surface, dir, p_seam)? {
                 out.push((SeamHealKind::MovedSeam, PlanStep::ReplaceSurface(rotated)));
             }
+        }
+        // 1a'. A seam edge at a slant to the seam (two operands' seams a hair apart, joined into
+        // one line through both far ends) lies on no turn of the surface: put it on the seam.
+        if let Some(seated) = curve_on_seam(k, b, f, surface, seam_e, dir, &domain)? {
+            out.push((
+                SeamHealKind::MovedSeam,
+                PlanStep::SeatSeamEdge(seam_e, seated),
+            ));
         }
         // 1b. If another boundary edge/vertex near-misses `seam_e`, try deleting `seam_e`,
         // moving the seam to the widest clear gap, and splitting cleanly there.
@@ -1440,6 +1531,71 @@ fn edge_uv_trim_on_face(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<&Curve>
         }
     }
     Ok(found.map(|(trim, _)| trim))
+}
+
+/// The seam of `surface` in `dir` over seam edge `e`'s stretch, on the edge's own interval, where
+/// its ends lie within the edge's tolerance of the edge's and the two curves are proved to stay
+/// within that tolerance of each other all along ([`Curve::proved_together`]); else `None`.
+fn curve_on_seam(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    e: EdgeId,
+    dir: SurfParamType,
+    domain: &Extent2d,
+) -> Result<Option<Curve>> {
+    let edge = b.edge(e)?;
+    let interval = edge.interval;
+    let Some(curve) = edge.curve.as_ref() else {
+        return Ok(None);
+    };
+    let mut trim = None;
+    for &eu in &edge.edgeuses {
+        if eu1::face(b, eu)? == Some(f) {
+            trim = eu1::uv_trim_curve(b, eu)?.0;
+        }
+        if trim.is_some() {
+            break;
+        }
+    }
+    let Some(trim) = trim else {
+        return Ok(None);
+    };
+    let along = |t: f64| -> Result<f64> {
+        let uv = trim.evaluate_point(k, t)?;
+        Ok(if dir == SurfParamType::U { uv.y } else { uv.x })
+    };
+    let (from, to) = (along(interval.min())?, along(interval.max())?);
+    let mut part = *domain;
+    let (lo, hi) = (from.min(to), from.max(to));
+    if dir == SurfParamType::U {
+        (part.min.y, part.max.y) = (lo, hi);
+    } else {
+        (part.min.x, part.max.x) = (lo, hi);
+    }
+    let (at, _) = dir_bounds(domain, dir);
+    let Some(mut seam) =
+        ignored(surface.create_iso_parametric_curve(k, dir, at, 0.0, Some(&part), false))?
+            .map(|r| r.curve)
+    else {
+        return Ok(None);
+    };
+    if from > to {
+        let whole = seam.natural_interval();
+        seam.reverse_parameterization(k, &whole)?;
+    }
+    seam.edit_parameterization_exactly(k, &interval)?;
+    for t in [interval.min(), interval.max()] {
+        let gap = seam
+            .evaluate_point(k, t)?
+            .distance(curve.evaluate_point(k, t)?);
+        if gap.is_nan() || gap > edge.tolerance {
+            return Ok(None);
+        }
+    }
+    let together = curve.proved_together(k, &interval, &seam, &interval, edge.tolerance, &[])?;
+    Ok(together.then_some(seam))
 }
 
 fn seam_edge_param(
@@ -2178,6 +2334,62 @@ mod tests {
         assert!(healed.refused_faces.is_empty());
         let report = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert_eq!(report.failures().count(), 0);
+    }
+
+    /// A seam edge is put on the seam only where all of it is within its tolerance of the seam:
+    /// a wave that is near at both ends and the middle, and too far between, is left alone.
+    #[test]
+    fn a_seam_edge_is_seated_only_where_all_of_it_is_near_the_seam() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+        let (f, e) = b
+            .edge_list()
+            .iter()
+            .find_map(|&e| {
+                let f = eu1::face(&b, *b.edge(e).ok()?.edgeuses.first()?).ok()??;
+                matches!(edge::face_on_both_sides(&b, e, f), Ok(true)).then_some((f, e))
+            })
+            .unwrap();
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let (interval, tolerance) = {
+            let edge = b.edge(e).unwrap();
+            (edge.interval, edge.tolerance)
+        };
+        let straight = b.edge(e).unwrap().curve.clone().unwrap();
+        let (from, to) = (
+            straight.evaluate_point(&k, interval.min()).unwrap(),
+            straight.evaluate_point(&k, interval.max()).unwrap(),
+        );
+        // the edge moved sideways by a cubic with these Bernstein coefficients, in tolerances
+        let mut seated = |offsets: [f64; 4]| {
+            let points = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]
+                .into_iter()
+                .zip(offsets)
+                .map(|(t, off)| {
+                    let p = from + (to - from) * t;
+                    CPoint::new(p.x, p.y + off * tolerance, p.z, NOW)
+                })
+                .collect();
+            let (a, z) = (interval.min(), interval.max());
+            let nurb = NurbCurve::new(points, 3, vec![a, a, a, a, z, z, z, z]).unwrap();
+            b.edge_mut(e).unwrap().curve =
+                Some(Curve::from(BSplineCurve::from_nurb(nurb, 3, false)));
+            curve_on_seam(&k, &b, f, &surface, e, SurfParamType::U, &domain)
+                .unwrap()
+                .is_some()
+        };
+        // a slant from one side of the seam to the other
+        assert!(seated([-0.5, -0.5 / 3.0, 0.5 / 3.0, 0.5]));
+        // 0.25 + 32 t (t - 1/2) (t - 1): 0.25 at t = 0, 1/2 and 1, and 1.75 at t = 1/4
+        let wave = 32.0 / 6.0;
+        assert!(!seated([0.25, 0.25 + wave, 0.25 - wave, 0.25]));
+        // and one end too far
+        assert!(!seated([0.0, 0.5, 1.0, 1.5]));
     }
 
     #[test]
