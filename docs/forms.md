@@ -147,7 +147,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    to discard the editing session. Edit the saved timeline feature to reopen it.
 
 The topology section includes Fill Hole, Erase and Fill, Bridge, Collapse,
-Weld, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
+Weld, Merge Edge, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
 Automatic, Single quad, Minimal quads and Reduced star on base cages. Single
 quad requires a four-edge opening. On a refined Form, select a rim edge or
 point and use Automatic to restore a deleted region and its sculpted detail.
@@ -252,6 +252,60 @@ The first refined Collapse supports one triangular trim per Form. Both
 endpoints must be exclusive to the same quad and its opposite edge must
 retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
+
+**Merge Edge** makes two open rims one, so that the surface runs across where
+they met. A rim here is a whole opening or a stretch of one. Select open edges
+with the Edges filter and choose **Merge Edge** in the topology section:
+
+- Edges in two separate runs merge with each other, on one piece of the cage or
+  on two. Ctrl-click adds the edges of the second run; Shift-click would take
+  every edge between the two runs as well.
+- Edges in one run merge with another standalone Form, chosen under **Merge
+  with**. The tool takes the nearest stretch of that Form's open rims that has as
+  many edges, so place the other Form where it belongs first. The whole other
+  Form joins the edited one, and Finish replaces it with the joined result, as
+  for Weld: a fin or a canopy shaped on its own becomes part of the fuselage's
+  cage. It joins as it is shown: a Form Extrude that follows its sketch joins
+  with the shape the sketch gives it now. A Form with a matched opening is
+  offered when the run is a whole opening with as many edges: the two are joined
+  and the match goes with the opening. A merge that would leave the matched
+  opening open is refused. A Form Surface is not offered: it reshapes a face of
+  its support and has no body of its own.
+- A run around the tip of a notch or a slit can instead merge with its own
+  other half, which zips the notch shut from its tip. **Merge with** offers
+  **Its other half** for an even number of edges whose middle point has three
+  or more faces around it. It is never chosen for you: with no other
+  Form the list starts on **Not chosen**. Two edges on a straight part of the
+  outline are no notch, and the choice is not offered there.
+
+The points pair one to one in order along the rims, so both rims need the same
+number of edges, and a whole opening merges only with a whole opening. Where the
+numbers differ the tool says so and changes nothing: insert or delete edges
+until they agree, or use Bridge, which builds new faces between two openings.
+Each pair becomes one point, midway or on either rim (**Merged points**). Where
+both edges or both points of a pair are creased, the sharper crease stays. Rims
+of one connected piece pair as a seam closes, in opposite directions along the
+rim. Rims of separate pieces pair the way that brings their points closest, and
+the second piece is turned over when its faces look the other way. Where two
+pairings are exactly as near, the one that turns nothing over is taken. A merge
+that would leave a face without a side, an edge with three faces, two faces on
+the same corners or a surface that touches itself in one point is refused and
+says which points are in the way. So is a merge that would put a merged point
+exactly where a neighbouring point lies, which would leave the edge between
+them without length: move one of the points first, or keep the merged points on
+one of the rims. A merge that would bring all corners of a face onto one line
+is refused as well, because the face would have no area; that can happen when
+the merged points are kept on one rim and the faces of the other have to follow
+them there. A refusal numbers the points as they are before the merge, and
+a merged pair goes by its point on the first rim. Apply is one Undo step, and
+the panel tells how many points merged and the largest gap it closed.
+
+With symmetry on, the merge is repeated for the mirrored or turned copies of
+the two rims, and a merge with another Form is refused unless the joined cage
+keeps the symmetry. Merge Edge needs a base cage and is not available on a Form
+Surface or a Form with a matched opening. Scripts use
+`form.prototype.merge_edge` with `first`, `second` or `other`, and `keep`; with
+`other` they can name the second rim in that Form's point numbers.
 
 In the Form editor, **Thicken** duplicates an open base cage and joins the two
 skins at their rims. **Thickness** sets how far each copied control point moves
@@ -507,6 +561,11 @@ retain that unresolved state and its history, never an unaccepted replacement.
 Undo/Redo during editing acts on Form actions. A staged tool can be cancelled
 without accepting its preview; finishing publishes the Form to document history.
 Weld/unweld can stage companion Forms, which are published only when finishing.
+Weld and Merge Edge take a saved Form as it is shown, with the shape its path,
+profile or matched support gives it now. They take a Form with a matched opening
+only where they close that opening, and refuse a Form Surface.
+Once taken, its cage is part of the edited Form and no longer follows its
+source or the position of its component.
 Welding a saved Form transfers whole-body Move, Scale and Remove consumers to
 the joined body. References to the consumed Form's faces, edges or vertices
 need topology provenance that Weld does not yet retain. Finish refuses those
@@ -600,7 +659,10 @@ skin from new ones. Make symmetric also freezes the mirror partners of the
 frozen points, and Make circular all their turned copies. Unweld keeps each
 frozen point in the part it lands in, and a point on the cut stays frozen on
 both sides. Weld
-refuses another Form that has frozen points; unfreeze them there first. Refine
+refuses another Form that has frozen points; unfreeze them there first. Merge
+Edge is refused where it would move a frozen point: put the merged points on the
+rim that has the frozen ones, and they stay frozen. Like Weld it refuses another
+Form that has frozen points. Refine
 adds a finer level; the frozen points keep their place on the coarser level, and
 the surface does not change.
 
@@ -789,6 +851,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.interpolate` | Move Form points until the surface passes through where they are |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
+| `form.prototype.merge_edge` | Merge two open rims into one, on one Form or with another Form |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |
 | `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
@@ -823,6 +886,13 @@ an active Form for export does not finish or mutate the live editor.
   creased Form edge that runs along an edge of the target. Many points pulled
   from a concave side crowd along the corner the offset leaves there, and the
   finished CAD body of such a Form can be refused. Mesh bodies cannot be targets.
+- Merge Edge pairs points one to one. It does not fan a rim with more edges
+  onto one with fewer, it does not move the other Form into place, and it does
+  not check that the merged surface stays clear of itself. With another Form the
+  panel takes the nearest stretch; only a script can name a different one. Only
+  a script can zip a whole opening flat, by naming its two halves as the two
+  rims; each end of such a seam keeps two edges. References to the consumed
+  Form's faces, edges or vertices are refused at Finish, as for Weld.
 - Some topology operations require a base cage. Shift extrusion also supports
   trimmed boundary edges, mirrored free boundary edges and matched faces.
   Extrusion retains the matched opening; a candidate that fails the requested

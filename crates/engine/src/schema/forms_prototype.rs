@@ -733,6 +733,7 @@ pub struct ToolPreview {
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
+    pub merge_edge: Option<MergeEdge>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -785,6 +786,45 @@ pub struct Weld {
     pub other: FormObject,
     pub first_edge: [usize; 2],
     pub second_edge: [usize; 2],
+}
+/// Where the points of two merged rims go.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeKeep {
+    /// Halfway between the two rims.
+    #[default]
+    Middle,
+    /// Onto the first rim.
+    First,
+    /// Onto the second rim.
+    Second,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeEdge {
+    /// The open edges of the first rim, each by its two points: a whole opening or a stretch of one.
+    pub first: Vec<[usize; 2]>,
+    /// The open edges of the second rim, as many as `first` has. With `other` they are edges of
+    /// that Form, and without them the nearest stretch of its openings is taken.
+    pub second: Option<Vec<[usize; 2]>>,
+    /// Another Form whose rim is merged; all of it becomes part of this Form.
+    pub other: Option<FormObject>,
+    #[serde(default)]
+    pub keep: MergeKeep,
+}
+/// What a Merge Edge did: `merge_edge` in the reply of `form.prototype.merge_edge` and of its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct MergeEdgeReply {
+    /// How many pairs of points became one point, those of the symmetry copies included.
+    pub merged: usize,
+    /// The largest distance between the two points of a pair before (mm).
+    pub gap: f64,
+    /// Whether the piece of the second rim was turned over to face the same way as the first.
+    pub flipped: bool,
+    /// The second rim as it was merged, given or found; with `other`, in that Form's point numbers.
+    pub second: Vec<[usize; 2]>,
+    /// How many times the pair of rims was merged: 1, or once per distinct copy of the pair of rims with symmetry on.
+    pub copies: usize,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -910,6 +950,9 @@ pub struct Reply {
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub make_circular: Option<serde_json::Value>,
+    /// What Merge Edge did, in its own reply and in its preview's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_edge: Option<MergeEdgeReply>,
     /// What Pull did, in its own reply and in its preview's: the points it moved and left, and
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]

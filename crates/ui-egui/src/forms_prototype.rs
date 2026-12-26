@@ -471,6 +471,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
         "form.prototype.topology"
             | "form.prototype.unweld"
             | "form.prototype.weld"
+            | "form.prototype.merge_edge"
             | "form.prototype.insert_edge"
             | "form.prototype.insert_loop"
             | "form.prototype.insert_points"

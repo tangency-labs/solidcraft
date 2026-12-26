@@ -125,6 +125,13 @@ pub struct ConversionReport {
     pub solid: bool,
 }
 impl Definition {
+    /// The opening that the Form's match holds at its support, as its points in order along the
+    /// rim. None without a match. For a base cage: on a refined Form the match names an opening of
+    /// what the refinement shows, which its cage alone does not tell.
+    pub fn matched_opening(&self) -> Result<Option<Vec<usize>>> {
+        let opening = |matching: &Matching| solidcraft_feature_forms::matching::opening(&self.cage, matching.config.edge);
+        self.matching.as_deref().map(opening).transpose().map_err(|e| DocError::Invalid(e.to_string()))
+    }
     /// Turns off a saved circular symmetry that is not the cage's own: partners that are not each
     /// other's turned copies, or faces or creases that do not follow them. Says what was turned
     /// off, for the design's load warnings. A record no command writes. A mirror record is left

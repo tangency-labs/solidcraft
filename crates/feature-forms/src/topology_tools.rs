@@ -282,19 +282,24 @@ impl Cage {
             }
             out.faces.push(face);
         }
-        let mut edge_weights: BTreeMap<_, f64> = out.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
+        // This cage's creases keep their points, the other's follow theirs onto the welded ones.
+        let mut creases = super::merge_edge::Sharpest::default();
+        for crease in &out.edge_creases {
+            creases.edge(crease.edge, crease.sharpness);
+        }
         for crease in &other.edge_creases {
             let mapped = crease.edge.map(|v| remap.get(&v).copied());
             let [Some(a), Some(b)] = mapped else { return Err(bad("missing Weld crease control")) };
-            edge_weights.entry(key(a, b)).and_modify(|w| *w = w.max(crease.sharpness)).or_insert(crease.sharpness);
+            creases.edge([a, b], crease.sharpness);
         }
-        out.edge_creases = edge_weights.into_iter().map(|((a, b), sharpness)| super::EdgeCrease { edge: [a, b], sharpness }).collect();
-        let mut vertex_weights: BTreeMap<_, f64> = out.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        for crease in &out.vertex_creases {
+            creases.vertex(crease.vertex, crease.sharpness);
+        }
         for crease in &other.vertex_creases {
             let mapped = *remap.get(&crease.vertex).ok_or_else(|| bad("missing Weld corner control"))?;
-            vertex_weights.entry(mapped).and_modify(|w| *w = w.max(crease.sharpness)).or_insert(crease.sharpness);
+            creases.vertex(mapped, crease.sharpness);
         }
-        out.vertex_creases = vertex_weights.into_iter().map(|(vertex, sharpness)| super::VertexCrease { vertex, sharpness }).collect();
+        (out.edge_creases, out.vertex_creases) = creases.creases();
         out.edit_budget()?;
         out.finish_edit()
     }
