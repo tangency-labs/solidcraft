@@ -99,6 +99,22 @@ pub fn holds_plies(e: &Entity) -> bool {
     e.records.iter().any(|r| [LAYER, ASSEMBLY_LAYER].contains(&r.name.as_str()) || TABLES.iter().any(|(t, _)| *t == r.name))
 }
 
+/// Whether this module reads the property `name` that `representation` gives, one of a ply or of a
+/// table: an angle, the direction angles start from, a thickness or a stated count.
+#[must_use]
+pub fn reads_property(name: &str, representation: &Entity) -> bool {
+    representation.has("PLY_ANGLE_REPRESENTATION")
+        || representation.has("REINFORCEMENT_ORIENTATION_BASIS")
+        || name.to_ascii_lowercase().contains("thickness")
+        || states_counts(name)
+}
+
+/// Whether the property `name`, of a part or of a table, holds counts a reader can check itself by.
+#[must_use]
+pub fn states_counts(name: &str) -> bool {
+    name.eq_ignore_ascii_case(VALIDATION)
+}
+
 /// Every layup `ex` describes.
 #[must_use]
 pub fn read(ex: &Exchange) -> FileLayups {
@@ -704,7 +720,7 @@ impl<'a> Book<'a> {
         ];
         let mut out: Vec<(&'static str, i64)> = Vec::new();
         for (property, representation) in self.representations_of(id) {
-            if !self.property_name(property).eq_ignore_ascii_case(VALIDATION) {
+            if !states_counts(&self.property_name(property)) {
                 continue;
             }
             for item in self.items(representation) {

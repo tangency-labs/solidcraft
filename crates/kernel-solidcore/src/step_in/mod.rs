@@ -742,6 +742,9 @@ impl Reader {
                 }
             }
         }
+        // A layup's tables and layers and the plies in them, whose properties [`layups`] reads.
+        let laid = nauos.iter().filter(|(_, parent, _)| ex.get(*parent).is_some_and(solidcore_step::layups::holds_plies));
+        let laid: HashSet<u64> = laid.flat_map(|(_, parent, child)| [*parent, *child]).collect();
         // A property's value is the text of its representation's descriptive item; its product
         // is the definition its `PRODUCT_DEFINITION_SHAPE` (or `SHAPE_ASPECT`) names.
         for (property, (name, description, definition)) in property_defs {
@@ -752,7 +755,9 @@ impl Reader {
             }
             let Some(representation) = property_reps.get(&property).copied() else { continue };
             let Some(value) = self.property_value(representation) else {
-                if !name.eq_ignore_ascii_case("geometric validation property") {
+                let of_layup = laid.contains(&definition) || (!laid.is_empty() && solidcore_step::layups::states_counts(&name));
+                let listed = of_layup && ex.get(representation).is_some_and(|r| solidcore_step::layups::reads_property(&name, r));
+                if !listed && !name.eq_ignore_ascii_case("geometric validation property") {
                     let shown = if name.is_empty() { description } else { name };
                     self.warn(format!("property `{shown}` has no text value; skipped"));
                 }

@@ -11673,6 +11673,20 @@ fn a_layup_comes_with_its_parts_bodies() {
     assert_eq!(layups_of(&washer, None), vec![(Some(12), 1, vec![(0, false, false)])]);
     let (plain, with) = (step_import(WASHER).unwrap(), step_import(&washer).unwrap());
     assert_eq!((with.bodies.len(), with.warnings, with.report.issues), (plain.bodies.len(), plain.warnings, plain.report.issues));
+    // Nor is what the layup's list has said to be skipped: a ply's thickness, and the count of plies. Another property is.
+    let stated = |name: &str, of: u64| {
+        format!(
+            "#530=PROPERTY_DEFINITION('{name}','',#{of});\n#531=PROPERTY_DEFINITION_REPRESENTATION(#530,#532);\n\
+             #532=REPRESENTATION('',(#533),#5);\n#533=MEASURE_REPRESENTATION_ITEM('',LENGTH_MEASURE(0.125),#1);\n"
+        )
+    };
+    for (name, of, skipped) in
+        [("thickness", 506, false), ("composite validation property", 12, false), ("roll width", 506, true), ("thickness", 12, true)]
+    {
+        let with = step_import(&stating(&washer, &stated(name, of))).unwrap();
+        let said = with.warnings.contains(&format!("property `{name}` has no text value; skipped"));
+        assert_eq!(said, skipped, "{name} of #{of}: {:?}", with.warnings);
+    }
     // A ply with a solid of its own is no part of the assembly: that is still said.
     let solid_ply = "#520=PRODUCT_DEFINITION_SHAPE('','',#506);\n#521=SHAPE_DEFINITION_REPRESENTATION(#520,#522);\n\
                      #522=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#99),#5);\n";
