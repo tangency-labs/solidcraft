@@ -140,6 +140,24 @@ fn lay_under(ctx: &egui::Context, layer: egui::LayerId, slots: &[egui::layers::S
     });
 }
 
+/// `area` cut back to where it holds none of `others`, each beside, above or below `own`: where the
+/// view framed in `own` may draw over its picture.
+fn up_to_others(area: Rect, own: Rect, others: impl IntoIterator<Item = Rect>) -> Rect {
+    let mut free = area;
+    for other in others {
+        if other.min.x >= own.max.x {
+            free.max.x = free.max.x.min(other.min.x);
+        } else if other.max.x <= own.min.x {
+            free.min.x = free.min.x.max(other.max.x);
+        } else if other.min.y >= own.max.y {
+            free.max.y = free.max.y.min(other.min.y);
+        } else if other.max.y <= own.min.y {
+            free.min.y = free.min.y.max(other.max.y);
+        }
+    }
+    free
+}
+
 fn layout_bounds(app: &SolveApp, area: Rect) -> (Rect, Rect) {
     // Below the ribbon and above the bottom strip: they float over the ground, but a card is never put under them.
     let ground = crate::shell::bottom_readout_rect(
@@ -250,8 +268,13 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         tile.set_clip_rect(ui.clip_rect().intersect(if is_ground && !render_ground { area } else { frame }));
         app.viewport.tile = Some(slot(id));
         app.viewport.card = !is_ground;
+        crate::per_view::turn_to((ui.ctx().viewport_id(), app.viewport.tile));
         if is_ground {
             app.viewport.bleed = (!render_ground).then_some(area);
+            // A point short of them, in the gap: what the views drew is told apart by rectangles that don't touch
+            // (`model_annotations::draw`).
+            let others = cards.iter().map(|(_, body): &(u64, Rect)| Rect::from_min_max(body.min - vec2(0.0, HEADER), body.max).expand(1.0));
+            app.viewport.over_picture = (!cards.is_empty()).then(|| up_to_others(area, cell, others));
             app.viewport.window = Some(free);
             with_card_kind(app, id, |app| draw_canvas(app, &mut tile, kind));
             crate::documents::sync_linked_active(app);
@@ -283,6 +306,7 @@ fn show_views(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.tile = None;
         app.viewport.card = false;
         app.viewport.window = None;
+        app.viewport.over_picture = None;
     }
     // Drawn over the views: the shadow and frame of each card, and the focused view's name.
     let clean = crate::view_windows::is_clean(app);
@@ -1104,6 +1128,19 @@ mod tests {
         let actual = placed.rects(to_tile(area), GUTTER).into_iter().find(|(id, _)| *id == second).unwrap().1;
         assert_eq!(target.rect, from_tile(actual));
         assert!(target.displaced.is_none());
+    }
+
+    /// #41118: what the shown view draws over its picture stops at the views beside, above and below it,
+    /// and runs to the edge of the window where there is none.
+    #[test]
+    fn the_shown_view_draws_up_to_the_other_views() {
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let cell = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(480.0, 340.0));
+        let [a, b, c, d] = [cell(8.0, 60.0), cell(500.0, 60.0), cell(8.0, 412.0), cell(500.0, 412.0)];
+        assert_eq!(up_to_others(area, a, []), area);
+        assert_eq!(up_to_others(area, a, [b]), Rect::from_min_max(area.min, pos2(500.0, 800.0)));
+        assert_eq!(up_to_others(area, a, [b, c, d]), Rect::from_min_max(area.min, pos2(500.0, 412.0)));
+        assert_eq!(up_to_others(area, d, [a, b, c]), Rect::from_min_max(pos2(488.0, 400.0), area.max));
     }
 
     #[test]

@@ -794,3 +794,26 @@ fn the_search_key_opens_the_box_in_its_own_window_only() {
     frame(&mut h, Vec::new());
     assert!(!h.app.ui.palette_open, "it closes with its window: {:?} of {:?}", h.app.sbox.window, crate::documents::view_window_ids(&h.app));
 }
+
+/// #41133: with the design in a second window too, a click in the main window on the value of the
+/// edited sketch's dimension selects it, though the other window drew its own values last.
+#[test]
+fn a_sketchs_value_is_picked_beside_a_second_window() {
+    let (mut h, _) = windows(1);
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sides = h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]})).unwrap()["created"]["curves"].clone();
+    let made = h.app.run("sketch.dimension", json!({"entities": [sides[0]], "text_at": [30, 15]})).unwrap();
+    let id = made["created"]["dimensions"][0].as_str().unwrap().to_string();
+    for _ in 0..90 {
+        frame(&mut h, Vec::new());
+    }
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = proj.to_screen(Vec3::new(30.0, 15.0, 0.0)).unwrap();
+    assert!(!crate::shell::covered(&h.app, at), "no panel lies over the value: {at:?}");
+    assert!(crate::dim_view::hit_text(at).is_none(), "the other window has drawn its own values since");
+    frame(&mut h, click(at, egui::PointerButton::Primary));
+    frame(&mut h, release(at, egui::PointerButton::Primary));
+    frame(&mut h, Vec::new());
+    assert_eq!(h.app.session.selection, [Sel::SketchConstraint { id }]);
+}

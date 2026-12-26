@@ -2074,10 +2074,9 @@ fn a_click_on_a_weld_symbol_selects_its_weld_and_a_double_click_edits_it() {
     assert_eq!(editing, Some(id), "the double-click opened the weld in its panel");
 }
 
-/// W17 (#28080): dragging a weld symbol's arrowhead slides it along its joint
-/// (`weld.symbol.place {along}`), one undo step, and the symbol stays where it was.
-#[test]
-fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
+/// A plate standing on another, a fillet weld along its foot, seen at an angle: the harness and the
+/// weld's id.
+fn fillet_weld() -> (Harness, u64) {
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -2096,6 +2095,14 @@ fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
     let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": picks})).unwrap()["id"].as_u64().unwrap();
     h.step(&json!({"camera": {"yaw": -0.785, "pitch": 0.615}})).unwrap();
     h.frames(3);
+    (h, id)
+}
+
+/// W17 (#28080): dragging a weld symbol's arrowhead slides it along its joint
+/// (`weld.symbol.place {along}`), one undo step, and the symbol stays where it was.
+#[test]
+fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
+    let (mut h, id) = fillet_weld();
     let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("the symbol is drawn at its joint");
     let steps = h.app.session.undo.len();
     let to = arrow + egui::vec2(40.0, -25.0);
@@ -2589,4 +2596,43 @@ fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     h.app.tree.picked_timeline_groups = vec![solidcraft_engine::doc::ids::ObjectId::numbered(1)];
     crate::model_notes::select(&mut h.app, Some(note));
     assert!(h.app.tree.picked_timeline_groups.is_empty());
+}
+
+/// #41133: with two Model tiles side by side a weld's symbol is clicked and dragged, and its
+/// arrowhead slides, in either tile, though the other tile drew its own symbols last.
+#[test]
+fn a_weld_symbol_is_picked_and_dragged_in_each_of_two_tiles() {
+    let (mut h, id) = fillet_weld();
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(6);
+    let tiles: Vec<u64> = h.app.docs.views.views().iter().map(|view| view.id).collect();
+    let uncovered =
+        |h: &Harness, at: egui::Pos2, tile: u64| assert!(!crate::shell::covered(&h.app, at), "no panel lies there in tile {tile}: {at:?}");
+    for tile in tiles {
+        h.app.tree.selected_weld = None;
+        crate::documents::focus_view(&mut h.app, tile);
+        h.frames(6);
+        // The shown tile is drawn last, so the lists between frames are its own.
+        let at = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn").center();
+        uncovered(&h, at, tile);
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tree.selected_weld, Some(id), "tile {tile}: the click selects the weld");
+
+        h.step(&json!({"drag": [[at.x, at.y], [at.x + 30.0, at.y - 30.0]], "steps": 6})).unwrap();
+        h.frames(2);
+        let place = h.app.session.doc.welds[0].symbol_place.expect("the symbol moved");
+        assert!(place.offset.is_some() && place.along.is_none(), "tile {tile}: {place:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+
+        let arrow = crate::model_weld_symbols::drawn_arrow(id).expect("its arrowhead is drawn");
+        uncovered(&h, arrow, tile);
+        h.step(&json!({"drag": [[arrow.x, arrow.y], [arrow.x + 40.0, arrow.y - 25.0]], "steps": 6})).unwrap();
+        h.frames(2);
+        let place = h.app.session.doc.welds[0].symbol_place.expect("the arrowhead slid");
+        assert!(place.along.is_some() && place.offset.is_none(), "tile {tile}: {place:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+    }
 }

@@ -104,6 +104,9 @@ thread_local! {
     /// They stand for no constraint, so they stay apart from `GLYPHS`, whose ids a click or a
     /// box selection picks as constraints.
     static FIXED_GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
+    /// `GLYPHS` and `FIXED_GLYPHS` of the other views ([`crate::per_view`]).
+    static GLYPHS_KEPT: RefCell<crate::per_view::Kept<(String, Pos2)>> = const { RefCell::new(crate::per_view::Kept::new()) };
+    static FIXED_GLYPHS_KEPT: RefCell<crate::per_view::Kept<(String, Pos2)>> = const { RefCell::new(crate::per_view::Kept::new()) };
     static GLYPH_PX: Cell<f32> = const { Cell::new(GLYPH) };
     /// The glyph centres (constraint and fixed) each view drew last, by window and canvas: a
     /// second Model window draws its own, at its own camera, and Automatic placement in one view
@@ -1605,6 +1608,12 @@ pub(crate) fn glyph_rects(glyph: f32) -> Vec<egui::Rect> {
     let mut rects = GLYPHS.with(boxed);
     rects.extend(FIXED_GLYPHS.with(boxed));
     rects
+}
+
+/// The glyphs are those view `to` drew ([`crate::per_view`]).
+pub(crate) fn turn_view(from: crate::per_view::View, to: crate::per_view::View) {
+    crate::per_view::turn(&GLYPHS, &GLYPHS_KEPT, from, to);
+    crate::per_view::turn(&FIXED_GLYPHS, &FIXED_GLYPHS_KEPT, from, to);
 }
 
 /// A view the glyphs were drawn in: its window and canvas.

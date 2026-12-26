@@ -6430,3 +6430,53 @@ fn another_tab_gives_up_a_held_feature_value_drag() {
     h.settle();
     assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
 }
+
+/// #41133: beside a second Model tile, which shows the sketch too, the tile that edits a sketch still
+/// picks what it drew: a click on a dimension's value selects it and a double-click opens it, a click
+/// on a constraint's glyph selects the constraint, and a double-click on a group's glyph opens the
+/// group.
+#[test]
+fn a_sketchs_values_and_glyphs_are_picked_beside_a_second_tile() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sides = h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]})).unwrap()["created"]["curves"].clone();
+    let made = h.app.run("sketch.dimension", json!({"entities": [sides[0]], "text_at": [30, 15]})).unwrap();
+    let value = made["created"]["dimensions"][0].as_str().unwrap().to_string();
+    let circle = h.app.run("sketch.circle.center", json!({"center": [45, 8], "radius": 4})).unwrap()["created"]["curves"].clone();
+    let group =
+        h.app.run("sketch.group.make", json!({"curves": circle, "scale": "fixed", "name": "Round"})).unwrap()["group"].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+    h.frames(10);
+    let shown = h.app.viewport.rect.unwrap();
+    let free = |h: &Harness, at: egui::Pos2| shown.contains(at) && !crate::shell::covered(&h.app, at);
+    let picked = |h: &Harness| h.app.session.selection.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>();
+
+    let at = crate::dim_view::text_at(&value).expect("the value is drawn");
+    assert!(free(&h, at), "the value lies free in the shown tile: {at:?}");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::SketchConstraint { id: value.clone() }], "{:?}", picked(&h));
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "a double-click opens the value");
+    crate::dim_view::cancel();
+    h.app.session.selection.clear();
+    h.frames(40);
+
+    let glyphs = crate::sketch_tools::glyph_positions();
+    let (id, at) = glyphs.iter().find(|(_, at)| free(&h, *at)).cloned().unwrap_or_else(|| panic!("a free glyph: {glyphs:?}"));
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::SketchConstraint { id }], "{:?}", picked(&h));
+    h.app.session.selection.clear();
+    h.frames(40);
+
+    let at = crate::scenario::handle_at(&format!("sketch:group-glyph:{group}")).expect("the group's glyph is drawn");
+    assert!(free(&h, at), "the group's glyph lies free in the shown tile: {at:?}");
+    h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "a double-click opens the group's window");
+}
