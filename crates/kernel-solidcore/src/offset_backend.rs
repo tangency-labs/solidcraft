@@ -914,22 +914,9 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 /// A face SMLib can't draft (neither flat nor a cone or cylinder about the pull, or a plane not
 /// parallel to it) is "not supported yet", naming which.
 /// The full rounds between the drafted walls follow them unless `faces` says otherwise
-/// ([`Drafting`], [`draft_rounds`]).
+/// ([`Drafting`], [`draft_rounds`]), and the faces of those that did are put in its `followed`.
 pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Drafting<'a>>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    draft_reporting(b, faces, neutral, pull, angle).map(|(r, _)| r)
-}
-
-/// [`draft`], with the faces of `b` (by record index) of the full rounds that followed the walls:
-/// none where no round followed, the rounds were kept, or the draft built with them kept after
-/// the draft with them following failed (`solidcore_ops::offset::draft_rounds_reporting`).
-pub(crate) fn draft_reporting<'a>(
-    b: &Body,
-    faces: impl Into<Drafting<'a>>,
-    neutral: &solidcore_record::Plane,
-    pull: Vec3,
-    angle: f64,
-) -> Result<(Body, Vec<usize>)> {
-    let Drafting { faces, rounds } = faces.into();
+    let Drafting { faces, rounds, followed } = faces.into();
     // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
     if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Err(KernelError::Invalid("draft angle must be between −90° and 90°, and not 0°".into()));
@@ -945,7 +932,20 @@ pub(crate) fn draft_reporting<'a>(
         Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
         Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
     };
-    draft_picked(b, &sb, order, picked, neutral, (pull, normal, angle), rounds)
+    let (r, carried) = draft_picked(b, &sb, order, picked, neutral, (pull, normal, angle), rounds)?;
+    if let Some(slot) = followed {
+        *slot.borrow_mut() = carried;
+    }
+    Ok(r)
+}
+
+/// [`draft`] of `faces`, the full rounds following, with the faces of `b` (by record index) of
+/// those that followed the walls: none where no round followed, or the draft built with them kept
+/// after the draft with them following failed (`solidcore_ops::offset::draft_rounds_reporting`).
+pub(crate) fn draft_reporting(b: &Body, faces: Draft<'_>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<(Body, Vec<usize>)> {
+    let slot = std::cell::RefCell::new(Vec::new());
+    let r = draft(b, Drafting { faces, rounds: true, followed: Some(&slot) }, neutral, pull, angle)?;
+    Ok((r, slot.into_inner()))
 }
 
 /// [`draft`], with the full rounds between the drafted walls following them where `rounds`, or
@@ -958,7 +958,7 @@ pub(crate) fn draft_rounds<'a>(
     angle: f64,
     rounds: bool,
 ) -> Result<Body> {
-    draft(b, Drafting { faces: faces.into(), rounds }, neutral, pull, angle)
+    draft(b, Drafting { faces: faces.into(), rounds, followed: None }, neutral, pull, angle)
 }
 
 /// What [`draft`] tilts, and whether the full rounds between the tilted walls follow them: they
@@ -969,12 +969,14 @@ pub(crate) struct Drafting<'a> {
     faces: Draft<'a>,
     /// Whether the full rounds between them follow.
     rounds: bool,
+    /// Where the faces of the full rounds that followed go ([`draft_reporting`]), if anywhere.
+    followed: Option<&'a std::cell::RefCell<Vec<usize>>>,
 }
 
 /// The faces alone: the full rounds follow.
 impl<'a> From<Draft<'a>> for Drafting<'a> {
     fn from(faces: Draft<'a>) -> Self {
-        Drafting { faces, rounds: true }
+        Drafting { faces, rounds: true, followed: None }
     }
 }
 
