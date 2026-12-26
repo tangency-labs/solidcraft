@@ -31,6 +31,7 @@ pub use measure::MEASURE_ACCURACY;
 pub use measure::MassProperties;
 pub use measure::PointClass;
 pub use ops::Blend;
+pub use ops::BlendReport;
 pub use ops::BooleanOp;
 pub use ops::ChamferCorner;
 pub use ops::ChamferCornerScope;

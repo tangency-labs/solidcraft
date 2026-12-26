@@ -20564,7 +20564,10 @@ fn blend_body(
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
     if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
-        let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
+        let mut nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
+        if let Some([width, radius]) = nb.take_narrow_kept_face() {
+            append_warning(warning, kept_face_note(width, radius));
+        }
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     // A reduced round another version saved: at the radii it had then, while it is the same round.
@@ -20684,7 +20687,10 @@ fn blend_raw(
             (b, input)
         }
         FeatureKind::Fillet { fit, turn, .. } => {
-            let (b, u, removed) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
+            let (mut b, u, removed) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
+            if let Some([width, radius]) = b.take_narrow_kept_face() {
+                append_warning(warning, kept_face_note(width, radius));
+            }
             if let Some(u) = &u {
                 append_warning(warning, reduced_note(u, r));
             }
@@ -37832,19 +37838,33 @@ fn eval_feature(
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
-        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+        eval_feature_kind(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+            overflow_scope.as_ref(),
+        )
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
-    // A Chamfer is always built again: the kernel counts what this thread kept, and a chamfer over
-    // several bodies blends them on others.
+    // A Chamfer is always built again, including a refusal before its blend session.
     let kept =
         forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
         let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
-            let _scope = kernel::fillet_overflow_scope(overflow);
+            let scope = kernel::fillet_overflow_scope(overflow);
             let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
             let made = eval_feature_kind(
@@ -37861,6 +37881,7 @@ fn eval_feature(
                 previous_import,
                 history,
                 sources,
+                Some(&scope),
             );
             made.ok().map(|()| (again_st, again_warning))
         };
@@ -37997,6 +38018,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
                 None,
                 None,
                 &ReplayHistory { doc, results: &[], empty: st },
+                None,
                 None,
             )
         });
@@ -38159,6 +38181,7 @@ fn eval_feature_kind(
     previous_import: Option<(&ImportLayout, &FeatureResult)>,
     history: &ReplayHistory<'_>,
     sources: Option<&SourceStates>,
+    overflow_scope: Option<&kernel::FilletOverflowScope>,
 ) -> Result<()> {
     let resolved_feature: std::borrow::Cow<'_, Feature> = if !f.participant_features.is_empty()
         && !matches!(
@@ -40089,8 +40112,7 @@ fn eval_feature_kind(
                 // Each corner setback stays on its corner as the edge picks do.
                 let on_body: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
                 let at_corners = with_setbacks_at(f, &setback_corners(&mb.body, f, &on_body));
-                let build = || blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note);
-                let ((nb, used, tapered), kept_face) = kernel::with_kept_face_report(build).map_err(|e| {
+                let (nb, used, tapered) = blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);
@@ -40099,9 +40121,6 @@ fn eval_feature_kind(
                 let mut group_notes = Vec::new();
                 if let Some(n) = note {
                     group_notes.push(n);
-                }
-                if let Some([width, radius]) = kept_face {
-                    group_notes.push(kept_face_note(width, radius));
                 }
                 if let Some(n) = left_sharp_note(&nb.body, &beyond, picked, &f.kind, closed_chain) {
                     group_notes.push(n);
@@ -40118,10 +40137,14 @@ fn eval_feature_kind(
                 Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
-                kernel::map_on_threads(&active_groups, 16, run_group)
-                    .into_iter()
-                    .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into()))))
-                    .collect()
+                // A retry may choose a different overflow from the saved feature.
+                kernel::map_on_threads(&active_groups, 16, |group| match overflow_scope {
+                    Some(scope) => scope.on_worker(|| run_group(group)),
+                    None => run_group(group),
+                })
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into()))))
+                .collect()
             } else {
                 active_groups.iter().map(run_group).collect()
             };

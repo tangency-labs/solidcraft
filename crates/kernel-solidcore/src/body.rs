@@ -386,6 +386,8 @@ pub struct Body {
     /// check to the end of its feature ([`crate::validation`]): checked there as the step's own
     /// check would have, then let go. Answers only for this record.
     pub(crate) unchecked: Option<std::sync::Arc<crate::validation::Unchecked>>,
+    /// Transient report of the blend that returned this body. It is never saved.
+    pub(crate) narrow_kept_face: Option<[f64; 2]>,
     /// The constant-radius rounds that made this body from another, when they did
     /// ([`crate::blend_corner::Rounds`]): a later round at a corner where they meet blends them
     /// again with it. Anything else that makes a body leaves it out, and so does every new
@@ -1165,6 +1167,7 @@ impl Body {
             display_of: None,
             meshes: None,
             unchecked: None,
+            narrow_kept_face: None,
             rounds: None,
             known: std::sync::Arc::default(),
         }
@@ -2249,7 +2252,7 @@ impl Body {
     /// A proved no-op: keep the geometry with identity history over this step's input.
     /// The preceding fillet's rounds refer to its own input, not to this one.
     pub(crate) fn unchanged_step(&self) -> Body {
-        Body { history: Some(self.kept_identity()), rounds: None, ..self.clone() }
+        Body { history: Some(self.kept_identity()), rounds: None, narrow_kept_face: None, ..self.clone() }
     }
 
     /// Attach the history of the operation that made this body from `operands`, after checking
@@ -2257,6 +2260,7 @@ impl Body {
     pub(crate) fn with_history(mut self, history: crate::history::History, operands: &[&Body]) -> Result<Self> {
         history.check(&self, operands)?;
         self.history = Some(std::sync::Arc::new(history));
+        self.narrow_kept_face = None;
         self.rounds = None;
         Ok(self)
     }
@@ -2265,6 +2269,7 @@ impl Body {
     pub(crate) fn with_history_counts(mut self, history: crate::history::History, operands: &[(usize, usize)]) -> Result<Self> {
         history.check_counts((self.face_count(), self.edge_count()), operands).map_err(crate::history::history_failed)?;
         self.history = Some(std::sync::Arc::new(history));
+        self.narrow_kept_face = None;
         self.rounds = None;
         Ok(self)
     }
@@ -2281,8 +2286,14 @@ impl Body {
                 None
             }
         });
+        self.narrow_kept_face = None;
         self.rounds = None;
         self
+    }
+
+    /// Take the limiting face's width and radius before recording the feature's result.
+    pub fn take_narrow_kept_face(&mut self) -> Option<[f64; 2]> {
+        self.narrow_kept_face.take()
     }
 
     /// This body as the rounds of `edges` (each an edge of `before`, in its edge order, with its
@@ -2322,6 +2333,7 @@ impl Body {
     /// This body with no history: an operation whose history is not known.
     pub(crate) fn without_history(mut self) -> Self {
         self.history = None;
+        self.narrow_kept_face = None;
         self.rounds = None;
         self
     }
@@ -3454,6 +3466,7 @@ impl Body {
             display_of,
             meshes: None,
             unchecked: None,
+            narrow_kept_face: None,
             rounds: None,
             known: std::sync::Arc::default(),
         })
@@ -3504,6 +3517,7 @@ impl Body {
             display_of,
             meshes: None,
             unchecked: None,
+            narrow_kept_face: None,
             rounds: None,
             known: std::sync::Arc::default(),
         })

@@ -611,6 +611,7 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     let mut out = body.clone();
     let mut history: Option<crate::history::History> = None;
     let mut gone = Vec::new();
+    let mut narrow_kept_face = None;
     for (k, (at, stands_for)) in steps.iter().enumerate() {
         if cancelled() {
             return Err(crate::watch::cancelled_error("fillet"));
@@ -633,6 +634,7 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         if cancelled() {
             return Err(crate::watch::cancelled_error("fillet"));
         }
+        narrow_kept_face = solidcore_ops::blend::narrower_kept_face(narrow_kept_face, next.narrow_kept_face);
         for (p, &i) in at.iter().zip(stands_for) {
             if step_gone.contains(p)
                 && let Some(&pick) = edges.get(i)
@@ -647,7 +649,9 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         };
         out = next;
     }
-    Ok(Some((out.with_checked_history(history, &crate::record::counts(&[body])), gone)))
+    let mut out = out.with_checked_history(history, &crate::record::counts(&[body]));
+    out.narrow_kept_face = narrow_kept_face;
+    Ok(Some((out, gone)))
 }
 
 /// Whether a pick's round carries a face on, from [`solidcore_ops::carried_faces_ordered`]'s

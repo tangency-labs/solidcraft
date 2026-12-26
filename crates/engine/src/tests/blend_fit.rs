@@ -4087,3 +4087,37 @@ fn keeping_an_ordinary_faces_far_edge_needs_no_warning() {
         assert!(warning.is_none(), "{depth}: {warning:?}");
     }
 }
+
+/// A single feature blends two bodies on separate workers. Each 45° flat must
+/// keep its other upright and report its own width, in body order.
+#[test]
+fn a_fillet_over_two_bodies_keeps_both_far_edges_and_reports_both_widths() {
+    let mut s = Session::default();
+    let parts = [("A", 20.0, 0.02), ("B", 60.0, 0.004)];
+    let mut edges = Vec::new();
+    for (name, x, width) in parts {
+        let a = width / 2.0_f64.sqrt();
+        let points = [[x - 20., 0.], [x, 0.], [x, 20. - a], [x - a, 20.], [x - 20., 20.]];
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new", "body_name": name}));
+        edges.push([x, 20. - a, 5.]);
+    }
+    let reply = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2, "overflow": "keep_edges"}));
+    for (name, x, width) in parts {
+        let listed = run(&mut s, "model.edges", json!({"body": name}));
+        let far = x - width / 2.0_f64.sqrt();
+        assert!(
+            listed["edges"].as_array().unwrap().iter().any(|edge| {
+                let [x, y, z]: [f64; 3] = serde_json::from_value(edge["mid"].clone()).unwrap();
+                (x - far).abs() < 1e-8 && (y - 20.).abs() < 1e-8 && (z - 5.).abs() < 1e-8
+            }),
+            "{name} lost its far edge: {reply}"
+        );
+    }
+    let warning = reply["warning"].as_str().unwrap();
+    assert_eq!(s.model.results.last().unwrap().warning.as_deref(), Some(warning));
+    let widths: Vec<_> = warning.split("; ").map(|note| note.split_once(" mm wide face").unwrap().0.split_whitespace().last().unwrap()).collect();
+    assert_eq!(widths, ["0.02", "0.004"]);
+}

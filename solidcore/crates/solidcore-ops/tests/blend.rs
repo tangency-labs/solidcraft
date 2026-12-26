@@ -16272,7 +16272,10 @@ fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
     assert!(rel(volume(&b), want) < 1e-6, "{} vs {want}", volume(&b));
 }
 
-fn round_beside_flat(depth: f64, edge_overflow: EdgeOverflow) -> solidcore_ops::Result<Body> {
+fn round_beside_flat(
+    depth: f64,
+    edge_overflow: EdgeOverflow,
+) -> solidcore_ops::Result<(Body, Option<[f64; 2]>)> {
     let end = 20.0 - depth * 2.0_f64.sqrt();
     let profile = [
         segment((0., 0.), (20., 0.)),
@@ -16298,7 +16301,7 @@ fn round_beside_flat(depth: f64, edge_overflow: EdgeOverflow) -> solidcore_ops::
     )?;
     assert_eq!(made.dropped, [false]);
     assert!(b.check(CheckLevel::All)?.is_valid());
-    Ok(b)
+    Ok((b, made.narrow_kept_face))
 }
 
 /// A 45° shave of depth d leaves a flat 2d wide. Measured inwards from the
@@ -16309,16 +16312,13 @@ fn round_beside_flat(depth: f64, edge_overflow: EdgeOverflow) -> solidcore_ops::
 /// x = r - sqrt(r² - (y-h)²) from 0 to h.
 #[test]
 fn a_round_beside_a_narrow_flat_keeps_its_radius_and_ends_at_the_chosen_rail() {
-    use solidcore_ops::blend::with_kept_face_report;
-
     rig_fixes();
     let r = 2.0;
     for d in [0.1, 0.01, 0.001, 0.0001, 0.000022] {
         let a = d * 2.0_f64.sqrt();
         let end = 20.0 - a;
         for edge_overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
-            let (b, report) =
-                with_kept_face_report(|| round_beside_flat(d, edge_overflow)).unwrap();
+            let (b, report) = round_beside_flat(d, edge_overflow).unwrap();
             let h = if edge_overflow == EdgeOverflow::KeepEdges {
                 if d == 0.1 {
                     assert_eq!(report, None);
@@ -16345,30 +16345,28 @@ fn a_round_beside_a_narrow_flat_keeps_its_radius_and_ends_at_the_chosen_rail() {
     }
 }
 
-/// A failed nested operation and a size probe must not contribute their narrower
-/// faces to the caller, and a later ordinary round must not erase its report.
+/// A size probe reports nothing. A failed build or a later ordinary round
+/// cannot change the face reported by a successful blend.
 #[test]
 fn kept_faces_belong_only_to_accepted_rounds() {
-    use solidcore_ops::blend::{with_estimated_sizes, with_kept_face_report};
+    use solidcore_ops::blend::{narrower_kept_face, with_estimated_sizes};
 
     rig_fixes();
     let round = |depth| round_beside_flat(depth, EdgeOverflow::KeepEdges);
-    let ((), report) = with_kept_face_report(|| {
-        round(0.01)?;
-        round(0.001)?;
-        let failed = with_kept_face_report(|| {
-            round(0.0001)?;
-            Err::<(), _>(Error::NoEffect)
-        });
-        assert!(failed.is_err());
-        with_estimated_sizes(|| round(0.0001))?;
-        round(0.01)?;
-        round(0.4)?;
+    let mut report = None;
+    let mut accept = |result: solidcore_ops::Result<(Body, Option<[f64; 2]>)>| {
+        let (_, face) = result?;
+        report = narrower_kept_face(report, face);
         Ok::<_, Error>(())
-    })
-    .unwrap();
+    };
+    accept(round(0.01)).unwrap();
+    accept(round(0.001)).unwrap();
+    assert!(accept(round(0.0001).and_then(|_| Err(Error::NoEffect))).is_err());
+    accept(with_estimated_sizes(|| round(0.0001))).unwrap();
+    accept(round(0.01)).unwrap();
+    accept(round(0.4)).unwrap();
     assert!((report.unwrap()[0] - 0.002).abs() < 1e-9);
-    assert_eq!(with_kept_face_report(|| round(0.4)).unwrap().1, None);
+    assert_eq!(round(0.4).unwrap().1, None);
 }
 
 /// [`solidcore_ops::edges_kept`] counts each blend that takes [`EdgeOverflow::KeepEdges`]: a
