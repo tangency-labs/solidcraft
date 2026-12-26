@@ -753,6 +753,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 tolerance: f64,
                 /// Put the drawing's 0,0 on the model's origin instead of the camera target.
                 zero_origin: bool,
+                /// Leave out the edges where two faces run smoothly into each other (#37109).
+                omit_tangent: bool,
             },
             /// Insert SVG / DXF: where the picked drawing goes (`dialogs_insert_drawing`).
             InsertDrawing(crate::dialogs_insert_drawing::Place),
@@ -1298,6 +1300,11 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         prepared.coalesce_undo("Align");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
+    } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }))
+        && crate::sketch_modify_ui::several_destinations(&d.inputs, &d.extra)
+    {
+        // One command for each To point (#36933), one Undo for all the copies.
+        prepared.coalesce_undo("Move/Copy Sketch Entities");
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -9693,6 +9700,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
+        (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
         // picked on that Combine's bodies, so a new Combine picks its own (#23542).
         (Kind::Combine { placement, .. }, Kind::Combine { placement: fresh, .. }) => placement.rules = fresh.rules.clone(),
@@ -11013,8 +11022,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
     }
-    if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
-        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
+    if let Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } = &d.kind {
+        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin, *omit_tangent);
     }
     if let Kind::ViewNavigator(form) = &d.kind {
         return crate::view_gizmo::run_dialog(app, form, &d.inputs);
@@ -12770,7 +12779,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 _ => return Err("pick the mesh body to reduce".into()),
             };
             if *mode == 0 {
-                let value = percentage.trim().parse::<f64>().map_err(|_| "enter a retained percentage between 0 and 100")?;
+                let value = crate::ui_kit::parse_number(percentage).ok_or("enter a retained percentage between 0 and 100")?;
                 if !value.is_finite() || value <= 0.0 || value >= 100.0 {
                     return Err("enter a retained percentage between 0 and 100".into());
                 }

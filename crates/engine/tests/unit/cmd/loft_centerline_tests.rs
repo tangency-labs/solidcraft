@@ -430,6 +430,28 @@ fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
     assert_eq!(s.doc.features.len(), before);
 }
 
+/// Along the half circle through three circles, 200 pi^2 of walls: keeping the part between two of
+/// the sections (#36116) is refused, saying so, never built whole or without the centerline. The
+/// first and the last section name the whole loft, which builds.
+#[test]
+fn a_surface_loft_along_a_centerline_is_not_kept_between_two_sections() {
+    let mut s = setup();
+    let before = s.doc.features.len();
+    let loft = |keep: [usize; 2]| {
+        json!({"sections": [{"sketch": "Start"}, {"sketch": "End"}, {"sketch": "Far"}], "body_name": "Bend",
+            "centerline": {"sketch": "Path", "curves": ["quarter", "rest"]}, "keep_between": keep})
+    };
+    for keep in [[0, 1], [1, 2]] {
+        let said = s.execute("surface.loft", &loft(keep)).expect_err("refused").to_string();
+        assert!(said.contains("between two sections of a surface loft along a centerline"), "{said}");
+    }
+    assert_eq!(s.doc.features.len(), before);
+    run(&mut s, "surface.loft", loft([0, 2]));
+    let want = 200.0 * PI * PI;
+    let built = area(&s, "Bend");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+}
+
 /// A file edited by hand can hold both a centerline and a connector, which the command refuses.
 /// Such a loft is refused when it is built too, saying which to remove, not built without the
 /// connector.
