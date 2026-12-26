@@ -45,7 +45,7 @@ use solidcraft_kernel::midsurface::{
     self as ms, Along, CylinderFace, DraftedPlanes, EdgeMove, Frame, JointCircle, Line, Meeting, MidRefused, OutwardPlane, PlaneCylinder,
     SheetOnPlane, Wall, along_axis_to_plane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
     ellipse_in_frame, facing_cylinders, facing_planes, foot_onto_circle, inset, join_on_circles, joint_lines, material_toward_axis,
-    move_edge_onto_line, onto_cylinder, plane_meets_cylinder, planes_angle, planes_meeting, round_directions, wall_steps,
+    move_edge_onto_line, onto_cylinder, plane_meets_cylinder, planes_angle, planes_meeting, region_across_cylinder, round_directions, wall_steps,
 };
 use solidcraft_kernel::{
     Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, FaceSurface, KernelError, extend_surface, face_surface, offset_surface, patch_region,
@@ -53,6 +53,7 @@ use solidcraft_kernel::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use crate::sheet_surface_convert::{cylinder_chart, cylinder_chart_in, face_region, planar_face};
 use crate::{DocError, Result};
@@ -985,14 +986,28 @@ const LEAST_END_ANGLE: f64 = std::f64::consts::FRAC_PI_4;
 /// closes the wall (it meets the other face too, and leans no more than half a right angle from
 /// square to both) or to a flat face square to the axis, where another wall stands on this one or
 /// its thickness steps. The other face's edges must lead to the same kind of end or lie clear of
-/// the first face, which then ends before them.
-fn round_cut(body: &Body, q: &Query, faces: [usize; 2], wall: &Wall, tol: f64) -> std::result::Result<RoundCut, String> {
+/// the first face, which then ends before them. `inside` gives a point well inside a face.
+fn round_cut(
+    body: &Body,
+    q: &Query,
+    faces: [usize; 2],
+    wall: &Wall,
+    inside: &dyn Fn(usize) -> Option<Vec3>,
+    tol: f64,
+) -> std::result::Result<RoundCut, String> {
     let [a, b] = faces;
-    round_cut_from(body, q, [a, b], wall, tol).or_else(|_| round_cut_from(body, q, [b, a], wall, tol))
+    round_cut_from(body, q, [a, b], wall, inside, tol).or_else(|_| round_cut_from(body, q, [b, a], wall, inside, tol))
 }
 
 /// [`round_cut`], every edge of face `near` read as the wall's end.
-fn round_cut_from(body: &Body, q: &Query, [near, far]: [usize; 2], wall: &Wall, tol: f64) -> std::result::Result<RoundCut, String> {
+fn round_cut_from(
+    body: &Body,
+    q: &Query,
+    [near, far]: [usize; 2],
+    wall: &Wall,
+    inside: &dyn Fn(usize) -> Option<Vec3>,
+    tol: f64,
+) -> std::result::Result<RoundCut, String> {
     let Wall::Round { axis_point, axis, inner, outer } = *wall else { return Err("it is not a round wall".to_string()) };
     let across = outer - inner + tol;
     let (mut rims, mut stands) = (Vec::new(), Vec::new());
@@ -1034,7 +1049,7 @@ fn round_cut_from(body: &Body, q: &Query, [near, far]: [usize; 2], wall: &Wall, 
         }
     }
     let inside = [(near, far), (far, near)].into_iter().find_map(|(f, other)| {
-        let p = body.point_inside_face(f).ok()?;
+        let p = inside(f)?;
         body.point_lies_on_face(other, p, across).ok()?.map(|_| (f, array(p)))
     });
     let Some((face, inside)) = inside else { return Err("no point of one face with the other across from it was found".to_string()) };
@@ -1058,9 +1073,9 @@ fn round_sheet(body: &Body, q: &Query, cut: &RoundCut, wall: &Wall, joined: &[&P
         let Some(origin) = centre.map_err(ops_err("a wall's halfway plane"))? else {
             return Ok(Err(format!("the halfway plane of the wall of face {g} could not be read")));
         };
-        // Wide enough to cut the whole halfway cylinder.
-        let square = Region2 { outer: Loop2::polygon(&SQUARE.map(|[x, y]| Vec2::new(x * outer, y * outer))), holes: Vec::new() };
-        match patch_region(&Plane { origin, ..own }, &square) {
+        // Past the outer face all round, so past the halfway cylinder.
+        let across = region_across_cylinder(outer).map_err(ops_err("a plane across a round wall"))?;
+        match patch_region(&Plane { origin, ..own }, &across) {
             Ok(patch) => planes.push(patch),
             Err(e @ KernelError::Stopped(_)) => return Err(DocError::Kernel(e)),
             Err(e) => return Ok(Err(format!("the plane of face {g} could not be made ({e})"))),
@@ -1068,9 +1083,6 @@ fn round_sheet(body: &Body, q: &Query, cut: &RoundCut, wall: &Wall, joined: &[&P
     }
     cut_mid_surface(body, q, cut.face, cut.inside, outer - inner, &cut.rims, &planes, tol)
 }
-
-/// A square's corners, twice as far out as a circle of radius 1.
-const SQUARE: [[f64; 2]; 4] = [[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]];
 
 /// Flat pair `flat`'s sheet with its foot moved onto the circle about `centre` where its halfway
 /// plane meets round pair `round`'s halfway cylinder, when it stands across that wall: the round
@@ -1082,7 +1094,7 @@ fn foot_across(body: &Body, q: &Query, flat: &Pair, round: &Pair, centre: [f64; 
     let cut = match &sheet.cut {
         Some(cut) => cut,
         None => {
-            read = round_cut(body, q, round.faces, &round.wall, tol).ok()?;
+            read = round_cut(body, q, round.faces, &round.wall, &|f| body.point_inside_face(f).ok(), tol).ok()?;
             &read
         }
     };
@@ -1109,13 +1121,24 @@ fn stands_across(body: &Body, q: &Query, flat: &Pair, round: &Pair, centre: [f64
 struct Rounds {
     faces: Vec<Option<RoundFace>>,
     radii: Vec<(f64, usize)>,
+    /// A point well inside each face of the body, read once when first asked for: `None` where the
+    /// kernel has none for one of them.
+    inside: OnceLock<Option<Vec<Vec3>>>,
 }
 
 impl Rounds {
     fn new(faces: Vec<Option<RoundFace>>) -> Rounds {
         let mut radii: Vec<(f64, usize)> = faces.iter().enumerate().filter_map(|(g, c)| c.as_ref().map(|c| (c.cylinder.radius, g))).collect();
         radii.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        Rounds { faces, radii }
+        Rounds { faces, radii, inside: OnceLock::new() }
+    }
+
+    /// The kernel's point well inside face `f` of `body` (the body these are the faces of).
+    fn inside(&self, body: &Body, f: usize) -> Option<Vec3> {
+        match self.inside.get_or_init(|| body.points_inside_faces().ok()) {
+            Some(points) => points.get(f).copied(),
+            None => body.point_inside_face(f).ok(),
+        }
     }
 }
 
@@ -1344,7 +1367,7 @@ fn round_pair(
             let ended = if aligned || shorter.is_some() {
                 None
             } else if matched {
-                let ends = round_cut(body, q, faces, &wall, tol);
+                let ends = round_cut(body, q, faces, &wall, &|f| rounds.inside(body, f), tol);
                 Some(match ends {
                     Ok(ends) => round_sheet(body, q, &ends, &wall, &[], tol)?.map(|sheet| (ends, sheet)),
                     Err(why) => Err(why),
@@ -1388,7 +1411,7 @@ fn round_pair(
     // A wall that ends round its axis is named by the kernel's point well inside each face: an end
     // cut straight across has an edge along the axis, and a point on it is the end face's as much.
     let point = |f: usize, axis: Vec3| {
-        let well_inside = if full { None } else { body.point_inside_face(f).ok().map(array) };
+        let well_inside = if full { None } else { rounds.inside(body, f).map(array) };
         well_inside.or_else(|| inside_point(body, q, f, None, Some(axis), tol))
     };
     let (pa, pb) = (point(faces[0], a.axis), point(faces[1], b.axis));
@@ -3961,7 +3984,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             let across: Vec<usize> = arcs_of(&joints, &missed, None, Some(i)).into_iter().map(|((flat, _), ..)| flat).collect();
             let mut cut_there = None;
             if !across.is_empty() || round.cut.is_some() {
-                let ends = round.cut.clone().map_or_else(|| round_cut(body, &q, p.faces, &p.wall, tol), Ok);
+                let ends = round.cut.clone().map_or_else(|| round_cut(body, &q, p.faces, &p.wall, &|f| body.point_inside_face(f).ok(), tol), Ok);
                 let made_at = |walls: &[usize]| -> Result<std::result::Result<Body, String>> {
                     let joined: Vec<&Pair> = walls.iter().filter_map(|f| pairs.get(*f)).collect();
                     match &ends {
@@ -4094,15 +4117,21 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             let mut notes = Vec::new();
             // A round outline about a joined wall (a bore's floor, a cup's bottom) is the joint.
             let mut joined_outline = circles.iter().any(|(_, c)| round_about(&region.outer, c.centre, c.radius, c.radius, matching));
-            // So is one whose only curves are its feet on curved plates.
+            // So is one whose only curves are its feet on curved plates, when no straight side is
+            // left to move either: each lies on the faces closing the wall. A side short of a
+            // bevelled top, or at another wall, is not moved on a sheet with a curved outline.
             if let Some((_, arcs)) = arced.iter().find(|(flat, arcs)| *flat == i && !arcs.is_empty()) {
                 let mut on = Vec::new();
                 for (centre, radius) in arcs {
                     let [x, y] = ms::in_frame(&sheet_frame, *centre).map_err(ops_err("a joint's centre"))?;
                     on.push([x, y, *radius]);
                 }
+                let closes = |p: Vec2| {
+                    let Ok(p) = ms::from_frame(&sheet_frame, [p.x, p.y]) else { return false };
+                    (0..n).any(|g| !pairs.iter().any(|p| p.faces.contains(&g)) && q.face_contains(g, vec3(p), matching))
+                };
                 joined_outline |= region.outer.segs.iter().all(|s| match s {
-                    Seg2::Line { .. } => true,
+                    Seg2::Line { a, b } => [0.1, 0.5, 0.9].iter().all(|t| closes(*a + (*b - *a) * *t)),
                     Seg2::Arc { center, radius, .. } => on.iter().any(|c| near([center.x, center.y, *radius], *c, matching)),
                     _ => false,
                 });
@@ -5788,6 +5817,21 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
             ));
         }
     }
+    // A wall across a curved plate, one of the two built without the other: the joint proposed
+    // between them is not made.
+    for j in analysis.joints.iter().filter(|j| matches!(j.kind, JointKind::Arc { .. })) {
+        let [Some(flat), Some(round)] = j.pairs.map(|i| analysis.pairs.get(i)) else { continue };
+        let made = |p: &Pair| sheets.iter().any(|s| s.faces == p.faces);
+        let (one, other) = match (made(flat), made(round)) {
+            (true, false) => (flat, round),
+            (false, true) => (round, flat),
+            _ => continue,
+        };
+        out.push(format!(
+            "the sheet of faces {:?}: its joint with the wall of faces {:?} was not made, as that wall was not built",
+            one.faces, other.faces
+        ));
+    }
     let c = completeness(analysis, &built);
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (f, why) in &c.reported {
@@ -7211,6 +7255,37 @@ mod tests {
             let plate = if z[1] == 90.0 { plate * 88.0 / 90.0 } else { plate };
             assert!((m.area - (plate + wall)).abs() < 1e-3, "{} against {}", m.area, plate + wall);
             assert_eq!(m.faces, s.len(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_wall_across_a_curved_plate_says_what_is_left_of_its_outline_and_its_joints() {
+        // The wall of the test above, z 43..47, its top cut at 45 degrees across its thickness: from
+        // y = 220 at z = 43 to y = 224 at z = 47. Its foot is joined to the plate, but its top edge
+        // is not moved onto the bevel (y = 222 on the halfway plane), and the build says so.
+        let part = union(&upright_plate(&Plane::XY), &wall_across(224.87, [43.0, 47.0]));
+        let bevel = Plane { origin: Vec3::new(60.0, 0.0, 0.0), x: Vec3::new(0.0, 0.0, 1.0), y: Vec3::new(0.0, 1.0, 0.0) };
+        let p = |z: f64, y: f64| Vec2::new(z, y);
+        let above = Loop2::polygon(&[p(40.0, 217.0), p(50.0, 227.0), p(50.0, 240.0), p(40.0, 240.0)]);
+        let above = extrude(&bevel, &[Region2 { outer: above, holes: vec![] }], 0.0, 120.0).unwrap().pop().unwrap();
+        let bevelled = solidcraft_kernel::boolean(&part, &above, BoolOp::Cut).unwrap().unwrap();
+        for (part, left) in [(&part, false), (&bevelled, true)] {
+            let a = analyze(part, &opts(5.0)).unwrap();
+            let s = sheets(part, &confident(&a)).unwrap();
+            assert_eq!(s.len(), 3, "{s:?}");
+            let notes = report(&a, &s);
+            assert_eq!(notes.iter().any(|n| n.contains("1 sheets have curved outlines")), left, "{notes:?}");
+            assert!(!notes.iter().any(|n| n.contains("joint with")), "{notes:?}");
+            // The foot stands on the plate's halfway arc either way.
+            let foot = s.iter().flat_map(|x| &x.outline.segs).any(|g| matches!(g, Seg2::Arc { radius, .. } if (radius - 202.0).abs() < 1e-6));
+            assert!(foot, "{s:?}");
+        }
+        // One of the two walls without the other: the joint proposed between them is named.
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        for round in [true, false] {
+            let chosen: Vec<Pair> = a.pairs.iter().filter(|p| p.is_round() == round).cloned().collect();
+            let notes = report_chosen(&a, &chosen, &sheets(&part, &chosen).unwrap());
+            assert_eq!(notes.iter().filter(|n| n.contains("was not made, as that wall was not built")).count(), 2, "{notes:?}");
         }
     }
 

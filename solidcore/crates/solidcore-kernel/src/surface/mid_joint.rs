@@ -599,6 +599,7 @@ const ALONG: &str = "surface::mid_joint::along_axis_to_plane";
 const ONTO: &str = "surface::mid_joint::onto_cylinder";
 const RIM: &str = "surface::mid_joint::circle_off_plane";
 const BANDS: &str = "surface::mid_joint::circle_joint_bands";
+const PATCH: &str = "surface::mid_joint::region_across_cylinder";
 const FOOT: &str = "surface::mid_joint::foot_onto_circle";
 const COVER: &str = "surface::mid_joint::band_coverage";
 
@@ -1111,6 +1112,32 @@ pub fn circle_joint_bands(c: &JointCircle) -> Result<JointBands> {
         } else {
             disc(c.inner)
         },
+    })
+}
+
+/// The region of a plane square to a cylinder of `radius`, read about its axis, that a flat patch
+/// covers to cut the whole cylinder there: the square whose sides stand two radii from the axis, as
+/// far again past the cylinder as the cylinder is from the axis.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a radius that is not positive, or so large that the square is
+/// not finite.
+pub fn region_across_cylinder(radius: f64) -> Result<Region2> {
+    let half = 2.0 * radius;
+    if !(half.is_finite() && half > 0.0) {
+        return Err(SolidError::InvalidInput {
+            operation: PATCH,
+            reason: "the radius must be positive and finite",
+        });
+    }
+    let [a, b, c, d] = [(-half, -half), (half, -half), (half, half), (-half, half)]
+        .map(|(x, y)| Point2::new(x, y));
+    let segs = [(a, b), (b, c), (c, d), (d, a)].map(|(a, b)| Seg2::Line { a, b });
+    Ok(Region2 {
+        outer: Loop2 {
+            segs: segs.to_vec(),
+        },
+        holes: Vec::new(),
     })
 }
 
@@ -3377,6 +3404,25 @@ mod tests {
         let b = circle_joint_bands(&c).unwrap();
         assert!(band_coverage(&[], &b.outside, f64::NAN).is_err());
         assert!(area_left(&[], -1.0).is_err());
+    }
+
+    #[test]
+    fn the_region_across_a_cylinder_reaches_past_it_on_every_side() {
+        for radius in [1e-3, 202.0, 1e6] {
+            let r = region_across_cylinder(radius).unwrap();
+            // The square's sides are as far from the axis as its corners' coordinates: 2 radii.
+            assert_eq!((r.outer.segs.len(), r.holes.len()), (4, 0));
+            for s in &r.outer.segs {
+                let Seg2::Line { a, b } = *s else {
+                    panic!("{s:?}")
+                };
+                let from_axis = (a.x * b.y - b.x * a.y).abs() / (b - a).length();
+                assert!((from_axis - 2.0 * radius).abs() <= 1e-12 * radius);
+            }
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(region_across_cylinder(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -757,6 +757,20 @@ pub fn join_on_circles(shared: &[Region2], filled: &[Region2], filled_over: f64,
     }
 }
 
+/// The region about its axis that a flat patch square to a cylinder of `radius` covers to cut all of
+/// it.
+///
+/// # Errors
+/// [`MidRefused`]: a radius the kernel refuses; always in the stub build.
+pub fn region_across_cylinder(radius: f64) -> Result<Region2> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::region_across_cylinder(radius).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("region_across_cylinder"),
+    }
+}
+
 /// The flat sheet `shared` with its foot, where it stands across a curved plate, moved onto circle
 /// `on`, and the foot's two ends there. `None` where it has no one such foot, or the sides beside
 /// it do not reach the circle.
@@ -970,6 +984,7 @@ mod tests {
         assert!(said(join_on_circles(&[], &[], 0.0, &[], 1e-6).map(drop)));
         let on = JointCircle { centre: Vec2::new(0.0, 0.0), radius: 2.0, inner: 1.0, outer: 3.0 };
         assert!(said(foot_onto_circle(&[], &on, 1e-6).map(drop)));
+        assert!(said(region_across_cylinder(1.0).map(drop)));
         assert!(said(wall_holds(&Wall::Flat { face: p, thickness: 1.0 }, &[], 0.0).map(drop)));
         assert!(said(eroded(&[], 1.0, 1e-6).map(drop)));
         assert!(said(corners_area(&[]).map(drop)));

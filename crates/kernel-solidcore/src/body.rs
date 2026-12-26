@@ -3072,6 +3072,16 @@ impl Body {
         crate::surface_untrim::face_point(self, face)
     }
 
+    /// [`Body::point_inside_face`] for every face, in face order, with the kernel's points read once
+    /// for the whole body: ask this, not that, for more than one face of a body. `Err` where one
+    /// face has no such point.
+    pub fn points_inside_faces(&self) -> Result<Vec<Vec3>> {
+        if self.mesh.is_some() {
+            return (0..self.face_count()).map(|face| self.point_inside_face(face)).collect();
+        }
+        crate::surface_untrim::face_points(self)
+    }
+
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
     pub fn with_cylinder_certificate(mut self, producer: u64) -> Result<Self> {
         if producer == 0 {
