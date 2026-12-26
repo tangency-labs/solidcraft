@@ -52,5 +52,5 @@ fn to_step(name: &str, bytes: &[u8], hidden: HiddenShapes) -> Result<Restated, S
     if !crate::NATIVE_CAD_EXTS.contains(&super::super::extension(name).as_str()) {
         return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
     }
-    solidcraft_cadmpeg::staged::restate_as_step(name, bytes, super::super::cadmpeg_limit(), hidden)
+    solidcraft_cadmpeg::staged::restate_as_step(name, bytes, super::super::cadmpeg_limit(), hidden).map_err(crate::limits::import_error)
 }
