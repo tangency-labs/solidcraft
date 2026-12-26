@@ -12201,6 +12201,8 @@ fn shell_separates_a_free_standing_pocket_liner() {
     assert!((outer - (100.0 * 100.0 * 50.0 - 96.0 * 96.0 * 48.0)).abs() < outer * 1e-9);
 }
 
+mod shell_round_past_corner_saved;
+
 /// Shell Inside, Outside and Both, and a tangent chain of open faces.
 #[test]
 fn shell_directions_and_tangent_chain() {
