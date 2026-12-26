@@ -1594,7 +1594,7 @@ fn cone_mouth(
     let Some(&(height, from_axis)) = on_cone.first() else {
         return Ok(None);
     };
-    if !(slope > SQUARE) {
+    if slope <= SQUARE {
         return Ok(None);
     }
     let meets = height + (radius - from_axis) / slope;
