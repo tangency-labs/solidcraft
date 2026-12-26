@@ -122,13 +122,14 @@ fn an_inside_corner_s_round_saved_by_0_73_0_is_built_again_with_the_plate_s_tole
     for (file, plate) in [("inside-corner-round-0.73.0.sc", 24_936.0), ("inside-corner-round-moved-wall-0.73.0.sc", 25_274.5)] {
         let want = plate + round;
         let mut s = opened(file);
-        // the edges kept coarser than the plate's own 2e-5
+        // the edges at the round's tolerance, four times the plate's 2e-5 (Offset Face alone leaves
+        // the moved wall's edges beside its corners at twice the plate's, with or without a round)
         let is = |s: &mut Session, when: &str| {
             let m = run(s, "inspect.measure", json!({}));
             let b = &m["bodies"][0];
             assert!((b["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-7, "{file}, {when}: {b} against {want}");
             assert_eq!((b["faces"].as_u64(), b["edges"].as_u64(), b["vertices"].as_u64()), (Some(8), Some(18), Some(12)), "{file}, {when}: {b}");
-            s.model.state().bodies[0].body.try_record().unwrap().edges.iter().filter(|e| e.tolerance > 3e-5).count()
+            s.model.state().bodies[0].body.try_record().unwrap().edges.iter().filter(|e| e.tolerance > 6e-5).count()
         };
         assert!(is(&mut s, "shown as saved") > 4, "{file}: as 0.73.0 saved it");
         let said = s.settle_recheck(true);
