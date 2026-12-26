@@ -62,11 +62,33 @@ and segments, or **CAD diagnostics** to run a CAD check.
    wall, soft selection works while its influence stays clear of the wall's two
    outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
+   **Snap to points** lands a moving point exactly on another point once the
+   pointer brings the two within a few pixels: another point of the Form, a
+   corner, edge middle or centre of a shown body (the points Move and Measure
+   offer), or a point of a shown sketch, on every shown copy of its component
+   and only on curves the view draws (not hidden construction or projected
+   geometry). The point it landed on is marked as a
+   snap point. The point that lands is the one shown on the surface; its cage
+   point moves as far as the surface needs. With **Edit** set to **Cage**, the
+   dragged cage point itself lands, on another cage point or on the bodies and
+   sketches. It applies to drags in the view
+   plane and to the gizmo's centre ball, and a point in reach wins over Snap
+   translations; arrows, plane squares and Shift extrusion keep their step
+   snapping. The moving points are those that take the whole move and land
+   where they are pulled (not frozen points, the fixed rim handles of a Form
+   Surface, points on a mirror plane, or a point moved together with its mirror
+   image) and, unless the gizmo turns about a custom pivot or the Form is
+   symmetric or a frozen point or fixed rim handle is selected, the middle of
+   the selection; every such point is tried, however large the selection.
+   The Form's points the move carries along are no targets: the moved points
+   and, except in Cage, those sharing a face with one (two faces out with a
+   Match, in Cage too), and on a
+   refined Form, whose coarser levels spread a move further, none of its points.
    **Snap scale** scales in whole steps of its increment (0.1 by default) from 1,
    along each scaled axis or uniformly with the centre handle; an axis that is not
    scaled stays at 1, and a factor that would step to zero or below takes the
-   smallest positive step. Its increment is frozen until release too. Both are off
-   by default.
+   smallest positive step. Its increment is frozen until release too. All three
+   are off by default.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
    evaluated cap or rim displacement as Shift-drag. Each accepted action creates
