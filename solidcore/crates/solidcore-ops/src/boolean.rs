@@ -1768,6 +1768,19 @@ mod tests {
         v
     }
 
+    /// [`same_as_paired_unions`], the union being `pieces` solids: parts meant to be joined are, and
+    /// parts meant to stand apart do.
+    fn paired_unions_of(
+        bodies: impl Fn() -> Vec<Body>,
+        booleans: u64,
+        apart: u64,
+        pieces: usize,
+    ) -> f64 {
+        let u = union_all(bodies()).unwrap();
+        assert_eq!(u.solid_count().unwrap(), pieces, "pieces");
+        same_as_paired_unions(bodies, booleans, apart)
+    }
+
     fn cube(at: [f64; 3]) -> Body {
         make_box(at, [1.0, 1.0, 1.0]).unwrap()
     }
@@ -1874,10 +1887,10 @@ mod tests {
         all_fixes();
         let angles = || (0..6).map(|i| angle(2.0 * f64::from(i)));
         let with_plate = || std::iter::once(plate_under()).chain(angles()).collect();
-        let v = same_as_paired_unions(with_plate, 1, 5);
+        let v = paired_unions_of(with_plate, 1, 5, 1);
         let want = 2250.0 + 6.0 * 19.0 * 9.5;
         assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
-        let v = same_as_paired_unions(|| angles().collect(), 0, 5);
+        let v = paired_unions_of(|| angles().collect(), 0, 5, 6);
         assert!((v - 1140.0).abs() <= 1140e-9, "{v}");
     }
 
@@ -1887,9 +1900,9 @@ mod tests {
     #[test]
     fn solids_that_touch_or_nearly_touch_are_united_by_a_boolean_as_before() {
         all_fixes();
-        for step in [1.0, 1.01] {
+        for (step, pieces) in [(1.0, 2), (1.01, 3)] {
             let bodies = || vec![angle(0.0), angle(step), cube([40.0, 0.0, 0.0])];
-            let v = same_as_paired_unions(bodies, 1, 1);
+            let v = paired_unions_of(bodies, 1, 1, pieces);
             assert!((v - 381.0).abs() <= 381e-9, "{step}: {v}");
         }
     }
@@ -1906,7 +1919,7 @@ mod tests {
                 crate::make_torus([0.0; 3], 20.0, 2.0).unwrap(),
             ]
         };
-        let v = same_as_paired_unions(bodies, 0, 2);
+        let v = paired_unions_of(bodies, 0, 2, 3);
         let pi = std::f64::consts::PI;
         let want = 2.0 * pi * pi * 4.0 * 30.0 + pi * 16.0 * 20.0;
         assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
@@ -1923,7 +1936,7 @@ mod tests {
             let shell = boolean(block, hollow, BooleanOp::Subtract).unwrap();
             vec![shell.unwrap(), cube([2.5; 3]), cube([20.0, 0.0, 0.0])]
         };
-        let v = same_as_paired_unions(bodies, 1, 1);
+        let v = paired_unions_of(bodies, 1, 1, 3);
         assert!((v - 154.0).abs() <= 154e-9, "{v}");
     }
 
@@ -1939,7 +1952,7 @@ mod tests {
             boolean(block, room, BooleanOp::Subtract).unwrap().unwrap()
         };
         let bodies = || vec![bowl(0.0, 1.0), bowl(3.0, 2.5), cube([2.5; 3])];
-        let v = same_as_paired_unions(bodies, 2, 0);
+        let v = paired_unions_of(bodies, 2, 0, 2);
         assert!((v - 153.0).abs() <= 153e-9, "{v}");
     }
 
@@ -1972,6 +1985,11 @@ mod tests {
             let u = union_all(bodies).unwrap();
             let v = u.volume(1e-10).unwrap();
             assert!((v - 153.0).abs() <= 153e-9, "{v}");
+            assert_eq!(
+                u.solid_count().unwrap(),
+                2,
+                "the six plates as one, and the cube"
+            );
             let peg = make_box([2.7, 2.7, 3.0], [0.6, 0.6, 2.5]).unwrap();
             let one = boolean(u, peg, BooleanOp::Union).unwrap().unwrap();
             let v = one.volume(1e-10).unwrap();
@@ -1993,7 +2011,7 @@ mod tests {
                 cube([20.0, 0.0, 0.0]),
             ]
         };
-        let v = same_as_paired_unions(bodies, 1, 1);
+        let v = paired_unions_of(bodies, 1, 1, 2);
         let want = 4000.0 / 3.0 * std::f64::consts::PI + 1.0;
         assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
     }
@@ -2090,6 +2108,10 @@ mod tests {
         let patches = patches.max().unwrap();
         assert!(patches >= 450, "a spline side of {patches} patches");
         let one = rib.volume(1e-9).unwrap();
+        // the ring's sector from 22 to 24, 0.28 wide, less a spline side's sag of under 0.001
+        let sector = 0.14 * (24.0 * 24.0 - 22.0 * 22.0) * 60.0;
+        assert!((one - sector).abs() < 0.5, "a rib of {one}, not {sector}");
+        assert_eq!(rib.solid_count().unwrap(), 1);
 
         let counted = |bodies: &dyn Fn() -> Vec<Body>| {
             let (operands, again) = (bodies(), bodies());
