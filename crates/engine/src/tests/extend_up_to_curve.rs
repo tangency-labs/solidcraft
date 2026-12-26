@@ -115,6 +115,40 @@ fn planar_curves_of_a_sketch_are_picked_by_id() {
     is(&s, 550.0, "named, the other way round");
 }
 
+/// The curves named follow what is drawn on them. The corner of 550 above rounded by 10, the round joins the
+/// list: it takes 10² (tan φ − φ) from the corner, φ = atan ½ half the turn there, 3.635. One line broken in two
+/// is listed by both pieces: the same edge. Undo gives each back.
+#[test]
+fn curves_named_follow_a_fillet_and_a_break_of_them() {
+    let mut s = Session::default();
+    sheet(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    run(&mut s, "sketch.line", json!({"points": [[25, 0], [30, 10], [25, 20]], "ids": ["low", "high"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "surface.extend", extend(json!({"up_to": {"sketch": "Curve", "curves": ["low", "high"]}})));
+    let id = made["feature"].as_u64().unwrap();
+    let as_it_should = |s: &Session, want: f64, what: &str| {
+        let r = s.model.result(id).unwrap();
+        assert!(r.error.is_none() && r.warning.is_none(), "{what}: {:?} {:?}", r.error, r.warning);
+        let got = area(s, "Sheet");
+        assert!((got - want).abs() < 0.3, "{what}: {got}, not {want}"); // (measured on meshes)
+    };
+    as_it_should(&s, 550.0, "as drawn");
+    let rounded = 550.0 - 100.0 * (0.5 - cad_geom::det::atan(0.5f64));
+    for (command, params) in
+        [("sketch.fillet", json!({"a": "low", "b": "high", "radius": 10})), ("sketch.break", json!({"curve": "low", "points": [[26.25, 2.5]]}))]
+    {
+        run(&mut s, "sketch.edit", json!({"sketch": "Curve"}));
+        run(&mut s, command, params);
+        run(&mut s, "sketch.finish", json!({}));
+        as_it_should(&s, rounded, command);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    as_it_should(&s, rounded, "the break undone");
+    run(&mut s, "edit.undo", json!({}));
+    as_it_should(&s, 550.0, "the fillet undone");
+}
+
 /// `{origin, normal}` is a plane whatever else it holds, a sketch's name too, as before a curve could be given.
 #[test]
 fn a_plane_with_a_sketch_beside_it_is_still_a_plane() {

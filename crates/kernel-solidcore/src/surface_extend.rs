@@ -1983,7 +1983,8 @@ fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f
 /// Where an extension up to `target` (a tool of a cut) is measured to for its first length
 /// ([`first_length`]): a plane itself; a face by its body's bounds (its surface extended may
 /// reach nearer than they do, and the first length then runs past it: the cut takes it there);
-/// 3D curves by their bounds; `None` for a tool of curves of a sketch's plane, built at the longest first, as before.
+/// 3D curves by their bounds; `None` for a tool of curves of a sketch's plane, built at the longest
+/// first, as before.
 fn toward_tool(tool: &SplitTool) -> Option<Toward> {
     match tool {
         SplitTool::Plane(plane) => {
