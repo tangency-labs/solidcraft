@@ -1,0 +1,25 @@
+{
+  "eu": {
+    "constrain.browser_name": "{rule}{number}",
+    "forms.point_snap.enabled": "Atxikitu puntuei",
+    "forms.point_snap.help": "Ikuspegi-planoan edo gizmoaren zentroan egindako arrastatzeak hautapena mugitzen duenean, beste puntu baten pixel gutxira dagoen puntu mugikorra zehazki haren gainean kokatzen da: Formaren beste puntu bat, erakutsitako gorputz baten izkina, ertzaren erdia edo zentroa, edo erakutsitako zirriborro baten puntu bat. Geziek, plano-karratuek eta Shift bidezko estrusioak urratsen araberako atxikipena mantentzen dute. Ctrl/Cmd teklak atxikipena saihesten du; Alt teklak ere saihesten du, lehendik dagoen manipulatzaile-hobespenean gaituta badago.",
+    "forms.prototype.pipe_end": "Amaiera",
+    "forms.prototype.pipe_end_flat": "Laua",
+    "forms.prototype.pipe_end_open": "Irekia",
+    "forms.prototype.pipe_end_point": "Puntua",
+    "forms.prototype.pipe_end_round": "Biribila",
+    "forms.prototype.pipe_end_soft": "Leuna",
+    "forms.prototype.pipe_ends_help": "Hasierak eta Amaierak bideko muturrak itxten dituzte, beste segmenturik elkartzen ez zaienak; puntuak hautatutako segmentua non hasten den adierazten du. Leunak muturra azalak biribiltzen duen sare batekin ixten du, Lauak ertz zorrotz baten atzean dagoen aurpegi lau batekin, Biribilak erdi-esfera batekin eta Puntuak muturrerantz estutzen den kono batekin. Irekiak irekita uzten du, eta amaitutako Forma azala da.",
+    "forms.prototype.pipe_start": "Hasiera",
+    "forms.symmetry.turned_off": "Simetria desaktibatuta dago: emaitzak ezin du mantendu.",
+    "joint.browser_name": "{kind} lotura{number}",
+    "joint.row_tip": "{kind} lotura",
+    "nav.catia_edge_roll.help": "Hasi bi botoiko biraketa ertzetik gertu, errolda egiteko. Mugitu erdiko zirkuluaren barrura biraketaren gainerakoan orbitatzeko.",
+    "nav.catia_edge_roll.label": "Errolda ikuspegiaren ertzean",
+    "ui.equation_copied_units": "Kurba hau beste diseinu batetik kopiatu da: unitaterik gabeko zenbakiak oraindik {unit} unitatean daude.",
+    "ui.rotate_member.line_1": "1. lerroa",
+    "ui.rotate_member.line_2": "2. lerroa",
+    "ui.rotate_member.move_across": "Mugitu zeharka",
+    "ui.rotate_member.move_up": "Mugitu gora"
+  }
+}
