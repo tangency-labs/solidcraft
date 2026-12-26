@@ -198,6 +198,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
     "inspect.machinability",
+    "inspect.undercuts",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -435,6 +436,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "model.faces"
             | "model.select"
             | "inspect.machinability"
+            | "inspect.undercuts"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
             | "inspect.compare"
@@ -1509,6 +1511,7 @@ fn answered_ahead(id: &str, params: &Value) -> bool {
                 | "model.faces"
                 | "model.select"
                 | "inspect.machinability"
+                | "inspect.undercuts"
         )
 }
 

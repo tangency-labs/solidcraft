@@ -540,6 +540,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod undercuts;
 mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
@@ -1054,6 +1055,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
+    v.extend(undercuts::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
