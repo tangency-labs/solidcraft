@@ -279,11 +279,14 @@ fn edge_lengths(
     Some(lengths)
 }
 
-/// The faces of `a`, and those of `b`, that are not the other's surface within `tol` in the same
-/// place in the order.
-fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> [Vec<usize>; 2] {
-    let surface_tol = body_tolerance(a).min(tol);
-    let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
+/// The faces of `a`, and those of `b`, that are not the other's surface within `tol` (a spline's
+/// within `spline_tol`) in the same place in the order.
+fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64, spline_tol: f64) -> [Vec<usize>; 2] {
+    let stated = body_tolerance(a);
+    let same = |i: usize| {
+        let surface_tol = stated.min(if analytic(a, i) { tol } else { spline_tol });
+        a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol))
+    };
     [a, b].map(|x| (0..x.face_count()).filter(|i| !same(*i)).collect())
 }
 
@@ -294,7 +297,7 @@ fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol:
 /// its stated tolerance. `false` too where those faces are all planes, cylinders, cones, spheres
 /// and tori, which their edges hold in place.
 fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    let [of_a, of_b] = other_surfaces(a, b, SNUG);
+    let [of_a, of_b] = other_surfaces(a, b, SNUG, SNUG);
     if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         return false;
     }
@@ -313,10 +316,10 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 
 /// The area, volume or centre of mass that differs between bodies `a` and `b` whose corners, edges and faces lie in
 /// the same places, said in plain words. Only the faces that are not the same surface in the same
-/// place in the order have their area measured, and none where all of those are planes, cylinders,
-/// cones, spheres and tori, which cannot fold between the same edges. The volume is measured then
-/// too only where a face points the other way ([`points_another_way`]). A body that cannot be
-/// measured is not said to differ.
+/// place in the order (a spline to the last digit) have their area measured, and none where all of
+/// those are planes, cylinders, cones, spheres and tori, which cannot fold between the same edges.
+/// The volume is measured then too only where a face points the other way ([`points_another_way`]).
+/// A body that cannot be measured is not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
 /// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
@@ -333,7 +336,9 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// the body's reach (no point of it is farther from its centre than its box's diagonal). A sheet's
 /// centre also moves with its faces, by up to `tol`.
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
-    let [of_a, of_b] = other_surfaces(a, b, tol);
+    // A spline within the tolerance of the other and not the same to the last digit was read
+    // another way: a ring whose ends were a hair apart was covered in part between the same edges.
+    let [of_a, of_b] = other_surfaces(a, b, tol, 0.0);
     // The area that may differ; `None` where no face can fold, and only a turned one is looked for.
     let area_tol = if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         if !points_another_way(a, b, &of_a, tol) {
@@ -1435,8 +1440,18 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str, used: &BTre
 ///   saved body, or of one joined into a saved body since. The pieces of a body that a kept one only
 ///   cuts are that body's;
 /// - what a later step separates or copies from such a piece: that step had no body to work on;
-/// - a copy a step built then too, called otherwise now because a piece has its name.
-fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebuilt: &ModelState) -> BTreeMap<String, String> {
+/// - a copy a step built then too, called otherwise now because a piece has its name;
+/// - a body a step built then too makes now and that lies in one of the bodies `differing` from their
+///   rebuild, or would had it been moved with it ([`moved_with`]): that step parts the body now.
+///   Where it lies says whose it is, since the pieces of one body are named after another where it
+///   was parted before, and after none by a join (#38620).
+fn made_of_saved(
+    doc: &Document,
+    built: &BTreeSet<u64>,
+    saved: &ModelState,
+    rebuilt: &ModelState,
+    differing: &[&ModelBody],
+) -> BTreeMap<String, String> {
     let mut held: BTreeMap<&str, &str> = saved.bodies.iter().map(|body| (body.name.as_str(), body.name.as_str())).collect();
     for step in doc.features.iter().rev().filter(|step| built.contains(&step.id)) {
         if let FeatureKind::Combine { target, tools, .. } = &step.kind
@@ -1477,10 +1492,35 @@ fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebu
         let more: Vec<_> =
             new.iter().filter(|body| !found.contains_key(&body.name)).filter_map(|body| Some((body.name.clone(), holder(body)?))).collect();
         if more.is_empty() {
-            return found;
+            break;
         }
         found.extend(more);
     }
+    for body in new.iter().filter(|body| built.contains(&body.feature)) {
+        let holds = |whole: &&&ModelBody| {
+            let Some(there) = moved_with(body, rebuilt.body(&whole.name).unwrap_or(whole)) else { return false };
+            lies_in(&there, &whole.body) && solidcraft_kernel::interiors_disjoint(&there, &whole.body) != Some(true)
+        };
+        // The one it was found to be of, where that holds it too.
+        let mut held_by = differing.iter().filter(holds);
+        let Some(first) = held_by.next() else { continue };
+        if !found.get(&body.name).is_some_and(|name| first.name == *name || held_by.any(|whole| whole.name == *name)) {
+            found.insert(body.name.clone(), first.name.clone());
+        }
+    }
+    found
+}
+
+/// `piece` where it would be had each Move made of `whole` since moved it too: a Move names the
+/// bodies it moves, and the one that moved the saved whole leaves a piece the rebuild parts from it
+/// where it was. `None` where it can't be moved.
+fn moved_with(piece: &ModelBody, whole: &ModelBody) -> Option<solidcraft_kernel::Body> {
+    let (from, to) = (piece.support_frame(), whole.support_frame());
+    if from == to {
+        return Some(piece.body.clone());
+    }
+    let since = solidcraft_doc::mat_mul(&to, &solidcraft_doc::mat_inverse(&from)?);
+    solidcraft_kernel::transform_matrix(&piece.body, since).ok()
 }
 
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
@@ -1693,7 +1733,8 @@ fn keep_bodies(
     }
     // A step edited since the design opened makes what the edit asks for, not what was saved.
     let steps: BTreeSet<u64> = model.built_features().into_iter().filter(|id| opened.feature(*id) == before.doc.feature(*id)).collect();
-    let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt);
+    let to_keep: Vec<&ModelBody> = candidates.iter().map(|(body, ..)| *body).collect();
+    let mut of_saved = made_of_saved(&before.doc, &steps, saved_state, &rebuilt, &to_keep);
     of_saved.retain(|name, _| !used.iter().any(|(_, bodies)| bodies.contains(name)));
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
@@ -1704,8 +1745,10 @@ fn keep_bodies(
         let mut failed: Vec<usize> = Vec::new();
         for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
             // Replacing the saved whole must also remove pieces that exist only
-            // because this rebuild separated it. Bodies already saved separately stay.
+            // because this rebuild separated it. Bodies already saved separately stay, and a piece
+            // that lies in another saved body goes with that one.
             let mut removed = with_pieces(saved_state, &rebuilt, &body.name, &all_used);
+            removed.retain(|name| of_saved.get(name).is_none_or(|holder| *holder == body.name));
             removed.extend(of_saved.iter().filter(|(_, holder)| **holder == body.name).map(|(name, _)| name.clone()));
             if !*still_built {
                 removed.remove(&body.name);
@@ -2380,6 +2423,11 @@ impl Session {
     /// only a refresh that reuses every result, and the bodies' display is made already when the
     /// window asked for it ([`Session::draw_recheck_at`]).
     pub fn settle_recheck(&mut self, wait: bool) -> Vec<String> {
+        // What the rebuild settles is no change of the user's: rows checked before stay checked.
+        self.keeping_row_checks(false, |s| Ok(s.take_recheck(wait))).unwrap_or_default()
+    }
+
+    fn take_recheck(&mut self, wait: bool) -> Vec<String> {
         let Some(recheck) = self.recheck.take() else { return Vec::new() };
         if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
             self.recheck = Some(recheck);
