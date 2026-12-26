@@ -647,9 +647,9 @@ fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::So
     );
 }
 
-/// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
-fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
-    reexpress(s);
+/// Refresh coupled links from the last recorded cam baseline when only joint values and
+/// occurrence poses changed, or fall back to a full [`recouple`].
+fn recouple_from_settled(s: &mut Session) {
     if let Some(settled) = s.settled_cam_doc()
         && only_values_and_poses_changed(&settled, &s.doc)
     {
@@ -666,6 +666,12 @@ fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::So
     } else {
         recouple(s);
     }
+}
+
+/// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
+fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
+    reexpress(s);
+    recouple_from_settled(s);
     resolve_with_analysis(s, &BTreeMap::new(), analysis, false)
 }
 
@@ -3974,6 +3980,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    recouple_from_settled(s);
     let st = s.model.state();
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
     let r = joints::reach(&s.doc, &st, &asked);
