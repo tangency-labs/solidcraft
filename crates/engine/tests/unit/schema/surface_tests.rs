@@ -1286,22 +1286,35 @@ mod stitch_side {
         }
     }
 
-    /// The design `file` saved by SolidCraft 0.71.0, opened: its body `Part` reaches down to
-    /// `low`, nothing is said of a part that came out differently, and it reaches down to `low`
-    /// after every feature is computed again, `edit` is made and the design is saved and opened.
+    /// The design at `path` opened as the app opens it, shown as saved, then rebuilt: the rebuild
+    /// says nothing, and no body is kept as it was saved (as a base feature), so the design holds
+    /// the features it was saved with and its bodies are this build's.
+    #[track_caller]
+    fn opened_and_rebuilt(path: &Path) -> Session {
+        let mut s = crate::session();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut s, "doc.open", json!({"path": path}));
+        let features = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        let saved = features(&s);
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{path:?}: {said:?}");
+        assert_eq!(features(&s), saved, "{path:?}");
+        s
+    }
+
+    /// The design `file` saved by SolidCraft 0.71.0, opened and rebuilt ([`opened_and_rebuilt`]):
+    /// its body `Part` reaches down to `low`, and does after every feature is computed again,
+    /// `edit` is made and the design is saved and opened.
     #[track_caller]
     fn keeps_its_part(file: &str, low: f64, edit: impl Fn(&mut Session)) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
-        let mut s = crate::session();
-        run(&mut s, "doc.open", json!({"path": path}));
+        let mut s = opened_and_rebuilt(&path);
         let check = |s: &Session, when: &str| {
             let (at, _) = heights(s, "Part");
             assert!((at - low).abs() < 1e-6, "{file}, {when}: down to {at}, not {low}");
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}, {when}: {:?}", s.model.results);
         };
         check(&s, "opened");
-        let said = s.settle_recheck(true).join(" ");
-        assert!(!said.contains("came out differently"), "{file}: {said}");
         run(&mut s, "timeline.compute_all", json!({}));
         check(&s, "computed again");
         edit(&mut s);
@@ -1309,8 +1322,7 @@ mod stitch_side {
         let dir = tempfile::tempdir().unwrap();
         let saved = dir.path().join("again.sc");
         run(&mut s, "file.save", json!({"path": saved}));
-        let mut s = crate::session();
-        run(&mut s, "doc.open", json!({"path": saved}));
+        let mut s = opened_and_rebuilt(&saved);
         run(&mut s, "timeline.compute_all", json!({}));
         check(&s, "saved and opened again");
     }
