@@ -187,41 +187,37 @@ fn spanned_on_faces(body: &Body, faces: &[usize], tool: &SplitTool<'static>, ope
     Ok(changed.then_some(SplitTool::Curves3d { wires }))
 }
 
-/// The most gaps ahead of each end of a line that a cut along it is tried to stop in.
-const MAX_STOPS: usize = 8;
-
-/// `tool`, one open 3D curve lying on face `face` of `body`, with an end or both carried on only to
-/// the middle of a gap the face has ahead of it ([`solidcore_ops::stitch::gaps_ahead`]): a hole, or
-/// the space between two legs of a U. For a line whose cut, carried on past the whole face, does not
-/// do; nearest gaps first. Empty where there is no gap, and for any other tool.
-pub(crate) fn stopped_in_gaps(body: &Body, face: usize, tool: &SplitTool<'static>) -> Result<Vec<SplitTool<'static>>> {
-    const WHAT: &str = "gaps of a face";
-    let SplitTool::Curves3d { wires } = tool else { return Ok(Vec::new()) };
-    let [w] = wires.as_slice() else { return Ok(Vec::new()) };
+/// `tool`, one 3D curve lying on face `face` of `body`, carried on just so far that it divides the
+/// face all along the curve and nowhere else ([`solidcore_ops::stitch::dividing_cut`]): into a hole
+/// ahead of an end, or the space between two legs of a U, or past the whole face; `None` where no
+/// such cut does. It cuts along the curve only, not where its sweep meets the face again, but for a
+/// face that goes round, which only the whole sweep divides. `whole` is a body the face is in as
+/// `line.face`, with the edges the curve is made of, and `tol` how far apart two things are one.
+pub(crate) fn dividing_tool(
+    body: &Body,
+    face: usize,
+    tool: &SplitTool<'static>,
+    whole: &Body,
+    line: &solidcore_ops::stitch::FootLine,
+    tol: f64,
+) -> Result<Option<SplitTool<'static>>> {
+    use solidcore_ops::stitch::Cut;
+    const WHAT: &str = "the cut that divides a face";
+    let near = unless_stopped(open_curves3d_on_faces(body, &[face], tool))?.flatten();
+    let SplitTool::Curves3d { wires } = near.as_ref().unwrap_or(tool) else { return Ok(None) };
+    let [w] = wires.as_slice() else { return Ok(None) };
     let segs = path_segs(w)?;
     let start = segs.first().and_then(|s| s.along(0.0)).map(|(p, t)| (p, -t));
-    let (Some(start), Some(end)) = (start, segs.last().and_then(|s| s.along(1.0))) else { return Ok(Vec::new()) };
-    if solidcore_ops::curve_sweep::closes(a3(start.0), a3(end.0)) {
-        return Ok(Vec::new());
-    }
-    let form = body.ops_body_result(WHAT, || invalid(format!("{WHAT}: a mesh body has none")))?;
+    let (Some(start), Some(end)) = (start, segs.last().and_then(|s| s.along(1.0))) else { return Ok(None) };
+    let ends = [start, end].map(|(at, out)| (a3(at).into(), a3(out).into()));
+    let form = whole.ops_body_result(WHAT, || invalid(format!("{WHAT}: a mesh body has none")))?;
     let (ops, order) = &*form;
-    let stops = |(at, out): (Vec3, Vec3)| -> Result<Vec<Option<f64>>> {
-        let ahead = || solidcore_ops::stitch::gaps_ahead(ops, order, face, a3(at).into(), a3(out).into(), a3(w.along).into());
-        let gaps = unless_stopped(crate::watch::under_stop(ahead).map_err(|e| crate::body::ops_failure(WHAT, e)))?.unwrap_or_default();
-        Ok(gaps.into_iter().take(MAX_STOPS).map(Some).chain([None]).collect())
-    };
-    let (before, after) = (stops(start)?, stops(end)?);
-    let mut tried: Vec<(usize, [Option<f64>; 2])> = Vec::new();
-    for (i, b) in before.iter().enumerate() {
-        for (j, a) in after.iter().enumerate() {
-            if b.is_some() || a.is_some() {
-                tried.push((i + j, [*b, *a]));
-            }
-        }
-    }
-    tried.sort_by_key(|(gaps, _)| *gaps);
-    Ok(tried.into_iter().map(|(_, run_on)| SplitTool::Curves3d { wires: vec![SweptCurve { run_on, ..w.clone() }] }).collect())
+    let cut = || solidcore_ops::stitch::dividing_cut(ops, order, line, ends, a3(w.along).into(), w.span, tol);
+    Ok(match unless_stopped(crate::watch::under_stop(cut).map_err(|e| crate::body::ops_failure(WHAT, e)))? {
+        Some(Cut::To(run_on)) => Some(SplitTool::Curves3d { wires: vec![SweptCurve { run_on, ..w.clone() }] }),
+        Some(Cut::Round) => Some(tool.clone()),
+        Some(Cut::Nowhere) | None => None,
+    })
 }
 
 /// What the kernel answered, `None` where it could not; work that stopped is passed on.

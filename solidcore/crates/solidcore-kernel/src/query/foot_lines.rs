@@ -41,7 +41,7 @@ use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::api_queries::{
-    face_parameters_at_point, faces_closest_distances_within, get_edges, get_faces, normals_cross,
+    face_parameters_at_point, faces_closest_distances_within, get_edges, normals_cross,
 };
 use crate::query::brep::evaluate_surface_normal;
 use crate::query::curve_surface_gap::curve_closed_face_gap_bound;
@@ -107,20 +107,19 @@ struct Free {
     holds: Extent3d,
 }
 
-/// The lines free edges of `brep` stand on inside faces of others, with the edges that can't be
-/// proved to; empty where no edge stands inside a face. `reach` is the distance the
+/// The lines free edges of `brep` stand on inside those of `faces` that don't use them, with the
+/// edges that can't be proved to; empty where no edge stands inside one. `reach` is the distance the
 /// sheets are to be sewn at. Missing UV trims may be created on `brep`, as a face classification
 /// does.
 ///
 /// # Errors
 /// [`QueryFailure::InvalidReach`] for a `reach` that is not finite and at least zero; a dangling
 /// id; a cancellation.
-pub fn foot_lines(k: &mut Kernel, brep: &mut Brep, reach: f64) -> Result<Feet> {
+pub fn foot_lines(k: &mut Kernel, brep: &mut Brep, faces: &[FaceId], reach: f64) -> Result<Feet> {
     if !reach.is_finite() || reach < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
     let free = free_edges(k, brep, reach)?;
-    let faces = known(get_faces(brep))?.unwrap_or_default();
     if free.is_empty() || faces.is_empty() {
         return Ok(Feet::default());
     }
@@ -130,7 +129,7 @@ pub fn foot_lines(k: &mut Kernel, brep: &mut Brep, reach: f64) -> Result<Feet> {
         .collect();
     let widest = free.iter().fold(reach, |w, e| w.max(e.tolerance));
     let id = BrepId::from_index(0);
-    let rows = faces_closest_distances_within(k, brep, id, &faces, &points, widest)?;
+    let rows = faces_closest_distances_within(k, brep, id, faces, &points, widest)?;
     let own = edges_of_faces(brep)?;
     let mut feet = Feet::default();
     for (&face, row) in faces.iter().zip(&rows) {
@@ -502,7 +501,7 @@ fn boxes_meet(k: &Kernel, brep: &Brep, e: &Free, side: EdgeId) -> Result<bool> {
 }
 
 /// Whether `p` is within `tolerance` of one of `edges`.
-fn on_an_edge(
+pub(super) fn on_an_edge(
     k: &Kernel,
     brep: &Brep,
     edges: &[EdgeId],

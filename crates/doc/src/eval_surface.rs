@@ -218,7 +218,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let (sewn, divided) = kernel::stitch_dividing(&refs, tol, *stays_surface)?;
                     cut = divided;
                     if !*allow_open && sewn.open_edge_count()? > 0 {
-                        let found = kernel::sewn_left_open(&sewn, &refs, kernel::stitch_distance(&refs, tol));
+                        let found = kernel::sewn_left_open(&sewn, &refs, kernel::stitch_distance(&refs, tol), true);
                         left = unless_stopped(found.map_err(DocError::from))?.unwrap_or_default();
                     }
                     sewn
@@ -260,7 +260,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let open = sewn.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn, distance, *divide_faces && cut.undivided.is_none(), warning)?;
+                note_shared_edges(&sewn, distance, *divide_faces && !cut.solid, warning)?;
                 let names: Vec<&str> = idx.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
                 let gaps = if *divide_faces { said_of_gaps(&left.slots, &names) } else { gaps_left_open(&sewn, distance, &names)? };
                 // Of a stitch that divides faces, the sheets that stand on a face and reach past its
@@ -3106,8 +3106,8 @@ pub(super) fn note_divided_faces(cut: &kernel::FeetDivided, name: impl Fn(usize)
     if let Some(&at) = cut.whole.first() {
         append_warning(warning, crate::stitch_text::stitch_faces_whole(cut.whole.len(), at));
     }
-    if let Some(why) = &cut.undivided {
-        append_warning(warning, crate::stitch_text::stitch_undivided(why));
+    if cut.solid {
+        append_warning(warning, crate::stitch_text::STITCH_WITH_SOLID.into());
     }
     for c in &cut.faces {
         if let Some(name) = name(c.body) {

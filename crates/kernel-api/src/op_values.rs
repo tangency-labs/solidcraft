@@ -59,17 +59,9 @@ pub struct FeetDivided {
     /// A point of each edge that stands inside a face which can't be divided along it: the face is
     /// left whole there.
     pub whole: Vec<Vec3>,
-    /// Why no face was divided and the bodies were sewn as a stitch that divides none sews them.
-    pub undivided: Option<Undivided>,
-}
-
-/// Why a stitch asked to divide faces divided none ([`FeetDivided`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Undivided {
-    /// A solid is among the bodies: a sheet can't share a vertex with one.
-    Solid,
-    /// The divided faces could not be sewn, for the reason given.
-    Failed(String),
+    /// Whether a solid is among the bodies: a sheet can't share a vertex with one, so no face was
+    /// divided and they were sewn as a stitch that divides none sews them.
+    pub solid: bool,
 }
 
 /// A side of one of the bodies sewn that runs on past the end of the line it is joined to another

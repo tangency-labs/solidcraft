@@ -7869,9 +7869,10 @@ mod tests {
     }
 
     /// The same with holes in the leg ahead of the wall: the cut goes on across a hole of radius 2 at
-    /// (35, 40) to the leg's side. Past nine holes of radius 1 from x 12 to 36 it is not looked for:
-    /// the leg is left whole and the wall, 5 long, a shell of its own beside it, as without the option,
-    /// and the Stitch says where.
+    /// (35, 40) to the leg's side, and across nine of radius 1 from x 12 to 36. A hole like a U in a floor
+    /// 100 x 60, its arms at x 40 to 50 and 70 to 80, has a tongue of the floor between them, which the
+    /// cut from a wall beside it would cut off, where nothing stands: the floor is left whole and the
+    /// wall, 20 long, a shell of its own beside it, as without the option, and the Stitch says where.
     #[test]
     fn a_leg_with_holes_is_divided_or_left_whole_and_said() {
         let pi = std::f64::consts::PI;
@@ -7888,6 +7889,21 @@ mod tests {
         let holes: Vec<[f64; 2]> = (0..9).map(|i| [12.0 + 3.0 * f64::from(i), 40.0]).collect();
         u_floor(&mut s, [[0.0; 3], X, Y], &holes, 1.0);
         standing(&mut s, "Wall", [4.0, 40.0, 0.0], X, 5.0);
+        run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "Wall"], "divide_faces": true}));
+        let [faces, _, _, shells, _] = topology(&s, "Floor");
+        assert_eq!((faces, shells), (3, 1));
+        let want = 5200.0 - 9.0 * pi + 150.0;
+        assert!((area(&s, "Floor") - want).abs() < 1e-3, "{} for {want}", area(&s, "Floor"));
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Holed", "plane": "XY"}));
+        let hole = json!([[40, 15], [80, 15], [80, 45], [70, 45], [70, 25], [50, 25], [50, 45], [40, 45]]);
+        for outline in [json!([[0, 0], [100, 0], [100, 60], [0, 60]]), hole] {
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "Holed", "profiles": [{"point": [5, 5]}], "body_name": "Floor"}));
+        standing(&mut s, "Wall", [10.0, 35.0, 0.0], X, 20.0);
         run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "Wall"]}));
         let plain = topology(&s, "Floor");
         assert_eq!((plain[0], plain[3]), (2, 2));
@@ -7896,12 +7912,41 @@ mod tests {
         let said = reply["warning"].as_str().unwrap();
         assert!(
             said.starts_with(
-                "1 edge stands inside a face, near (6.500, 40.000, 0.000), that can't be divided along it: the face is left whole there and the edge is left open; Stitch result `Floor` remains open"
+                "1 edge stands inside a face, near (20.000, 35.000, 0.000), that can't be divided along it: the face is left whole there and the edge is left open; Stitch result `Floor` remains open"
             ),
             "{said}"
         );
         assert_eq!(topology(&s, "Floor"), plain);
-        let want = 5200.0 - 9.0 * pi + 150.0;
+        let want = 6000.0 - (40.0 * 30.0 - 20.0 * 20.0) + 600.0;
+        assert!((area(&s, "Floor") - want).abs() < 1e-3, "{} for {want}", area(&s, "Floor"));
+    }
+
+    /// A wall whose foot reaches 5 past the floor on both sides and goes on round corners of radius 5
+    /// to its upright ends, 10 past it: the outline that leads round the wall from one end of the joint to
+    /// the other is no opening in it. The floor is divided, and the foot left open is named. The wall is
+    /// 120 x 30 less what four corners cut off, a square of 10 less its circle.
+    #[test]
+    fn a_wall_with_round_corners_past_the_floor_is_joined_and_named() {
+        let mut s = Session::default();
+        floor_100_by_60(&mut s);
+        run(&mut s, "sketch.create", json!({"name": "Outline", "plane": {"origin": [0, 30, 0], "x_dir": X, "y_dir": Z}}));
+        for (from, to, center) in
+            [([-5, 0], [105, 0], [105, 5]), ([110, 5], [110, 25], [105, 25]), ([105, 30], [-5, 30], [-5, 25]), ([-10, 25], [-10, 5], [-5, 5])]
+        {
+            run(&mut s, "sketch.line", json!({"points": [from, to]}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": center, "start": to, "sweep": 90}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "Outline", "body_name": "Wall"}));
+        let reply = run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "Wall"], "divide_faces": true}));
+        let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+        assert!(said.starts_with("Stitch divided 1 face of `Floor` into 2, "), "{said}");
+        let [(count, body, past, [x, y, z])] = &sides_past(said)[..] else { panic!("{said}") };
+        assert_eq!((*count, body.as_str(), past.as_str()), (2, "Wall", "Floor"), "{said}");
+        assert!(((x - 50.0).abs() - 52.5).abs() < 1e-3 && [*y, *z] == [30.0, 0.0], "{said}");
+        let [faces, _, _, shells, _] = topology(&s, "Floor");
+        assert_eq!((faces, shells), (3, 1));
+        let want = 6000.0 + 3600.0 - (100.0 - 25.0 * std::f64::consts::PI);
         assert!((area(&s, "Floor") - want).abs() < 1e-3, "{} for {want}", area(&s, "Floor"));
     }
 

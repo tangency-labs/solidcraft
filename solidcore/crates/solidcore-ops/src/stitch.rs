@@ -3,7 +3,7 @@
 //! the edges one face uses ([`open_edges`]); the edges lying on one two other faces share, which
 //! an edge of at most two faces leaves apart ([`edges_on_shared_edges`]), or joined at that edge's
 //! ends ([`stitch_sharing_ends`]); the lines sheets stand on inside another's face
-//! ([`foot_lines`]) and the gaps such a line meets when it is carried on ([`gaps_ahead`]); the
+//! ([`foot_lines`]) and the one cut that divides the face along such a line ([`dividing_cut`]); the
 //! narrow slots left open between the sheets sewn ([`open_slots`]); the edges that run on past the
 //! end of a joint ([`overhangs`]); and faces merged across the edges between them
 //! ([`merge_faces`], [`merge_faces_with`]).
@@ -44,6 +44,7 @@ use solidcore::heal::stitch::shared_ends::share_ends_on_shared_edges;
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::BrepQuery;
+pub use solidcore::query::dividing_cut::Cut;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
@@ -603,22 +604,27 @@ pub struct Feet {
     pub unproved: Vec<usize>,
 }
 
-/// The lines along which free edges of `body` (`order` its record's) stand inside faces that do
-/// not use them, those of one face longest first: where a face has to be divided for the sheets to
-/// share an edge ([`solidcore::query::foot_lines::foot_lines`], which says what
-/// counts as one). Empty where no edge stands inside a face. `reach` is the distance the sheets
-/// are to be sewn at. The body is only read.
+/// The lines along which free edges of `body` (`order` its record's) stand inside those of `faces`
+/// (record indices) that do not use them, those of one face longest first: where a face has to be
+/// divided for the sheets to share an edge ([`solidcore::query::foot_lines::foot_lines`], which says
+/// what counts as one). Empty where no edge stands inside one of the faces. `reach` is the distance
+/// the sheets are to be sewn at. The body is only read.
 ///
 /// # Errors
-/// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
-pub fn foot_lines(body: &Body, order: &Order, reach: f64) -> Result<Feet> {
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0, or a face past the order's;
+/// the kernel's error.
+pub fn foot_lines(body: &Body, order: &Order, faces: &[usize], reach: f64) -> Result<Feet> {
     if !(reach.is_finite() && reach >= 0.0) {
         return Err(Error::Argument);
     }
+    let looked_at = faces
+        .iter()
+        .map(|f| order::face(order, *f))
+        .collect::<Result<Vec<_>>>()?;
     with_body_proof("stitch::foot_lines", body, |k, b, proof, kept| {
         // As in `open_slots`: the only edit is a UV trim a face lacks.
         let before = RayState::of(b);
-        let found = solidcore::query::foot_lines::foot_lines(k, b, reach)?;
+        let found = solidcore::query::foot_lines::foot_lines(k, b, &looked_at, reach)?;
         if RayState::of(b) == before {
             *kept = proof;
         }
@@ -640,37 +646,54 @@ pub fn foot_lines(body: &Body, order: &Order, reach: f64) -> Result<Feet> {
     })?
 }
 
-/// How far ahead of `from` along `along`, square to `dir`, the middle of each gap of face `face` of
-/// `body` (`order` its record's) is, nearest first: a hole, or the space between two legs of a U,
-/// that a cut swept along `dir` and carried on from `from` would cross
-/// ([`solidcore::query::face_gaps::gaps_ahead`]). The body is only read.
+/// The one cut that divides face `line.face` of `body` (`order` its record's) along `line` and
+/// nowhere else: the line swept along `dir`, and carried on from each of `ends`, a point and the
+/// direction out, into a gap of the face or past the whole of it
+/// ([`solidcore::query::dividing_cut::dividing_cut`], which says how it is told). `span` is how far
+/// along `dir` the sheet reaches, where it is held to one side of the face, infinite on a side it is
+/// not held on. `reach` is the distance
+/// the sheets are to be sewn at. The body is only read.
 ///
 /// # Errors
-/// [`Error::Argument`] for a `face` past the order's, a point or direction that is not finite, or a
-/// zero `dir`; the kernel's error.
-pub fn gaps_ahead(
+/// [`Error::Argument`] for a face or an edge past the order's, a `reach` that is not finite and at
+/// least 0, a point or a direction that is not finite, a span that is no number, or a zero `dir`;
+/// the kernel's error.
+pub fn dividing_cut(
     body: &Body,
     order: &Order,
-    face: usize,
-    from: Point3,
-    along: Vec3,
+    line: &FootLine,
+    ends: [(Point3, Vec3); 2],
     dir: Vec3,
-) -> Result<Vec<f64>> {
-    let f = order::face(order, face)?;
-    let given = [from, along, dir];
-    let finite = given
+    span: Option<[f64; 2]>,
+    reach: f64,
+) -> Result<Cut> {
+    let f = order::face(order, line.face)?;
+    let edges = line
+        .edges
         .iter()
-        .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite());
-    if !finite || dir == Vec3::default() {
+        .map(|&(e, forward)| order.edges.get(e).map(|e| (*e, forward)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::Argument)?;
+    let [(start, back), (end, on)] = ends;
+    let mut given = [start, back, end, on, dir].into_iter();
+    let finite = given.all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+        && !span.iter().flatten().any(|s| s.is_nan());
+    if !finite || dir == Vec3::default() || !(reach.is_finite() && reach >= 0.0) {
         return Err(Error::Argument);
     }
-    with_body_proof("stitch::gaps_ahead", body, |k, b, proof, kept| {
+    with_body_proof("stitch::dividing_cut", body, |k, b, proof, kept| {
         let before = RayState::of(b);
-        let gaps = solidcore::query::face_gaps::gaps_ahead(k, b, f, from, along, dir)?;
+        let line = solidcore::query::dividing_cut::CutLine {
+            edges: &edges,
+            ends,
+            dir,
+            span,
+        };
+        let cut = solidcore::query::dividing_cut::dividing_cut(k, b, f, &line, reach)?;
         if RayState::of(b) == before {
             *kept = proof;
         }
-        Ok(Ok(gaps))
+        Ok(Ok(cut))
     })?
 }
 

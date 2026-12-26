@@ -23,7 +23,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
-use solidcraft_kernel_api::op_values::{DividedFaces, FeetDivided, LeftOpen, OpenSlot, RunsPast, Undivided};
+use solidcraft_kernel_api::op_values::{DividedFaces, FeetDivided, LeftOpen, OpenSlot, RunsPast};
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
@@ -2292,39 +2292,38 @@ enum Sew {
 /// and what was not: the edges that look to stand inside a face and can't be proved to, and those
 /// whose face can't be divided along them.
 ///
-/// Nothing that sews without dividing is refused here: where a solid is among `bodies`, or the
-/// divided faces don't sew, the bodies are sewn as they are, and the reason is given.
+/// With a solid among `bodies` no face is divided, as a sheet can't share a vertex with a solid:
+/// the bodies are sewn as they are, and that is said ([`FeetDivided::solid`]).
 ///
 /// # Errors
-/// Those of [`stitch`].
+/// Those of [`stitch`]; where faces were divided, with the way to stitch without dividing any.
 pub fn stitch_dividing(bodies: &[&Body], tol: f64, stays_surface: bool) -> Result<(Body, FeetDivided)> {
     crate::checks::stitch(bodies.len())?;
-    let undivided = if bodies.iter().all(|b| b.is_surface()) {
-        match stitch_divided(bodies, tol, stays_surface) {
-            Err(e) if !matches!(e, KernelError::Stopped(_)) => Undivided::Failed(e.to_string()),
-            made => return made,
-        }
-    } else {
-        Undivided::Solid
-    };
-    let sewn = if stays_surface { stitch_as_surface(bodies, tol, true)? } else { stitch_at_requested_tolerance(bodies, tol)? };
-    Ok((sewn, FeetDivided { undivided: Some(undivided), ..FeetDivided::default() }))
-}
-
-/// [`stitch_dividing`] of surface bodies; an error where the divided faces can't be made or sewn.
-fn stitch_divided(bodies: &[&Body], tol: f64, stays_surface: bool) -> Result<(Body, FeetDivided)> {
+    if !bodies.iter().all(|b| b.is_surface()) {
+        let sewn = if stays_surface { stitch_as_surface(bodies, tol, true)? } else { stitch_at_requested_tolerance(bodies, tol)? };
+        return Ok((sewn, FeetDivided { solid: true, ..FeetDivided::default() }));
+    }
     for b in bodies {
         b.require_brep("stitch")?;
     }
     let tol = stitch_distance(bodies, tol);
     let (divided, mut said) = divided_along_feet(bodies, tol)?;
     let pieces: Vec<&Body> = divided.iter().zip(bodies).map(|(d, b)| d.as_ref().map_or(*b, |d| &d.body)).collect();
-    let sewn = stitch_using(&pieces, tol, Sew::SharingEnds, stays_surface, None)?;
-    // Left unchecked, the stitch's own check found fault with it: the feature's end would refuse it
-    // where the bodies don't account for that, and then it is better sewn undivided.
-    if sewn.unchecked.is_some() {
-        crate::validation::check_kept(&sewn.clone().left_unchecked("SMLib stitch", &pieces))?;
-    }
+    let checked = |sewn: Body| {
+        // Left unchecked, the stitch's own check found fault with it: the feature's end would refuse
+        // it where the bodies don't account for that, without a word of the division.
+        if sewn.unchecked.is_some() {
+            crate::validation::check_kept(&sewn.clone().left_unchecked("SMLib stitch", &pieces))?;
+        }
+        Ok(sewn)
+    };
+    let sewn = stitch_using(&pieces, tol, Sew::SharingEnds, stays_surface, None).and_then(checked).map_err(|e| match e {
+        KernelError::Stopped(_) => e,
+        e if divided.iter().any(Option::is_some) => failed(format!(
+            "faces were divided along the edges that stand on them, and the surfaces can't be sewn along those lines: {e}. Turn `divide_faces` off to stitch without dividing"
+        )),
+        e => e,
+    })?;
     // The stitch's history, with each divided body's own in its place.
     let mut h = sewn.history().cloned();
     for (k, d) in divided.iter().enumerate() {
@@ -2356,8 +2355,8 @@ struct Divided {
     from: Vec<usize>,
 }
 
-/// A line to divide a face along: its segments end to end.
-type Line = Vec<crate::PathSeg>;
+/// A line to divide a face along, and its segments end to end.
+type Line = (solidcore_ops::stitch::FootLine, Vec<crate::PathSeg>);
 
 /// Each of `bodies` with its faces divided along the free edges of the bodies that stand inside
 /// them ([`solidcore_ops::stitch::foot_lines`] at `tol`), its history over the body; `None` for a
@@ -2365,20 +2364,29 @@ type Line = Vec<crate::PathSeg>;
 ///
 /// A line is cut as Split Face cuts an open 3D curve: carried straight on from its ends to the
 /// face's sides, so that the face has no edge that ends inside it, which its offset could not be
-/// made of. Only the face the line stands on is cut. One line for each face is cut at a time, the
-/// longest that can be, and the lines are looked for again on what it became: two walls in one
-/// line need one cut, and where walls cross, each piece of a cut face is cut by what stands on it.
+/// made of. How far, and whether it is cut at all, is decided before it is
+/// ([`crate::splitface::dividing_tool`]). Only the face the line stands on is cut. One line for each
+/// face is cut at a time, the longest that can be, and the lines are looked for again on its pieces:
+/// two walls in one line need one cut, and where walls cross, each piece of a cut face is cut by
+/// what stands on it. A face none of whose lines can be cut is not looked at again.
 fn divided_along_feet(bodies: &[&Body], tol: f64) -> Result<(Vec<Option<Divided>>, FeetDivided)> {
     let mut divided: Vec<Option<Divided>> = vec![None; bodies.len()];
+    // For each face of each body as it is now, whether what stands on it is still to be looked for.
+    let mut open: Vec<Vec<bool>> = bodies.iter().map(|b| vec![true; b.face_count()]).collect();
+    let mut said = FeetDivided::default();
     // No face needs more cuts than there are free edges to stand on it.
     let mut rounds: usize = bodies.iter().map(|b| b.record().edges.iter().filter(|e| e.uses.len() == 1).count()).sum();
-    loop {
+    while open.iter().flatten().any(|open| *open) {
         let now: Vec<&Body> = divided.iter().zip(bodies).map(|(d, b)| d.as_ref().map_or(*b, |d| &d.body)).collect();
         let records: Vec<&Brep> = now.iter().map(|b| b.kernel_record().as_ref()).collect();
         let (parts, offsets) = Parts::joined(&records)?;
         let parts = parts.with_unchecked(&offsets, &now.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
         let c = parts.canonical()?;
-        let feet = foot_lines(&c.body()?, tol)?;
+        let whole = c.body()?;
+        let of = |face: usize| c.faces.get(face).and_then(|p| owner(&offsets, *p, 0));
+        let is_open = |(k, face): (usize, usize)| open.get(k).and_then(|b| b.get(face)).copied().unwrap_or(false);
+        let looked_at: Vec<usize> = (0..c.faces.len()).filter(|f| of(*f).is_some_and(is_open)).collect();
+        let feet = foot_lines(&whole, &looked_at, tol)?;
         let middle = |e: usize| {
             let edge = c.brep.edges.get(e)?;
             let [a, z] = edge.interval;
@@ -2386,34 +2394,51 @@ fn divided_along_feet(bodies: &[&Body], tol: f64) -> Result<(Vec<Option<Divided>
         };
         // Each body's faces to divide, each with its lines.
         let mut cuts: Vec<Vec<(usize, Vec<Line>)>> = vec![Vec::new(); bodies.len()];
-        for foot in &feet.lines {
-            let (k, face) = c.faces.get(foot.face).and_then(|p| owner(&offsets, *p, 0)).ok_or_else(|| failed("stitch: a face reference"))?;
-            let mut line = Vec::new();
+        for foot in feet.lines {
+            let (k, face) = of(foot.face).ok_or_else(|| failed("stitch: a face reference"))?;
+            let mut segments = Vec::new();
             for &(e, forward) in &foot.edges {
                 let edge = c.brep.edges.get(e).ok_or_else(|| failed("stitch: an edge reference"))?;
                 let segs = crate::point_path::curve_path(edge.parameters(), edge.interval)?;
                 if forward {
-                    line.extend(segs);
+                    segments.extend(segs);
                 } else {
-                    line.extend(segs.iter().rev().map(crate::PathSeg::reversed));
+                    segments.extend(segs.iter().rev().map(crate::PathSeg::reversed));
                 }
             }
             let of_body = cuts.get_mut(k).ok_or_else(|| failed("stitch: a body reference"))?;
+            let line = (foot, segments);
             match of_body.iter_mut().find(|(f, _)| *f == face) {
                 Some((_, lines)) => lines.push(line),
                 None => of_body.push((face, vec![line])),
             }
         }
         let mut cut: Vec<Option<Divided>> = Vec::new();
-        for (body, cuts) in now.iter().zip(cuts) {
-            cut.push(if rounds == 0 { None } else { divided_along(body, cuts)? });
-        }
-        if cut.iter().all(Option::is_none) {
-            let whole = feet.lines.iter().filter_map(|l| middle(l.edges.first()?.0)).collect();
-            let left = feet.unproved.iter().filter_map(|e| middle(*e)).collect();
-            return Ok((divided, FeetDivided { left, whole, ..FeetDivided::default() }));
+        for (body, cuts) in now.iter().zip(&cuts) {
+            cut.push(if rounds == 0 { None } else { divided_along(body, cuts, &whole, tol)? });
         }
         rounds = rounds.saturating_sub(1);
+        // What stands on a face that was not cut stays as it is; a cut face's is looked for again.
+        let was_cut = |k: usize, face: usize| {
+            let from = cut.get(k).and_then(Option::as_ref).map(|d| d.from.iter().filter(|f| **f == face).count());
+            from.is_some_and(|pieces| pieces > 1)
+        };
+        for (k, cuts) in cuts.iter().enumerate() {
+            let left = cuts.iter().filter(|(face, _)| !was_cut(k, *face)).flat_map(|(_, lines)| lines);
+            said.whole.extend(left.filter_map(|(foot, _)| middle(foot.edges.first()?.0)));
+        }
+        for at in feet.unproved.iter().filter_map(|e| middle(*e)) {
+            // The edge is asked for again beside each piece of a face.
+            if said.left.iter().all(|p| (*p - at).len() > tol) {
+                said.left.push(at);
+            }
+        }
+        for (k, faces) in open.iter_mut().enumerate() {
+            *faces = match cut.get(k).and_then(Option::as_ref) {
+                Some(cut) => cut.from.iter().map(|f| was_cut(k, *f)).collect(),
+                None => vec![false; faces.len()],
+            };
+        }
         for ((slot, cut), body) in divided.iter_mut().zip(cut).zip(bodies) {
             if let Some(cut) = cut {
                 *slot = Some(match slot.take() {
@@ -2429,20 +2454,22 @@ fn divided_along_feet(bodies: &[&Body], tol: f64) -> Result<(Vec<Option<Divided>
             }
         }
     }
+    Ok((divided, said))
 }
 
 /// `body` with each face of `cuts` divided along the first of the lines it is listed with that it
-/// can be divided along ([`divided_face`]), its history over `body`; `None` where none can.
-fn divided_along(body: &Body, cuts: Vec<(usize, Vec<Line>)>) -> Result<Option<Divided>> {
+/// can be divided along ([`divided_face`]), its history over `body`; `None` where none can. `whole`
+/// is the body the lines are named in.
+fn divided_along(body: &Body, cuts: &[(usize, Vec<Line>)], whole: &Body, tol: f64) -> Result<Option<Divided>> {
     let mut made: Option<Body> = None;
     // The face of `body` each face is a piece of.
     let mut from: Vec<usize> = (0..body.face_count()).collect();
     for (face, lines) in cuts {
         let now = made.as_ref().unwrap_or(body);
-        let at = from.iter().position(|f| *f == face).ok_or_else(|| failed("stitch: a face reference"))?;
+        let at = from.iter().position(|f| f == face).ok_or_else(|| failed("stitch: a face reference"))?;
         let mut found = None;
         for line in lines {
-            found = divided_face(now, at, line)?;
+            found = divided_face(now, at, line, whole, tol)?;
             if found.is_some() {
                 break;
             }
@@ -2457,53 +2484,26 @@ fn divided_along(body: &Body, cuts: Vec<(usize, Vec<Line>)>) -> Result<Option<Di
     Ok(made.map(|body| Divided { body, from }))
 }
 
-/// `body` with its face `face` divided along `line`, which lies on it, as Split Face divides one by
-/// a 3D curve with no direction given, but along the line only where that divides it (Split Face
-/// sweeps an open line through the far side of a tube too). With the face of `body` each face is a
-/// piece of.
-///
-/// The line is carried on past the whole face first. Where that does not divide it, or divides it
-/// away from the line as well, across a gap (the other leg of a U) or on its far side, where nothing
-/// stands, the cut stops in a gap ahead of an end or both
-/// ([`crate::splitface::stopped_in_gaps`]). `None` where no such cut divides the face beside the
-/// line alone.
-fn divided_face(body: &Body, face: usize, line: Line) -> Result<Option<(Body, Vec<usize>)>> {
+/// `body` with its face `face` divided along the line `foot` of `whole`, its segments `line`, as
+/// Split Face divides one by a 3D curve with no direction given, by the one cut that divides it
+/// along the line and nowhere else ([`crate::splitface::dividing_tool`]). With the face of `body`
+/// each face is a piece of. `None` where there is no such cut, or the cut it makes is not that one:
+/// it divides nothing, or a piece of the face has none of the line on it.
+fn divided_face(body: &Body, face: usize, (foot, line): &Line, whole: &Body, tol: f64) -> Result<Option<(Body, Vec<usize>)>> {
     use crate::splitface as cut;
     /// Points of each segment looked for on each piece.
     const POINTS: u32 = 16;
+    let Some(swept) = cut::unless_stopped(cut::curves3d_tool(body, &[face], vec![line.clone()], None))? else { return Ok(None) };
+    let Some(tool) = cut::dividing_tool(body, face, &swept, whole, foot, tol)? else { return Ok(None) };
+    let Some((made, pieces)) = cut::unless_stopped(cut::split_faces_with_map(body, &[face], &tool))? else { return Ok(None) };
     let points: Vec<Vec3> =
         line.iter().flat_map(|s| (0..=POINTS).filter_map(|i| s.along(f64::from(i) / f64::from(POINTS)).map(|(p, _)| p))).collect();
-    let Some(swept) = cut::unless_stopped(cut::curves3d_tool(body, &[face], vec![line], None))? else { return Ok(None) };
-    if let Some(made) = divided_beside(body, face, &swept, &points)? {
-        return Ok(Some(made));
-    }
-    for tool in cut::stopped_in_gaps(body, face, &swept)? {
-        if let Some(made) = divided_beside(body, face, &tool, &points)? {
-            return Ok(Some(made));
-        }
-    }
-    Ok(None)
-}
-
-/// `body` with its face `face` divided by `tool`, along its curve only where that divides it, with
-/// the face each face is a piece of; `None` where it is not divided, or a piece of it has none of
-/// `points`, the points of the curve, on it.
-fn divided_beside(body: &Body, face: usize, tool: &crate::splitface::SplitTool<'static>, points: &[Vec3]) -> Result<Option<(Body, Vec<usize>)>> {
-    use crate::splitface as cut;
-    let mut made = None;
-    if let Some(near) = cut::unless_stopped(cut::open_curves3d_on_faces(body, &[face], tool))?.flatten() {
-        made = cut::unless_stopped(cut::split_faces_with_map(body, &[face], &near))?;
-    }
-    if made.is_none() {
-        made = cut::unless_stopped(cut::split_faces_with_map(body, &[face], tool))?;
-    }
-    let Some((made, pieces)) = made else { return Ok(None) };
     let lies = (body.size() * 1e-4).max(1e-6);
     let mut count = 0;
     for (piece, _) in pieces.iter().enumerate().filter(|(_, from)| **from == face) {
         count += 1;
         let mut beside = false;
-        for p in points {
+        for p in &points {
             if made.point_lies_on_face(piece, *p, lies)?.is_some() {
                 beside = true;
                 break;
@@ -2516,13 +2516,13 @@ fn divided_beside(body: &Body, face: usize, tool: &crate::splitface::SplitTool<'
     Ok((count > 1).then_some((made, pieces)))
 }
 
-/// The lines free edges of `body` stand on inside its faces, those of one face longest first
+/// The lines free edges of `body` stand on inside its faces `faces`, those of one face longest first
 /// ([`solidcore_ops::stitch::foot_lines`]).
-fn foot_lines(body: &Body, tol: f64) -> Result<solidcore_ops::stitch::Feet> {
+fn foot_lines(body: &Body, faces: &[usize], tol: f64) -> Result<solidcore_ops::stitch::Feet> {
     const WHAT: &str = "edges that stand on faces";
     let form = body.ops_body_result(WHAT, || failed(format!("{WHAT}: a mesh body has none")))?;
     let (ops, order) = &*form;
-    crate::watch::under_stop(|| solidcore_ops::stitch::foot_lines(ops, order, tol)).map_err(|e| crate::body::ops_failure(WHAT, e))
+    crate::watch::under_stop(|| solidcore_ops::stitch::foot_lines(ops, order, faces, tol)).map_err(|e| crate::body::ops_failure(WHAT, e))
 }
 
 /// The faces of `bodies` as one record to sew as `sew` says, and the tolerance to sew it at (`tol`,

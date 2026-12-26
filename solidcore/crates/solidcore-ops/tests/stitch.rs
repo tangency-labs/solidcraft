@@ -1,11 +1,12 @@
 //! The stitch and merge family on boxes.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // test
 
+use solidcore::{Point3, Vec3};
 use solidcore_ops::boolean::union_all;
 use solidcore_ops::cancel::{self, CancelToken};
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, foot_lines, gaps_ahead, gather, open_edges, open_slots, overhangs,
-    runs_through, sew, stitch, stitch_at_requested_tolerance, stitch_sharing_ends,
+    dividing_cut, edges_on_shared_edges, foot_lines, gather, open_edges, open_slots, overhangs,
+    runs_through, sew, stitch, stitch_at_requested_tolerance, stitch_sharing_ends, Cut, FootLine,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -205,7 +206,8 @@ fn floor() -> Body {
 fn feet_of(sheets: &[&Body]) -> (Vec<Vec<[f64; 2]>>, usize) {
     let body = gather(sheets).unwrap();
     let (rec, order) = body.to_record().unwrap();
-    let feet = foot_lines(&body, &order, 1e-6).unwrap();
+    let faces: Vec<usize> = (0..order.faces.len()).collect();
+    let feet = foot_lines(&body, &order, &faces, 1e-6).unwrap();
     assert!(feet.unproved.is_empty(), "{feet:?}");
     let found = feet.lines;
     let faces: std::collections::BTreeSet<usize> = found.iter().map(|l| l.face).collect();
@@ -323,84 +325,154 @@ fn a_narrow_floor_under_a_long_wall_is_found() {
     }
 }
 
-/// The gaps ahead of a line on a floor, by the distance to their middles. A U of legs 40 wide with
-/// 20 between them, at y 40: from x 30 the gap 40 to 60 is 20 ahead, from x 50, in it, 5; the other
-/// way there is none, and at y 10, through the U's foot, none either way. A hole of 4 x 4 about
-/// (20, 40) comes before the U's own. The distance is measured square to the sweep, however the
-/// line or the sweep leans.
+/// The one cut that divides a floor along the foot of a wall, by how far it is carried on before the
+/// foot and after it to the middle of a gap, `None` past the whole floor. On a U of legs 40 wide
+/// with 20 between them, at y 40: a foot from x 10 to 30 needs its own leg cut, so the cut stops 20
+/// on, at x 50; one that ends at 50, in the gap, 5 on, at 55; one from 10 to 90 stands on both
+/// legs; and at y 10, through the U's own foot, there is no gap. A hole of 4 x 4 about (20, 40) lies
+/// between a foot from 4 to 10 and the leg's side: the cut goes on past it, 40 on. The distance is
+/// measured square to the sweep, however the cut leans; a sheet held to 5 above and below it leaves
+/// a floor it leans away from by 1 in 1 before any side, and only the whole sweep is left.
+///
+/// A hole like a U, its arms at x 40 to 50 and 70 to 80, has a tongue of the floor between them. A
+/// cut from a foot at x 10 to 30 to the floor's far side would cut the tongue off, where nothing
+/// stands, and one that stops in an arm divides nothing. The foot of a square tube inside the floor
+/// is a ring by itself.
 #[test]
-fn the_gaps_a_line_meets_when_carried_on_are_listed_nearest_first() {
+fn the_one_cut_that_divides_a_floor_along_a_foot_is_told_beforehand() {
+    type Run = Option<f64>;
     all_fixes();
-    let corners = [
-        [0., 0., 0.],
-        [100., 0., 0.],
-        [100., 60., 0.],
-        [60., 60., 0.],
-        [60., 20., 0.],
-        [40., 20., 0.],
-        [40., 60., 0.],
-        [0., 60., 0.],
-    ];
-    let closed = |corners: &[[f64; 3]]| -> Vec<Curve> {
+    let closed = |corners: &[[f64; 2]], z: f64| -> Vec<Curve> {
+        let at = |[x, y]: [f64; 2]| [x, y, z];
         let next = corners.iter().cycle().skip(1);
-        corners
-            .iter()
-            .zip(next)
-            .map(|(&start, &end)| Curve::Line { start, end })
-            .collect()
+        let ends = corners.iter().zip(next);
+        ends.map(|(a, b)| Curve::Line {
+            start: at(*a),
+            end: at(*b),
+        })
+        .collect()
     };
-    let hole = [
-        [18., 38., 0.],
-        [22., 38., 0.],
-        [22., 42., 0.],
-        [18., 42., 0.],
+    let with_hole = |outer: &[[f64; 2]], hole: &[[f64; 2]]| {
+        let mut sides = closed(outer, 0.0);
+        sides.extend(closed(hole, 0.0));
+        planar_faces(&sides).unwrap()
+    };
+    let u = [
+        [0., 0.],
+        [100., 0.],
+        [100., 60.],
+        [60., 60.],
+        [60., 20.],
+        [40., 20.],
+        [40., 60.],
+        [0., 60.],
     ];
-    let u = planar_faces(&closed(&corners)).unwrap();
-    let mut with_hole = closed(&corners);
-    with_hole.extend(closed(&hole));
-    let holed = planar_faces(&with_hole).unwrap();
-    let ahead = |body: &Body, x: f64, y: f64, along: [f64; 3], dir: [f64; 3]| {
-        let (_, order) = body.to_record().unwrap();
-        assert_eq!(order.faces.len(), 1);
-        gaps_ahead(
-            body,
-            &order,
-            0,
-            [x, y, 0.0].into(),
-            along.into(),
-            dir.into(),
-        )
-        .unwrap()
-    };
-    let (right, left, up) = ([1., 0., 0.], [-1., 0., 0.], [0., 0., 1.]);
-    let close = |found: Vec<f64>, want: &[f64], what: &str| {
-        let near =
-            found.len() == want.len() && found.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9);
-        assert!(near, "{what}: {found:?} for {want:?}");
-    };
-    close(ahead(&u, 30., 40., right, up), &[20.], "before the gap");
-    close(ahead(&u, 50., 40., right, up), &[5.], "in the gap");
-    close(ahead(&u, 30., 40., left, up), &[], "away from it");
-    close(ahead(&u, 30., 10., right, up), &[], "through the foot");
-    close(
-        ahead(&u, 30., 40., [1., 0., 1.], [0., 0., -2.]),
-        &[20.],
-        "leaning",
+    let legs = planar_faces(&closed(&u, 0.0)).unwrap();
+    let holed = with_hole(&u, &[[18., 38.], [22., 38.], [22., 42.], [18., 42.]]);
+    let tongue = with_hole(
+        &[[0., 0.], [100., 0.], [100., 60.], [0., 60.]],
+        &[
+            [40., 15.],
+            [80., 15.],
+            [80., 45.],
+            [70., 45.],
+            [70., 25.],
+            [50., 25.],
+            [50., 45.],
+            [40., 45.],
+        ],
     );
-    close(ahead(&u, 30., 40., up, up), &[], "along the sweep");
-    close(ahead(&holed, 10., 40., right, up), &[10., 40.], "a hole");
-    let (_, order) = u.to_record().unwrap();
-    for (face, dir) in [(1, up), (0, [0.0; 3]), (0, [f64::NAN, 0., 1.])] {
-        let refused = gaps_ahead(
-            &u,
-            &order,
-            face,
-            [30., 40., 0.].into(),
-            right.into(),
-            dir.into(),
-        );
-        assert_eq!(refused.unwrap_err(), Error::Argument, "{face}, {dir:?}");
+    let up = [0., 0., 1.];
+    let cut = |floor: &Body, [from, to]: [f64; 2], y: f64, lean: f64, dir: [f64; 3], span| {
+        let wall = upright([[from, y], [to, y]], 0.0);
+        let body = gather(&[floor, &wall]).unwrap();
+        let (rec, order) = body.to_record().unwrap();
+        let faces: Vec<usize> = (0..order.faces.len()).collect();
+        let feet = foot_lines(&body, &order, &faces, 1e-6).unwrap().lines;
+        assert_eq!(feet.len(), 1, "{from} to {to} at {y}");
+        // The line runs along the foot's edge, whichever way that was drawn.
+        let (e, forward) = feet[0].edges[0];
+        let first = rec.edges[e].vertices[usize::from(!forward)] as usize;
+        let starts_at = rec.vertices[first].point[0];
+        let end = |x: f64, way: f64| (Point3::new(x, y, 0.0), Vec3::new(way, 0.0, lean));
+        let mut ends = [end(from, -1.0), end(to, 1.0)];
+        let turned = (starts_at - to).abs() < 1e-9;
+        if turned {
+            ends.reverse();
+        }
+        match dividing_cut(&body, &order, &feet[0], ends, dir.into(), span, 1e-6).unwrap() {
+            Cut::To([a, b]) if turned => Cut::To([b, a]),
+            cut => cut,
+        }
+    };
+    let told = |found: Cut, want: Option<[Run; 2]>, what: &str| {
+        let near = |a: Run, b: Run| match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let same = match (found, want) {
+            (Cut::To([a, b]), Some([c, d])) => near(a, c) && near(b, d),
+            (cut, want) => cut == Cut::Nowhere && want.is_none(),
+        };
+        assert!(same, "{what}: {found:?} for {want:?}");
+    };
+    let plain = |floor: &Body, ends, y| cut(floor, ends, y, 0.0, up, None);
+    let past = Some([None, None]);
+    told(
+        plain(&legs, [10., 30.], 40.),
+        Some([None, Some(20.)]),
+        "a leg",
+    );
+    told(
+        plain(&legs, [70., 90.], 40.),
+        Some([Some(20.), None]),
+        "the other",
+    );
+    told(
+        plain(&legs, [10., 50.], 40.),
+        Some([None, Some(5.)]),
+        "over the gap",
+    );
+    told(plain(&legs, [10., 90.], 40.), past, "both legs");
+    told(plain(&legs, [10., 30.], 10.), past, "no gap");
+    told(
+        plain(&holed, [4., 10.], 40.),
+        Some([None, Some(40.)]),
+        "past a hole",
+    );
+    told(plain(&tongue, [10., 30.], 35.), None, "a tongue");
+    let leaning = cut(&legs, [10., 30.], 40., 1.0, [0., 0., -2.], None);
+    told(leaning, Some([None, Some(20.)]), "leaning");
+    let held = cut(&legs, [10., 30.], 40., 1.0, up, Some([-5., 5.]));
+    assert_eq!(held, Cut::Round, "held to one side");
+
+    let ring = closed(&[[20., 20.], [40., 20.], [40., 40.], [20., 40.]], 0.0);
+    let tube = extrude(&ring, up, 30.0, 0.0, DraftCorner::Curvature, false).unwrap();
+    let body = gather(&[&floor(), &tube]).unwrap();
+    let (_, order) = body.to_record().unwrap();
+    let faces: Vec<usize> = (0..order.faces.len()).collect();
+    let feet = foot_lines(&body, &order, &faces, 1e-6).unwrap().lines;
+    assert_eq!((feet.len(), feet[0].edges.len()), (1, 4));
+    let end = (Point3::new(20., 20., 0.), Vec3::new(-1., 0., 0.));
+    let found = dividing_cut(&body, &order, &feet[0], [end; 2], up.into(), None, 1e-6);
+    told(found.unwrap(), past, "a ring");
+
+    // One face past the last, no sweep, a sweep and a distance that are no numbers.
+    let beyond = FootLine {
+        face: faces.len(),
+        ..feet[0].clone()
+    };
+    for (line, dir, reach) in [
+        (&beyond, up, 1e-6),
+        (&feet[0], [0.0; 3], 1e-6),
+        (&feet[0], [f64::NAN, 0., 1.], 1e-6),
+        (&feet[0], up, f64::NAN),
+    ] {
+        let refused = dividing_cut(&body, &order, line, [end; 2], dir.into(), None, reach);
+        assert_eq!(refused.unwrap_err(), Error::Argument, "{dir:?}, {reach}");
     }
+    let refused = foot_lines(&body, &order, &[faces.len()], 1e-6);
+    assert_eq!(refused.unwrap_err(), Error::Argument);
 }
 
 /// Two flat sheets that overlap in one plane, 20 x 20 at their corners, have sides inside each other
@@ -422,7 +494,10 @@ fn a_sheet_along_a_floor_or_farther_than_the_stitch_reaches_has_no_foot() {
     let (_, order) = body.to_record().unwrap();
     for (reach, lines) in [(1e-3, 1), (1e-5, 0)] {
         assert_eq!(
-            foot_lines(&body, &order, reach).unwrap().lines.len(),
+            foot_lines(&body, &order, &[0, 1], reach)
+                .unwrap()
+                .lines
+                .len(),
             lines,
             "{reach}"
         );
@@ -437,10 +512,10 @@ fn a_stopped_search_for_feet_is_a_stop() {
     let body = gather(&[&floor(), &upright([[20.0, 30.0], [80.0, 30.0]], 0.0)]).unwrap();
     let (_, order) = body.to_record().unwrap();
     for reach in [-1.0, f64::NAN, f64::INFINITY] {
-        let refused = foot_lines(&body, &order, reach).unwrap_err();
+        let refused = foot_lines(&body, &order, &[0, 1], reach).unwrap_err();
         assert_eq!(refused, Error::Argument, "{reach}");
     }
-    let search = || foot_lines(&body, &order, 1e-6);
+    let search = || foot_lines(&body, &order, &[0, 1], 1e-6);
     let counted = CancelToken::after_polls(u64::MAX);
     let want = cancel::within(&counted, search).unwrap();
     assert_eq!(want.lines.len(), 1, "{want:?}");
@@ -904,7 +979,6 @@ fn trimmed_square(x0: f64) -> Body {
     use solidcore::geom::extent1d::Extent1d;
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::geom::vector2d::Vec2;
-    use solidcore::math::{Point3, Vec3};
     use solidcore::surface::plane::Plane;
     use solidcore::surface::surface::Surface;
     let mut k = solidcore::Kernel::default();
