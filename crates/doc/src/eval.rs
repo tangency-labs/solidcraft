@@ -21000,15 +21000,23 @@ pub(super) fn axis_state<'a>(doc: &Document, st: &'a ModelState, comp: u64, axis
 }
 
 /// A world line through `origin` along `dir` in the sketch's plane coordinates, or an error when it
-/// does not lie in the sketch plane.
+/// does not lie in the sketch plane. An axis within [`REVOLVE_AXIS_TILT`] of the plane, or an
+/// origin within [`REVOLVE_AXIS_TILT`] mm of it, counts as lying in it and is projected into it:
+/// geometry converted from a mesh or carried through a design carries that much noise (#37140).
 fn line_in_sketch_plane(ss: &SolvedSketch, origin: Vec3, dir: Vec3) -> Result<(Vec2, Vec2)> {
     let pl = &ss.plane;
     let d = dir.normalized().ok_or_else(|| DocError::Invalid("revolve axis has no direction".into()))?;
-    if d.dot(pl.normal()).abs() > 1e-9 || pl.height(origin).abs() > 1e-6 {
+    if d.dot(pl.normal()).abs() > REVOLVE_AXIS_TILT || pl.height(origin).abs() > REVOLVE_AXIS_TILT {
         return Err(DocError::Invalid("the revolve axis does not lie in the sketch plane".into()));
     }
     Ok((pl.to_local(origin), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
 }
+
+/// How far off the sketch plane a revolve axis may still count as lying in it: the tilt in radians
+/// (as a sine) and the origin's height in mm, a modelling tolerance like the rotation noise a
+/// composed frame carries (`ROTATION_TOLERANCE`), far above float noise and far below anything a
+/// user could mean (#37140).
+const REVOLVE_AXIS_TILT: f64 = 1e-5;
 
 /// A construction point `name` of the timeline so far, as evaluated, in the frame `frame` places
 /// in the world: the frame a sketch is evaluated in, its component's placement or the placement
