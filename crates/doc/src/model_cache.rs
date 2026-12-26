@@ -3000,7 +3000,7 @@ fn cache_adopted_result(
         // A change that holds whatever the bodies it did not read was stamped with the
         // key without them; one saved before that key, with the other.
         let relative = key.relative.filter(|_| change.relative().is_some());
-        if let Some(k) = relative.into_iter().chain([*k]).find(|k| change.made_bodies_stamped(*k)) {
+        if let Some(k) = relative.into_iter().chain([*k]).find(|k| change.made_bodies_stamped(*k, before, f)) {
             let (bytes, display) = (change.retained_bytes(), change.display_units());
             cache.changes.put_with_display(k, whole.with(change), bytes, r.ms, &display);
         }

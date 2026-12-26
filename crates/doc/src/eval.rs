@@ -9394,11 +9394,15 @@ impl Change {
     }
 
     /// Whether every body this change made carries the key [`ModelState::stamp`] gives it under
-    /// `key`.
-    fn made_bodies_stamped(&self, key: u64) -> bool {
+    /// `key`. A body that Body Transfer `f` gave to another component where it stands keeps the key
+    /// it had in `before`, and its names with it: [`ModelState::stamp`] leaves both.
+    fn made_bodies_stamped(&self, key: u64, before: &ModelState, f: &Feature) -> bool {
+        let handed_over = |b: &ModelBody| {
+            matches!(f.kind, FeatureKind::BodyTransfer { .. }) && before.body(&b.name).is_some_and(|x| x.key == b.key && x.body.same(&b.body))
+        };
         match self {
             Change::Model(c) => c.bodies.iter().all(|b| match b {
-                Changed::Made(b) => b.key == made_body_key(key, &b.name),
+                Changed::Made(b) => b.key == made_body_key(key, &b.name) || handed_over(b),
                 Changed::Kept(_) => true,
             }),
             Change::Import(c) => c.bodies.iter().all(|b| b.key == made_body_key(key, &b.name)),
@@ -9479,6 +9483,101 @@ fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether two shared values are one, or hold the same.
+fn same_or_equal<T: PartialEq>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || **a == **b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl ModelBody {
+    /// Whether this body is `before` as a feature found it: its shape and all that is recorded of
+    /// it. A Body Transfer that does not turn or shift a body gives it to another component and
+    /// leaves its shape and key as they are, so those two do not tell alone (#41612).
+    ///
+    /// Every field is named here, so that a new one is decided on: it is compared, or left out
+    /// because it only follows from the shape.
+    fn is_untouched(&self, before: &ModelBody) -> bool {
+        let ModelBody {
+            round_member,
+            name,
+            source_name,
+            source_transform,
+            support_frame,
+            body,
+            feature,
+            frame_member_line,
+            key,
+            sketch_frames,
+            component,
+            transferred,
+            split_from,
+            separated_from,
+            kept_removed,
+            imported,
+            envelope,
+            sheet,
+            repair_issue,
+            // A body kept with its key takes its names from the one before it ([`ModelState::stamp`]),
+            // and how it was made is read only to name it.
+            names: _,
+            made: _,
+            // Set only in a world state, which no feature changes.
+            source_key: _,
+            // Worked out from the shape, or how it is drawn.
+            bounds: _,
+            mesh: _,
+            joint_faces: _,
+            faces: _,
+            edge_measures: _,
+            mesh_placement: _,
+            measure_placement: _,
+            cam_curves: _,
+            edge_lines: _,
+            running_on: _,
+            exact: _,
+            mirrored_mesh: _,
+            opposite_hand: _,
+            plan: _,
+            plan_mesh: _,
+            held_plan: _,
+            bytes: _,
+            outline: _,
+            volume: _,
+            measured: _,
+            surface: _,
+            iso: _,
+            smooth: _,
+            cuts: _,
+            sections: _,
+            #[cfg(test)]
+                _clone_counter: _,
+        } = self;
+        *key == before.key
+            && body.same(&before.body)
+            && *name == before.name
+            && *feature == before.feature
+            && *component == before.component
+            && *transferred == before.transferred
+            && *kept_removed == before.kept_removed
+            && *envelope == before.envelope
+            && *sheet == before.sheet
+            && *source_name == before.source_name
+            && *split_from == before.split_from
+            && *separated_from == before.separated_from
+            && *frame_member_line == before.frame_member_line
+            && *source_transform == before.source_transform
+            && same_or_equal(support_frame.as_ref(), before.support_frame.as_ref())
+            && same_or_equal(sketch_frames.as_ref(), before.sketch_frames.as_ref())
+            && same_or_equal(imported.as_ref(), before.imported.as_ref())
+            && same_or_equal(repair_issue.as_ref(), before.repair_issue.as_ref())
+            // What it certifies is the shape, compared above.
+            && round_member.is_some() == before.round_member.is_some()
+    }
+}
+
 /// Copies a body produced by feature `f` for an [`EvalCache`] change entry without retaining the
 /// superseded `before` naming chain or auxiliary cut/section caches. Replaying a change always
 /// re-stamps non-saved, non-transfer bodies in [`ModelState::stamp`].
@@ -9521,13 +9620,12 @@ impl Relative {
             if !names.insert(x.name.as_str()) {
                 return None;
             }
-            let same = |b: &ModelBody| b.key == x.key && b.body.same(&x.body);
             if !read {
-                next.next().filter(|b| b.name == x.name && same(b))?;
+                next.next().filter(|b| b.is_untouched(x))?;
                 continue;
             }
             let fate = match next.next_if(|b| b.name == x.name) {
-                Some(b) if same(b) => Fate::Kept,
+                Some(b) if b.is_untouched(x) => Fate::Kept,
                 Some(b) => Fate::Changed(Box::new(strip_change_body(b, f)?)),
                 None => Fate::Removed,
             };
@@ -9753,7 +9851,7 @@ impl ModelState {
             return None;
         }
         let (prefix, added_bodies) = self.bodies.split_at(before.bodies.len());
-        if !prefix.iter().zip(&before.bodies).all(|(a, b)| a.name == b.name && a.key == b.key && a.body.same(&b.body)) {
+        if !prefix.iter().zip(&before.bodies).all(|(a, b)| a.is_untouched(b)) {
             return None;
         }
         if !added_bodies.iter().all(|b| b.feature == feature) {
@@ -9827,7 +9925,7 @@ impl ModelState {
         let mut bodies = Vec::with_capacity(self.bodies.len());
         for b in &self.bodies {
             let at = before.bodies.iter().enumerate().skip(from).find(|(_, x)| x.name == b.name).map(|(j, _)| j);
-            match at.filter(|&j| before.bodies.get(j).is_some_and(|x| x.key == b.key && x.body.same(&b.body))) {
+            match at.filter(|&j| before.bodies.get(j).is_some_and(|x| b.is_untouched(x))) {
                 Some(j) => {
                     bodies.push(Changed::Kept(j));
                     if let Some(u) = untouched.get_mut(j) {
