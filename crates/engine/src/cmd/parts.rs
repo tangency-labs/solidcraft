@@ -59,10 +59,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
         .params(
-            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | hex_nut_thin | washer | set_screw | dowel_pin | \
+            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | hex_nut_thin | coupling_nut | washer | set_screw | dowel_pin | \
          parallel_pin_unhardened | bearing | \
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
-         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer, iso_4035, iso_2338 | \
+         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow | washer_large | washer_extra_large, also iso_7092, din_433, narrow_washer, iso_7093, din_9021, fender_washer, iso_7094, din_6334, iso_4035, iso_2338 | \
          wood_screw | tee_nut); size? (\"M6\", \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers, \"4\" for a 4 mm wood screw; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, else the largest that fits it, \"parts.hole_size\" asks the same); \
          length? (mm, inch parts too; screws, bolts, set screws, pins, wood screws; a tee nut's overall height, one of its size's; default a standard length near 2.5 d, a tee nut's lowest height); \
@@ -76,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          occurrence.move's to_matrix} (one component placed once per pose, no joints: many copies in one undo step and one evaluation); \
          parent?: component id|name the new part goes inside (default: the active component; point and placements are in its frame); \
          flip?: bool (default false: turned over, head into the material with at, +z against direction \
-         with point; each of placements turned over about its own x axis, its +x kept); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
+         with point; each of placements turned over about its own x axis, its +x kept); material?: physical material (default \"Steel\"); hardness_class?: \"200 HV\" | \"300 HV\" | \"380 HV\" (washer, washer_narrow, washer_large: saved as a part property; a washer under 300 HV under a property class 10.9 or 12.9 screw adds a warning); property_class?: \"4.6\" … \"12.9\" (ISO 898-1, metric only) (screws and bolts: saved as a part property); grade?: the material it is made in, one of the family\'s own (parts.library: materials): \"8.8\" (the default when the dialog inserts), \"10.9\", \"12.9\", \"A2\", \"A4\" or \"Aluminium\" for a screw, bolt, nut or washer, \"Steel\", \"A1\" or \"A4\" for a pin, none for a bearing (saved as a part property, and added to the name the insert gives it); name?; thread?: for a part with a metric thread, cosmetic (default: recorded on the face, the body unchanged) | \
          modeled (cut into the body over the standard's thread length from the tip, the start chamfered; slower, and refused past 80 \
          turns); auto_length?: bool (default false; with at, and no length: measure the stack of coaxial holes under each picked rim and \
          take the shortest standard length that engages the tapped layer min_engagement_d? nominal diameters (default 1.5; capped at the \
@@ -120,8 +120,11 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
     ("hex_nut_thin", "Thin hex nut", "ISO 4035"),
+    ("coupling_nut", "Coupling nut", "DIN 6334"),
     ("washer", "Plain washer", "ISO 7089"),
     ("washer_narrow", "Plain washer, narrow series", "ISO 7092 / DIN 433"),
+    ("washer_large", "Plain washer, large series", "ISO 7093-1 / DIN 9021"),
+    ("washer_extra_large", "Plain washer, extra large series", "ISO 7094"),
     ("spring_washer", "Spring washer", "DIN 127"),
     ("set_screw", "Hex socket set screw, flat point", "ISO 4026"),
     ("set_screw_cone", "Hex socket set screw, cone point", "ISO 4027"),
@@ -153,6 +156,11 @@ const FAMILY_ALIASES: &[(&str, &str)] = &[
     ("din_433", "washer_narrow"),
     ("iso_7092", "washer_narrow"),
     ("narrow_washer", "washer_narrow"),
+    ("iso_7093", "washer_large"),
+    ("din_9021", "washer_large"),
+    ("fender_washer", "washer_large"),
+    ("iso_7094", "washer_extra_large"),
+    ("din_6334", "coupling_nut"),
     ("din_127", "spring_washer"),
     ("iso_4035", "hex_nut_thin"),
     ("iso_2338", "parallel_pin_unhardened"),
@@ -164,13 +172,14 @@ fn canonical_family(id: &str) -> String {
     FAMILY_ALIASES.iter().find(|a| a.0 == wanted).map_or_else(|| id.to_string(), |a| a.1.to_string())
 }
 
-/// The hardness classes of a plain washer, softest first. ISO 7089 and ISO 7092 define 200 HV and
-/// 300 HV; 380 HV is accepted too, for hardened washers.
+/// The hardness classes of a plain washer, softest first. ISO 7089, ISO 7092 and ISO 7093-1 define
+/// 200 HV and 300 HV; 380 HV is accepted too, for hardened washers.
 const HARDNESS_CLASSES: &[&str] = &["200 HV", "300 HV", "380 HV"];
 
-/// The families that have a hardness class: the ISO plain washers.
+/// The families that have a hardness class: the ISO plain washers of product grade A. ISO 7094 is
+/// grade C and comes in one class only, 100 HV.
 fn has_hardness(family: &str) -> bool {
-    matches!(family, "washer" | "washer_narrow")
+    matches!(family, "washer" | "washer_narrow" | "washer_large")
 }
 
 /// The property classes of a steel screw or bolt (ISO 898-1) that `property_class` takes.
@@ -361,6 +370,24 @@ const ISO_THIN_NUT: &[(&str, f64, f64)] = &[
     ("M36", 55.0, 18.0),
 ];
 
+/// DIN 6334 coupling nuts, chamfered, with the coarse thread ([`metric`]): (size, across flats s,
+/// height m, three times the thread's diameter). M10, M12, M14 and M22 keep the widths of the older
+/// DIN nuts (17, 19, 22 and 32), where ISO 4032 has 16, 18, 21 and 34.
+const COUPLING_NUT: &[(&str, f64, f64)] = &[
+    ("M6", 10.0, 18.0),
+    ("M8", 13.0, 24.0),
+    ("M10", 17.0, 30.0),
+    ("M12", 19.0, 36.0),
+    ("M14", 22.0, 42.0),
+    ("M16", 24.0, 48.0),
+    ("M18", 27.0, 54.0),
+    ("M20", 30.0, 60.0),
+    ("M22", 32.0, 66.0),
+    ("M24", 36.0, 72.0),
+    ("M30", 46.0, 90.0),
+    ("M36", 55.0, 108.0),
+];
+
 /// ISO 7089: (size, inner d1, outer d2, thickness h).
 const WASHER: [(&str, f64, f64, f64); 14] = [
     ("M2", 2.2, 5.0, 0.3),
@@ -397,6 +424,50 @@ const NARROW_WASHER: &[(&str, f64, f64, f64)] = &[
     ("M24", 25.0, 39.0, 4.0),
     ("M30", 31.0, 50.0, 4.0),
     ("M36", 37.0, 60.0, 5.0),
+];
+
+/// ISO 7093-1 plain washers, large series, product grade A: (size, inner d1, outer d2, thickness h).
+/// M3.5, M14, M18, M22, M27 and M33 are the standard's non-preferred sizes. It replaced DIN 9021,
+/// whose holes for M18, M20 and M24 were 1 mm wider.
+const LARGE_WASHER: &[(&str, f64, f64, f64)] = &[
+    ("M3", 3.2, 9.0, 0.8),
+    ("M3.5", 3.7, 11.0, 0.8),
+    ("M4", 4.3, 12.0, 1.0),
+    ("M5", 5.3, 15.0, 1.0),
+    ("M6", 6.4, 18.0, 1.6),
+    ("M8", 8.4, 24.0, 2.0),
+    ("M10", 10.5, 30.0, 2.5),
+    ("M12", 13.0, 37.0, 3.0),
+    ("M14", 15.0, 44.0, 3.0),
+    ("M16", 17.0, 50.0, 3.0),
+    ("M18", 19.0, 56.0, 4.0),
+    ("M20", 21.0, 60.0, 4.0),
+    ("M22", 23.0, 66.0, 5.0),
+    ("M24", 25.0, 72.0, 5.0),
+    ("M27", 30.0, 85.0, 6.0),
+    ("M30", 33.0, 92.0, 6.0),
+    ("M33", 36.0, 105.0, 6.0),
+    ("M36", 39.0, 110.0, 8.0),
+];
+
+/// ISO 7094 plain washers, extra large series, product grade C: (size, inner d1, outer d2,
+/// thickness h). M14, M18, M22, M27 and M33 are the standard's non-preferred sizes.
+const EXTRA_LARGE_WASHER: &[(&str, f64, f64, f64)] = &[
+    ("M5", 5.5, 18.0, 2.0),
+    ("M6", 6.6, 22.0, 2.0),
+    ("M8", 9.0, 28.0, 3.0),
+    ("M10", 11.0, 34.0, 3.0),
+    ("M12", 13.5, 44.0, 4.0),
+    ("M14", 15.5, 50.0, 4.0),
+    ("M16", 17.5, 56.0, 5.0),
+    ("M18", 20.0, 60.0, 5.0),
+    ("M20", 22.0, 72.0, 6.0),
+    ("M22", 24.0, 80.0, 6.0),
+    ("M24", 26.0, 85.0, 6.0),
+    ("M27", 30.0, 98.0, 6.0),
+    ("M30", 33.0, 105.0, 6.0),
+    ("M33", 36.0, 115.0, 8.0),
+    ("M36", 39.0, 125.0, 8.0),
 ];
 
 /// ISO 4026: (size, socket s, socket depth t). The standard runs M1.6 to M24, with the same sockets as
@@ -1482,6 +1553,11 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let (_, s, m) = ISO_THIN_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4035"))?;
             Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
         }
+        "coupling_nut" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let (_, s, m) = COUPLING_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("DIN 6334"))?;
+            Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
+        }
         "hex_bolt_gost" => {
             let row = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied();
             let Some((_, s, Some(k), _)) = row else { return Err(need("GOST 7798-70")) };
@@ -1613,6 +1689,11 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
         }
         "washer_narrow" => {
             let (_, d1, d2, h) = NARROW_WASHER.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 7092"))?;
+            Shape::Ring { d_in: d1, d_out: d2, h }
+        }
+        "washer_large" | "washer_extra_large" => {
+            let (table, standard) = if family == "washer_large" { (LARGE_WASHER, "ISO 7093-1") } else { (EXTRA_LARGE_WASHER, "ISO 7094") };
+            let (_, d1, d2, h) = table.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need(standard))?;
             Shape::Ring { d_in: d1, d_out: d2, h }
         }
         "set_screw" => {
@@ -1906,6 +1987,7 @@ fn threaded(family: &str) -> bool {
             | "hex_bolt"
             | "hex_nut"
             | "hex_nut_thin"
+            | "coupling_nut"
             | "set_screw"
             | "set_screw_cone"
             | "set_screw_dog"
@@ -2357,8 +2439,13 @@ fn family_sizes(id: &str) -> Vec<Value> {
         "hex_bolt" => HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
         "hex_nut" => HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
         "hex_nut_thin" => ISO_THIN_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
+        "coupling_nut" => COUPLING_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
         "washer" => WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
         "washer_narrow" => NARROW_WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
+        "washer_large" | "washer_extra_large" => {
+            let table = if id == "washer_large" { LARGE_WASHER } else { EXTRA_LARGE_WASHER };
+            table.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect()
+        }
         "set_screw" => SET_SCREW.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2})).collect(),
         "dowel_pin" => DOWEL
             .iter()
@@ -2506,8 +2593,11 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         "hex_bolt" => "ISO 4017",
         "hex_nut" => "ISO 4032",
         "hex_nut_thin" => "ISO 4035",
+        "coupling_nut" => "DIN 6334",
         "washer" => "ISO 7089",
         "washer_narrow" => "ISO 7092",
+        "washer_large" => "ISO 7093-1",
+        "washer_extra_large" => "ISO 7094",
         "set_screw" => "ISO 4026",
         "dowel_pin" => "ISO 8734",
         "parallel_pin_unhardened" => "ISO 2338",
@@ -2573,7 +2663,9 @@ fn label(family: &str) -> &'static str {
         "set_screw" | "set_screw_gost" | "set_screw_cone" | "set_screw_dog" => "Set Screw",
         "dowel_pin" | "dowel_pin_gost" | "parallel_pin_unhardened" => "Dowel Pin",
         "hex_nut_thin" | "hex_nut_thin_gost" => "Thin Hex Nut",
-        "washer_large_gost" => "Large Washer",
+        "coupling_nut" => "Coupling Nut",
+        "washer_large" | "washer_large_gost" => "Large Washer",
+        "washer_extra_large" => "Extra Large Washer",
         "washer_narrow" => "Narrow Washer",
         "hex_cap_screw_inch" => "Hex Cap Screw",
         "hex_nut_inch" => "Hex Nut",
@@ -2953,7 +3045,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `hardness_class` as a call gives it, as the class's own spelling (`300HV` and `300 hv` read as
-/// `300 HV`); only the ISO plain washers have one.
+/// `300 HV`); only the ISO plain washers of product grade A have one.
 fn hardness_param(p: &Value, cmd: &str, family: &str) -> Result<Option<&'static str>> {
     let given = match p.get("hardness_class") {
         None | Some(Value::Null) => return Ok(None),
@@ -2965,7 +3057,7 @@ fn hardness_param(p: &Value, cmd: &str, family: &str) -> Result<Option<&'static 
         bad(cmd, format!("`hardness_class` must be one of {}, not `{}`", HARDNESS_CLASSES.join(", "), super::features::brief(given)))
     })?;
     if !has_hardness(family) {
-        return Err(bad(cmd, "`hardness_class` is for the ISO plain washers (washer, washer_narrow)"));
+        return Err(bad(cmd, "`hardness_class` is for the ISO plain washers of grade A (washer, washer_narrow, washer_large)"));
     }
     Ok(Some(class))
 }
@@ -6368,7 +6460,7 @@ mod tests {
     #[test]
     fn a_washers_hardness_class_is_a_part_property() {
         let mut s = Session::default();
-        for (family, alias) in [("washer", "washer"), ("washer_narrow", "din_433")] {
+        for (family, alias) in [("washer", "washer"), ("washer_narrow", "din_433"), ("washer_large", "din_9021")] {
             for class in ["200 HV", "300 HV", "380 HV"] {
                 let r = run(&mut s, "parts.insert", json!({"family": alias, "size": "M6", "hardness_class": class}));
                 assert_eq!(r["hardness_class"], class, "{family}: {r}");
@@ -6395,6 +6487,7 @@ mod tests {
             json!({"family": "washer", "size": "M6", "hardness_class": "250 HV"}),
             json!({"family": "washer", "size": "M6", "hardness_class": 300}),
             json!({"family": "washer_gost", "size": "M6", "hardness_class": "300 HV"}),
+            json!({"family": "washer_extra_large", "size": "M6", "hardness_class": "300 HV"}),
             json!({"family": "hex_nut", "size": "M6", "hardness_class": "300 HV"}),
             json!({"family": "washer", "size": "M6", "property_class": "10.9"}),
             json!({"family": "hex_bolt", "size": "M6", "property_class": "11.9"}),
