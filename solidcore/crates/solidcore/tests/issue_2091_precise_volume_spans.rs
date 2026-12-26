@@ -1008,7 +1008,7 @@ fn half_a_ball_costs_few_evaluations_round_its_pole() {
     let k = Kernel::default();
     let r = 0.18;
     let (surface, trims, domain) = sphere_rectangle(&k, r, (0.0, 180.0), (-90.0, 90.0));
-    let area = 2.0 * std::f64::consts::PI * r * r;
+    let area = 2.0 * PI * r * r;
     let volume = area * r / 3.0;
     let face_box = Extent3d::from_points(Point3::new(-r, 0.0, -r), Point3::new(r, r, r));
     k.work_counters.reset();
