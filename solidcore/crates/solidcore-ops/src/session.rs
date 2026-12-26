@@ -482,7 +482,8 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
 pub fn settling_poles<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let poles = PoleReadings::default();
     let first = reading_poles(poles.clone(), &mut attempt);
-    if poles.beside() == 0 || stands(&first) {
+    // (not inside the second try of [`settling_grazes`]: one second try starts no other)
+    if poles.beside() == 0 || grazes().are_shared() || stands(&first) {
         return first;
     }
     drop(first);
@@ -748,7 +749,8 @@ pub fn settling_splits_held<T>(
             return unsplit;
         }
     }
-    if left_edge.get() && !stood {
+    // (not inside the second try of [`settling_grazes`]: one second try starts no other)
+    if left_edge.get() && !stood && !grazes().are_shared() {
         let (on_edge, stands) = again(ContactReadings::on_loose_edges);
         if stands {
             return on_edge;
