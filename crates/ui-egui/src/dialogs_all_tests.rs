@@ -1680,6 +1680,47 @@ fn scale_about_a_base_point_or_the_bodies_centre() {
     assert!((b.min.z - 0.0).abs() < 1e-6 && (b.max.z - 20.0).abs() < 1e-6, "the bottom end stays: {b:?}");
 }
 
+/// #40872: a plate at the origin and a post whose part was moved by 100 mm along X are scaled as
+/// one, and the preview shows what OK makes. About their common centre, x = 85, the post at 160 to
+/// 170 goes to 235 to 255; about the design's origin it goes to 320 to 340. Opened again and
+/// applied, both stay where they are.
+#[test]
+fn the_preview_of_a_scale_of_two_parts_is_what_ok_makes() {
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    for (base, plate, post) in [(None, [-85.0, -5.0], [235.0, 255.0]), (Some(origin), [0.0, 80.0], [320.0, 340.0])] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Post part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [60, 0, 0], "body_name": "Post"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": "Post part:1", "translate": [100, 0, 0], "capture": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Plate"})).unwrap();
+        let check = |state: &solidcraft_engine::doc::ModelState, what: &str| {
+            for (body, x) in [("Plate", plate), ("Post", post)] {
+                let b = state.body(body).unwrap().mesh().bounds();
+                assert!((b.min.x - x[0]).abs() < 1e-6 && (b.max.x - x[1]).abs() < 1e-6, "{what}, {base:?}, {body}: {b:?}, not {x:?}");
+            }
+        };
+        let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+        d.inputs[0].items = ["Plate", "Post"].map(|name| Sel::Body { name: name.into() }).to_vec();
+        d.inputs[1].items = base.iter().cloned().collect();
+        let Kind::Scale { factor, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+        *factor = "2".into();
+        let commands = apply_commands(&h.app, &d).unwrap();
+        let preview = h.app.session.preview(&preview_commands(&h.app, &d).unwrap()).unwrap();
+        check(&preview.after, "the preview");
+        for (command, params) in commands {
+            h.app.run(&command, params).unwrap();
+        }
+        check(&h.app.session.world_state().unwrap(), "made");
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params).unwrap();
+        }
+        check(&h.app.session.world_state().unwrap(), "opened again and applied");
+    }
+}
+
 /// What a Scale grows its bodies about follows the features before it: the bodies' centre and a
 /// picked vertex are found again when an earlier parameter changes, not kept as old coordinates.
 #[test]

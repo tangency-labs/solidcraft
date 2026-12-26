@@ -513,6 +513,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 sketch.plane_translation = (delta != cad_values::Vec3::ZERO).then_some(delta);
             }
         } else if let Some(made) = scaled {
+            kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
             // Bodies of several parts scaled about the design origin (#40872): copies moved from
             // theirs have the point that goes with them.
             if translate.is_some()
@@ -521,7 +522,6 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 *at = GeoRef::Point { p: solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&shift, &to_target), Vec3::ZERO) };
             }
-            kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
         } else if moved {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
                 explicit_planes(plane);
