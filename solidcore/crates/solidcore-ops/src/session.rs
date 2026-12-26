@@ -367,10 +367,10 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
     };
     let before = ContactReadings::choosing_as_before();
     let kept = choosing(&before);
-    if (!before.chose_apart() && before.other_choices(&before).is_empty()) || stands(&kept.0) {
+    if (!before.chose_apart() && before.other_choices().is_empty()) || stands(&kept.0) {
         return put_back(kept);
     }
-    let mut last = before.clone();
+    let mut last = before;
     if last.chose_apart() {
         last = ContactReadings::default();
         let made = choosing(&last);
@@ -378,7 +378,7 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
             return put_back(made);
         }
     }
-    for other in last.other_choices(&before) {
+    for other in last.other_choices() {
         let made = choosing(&other);
         if stands(&made.0) {
             return put_back(made);

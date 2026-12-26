@@ -745,19 +745,14 @@ impl ContactReadings {
     /// What an operation that failed as it was done before there was a choice, and with every choice
     /// as it is made by default, may succeed by: each choice that came into it, noted in these, made
     /// otherwise by itself. Two of them made otherwise at once built nothing that neither did alone,
-    /// over 2183 parts. `before` are the readings it was done with as before there was a choice
-    /// ([`Self::choosing_as_before`]). The late steps are left out alone only where the curves came into
-    /// it there, and the shared runs only where the late steps did: else that is what was done there. A
-    /// run without the late steps can meet a curve in doubt that one with them never comes to, so what
-    /// these note does not say.
+    /// over 2183 parts. The late steps and the shared runs are each left out alone only where the other
+    /// came into it too: else that is what was done before there was a choice.
     #[must_use]
-    pub fn other_choices(&self, before: &Self) -> Vec<Self> {
+    pub fn other_choices(&self) -> Vec<Self> {
         let first = Self::default;
         let mut others = Vec::new();
-        if self.late_steps.told() && before.chose_curves_apart() {
+        if self.late_steps.told() && self.chose_curves_apart() {
             others.push(first().with_late_steps(&LateSteps::left_out()));
-        }
-        if self.chose_curves_apart() && before.late_steps.told() {
             others.push(first().with_doubtful_curves(DoubtfulCurves::SharedRuns));
         }
         if self.other_curves().any(|o| o == DoubtfulCurves::All) {
@@ -4129,7 +4124,7 @@ mod tests {
                     let (late, lens) = (o.late_steps().are_left_out(), o.lenses().are_left_out());
                     (late, lens, o.doubtful_curves())
                 };
-                let others: Vec<_> = r.other_choices(&r).iter().map(otherwise).collect();
+                let others: Vec<_> = r.other_choices().iter().map(otherwise).collect();
                 (r.chose_apart(), others)
             };
             let before = of(ContactReadings::choosing_as_before());
@@ -4157,27 +4152,6 @@ mod tests {
         );
         assert_eq!(ways(&|r| r.note_shared_run_kept()), (true, vec![]));
         assert_eq!(ways(&|r| r.note_loose_end(false)), (false, vec![all_alone]));
-        // a run may come to a choice that the other never does
-        let alone = |before: &dyn Fn(&ContactReadings), today: &dyn Fn(&ContactReadings)| {
-            let (b, t) = (
-                ContactReadings::choosing_as_before(),
-                ContactReadings::default(),
-            );
-            before(&b);
-            today(&t);
-            let made = |o: &ContactReadings| (o.late_steps().are_left_out(), o.doubtful_curves());
-            t.other_choices(&b).iter().map(made).collect::<Vec<_>>()
-        };
-        let run = |r: &ContactReadings| r.note_shared_run_kept();
-        let both = |r: &ContactReadings| {
-            late(r);
-            run(r);
-        };
-        let (late_out, runs_out) = ((true, Measured), (false, SharedRuns));
-        assert_eq!(alone(&both, &late), [late_out]);
-        assert_eq!(alone(&both, &run), [runs_out]);
-        assert_eq!(alone(&late, &both), [runs_out]);
-        assert_eq!(alone(&run, &both), [late_out]);
         assert!(!ContactReadings::choosing_as_before().choose_otherwise());
         assert!(ContactReadings::default().choose_otherwise());
     }

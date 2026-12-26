@@ -1430,30 +1430,6 @@ fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
     );
 }
 
-/// Without the late steps an operation can come to a curve in doubt that it never comes to with them:
-/// they are then left out alone too, as that is neither of the two done first.
-#[test]
-fn a_choice_only_one_of_the_first_two_tries_comes_to_is_made_otherwise_too() {
-    use solidcore::kernel::DoubtfulCurves;
-    let mut tries = Vec::new();
-    let answer = settling_choices(
-        || {
-            let by = CONTACTS.with(|c| c.borrow().clone());
-            let out = by.late_steps().are_left_out();
-            assert_eq!(by.late_steps().settle(1, 0), u8::from(!out));
-            if out {
-                by.note_shared_run_kept();
-            }
-            tries.push((out, by.doubtful_curves()));
-            tries.last().copied()
-        },
-        |t| *t == Some((true, DoubtfulCurves::Measured)),
-    );
-    let (measured, runs) = (DoubtfulCurves::Measured, DoubtfulCurves::SharedRuns);
-    assert_eq!(tries, [(true, runs), (false, measured), (true, measured)]);
-    assert_eq!(answer, Some((true, measured)));
-}
-
 /// An operation that settles how it reads its contacts reads them by the choice it is done with, and
 /// what came into it there is known to the choice.
 #[test]
