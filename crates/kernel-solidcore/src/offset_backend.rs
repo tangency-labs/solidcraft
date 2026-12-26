@@ -1051,10 +1051,10 @@ fn record_faces_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<
     let reach = exact_pick_reach(b);
     let mut out = Vec::new();
     for p in faces.iter().filter_map(|&f| inside.get(f)) {
-        if let Some(g) = b.face_within(Vec3::new(p[0], p[1], p[2]), reach)? {
-            if !out.contains(&g) {
-                out.push(g);
-            }
+        if let Some(g) = b.face_within(Vec3::new(p[0], p[1], p[2]), reach)?
+            && !out.contains(&g)
+        {
+            out.push(g);
         }
     }
     Ok(out)
