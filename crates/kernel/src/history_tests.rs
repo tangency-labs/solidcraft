@@ -407,7 +407,7 @@ fn collinear_profile_lines_taper_into_one_side_face() {
 }
 
 /// Loose sheets on their way into a sew are a shell each, and the export that numbers them for the
-/// history refused more than twice `MAX_SHELLS` (2,048) of them: the sew was right and its history
+/// history refused more than twice `MAX_SHELLS` (2,048 in all) of them: the sew was right and its history
 /// gone, so a Form of 522 faces with one triangle (a sheet for each quarter of a face) could not
 /// finish (#38761). Here 47 x 47 unit squares in a plane, each its own sheet: every face of the one
 /// sewn sheet names the one square its middle is in.
@@ -416,7 +416,7 @@ fn sewing_more_sheets_than_a_file_may_hold_shells_keeps_every_face_s_source() {
     use solidcraft_values::{Loop2, Plane, Region2, Vec2};
     const SIDE: usize = 47;
     // More than twice the shells main's export may hold.
-    const { assert!(SIDE * SIDE > 2 * 2048) };
+    const { assert!(SIDE * SIDE > 2 * 1024) };
     let squares: Vec<Body> = (0..SIDE * SIDE)
         .map(|k| {
             let (x, y) = ((k % SIDE) as f64, (k / SIDE) as f64);
