@@ -4400,6 +4400,102 @@ mod tests {
         assert!((area(&s, "S") - 150.0).abs() < 1e-9);
     }
 
+    /// #39121: with `extend`, Surface Fillet and Surface Chamfer between a surface and a solid
+    /// refuse when the solid's face stops short of the surface by more than 0.01 mm (3 mm, 0.5 mm,
+    /// or 0.015 mm, in either pick order, for any trim mode), or when a small gap (0.01 mm) leaves
+    /// the round missing the solid's real face, naming the gap and telling the user to close it.
+    /// Tiny gaps at most 0.01 mm where the round lands on the real face still build, as do
+    /// touching controls (`z0 = 0`, including when only the sheet stops short of the solid).
+    #[test]
+    fn surface_fillet_and_chamfer_refuse_extend_when_solid_face_ends_short_of_surface() {
+        let setup = |z0: f64, sheet_x1: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -10, z0], "length": 10, "width": 20, "height": 7, "name": "S", "body_name": "S"}));
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [sheet_x1, 10.0]);
+            s
+        };
+        for (gap, shown) in [(3.0, "3 mm"), (0.5, "0.5 mm"), (0.015, "0.015 mm")] {
+            let mut s = setup(gap, 10.0);
+            let before = s.doc.features.len();
+            let a_pick = json!({"body": "A", "point": [-5, 0, 0]});
+            let s_pick = json!({"body": "S", "point": [0, 0, gap + 3.0]});
+            for (cmd, params) in [
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": true})),
+                ("surface.fillet", json!({"a": s_pick, "b": a_pick, "radius": 1, "extend": true})),
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": false})),
+                ("surface.chamfer", json!({"a": a_pick, "b": s_pick, "distance": 1, "extend": true})),
+                ("surface.chamfer", json!({"a": s_pick, "b": a_pick, "distance": 1, "extend": true, "trim": "none"})),
+            ] {
+                let e = s.execute(cmd, &params).expect_err(&format!("gap={gap} {cmd} {params}")).to_string();
+                assert!(
+                    e.contains("`S`")
+                        && e.contains("`A`")
+                        && e.contains(&format!("ends {shown} before it reaches"))
+                        && e.contains("Close the gap between them first."),
+                    "gap={gap} {cmd}: {e}"
+                );
+            }
+            assert_eq!(s.doc.features.len(), before);
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9);
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+        // Hairline gap (0.01 mm) builds with `extend: true` when the round lands on the real face
+        // (for both fillet and chamfer, and even when the sheet is short too).
+        let want_fillet = 180.0 + 10.0 * std::f64::consts::PI;
+        let want_chamfer = 180.0 + 20.0 * std::f64::consts::SQRT_2;
+        for sheet_x1 in [10.0, -3.0] {
+            let mut s = setup(0.01, sheet_x1);
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "A", "point": [-5, 0, 0]}, "b": {"body": "S", "point": [0, 0, 3.01]}, "radius": 1, "extend": true}),
+            );
+            assert!((area(&s, "A") - want_fillet).abs() < 1e-3, "gap=0.01 x1={sheet_x1}: {} vs {want_fillet}", area(&s, "A"));
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+        {
+            let mut s = setup(0.01, 10.0);
+            run(
+                &mut s,
+                "surface.chamfer",
+                json!({"a": {"body": "A", "point": [-5, 0, 0]}, "b": {"body": "S", "point": [0, 0, 3.01]}, "distance": 1, "extend": true}),
+            );
+            assert!((area(&s, "A") - want_chamfer).abs() < 1e-3, "gap=0.01 chamfer: {} vs {want_chamfer}", area(&s, "A"));
+        }
+        // At 0.01 mm, `extend: false` stays refused, and a round smaller than the gap (0.005 mm)
+        // is refused because it misses the solid's real face.
+        {
+            let mut s = setup(0.01, 10.0);
+            let a_pick = json!({"body": "A", "point": [-5, 0, 0]});
+            let s_pick = json!({"body": "S", "point": [0, 0, 3.01]});
+            for (cmd, params) in [
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": false})),
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 0.005, "extend": true})),
+                ("surface.chamfer", json!({"a": a_pick, "b": s_pick, "distance": 0.005, "extend": true})),
+            ] {
+                let e = s.execute(cmd, &params).expect_err(&format!("gap=0.01 {cmd} {params}")).to_string();
+                assert!(
+                    e.contains("`S`")
+                        && e.contains("`A`")
+                        && e.contains("ends 0.01 mm before it reaches")
+                        && e.contains("Close the gap between them first."),
+                    "gap=0.01 {cmd}: {e}"
+                );
+            }
+        }
+        // Control 1: box starts on the sheet (z = 0); Control 2: sheet stops short (x1 = -3) of a box at z = 0.
+        for sheet_x1 in [10.0, -3.0] {
+            let mut s = setup(0.0, sheet_x1);
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "A", "point": [-5, 0, 0]}, "b": {"body": "S", "point": [0, 0, 3]}, "radius": 1, "extend": true}),
+            );
+            assert!((area(&s, "A") - want_fillet).abs() < 1e-3, "x1={sheet_x1}: {} vs {want_fillet}", area(&s, "A"));
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+    }
+
     /// `surface-fillet-wall-on-larger-floor-0.69.0.sc`: the design of
     /// `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor` (the floor's x extent set by
     /// the parameters `floor_x0` = -5 and `floor_x1` = 30), saved by SolidCraft 0.69.0, whose

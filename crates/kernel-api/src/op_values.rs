@@ -1833,3 +1833,12 @@ pub enum SweepToPlane {
     /// The axis direction is zero or not finite.
     Invalid,
 }
+
+/// Result of `mutual_trim_extending_first`: either both surfaces met (with `extended_second`
+/// recording the gap closed in mm when the second surface was extended within its gap cap), or the
+/// second surface stopped short of the first by `gap` mm.
+#[derive(Clone, Debug)]
+pub enum SecondTrim<B> {
+    Trimmed { a: B, b: B, extended_second: Option<f64> },
+    Short { gap: f64 },
+}

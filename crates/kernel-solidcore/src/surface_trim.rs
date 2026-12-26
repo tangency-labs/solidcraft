@@ -688,6 +688,21 @@ fn pick_on_the_cut() -> KernelError {
     KernelError::Invalid(format!("{}: pick a point inside the part to keep", solidcore_ops::trim::SHEET_PICK_ON_A_CUT))
 }
 
+/// Whether the second surface of a mutual trim may be extended (`Same(true)`), refused with
+/// [`short_of`] (`Same(false)`), or treated as fixed (`Fixed`, returning `Ok(None)` when it stops
+/// Result of [`mutual_trim_extending_first`], over solidcore's body: kernel-api's value.
+pub type SecondTrim = solidcraft_kernel_api::op_values::SecondTrim<Body>;
+
+/// How [`mutual_trim_inner`] handles the second surface when it stops short of the first: either
+/// the same `extend` flag as the first surface, or a fixed cap `max_gap` mm (`0.0` never extends
+/// it; a positive cap extends it only when the gap all along its nearest boundary edge(s) is at
+/// most `max_gap`).
+#[derive(Clone, Copy)]
+enum SecondExtend {
+    Same(bool),
+    Fixed(f64),
+}
+
 /// Two surface bodies trimmed by each other, `a` keeping what `keep_a` says and `b` what `keep_b`
 /// says. Each is cut where the other meets it, on every face it crosses: by the other's surface
 /// (extended) when the other is one face, or several faces all on one surface (coplanar stitched
@@ -700,6 +715,30 @@ fn pick_on_the_cut() -> KernelError {
 /// ends on the other is kept whole. The results' histories are over `[a]` and `[b]`: each face is
 /// the face it is a piece of, or an extension of.
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    match mutual_trim_inner(a, b, keep_a, keep_b, extend, SecondExtend::Same(extend))? {
+        SecondTrim::Trimmed { a, b, .. } => Ok((a, b)),
+        SecondTrim::Short { .. } => Err(short_of("second")),
+    }
+}
+
+/// As [`mutual_trim`], except `b` is extended only when its gap all along its nearest boundary
+/// edge(s) is at most `max_second_gap` mm (`0.0` never extends `b`). Returns
+/// [`SecondTrim::Short`] with the measured gap when `b` stops short past `max_second_gap`.
+pub fn mutual_trim_extending_first(
+    a: &Body,
+    b: &Body,
+    keep_a: TrimKeep,
+    keep_b: TrimKeep,
+    extend_a: bool,
+    max_second_gap: f64,
+) -> Result<SecondTrim> {
+    if !max_second_gap.is_finite() || max_second_gap < 0.0 {
+        return Err(KernelError::Invalid("maximum gap must be finite and non-negative".into()));
+    }
+    mutual_trim_inner(a, b, keep_a, keep_b, extend_a, SecondExtend::Fixed(max_second_gap))
+}
+
+fn mutual_trim_inner(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend_a: bool, extend_b: SecondExtend) -> Result<SecondTrim> {
     for (x, name) in [(a, "first"), (b, "second")] {
         x.require_brep("trim")?;
         if !x.is_surface() {
@@ -712,7 +751,7 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
     if a.face_count() == 1 && b.face_count() == 1 {
-        return mutual_trim_faces(a, b, keep_a, keep_b, extend);
+        return mutual_trim_faces(a, b, keep_a, keep_b, extend_a, extend_b);
     }
     let (one_a, one_b) = (on_one_surface(a), on_one_surface(b));
     let (ma, mb) = (meet(a, b, one_b, keep_a, "first")?, meet(b, a, one_a, keep_b, "second")?);
@@ -723,10 +762,49 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     let (a_short, b_short) = (short(&ma, &mb), short(&mb, &ma));
     let ma = if a_short { Meet::Short } else { ma };
     let mb = if b_short { Meet::Short } else { mb };
-    for (m, name) in [(&ma, "first"), (&mb, "second")] {
-        if matches!(m, Meet::Short) && !extend {
-            return Err(short_of(name));
+    if matches!(ma, Meet::Short) && !extend_a {
+        return Err(short_of("first"));
+    }
+    let mut extended_second = None;
+    if let SecondExtend::Fixed(max_gap) = extend_b {
+        if matches!(ma, Meet::Short) {
+            match reach(a, &ma, b, one_b, b, "first") {
+                Ok(ea) => {
+                    let a_now = ea.as_ref().unwrap_or(a);
+                    let one_a_now = on_one_surface(a_now);
+                    let mb_now = meet(b, a_now, one_a_now, keep_b, "second")?;
+                    if matches!(mb_now, Meet::Short) {
+                        let gap = second_edge_gap(b, a_now, one_a_now)?;
+                        if !within_gap(gap, max_gap) {
+                            return Ok(SecondTrim::Short { gap });
+                        }
+                        let eb = reach(b, &mb_now, a_now, one_a_now, a_now, "second")?;
+                        let ta = kept(a, ma, ea.as_ref(), eb.as_ref(), keep_a, "first")?;
+                        let tb = kept(b, mb_now, eb.as_ref(), ea.as_ref(), keep_b, "second")?;
+                        return Ok(SecondTrim::Trimmed { a: ta, b: tb, extended_second: Some(gap) });
+                    }
+                    let ta = kept(a, ma, ea.as_ref(), None, keep_a, "first")?;
+                    let tb = kept(b, mb_now, None, ea.as_ref(), keep_b, "second")?;
+                    return Ok(SecondTrim::Trimmed { a: ta, b: tb, extended_second: None });
+                }
+                Err(KernelError::Invalid(_)) if matches!(mb, Meet::Short) => {
+                    let gap = second_edge_gap(b, a, one_a)?;
+                    if !within_gap(gap, max_gap) {
+                        return Ok(SecondTrim::Short { gap });
+                    }
+                    extended_second = Some(gap);
+                }
+                Err(e) => return Err(e),
+            }
+        } else if matches!(mb, Meet::Short) {
+            let gap = second_edge_gap(b, a, one_a)?;
+            if !within_gap(gap, max_gap) {
+                return Ok(SecondTrim::Short { gap });
+            }
+            extended_second = Some(gap);
         }
+    } else if matches!(mb, Meet::Short) && matches!(extend_b, SecondExtend::Same(false)) {
+        return Err(short_of("second"));
     }
     // A surface short of one surface is extended up to that surface, which nothing here changes;
     // one short of a sheet, up to that sheet as it is once extended itself. So the surface whose
@@ -742,7 +820,7 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     };
     let ta = kept(a, ma, ea.as_ref(), eb.as_ref(), keep_a, "first")?;
     let tb = kept(b, mb, eb.as_ref(), ea.as_ref(), keep_b, "second")?;
-    Ok((ta, tb))
+    Ok(SecondTrim::Trimmed { a: ta, b: tb, extended_second })
 }
 
 /// [`mutual_trim`] of two one-face surfaces, by the rule the multi-face path keeps: a surface
@@ -750,22 +828,48 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
 /// B-spline grown is no longer the surface it was, so the other is cut where the grown one
 /// actually crosses it). Two that both reach are each cut by the other as it is. An extended
 /// face is the face it was ([`crate::extend_surface`]), so the grown surface is still one face.
-fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend_a: bool, extend_b: SecondExtend) -> Result<SecondTrim> {
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
     let ra = relation(a, &on_a)?;
     if matches!(ra, Relation::Short) {
-        let ga = grown(a, &on_a, extend, "first")?;
-        let tb = cut_by(b, &SplitTool::Face { body: &ga, face: 0 }, keep_b, extend, "second")?;
-        return Ok((ga, tb));
+        let ga = grown(a, &on_a, extend_a, "first")?;
+        let on_gb = SplitTool::Face { body: &ga, face: 0 };
+        let rb = relation(b, &on_gb)?;
+        let (tb, extended_second) = match (rb, extend_b) {
+            (Relation::Short, SecondExtend::Fixed(max_gap)) => {
+                let gap = second_edge_gap(b, &ga, true)?;
+                if !within_gap(gap, max_gap) {
+                    return Ok(SecondTrim::Short { gap });
+                }
+                (acted(b, &on_gb, Relation::Short, keep_b, true, "second")?, Some(gap))
+            }
+            (rb, SecondExtend::Same(ext)) => (acted(b, &on_gb, rb, keep_b, ext, "second")?, None),
+            (rb, SecondExtend::Fixed(_)) => (acted(b, &on_gb, rb, keep_b, false, "second")?, None),
+        };
+        return Ok(SecondTrim::Trimmed { a: ga, b: tb, extended_second });
     }
     let rb = relation(b, &on_b)?;
     if matches!(rb, Relation::Short) {
-        let gb = grown(b, &on_b, extend, "second")?;
-        let ta = cut_by(a, &SplitTool::Face { body: &gb, face: 0 }, keep_a, extend, "first")?;
-        return Ok((ta, gb));
+        let (ext, extended_second) = match extend_b {
+            SecondExtend::Same(ext) => (ext, None),
+            SecondExtend::Fixed(max_gap) => {
+                let gap = second_edge_gap(b, a, true)?;
+                if !within_gap(gap, max_gap) {
+                    return Ok(SecondTrim::Short { gap });
+                }
+                (true, Some(gap))
+            }
+        };
+        let gb = grown(b, &on_b, ext, "second")?;
+        let ta = cut_by(a, &SplitTool::Face { body: &gb, face: 0 }, keep_a, extend_a, "first")?;
+        return Ok(SecondTrim::Trimmed { a: ta, b: gb, extended_second });
     }
-    Ok((acted(a, &on_a, ra, keep_a, extend, "first")?, acted(b, &on_b, rb, keep_b, extend, "second")?))
+    Ok(SecondTrim::Trimmed {
+        a: acted(a, &on_a, ra, keep_a, extend_a, "first")?,
+        b: acted(b, &on_b, rb, keep_b, matches!(extend_b, SecondExtend::Same(true)), "second")?,
+        extended_second: None,
+    })
 }
 
 /// Whether every face of surface `x` lies on the surface of its first face (one face, or
@@ -1152,8 +1256,9 @@ fn nearest_boundary_edge(x: &Body, gap: impl Fn(Vec3) -> Result<f64>) -> Result<
 /// The side of a surface of several faces nearest the other surface, by `gap`: its boundary edge
 /// nearest ([`nearest_of`]) and the boundary edges that run on from it across the joins of its
 /// faces (at an end of it where an edge two faces share ends, the one other boundary edge there),
-/// so that the side is extended all along, not on one face. The middle of each.
-fn nearest_boundary_run(x: &Body, gap: impl Fn(Vec3) -> Result<f64>) -> Result<Vec<Vec3>> {
+/// so that the side is extended all along, not on one face. Returns the record edge indices and
+/// each edge's middle.
+fn nearest_boundary_run_indices(x: &Body, gap: &impl Fn(Vec3) -> Result<f64>) -> Result<(Vec<usize>, Vec<Vec3>)> {
     let b = boundary(x)?;
     let (_, first) = nearest_of(&b.edges, gap)?;
     let mut run = vec![first];
@@ -1169,7 +1274,62 @@ fn nearest_boundary_run(x: &Body, gap: impl Fn(Vec3) -> Result<f64>) -> Result<V
             open.push((k, if *s == v { *e } else { *s }));
         }
     }
-    Ok(run.iter().filter_map(|k| b.edges.get(*k).map(|(mid, _)| *mid)).collect())
+    let ids = run.iter().filter_map(|k| b.ids.get(*k).copied()).collect();
+    let mids = run.iter().filter_map(|k| b.edges.get(*k).map(|(mid, _)| *mid)).collect();
+    Ok((ids, mids))
+}
+
+fn nearest_boundary_run(x: &Body, gap: impl Fn(Vec3) -> Result<f64>) -> Result<Vec<Vec3>> {
+    Ok(nearest_boundary_run_indices(x, &gap)?.1)
+}
+
+/// Maximum distance (mm) along the nearest boundary edge run of `x` by `gap`, sampling 9 evenly
+/// spaced points (including both endpoints) on each edge in the run.
+fn edge_run_max_gap(x: &Body, gap: impl Fn(Vec3) -> Result<f64>) -> Result<f64> {
+    let (ids, _) = nearest_boundary_run_indices(x, &gap)?;
+    let record = crate::native::brep_record(x)?;
+    let mut worst = 0.0_f64;
+    let mut any = false;
+    for edge_idx in ids {
+        let Some(edge) = record.edges.get(edge_idx) else { continue };
+        let curve = ExactCurve::read(edge.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
+        let [t0, t1] = edge.interval;
+        for step in 0..=8 {
+            let t = t0 + (t1 - t0) * (step as f64 / 8.0);
+            let Some(p) = curve.point(t) else { continue };
+            let d = gap(p)?;
+            if !d.is_finite() {
+                return Err(unmeasured());
+            }
+            worst = worst.max(d);
+            any = true;
+        }
+    }
+    if !any {
+        return Err(unmeasured());
+    }
+    Ok(worst)
+}
+
+/// Maximum gap (mm) all along `b`'s nearest boundary run to `target` (to its surface when `one`,
+/// else to its faces).
+fn second_edge_gap(b: &Body, target: &Body, one: bool) -> Result<f64> {
+    if one {
+        let tool = SplitTool::Face { body: target, face: 0 };
+        let side = ToolSide::of(&tool, b)?;
+        edge_run_max_gap(b, |p| Ok(side.at(p).abs()))
+    } else {
+        let faces: Vec<usize> = (0..target.face_count()).collect();
+        edge_run_max_gap(b, |p| {
+            Ok(crate::distance::point_closest(p, target, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?.distance)
+        })
+    }
+}
+
+/// Whether `gap` is within the caller's allowed extension cap `max_gap` (allowing tiny
+/// floating-point noise so an exact `0.01 mm` gap passes while anything above it is refused).
+fn within_gap(gap: f64, max_gap: f64) -> bool {
+    max_gap > 0.0 && gap <= max_gap * (1.0 + 1e-6) + 1e-9
 }
 
 #[cfg(test)]
@@ -2620,5 +2780,89 @@ mod tests {
         let wall = wall_at(5.0, -10.0, 10.0, -5.0, 40.0);
         let e = trim(&wall, &SplitTool::Face { body: &triangle, face: 0 }, Vec3::new(5.0, 5.0, 30.0)).unwrap_err().to_string();
         assert!(e.contains("can't be continued past that edge: the edge closes to a point there"), "{e}");
+    }
+
+    /// #39121: `mutual_trim_extending_first` extends only the first surface when `extend_a` is
+    /// set and refuses whenever the second surface stops short past `max_second_gap` (returning
+    /// `SecondTrim::Short { gap }` with the measured gap), while still extending the second
+    /// surface when its gap all along the nearest boundary edge(s) is at most `max_second_gap`.
+    #[test]
+    fn mutual_trim_extending_first_never_extends_the_second_surface() {
+        let floor = rect(&Plane::XY, -10.0, -10.0, 10.0, 10.0);
+        let short_wall = wall_at(0.0, -10.0, 10.0, 3.0, 10.0);
+        let kf = TrimKeep::Side(Vec3::new(-5.0, 0.0, 0.0));
+        let kw = TrimKeep::Side(Vec3::new(0.0, 0.0, 6.0));
+        let SecondTrim::Short { gap } = mutual_trim_extending_first(&floor, &short_wall, kf, kw, true, 0.01).unwrap() else {
+            panic!("expected Short");
+        };
+        assert!((gap - 3.0).abs() < 1e-9, "gap={gap}");
+        let SecondTrim::Short { gap } = mutual_trim_extending_first(&floor, &short_wall, kf, kw, false, 0.0).unwrap() else {
+            panic!("expected Short");
+        };
+        assert!((gap - 3.0).abs() < 1e-9, "gap={gap}");
+
+        // Tiny gap at 0.01 mm is extended when `max_second_gap = 0.01`, refused when `0.0`.
+        let hairline_wall = wall_at(0.0, -10.0, 10.0, 0.01, 10.0);
+        let SecondTrim::Trimmed { a: tf, b: tw, extended_second } = mutual_trim_extending_first(&floor, &hairline_wall, kf, kw, true, 0.01).unwrap()
+        else {
+            panic!("expected Trimmed at 0.01 mm");
+        };
+        assert!(extended_second.is_some_and(|g| (g - 0.01).abs() < 1e-9), "extended_second={extended_second:?}");
+        assert!(rel(area(&tf), 200.0) < 1e-6 && rel(area(&tw), 200.0) < 1e-6, "{} {}", area(&tf), area(&tw));
+        assert!(
+            matches!(mutual_trim_extending_first(&floor, &hairline_wall, kf, kw, false, 0.0).unwrap(), SecondTrim::Short { gap } if (gap - 0.01).abs() < 1e-9)
+        );
+
+        // Just above 0.01 mm (0.015 mm) is refused with the measured gap.
+        let just_over_wall = wall_at(0.0, -10.0, 10.0, 0.015, 10.0);
+        let SecondTrim::Short { gap } = mutual_trim_extending_first(&floor, &just_over_wall, kf, kw, true, 0.01).unwrap() else {
+            panic!("expected Short at 0.015 mm");
+        };
+        assert!((gap - 0.015).abs() < 1e-9, "gap={gap}");
+
+        // Multi-face second surface stopping short of the floor: also `Short`.
+        let split_wall = stitch(&[&wall_at(0.0, -10.0, 0.0, 3.0, 10.0), &wall_at(0.0, 0.0, 10.0, 3.0, 10.0)], 0.0).unwrap();
+        assert!(
+            matches!(mutual_trim_extending_first(&floor, &split_wall, kf, kw, true, 0.01).unwrap(), SecondTrim::Short { gap } if (gap - 3.0).abs() < 1e-9)
+        );
+
+        // Both short: extending the first alone still leaves the second short -> `Short`.
+        let short_floor = rect(&Plane::XY, -10.0, -10.0, -2.0, 10.0);
+        assert!(
+            matches!(mutual_trim_extending_first(&short_floor, &short_wall, kf, kw, true, 0.01).unwrap(), SecondTrim::Short { gap } if (gap - 3.0).abs() < 1e-9)
+        );
+
+        // First short, second reaches: `extend_a = true` extends the first and succeeds with `extended_second = None`.
+        let reaching_wall = wall_at(0.0, -10.0, 10.0, 0.0, 10.0);
+        let SecondTrim::Trimmed { a: tf, b: tw, extended_second } =
+            mutual_trim_extending_first(&short_floor, &reaching_wall, kf, kw, true, 0.01).unwrap()
+        else {
+            panic!("expected Trimmed");
+        };
+        assert!(extended_second.is_none());
+        assert!(rel(area(&tf), 200.0) < 1e-6 && rel(area(&tw), 200.0) < 1e-9, "{} {}", area(&tf), area(&tw));
+
+        // Multi-face non-coplanar first surface short of the wall: extends the first surface first,
+        // succeeding when the fixed wall reaches the grown surface and returning `Short` when
+        // the fixed wall still stops short.
+        let l_floor = stitch(&[&short_floor, &wall_at(-10.0, -10.0, 10.0, 0.0, 5.0)], 0.0).unwrap();
+        let SecondTrim::Trimmed { a: tf, b: tw, extended_second } =
+            mutual_trim_extending_first(&l_floor, &reaching_wall, kf, kw, true, 0.01).unwrap()
+        else {
+            panic!("expected Trimmed");
+        };
+        assert!(extended_second.is_none());
+        assert!(rel(area(&tf), 300.0) < 1e-6 && rel(area(&tw), 200.0) < 1e-9, "{} {}", area(&tf), area(&tw));
+        assert!(
+            matches!(mutual_trim_extending_first(&l_floor, &short_wall, kf, kw, true, 0.01).unwrap(), SecondTrim::Short { gap } if (gap - 3.0).abs() < 1e-9)
+        );
+
+        // Multi-face non-coplanar second surface stopping short while the first is also short:
+        // returns `Short` instead of failing to extend the first up to the unreachable corner.
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let short_corner = stitch(&[&wall_at(0.0, -10.0, 0.0, 3.0, 10.0), &rect(&xz, 0.0, 3.0, 10.0, 10.0)], 0.0).unwrap();
+        assert!(
+            matches!(mutual_trim_extending_first(&short_floor, &short_corner, kf, kw, true, 0.01).unwrap(), SecondTrim::Short { gap } if (gap - 3.0).abs() < 1e-9)
+        );
     }
 }
