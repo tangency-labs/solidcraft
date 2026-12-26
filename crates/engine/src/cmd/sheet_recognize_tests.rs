@@ -1297,7 +1297,7 @@ fn a_drawn_box_names_all_its_corners_at_once() {
 /// first wall's outside on y = 0 and its coordinates rounded to `decimals`. Each arc goes through its
 /// middle, moved `off` out from the bend's axis.
 fn rounded_l(s: &mut Session, [t, r, a, b]: [f64; 4], decimals: i32, off: f64) {
-    let ten = 10f64.powi(decimals);
+    let ten = 10f64.det_powi(decimals);
     let at = |x: f64, y: f64| [(x * ten).round() / ten, (y * ten).round() / ten];
     let (o, w) = (r + t, a + r + t);
     let mid = |radius: f64| at(a + (radius + off) * FRAC_1_SQRT_2, o - (radius + off) * FRAC_1_SQRT_2);
