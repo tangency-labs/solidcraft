@@ -59,6 +59,7 @@ use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::TorusForm;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::recognise::{analytic_of, revolved_arc_of};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -246,12 +247,58 @@ pub fn extension_reach(
     Ok(met.then_some(reach))
 }
 
+/// Whether `base` is an [`OffsetSurface`] whose innermost base is a
+/// [`SurfaceKind::ProceduralBlend`].
+fn is_offset_of_blend(base: &Surface) -> bool {
+    let SurfaceKind::OffsetSurface(o) = base.kind() else {
+        return false;
+    };
+    let mut cur = o.base_surface();
+    loop {
+        match cur.kind() {
+            SurfaceKind::ProceduralBlend(_) => return true,
+            SurfaceKind::OffsetSurface(inner) => cur = inner.base_surface(),
+            _ => return false,
+        }
+    }
+}
+
+/// Replaces a [`SurfaceKind::ProceduralBlend`] beneath one or more [`OffsetSurface`]s with
+/// its B-spline net, keeping every enclosing offset distance intact. Returns `None` when
+/// `base` is neither a procedural blend nor an offset of one.
+///
+/// When an offset procedural blend's reach margin runs past where its definition holds (a
+/// round's supports end with the face, or across its section the certified bound grows fast),
+/// the net continued ruled gives the margin at any distance, as for every other spline face
+/// (#17373, #40033).
+fn blend_as_net(k: &Kernel, base: &Surface) -> Result<Option<Surface>> {
+    let mut distances = Vec::new();
+    let mut cur = base;
+    let net = loop {
+        match cur.kind() {
+            SurfaceKind::ProceduralBlend(pb) => break Surface::from(pb.net.clone()),
+            SurfaceKind::OffsetSurface(o) => {
+                distances.push(o.offset_distance());
+                cur = o.base_surface();
+            }
+            _ => return Ok(None),
+        }
+    };
+    let mut wrapped = net;
+    for d in distances.into_iter().rev() {
+        wrapped = Surface::from(OffsetSurface::new(k, d, wrapped, true, SS_UNKNOWN)?);
+    }
+    Ok(Some(wrapped))
+}
+
 /// `base` extended on every side by `margin` as the executive extends a face's surface
 /// (`get_create_extended_surface`, the one construction both use): ruled, keeping its
 /// parameters; an extension meets its distance at the middle of each side, and a margin is
 /// needed at every station of it (#2908), so where the rows narrow along a side it is
 /// asked again, scaled by the shortest length across (Ruled: the lengths at a station grow
-/// together). A margin of 0 is `base` itself.
+/// together). An offset of a procedural blend keeps its own definition where it reaches
+/// `margin`, falling back to its B-spline net continued ruled when the definition cannot
+/// reach the margin (#40033). A margin of 0 is `base` itself.
 ///
 /// # Errors
 ///
@@ -261,20 +308,60 @@ pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
     if margin == 0.0 {
         return Ok(base.clone());
     }
-    let extend = |asked: f64| {
-        base.extended_sides_keeping_parameters(
-            k,
-            &BoxSide::ALL,
-            crate::surface::extend::Continuity::Ruled,
-            asked,
-        )
+    let extend_with = |surf: &Surface, asked: f64, no_naming: bool| {
+        if no_naming {
+            surf.extended_sides_keeping_parameters_no_naming(
+                k,
+                &BoxSide::ALL,
+                crate::surface::extend::Continuity::Ruled,
+                asked,
+            )
+        } else {
+            surf.extended_sides_keeping_parameters(
+                k,
+                &BoxSide::ALL,
+                crate::surface::extend::Continuity::Ruled,
+                asked,
+            )
+        }
     };
-    let mut made = extend(margin)?;
+    if is_offset_of_blend(base) {
+        // Keep the round's own definition when it reaches `margin` directly (in one pass,
+        // without the 60-try reach-naming search); only where the definition cannot reach
+        // the margin does it fall back to the blend's B-spline net continued ruled (#40033).
+        match extend_with(base, margin, true) {
+            Ok(mut made) => {
+                if let Some(shortest) = shortest_across(k, base, &made)? {
+                    if shortest < margin * (1.0 - 1.0e-9) {
+                        match extend_with(base, margin * margin / shortest, true) {
+                            Ok(grown) => made = grown,
+                            Err(SolidError::ExtendRefused { .. }) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                return Ok(made.surface);
+            }
+            Err(
+                SolidError::ExtendRefused { .. }
+                | SolidError::Unsupported { .. }
+                | SolidError::NotConverged { .. },
+            ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let unwrapped = if is_offset_of_blend(base) {
+        blend_as_net(k, base)?
+    } else {
+        None
+    };
+    let base = unwrapped.as_ref().unwrap_or(base);
+    let mut made = extend_with(base, margin, false)?;
     if let Some(shortest) = shortest_across(k, base, &made)? {
         if shortest < margin * (1.0 - 1.0e-9) {
             // a surface that cannot go that far keeps what it has: the extension
             // above is what its faces have always had
-            match extend(margin * margin / shortest) {
+            match extend_with(base, margin * margin / shortest, false) {
                 Ok(grown) => made = grown,
                 Err(SolidError::ExtendRefused { .. }) => {}
                 Err(e) => return Err(e),

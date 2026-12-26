@@ -1529,12 +1529,15 @@ impl OffsetExecutive {
     ///
     /// A procedural blend is extended as its net, the B-spline the face's surface is (its
     /// definition is the certificate's, within its bound of the net): the margin runs past
-    /// where the definition holds. Along the spine the definition is
+    /// where the definition holds. An offset surface whose base is a procedural blend (such as
+    /// a variable-radius or higher-order round) keeps its own definition where it reaches the
+    /// margin, and falls back to its net continued ruled when the definition cannot reach it
+    /// (#17373, #40033). Along the spine the definition is
     /// continued only while each foot stays on its support, and a round's supports end with
     /// the face; across, its bound grows by the closed-form Chebyshev factor of the span
     /// continued (`surface::extend::blend`). A margin is a ruled piece of surface for the
     /// neighbours' offsets to meet, which the net continued gives at any distance, as for
-    /// every other spline face (#17373).
+    /// every other spline face.
     ///
     /// The margin is how far the face's offset must reach past the face for its
     /// neighbours' offsets to meet it ([`Self::original_extension_margin`],
@@ -6286,7 +6289,8 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 
 /// The extension [`OffsetExecutive::get_create_extended_surface`] makes of `base` on a
 /// miss other than a thread's support: `base` itself for a margin of zero, else `base`
-/// (a blend as its net) extended `margin` past every side
+/// (a blend as its net; an offset of a blend keeping its own definition when it reaches
+/// `margin`, else its net) extended `margin` past every side
 /// ([`super::reach::carried_on_by_margin`], `round` its flag, the executive's
 /// `carries_round`). It reads nothing but its arguments, so a worker making a mate's
 /// intersection ahead makes the same one.
@@ -7230,6 +7234,84 @@ mod tests {
         let end = |u: f64| made.evaluate_point(&kernel, Vec2::new(u, mid)).unwrap().x;
         assert!(end(grown.max().x) >= 25.0 - 1e-6, "{}", end(grown.max().x));
         assert!(end(grown.min().x) <= -15.0 + 1e-6, "{}", end(grown.min().x));
+    }
+
+    /// An offset surface whose base is a procedural blend (as variable-radius and higher-order
+    /// rounds produce when offset) keeps its own definition when it reaches the margin, and
+    /// falls back to the blend's net continued ruled when direct extension past the round's
+    /// supports cannot reach it (#40033).
+    #[test]
+    fn an_offset_rounds_margin_is_its_net_continued_past_its_supports() {
+        let (kernel, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(pb);
+        let offset_round =
+            Surface::from(OffsetSurface::new(&kernel, -0.5, round.clone(), true, 0).unwrap());
+        // Within the round's supports (an interior spine slice), its own definition reaches
+        // the margin and is kept as a `ProceduralBlend`.
+        let mut trimmed_round = round.clone();
+        let face_dom = trimmed_round.natural_uv_domain_with_nurb(&kernel).unwrap();
+        let mut inner_dom = Extent2d::from_bounds(0.2, face_dom.min().y, 0.8, face_dom.max().y);
+        trimmed_round
+            .trim_with_domain(&kernel, &mut inner_dom)
+            .unwrap();
+        let trimmed_offset =
+            Surface::from(OffsetSurface::new(&kernel, -0.5, trimmed_round, true, 0).unwrap());
+        let mut executive = executive();
+        let small = executive
+            .get_create_extended_surface(&kernel, 7, &trimmed_offset, 0.25)
+            .unwrap()
+            .clone();
+        let SurfaceKind::OffsetSurface(small_offset) = small.kind() else {
+            panic!("expected OffsetSurface, got {:?}", small.kind());
+        };
+        assert!(
+            matches!(
+                small_offset.base_surface().kind(),
+                SurfaceKind::ProceduralBlend(_)
+            ),
+            "reachable margin should keep ProceduralBlend, got {:?}",
+            small_offset.base_surface().kind()
+        );
+
+        let margin = 15.0;
+        assert!(offset_round
+            .extended_sides_keeping_parameters_no_naming(
+                &kernel,
+                &BoxSide::ALL,
+                Continuity::Ruled,
+                margin
+            )
+            .is_err());
+        let made = executive
+            .get_create_extended_surface(&kernel, 8, &offset_round, margin)
+            .unwrap()
+            .clone();
+        let SurfaceKind::OffsetSurface(ext_offset) = made.kind() else {
+            panic!("expected OffsetSurface, got {:?}", made.kind());
+        };
+        assert_eq!(ext_offset.offset_distance(), -0.5);
+        assert!(
+            matches!(ext_offset.base_surface().kind(), SurfaceKind::BSpline(_)),
+            "{:?}",
+            ext_offset.base_surface().kind()
+        );
+        let face = offset_round.natural_uv_domain_with_nurb(&kernel).unwrap();
+        let grown = made.natural_uv_domain_with_nurb(&kernel).unwrap();
+        assert!(
+            grown.min().x < face.min().x
+                && grown.max().x > face.max().x
+                && grown.min().y < face.min().y
+                && grown.max().y > face.max().y,
+            "{face:?} {grown:?}"
+        );
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let uv = face.evaluate(f64::from(i) / 4.0, f64::from(j) / 4.0);
+                let a = made.evaluate_point(&kernel, uv).unwrap();
+                let b = offset_round.evaluate_point(&kernel, uv).unwrap();
+                assert!(a.distance(b) <= 1e-8, "{uv:?}: {a:?} {b:?}");
+            }
+        }
     }
 
     #[test]
