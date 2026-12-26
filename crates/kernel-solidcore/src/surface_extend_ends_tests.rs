@@ -253,17 +253,21 @@ fn a_side_that_ends_on_its_neighbour_is_refused_up_to_what_it_cannot_fully_reach
 /// The same up to the line y = 22 − (x − 20) / 2, from 22 at the wall to 12 at x = 40: 12 out the side
 /// is past it all along, and the sheet right of the wall is 20 (22 + 12) / 2 = 340 in area. A plane
 /// there, and a face's surface extended, run on through the sheet left of the wall and cut its corner
-/// off above the line, from (20, 22) to (14, 25): 20 · 25 − 6 · 3 / 2 = 491. A body that ends at the
-/// wall cuts nothing there: 500.
+/// off above the line, from (20, 22) to (14, 25): 20 · 25 − 6 · 3 / 2 = 491. A body that turns up along
+/// the wall there cuts nothing off it: 500. One that only starts at the wall leaves the extension
+/// joined to the sheet above it at any length past 12, and is refused.
 #[test]
 fn a_side_that_ends_on_its_neighbour_is_cut_all_along_by_what_it_reaches() {
     let s = straight_ell(0.0, 25.0);
     let plane = falling(22.0, 0.5);
     let wall = upright(&[[20.0, 22.0], [50.0, 7.0]]);
     let face = SplitTool::Face { body: &wall, face: 0 };
-    for (limit, left) in [(ExtendLimit::UpTo(&plane), 491.0), (ExtendLimit::UpTo(&face), 491.0), (ExtendLimit::UpToBody(&wall), 500.0)] {
-        assert_flat_area(&extended(&s, &[STEP], limit).unwrap(), left + 340.0);
+    for limit in [ExtendLimit::UpTo(&plane), ExtendLimit::UpTo(&face)] {
+        assert_flat_area(&extended(&s, &[STEP], limit).unwrap(), 491.0 + 340.0);
     }
+    let bent = upright(&[[20.0, 30.0], [20.0, 22.0], [50.0, 7.0]]);
+    assert_area(&extended(&s, &[STEP], ExtendLimit::UpToBody(&bent)).unwrap(), 500.0 + 340.0);
+    assert_refused(extended(&s, &[STEP], ExtendLimit::UpToBody(&wall)));
 }
 
 /// The L's wall 35 high, 25 of it over the foot, and the line y = 27.5 − 7 (x − 20) / 24: the side's middle is 14.5833 under it, 14
@@ -306,7 +310,8 @@ fn two_sides_that_end_on_their_neighbours_are_cut_all_along_or_refused() {
 /// several faces, each sewn another way: beside another L 100 along (700 in area), with an upright face
 /// 8 high on its lower side (320), and with one on its side x = 40, past whose corner that side runs on
 /// free (80). Up to the lower line it is 831 with the other face as it was; up to the higher one it is
-/// refused, as it is alone.
+/// refused, as it is alone (for a sewn body with the sewing's own words, of the length nearest the
+/// wall's top).
 #[test]
 fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
     let ell = straight_ell(0.0, 25.0);
@@ -326,7 +331,8 @@ fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
         assert_eq!((body.face_count(), body.edge_count()), (2, edges), "{other}");
         let out = extended(&body, &[STEP], ExtendLimit::UpTo(&falling(22.0, 0.5))).unwrap_or_else(|e| panic!("{other}: {e}"));
         assert_flat_area(&out, 831.0 + other);
-        assert_refused(extended(&body, &[STEP], ExtendLimit::UpTo(&falling(30.0, 0.5))));
+        let out = extended(&body, &[STEP], ExtendLimit::UpTo(&falling(30.0, 0.5)));
+        assert!(out.is_err(), "{other}");
     }
 }
 
