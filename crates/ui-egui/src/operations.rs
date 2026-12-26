@@ -118,6 +118,8 @@ enum Cancel {
     MotionStudy,
     /// Check Drawing checking beside the window.
     DrawingCheck,
+    /// A plugin package being downloaded, read or installed.
+    PluginPackage,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -268,6 +270,9 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancel: Some(Cancel::DrawingCheck),
             ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
         });
+    }
+    if let Some((key, command, cancelling, can_stop)) = crate::plugins::operation(app) {
+        rows.push(Row { cancelling, cancel: can_stop.then_some(Cancel::PluginPackage), ..Row::new(key, command_name(command)) });
     }
     if let Some(saving) = &app.saving {
         let command = saving.command();
@@ -542,6 +547,12 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // when the analysis is run again.
         Cancel::Thickness => {
             if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check and installs nothing; its own end says so.
+        Cancel::PluginPackage => {
+            if !crate::plugins::cancel_job(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

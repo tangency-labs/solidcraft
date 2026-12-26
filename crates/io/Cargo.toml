@@ -87,9 +87,9 @@ unicode-normalization = { workspace = true, default-features = false }
 [build-dependencies]
 sha2 = { workspace = true }
 
-# A plain fsync where a network share refuses Apple's full flush (src/safe_write.rs); already in
-# the tree through tempfile.
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# A plain fsync where a network share refuses Apple's full flush (src/safe_write.rs), and the free
+# space of a folder's disk (src/disk_space.rs); already in the tree through tempfile.
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, default-features = false, features = ["std", "fs"] }
 
 # The computer's name for a design's lock file (src/design_lock.rs; the browser keeps no lock files).
@@ -101,6 +101,10 @@ same-file = { workspace = true }
 # Whether the process named in a lock is still running (src/design_lock.rs); the workspace's
 # MIT-licensed process lookup, safe API.
 sysinfo = { workspace = true }
+
+# The free space of a folder's disk (src/disk_space.rs).
+[target.'cfg(windows)'.dependencies]
+sysinfo = { workspace = true, features = ["disk"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 trash = { workspace = true }

@@ -1,9 +1,10 @@
-//! Reading an untrusted `.zip` into memory, refusing anything that could escape its folder or blow
-//! up when unpacked: absolute paths, `..`, symlinks, device entries, and more bytes than the caller
-//! allows (counted as they inflate, whatever the entry headers claim). Nothing touches the disk.
+//! Reading an untrusted `.zip`, refusing anything that could escape its folder or blow up when
+//! unpacked: absolute paths, `..`, symlinks, device entries, and more bytes than the caller allows
+//! or the entry states (counted as they inflate, whatever the headers claim). [`Archive`] reads one
+//! entry at a time, into memory that is free or on to a writer; [`read`] gives every file at once.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read as _, Write as _};
+use std::io::{Cursor, Read, Seek, Write};
 
 use unicode_normalization::UnicodeNormalization as _;
 
@@ -38,6 +39,12 @@ pub enum Error {
     /// The computer has no memory left for the entry's advertised size: refused, never an abort.
     #[error("not enough memory to unpack `{entry}` ({bytes} bytes)")]
     OutOfMemory { entry: String, bytes: u64 },
+    #[error("`{entry}` needs up to {} of memory, and {} is free", crate::limits::describe(*needed), crate::limits::describe(*free))]
+    NotEnoughMemory { entry: String, needed: u64, free: u64 },
+    #[error("reading the .zip was cancelled")]
+    Cancelled,
+    #[error("could not write `{entry}`: {reason}")]
+    Write { entry: String, reason: String },
 }
 
 /// The checked relative path of an entry name: `a/b/c`, never absolute, never `..`, `.` or empty
@@ -123,81 +130,168 @@ pub fn entry_names(reader: &mut dyn crate::vfs::ReadSeek) -> Result<Vec<String>,
     archive.file_names().map(|name| name.map(|name| name.into_owned()).map_err(|e| Error::NotAZip(e.to_string()))).collect()
 }
 
-/// Every file of `zip`, after the checks above. Directory entries are checked and left out.
-pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(|e| Error::NotAZip(e.to_string()))?;
-    if archive.has_duplicate_names() {
-        return Err(Error::UnsafeEntry { entry: String::new(), reason: "duplicate entry names" });
+/// One file of an [`Archive`]: its checked path and the size the archive states for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub size: u64,
+    index: usize,
+}
+
+impl Entry {
+    /// A file that is in no archive (a package folder's), listed as an archive's are.
+    pub fn outside(path: String, size: u64) -> Self {
+        Entry { path, size, index: usize::MAX }
     }
-    if archive.len() > limits.max_entries {
+}
+
+/// A `.zip` whose entries passed the checks above, read one at a time: opening it unpacks nothing.
+pub struct Archive<R> {
+    zip: zip::ZipArchive<R>,
+    entries: Vec<Entry>,
+}
+
+/// An entry's name as an error shows it.
+fn shown(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+fn not_a_zip(e: impl std::fmt::Display) -> Error {
+    Error::NotAZip(e.to_string())
+}
+
+/// Refuses work on `entry` that needs `needed` bytes of memory when less is free. Where the
+/// computer does not say how much is free, the reservation itself decides.
+pub fn check_memory(entry: &str, needed: u64) -> Result<(), Error> {
+    match solidcraft_kernel::available_memory_bytes() {
+        Some(free) if needed > free => Err(Error::NotEnoughMemory { entry: shown(entry), needed, free }),
+        _ => Ok(()),
+    }
+}
+
+impl<R: Read + Seek> Archive<R> {
+    /// Checks every entry's name, kind and place from the archive's list of entries. Directory
+    /// entries are checked and left out.
+    pub fn open(reader: R) -> Result<Self, Error> {
+        let mut zip = zip::ZipArchive::new(reader).map_err(not_a_zip)?;
+        if zip.has_duplicate_names() {
+            return Err(Error::UnsafeEntry { entry: String::new(), reason: "duplicate entry names" });
+        }
+        let mut names = Names::default();
+        let mut entries = Vec::new();
+        for index in 0..zip.len() {
+            if solidcraft_doc::progress::cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let mut entry = zip.by_index(index).map_err(not_a_zip)?;
+            let name = entry.name().map_err(not_a_zip)?.into_owned();
+            let unsafe_entry = |reason| Error::UnsafeEntry { entry: shown(&name), reason };
+            let path = checked_path(&name).map_err(unsafe_entry)?;
+            if entry.is_symlink() {
+                return Err(unsafe_entry("a symbolic link"));
+            }
+            // Only regular files and folders: no devices, pipes or sockets.
+            if let Some(mode) = entry.unix_mode()
+                && !matches!(mode & 0o170000, 0 | 0o100000 | 0o040000)
+            {
+                return Err(unsafe_entry("not a regular file or folder"));
+            }
+            // Compare directory components too: `Parts/a` and `parts/b` collide.
+            names.insert(&path, entry.is_dir()).map_err(unsafe_entry)?;
+            if !entry.is_dir() {
+                entries.push(Entry { path, size: entry.size(), index });
+                continue;
+            }
+            // The one byte shows data the size hides, and makes the reader check the entry's sum.
+            let held = entry.size() != 0 || entry.read(&mut [0u8; 1]).map_err(|e| Error::NotAZip(format!("{}: {e}", shown(&name))))? != 0;
+            if held {
+                return Err(unsafe_entry("a directory with file data"));
+            }
+        }
+        Ok(Archive { zip, entries })
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Unpacks `entry` to `out` in small pieces, so a file of any size needs little memory. It
+    /// stops when the work is cancelled ([`solidcraft_doc::progress`]), and with an error where the
+    /// entry holds another number of bytes than the archive states.
+    pub fn copy(&mut self, entry: &Entry, out: &mut dyn Write) -> Result<(), Error> {
+        let mut from = self.zip.by_index(entry.index).map_err(not_a_zip)?;
+        copy(&mut from, entry, out)
+    }
+
+    /// The whole of `entry` in memory, for work that takes up to `times` its size: refused when
+    /// less than that is free.
+    pub fn bytes(&mut self, entry: &Entry, times: u64) -> Result<Vec<u8>, Error> {
+        check_memory(&entry.path, entry.size.saturating_mul(times))?;
+        self.unpacked(entry)
+    }
+
+    /// The first bytes of `entry`, at most `most`: enough to tell what kind of file it is.
+    pub fn start(&mut self, entry: &Entry, most: u64) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        let from = self.zip.by_index(entry.index).map_err(not_a_zip)?;
+        from.take(most.min(entry.size)).read_to_end(&mut bytes).map_err(|e| Error::NotAZip(format!("{}: {e}", shown(&entry.path))))?;
+        Ok(bytes)
+    }
+
+    fn unpacked(&mut self, entry: &Entry) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        usize::try_from(entry.size)
+            .ok()
+            .and_then(|size| bytes.try_reserve_exact(size).ok())
+            .ok_or_else(|| Error::OutOfMemory { entry: shown(&entry.path), bytes: entry.size })?;
+        self.copy(entry, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Copies the file `entry` names from `from` to `out`, exactly as many bytes as `entry` states.
+pub fn copy(from: &mut dyn Read, entry: &Entry, out: &mut dyn Write) -> Result<(), Error> {
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        if solidcraft_doc::progress::cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let read = match from.read(&mut chunk) {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::NotAZip(format!("{}: {e}", shown(&entry.path)))),
+        };
+        done = done.saturating_add(read as u64);
+        if done > entry.size || (read == 0 && done != entry.size) {
+            return Err(Error::NotAZip(format!("{}: the entry size disagrees with its data", shown(&entry.path))));
+        }
+        if read == 0 {
+            return Ok(());
+        }
+        out.write_all(chunk.get(..read).unwrap_or_default()).map_err(|e| Error::Write { entry: shown(&entry.path), reason: e.to_string() })?;
+    }
+}
+
+/// Every file of `zip`, after the checks above, when they fit the limits and the free memory.
+pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
+    let mut archive = Archive::open(Cursor::new(zip))?;
+    if archive.zip.len() > limits.max_entries {
         return Err(Error::TooManyEntries(limits.max_entries));
     }
-    // Refuse an advertised bomb before reserving any file buffers. Count again while
-    // inflating: the directory's sizes are untrusted too.
+    // Refuse an advertised bomb before reserving any file buffers. No entry gives more than it
+    // advertises, so the sizes checked here hold.
     let mut advertised = 0u64;
-    for index in 0..archive.len() {
-        let entry = archive.by_index_raw(index).map_err(|e| Error::NotAZip(e.to_string()))?;
-        if entry.size() > limits.max_entry_bytes {
-            return Err(Error::EntryTooLarge {
-                entry: entry.name().map_err(|e| Error::NotAZip(e.to_string()))?.chars().filter(|c| !c.is_control()).take(200).collect(),
-                limit: limits.max_entry_bytes,
-            });
+    for entry in &archive.entries {
+        if entry.size > limits.max_entry_bytes {
+            return Err(Error::EntryTooLarge { entry: shown(&entry.path), limit: limits.max_entry_bytes });
         }
         advertised =
-            advertised.checked_add(entry.size()).filter(|n| *n <= limits.max_total_bytes).ok_or(Error::TooLarge { limit: limits.max_total_bytes })?;
+            advertised.checked_add(entry.size).filter(|n| *n <= limits.max_total_bytes).ok_or(Error::TooLarge { limit: limits.max_total_bytes })?;
     }
-    let mut files = Vec::new();
-    let mut names = Names::default();
-    let mut total = 0u64;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| Error::NotAZip(e.to_string()))?;
-        let name = entry.name().map_err(|e| Error::NotAZip(e.to_string()))?.into_owned();
-        let shown: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
-        let unsafe_entry = |reason| Error::UnsafeEntry { entry: shown.clone(), reason };
-        let path = checked_path(&name).map_err(unsafe_entry)?;
-        if entry.is_symlink() {
-            return Err(unsafe_entry("a symbolic link"));
-        }
-        // Only regular files and folders: no devices, pipes or sockets.
-        if let Some(mode) = entry.unix_mode()
-            && !matches!(mode & 0o170000, 0 | 0o100000 | 0o040000)
-        {
-            return Err(unsafe_entry("not a regular file or folder"));
-        }
-        // Compare directory components too: `Parts/a` and `parts/b` collide.
-        names.insert(&path, entry.is_dir()).map_err(unsafe_entry)?;
-        let directory = entry.is_dir();
-        if directory && entry.size() != 0 {
-            return Err(unsafe_entry("a directory with file data"));
-        }
-        if entry.size() > limits.max_entry_bytes {
-            return Err(Error::EntryTooLarge { entry: shown, limit: limits.max_entry_bytes });
-        }
-        // Never more than the entry advertises (its data must match that size, checked below), so a
-        // bomb under limits of `u64::MAX` stops at its advertised size; that memory is reserved
-        // fallibly first, so a size the computer cannot hold is refused rather than aborting.
-        let room = if directory { 0 } else { limits.max_entry_bytes.min(limits.max_total_bytes - total).min(entry.size()) };
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(usize::try_from(room.saturating_add(1)).unwrap_or(usize::MAX))
-            .map_err(|_| Error::OutOfMemory { entry: shown.clone(), bytes: room })?;
-        (&mut entry).take(room.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| Error::NotAZip(format!("{shown}: {e}")))?;
-        let len = bytes.len() as u64;
-        if len > limits.max_entry_bytes {
-            return Err(Error::EntryTooLarge { entry: shown, limit: limits.max_entry_bytes });
-        }
-        if len > room {
-            return Err(Error::TooLarge { limit: limits.max_total_bytes });
-        }
-        if len != entry.size() {
-            return Err(Error::NotAZip(format!("{shown}: the entry size disagrees with its data")));
-        }
-        total += len;
-        if !directory {
-            files.push(File { path, bytes });
-        }
-    }
-    Ok(files)
+    check_memory("the .zip", advertised)?;
+    let entries = std::mem::take(&mut archive.entries);
+    entries.into_iter().map(|entry| Ok(File { bytes: archive.unpacked(&entry)?, path: entry.path })).collect()
 }
 
 /// A deflated `.zip` of `files` (path, bytes), in order: for packaging and tests.
@@ -309,5 +403,53 @@ mod tests {
         let central = corrupt_directory.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         corrupt_directory[central + 16..central + 20].copy_from_slice(&1u32.to_le_bytes());
         assert!(matches!(read(&corrupt_directory, LIMITS), Err(Error::NotAZip(_))));
+    }
+
+    /// Opening unpacks nothing: an entry that states far more than the free memory is listed, is
+    /// refused with both sizes where it must be whole in memory, and still streams.
+    #[test]
+    fn an_entry_larger_than_the_free_memory_is_refused_whole_and_still_streams() {
+        let zip = write(&[("small.txt", b"small"), ("zeros", &vec![0u8; 3 << 20])]).unwrap();
+        solidcraft_kernel::with_available_memory_for_test(Some(1 << 20), || {
+            let mut archive = Archive::open(Cursor::new(zip.as_slice())).unwrap();
+            let entries = archive.entries().to_vec();
+            assert_eq!(archive.bytes(&entries[0], 1).unwrap(), b"small");
+            let error = archive.bytes(&entries[1], 1).unwrap_err();
+            assert_eq!(error, Error::NotEnoughMemory { entry: "zeros".into(), needed: 3 << 20, free: 1 << 20 });
+            assert_eq!(error.to_string(), "`zeros` needs up to 3 MB of memory, and 1 MB is free");
+            assert!(matches!(archive.bytes(&entries[0], 1 << 20), Err(Error::NotEnoughMemory { .. })), "work on it takes more than its size");
+            let mut out = std::io::sink();
+            archive.copy(&entries[1], &mut out).unwrap();
+            assert_eq!(archive.start(&entries[1], 8).unwrap(), [0u8; 8]);
+            assert!(matches!(
+                read(&zip, Limits { max_total_bytes: 1 << 30, max_entry_bytes: 1 << 30, ..LIMITS }),
+                Err(Error::NotEnoughMemory { .. })
+            ));
+        });
+    }
+
+    /// An entry that holds more, or less, than its archive states stops at the stated size.
+    #[test]
+    fn an_entry_that_holds_another_size_than_stated_is_refused() {
+        for stated in [10u32, 5000] {
+            let mut zip = with("data.bin", None, &[7u8; 4096]);
+            let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+            zip[central + 24..central + 28].copy_from_slice(&stated.to_le_bytes());
+            let mut archive = Archive::open(Cursor::new(zip.as_slice())).unwrap();
+            let entry = archive.entries()[0].clone();
+            assert_eq!(entry.size, u64::from(stated));
+            let mut out = Vec::new();
+            assert!(matches!(archive.copy(&entry, &mut out), Err(Error::NotAZip(_))), "{stated}");
+            assert!(out.len() as u64 <= entry.size.max(4096), "{stated}: {}", out.len());
+            assert!(matches!(read(&zip, LIMITS), Err(Error::NotAZip(_))), "{stated}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_read_stops() {
+        let zip = write(&[("a.txt", b"one")]).unwrap();
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        solidcraft_doc::progress::watch(progress, || assert_eq!(read(&zip, LIMITS), Err(Error::Cancelled)));
     }
 }

@@ -1,6 +1,6 @@
 //! `plugin.check`: everything the app checks before it installs or runs a plugin, on a package
 //! that is not installed, without running any of its code. It goes through the same code as
-//! Install ([`install::from_files`]) and a call ([`craft_plugin_wasm::check_component`]), so the
+//! Install ([`install::open`]) and a call ([`craft_plugin_wasm::check_component`]), so the
 //! check and the app cannot disagree, and adds to each problem how to fix it.
 use super::install::{self, InstallError, Unpacked};
 use super::*;
@@ -32,9 +32,9 @@ fn error_problem(field: impl Into<String>, text: impl Into<String>, fix: impl In
 pub fn read(path: &str) -> std::result::Result<(Unpacked, Source), CheckProblem> {
     let is_zip = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if is_zip {
-        let zip = install::read_zip(path)
+        let zip = install::open_zip(path)
             .map_err(|e| error_problem("package", e, "Give the path of the plugin's own .zip, the one with its plugin.json."))?;
-        return install::unpack(&zip).map(|u| (u, Source::Zip)).map_err(|e| install_problem(&e));
+        return install::open(zip).and_then(checked).map(|u| (u, Source::Zip)).map_err(|e| install_problem(&e));
     }
     let meta = solidcraft_io::vfs::check(path).and_then(|()| std::fs::metadata(path)).map_err(|e| {
         error_problem("package", format!("could not read {path}: {e}"), "Give the plugin's package folder (the one with plugin.json) or its .zip.")
@@ -47,13 +47,18 @@ pub fn read(path: &str) -> std::result::Result<(Unpacked, Source), CheckProblem>
         ));
     }
     let files = read_folder(Path::new(path))?;
-    install::from_files(files, String::new()).map(|u| (u, Source::Folder)).map_err(|e| install_problem(&e))
+    install::open_folder(Path::new(path), files).and_then(checked).map(|u| (u, Source::Folder)).map_err(|e| install_problem(&e))
+}
+
+/// The package with its themes and shaders read, as Install does once it is approved.
+fn checked(package: Unpacked) -> std::result::Result<Unpacked, InstallError> {
+    package.check_contents().map(|()| package)
 }
 
 /// A package folder's files, by `/`-separated relative path, any number and any size, as a plugin
-/// `.zip` holds them. Hidden names (`.git`) and the `tests` folder are left out; a link is refused, as a
+/// `.zip` lists them. Hidden names (`.git`) and the `tests` folder are left out; a link is refused, as a
 /// `.zip` entry that is one is.
-fn read_folder(root: &Path) -> std::result::Result<Vec<safe_zip::File>, CheckProblem> {
+fn read_folder(root: &Path) -> std::result::Result<Vec<safe_zip::Entry>, CheckProblem> {
     let unreadable = |path: &Path, e: &dyn std::fmt::Display| {
         error_problem("package", format!("could not read {}: {e}", path.display()), "Check the folder's permissions.")
     };
@@ -93,8 +98,12 @@ fn read_folder(root: &Path) -> std::result::Result<Vec<safe_zip::File>, CheckPro
                 continue;
             }
             let path = entry.path();
-            let bytes = solidcraft_io::vfs::read(&path.to_string_lossy(), usize::MAX).map_err(|e| unreadable(&path, &e))?;
-            files.push(safe_zip::File { path: relative, bytes });
+            solidcraft_io::vfs::check(&path.to_string_lossy()).map_err(|e| unreadable(&path, &e))?;
+            if !kind.is_file() {
+                return Err(unreadable(&path, &"not a regular file"));
+            }
+            let size = entry.metadata().map_err(|e| unreadable(&path, &e))?.len();
+            files.push(safe_zip::Entry::outside(relative, size));
         }
     }
     Ok(files)
@@ -254,12 +263,7 @@ fn install_problem(e: &InstallError) -> CheckProblem {
 /// Image refusals are warnings: the entry still works with the generic plugin icon, and a panel
 /// button falls back to its label alone. Commands, importers, ribbon groups and panel `.svg`
 /// icons all pass the same package, subset and palette checks.
-fn image_problems(
-    entries: &[Entry],
-    groups: &[RibbonGroup],
-    ui: Option<&craft_plugin::ui::Declarations>,
-    files: &[safe_zip::File],
-) -> Vec<CheckProblem> {
+fn image_problems(entries: &[Entry], groups: &[RibbonGroup], ui: Option<&craft_plugin::ui::Declarations>, package: &Unpacked) -> Vec<CheckProblem> {
     let mut named: Vec<_> = groups.iter().filter_map(|group| group.icon.clone()).collect();
     named.extend(entries.iter().flat_map(|entry| images::referenced(&entry.input_schema)));
     let panel_icons = ui.map(craft_plugin::ui::Declarations::panel_icons).unwrap_or_default();
@@ -271,8 +275,11 @@ fn image_problems(
         if !images::valid_path(rel) {
             return Err("not a relative .svg path inside the package".into());
         }
-        let bytes = &files.iter().find(|file| file.path == rel).ok_or("not found in the package")?.bytes;
-        let src = images::source(bytes)?;
+        if !package.files().iter().any(|file| file.path == rel) {
+            return Err("not found in the package".into());
+        }
+        let bytes = package.text(rel).map_err(|e| e.to_string())?;
+        let src = images::source(&bytes)?;
         let palette = palette.as_ref().map_err(ToString::to_string)?;
         let roles = palette.get("roles").and_then(toml_edit::Item::as_table).ok_or("the icon palette has no roles")?;
         let (names, hexes): (Vec<_>, Vec<_>) = roles
@@ -400,12 +407,15 @@ pub fn check(_session: &Session, path: &str) -> CheckResult {
         .into(),
     );
     result.entries = runtime.entries.clone();
-    result.problems.extend(image_problems(&runtime.entries, &runtime.ribbon_groups, runtime.ui.as_ref(), &package.files));
+    result.problems.extend(image_problems(&runtime.entries, &runtime.ribbon_groups, runtime.ui.as_ref(), &package));
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    if let Some(module) = package.files.iter().find(|f| f.path == runtime.module)
-        && let Err(e) = craft_plugin_wasm::check_component(manifest, &module.bytes)
-    {
-        result.problems.push(host_problem(&e));
+    match package.bytes(&runtime.module, 1) {
+        Ok(module) => {
+            if let Err(e) = craft_plugin_wasm::check_component(manifest, &module) {
+                result.problems.push(host_problem(&e));
+            }
+        }
+        Err(e) => result.problems.push(install_problem(&e)),
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     result.problems.push(problem(

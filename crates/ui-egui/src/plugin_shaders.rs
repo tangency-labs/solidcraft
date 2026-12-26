@@ -276,17 +276,14 @@ pub(crate) fn load(folder: String, key: String, pictures: BTreeMap<String, Strin
 }
 
 /// A picture's mip levels, at most `limit` (the graphics card's largest texture) on a side, down to
-/// 1×1. A picture of any file size and any number of pixels is read; one whose pixels the
-/// computer cannot hold is refused with a message, never an abort.
+/// 1×1. A picture of any file size and any number of pixels is read; one whose pixels need more
+/// than the free memory is refused with a message, never an abort.
 fn mips(bytes: &[u8], limit: u32) -> Result<Vec<([u32; 2], Vec<u8>)>, String> {
     let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string());
     let mut probe = reader()?;
     probe.no_limits();
     let (w, h) = probe.into_dimensions().map_err(|e| e.to_string())?;
-    let needed = usize::try_from(u64::from(w) * u64::from(h)).ok().and_then(|pixels| pixels.checked_mul(8));
-    if needed.is_none_or(|bytes| Vec::<u8>::new().try_reserve_exact(bytes).is_err()) {
-        return Err(format!("not enough memory to decode a {w} × {h} picture"));
-    }
+    solidcraft_engine::plugin::swatches::fits(w, h, solidcraft_kernel::available_memory_bytes())?;
     let mut decoder = reader()?;
     decoder.no_limits();
     let mut image = decoder.decode().map_err(|e| e.to_string())?.into_rgba8();

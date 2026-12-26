@@ -19,6 +19,7 @@ pub mod catalog;
 mod design;
 pub mod design_lock;
 mod design_metadata;
+pub mod disk_space;
 mod dxf;
 mod dxf3d;
 mod dxf_out;

@@ -237,16 +237,32 @@ pub fn fetch(download: &HttpDownload, offer: &Offer, path: PathBuf) -> Result<Pa
     }
 }
 
+/// A downloaded package in a temporary folder of its own, removed with this.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Fetched(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Fetched {
+    pub fn path(&self) -> PathBuf {
+        self.0.join("package.zip")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Fetch into a unique temporary directory. Tests supply these same HTTP boundaries without a network.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn package(source: &Source, get: &HttpGet, download: &HttpDownload) -> Result<(Vec<u8>, Offer), String> {
+pub fn package(source: &Source, get: &HttpGet, download: &HttpDownload) -> Result<(Fetched, Offer), String> {
     let offer = package_release(&get(&source.release_url()).map_err(|e| e.to_string())?, &source.repository).map_err(|e| e.to_string())?;
     let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
     let staging = std::env::temp_dir().join(format!("solidcraft-plugin-{}-{stamp}", std::process::id()));
     std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
-    let result = fetch(download, &offer, staging.join("package.zip"))
-        .and_then(|path| craft_plugin::read_file_all(&path).map_err(|e| e.to_string()))
-        .map(|bytes| (bytes, offer));
-    let _ = std::fs::remove_dir_all(staging);
-    result
+    let fetched = Fetched(staging);
+    fetch(download, &offer, fetched.path())?;
+    Ok((fetched, offer))
 }

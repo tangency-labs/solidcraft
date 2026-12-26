@@ -597,8 +597,11 @@ pub(crate) fn declared_entry<'a>(runtime: &'a RuntimeManifest, name: &str) -> Re
 
 /// A file of a package, whole. What goes wrong names the file: the operating
 /// system's words ("No such file or directory") name none, so a removed or mistyped plugin gave
-/// no hint which plugin or file it was.
-fn read_package_file(path: &Path) -> Result<Vec<u8>> {
+/// no hint which plugin or file it was. Refused where less memory is free than `times` its size,
+/// what the work on it may take.
+fn read_package_file(path: &Path, times: u64) -> Result<Vec<u8>> {
+    let size = solidcraft_io::vfs::len(&path.to_string_lossy()).unwrap_or(0);
+    solidcraft_io::safe_zip::check_memory(&path.to_string_lossy(), size.saturating_mul(times)).map_err(|e| error(e.to_string()))?;
     solidcraft_io::vfs::read(&path.to_string_lossy(), usize::MAX).map_err(|e| error(format!("could not read {}: {e}", path.display())))
 }
 
@@ -608,9 +611,9 @@ pub fn read_package(path: &str) -> Result<Package> {
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
     // Any size: a manifest is as big as its plugin needs, and so is its component.
-    let bytes = read_package_file(&manifest_path)?;
+    let bytes = read_package_file(&manifest_path, install::TEXT_MEMORY)?;
     let manifest = parse_package_manifest(&bytes, folder, dir)?;
-    let component = if let Some(runtime) = &manifest.runtime { read_package_file(&dir.join(&runtime.module))? } else { Vec::new() };
+    let component = if let Some(runtime) = &manifest.runtime { read_package_file(&dir.join(&runtime.module), 1)? } else { Vec::new() };
     let approval = resolved_package_hash(&bytes, &component, &manifest);
     Ok(Package { manifest, approval, component })
 }
@@ -670,8 +673,9 @@ pub fn revoke(s: &mut Session, id: &str) -> Result<bool> {
     Ok(revoked)
 }
 
-// Keep inline approvals unchanged. File layouts are part of the reviewed package too.
-pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
+/// The approval hash of a package's manifest, to which its component is added. Keep inline
+/// approvals unchanged; file layouts are part of the reviewed package too.
+pub(super) fn approval_of(text: &[u8], manifest: &Manifest) -> Sha256 {
     let external = serde_json::from_slice::<Value>(craft_plugin::without_byte_order_mark(text)).ok().is_some_and(|v| {
         v.pointer("/runtime/ui/panels")
             .and_then(Value::as_array)
@@ -684,19 +688,27 @@ pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Ma
         {
             bytes.extend_from_slice(&layouts);
         }
-        package_hash(&bytes, component)
+        manifest_digest(&bytes)
     } else {
-        package_hash(text, component)
+        manifest_digest(text)
     }
 }
 
-pub(super) fn package_hash(manifest: &[u8], component: &[u8]) -> String {
+pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
+    format!("{:x}", approval_of(text, manifest).chain_update(component).finalize())
+}
+
+fn manifest_digest(manifest: &[u8]) -> Sha256 {
     let mut digest = Sha256::new();
     digest.update(b"solidcraft-plugin-approval-v1\0");
     digest.update((manifest.len() as u64).to_le_bytes());
     digest.update(manifest);
-    digest.update(component);
-    format!("{:x}", digest.finalize())
+    digest
+}
+
+#[cfg(test)]
+pub(super) fn package_hash(manifest: &[u8], component: &[u8]) -> String {
+    format!("{:x}", manifest_digest(manifest).chain_update(component).finalize())
 }
 
 /// Who a plugin's storage reads and writes are for during its run: the plugin itself, when it has

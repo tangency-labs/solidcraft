@@ -41,15 +41,19 @@ fn swatches_validate_package_paths_sizes_types_and_images_without_refusing_the_m
     let wide = encoded(257, 1, image::ImageFormat::Png);
     let mut oversized_png = png.clone();
     oversized_png.resize(65537, 0);
-    let report = swatches::check(entries, |path| {
-        Ok(match path {
-            "oak.png" => png.clone(),
-            "walnut.jpg" => jpg.clone(),
-            "large.png" => oversized_png.clone(),
-            "wide.png" => wide.clone(),
-            _ => b"bad image".to_vec(),
-        })
-    });
+    let report = swatches::check(
+        entries,
+        |path| {
+            Ok(match path {
+                "oak.png" => png.clone(),
+                "walnut.jpg" => jpg.clone(),
+                "large.png" => oversized_png.clone(),
+                "wide.png" => wide.clone(),
+                _ => b"bad image".to_vec(),
+            })
+        },
+        || None,
+    );
     // Swatches have no file size or pixel limit: a file past the old 64 KiB, and a picture past the
     // old 256 pixels a side, are read; a large one is only kept at 256 pixels on its longer side.
     assert_eq!(report.images.len(), 4, "{:?}", report.warnings);
@@ -59,10 +63,10 @@ fn swatches_validate_package_paths_sizes_types_and_images_without_refusing_the_m
     assert_eq!(report.images["wide.png"].size, [256, 1]);
     // The escaping paths, the URL, the GIF, the bad bytes and the number are still omitted.
     assert_eq!(report.warnings.len(), 6, "{:?}", report.warnings);
-    assert!(swatches::decode("wrong.png", b"GIF89a").is_err());
-    assert!(swatches::decode("wrong.jpg", &png).is_err());
-    assert_eq!(swatches::decode("tall.png", &encoded(1, 257, image::ImageFormat::Png)).unwrap().size, [1, 256]);
-    assert!(swatches::decode("walnut.jpeg", &jpg).is_ok());
+    assert!(swatches::decode("wrong.png", b"GIF89a", None).is_err());
+    assert!(swatches::decode("wrong.jpg", &png, None).is_err());
+    assert_eq!(swatches::decode("tall.png", &encoded(1, 257, image::ImageFormat::Png), None).unwrap().size, [1, 256]);
+    assert!(swatches::decode("walnut.jpeg", &jpg, None).is_ok());
     assert!(check_input(&entries[0].input_schema, &json!({"finish":"0"})).is_ok());
 }
 
@@ -89,22 +93,26 @@ fn option_images_allow_any_size_and_refuse_only_escaping_or_bad_ones() {
     let wide = encoded(1025, 4);
     let mut heavy = encoded(8, 8);
     heavy.resize(512 * 1024 + 1, 0);
-    let report = swatches::check(entries, |path| {
-        Ok(match path {
-            "parts/elbow.png" => big.clone(),
-            "wide.png" => wide.clone(),
-            "heavy.png" => heavy.clone(),
-            _ => b"bad image".to_vec(),
-        })
-    });
+    let report = swatches::check(
+        entries,
+        |path| {
+            Ok(match path {
+                "parts/elbow.png" => big.clone(),
+                "wide.png" => wide.clone(),
+                "heavy.png" => heavy.clone(),
+                _ => b"bad image".to_vec(),
+            })
+        },
+        || None,
+    );
     assert_eq!(report.pictures.len(), 3, "{:?}", report.warnings);
     assert!(report.images.is_empty(), "a picture is not a swatch");
     assert_eq!(report.pictures["parts/elbow.png"].size, [512, 512], "kept at most 512 pixels on a side");
     assert_eq!(report.pictures["wide.png"].size, [512, 1], "past the old 1024 pixels: read, kept at 512");
     assert_eq!(report.pictures["heavy.png"].size, [8, 8], "past the old 512 KiB: read");
     assert_eq!(report.warnings.len(), 3, "{:?}", report.warnings);
-    assert_eq!(swatches::decode("big.png", &big).unwrap().size, [256, 256], "a swatch of it is kept at 256");
-    assert!(swatches::decode_image("big.png", &big).is_ok());
+    assert_eq!(swatches::decode("big.png", &big, None).unwrap().size, [256, 256], "a swatch of it is kept at 256");
+    assert!(swatches::decode_image("big.png", &big, None).is_ok());
 }
 
 /// Synthetic pixels only: one file named as a swatch and as a picture is kept at each size.
@@ -120,7 +128,7 @@ fn a_file_named_as_swatch_and_picture_keeps_a_result_for_each_annotation() {
     let mut out = std::io::Cursor::new(Vec::new());
     pixels.write_to(&mut out, image::ImageFormat::Png).unwrap();
     let big = out.into_inner();
-    let report = swatches::check(entries, |_| Ok(big.clone()));
+    let report = swatches::check(entries, |_| Ok(big.clone()), || None);
     assert_eq!(report.images["big.png"].size, [256, 256], "kept at the swatch size");
     assert_eq!(report.pictures["big.png"].size, [512, 512], "kept at the picture size");
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);

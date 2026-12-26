@@ -103,13 +103,21 @@ mod imp {
     /// `f` with the regular file at `path` open for reading, whatever its size: for reading part
     /// of a file too large to [`read`], such as a `.zip`'s list of entries.
     pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        open(path).map(|mut file| f(&mut file))
+    }
+    /// The regular file at `path` open for reading, for a caller that keeps it open.
+    pub fn open(path: &str) -> Result<Box<dyn ReadSeek + Send>> {
         check(path)?;
         touched();
-        let mut file = std::fs::File::open(path)?;
+        // Before opening, which waits on a FIFO; the handle decides, as in [`read`].
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        let file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
-        Ok(f(&mut file))
+        Ok(Box::new(file))
     }
     /// The file's modification time and size (`None`: not there, or the platform keeps no times).
     pub fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
@@ -306,6 +314,10 @@ mod imp {
     pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
         let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
         Ok(f(&mut std::io::Cursor::new(bytes.as_slice())))
+    }
+    /// The file's bytes open for reading, to match the native signature.
+    pub fn open(path: &str) -> Result<Box<dyn ReadSeek + Send>> {
+        Ok(Box::new(std::io::Cursor::new(read(path, usize::MAX)?)))
     }
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {

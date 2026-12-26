@@ -554,12 +554,11 @@ fn layout_files_of_any_size_load_and_install() {
             Ok(bytes.clone())
         });
     assert_eq!(parsed.unwrap().runtime.unwrap().ui.unwrap().panels.len(), 5);
-    let mut files = vec![
-        solidcraft_io::safe_zip::File { path: "plugin.json".into(), bytes: serde_json::to_vec(&m).unwrap() },
-        solidcraft_io::safe_zip::File { path: "plugin.wasm".into(), bytes: b"\0asm".to_vec() },
-    ];
-    files.extend((0..5).map(|i| solidcraft_io::safe_zip::File { path: format!("layouts/{i}.json"), bytes: bytes.clone() }));
-    assert!(install::from_files(files, String::new()).is_ok());
+    let text = serde_json::to_vec(&m).unwrap();
+    let names: Vec<String> = (0..5).map(|i| format!("layouts/{i}.json")).collect();
+    let mut files: Vec<(&str, &[u8])> = vec![("plugin.json", &text), ("plugin.wasm", b"\0asm")];
+    files.extend(names.iter().map(|name| (name.as_str(), bytes.as_slice())));
+    assert!(install::unpack(&solidcraft_io::safe_zip::write(&files).unwrap()).is_ok());
 }
 
 fn design_host(session: Session) -> SolidCraftHost {
@@ -7309,9 +7308,10 @@ mod install_zip {
             }
             zip.finish().unwrap();
         }
-        let read = crate::plugin::install::read_zip(&package.to_string_lossy()).unwrap();
-        assert_eq!(read.len() as u64, std::fs::metadata(&package).unwrap().len());
-        assert!(read.len() as u64 > large);
+        let mut read = crate::plugin::install::open_zip(&package.to_string_lossy()).unwrap();
+        let size = std::io::Seek::seek(&mut read, std::io::SeekFrom::End(0)).unwrap();
+        assert_eq!(size, std::fs::metadata(&package).unwrap().len());
+        assert!(size > large);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7408,6 +7408,128 @@ mod install_zip {
         let path = root.join("zips").join(name);
         std::fs::write(&path, bytes).unwrap();
         path.to_string_lossy().into_owned()
+    }
+
+    /// Every file of a package with its bytes, as a changed copy of it starts from.
+    fn contents(package: &crate::plugin::install::Unpacked) -> Vec<(String, Vec<u8>)> {
+        package.files().iter().map(|file| (file.path.clone(), package.bytes(&file.path, 1).unwrap())).collect()
+    }
+    fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+        zip(&files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<Vec<_>>())
+    }
+
+    /// The review of a package whose files unpack to far more than the free memory: only the
+    /// manifest is read, so it shows what it always shows. Approved, the files stream to the disk,
+    /// and where the disk has no room for them nothing is written.
+    #[test]
+    fn a_package_that_unpacks_to_more_than_the_free_memory_is_reviewed_and_streams_to_the_disk() {
+        const MB: usize = 1 << 20;
+        let (mut s, root) = session("expands");
+        let text = manifest_bytes("gears", json!(["commands@0.1"]));
+        let small = put(&root, "small.zip", &zip(&[("plugin.json", &text), ("plugin.wasm", b"\0asm")]));
+        let zeros = vec![0u8; 12 * MB];
+        let large = zip(&[("plugin.json", &text), ("plugin.wasm", &zeros), ("data.bin", &zeros)]);
+        assert!(large.len() < MB, "the archive itself is small: {}", large.len());
+        let path = put(&root, "large.zip", &large);
+        let review = |s: &mut Session, path: &str| s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let mut ordinary = review(&mut s, &small);
+        let dry = solidcraft_kernel::with_available_memory_for_test(Some(4 * MB as u64), || review(&mut s, &path));
+        for key in ["approval", "archive"] {
+            assert_ne!(dry[key], ordinary[key], "{key}");
+            ordinary[key] = dry[key].clone();
+        }
+        assert_eq!(dry, ordinary);
+        assert!(!root.join("plugins").exists(), "a review writes nothing");
+
+        let approved = json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]});
+        let full = solidcraft_io::disk_space::with_free_disk_for_test(Some(20 * MB as u64), || s.execute("plugin.install", &approved)).unwrap_err();
+        assert!(full.to_string().contains("on the disk, and 20 MB is free"), "{full}");
+        assert!(!root.join("plugins").exists(), "nothing is written when it cannot fit");
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+
+        solidcraft_kernel::with_available_memory_for_test(Some(4 * MB as u64), || s.execute("plugin.install", &approved)).unwrap();
+        assert_eq!(std::fs::read(root.join("plugins/gears/data.bin")).unwrap(), zeros);
+        assert_eq!(std::fs::read(root.join("plugins/gears/plugin.json")).unwrap(), text);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The one file a review has whole in memory is the manifest (with its layouts): too large for
+    /// the free memory, it is refused with both sizes before it is unpacked.
+    #[test]
+    fn a_manifest_larger_than_the_free_memory_is_refused_with_both_sizes() {
+        let (mut s, root) = session("large-manifest");
+        let mut text = manifest_bytes("gears", json!(["commands@0.1"]));
+        text.resize(1 << 20, b' ');
+        let path = put(&root, "gears.zip", &zip(&[("plugin.json", &text), ("plugin.wasm", b"\0asm")]));
+        let params = json!({"path": path, "dry_run": true});
+        let error =
+            solidcraft_kernel::with_available_memory_for_test(Some(100 << 20), || s.execute("plugin.install", &params)).unwrap_err().to_string();
+        assert!(error.contains("`plugin.json` needs up to 128 MB of memory, and 100 MB is free"), "{error}");
+        s.execute("plugin.install", &params).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An entry that delivers another size than it states: the component stops the review, any
+    /// other file the installation, which leaves nothing behind.
+    #[test]
+    fn a_file_larger_than_it_claims_is_refused_and_leaves_nothing() {
+        let text = manifest_bytes("gears", json!(["commands@0.1"]));
+        let lying = |entry: usize| {
+            let mut bytes = zip(&[("plugin.json", &text), ("plugin.wasm", &[7u8; 4096]), ("data.bin", &[7u8; 4096])]);
+            let central = bytes.windows(4).enumerate().filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i)).nth(entry).unwrap();
+            bytes[central + 24..central + 28].copy_from_slice(&10u32.to_le_bytes());
+            bytes
+        };
+        let (mut s, root) = session("lying");
+        let path = put(&root, "component.zip", &lying(1));
+        let error = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap_err().to_string();
+        assert!(error.contains("plugin.wasm: File is larger than its declared uncompressed size"), "{error}");
+        let path = put(&root, "data.zip", &lying(2));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        let error =
+            s.execute("plugin.install", &json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})).unwrap_err().to_string();
+        assert!(error.contains("data.bin: File is larger than its declared uncompressed size"), "{error}");
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 0, "no partial folder");
+        assert!(s.plugin_state.grants.is_empty() && s.plugin_state.packages.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Cancelled, a review and an installation stop, and nothing is installed.
+    #[test]
+    fn a_cancelled_install_stops_and_leaves_nothing() {
+        use solidcraft_doc::progress::{Progress, watch};
+        let (mut s, root) = session("cancelled");
+        let path = put(&root, "gears.zip", &gears("0.1.0"));
+        let dry = s.execute("plugin.install", &json!({"path": path, "dry_run": true})).unwrap();
+        for params in [json!({"path": path, "dry_run": true}), json!({"path": path, "approval": dry["approval"], "archive": dry["archive"]})] {
+            let progress = std::sync::Arc::new(Progress::default());
+            progress.cancel();
+            let error = watch(progress, || s.execute("plugin.install", &params)).unwrap_err().to_string();
+            assert!(error.contains("cancelled"), "{error}");
+        }
+        assert!(!root.join("plugins/gears").exists() && s.plugin_state.packages.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The archive is hashed again once it is unpacked: one written to while it was read is not
+    /// what the user approved.
+    #[test]
+    fn an_archive_changed_while_it_is_installed_is_refused() {
+        use std::io::{Seek as _, Write as _};
+        let (_, root) = session("changed-while-installing");
+        let bytes = gears("0.1.0");
+        let path = put(&root, "gears.zip", &bytes);
+        let plugin = crate::plugin::install::open(Box::new(std::fs::File::open(&path).unwrap())).unwrap();
+        // The time of an entry in the list of entries: no file's bytes differ, the archive does.
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(std::io::SeekFrom::Start(central as u64 + 12)).unwrap();
+        file.write_all(&[bytes[central + 12] ^ 1]).unwrap();
+        drop(file);
+        let error = crate::plugin::install::install(&plugin, &root.join("plugins"), false).unwrap_err();
+        assert_eq!(error, InstallError::Changed);
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 0, "no partial folder");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A package of a plugin that does not ask for themes is reviewed and installed as it always was:
@@ -7736,9 +7858,9 @@ mod install_zip {
         let url = "https://github.com/maker/gears";
         let dry = s.execute("plugin.install", &json!({"url":url,"dry_run":true})).unwrap();
         let original = unpack(&original).unwrap();
-        let mut files: Vec<_> = original.files.iter().map(|file| (file.path.as_str(), file.bytes.as_slice())).collect();
-        files.push(("extra.txt", b"changed after review"));
-        let changed = zip(&files);
+        let mut files = contents(&original);
+        files.push(("extra.txt".into(), b"changed after review".to_vec()));
+        let changed = zip_of(&files);
         let _ = stub_fetch(&mut s, release_metadata(&changed), changed);
         let error = s.execute("plugin.install", &json!({"url":url,"approval":dry["approval"],"archive":dry["archive"]})).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "archive"), "{error}");
@@ -7905,12 +8027,21 @@ mod install_zip {
 ",
             &[("stars.png", b"png")],
         ))
+        .unwrap()
+        .check_contents()
         .unwrap_err();
         assert!(broken.to_string().contains("dusk.wgsl: line ") && broken.to_string().contains("vec4<f32>"), "{broken}");
         let bound = b"@group(0) @binding(7) var<storage, read_write> out: array<u32>;
 fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
 ";
-        assert!(unpack(&sky(bound, &[("stars.png", b"png")])).unwrap_err().to_string().contains("resource `out`"));
+        assert!(unpack(&sky(bound, &[("stars.png", b"png")])).unwrap().check_contents().unwrap_err().to_string().contains("resource `out`"));
+        // Installing makes that check itself, before the plugin's folder appears.
+        let (mut s, root) = session("broken-shader");
+        let path = put(&root, "sky.zip", &sky(bound, &[("stars.png", b"png")]));
+        let error = s.execute("plugin.install", &json!({"path": path})).unwrap_err().to_string();
+        assert!(error.contains("resource `out`"), "{error}");
+        assert_eq!(std::fs::read_dir(root.join("plugins")).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
         let text = serde_json::to_vec(&json!({"id": "sky", "name": "Sky", "version": "1", "capabilities": ["shaders@0.1"],
             "shaders": [{"id": "dusk", "name": "Dusk", "kind": "background", "source": "dusk.wgsl"}]}))
         .unwrap();
@@ -7967,10 +8098,9 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let dry = s.execute("plugin.install", &json!({"path":path,"dry_run":true})).unwrap();
         assert!(dry["approval"].as_str().is_some_and(|hash| !hash.is_empty()));
         // The same manifest with different component bytes must also invalidate the review.
-        let mut replacement = unpack(&std::fs::read(&path).unwrap()).unwrap();
-        replacement.files.iter_mut().find(|file| file.path == "plugin.wasm").unwrap().bytes = b"replaced component".to_vec();
-        let files: Vec<_> = replacement.files.iter().map(|file| (file.path.as_str(), file.bytes.as_slice())).collect();
-        std::fs::write(&path, zip(&files)).unwrap();
+        let mut files = contents(&unpack(&std::fs::read(&path).unwrap()).unwrap());
+        files.iter_mut().find(|(path, _)| path == "plugin.wasm").unwrap().1 = b"replaced component".to_vec();
+        std::fs::write(&path, zip_of(&files)).unwrap();
         let approve = json!({"command_groups":["file"],"folders":[{"name":"project","path":root,"read":true,"write":false}]});
         let error = s.execute("plugin.install", &json!({"path":path,"approval":dry["approval"],"approve":approve})).unwrap_err();
         assert!(matches!(error.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "approval"));
@@ -8292,7 +8422,7 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
         let many: Vec<String> = (0..5).map(|i| format!("data/{i}.bin")).collect();
         let mut files: Vec<(&str, &[u8])> = vec![("plugin.json", good), ("plugin.wasm", &big[..])];
         files.extend(many.iter().map(|n| (n.as_str(), chunk.as_slice())));
-        assert_eq!(unpack(&zip(&files)).unwrap().files.len(), 7);
+        assert_eq!(unpack(&zip(&files)).unwrap().files().len(), 7);
         // A bomb that claims more than it holds is refused, typed, before its claim is allocated.
         let mut bomb = zip(&[("plugin.json", good), ("plugin.wasm", b"x")]);
         let central = bomb.windows(4).enumerate().filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i)).next_back().unwrap();

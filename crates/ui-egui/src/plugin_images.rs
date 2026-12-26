@@ -39,7 +39,7 @@ fn package_picture(dir: &Path, rel: &str) -> Result<egui::ColorImage, String> {
     if !rel.ends_with(".png") {
         return Err("only .png files are allowed".into());
     }
-    let image = swatches::decode_panel_picture(rel, &swatches::read_artwork(dir, rel)?)?;
+    let image = swatches::decode_panel_picture(rel, &swatches::read_artwork(dir, rel)?, solidcraft_kernel::available_memory_bytes())?;
     Ok(egui::ColorImage::from_rgba_unmultiplied(image.size, &image.rgba))
 }
 
@@ -184,7 +184,11 @@ impl Swatch {
 }
 
 pub(crate) fn read_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::Entry]) -> Artwork {
-    let report = solidcraft_engine::plugin::swatches::check(entries, |rel| solidcraft_engine::plugin::swatches::read_artwork(dir, rel));
+    let report = solidcraft_engine::plugin::swatches::check(
+        entries,
+        |rel| solidcraft_engine::plugin::swatches::read_artwork(dir, rel),
+        solidcraft_kernel::available_memory_bytes,
+    );
     for warning in report.warnings {
         log::warn!("plugin {}: {warning}", dir.display());
     }

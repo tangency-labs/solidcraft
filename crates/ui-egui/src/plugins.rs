@@ -9,6 +9,7 @@ use std::path::Path;
 
 use egui::RichText;
 use serde::Deserialize;
+use solidcraft_engine::doc::progress::{Progress, watch};
 
 use crate::SolveApp;
 use crate::ui_kit::BackingTooltipExt as _;
@@ -556,10 +557,13 @@ pub(crate) struct PackageJob {
     started: web_time::Instant,
     /// Its entry in [`RUNNING_JOBS`], removed when the job ends.
     key: u64,
+    /// Stops the work: on Cancel, and when nobody waits for the job any more.
+    progress: std::sync::Arc<Progress>,
 }
 
 impl Drop for PackageJob {
     fn drop(&mut self) {
+        self.progress.cancel();
         if let Ok(mut jobs) = RUNNING_JOBS.lock() {
             jobs.retain(|job| job.key != self.key);
         }
@@ -581,8 +585,25 @@ impl PackageJob {
         if let Ok(mut jobs) = RUNNING_JOBS.lock() {
             jobs.push(JobInfo { key, command, subject, started });
         }
-        PackageJob { command, action, grants_before, revision, done, started, key }
+        PackageJob { command, action, grants_before, revision, done, started, key, progress: Default::default() }
     }
+}
+
+/// The running package job as the operations panel shows it: its key, its command, whether it was
+/// cancelled, and whether it still can be. An install whose files are being moved into place ends by
+/// itself; a removal deletes from its start.
+pub(crate) fn operation(app: &SolveApp) -> Option<(String, &'static str, bool, bool)> {
+    let job = app.prefs_window.plugin_job.as_ref()?;
+    let can_stop = job.command == "plugin.install" && !job.progress.is_committing();
+    Some((format!("plugin_package:{}", job.key), job.command, job.progress.is_cancelled(), can_stop))
+}
+
+/// Cancels the running package job; it ends at its next check. `false` when none runs.
+pub(crate) fn cancel_job(app: &SolveApp) -> bool {
+    app.prefs_window.plugin_job.as_ref().is_some_and(|job| {
+        job.progress.cancel();
+        job.progress.is_cancelled()
+    })
 }
 
 /// What refuses a new install or removal while a package job runs: which, on what, for how long, and
@@ -633,16 +654,20 @@ fn spawn_package(
         }
         let subject = job_subject(command, &params);
         let (send, done) = std::sync::mpsc::channel();
+        let job = PackageJob::new(command, subject, action, grants_before, app.prefs_window.grants_revision, done);
+        let progress = job.progress.clone();
         std::thread::Builder::new()
             .name("plugin-package".into())
             .spawn(move || {
-                let reply = solidcraft_engine::io::vfs::scoped(scope, || {
-                    copy.execute(command, &params).map(|reply| (reply, copy.plugin_state)).map_err(|e| e.to_string())
+                let reply = watch(progress, || {
+                    solidcraft_engine::io::vfs::scoped(scope, || {
+                        copy.execute(command, &params).map(|reply| (reply, copy.plugin_state)).map_err(|e| e.to_string())
+                    })
                 });
                 let _ = send.send(reply);
             })
             .map_err(|e| e.to_string())?;
-        app.prefs_window.plugin_job = Some(PackageJob::new(command, subject, action, grants_before, app.prefs_window.grants_revision, done));
+        app.prefs_window.plugin_job = Some(job);
         Ok(())
     }
     #[cfg(target_arch = "wasm32")]
@@ -750,7 +775,8 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
 }
 
 /// Native control calls use the same command worker and retain their exact path confinement.
-/// A filesystem mutation remains running until its final reply; it is never offered as cancellable.
+/// A removal remains running until its final reply; an install can be cancelled until its files are
+/// moved into place ([`operation`]).
 pub(crate) fn offload_control(
     app: &mut SolveApp,
     ctx: &egui::Context,

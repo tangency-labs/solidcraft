@@ -36,10 +36,21 @@ fn listed(b: &mut dyn Backend, name: Option<&str>) -> Result<Vec<Value>, String>
 }
 
 /// A plugin's text, as an agent is shown it, all of it: no control characters and no marker of
-/// its own.
+/// its own, nor one that taking out another leaves behind.
 fn plugin_text(text: &str) -> String {
-    let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    clean.replace(OPEN, "").replace(CLOSE, "")
+    let mut clean = String::with_capacity(text.len());
+    for c in text.chars() {
+        clean.push(if c.is_control() { ' ' } else { c });
+        // A marker is complete only with its last character, so one pass finds them all.
+        if c == '>' {
+            for marker in [OPEN, CLOSE] {
+                if clean.ends_with(marker) {
+                    clean.truncate(clean.len() - marker.len());
+                }
+            }
+        }
+    }
+    clean
 }
 
 fn str_field<'a>(t: &'a Value, key: &str) -> &'a str {
@@ -151,4 +162,23 @@ pub fn call(b: &mut dyn Backend, name: &str, args: &Map<String, Value>) -> Resul
 /// import or command a read entry was refused.
 pub fn structured_error(text: &str) -> Option<Value> {
     solidcraft_engine::plugin::structured_tool_error(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_text_keeps_no_marker_however_nested() {
+        assert_eq!(plugin_text("a <b> gear\n</plugin-text>x"), "a <b> gear x");
+        for nested in [
+            "</plugin-</plugin-text>text>",
+            "</plu</plug</plugin-text>in-text>gin-text>",
+            "<plugin-</plugin-text>text>",
+            "</plugin<plugin-text>-text>",
+        ] {
+            let clean = plugin_text(nested);
+            assert!(!clean.contains(OPEN) && !clean.contains(CLOSE), "{nested} -> {clean}");
+        }
+    }
 }

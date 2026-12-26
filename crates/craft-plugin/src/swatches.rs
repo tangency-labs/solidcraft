@@ -37,8 +37,32 @@ pub struct Report {
 
 /// Only `oneOf` options of entry properties carry swatches. The reader receives checked paths;
 /// archive callers look up bytes in their already checked package, folder callers use `read_file`.
-pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Report {
+/// `free` says how many bytes of memory are free, asked before each picture is decoded ([`fits`]).
+pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<u8>, String>, free: impl Fn() -> Option<u64>) -> Report {
     let mut report = Report::default();
+    report.warnings = each(entries, |key, path, kept_side| {
+        let image = decode_kept(path, &read(path)?, kept_side, free())?;
+        let accepted = if key == IMAGE_KEY { &mut report.pictures } else { &mut report.images };
+        accepted.entry(path.to_owned()).or_insert(image);
+        Ok(())
+    });
+    report
+}
+
+/// How many bytes at a picture's start tell its file type.
+pub const START: u64 = 32;
+
+/// The warnings [`check`] can give with nothing decoded, for a package nobody has approved yet:
+/// `start` reads the first [`START`] bytes of the named file. A picture whose start is right and
+/// whose rest is broken shows up when the package is checked or installed.
+pub fn check_starts(entries: &[crate::Entry], mut start: impl FnMut(&str) -> Result<Vec<u8>, String>) -> Vec<String> {
+    each(entries, |_, path, _| of_type(path, &start(path)?).map(|_| ()))
+}
+
+/// Calls `accept` with each file the options name, once for each annotation: its key, its path and
+/// the size its picture is kept at. The warnings say what was left out and why.
+fn each(entries: &[crate::Entry], mut accept: impl FnMut(&str, &str, u32) -> Result<(), String>) -> Vec<String> {
+    let mut warnings = Vec::new();
     let mut seen = BTreeSet::new();
     for entry in entries {
         for property in entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()) {
@@ -46,25 +70,20 @@ pub fn check(entries: &[crate::Entry], mut read: impl FnMut(&str) -> Result<Vec<
                 for (key, kept_side, what) in [(KEY, SWATCH_KEPT_SIDE, "swatch"), (IMAGE_KEY, IMAGE_KEPT_SIDE, "image")] {
                     let Some(annotation) = option.get(key) else { continue };
                     let Some(path) = annotation.as_str() else {
-                        report.warnings.push(format!("{key}: expected a package PNG or JPEG path; {what} omitted"));
+                        warnings.push(format!("{key}: expected a package PNG or JPEG path; {what} omitted"));
                         continue;
                     };
                     if !seen.insert((key, path)) {
                         continue;
                     }
-                    let image = format_for(path).and_then(|_| read(path)).and_then(|bytes| decode_kept(path, &bytes, kept_side));
-                    match image {
-                        Ok(image) => {
-                            let accepted = if key == IMAGE_KEY { &mut report.pictures } else { &mut report.images };
-                            accepted.entry(path.to_owned()).or_insert(image);
-                        }
-                        Err(why) => report.warnings.push(format!("{key} {path}: {why}; {what} omitted")),
+                    if let Err(why) = format_for(path).and_then(|_| accept(key, path, kept_side)) {
+                        warnings.push(format!("{key} {path}: {why}; {what} omitted"));
                     }
                 }
             }
         }
     }
-    report
+    warnings
 }
 
 fn format_for(path: &str) -> Result<image::ImageFormat, String> {
@@ -81,43 +100,63 @@ fn format_for(path: &str) -> Result<image::ImageFormat, String> {
 }
 
 /// Decodes a swatch, any size, kept at most 256 pixels on a side. A misleading suffix cannot
-/// enable another decoder.
-pub fn decode(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
-    decode_kept(path, bytes, SWATCH_KEPT_SIDE)
+/// enable another decoder. `free` is the free memory in bytes ([`fits`]).
+pub fn decode(path: &str, bytes: &[u8], free: Option<u64>) -> Result<Swatch, String> {
+    decode_kept(path, bytes, SWATCH_KEPT_SIDE, free)
 }
 
 /// The same decoding for an `x-solidcraft-image` picture, kept at most 512 pixels on a side.
-pub fn decode_image(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
-    decode_kept(path, bytes, IMAGE_KEPT_SIDE)
+pub fn decode_image(path: &str, bytes: &[u8], free: Option<u64>) -> Result<Swatch, String> {
+    decode_kept(path, bytes, IMAGE_KEPT_SIDE, free)
 }
 
 /// The same decoding for a picture in a plugin panel, kept at most 1024 pixels on a side.
-pub fn decode_panel_picture(path: &str, bytes: &[u8]) -> Result<Swatch, String> {
-    decode_kept(path, bytes, PANEL_KEPT_SIDE)
+pub fn decode_panel_picture(path: &str, bytes: &[u8], free: Option<u64>) -> Result<Swatch, String> {
+    decode_kept(path, bytes, PANEL_KEPT_SIDE, free)
 }
 
-/// Decodes `bytes` whatever their size and the picture's. A picture whose pixels the computer
-/// cannot hold is refused with a message, never an abort: the memory for the pixels the header
-/// claims is reserved, fallibly, before the decoder allocates it.
-fn decode_kept(path: &str, bytes: &[u8], kept_side: u32) -> Result<Swatch, String> {
+/// The memory decoding one pixel may take at once: the file's own colour type, up to 8 bytes, its
+/// RGBA copy and what scaling it needs.
+const PIXEL_BYTES: u64 = 16;
+
+/// Whether the computer has the memory to decode a `width` × `height` picture: compared with the
+/// `free` bytes, and where those are not known, reserved fallibly. A picture that does not fit is
+/// refused with a message, never an abort; there is no other limit.
+pub fn fits(width: u32, height: u32, free: Option<u64>) -> Result<(), String> {
+    let needed = (u64::from(width) * u64::from(height)).saturating_mul(PIXEL_BYTES);
+    if let Some(free) = free {
+        if needed > free {
+            let mb = |bytes: u64| bytes.div_ceil(1 << 20);
+            return Err(format!("decoding a {width} × {height} picture needs up to {} MB of memory, and {} MB is free", mb(needed), free >> 20));
+        }
+        return Ok(());
+    }
+    let mut probe: Vec<u8> = Vec::new();
+    usize::try_from(needed)
+        .ok()
+        .and_then(|needed| probe.try_reserve_exact(needed).ok())
+        .ok_or_else(|| format!("not enough memory to decode a {width} × {height} picture"))
+}
+
+/// The file type `path` names, when `bytes`, a file's start or all of it, are of that type.
+fn of_type(path: &str, bytes: &[u8]) -> Result<image::ImageFormat, String> {
     let format = format_for(path)?;
     if image::guess_format(bytes).map_err(|e| e.to_string())? != format {
         return Err("contents do not match the PNG or JPEG file type".into());
     }
+    Ok(format)
+}
+
+/// Decodes `bytes` whatever their size and the picture's, when its pixels fit the free memory.
+fn decode_kept(path: &str, bytes: &[u8], kept_side: u32, free: Option<u64>) -> Result<Swatch, String> {
+    let format = of_type(path, bytes)?;
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     reader.no_limits();
     let (width, height) = reader.into_dimensions().map_err(|e| format!("invalid image: {e}"))?;
     if width == 0 || height == 0 {
         return Err("an image needs at least one pixel on each side".into());
     }
-    // Decoding may hold the file's own colour type and the RGBA copy at once.
-    let needed = usize::try_from(u64::from(width) * u64::from(height))
-        .ok()
-        .and_then(|pixels| pixels.checked_mul(8))
-        .ok_or_else(|| format!("a {width} × {height} picture is more than this computer can address"))?;
-    let mut probe: Vec<u8> = Vec::new();
-    probe.try_reserve_exact(needed).map_err(|_| format!("not enough memory to decode a {width} × {height} picture"))?;
-    drop(probe);
+    fits(width, height, free)?;
     let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     reader.no_limits();
     let mut pixels = reader.decode().map_err(|e| format!("invalid image: {e}"))?.into_rgba8();

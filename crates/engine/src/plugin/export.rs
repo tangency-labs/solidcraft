@@ -163,7 +163,8 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
 fn write_archive(path: &str, bytes: &[u8], overwrite: bool) -> Result<Vec<String>> {
     use solidcraft_io::safe_zip::{self, Error};
     // Any number of entries and any size: the archive came from the exporter's own memory, so its
-    // files fit what the computer could give; writing them is checked by the disk.
+    // files fit what the computer could give, and what they unpack to is compared with the free
+    // memory; writing them is checked by the disk.
     const LIMITS: safe_zip::Limits = safe_zip::Limits { max_entries: usize::MAX, max_entry_bytes: u64::MAX, max_total_bytes: u64::MAX };
     let files = safe_zip::read(bytes, LIMITS).map_err(|error| match error {
         Error::TooManyEntries(_) | Error::EntryTooLarge { .. } | Error::TooLarge { .. } => HostError::LimitExceeded { limit: error.to_string() },

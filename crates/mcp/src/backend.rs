@@ -231,6 +231,8 @@ pub struct Headless {
     /// The design as the last step's `delta` left it ([`Backend::step_state`]): the next one
     /// measures only the bodies that are not the very same as there.
     last_step: Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>>,
+    /// Set by the client's cancel of the call under way ([`Backend::set_cancel_flag`]).
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for Headless {
@@ -249,7 +251,13 @@ impl Headless {
             }
             Err(e) => session.log.push(format!("image host unavailable: {e}")),
         }
-        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(), last_step: None }
+        Headless {
+            session,
+            view: StandardView::Iso,
+            panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(),
+            last_step: None,
+            cancel: None,
+        }
     }
     pub fn with_panels(mut self, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend) -> Self {
         self.panels = Ok(panels);
@@ -462,12 +470,63 @@ impl Headless {
         {
             self.session.param_check = value.as_str().and_then(ParamCheck::parse).ok_or("`param_check` must be off, warn or strict")?;
         }
-        let reply = self.call_at_current_level(method, p);
+        let reply = match self.cancel.clone().filter(|_| self.runs_plugin(method, &p)) {
+            Some(cancel) => cancellable(&cancel, || self.call_at_current_level(method, p)),
+            None => self.call_at_current_level(method, p),
+        };
         self.session.param_check = own;
         reply
     }
+    /// Whether the call runs or installs a plugin, alone or as one of its steps. A plugin has no
+    /// time limit, so the client's cancel is what ends one that never does.
+    fn runs_plugin(&self, method: &str, p: &Value) -> bool {
+        let is_plugin = |step: &Value| {
+            step_command(step)
+                .and_then(|id| id.split_once('.'))
+                .is_some_and(|(group, _)| group == "plugin" || self.session.plugin_state.packages.contains_key(group))
+        };
+        match method {
+            "engine.execute" | "command" => is_plugin(p),
+            "engine.batch" | "engine.script" => {
+                p.as_array().or_else(|| p.get("commands").and_then(Value::as_array)).is_some_and(|steps| steps.iter().any(is_plugin))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Runs `call` so that it stops at its next check once `cancel` is set: the flag is looked at beside
+/// it, as the call itself may never return.
+#[cfg(not(target_arch = "wasm32"))]
+fn cancellable<R>(cancel: &std::sync::atomic::AtomicBool, call: impl FnOnce() -> R) -> R {
+    use solidcraft_engine::doc::progress::{Progress, watch};
+    use std::sync::mpsc::RecvTimeoutError;
+    let progress = std::sync::Arc::new(Progress::default());
+    let (ended, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let watched = progress.clone();
+        let look = std::thread::Builder::new().name("mcp-cancel".into()).spawn_scoped(scope, move || {
+            while wait.recv_timeout(std::time::Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+                // Asked again while a write that must finish is under way.
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    watched.cancel();
+                }
+            }
+        });
+        // Without the thread the call runs as it always did, to its end.
+        let reply = if look.is_ok() { watch(progress, call) } else { call() };
+        drop(ended);
+        reply
+    })
+}
+#[cfg(target_arch = "wasm32")]
+fn cancellable<R>(_cancel: &std::sync::atomic::AtomicBool, call: impl FnOnce() -> R) -> R {
+    call()
 }
 impl Backend for Headless {
+    fn set_cancel_flag(&mut self, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel = cancel;
+    }
     fn supports_plugin_tools(&mut self) -> bool {
         true
     }

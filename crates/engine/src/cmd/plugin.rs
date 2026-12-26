@@ -87,7 +87,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad("plugin.inspect", e.to_string()))
 }
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
-    use plugin::install::{InstallError, read_zip, unpack};
+    use plugin::install::{InstallError, open, open_zip};
     // Serde also accepts sequences for structs; approvals must use the declared object shape.
     if !p.is_object() {
         return Err(bad("plugin.install", "parameters must be an object"));
@@ -111,33 +111,41 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         }
         .into());
     }
-    let (zip, source): (Vec<u8>, Option<(plugin::github::Source, String)>) = match (p.path.as_deref(), p.url.as_deref()) {
-        (Some(path), None) => (read_zip(path).map_err(crate::EngineError::Other)?, None),
-        (None, Some(_)) if !plugin::install::NETWORK_INSTALLS => return Err(plugin::install::network_install_refused().into()),
-        (None, Some(url)) => {
-            let source = plugin::github::Source::parse(url)?;
-            if !p.dry_run && (p.approval.as_ref().is_none_or(String::is_empty) || p.archive.as_ref().is_none_or(String::is_empty)) {
-                return Err(craft_plugin::HostError::InvalidInput {
-                    field: "approval".into(),
-                    reason: "URL installation needs approval and archive from a reviewed dry_run".into(),
+    // A downloaded `.zip` stays on the disk while it is read; dropping this removes it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let fetched;
+    let (zip, source): (Box<dyn solidcraft_io::vfs::ReadSeek + Send>, Option<(plugin::github::Source, String)>) =
+        match (p.path.as_deref(), p.url.as_deref()) {
+            (Some(path), None) => (open_zip(path).map_err(crate::EngineError::Other)?, None),
+            (None, Some(_)) if !plugin::install::NETWORK_INSTALLS => return Err(plugin::install::network_install_refused().into()),
+            (None, Some(url)) => {
+                let source = plugin::github::Source::parse(url)?;
+                if !p.dry_run && (p.approval.as_ref().is_none_or(String::is_empty) || p.archive.as_ref().is_none_or(String::is_empty)) {
+                    return Err(craft_plugin::HostError::InvalidInput {
+                        field: "approval".into(),
+                        reason: "URL installation needs approval and archive from a reviewed dry_run".into(),
+                    }
+                    .into());
                 }
-                .into());
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let client = s.plugin_state.http.clone().unwrap_or_default();
+                    let (package, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
+                    fetched = package;
+                    let zip = std::fs::File::open(fetched.path()).map_err(|e| crate::EngineError::Other(e.to_string()))?;
+                    (Box::new(zip), Some((source, offer.version)))
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = source;
+                    return Err(failed(InstallError::NoPluginsFolder));
+                }
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let client = s.plugin_state.http.clone().unwrap_or_default();
-                let (zip, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
-                (zip, Some((source, offer.version)))
+            _ => {
+                return Err(craft_plugin::HostError::InvalidInput { field: "url".into(), reason: "provide exactly one of path or url".into() }.into());
             }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = source;
-                return Err(failed(InstallError::NoPluginsFolder));
-            }
-        }
-        _ => return Err(craft_plugin::HostError::InvalidInput { field: "url".into(), reason: "provide exactly one of path or url".into() }.into()),
-    };
-    let mut plugin = unpack(&zip).map_err(failed)?;
+        };
+    let mut plugin = open(zip).map_err(failed)?;
     if let Some((_, version)) = &source
         && plugin.manifest.version.strip_prefix('v').unwrap_or(&plugin.manifest.version) != version
     {
@@ -196,6 +204,8 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         // Its entries resolve at once, as an inspected package's do.
         s.plugin_state.packages.insert(manifest.id.clone(), folder.to_string_lossy().into_owned());
     }
+    // Nothing is decoded before the user approved the package; installed, its pictures are checked.
+    let param_warnings = if installed { plugin.swatch_warnings() } else { plugin.review_warnings() };
     let runtime = manifest.runtime.as_ref();
     let keys = |kind: craft_plugin::shader::ShaderKind| -> Vec<String> {
         manifest.shaders.iter().filter(|shader| shader.kind == kind).map(|shader| format!("{}/{}", manifest.id, shader.id)).collect()
@@ -235,7 +245,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         replaces,
         installed,
         folder: folder.to_string_lossy().into_owned(),
-        param_warnings: plugin.swatch_warnings(),
+        param_warnings,
     })
     .map_err(|e| bad("plugin.install", e.to_string()))
 }
