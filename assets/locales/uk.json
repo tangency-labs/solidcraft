@@ -3312,7 +3312,7 @@
   "prefs.browser_hover_shows_origin": "Показувати елемент початку координат під вказівником у браузері",
   "prefs.browser_hover_shows_origin_help": "Наведення на площину, вісь або точку початку координат у браузері показує її у виді, навіть якщо вона прихована. Вимкнено: підсвічується лише площина початку координат, яка вже показана.",
   "prefs.browser_reveal_on_hover": "Показувати в браузері при наведенні",
-  "prefs.browser_scroll_wheel": "Коліщатко прокрутки в браузері",
+  "prefs.browser_scroll_wheel": "Коліщатко прокрутки",
   "prefs.browser_scroll_wheel.always_pan": "Завжди панорамувати",
   "prefs.browser_scroll_wheel.always_zoom": "Завжди масштабувати",
   "prefs.browser_scroll_wheel.automatic": "Автоматично",

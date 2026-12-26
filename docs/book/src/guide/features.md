@@ -838,6 +838,32 @@ delete one. They are saved with the design. Scripts use `inspect.section.save` (
 `inspect.section.show` and `inspect.section.delete` (each by `section`),
 `inspect.section.rename` (`section` and the new `name`) and `inspect.section.list`.
 
+### Following a reference
+
+A saved plane is **Fixed** in world coordinates by default. To inspect a moving part, pick a
+construction plane or axis, a planar face, a bore or an edge and choose **Follow reference**.
+If you used several picks to position the cut, the first supported pick carries the frame.
+For a construction plane or axis shared by several copies, choose the **Instance** to follow.
+Moving the section changes only the view. Saving a copy keeps the original section on show.
+When adding cuts, coincident fixed planes share a slot. Attached planes with different saved
+sources can move apart, so each uses its own slot even when the cuts initially coincide.
+
+In **Analysis**, edit a saved section and choose **Reattach** to preview a new support with
+the same local position, orientation and distance. Select **Keep current world position**
+before picking to preserve the cut where it is. **Detach** fixes the current cut in place.
+**Save** applies the edit. Cancel keeps the old reference. A warning on the row means that
+the support or distance can no longer be resolved. The view shows the last cut until you
+repair the reference or restore the original geometry.
+
+For a construction plane called Bore, use `{"plane":"Bore","follow":true,"save":"Inside"}`
+with `inspect.section`. For one particular copy use `{"follow":{"feature":12,"path":[4,9]},"save":"Inside"}`
+with the feature ID and full path of occurrence IDs. A pick such as `{"body":"Block","face":2}`
+or `{"body":"Block","edge":1}` in `follow` uses the current display body and zero-based index
+once. Subsequent rebuilds use the stored topology and path. An explicit `plane` object sets
+the initial world position and direction. The saved `offset` can be a length expression.
+`inspect.section.list` returns the saved section ID and reports `reference` and `stale`
+for attached planes.
+
 ## Comparing two bodies
 
 **Compare Bodies** (`inspect.compare`) lays two versions of one part over each other, such as a

@@ -1816,7 +1816,7 @@
     "prefs.browser_history_without_folder": "Cronologia senza cartella",
     "prefs.browser_hover_shows_origin": "Mostra l'elemento Origine sotto il puntatore nella Struttura",
     "prefs.browser_hover_shows_origin_help": "Passare sopra un piano, un asse o un punto dell'Origine nella Struttura lo mostra nella vista, anche quando è nascosto. Disattivato: si illumina solo un piano dell'origine già visibile.",
-    "prefs.browser_scroll_wheel": "Rotellina di scorrimento nella Struttura",
+    "prefs.browser_scroll_wheel": "Rotellina di scorrimento",
     "prefs.browser_scroll_wheel.always_pan": "Sempre panoramica",
     "prefs.browser_scroll_wheel.always_zoom": "Sempre zoom",
     "prefs.browser_scroll_wheel.automatic": "Automatico",
