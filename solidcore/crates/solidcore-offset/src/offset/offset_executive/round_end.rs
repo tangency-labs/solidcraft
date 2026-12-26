@@ -587,7 +587,7 @@ mod tests {
     fn the_corner_of_two_curved_offsets_is_where_they_meet() {
         let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
         let side = v(1.0, 0.0);
-        for d in [0.5, 2.1, 3.34, 3.9] {
+        for d in [0.5_f64, 2.1, 3.34, 3.9] {
             let groove = 4.0 - ((5.0 + d) * (5.0 + d) - (3.0 + d) * (3.0 + d)).sqrt();
             let bulge = 4.0 - ((5.0 - d) * (5.0 - d) - (3.0 - d) * (3.0 - d)).sqrt();
             for (lean, bend, want) in [(0.8, 0.2, groove), (-0.8, -0.2, bulge)] {
