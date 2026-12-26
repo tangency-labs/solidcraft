@@ -43757,6 +43757,204 @@ fn a_second_diagonals_round_after_the_first_shrinks_to_the_crossing_of_two_cross
     assert!(at_5 < at_3 && at_3 < bare, "{bare} {at_3} {at_5}");
 }
 
+/// Two cylinders of radius `bar_radius` whose axes cross at the origin `degrees` apart in the
+/// plane y = 0, joined, and the pieces of the ellipse in the narrower angle between them (in the
+/// plane halfway between the axes), which the two seams, `seams` degrees round each axis from the
+/// crossing plane, cut up. The joined faces turn tangent at y = +-`bar_radius` on the y axis.
+fn slanted_pipes(bar_radius: f64, degrees: f64, seams: [f64; 2]) -> (Body, Vec<usize>) {
+    use solidcore::topology::edge;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let pipe = |lean: f64, seam: f64, start: f64, length: f64| {
+        let body = make_cylinder(
+            [0.0, 0.0, start * bar_radius],
+            bar_radius,
+            length * bar_radius,
+        )
+        .unwrap();
+        let (sin, cos) = (det::sin(lean), det::cos(lean));
+        let (s, c) = (det::sin(seam.to_radians()), det::cos(seam.to_radians()));
+        // turned about its own axis, then leaned from z towards x (images of x, y and z)
+        body.transform(&[
+            [cos * c, s, -sin * c, 0.0],
+            [-cos * s, c, sin * s, 0.0],
+            [sin, 0.0, cos, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        body
+    };
+    let angle = degrees.to_radians();
+    let upright = pipe(0.0, seams[0], -8.0, 16.0);
+    let slanted = pipe(angle, seams[1], -7.5, 17.0);
+    let body = boolean(upright, slanted, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let slope = det::cos(angle / 2.0) / det::sin(angle / 2.0);
+    let (k, brep) = kernel_copy(&body);
+    let creases = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter(|&(_, &e)| {
+            let curve = edge::curve(&brep, e).unwrap().unwrap();
+            let interval = edge::interval(&brep, e).unwrap();
+            [0.25, 0.5, 0.75].into_iter().all(|t| {
+                let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                (p.z - slope * p.x).abs() < 1e-6 * bar_radius
+            })
+        })
+        .map(|(i, _)| i)
+        .collect();
+    (body, creases)
+}
+
+/// #40911: the edge between two equal pipes that cross at a slant, rounded. Each round is widest
+/// in the crossing plane and fades to a point where the pipes are tangent. Its surface was exact,
+/// but one of its weights came out just above zero, which threw its control points so far that
+/// the net doubled back and the check refused the body. Which angles failed followed the places
+/// where the seams cut the edge, so the second pipe's seam is turned as well.
+///
+/// The volume added is that between the pipes and the ball's envelope, by symmetry eight times
+/// the integral over 0 < phi < pi/2 and rho > R of rho (z(phi, rho) - rho cos(phi) cot(a/2)),
+/// where positive: a is the angle between the axes and z the least of
+/// (R + r) cos(psi) cot(a/2) - sqrt(r^2 - |rho e(phi) - (R + r) e(psi)|^2) over the ball's
+/// centres psi. The values were integrated outside the kernel by Gauss-Legendre quadrature.
+#[test]
+fn rounds_between_equal_pipes_that_cross_at_a_slant_build_wherever_the_seams_lie() {
+    all_fixes();
+    let app = [35.13, 35.13];
+    for (bar_radius, radius, degrees, seams, added) in [
+        (10.0, 1.0, 28.0, app, 55.750_259_177),
+        (10.0, 1.0, 30.0, app, 50.862_332_003),
+        (10.0, 1.0, 32.0, app, 46.562_881_996),
+        (10.0, 1.0, 50.0, app, 23.043_383_923),
+        (10.0, 1.0, 60.0, app, 16.104_898_648),
+        (10.0, 0.5, 30.0, app, 12.871_860_703),
+        (10.0, 2.0, 30.0, app, 198.448_441_529),
+        (10.0, 3.0, 30.0, app, 435.256_998_854),
+        (8.0, 0.8, 30.0, app, 26.041_513_985),
+        (15.0, 1.0, 30.0, app, 76.918_608_814),
+        (10.0, 1.0, 30.0, [35.13, 95.0], 50.862_332_003),
+        (10.0, 1.0, 30.0, [35.13, 200.0], 50.862_332_003),
+        (10.0, 1.0, 30.0, [35.13, 305.0], 50.862_332_003),
+    ] {
+        let row = format!("{bar_radius} {radius} {degrees} {seams:?}");
+        let (body, creases) = slanted_pipes(bar_radius, degrees, seams);
+        let before = volume(&body);
+        let made = blend(
+            &body,
+            Blend::Round,
+            &creases,
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|error| panic!("{row}: {error:?}"));
+        assert!(made.dropped.iter().all(|&dropped| !dropped), "{row}");
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{row}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1, "{row}");
+        let got = volume(&body) - before;
+        assert!(
+            (got - added).abs() < 1e-6 * added,
+            "{row}: {got} vs {added}"
+        );
+    }
+}
+
+/// #41228: the rim of a hole drilled at a slant into a flat face, rounded. It is the fault of
+/// [`rounds_between_equal_pipes_that_cross_at_a_slant_build_wherever_the_seams_lie`] on the
+/// everyday part: the ball's centre runs on an ellipse here too. In the app, holes leaning 51 to 57
+/// degrees from square were refused at every radius, while 50 and 58 degrees built. Which angles
+/// failed followed the place where the hole's seam cuts the rim; here seven of the nine rows did.
+///
+/// The volume taken off lies between the rim and the ball's envelope. By the divergence theorem
+/// about the point where the hole's axis meets the face it is a third of the flux through the
+/// round and the strip of the hole's wall (the face gives nothing), integrated outside the
+/// kernel: 4096 places round the hole, Gauss-Legendre across the ball's arc.
+#[test]
+fn the_rim_of_a_hole_drilled_at_a_slant_rounds_at_every_angle() {
+    use solidcore::topology::edge;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let top = 30.0;
+    // hole radius, round, degrees from square, the way the hole leans, the volume taken off
+    for (hole_radius, radius, degrees, lean, taken) in [
+        (5.0, 1.0, 51.0_f64, 0.0_f64, 18.180_405_554),
+        (5.0, 1.0, 53.0, 0.0, 19.501_434_151),
+        (5.0, 1.0, 55.0, 0.0, 20.979_353_633),
+        (5.0, 1.0, 57.0, 0.0, 22.640_951_303),
+        (5.0, 0.1, 53.0, 0.0, 0.189_205_700),
+        (5.0, 0.5, 53.0, 0.0, 4.794_682_968),
+        (5.0, 2.0, 53.0, 0.0, 80.587_354_845),
+        (4.0, 1.0, 52.0, 30.0, 15.184_237_733),
+        (4.0, 1.0, 54.0, 75.0, 16.307_638_326),
+    ] {
+        let row = format!("{hole_radius} {radius} {degrees} {lean}");
+        let drill = make_cylinder([0.0, 0.0, -100.0], hole_radius, 200.0).unwrap();
+        let (sin, cos) = (
+            det::sin(degrees.to_radians()),
+            det::cos(degrees.to_radians()),
+        );
+        let (s, c) = (det::sin(lean.to_radians()), det::cos(lean.to_radians()));
+        // the seam as far round as the app puts it
+        let (seam_sin, seam_cos) = (
+            det::sin(35.13_f64.to_radians()),
+            det::cos(35.13_f64.to_radians()),
+        );
+        drill
+            .transform(&[
+                [seam_cos, seam_sin, 0.0, 0.0],
+                [-seam_sin, seam_cos, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        // leaned from z towards x, then turned about z (images of x, y and z, and the origin)
+        drill
+            .transform(&[
+                [cos * c, cos * s, -sin, 0.0],
+                [-s, c, 0.0, 0.0],
+                [sin * c, sin * s, cos, 0.0],
+                [0.0, 0.0, top, 1.0],
+            ])
+            .unwrap();
+        let block = make_box([-60.0, -60.0, 0.0], [120.0, 120.0, top]).unwrap();
+        let body = boolean(block, drill, BooleanOp::Subtract).unwrap().unwrap();
+        let (k, brep) = kernel_copy(&body);
+        let rim: Vec<usize> = brep
+            .edge_list()
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| {
+                let curve = edge::curve(&brep, e).unwrap().unwrap();
+                let interval = edge::interval(&brep, e).unwrap();
+                [0.25, 0.5, 0.75].into_iter().all(|t| {
+                    let p = curve.evaluate_point(&k, interval.evaluate(t)).unwrap();
+                    (p.z - top).abs() < 1e-6 && p.x.abs() < 50.0 && p.y.abs() < 50.0
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!rim.is_empty(), "{row}");
+        let before = volume(&body);
+        let made = blend(&body, Blend::Round, &rim, &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|error| panic!("{row}: {error:?}"));
+        assert!(made.dropped.iter().all(|&dropped| !dropped), "{row}");
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{row}: {check:?}");
+        let got = before - volume(&body);
+        assert!(
+            (got - taken).abs() < 1e-6 * taken,
+            "{row}: {got} vs {taken}"
+        );
+    }
+}
+
 /// #37786: the four crease pieces of [`crossed_cylinders`] chamfered in one blend. A chamfer runs
 /// on constant offsets, so it narrows to the crossing as a round does, and the corner there is the
 /// pinch. This was refused with "Fillet Corner Error: Unable to Make Topology". The pieces meet
