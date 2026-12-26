@@ -3338,9 +3338,9 @@ impl Surface {
 
     /// Whether two sides of the surface whose squared distance is `gap_square` can be one seam:
     /// their distance is within the intersection tolerance of two edges of the surface's face
-    /// (twice its zone tolerance), or within the rounding of their coordinates, for which
-    /// `scaled_zero`, `SM_EFF_ZERO * (1 + max |P|)`, stands as a length. Farther apart the
-    /// sides are two curves with a slit between them.
+    /// (twice its zone tolerance) and the rounding of their coordinates, for which `scaled_zero`,
+    /// `SM_EFF_ZERO * (1 + max |P|)`, stands as a length. Farther apart the sides are two curves
+    /// with a slit between them.
     ///
     /// Not upstream: [`Surface::is_periodic`] compares the squared gap with `scaled_zero`,
     /// which admits gaps of `1e-6 sqrt(1 + max |P|)`: 4.5e-4 at 2e5 from the origin. A tube
@@ -3348,12 +3348,14 @@ impl Surface {
     /// a closed one, and its face reported a crossed and a missing seam (#32255). At the default
     /// tolerance this changes no answer within 399 of the origin.
     fn sides_are_one_curve(&self, k: &Kernel, gap_square: f64, scaled_zero: f64) -> bool {
-        let within = |tol: f64| gap_square <= tol * tol;
-        if within(scaled_zero) || within(xsect_tol_3d(k, SmallTopoType::NormalSize)) {
-            return true;
-        }
+        let within = |xsect_tol: f64| {
+            let tol = xsect_tol + scaled_zero;
+            gap_square <= tol * tol
+        };
         // (a face whose tolerance is not known proves no slit)
-        zone_tol_3d(k, self).map_or(true, |zone| within(xsect_tol_3d_from_zones(k, zone, zone)))
+        within(xsect_tol_3d(k, SmallTopoType::NormalSize))
+            || zone_tol_3d(k, self)
+                .map_or(true, |zone| within(xsect_tol_3d_from_zones(k, zone, zone)))
     }
 
     /// Whether the surface over `uv_domain` (default the natural domain) degenerates
