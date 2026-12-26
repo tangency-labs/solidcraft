@@ -4494,6 +4494,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
                 to_document,
             });
         }
+        crate::preview::mark_drawn_planes(&mut built, s);
         built.stopped = stopped;
         built.placed = placed;
         built.plugin_view = plugin_view;
@@ -4540,6 +4541,7 @@ fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, s
                 b.scene.ghost.clear();
             }
             b.bounds = crate::preview::state_bounds(after);
+            crate::preview::cover_plane_faces(&mut b, preview);
             // The joints the preview posed: what a reader of the pose sees the preview show.
             b.joints = preview.joints.clone();
             b.routes = preview.routes.take();

@@ -18387,7 +18387,7 @@ mod refused_ok_tests {
         )
         .expect("the angled plane previews");
 
-        assert!(!preview.scene.xray.is_empty(), "the preview contains the translucent construction plane");
+        assert_eq!(preview.planes.len(), 1, "the preview contains the construction plane");
     }
 
     /// #17274: a sketch line alone, Plane left empty, previews the tilted plane as a picked plane
@@ -18432,8 +18432,9 @@ mod refused_ok_tests {
             hidden_edge: [0, 0, 0, 255],
         };
         let built = crate::preview::compute(&app.session, &commands, colors).expect("the tilted plane previews");
-        // Two triangles of the 20 mm square, drawn see-through as the plane from a base is.
-        assert_eq!(built.scene.xray.len(), 6 * crate::gpu::TRI_SIZE, "the preview contains the translucent construction plane");
+        // One plane for the view to draw, as the plane from a base is.
+        let [shown] = built.planes.as_slice() else { panic!("one previewed plane: {:?}", built.planes) };
+        assert_eq!(shown.plane, plane, "the preview contains the construction plane");
     }
 
     /// #20233: with only a body edge picked as the axis, Plane at Angle makes its plane without a

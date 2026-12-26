@@ -6882,6 +6882,39 @@ fn preview_points(app: &SolveApp) -> &[Vec3] {
     if app.dialog.is_some() && app.preview.active && !app.preview.rolled_back { &app.preview.points } else { &[] }
 }
 
+/// The construction planes the preview makes or moves, while it is shown, each with the quad it is
+/// drawn as: where and as large as [`construction_quads`] draws the plane once it is made, so OK
+/// doesn't move it (#35251). A plane the preview only moves stays hidden while it is hidden, and
+/// one the view already draws at that place is left to it.
+pub(crate) fn preview_plane_quads(app: &SolveApp) -> Vec<(&crate::preview::PreviewPlane, [Vec3; 4])> {
+    if !app.preview.active || app.preview.rolled_back {
+        return Vec::new();
+    }
+    let edited = app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
+    let planes: Vec<_> = app
+        .preview
+        .planes
+        .iter()
+        .filter(|p| match app.session.doc.feature(p.feature) {
+            Some(f) if edited != Some(f.id) => !p.drawn && app.session.construction_visible(&f.name),
+            // The plane being edited, or one the preview makes.
+            _ => true,
+        })
+        .collect();
+    if planes.is_empty() {
+        return Vec::new();
+    }
+    let h = origin_size(app.cam.half_height()) * 1.2;
+    let bodies = body_bounds(app, &crate::open_meshing::shown_world(app));
+    planes
+        .into_iter()
+        .map(|p| {
+            let auto = auto_plane_extent(&p.plane, h, &bodies, p.face.as_ref());
+            (p, plane_quad(&p.plane, crate::plane_resize::extent(app, p.feature, auto)))
+        })
+        .collect()
+}
+
 /// The construction axes the dialog's preview makes or moves, while that preview is shown, as
 /// segments the length a construction axis is drawn: an axis's dialog shows its axis before OK, as
 /// a plane's shows its plane.
@@ -6975,11 +7008,14 @@ fn construction_planes_where(shown: &ShownSession<'_>, keep: impl Fn(u64, &str) 
         .into_iter()
         .map(|(id, name, pl)| {
             let auto = auto_plane_extent(&pl, h, &bodies, faces.get(&name));
-            let [x0, y0, x1, y1] = crate::plane_resize::extent(app, id, auto);
-            let q = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
-            (name, Some(id), pl.normal(), q.map(|p| pl.to_world(p)))
+            (name, Some(id), pl.normal(), plane_quad(&pl, crate::plane_resize::extent(app, id, auto)))
         })
         .collect()
+}
+
+/// The corners of rectangle `[x0, y0, x1, y1]` of a plane, in the world.
+fn plane_quad(pl: &Plane, [x0, y0, x1, y1]: [f64; 4]) -> [Vec3; 4] {
+    [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)].map(|p| pl.to_world(p))
 }
 
 /// Whether the Browser or History row under the pointer names this shown plane: a Browser plane
@@ -7077,20 +7113,8 @@ fn plane_face_covers(
     let mut covers = std::collections::HashMap::new();
     for (name, body, faces) in solidcraft_engine::view::construction_plane_faces(&app.session) {
         let (Some(pl), Some(b)) = (planes.get(&name), st.body(&body)) else { continue };
-        let mesh = b.mesh();
-        let mut r = solidcraft_engine::geom::Aabb2::EMPTY;
-        for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-            if faces.contains(&(*f as usize))
-                && let Some(tri) = mesh.tri(t)
-            {
-                for p in tri {
-                    r.add(pl.to_local(p));
-                }
-            }
-        }
-        if !r.is_empty() {
-            let size = r.size();
-            covers.insert(name, r.inflated(size.x.max(size.y) * 0.1));
+        if let Some(cover) = face_cover(pl, &b.mesh(), &faces) {
+            covers.insert(name, cover);
         }
     }
     let covers = std::sync::Arc::new(covers);
@@ -7098,6 +7122,23 @@ fn plane_face_covers(
         *g = Some((st.clone(), covers.clone()));
     }
     covers
+}
+
+/// The rectangle in `pl` that covers `faces` of `mesh` seen along the plane's normal, with a tenth
+/// of its size to spare round it (`None` when they have no triangle).
+pub(crate) fn face_cover(pl: &Plane, mesh: &solidcraft_engine::geom::Mesh, faces: &[usize]) -> Option<solidcraft_engine::geom::Aabb2> {
+    let mut r = solidcraft_engine::geom::Aabb2::EMPTY;
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        if faces.contains(&(*f as usize))
+            && let Some(tri) = mesh.tri(t)
+        {
+            for p in tri {
+                r.add(pl.to_local(p));
+            }
+        }
+    }
+    let size = r.size();
+    (!r.is_empty()).then(|| r.inflated(size.x.max(size.y) * 0.1))
 }
 
 /// The rectangle in `pl` that covers box `b` seen along the plane's normal, with a tenth of its
@@ -11321,6 +11362,9 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     for (a, b) in preview_axis_segments(app) {
         [a.x, a.y, a.z, b.x, b.y, b.z].map(f64::to_bits).hash(&mut h);
     }
+    for (plane, q) in preview_plane_quads(app) {
+        (plane.color, q.map(|p| [p.x, p.y, p.z].map(f64::to_bits))).hash(&mut h);
+    }
     // The routes' centrelines follow the shown placements (a drag moves them) and the routes
     // themselves (a command makes or edits one), so both belong to the key.
     routes.len().hash(&mut h);
@@ -12062,6 +12106,18 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let r = view_size * 0.04;
             for d in [Vec3::X, Vec3::Y, Vec3::Z] {
                 sc.line((*p - d * r).to_f32(), (*p + d * r).to_f32(), col, 4.0, true);
+            }
+        }
+        // The planes the preview makes or moves, see-through in its own colour.
+        for (plane, q) in preview_plane_quads(app) {
+            let [r, g, b, _] = plane.color;
+            let (fill, edge) = (sc.color([r, g, b, 64]), sc.color(plane.color));
+            let n = plane.plane.normal().to_f32();
+            for i in [0, 1, 2, 0, 2, 3] {
+                sc.xray_tri(q[i].to_f32(), n, fill);
+            }
+            for i in 0..4 {
+                sc.line(q[i].to_f32(), q[(i + 1) % 4].to_f32(), edge, 1.2, true);
             }
         }
     }

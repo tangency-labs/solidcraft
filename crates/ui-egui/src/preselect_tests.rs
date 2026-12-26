@@ -1263,7 +1263,7 @@ fn path_plane_click_retains_source_and_previews_then_edits_in_place() {
     let count = h.app.session.doc.features.len();
     let preview = h.app.session.preview_visible_world(&commands).unwrap();
     let built = crate::preview::compute(&h.app.session, &commands, crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark())).unwrap();
-    assert!(!built.scene.xray.is_empty(), "construction preview must contain visible geometry");
+    assert_eq!(built.planes.len(), 1, "construction preview must contain the plane for the view to draw");
     let plane = preview.after.construct.last().unwrap();
     let solidcraft_engine::doc::construct::ConstructGeom::Plane(pl) = plane.geom else { panic!("plane") };
     assert!(pl.origin.dist(Vec3::new(20.0, 27.5, 25.0)) < 1e-6);

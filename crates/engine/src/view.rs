@@ -2206,18 +2206,25 @@ pub fn construction_planes(s: &Session) -> Vec<(u64, String, Plane)> {
 /// face found again only by its picked point or name, or whose face is gone, has none.
 pub fn construction_plane_faces(s: &Session) -> Vec<(String, String, Vec<usize>)> {
     let st = s.model.state();
-    s.doc
-        .features
-        .iter()
-        .filter(|f| !f.suppressed && f.component == 0)
-        .filter_map(|f| {
-            let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &f.kind else { return None };
-            let anchor = plane_face_anchor(&s.doc, plane, 0).filter(|a| a.path.is_empty())?;
-            let body = st.body(&anchor.target.body)?;
-            let (faces, _) = s.doc.anchored_face_indices(&st, body, &anchor.target).ok()?;
-            (!faces.is_empty()).then(|| (f.name.clone(), anchor.target.body.clone(), faces))
-        })
-        .collect()
+    s.doc.features.iter().filter_map(|f| construction_plane_face(&s.doc, &st, f).map(|(body, faces)| (f.name.clone(), body, faces))).collect()
+}
+
+/// The planar body face the construction plane `f` of `doc` was made from, in `st`: the body's
+/// name and the face's indices on it (see [`construction_plane_faces`]). A preview asks it of the
+/// design it would leave.
+pub fn construction_plane_face(
+    doc: &solidcraft_doc::Document,
+    st: &solidcraft_doc::ModelState,
+    f: &solidcraft_doc::Feature,
+) -> Option<(String, Vec<usize>)> {
+    if f.suppressed || f.component != 0 {
+        return None;
+    }
+    let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &f.kind else { return None };
+    let anchor = plane_face_anchor(doc, plane, 0).filter(|a| a.path.is_empty())?;
+    let body = st.body(&anchor.target.body)?;
+    let (faces, _) = doc.anchored_face_indices(st, body, &anchor.target).ok()?;
+    (!faces.is_empty()).then(|| (anchor.target.body.clone(), faces))
 }
 
 /// The face anchor a plane's definition reaches: its own, its base's (offset, turned, flipped,

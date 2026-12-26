@@ -542,6 +542,109 @@ fn reverse_normal_stays_through_a_new_method_and_the_preview_arrow_shows_it() {
     assert!(matches!(plane.unreversed(), (solidcraft_engine::doc::PlaneRef::ThreePoints { .. }, Some(false))), "{plane:?}");
 }
 
+/// The quad the open window's preview draws its one plane as.
+fn previewed_quad(h: &mut crate::scenario::Harness) -> [Vec3; 4] {
+    previewed(h);
+    let shown = crate::viewport::preview_plane_quads(&h.app);
+    let [(_, quad)] = shown.as_slice() else { panic!("one previewed plane: {shown:?}") };
+    *quad
+}
+
+/// The quad the view draws the construction plane `name` as.
+fn drawn_quad(h: &crate::scenario::Harness, name: &str) -> [Vec3; 4] {
+    crate::viewport::construction_quads(&h.app).into_iter().find(|q| q.0 == name).map(|q| q.2).expect(name)
+}
+
+fn same_quad(a: &[Vec3; 4], b: &[Vec3; 4]) -> bool {
+    a.iter().zip(b).all(|(p, q)| p.dist(*q) < 1e-6)
+}
+
+/// #35251: the preview draws a plane where and as large as the view draws it after OK, however
+/// large the part and far from the origin: a plane through three corners, a plane at an angle to
+/// a face (drawn over that face), and an edited plane given a size of its own. It was a 20 mm
+/// square round the plane's point nearest the origin, which missed the part.
+#[test]
+fn a_previewed_plane_is_drawn_where_ok_leaves_it() {
+    let corner = |s: f64, x: f64, y: f64, z: f64| Vec3::new(s * (3.0 + x), s * (2.0 + y), s * (1.0 + z));
+    for s in [2.0, 200.0] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let at = corner(s, 0.0, 0.0, 0.0);
+        h.app.run("solid.box", json!({"length":s,"width":s,"height":s,"corner":[at.x,at.y,at.z],"body_name":"Box"})).unwrap();
+        h.settle();
+        h.call("ui.view", json!({"view":"iso"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(30);
+
+        // Through three corners of the box, cutting it across.
+        let corners = [corner(s, 1.0, 0.0, 1.0), corner(s, 0.0, 0.0, 0.0), corner(s, 1.0, 1.0, 0.0)];
+        h.app.start("construct.plane.three_points");
+        h.frames(2);
+        let d = h.app.dialog.as_mut().expect("the window opens");
+        for (input, point) in d.inputs.iter_mut().zip(corners) {
+            input.items = vec![Sel::Vertex { body: "Box".into(), point }];
+        }
+        let shown = previewed_quad(&mut h);
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        h.settle();
+        h.frames(30);
+        assert!(h.app.dialog.is_none(), "OK makes the plane");
+        let slant = solidcraft_engine::view::construction_planes(&h.app.session).last().map(|p| p.1.clone()).expect("a plane");
+        let made = drawn_quad(&h, &slant);
+        assert!(same_quad(&shown, &made), "box {s}: previewed at {shown:?}, made at {made:?}");
+        let plane = plane_of(&h, &slant);
+        let local = made.map(|p| plane.to_local(p));
+        for p in corners.map(|p| plane.to_local(p)) {
+            assert!(
+                local[0].x < p.x && p.x < local[2].x && local[0].y < p.y && p.y < local[2].y,
+                "box {s}: {p:?} is on the plane drawn as {local:?}"
+            );
+        }
+
+        // At an angle to the box's top face, about one of its edges: drawn over that face.
+        let made = h.app.run(
+            "construct.plane.at_angle",
+            json!({"base":{"face":[at.x + s / 2.0, at.y + s / 2.0, at.z + s]},"axis":{"edge":[at.x + s / 2.0, at.y, at.z + s]},"angle":"30 deg","name":"Lid"}),
+        );
+        let lid = made.unwrap()["feature"].as_u64().unwrap();
+        h.settle();
+        h.frames(30);
+        for size in [None, Some([-s, -s, s, 2.0 * s])] {
+            if let Some(size) = size {
+                h.app.run("view.plane_size", json!({"plane":"Lid","extent":size})).unwrap();
+            }
+            h.app.edit_feature(lid);
+            h.settle();
+            h.frames(30);
+            let Some(Kind::AnglePlane { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("{:?}", h.app.dialog) };
+            *angle = if size.is_none() { "40 deg".into() } else { "50 deg".into() };
+            let shown = previewed_quad(&mut h);
+            h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+            h.settle();
+            h.frames(30);
+            assert!(h.app.dialog.is_none(), "OK keeps the edit");
+            let made = drawn_quad(&h, "Lid");
+            assert!(same_quad(&shown, &made), "box {s}, size {size:?}: previewed at {shown:?}, made at {made:?}");
+        }
+
+        // Hidden in the Browser, its own window still previews it.
+        h.app.run("browser.visibility", json!({"items": ["Lid"], "visible": false})).unwrap();
+        h.app.edit_feature(lid);
+        h.settle();
+        h.frames(30);
+        let Some(Kind::AnglePlane { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("{:?}", h.app.dialog) };
+        *angle = "60 deg".into();
+        let shown = previewed_quad(&mut h);
+        assert!(!h.app.session.construction_visible("Lid"), "still hidden");
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        h.app.run("browser.visibility", json!({"items": ["Lid"], "visible": true})).unwrap();
+        h.settle();
+        h.frames(30);
+        let made = drawn_quad(&h, "Lid");
+        assert!(same_quad(&shown, &made), "box {s}, hidden: previewed at {shown:?}, made at {made:?}");
+    }
+}
+
 /// #30164: an Offset Plane made through a construction point opens in Edit Feature with its
 /// arrow on the plane, at the point's height, not at a Distance the window keeps unused.
 #[test]

@@ -5234,7 +5234,7 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
         // A plane's arrow stands on its origin; an axis's at the head of the line the view draws
         // it as, past the model, where the edge or face it was picked from can't hide it.
         let heads = crate::viewport::preview_axis_spans(app).into_iter().zip(&app.preview.axes).map(|((_, head), (_, dir))| (head, *dir));
-        return app.preview.directions.iter().copied().chain(heads).collect();
+        return app.preview.planes.iter().map(|p| (p.plane.origin, p.plane.normal())).chain(heads).collect();
     }
     let sides: &[f64] = match &d.kind {
         Kind::Surface(Surf::ReverseNormal) => &[-1.0],
