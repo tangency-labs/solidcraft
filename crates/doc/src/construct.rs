@@ -1387,12 +1387,12 @@ fn on_picked_body<'a, T>(doc: &Document, found: Vec<(&'a ModelBody, T, f64)>) ->
         .map(|(b, what, _)| (b, what))
 }
 
-/// Whether body `b` can have got its name from another placement of its part since a pick was saved: the
-/// bodies of a part's first placement have the part's own names, and the next placement gets them when the
-/// first is deleted. A pick that is not on `b` was then made on the deleted one, or `b` was moved since:
-/// what is saved doesn't tell which, and a measurement never guesses.
+/// Whether body `b` can have got its name from another placement of its part since a pick was saved
+/// ([`Document::world_name_may_have_passed`]). A pick that is not on `b` was then made on a placement that
+/// is gone, or `b` was moved or changed since: what is saved doesn't tell which, and a measurement never
+/// guesses.
 fn name_may_have_passed(doc: &Document, b: &ModelBody) -> bool {
-    b.name == b.definition_name() && !doc.has_its_original_placement(doc.model_body_component(b))
+    doc.world_name_may_have_passed(&b.name, b.definition_name(), doc.model_body_component(b))
 }
 
 /// [`measured_axis`] for a plain face pick: the nearest face, each measured to as it is trimmed

@@ -2064,6 +2064,94 @@ fn a_saved_pick_is_not_the_next_placements_that_got_its_bodys_name() {
     }
 }
 
+/// A block `Block` 40 mm long (`long`) with a corner at the origin and beside it a pin `Pin` of 5 mm radius
+/// (`wall`) about the vertical line at x = 20, in the last of `components`, each made in the one before.
+/// The reply for the first of them.
+fn block_and_pin(s: &mut Session, components: &[&str]) -> Value {
+    for (name, size) in [("long", "40 mm"), ("wall", "5 mm")] {
+        run(s, "parameters.add", json!({"name": name, "expression": size}));
+    }
+    let made: Vec<Value> = components.iter().map(|name| run(s, "component.create", json!({"name": name, "grounded": false}))).collect();
+    run(s, "solid.box", json!({"length": "long", "width": 20, "height": 10, "body_name": "Block"}));
+    run(s, "solid.cylinder", json!({"base": [20, 50, 0], "radius": "wall", "height": 20, "operation": "new", "body_name": "Pin"}));
+    run(s, "component.activate", json!({"component": "root"}));
+    made[0].clone()
+}
+
+/// An edge and a vertex of [`block_and_pin`]'s right end and the pin's wall, as saved on the placement
+/// `x` mm along X, whose bodies' names have `label` after the part's own.
+fn saved_on_placement(s: &Session, x: f64, label: &str) -> [(&'static str, Value); 3] {
+    use solidcraft_doc::construct::GeoRef;
+    let world = s.world_state().unwrap();
+    let saved = |mut pick: GeoRef, at: [f64; 3], body: &str| {
+        pick.name_picks(&world);
+        let mut pick = serde_json::to_value(&pick).unwrap();
+        assert!(pick["name"].is_string() || pick["edges"].is_array(), "{pick}");
+        pick["at"] = json!([x + at[0], at[1], at[2]]);
+        pick["body"] = json!(format!("{body}{label}"));
+        pick
+    };
+    let edge = saved(GeoRef::Edge { at: Vec3::new(40.0, 10.0, 0.0), name: None }, [40.0, 10.0, 0.0], "Block");
+    let corner = saved(GeoRef::Vertex { at: Vec3::new(40.0, 0.0, 0.0), edges: None }, [40.0, 0.0, 0.0], "Block");
+    let wall = saved(GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None }, [25.0, 50.0, 10.0], "Pin");
+    [("edge", json!({"axis": edge})), ("vertex", json!({"point": corner})), ("face", json!({"axis": wall}))]
+}
+
+/// Where along X what `pick` names is: an edge along Y, a vertex or a pin's axis.
+fn picked_x(s: &mut Session, pick: &Value) -> Result<f64, String> {
+    let r = s.execute("component.properties", &json!({"component": "root", "about": pick})).map_err(|e| e.to_string())?;
+    let about = &r["total"]["inertia_about"];
+    Ok(if pick["point"].is_null() { &about["axis"]["origin"][0] } else { &about["point"][0] }.as_f64().unwrap())
+}
+
+/// [`saved_on_placement`]'s picks are found: the block's right end at x = `end`, the pin's axis at `axis`.
+fn found_at(s: &mut Session, picks: &[(&str, Value)], end: f64, axis: f64, when: &str) {
+    for (what, pick) in picks {
+        let got = picked_x(s, pick);
+        let want = if *what == "face" { axis } else { end };
+        assert!(got.as_ref().is_ok_and(|got| (got - want).abs() < 1e-9), "{when}, {what}: {got:?}, not {want}");
+    }
+}
+
+fn refused_as_gone(s: &mut Session, picks: &[(&str, Value)], when: &str) {
+    for (what, pick) in picks {
+        let got = picked_x(s, pick);
+        assert!(got.as_ref().is_err_and(|e| e.contains("picked is no longer there")), "{when}, {what}: {got:?}");
+    }
+}
+
+fn resize_block_and_pin(s: &mut Session, long: &str, wall: &str) {
+    run(s, "parameters.change", json!({"name": "long", "expression": long}));
+    run(s, "parameters.change", json!({"name": "wall", "expression": wall}));
+}
+
+/// #10998: the number in `Pin (Part:2)` is free again once that placement is deleted, and the next copy of
+/// the part, or of the assembly holding it, gets it. A pick saved on the deleted one is refused then, not
+/// read on the copy. A pick on a placement that is still there follows a change of the part's size, also
+/// after a later placement was deleted.
+#[test]
+fn a_saved_pick_is_not_the_copys_that_got_its_placements_number() {
+    for (components, label) in [(&["Part"][..], " (Part:2)"), (&["Assembly", "Part"][..], " (Assembly:2/Part:1)")] {
+        let mut s = Session::default();
+        let placed = block_and_pin(&mut s, components)["component"].clone();
+        let copy = |s: &mut Session, x: f64| run(s, "occurrence.copy", json!({"component": placed, "translate": [x, 0, 0]}))["occurrence"].clone();
+        let picks = saved_on_placement(&s, 100.0, label);
+        let second = copy(&mut s, 100.0);
+        found_at(&mut s, &picks, 140.0, 120.0, "as they were saved");
+        let third = copy(&mut s, 200.0);
+        run(&mut s, "selection.delete", json!({"occurrences": [third]}));
+        resize_block_and_pin(&mut s, "60 mm", "8 mm");
+        found_at(&mut s, &picks, 160.0, 120.0, "20 mm longer");
+        resize_block_and_pin(&mut s, "40 mm", "5 mm");
+
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        copy(&mut s, 300.0);
+        let world = s.world_state().unwrap();
+        assert!(["Block", "Pin"].iter().all(|body| world.body(&format!("{body}{label}")).is_some()), "the copy has the number");
+        refused_as_gone(&mut s, &picks, "its placement deleted and the part copied again");
+    }
+}
+
 /// #10998: a sketch line and a construction axis of a part placed twice are those of the placement
 /// measured, whichever one is active. For the whole design they are where the view draws them.
 #[test]
