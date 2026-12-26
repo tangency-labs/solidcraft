@@ -7,7 +7,7 @@ use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use crate::rational_piece::Homogeneous;
+use crate::rational_piece::{Along, Homogeneous};
 use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
@@ -473,6 +473,12 @@ pub trait Seg2Geom {
     /// refined from every dip in the sampled distance, since the lowest sample can sit on the wrong
     /// part of the curve; the ends count, so a closed segment is searched from both.
     fn closest_param(&self, p: Vec2) -> f64;
+    /// Parameter of the closest point between `from` and `to` (0 <= from <= to <= 1), a stretch
+    /// short enough to pass `p` once, as a chord of [`Seg2Geom::polyline`] spans: a segment that
+    /// crosses itself passes a point twice, and this tells the passes apart. It is
+    /// [`Seg2Geom::closest_param`] to the bit wherever that lies in the stretch, or beside it by
+    /// a rounding (a thousandth of the stretch).
+    fn closest_param_between(&self, p: Vec2, from: f64, to: f64) -> f64;
     /// How far `p` is from the segment as drawn, not from the rest of its line or circle: the
     /// distance to its closest point ([`Seg2Geom::closest_param`]).
     fn distance_to(&self, p: Vec2) -> f64 {
@@ -998,6 +1004,25 @@ impl Seg2Geom for Seg2 {
             }
         }
         t
+    }
+    fn closest_param_between(&self, p: Vec2, from: f64, to: f64) -> f64 {
+        const N: usize = 8;
+        let (t, slack) = (self.closest_param(p), 1e-3 * (to - from));
+        if t >= from - slack && t <= to + slack {
+            return t;
+        }
+        let at = |i: usize| from + (to - from) * i as f64 / N as f64;
+        let off = |i: usize| self.point_at(at(i)).dist(p);
+        let lowest = (0..=N)
+            .min_by(|&i, &j| off(i).total_cmp(&off(j)))
+            .unwrap_or(0);
+        newton_closest(
+            self,
+            p,
+            at(lowest),
+            at(lowest.saturating_sub(1)),
+            at((lowest + 1).min(N)),
+        )
     }
     fn shared_with(&self, other: &Seg2, tol: f64) -> Option<Seg2> {
         let (Seg2::Line { .. }, Seg2::Line { .. }) = (self, other) else {
@@ -1610,12 +1635,15 @@ pub(crate) fn polyline_bounds(seg: &Seg2, tol: f64) -> PolylineBounds {
     let eps = f64::EPSILON;
     let nf = degree as f64;
     let delta = 2.0 * (49.0 * (2.0 * nf + 6.0) + 3.0 * nf + 4.0) * eps * r;
-    let (parts, capped) =
-        crate::sketch::rational_parts(&crate::rational_piece::balanced(n, &local, w), tol);
+    let (parts, capped) = crate::sketch::rational_parts(
+        &crate::rational_piece::balanced(n, &local, w),
+        Along::WHOLE,
+        tol,
+    );
     b.capped = capped;
     let (mut chords, mut polygons, mut shoelace, mut sizes, mut slack) = (0.0, 0.0, 0.0, 0.0, 0.0);
     let mut count = 0.0;
-    for (piece, k) in parts {
+    for (piece, k, _) in parts {
         let Seg2::Rational { n, ref p, ref w } = piece else {
             continue;
         };

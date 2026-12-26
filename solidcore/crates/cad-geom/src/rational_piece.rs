@@ -384,6 +384,11 @@ pub fn slope_along(
 /// piece, where halving reaches it (#34064). The piece as it is (weights scaled by their largest)
 /// where a balanced weight would not be positive, normal and finite.
 pub fn balanced(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) -> Seg2 {
+    balanced_by(n, p, w).0
+}
+
+/// [`balanced`], and the `r` its parameter is moved by: 1 for the piece as it is.
+pub fn balanced_by(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) -> (Seg2, f64) {
     let k = degree(n);
     let scaled = |w: &[f64; MAX_BEZIER_CTRL]| {
         let top = w.iter().take(k + 1).copied().fold(0.0, f64::max);
@@ -405,13 +410,76 @@ pub fn balanced(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) 
     }
     let b = scaled(&b);
     if b.iter().take(k + 1).all(|x| x.is_normal() && *x > 0.0) {
-        Seg2::Rational { n, p: *p, w: b }
+        let r = crate::det::powf(first / last, 1.0 / k as f64);
+        (Seg2::Rational { n, p: *p, w: b }, r)
     } else {
-        Seg2::Rational {
-            n,
-            p: *p,
-            w: scaled(w),
+        let w = scaled(w);
+        (Seg2::Rational { n, p: *p, w }, 1.0)
+    }
+}
+
+/// How a part of a segment runs along the whole: the part's own parameter `u` is the whole's
+/// `t(u) = from + (to − from) k u / ((1 − u) + k u)`. Splitting a Bézier piece and scaling its
+/// weights by the powers of a factor ([`balanced`], a conic's halves) both keep this form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Along {
+    from: f64,
+    to: f64,
+    k: f64,
+}
+
+impl Along {
+    /// The whole itself.
+    pub const WHOLE: Along = Along {
+        from: 0.0,
+        to: 1.0,
+        k: 1.0,
+    };
+
+    /// The whole's parameter at the part's `u` (0…1).
+    pub fn at(&self, u: f64) -> f64 {
+        if u >= 1.0 {
+            return self.to;
         }
+        self.from + (self.to - self.from) * (self.k * u / ((1.0 - u) + self.k * u))
+    }
+
+    /// The part's parameter at the whole's `t`, held to the part: [`Along::at`] the other way.
+    pub fn of(&self, t: f64) -> f64 {
+        let long = self.to - self.from;
+        if long <= 0.0 {
+            return 0.0;
+        }
+        let v = ((t - self.from) / long).clamp(0.0, 1.0);
+        v / (v + self.k * (1.0 - v))
+    }
+
+    /// The part with its weight `i` scaled by `rⁱ`: its old parameter is `r u / ((1 − u) + r u)` at
+    /// its new `u`.
+    #[must_use]
+    pub fn scaled(self, r: f64) -> Along {
+        Along {
+            k: self.k * r,
+            ..self
+        }
+    }
+
+    /// The part's two parts, split at its `u`. With `g = 1 − u + k u`, the slope of `t` at the
+    /// first one's start over its mean is `g`, and at the second one's `k / g`.
+    pub fn split(self, u: f64) -> (Along, Along) {
+        let (mid, g) = (self.at(u), (1.0 - u) + self.k * u);
+        (
+            Along {
+                from: self.from,
+                to: mid,
+                k: g,
+            },
+            Along {
+                from: mid,
+                to: self.to,
+                k: self.k / g,
+            },
+        )
     }
 }
 
@@ -419,15 +487,25 @@ pub fn balanced(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) 
 /// [`balanced`]. `None` for a piece that is not rational or a half whose weights are not
 /// positive and finite.
 pub fn halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
+    let ((a, _), (b, _)) = halves_along(s, Along::WHOLE)?;
+    Some((a, b))
+}
+
+/// [`halves`] of a piece that runs `along` a longer one, each with how it runs along that.
+pub fn halves_along(s: &Seg2, along: Along) -> Option<((Seg2, Along), (Seg2, Along))> {
     let Seg2::Rational { n, ref p, ref w } = *s else {
         return None;
     };
-    let balance = |s: Seg2| match s {
-        Seg2::Rational { n, p, w } => Some(balanced(n, &p, &w)),
+    let balance = |s: Seg2, along: Along| match s {
+        Seg2::Rational { n, p, w } => {
+            let (piece, r) = balanced_by(n, &p, &w);
+            Some((piece, along.scaled(r)))
+        }
         _ => None,
     };
     let (a, b) = split_at(n, p, w, 0.5)?;
-    Some((balance(a)?, balance(b)?))
+    let (first, second) = along.split(0.5);
+    Some((balance(a, first)?, balance(b, second)?))
 }
 
 /// [`halves`] of a rational piece whose largest weight is over 4 times its least, or `None`: with
@@ -451,17 +529,19 @@ pub fn uneven_halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
 /// profile's segment ends apart from its start, so a closed spline of one knot span is two (#34064).
 /// A rational piece is split where its parameter, [`balanced`], is ½ (`t = r / (1 + r)`,
 /// `r = (w₀ / wₙ)^(1/n)`), so end weights far apart do not leave nearly all of it in one part, and
-/// any other at its middle. Where the curve passes its own end there (a figure of eight), both
-/// parts are closed again and are split the same way, so each of its rounds is its own pieces. The
-/// parts meet in one point and keep `s`'s own ends to the bit; weights are mixes of its weights, so
-/// within its least and largest. `s` alone where its ends lie further apart, where all of its
-/// controls lie within `gap` of its start, as then no part's ends lie apart either, and for a line
-/// or an arc.
+/// any other at its middle. Where the curve passes its own end just there (a figure of eight), both
+/// parts are closed again and are split the same way. A part may still pass its own end inside
+/// itself: a reader that wants each round apart looks for the passes
+/// ([`crate::passes::polyline_through`]). The parts meet in one point and keep `s`'s own ends to the
+/// bit; weights are mixes of its weights, so within its least and largest. `s` alone where its ends
+/// lie further apart, where all of its controls lie within `gap` of its start, as then no part's
+/// ends lie apart either, and for a line or an arc.
 pub fn opened(s: &Seg2, gap: f64) -> Vec<Seg2> {
     let mut out = Vec::new();
     let mut todo = vec![*s];
     // `C(t) = C(0)` has at most `n` roots, both ends among them, so an exact curve passes its end
-    // at most `n - 2` times inside itself: a split at each, and one in each closed part between. The
+    // at most `n - 2` times inside itself. A split that falls on such a pass leaves two closed
+    // parts, any other none, so at most a split at each and one in each closed part between. The
     // cap is for a curve that only comes within `gap` of its end, which no root count bounds.
     let mut splits = 2 * MAX_BEZIER_DEGREE;
     while let Some(piece) = todo.pop() {

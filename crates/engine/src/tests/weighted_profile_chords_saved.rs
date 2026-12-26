@@ -153,3 +153,116 @@ fn a_weighted_profile_made_now_in_a_saved_design_is_exact() {
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(chords(&s, "Drawn"), [true; 4]);
 }
+
+/// `spline-crosses-itself-0.73.0.sc`, saved by the 0.73.0 release CLI: the sketch Through is the
+/// closed quartic `(1, 0.2) b + (−0.6, 2.2) t b`, `b = 300 t (t − 0.3)(t − 1)`, which passes its own end
+/// at t = 0.3, and Crossing the open cubic (0, 0), (80, 40), (−50, 40), (30, 0), which crosses itself,
+/// with a line from end to end. Each is extruded 10 whole (Rounds, Loop) and 20 by a pick of its
+/// first region (Picked rounds, Picked loop). 0.73.0 found one region in each, the quartic's two
+/// rounds as one with one wall, and the cubic's loop alone with its wall in chords.
+///
+/// This build finds two in each: the rounds of `1.16 · 300² ∫ (t (t − 0.3)(t − 1))² dt = 6.1369303` and
+/// `257.3487840` (from 0 to 0.3 and on to 1), and the cubic's loop `(3000/7) √(5/7) = 362.2089663` with
+/// the region beside it, 240 less. So each body comes out differently: that is said, the loops
+/// are kept as saved, and Undo shows them rebuilt. A pick of the quartic is both of its rounds, with
+/// a note; one of the cubic alone is its loop still.
+#[test]
+fn a_spline_that_crosses_itself_saved_by_0_73_0_says_its_regions_came_out_differently() {
+    let volumes = |s: &mut Session| -> Vec<(String, u64, f64)> {
+        let m = run(s, "inspect.measure", json!({}));
+        let body = |b: &Value| (b["name"].as_str().unwrap().into(), b["faces"].as_u64().unwrap(), b["volume_mm3"].as_f64().unwrap());
+        m["bodies"].as_array().unwrap().iter().map(body).collect()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-crosses-itself-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved =
+        [("Rounds", 3, 2634.857142857), ("Picked rounds", 3, 5269.714285714), ("Loop", 341, 3621.931912280), ("Picked loop", 341, 7243.863824561)];
+    let is_saved = |when: &str, got: &[(String, u64, f64)], names: &[&str]| {
+        for (name, faces, volume) in saved.iter().filter(|(name, ..)| names.contains(name)) {
+            let (_, f, v) = got.iter().find(|b| b.0 == *name).unwrap_or_else(|| panic!("{when}: no {name}: {got:?}"));
+            assert!(f == faces && rel(*v, *volume) < 1e-9, "{when}: {name}: {got:?}");
+        }
+    };
+    let shown = volumes(&mut s);
+    assert_eq!(shown.len(), 4, "{shown:?}");
+    is_saved("shown at first", &shown, &["Rounds", "Picked rounds", "Loop", "Picked loop"]);
+
+    let said = s.settle_recheck(true).join(" ");
+    for (name, ..) in saved {
+        assert!(said.contains(&format!("{name} came out differently")), "{name}: {said}");
+    }
+    is_saved("kept", &volumes(&mut s), &["Loop", "Picked loop"]);
+
+    run(&mut s, "edit.undo", json!({}));
+    let mut rebuilt = volumes(&mut s);
+    rebuilt.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let (small, large, round) = (6.136930285714, 257.348784, 3000.0 / 7.0 * (5.0f64 / 7.0).sqrt());
+    // Two flat ends, and a wall for each of the loop's pieces: two of the curve, and the line.
+    let want = [
+        (4, 10.0 * small),
+        (4, 20.0 * small),
+        (5, 10.0 * (round - 240.0)),
+        (4, 10.0 * large),
+        (4, 10.0 * round),
+        (4, 20.0 * large),
+        (4, 20.0 * round),
+    ];
+    assert_eq!(rebuilt.len(), want.len(), "{rebuilt:?}");
+    for (got, (faces, volume)) in rebuilt.iter().zip(want) {
+        assert!(got.1 == faces && rel(got.2, volume) < 1e-6, "{got:?} against {faces} faces, {volume}: {rebuilt:?}");
+    }
+    let warned: Vec<&str> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).filter(|w| w.contains("crosses itself")).collect();
+    let note = "`s1` of Through crosses itself, so it bounds 2 regions; using each of them";
+    assert!(warned.len() == 1 && warned[0].contains(note), "{warned:?}");
+}
+
+/// A new design's sketch with these splines, one span each of its control points, and weights `ratioⁱ`,
+/// extruded 10: each body's faces and volume, by volume.
+fn extruded_spans(splines: &[&[[f64; 2]]], ratio: f64) -> Vec<(u64, f64)> {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for ctrl in splines {
+        let n = ctrl.len();
+        let mut dxf =
+            format!("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n70\n{}\n71\n{}\n72\n{}\n73\n{n}\n", if ratio == 1.0 { 0 } else { 4 }, n - 1, 2 * n);
+        (0..2 * n).for_each(|k| dxf += &format!("40\n{}\n", k / n));
+        if ratio != 1.0 {
+            (0..n).for_each(|i| dxf += &format!("41\n{}\n", ratio.det_powi(i as i32)));
+        }
+        ctrl.iter().for_each(|[x, y]| dxf += &format!("10\n{x}\n20\n{y}\n30\n0\n"));
+        run(&mut s, "sketch.insert_dxf", json!({"text": dxf + "0\nENDSEC\n0\nEOF\n"}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let body = |b: &Value| (b["faces"].as_u64().unwrap(), b["volume_mm3"].as_f64().unwrap());
+    let mut bodies: Vec<(u64, f64)> = m["bodies"].as_array().unwrap().iter().map(body).collect();
+    bodies.sort_by(|a, b| a.1.total_cmp(&b.1));
+    bodies
+}
+
+/// #34064 (review): a closed spline of one span that passes its own end twice extrudes as three
+/// solids, one a round, plain and weighted, each with two walls of the curve and two flat ends. The
+/// quintic is `(1, 0.2) b + (−0.6, 2.2) t b`, `b = 1500 t (t − ¼)(t − 0.7)(t − 1)`; a round's area is `1.16 ∫ b²
+/// dt`: 22.0971135, 57.1146766 and 94.2703528. Two closed cubics that touch at their ends make two solids
+/// the same way: (0, 0), (5, −8), (15, 0), (0, 0) has the area `0.15 · |(5, −8) × (15, 0)| = 18`.
+#[test]
+fn closed_spans_that_touch_at_a_point_extrude_as_a_solid_each() {
+    let quintic = [[0.0, 0.0], [-52.5, -10.5], [79.5, -45.0], [2.25, 209.25], [-27.0, -162.0], [0.0, 0.0]];
+    let is = |got: Vec<(u64, f64)>, want: &[f64]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for ((faces, volume), want) in got.iter().zip(want) {
+            assert!(*faces == 4 && rel(*volume, *want) < 1e-6, "{got:?} against {want}");
+        }
+    };
+    let turned = quintic.map(|[x, y]| [-x, -y]);
+    let backwards: Vec<[f64; 2]> = quintic.iter().rev().copied().collect();
+    for ratio in [1.0, 2.0] {
+        for ctrl in [&quintic[..], &turned[..], &backwards[..]] {
+            is(extruded_spans(&[ctrl], ratio), &[220.971135, 571.146766, 942.703528]);
+        }
+        let tear = [[0.0, 0.0], [5.0, -8.0], [15.0, 0.0], [0.0, 0.0]];
+        is(extruded_spans(&[&tear[..], &tear.map(|[x, y]| [-x, -y])[..]], ratio), &[180.0, 180.0]);
+    }
+}

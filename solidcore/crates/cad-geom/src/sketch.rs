@@ -7,6 +7,8 @@
 
 use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
 
+use crate::rational_piece::Along;
+
 /// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
 pub const DIRECTION_EPS: f64 = 1e-9;
 
@@ -423,23 +425,52 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
     }
 }
 
+/// The tolerance [`seg_polyline`] keeps to: an arc's at least a millionth of its radius, and none
+/// below 1e-9.
+fn polyline_tol(s: &Seg2, tol: f64) -> f64 {
+    let tol = match *s {
+        Seg2::Arc { radius, .. } => tol.max(radius.abs() * 1e-6),
+        _ => tol,
+    };
+    tol.max(1e-9)
+}
+
+/// How many equal steps of its parameter [`seg_polyline`] takes along a segment that is neither a
+/// line nor a rational piece, `tol` being [`polyline_tol`]'s.
+fn even_steps(s: &Seg2, tol: f64) -> usize {
+    (seg_chords(s, tol).ceil() as usize).clamp(2, 4096)
+}
+
+/// The parameters of the points [`seg_polyline`] gives for the same `tol`, one each, from 0 to 1.
+pub fn seg_polyline_params(s: &Seg2, tol: f64) -> Vec<f64> {
+    if matches!(s, Seg2::Line { .. }) {
+        return vec![0.0, 1.0];
+    }
+    let tol = polyline_tol(s, tol);
+    if let Seg2::Rational { n, ref p, ref w } = *s {
+        let (balanced, r) = crate::rational_piece::balanced_by(n, p, w);
+        let mut out = vec![0.0];
+        for (_, k, along) in rational_parts(&balanced, Along::WHOLE.scaled(r), tol).0 {
+            out.extend((1..=k).map(|i| along.at(i as f64 / k as f64)));
+        }
+        return out;
+    }
+    let n = even_steps(s, tol);
+    (0..=n).map(|i| i as f64 / n as f64).collect()
+}
+
 /// Points along the segment from its start to its end, every chord within `tol` of it.
 pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
     if let Seg2::Line { a, b } = *s {
         return vec![a, b];
     }
-    let tol = if let Seg2::Arc { radius, .. } = *s {
-        tol.max(radius.abs() * 1e-6)
-    } else {
-        tol
-    }
-    .max(1e-9);
+    let tol = polyline_tol(s, tol);
     if let Seg2::Rational { n, ref p, ref w } = *s {
         let mut out = vec![rational_end(s, false)];
         rational_polyline(&crate::rational_piece::balanced(n, p, w), tol, &mut out);
         return out;
     }
-    let n = (seg_chords(s, tol).ceil() as usize).clamp(2, 4096);
+    let n = even_steps(s, tol);
     (0..=n)
         .map(|i| seg_point_at(s, i as f64 / n as f64))
         .collect()
@@ -448,33 +479,38 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
 /// The points after the start of a rational piece's polyline: each part of
 /// [`rational_parts`] in its chords, evenly in its own parameter.
 fn rational_polyline(s: &Seg2, tol: f64, out: &mut Vec<Vec2>) {
-    for (piece, k) in rational_parts(s, tol).0 {
+    for (piece, k, _) in rational_parts(s, Along::WHOLE, tol).0 {
         out.extend((1..k).map(|i| seg_point_at(&piece, i as f64 / k as f64)));
         out.push(rational_end(&piece, true));
     }
 }
 
 /// A rational piece (already [`crate::rational_piece::balanced`]) in order along it as parts, each
-/// with its chord count, every chord within `tol` in at most 4096 chords in all, as for every
-/// kind; and whether the parts asked for more than 4096 (the tolerance then not met). A piece
-/// whose bound asks for more than 64 even chords is halved and each half balanced
-/// ([`crate::rational_piece::halves`]), each half's own bound counting its chords: weights far
-/// apart crowd a piece's curve into slivers of its parameter, where its bound (which grows with the
-/// spread of its weights) asks for many times the chords the curve needs, and balanced halves
-/// carry the crowding into their middles, where their bounds fall towards the curve's own
-/// (#34064). Halving stops 48 times down or at 1024 parts. Parts that still ask for more than 4096
-/// chords in all share them: one each, the rest in proportion to what each asks beyond one.
-pub(crate) fn rational_parts(s: &Seg2, tol: f64) -> (Vec<(Seg2, usize)>, bool) {
+/// with its chord count and how it runs along what the piece itself runs `along`, every chord
+/// within `tol` in at most 4096 chords in all, as for every kind; and whether the parts asked for
+/// more than 4096 (the tolerance then not met). A piece whose bound asks for more than 64 even
+/// chords is halved and each half balanced ([`crate::rational_piece::halves_along`]), each half's
+/// own bound counting its chords: weights far apart crowd a piece's curve into slivers of its
+/// parameter, where its bound (which grows with the spread of its weights) asks for many times the
+/// chords the curve needs, and balanced halves carry the crowding into their middles, where their
+/// bounds fall towards the curve's own (#34064). Halving stops 48 times down or at 1024 parts. Parts
+/// that still ask for more than 4096 chords in all share them: one each, the rest in proportion to
+/// what each asks beyond one.
+pub(crate) fn rational_parts(
+    s: &Seg2,
+    along: Along,
+    tol: f64,
+) -> (Vec<(Seg2, usize, Along)>, bool) {
     const CAP: usize = 4096;
     let tol = tol.max(1e-9);
-    let mut parts: Vec<(Seg2, usize)> = Vec::new();
-    let mut stack = vec![(*s, 48u8)];
-    while let Some((piece, depth)) = stack.pop() {
+    let mut parts: Vec<(Seg2, usize, Along)> = Vec::new();
+    let mut stack = vec![((*s, along), 48u8)];
+    while let Some(((piece, along), depth)) = stack.pop() {
         let chords = seg_chords(&piece, tol);
         if chords > 64.0
             && depth > 0
             && parts.len() + stack.len() < 1023
-            && let Some((a, b)) = crate::rational_piece::halves(&piece)
+            && let Some((a, b)) = crate::rational_piece::halves_along(&piece, along)
         {
             stack.push((b, depth - 1));
             stack.push((a, depth - 1));
@@ -485,16 +521,16 @@ pub(crate) fn rational_parts(s: &Seg2, tol: f64) -> (Vec<(Seg2, usize)>, bool) {
         } else {
             CAP
         };
-        parts.push((piece, asked));
+        parts.push((piece, asked, along));
     }
-    if let [(_, asked)] = parts.as_mut_slice() {
+    if let [(_, asked, _)] = parts.as_mut_slice() {
         *asked = (*asked).max(2);
     }
-    let beyond: usize = parts.iter().map(|(_, k)| k - 1).sum();
+    let beyond: usize = parts.iter().map(|(_, k, _)| k - 1).sum();
     let capped = parts.len() + beyond > CAP;
     if capped {
         let room = CAP.saturating_sub(parts.len());
-        for (_, asked) in &mut parts {
+        for (_, asked, _) in &mut parts {
             *asked = 1 + ((*asked - 1) as f64 * room as f64 / beyond as f64).floor() as usize;
         }
     }
