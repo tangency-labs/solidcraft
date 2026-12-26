@@ -222,14 +222,14 @@ mod tests {
             h.app.home.open = false;
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
             let sketch = h.app.session.active_sketch.unwrap();
-            h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["source"]})).unwrap();
-            h.app.run("sketch.pattern.rectangular", json!({"entities":["source"],"count":3,"spacing":20,"direction":[0,1]})).unwrap();
-            h.app.run("sketch.line", json!({"points":[[5,15],[5,25]],"ids":["across"]})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,0],[0,10]],"ids":["source"]})).unwrap();
+            h.app.run("sketch.pattern.rectangular", json!({"entities":["source"],"count":3,"spacing":20})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[15,5],[25,5]],"ids":["across"]})).unwrap();
             let pattern = h.app.session.doc.sketch(sketch).unwrap().patterns[0].clone();
             let copy = pattern.instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone();
             let params = match command {
-                "sketch.trim.path" => json!({"points":[[8,18],[8,22]]}),
-                _ => json!({"curve":copy,"at":[8,20]}),
+                "sketch.trim.path" => json!({"points":[[18,8],[22,8]]}),
+                _ => json!({"curve":copy,"at":[20,8]}),
             };
             if command == "sketch.trim.path" {
                 let mut dry = params.clone();
