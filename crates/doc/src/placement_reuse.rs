@@ -1083,7 +1083,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 }
         }
         FeatureKind::SheetPath { edge: _, sketch, curves: _, radius: _, body } | FeatureKind::SheetTab { sketch, profiles: _, body } => {
-            no_attachments(f)
+            no_face_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1157,7 +1157,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && profile_ok
                 && fit_ok
         }
-        FeatureKind::FrameMemberTurn { member, angle: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
+        FeatureKind::FrameMemberTurn { member, angle: _, move_across: _, move_up: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
         FeatureKind::FrameTrim { members, to, end: _, gap: _ } => {
             no_attachments(f)
                 && !members.is_empty()
