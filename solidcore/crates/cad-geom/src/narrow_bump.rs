@@ -60,12 +60,13 @@ pub struct FlatSide {
     pub point: [f64; 3],
 }
 
-/// One direction of a spline face: its knots, how far along them the face runs and its degree.
+/// One direction of a spline face, or a spline curve: its knots, how far along them it runs and its
+/// degree.
 #[derive(Clone, Copy, Debug)]
 pub struct Along<'a> {
     /// The knots, in rising order.
     pub knots: &'a [f64],
-    /// The first and the last parameter of the face.
+    /// Its first and last parameter.
     pub domain: [f64; 2],
     /// The degree.
     pub degree: usize,
@@ -74,7 +75,7 @@ pub struct Along<'a> {
 impl<'a> Along<'a> {
     /// In each knot span, one more place than the degree: a polynomial that is 0 at that many
     /// places is 0 all along, so nothing lies between them, however narrow.
-    fn places(self) -> impl Iterator<Item = f64> + 'a {
+    pub fn places(self) -> impl Iterator<Item = f64> + 'a {
         let [first, last] = self.domain;
         let n = self.degree + 1;
         self.knots.windows(2).flat_map(move |span| {

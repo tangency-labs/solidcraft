@@ -5362,6 +5362,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // component where it is modelled rather than where it is shown (#31349): they rebuild once.
         "blend-rims-shown-31349".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SurfaceBlend { .. }) {
+        // Saved blends rebuild once, so a boundary within the fit target drops its warning (#30968).
+        "blend-fit-warning-30968".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Stitch { form_seam: None, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
         // Saved stitches in a design with placed bodies, which sewed a body of another, moved
         // component where it is modelled rather than where it is shown, rebuild once.

@@ -795,7 +795,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 BLEND_STATIONS,
                 *stitch,
             )?;
-            if gap > 1e-9 {
+            if gap > kernel::api::modelling::BLEND_FIT {
                 *warning = Some(format!("the blend's boundary lies up to {gap:.4} mm from the edges it was built on"));
             }
             let name = new_name(st, f, 0);

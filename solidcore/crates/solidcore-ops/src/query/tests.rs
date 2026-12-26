@@ -970,3 +970,55 @@ fn sharp_edge_side_classifies_outward_inward_and_unreadable() {
         assert_eq!(qt.sharp_edge_side(e, 0.05, 1e-6), None, "tube edge {e}");
     }
 }
+
+/// Which face a tetrahedron's edge along +y from the origin carries on past: the floor (z = 0)
+/// runs on past it along -x and the wall x = 0 along -z, so each of those leaves by its own face,
+/// whole. Straight up leaves by the floor, square to it and held by none of it.
+#[test]
+fn an_edge_leaves_by_the_face_it_carries_on_past() {
+    let b = tetra();
+    let q = Query::new(&b);
+    let e = 0;
+    assert_eq!(
+        b.edges[e].curve,
+        Curve::Line {
+            start: [0., 0., 0.],
+            end: [0., 1., 0.]
+        }
+    );
+    let (floor, wall) = (0, 3);
+    let past = |leave: Vec3| q.face_past_edge(e, 0.5, leave, 1e-9).unwrap();
+    let out = past(Vec3::new(-1., 0., 0.));
+    assert_eq!((out.face, out.forward), (floor, true), "{out:?}");
+    assert!((out.held - 1.).abs() < 1e-12, "{out:?}");
+    let down = past(Vec3::new(0., 0., -1.));
+    assert_eq!((down.face, down.forward), (wall, false), "{down:?}");
+    assert!((down.held - 1.).abs() < 1e-12, "{down:?}");
+    let up = past(Vec3::new(0., 0., 1.));
+    assert_eq!(up.face, floor, "{up:?}");
+    assert!(up.held < 1e-12, "{up:?}");
+    assert_eq!(q.face_past_edge(b.edges.len(), 0.5, Vec3::X, 1e-9), None);
+}
+
+#[test]
+fn an_edge_names_the_face_holding_most_of_a_direction() {
+    // Straight up from the floor's edge the floor carries on past it across, holding none of the
+    // way; the wall holds all of it.
+    let b = tetra();
+    let q = Query::new(&b);
+    let (e, floor, wall) = (0, 0, 3);
+    let up = Vec3::new(0., 0., 1.);
+    assert_eq!(
+        q.face_past_edge(e, 0.5, up, 1e-9).map(|p| p.face),
+        Some(floor)
+    );
+    let held = q.face_holding(e, 0.5, up, 1e-9).unwrap();
+    assert_eq!(held.face, wall, "{held:?}");
+    assert!((held.held - 1.).abs() < 1e-12, "{held:?}");
+    let out = q
+        .face_holding(e, 0.5, Vec3::new(-1., 0., 0.), 1e-9)
+        .unwrap();
+    assert_eq!(out.face, floor, "{out:?}");
+    assert!((out.held - 1.).abs() < 1e-12, "{out:?}");
+    assert_eq!(q.face_holding(b.edges.len(), 0.5, up, 1e-9), None);
+}

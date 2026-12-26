@@ -1491,12 +1491,10 @@ crates/kernel-solidcore/src/body.rs:placed_mesh components=6
 crates/kernel-solidcore/src/boundary.rs:check_input normalized=1
 crates/kernel-solidcore/src/bridge.rs:ChainLine::nearest_with_distance dot=1
 crates/kernel-solidcore/src/bridge.rs:Support::station components=2,cross=1,dot=8,normalized=1
-crates/kernel-solidcore/src/bridge.rs:blend_between normalized=4
 crates/kernel-solidcore/src/bridge.rs:frames_across cross=1,normalized=1
-crates/kernel-solidcore/src/bridge.rs:frames_on cross=1,dot=2,normalized=3
+crates/kernel-solidcore/src/bridge.rs:frames_on cross=1,dot=1,normalized=3
 crates/kernel-solidcore/src/bridge.rs:pair_with dot=1
 crates/kernel-solidcore/src/bridge.rs:shape components=2,dot=6
-crates/kernel-solidcore/src/bridge.rs:support_faces cross=1,dot=1,normalized=1
 crates/kernel-solidcore/src/bridge.rs:third_derivative components=1,dot=6
 crates/kernel-solidcore/src/build.rs:arc_corners cross=1,dot=1
 crates/kernel-solidcore/src/build.rs:canonical_revolve_axis cross=1,dot=3,normalized=2
