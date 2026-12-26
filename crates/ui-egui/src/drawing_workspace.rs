@@ -67,6 +67,8 @@ pub struct State {
     dimension: Option<dimension::Draft>,
     edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
+    /// Only applies while the Dimension tool is in hand.
+    prefer_hidden_dimension: bool,
     balloon: Option<balloon::Draft>,
     balloon_edit: Option<balloon::Edit>,
     /// The picture Insert Image places next (#19031).
@@ -151,6 +153,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.section = None;
         app.drawing_workspace.breaks = None;
         app.drawing_workspace.dimension = None;
+        app.drawing_workspace.prefer_hidden_dimension = false;
         app.drawing_workspace.edge_hover = None;
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
@@ -260,6 +263,11 @@ pub(crate) fn left_for_new(app: &SolveApp) -> Option<&solidcraft_engine::doc::dr
 /// reverse. Drawing's own is kept only while its objects are still there.
 pub(crate) fn swap_selection(app: &mut SolveApp) {
     select_receiver(app, active(app));
+}
+
+/// Whether the selection is the sheet's, not the model's.
+pub(crate) fn selection_is_drawings(app: &SolveApp) -> bool {
+    app.drawing_workspace.selection_is_drawings
 }
 
 pub(crate) fn select_receiver(app: &mut SolveApp, drawings: bool) {
@@ -573,6 +581,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.breaks = None;
     app.drawing_workspace.export = None;
     app.drawing_workspace.dimension = None;
+    app.drawing_workspace.prefer_hidden_dimension = false;
     app.drawing_workspace.edge_hover = None;
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;

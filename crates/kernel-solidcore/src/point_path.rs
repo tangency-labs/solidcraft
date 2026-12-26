@@ -18,6 +18,7 @@ use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
 use solidcraft_geom::bspline::{HPoint, segment};
 use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::op_values::SpaceLoftPoint;
 
 use crate::body::Body;
 use crate::{KernelError, PathSeg, Result, SweepOptions};
@@ -27,6 +28,9 @@ use crate::{KernelError, PathSeg, Result, SweepOptions};
 /// kernel holds exactly is [`PointPiece::Spans`] of [`PathSeg`]s: a sketch curve,
 /// [`PathSeg::of_sketch`], or a body edge, [`edge_path`]).
 pub use solidcraft_kernel_api::{PointPath, PointPiece};
+
+/// How short (mm) a polyline's step is to be no line of its path.
+const NO_LENGTH: f64 = 1e-9;
 
 /// The piece's points in its direction of travel: the polyline, or the spline's samples
 /// ([`catmull_rom::samples`]).
@@ -87,6 +91,70 @@ pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
     chain
 }
 
+/// [`point_path_points`], each point with the piece of the path it is on and the fraction of that
+/// piece there ([`SpaceLoftPoint`]). Where two pieces meet, the point is the end of the first. A
+/// point is only ever looked for on the span it was made from, so the work grows with the number
+/// of points, not with points times spans: a drawn spline's samples are at even steps of each
+/// span's own parameter, a polyline's points are its lines' ends, and a point inside any other
+/// span is found on that span.
+///
+/// # Errors
+/// A piece with a point that is not finite, or a span that does not evaluate.
+pub fn point_path_outline(path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
+    let mut out: Vec<SpaceLoftPoint> = Vec::new();
+    for (piece, p) in path.pieces.iter().enumerate() {
+        let points: Vec<(Vec3, f64)> = match p {
+            PointPiece::Spline { fit, .. } if fit.len() > 2 => {
+                let pts = piece_points(p);
+                let steps = pts.len().saturating_sub(1).max(1) as f64;
+                pts.into_iter().enumerate().map(|(i, at)| (at, i as f64 / steps)).collect()
+            }
+            PointPiece::Spline { .. } | PointPiece::Polyline(_) => {
+                let pts = piece_points(p);
+                // The lines a polyline is lofted as leave out its steps of no length.
+                let lines = pts.windows(2).filter(|w| w[0].dist(w[1]) > NO_LENGTH).count().max(1) as f64;
+                let mut before = 0usize;
+                let mut from = pts.first().copied();
+                pts.into_iter()
+                    .map(|at| {
+                        before += usize::from(from.is_some_and(|f| f.dist(at) > NO_LENGTH));
+                        from = Some(at);
+                        (at, before as f64 / lines)
+                    })
+                    .collect()
+            }
+            PointPiece::Spans(spans) => {
+                let n = spans.len().max(1) as f64;
+                let mut pts: Vec<(Vec3, f64)> = spans.first().map(|s| (s.start(), 0.0)).into_iter().collect();
+                for (i, span) in spans.iter().enumerate() {
+                    let after = span.points_after_start(1e-2);
+                    let last = after.len().saturating_sub(1);
+                    for (j, at) in after.into_iter().enumerate() {
+                        let t = if j == last { 1.0 } else { fraction_on_span(span, at)? };
+                        pts.push((at, (i as f64 + t) / n));
+                    }
+                }
+                pts
+            }
+        };
+        if !points.iter().all(|(at, _)| at.is_finite()) {
+            return Err(KernelError::Invalid("the sweep path has a bad point".into()));
+        }
+        let skip = usize::from(!out.is_empty());
+        out.extend(points.into_iter().skip(skip).map(|(at, fraction)| SpaceLoftPoint { at, piece, fraction }));
+    }
+    Ok(out)
+}
+
+/// The fraction of `span`'s own parameter nearest `at` (solidcore's `space_loft_curve_fraction`).
+fn fraction_on_span(span: &PathSeg, at: Vec3) -> Result<f64> {
+    solidcore_ops::sweep::space_loft_curve_fraction(std::slice::from_ref(span), at.into())
+        .ok()
+        .flatten()
+        .map(|(t, _)| t)
+        .ok_or_else(|| KernelError::Invalid("a segment of the path does not evaluate".into()))
+}
+
 /// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
 /// lines between its points, starting where the piece before it ended (as
 /// [`point_path_points`] chains them).
@@ -111,7 +179,7 @@ pub(crate) fn path_segs_by_piece(path: &PointPath) -> Result<Vec<(PathSeg, usize
         if let (Some(end), Some(first)) = (out.last().map(|(s, _)| s.end()), pts.first_mut()) {
             *first = end;
         }
-        out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > 1e-9).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
+        out.extend(pts.windows(2).filter(|w| w[0].dist(w[1]) > NO_LENGTH).map(|w| (PathSeg::Line { a: w[0], b: w[1] }, k)));
     }
     Ok(out)
 }
@@ -187,6 +255,29 @@ pub fn project_onto_face(
     crate::smlib_sweeps::project_onto_face(body, face_at, plane, segs, direction)
 }
 
+/// One piece of a projection onto a face ([`project_past_face`]) and its continuation past the
+/// face's edges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastFace {
+    /// The projection onto the face, cut at its edges, as [`project_onto_face`] gives it.
+    pub on_face: Vec<(brep::Curve, [f64; 2])>,
+    /// The same projection continued past the face's edges on the face's surface extended,
+    /// holding every curve of [`PastFace::on_face`]; `None` where it cannot be continued.
+    pub whole: Option<(brep::Curve, [f64; 2])>,
+    /// The continuation stops short of the curve's end, where the surface's extension ends.
+    pub cut: bool,
+}
+
+/// [`project_onto_face`] with each piece on the face continued past the face's edges on the
+/// face's surface extended, untrimmed, until the curve ends or the projection turns round the
+/// surface's outline seen along `direction` (solidcore's `sweep::past_face`).
+pub fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[solidcore_record::Seg2], direction: Vec3) -> Result<Vec<PastFace>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || segs.is_empty() || segs.len() > 4096 {
+        return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::project_past_face(body, face_at, plane, segs, direction)
+}
+
 /// The parameters inside `interval` where the record curve `curve` (a curve
 /// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
 /// the outline of the face it lies on, seen that way, from the side the projection meets first to
@@ -197,6 +288,54 @@ pub fn projection_folds(curve: &brep::Curve, interval: [f64; 2], direction: Vec3
     let [a, b] = interval;
     eval.folds_along([a.min(b), a.max(b)], direction)
         .ok_or_else(|| KernelError::Invalid("projected curve: where it turns behind the face could not be found".into()))
+}
+
+/// A curve [`project_onto_face_with_turns`] made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turning {
+    pub curve: brep::Curve,
+    pub interval: [f64; 2],
+    /// The parameters inside `interval`, ascending, where the curve, seen along the projection,
+    /// turns back on itself: where it crosses the outline of the face's surface seen that way, from
+    /// the side the projection meets first to the side behind, or back.
+    pub turns: Vec<f64>,
+}
+
+/// [`project_onto_face`], each curve with its turns. They are told on the curve that was
+/// projected as well as on the fitted projection, which need not turn back exactly anywhere
+/// (solidcore's `sweep::past_face::turns`).
+pub fn project_onto_face_with_turns(
+    body: &Body,
+    face_at: Vec3,
+    plane: &Plane,
+    segs: &[solidcore_record::Seg2],
+    direction: Vec3,
+) -> Result<Vec<Turning>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || segs.is_empty() || segs.len() > 4096 {
+        return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::project_onto_face_with_turns(body, face_at, plane, segs, direction)
+}
+
+/// Whether `body` hides the middle of `piece` (a curve [`project_past_face`] made on face `face`)
+/// from `source`, the plane of the curve projected along unit `direction`: the line through it meets
+/// the body between the two, decided on the exact faces. The curve's own meeting is the one on
+/// `face` nearest its middle. A meeting within `on_source` of the plane on another face is the face
+/// the source lies on, which the projection goes on through. A line that runs in the plane starts
+/// outside the body. `false` where the line misses `face`.
+pub fn projection_hidden(body: &Body, face: usize, source: &Plane, piece: &(brep::Curve, [f64; 2]), direction: Vec3, on_source: f64) -> Result<bool> {
+    let bad = |what: &str| KernelError::Invalid(format!("projected curve: {what}"));
+    let (curve, [a, b]) = piece;
+    let eval = solidcore_ops::eval_curve::ExactCurve::new(curve).map_err(|_| bad("it does not evaluate"))?;
+    let mid = eval.point(0.5 * (a + b)).ok_or_else(|| bad("no middle point"))?;
+    let size = body.size().max(1e-9);
+    let start = solidcore_ops::measure::line_plane_point(source, mid, direction).unwrap_or(mid - direction * (2.0 * size));
+    let ahead = start.dist(mid);
+    let hits = body.face_hits_by_ray(start.into(), direction.into())?;
+    let own = hits.iter().filter(|h| h.face == face).map(|h| h.distance).min_by(|p, q| (p - ahead).abs().total_cmp(&(q - ahead).abs()));
+    let Some(own) = own else { return Ok(false) };
+    let apart = size * 1e-6;
+    Ok(hits.iter().any(|h| h.distance < own - apart && (h.face == face || h.distance > on_source)))
 }
 
 /// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds

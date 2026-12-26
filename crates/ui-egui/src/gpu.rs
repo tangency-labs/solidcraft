@@ -96,6 +96,11 @@ pub(crate) fn tick_tessellation(app: &mut crate::SolveApp) {
     }
 }
 
+/// Have the light of the saved 3D look built with the pipelines. A host calls it before it builds them.
+pub fn expect_look(preferences: &crate::prefs::Prefs) {
+    solidcraft_viewport_gpu::view::expect_classic(preferences.viewport_look == crate::prefs::ViewportLook::Classic);
+}
+
 /// SolidCraft's report of a GPU error no error scope caught
 /// ([`solidcraft_viewport_egui::log_uncaptured_errors`] logs it too): a line on stderr, which a
 /// terminal or crash report shows beside the app's own lines.
@@ -116,7 +121,12 @@ pub(crate) fn report_gpu_error(e: &wgpu::Error) {
 /// count the device can't draw falls back to the largest supported count up to the default (4x),
 /// not to 1x, so an 8x chosen on another device still antialiases here.
 pub fn scene_samples(backend: wgpu::Backend, chosen: u32, supported: &[u32]) -> u32 {
-    let requested = backend_samples(backend, chosen.max(1));
+    supported_samples(backend_samples(backend, chosen.max(1)), supported)
+}
+
+/// `requested` where the device draws it (`supported`; empty: unknown), else the largest
+/// supported count up to the default (4x), as [`scene_samples`] falls back.
+pub(crate) fn supported_samples(requested: u32, supported: &[u32]) -> u32 {
     if requested <= 1 || supported.is_empty() || supported.contains(&requested) {
         requested
     } else {

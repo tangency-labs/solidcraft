@@ -130,19 +130,6 @@ pub(crate) fn step() -> Step {
     })
 }
 
-/// What a step whose result is valid by construction does with SMLib's check of it: a straight
-/// prism over a region proven simple (`cad_geom::simple_region`). Checked at once where every
-/// step is ([`Validation::EachStep`]: the rig and the tests that ask for it keep proving the
-/// construction), and otherwise not checked, nor left for the end of the feature: the body
-/// carries its proof, as a primitive does. Under a recording [`Validation::Off`] it does what
-/// [`Validation::EachFeature`] does, so the recorded build stays that mode's.
-pub(crate) fn step_certified() -> Step {
-    CURRENT.with(|c| match c.borrow().as_deref() {
-        Some(Scope { mode: Validation::EachStep, .. }) => Step::Check,
-        _ => Step::Skip,
-    })
-}
-
 /// Whether the evaluation skips SMLib's checks ([`Validation::Off`]), for a step that checks its
 /// result at once under the other modes. Unlike [`step`], it never leaves a check for the end
 /// of the feature.
@@ -167,9 +154,68 @@ pub(crate) struct Unchecked {
     what: String,
     /// Exact identity of operand zero for a subtract, not an arbitrary Boolean.
     pub(crate) cut_target: Option<usize>,
+    /// The result is valid by construction (a straight prism over a region proven simple,
+    /// `cad_geom::simple_region`): what the feature's end does for it is make its SMLib form, as
+    /// the check would have made it, off the evaluation's thread where the check would have run
+    /// ([`check_kept`], [`detach_kept`]); the check itself runs only where SMLib's import
+    /// refuses its record, which then refuses it as for any result.
+    pub(crate) proved: bool,
     /// The bodies the step combined (to name one that already fails the check): let go once the
     /// check takes them.
     operands: std::sync::Mutex<Option<Vec<Operand>>>,
+    /// Why the step's result folds back through itself, where it does: said with the check's
+    /// refusal ([`folded`]).
+    pub(crate) fold: Option<String>,
+    /// The sweeps with a fold noted that went into the step, unchecked themselves: where the
+    /// step's result is refused, the first of them its own check refuses is why.
+    swept: Vec<Arc<Swept>>,
+}
+
+/// A sweep whose profile may fold back through itself ([`Unchecked::fold`]), used by a later step
+/// of its feature before its own check ran.
+#[derive(Debug)]
+struct Swept {
+    what: String,
+    fold: String,
+    body: Operand,
+}
+
+impl Swept {
+    /// The refusal the sweep would have as a body of its own, where its own check refuses it.
+    fn refusal(&self) -> Option<KernelError> {
+        let Ok(DecodedCheck::Refused(detail)) = check_decoded(&self.what, self.body.record()) else { return None };
+        Some(folded(&self.fold, &format!("{}: {}: {}", self.what, refuses(std::iter::empty()), with_fold_note(&detail, &[]))))
+    }
+}
+
+/// The sweeps with a fold noted that `body` is or was made from, while no check has judged it.
+fn swept_in(body: &Body) -> Vec<Arc<Swept>> {
+    let Some(u) = body.unchecked.as_deref().filter(|u| u.fold.is_some() || !u.swept.is_empty()) else { return Vec::new() };
+    if !kept_check_intact(body) {
+        return Vec::new();
+    }
+    let own = u.fold.as_ref().map(|fold| Arc::new(Swept { what: u.what.clone(), fold: fold.clone(), body: Operand::of(body) }));
+    own.into_iter().chain(u.swept.iter().cloned()).collect()
+}
+
+/// The sweeps among a feature's tools whose profile may fold back through itself at a bend of the
+/// path ([`noted_folds`]), kept to say why an operation with them failed.
+#[derive(Debug)]
+pub struct NotedFolds(Vec<Arc<Swept>>);
+
+impl NotedFolds {
+    /// Why the first of the sweeps that its own check refuses is refused, in the words it has as
+    /// a new body: the place, the path's radius there and how far the profile reaches. `None`
+    /// where every one of them is sound. Runs the check, so ask only once an operation failed.
+    #[must_use]
+    pub fn refusal(&self) -> Option<KernelError> {
+        self.0.iter().find_map(|s| s.refusal())
+    }
+}
+
+/// The sweeps with a fold noted among `bodies`, whose check is still left to the feature's end.
+pub fn noted_folds<'a>(bodies: impl IntoIterator<Item = &'a Body>) -> NotedFolds {
+    NotedFolds(bodies.into_iter().flat_map(swept_in).collect())
 }
 
 /// Whose check an [`Unchecked`] is: a record's, or a body another kernel holds (its record not
@@ -189,6 +235,13 @@ enum Operand {
 }
 
 impl Operand {
+    fn of(body: &Body) -> Operand {
+        match &body.record {
+            crate::body::RecordCell::Held(h) => Operand::Held(h.clone()),
+            r => Operand::Record(r.arc().clone()),
+        }
+    }
+
     #[track_caller]
     fn record(&self) -> &Arc<Record> {
         match self {
@@ -200,18 +253,28 @@ impl Operand {
 
 impl Unchecked {
     pub(crate) fn new(record: &crate::body::RecordCell, what: &str, operands: &[&Body]) -> Unchecked {
-        let operands = operands
-            .iter()
-            .map(|b| match &b.record {
-                crate::body::RecordCell::Held(h) => Operand::Held(h.clone()),
-                r => Operand::Record(r.arc().clone()),
-            })
-            .collect();
+        let swept = operands.iter().flat_map(|b| swept_in(b)).collect();
+        let operands = operands.iter().map(|b| Operand::of(b)).collect();
         let of = match record {
             crate::body::RecordCell::Held(h) => Of::Held(Arc::downgrade(h)),
             r => Of::Record(Arc::downgrade(r.arc())),
         };
-        Unchecked { of, what: what.to_string(), cut_target: None, operands: std::sync::Mutex::new(Some(operands)) }
+        Unchecked { of, what: what.to_string(), cut_target: None, proved: false, operands: std::sync::Mutex::new(Some(operands)), fold: None, swept }
+    }
+
+    /// The sweeps with a fold noted in `body`, for a copy of it moved elsewhere: no check of the
+    /// copy's own is left, so it is checked whole. `None` where `body` has none.
+    pub(crate) fn moved(body: &Body) -> Option<Unchecked> {
+        let swept = swept_in(body);
+        (!swept.is_empty()).then(|| Unchecked {
+            of: Of::Record(std::sync::Weak::new()),
+            what: String::new(),
+            cut_target: None,
+            proved: false,
+            operands: std::sync::Mutex::new(Some(Vec::new())),
+            fold: None,
+            swept,
+        })
     }
 
     /// The step's operands, taken (once), when this is `record`'s.
@@ -283,7 +346,7 @@ fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
 /// against its definition again, which can cost as much as the blend that made it. The check owns
 /// a copy of the form, so the token over this thread's work stops it. A record the import refuses
 /// goes to [`check_decoded`], which says why.
-fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
+pub(crate) fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
     if let Some(held) = held_check(body) {
         return held;
     }
@@ -295,6 +358,30 @@ fn check_imported(what: &str, body: &Body) -> Result<DecodedCheck> {
         Ok(copy) => known_or_checked(body, || copy.check_owned(CheckLevel::All).map_err(|e| crate::smlib_error(format!("{what}: check"), e))),
         Err(_) => check_decoded(what, body.record()),
     }
+}
+
+/// Whether [`check_kept`] would take `body`, the result step `what` made of `operands` and left
+/// unchecked: it passes SMLib's full check, or fails only what its operands already fail
+/// ([`accepts_inherited`]). The checks made here are kept with their bodies.
+///
+/// # Errors
+/// Stopped work; a check of `body` that could not run.
+pub(crate) fn would_keep(what: &str, body: &Body, operands: &[&Body]) -> Result<bool> {
+    let DecodedCheck::Refused(detail) = check_imported(what, body)? else { return Ok(true) };
+    let mut checks = Vec::with_capacity(operands.len());
+    for o in operands {
+        let check = match known_now(o) {
+            Some(known) => Ok(known),
+            None => solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All)),
+        };
+        match &check {
+            Ok(c) => know(o, |k| k.check = Some(c.clone())),
+            Err(solidcraft_smlib::Error::Cancelled(_)) => return check.map(|_| false).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+            Err(_) => {}
+        }
+        checks.push(check);
+    }
+    Ok(accepts_inherited(Some(body), &detail, &checks, operands))
 }
 
 /// The check known of `body`'s record ([`Known::check`]), unless the work is stopped: a blend
@@ -391,15 +478,19 @@ const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
 /// it kept is trimmed back to its face before the check (`solidcore_ops::boolean`), so it never
 /// comes here. Any other refusal is `detail` as it is.
 pub(crate) fn with_fold_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
-    let operand_folds = checks.iter().any(|c| c.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST)));
-    if !(detail.contains(FOLD_TEST) && operand_folds) {
+    if !(detail.contains(FOLD_TEST) && checks.iter().any(folds)) {
         return detail.to_string();
     }
-    format!(
-        "{}\nAn operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.",
-        detail.trim_end()
-    )
+    format!("{}\n{FOLD_NOTE}", detail.trim_end())
 }
+
+/// Whether `check`, a body's, says that the body folds through itself ([`FOLD_TEST`]).
+pub(crate) fn folds(check: &solidcraft_smlib::Result<solidcraft_smlib::CheckReport>) -> bool {
+    check.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST))
+}
+
+/// What a refusal says of an operand that [`folds`], and what to change.
+pub(crate) const FOLD_NOTE: &str = "An operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.";
 
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
@@ -532,7 +623,8 @@ pub(crate) fn grazing_cut_face(
         return None;
     }
     let names = test_names(detail)?;
-    if !matches!(names.as_slice(), [name] if matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
+    // The edge's trims on its two faces draw the same tip, so the check may refuse both.
+    if names.is_empty() || !names.iter().all(|name| matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
         return None;
     }
     let history = body.history()?;
@@ -843,6 +935,7 @@ pub fn check_kept(body: &Body) -> Result<()> {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
+        Some((u, _)) if u.proved && body.smlib().is_ok() => Ok(()),
         Some((u, operands)) => {
             // A stitch sets the tolerances of the edges it sewn: its kept body's check holds the
             // tolerance pass to the stitch's scope, as the stitch's own check did, so a gap the
@@ -868,8 +961,16 @@ pub fn kept_check_intact(body: &Body) -> bool {
     body.unchecked.as_deref().is_none_or(|u| u.operands.lock().is_ok_and(|o| o.is_some()))
 }
 
+/// The refusal of a sweep that folds back through itself for the reason `fold`, keeping what the
+/// sweep or its check said (`cause`): the fold may not be all that is wrong.
+pub(crate) fn folded(fold: &str, cause: &str) -> KernelError {
+    KernelError::Invalid(format!("{fold}; the sweep also failed: {cause}"))
+}
+
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
 fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand], cut_target: Option<usize>) -> Result<()> {
+    #[cfg(test)]
+    VERDICTS.with(|v| v.set(v.get() + 1));
     match check? {
         DecodedCheck::Valid => Ok(()),
         DecodedCheck::Refused(detail) => {
@@ -908,6 +1009,13 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
             });
             let detail = with_fold_note(&detail, &checks);
             let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
+            if let Some(fold) = body.and_then(|b| b.unchecked.as_deref()).and_then(|u| u.fold.as_deref()) {
+                return Err(folded(fold, &detail));
+            }
+            let swept = body.and_then(|b| b.unchecked.as_deref()).map_or(&[][..], |u| &u.swept);
+            if let Some(refusal) = swept.iter().find_map(|s| s.refusal()) {
+                return Err(refusal);
+            }
             Err(cut_refusal(detail, face))
         }
     }
@@ -931,6 +1039,12 @@ fn not_run(body: &Body) -> Option<Checked> {
 /// The check whose failure, if any, is `failure`: it ran.
 fn ran(failure: Option<CheckFailure>) -> Checked {
     failure.map_or(Checked::Passed, Checked::Failed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the checks [`check_kept`] and [`KeptCheck::run`] judged on this thread ([`verdict`]).
+    static VERDICTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -998,7 +1112,7 @@ pub(crate) struct Known {
     /// of a pass (a later blend taking its input as checked) asks that check.
     pub(crate) stitch_passed: bool,
     /// The body is valid by construction: a straight prism over a region proven simple, whose
-    /// step skips SMLib's check of it ([`step_certified`]; the rig's each-step mode keeps proving
+    /// step skips SMLib's check of it ([`Unchecked::proved`]; the rig's each-step mode keeps proving
     /// the construction). Read by a blend, which takes such an input as checked instead of
     /// checking it again (`crate::blend_smlib`), as it takes a pass of [`Known::check`].
     pub(crate) constructed: bool,
@@ -1019,6 +1133,8 @@ pub(crate) struct Tried {
     pub(crate) cusps: Option<Heal>,
     /// The periodic-seam heal.
     pub(crate) seams: Option<Heal>,
+    /// The face-loop heal (`crate::tolerance_heal::heal_face_loops`).
+    pub(crate) loops: Option<Heal>,
     /// Repair Part's turn of a closed solid that faces inward (it was not turned).
     pub(crate) outward: bool,
 }
@@ -1187,6 +1303,9 @@ enum Kept {
     Step { what: String, body: Box<Body>, operands: Vec<Operand>, cut_target: Option<usize> },
     /// A copy of the body's SMLib form, made when the check was detached.
     Copy(Box<Result<solidcraft_smlib::Brep>>),
+    /// A result valid by construction ([`Unchecked::proved`]): its SMLib form made, and the
+    /// step's check ([`Kept::Step`]) run only where SMLib's import refuses its record.
+    Proved(Box<Kept>),
 }
 
 /// [`check_kept`] of `body`, detached from it: the step's result and operands are taken now, or
@@ -1199,7 +1318,8 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        return KeptCheck(Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands, cut_target: u.cut_target }, stop);
+        let step = Kept::Step { what: u.what.clone(), body: Box::new(body.clone()), operands, cut_target: u.cut_target };
+        return KeptCheck(if u.proved { Kept::Proved(Box::new(step)) } else { step }, stop);
     }
     // Another kernel's body does not change: its kernel checks it when the check runs.
     if body.held_body().is_some() {
@@ -1222,6 +1342,10 @@ impl Kept {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
             Kept::Step { what, body, operands, cut_target } => verdict(&what, Some(&body), check_imported(&what, &body), &operands, cut_target),
+            Kept::Proved(step) => match *step {
+                Kept::Step { ref body, .. } if body.smlib().is_ok() => Ok(()),
+                step => step.run(),
+            },
             Kept::Copy(copy) => verdict(
                 "SMLib",
                 None,
@@ -1238,10 +1362,10 @@ mod tests {
     use super::*;
 
     /// A straight extrusion of a region proven simple (lines and whole circles, holes inside)
-    /// is valid by construction: an evaluation checking each feature leaves no check for its
-    /// end, the body is known so (a blend takes it as checked), and SMLib's full check passes
-    /// on every such solid all the same, over polygons of 3
-    /// to 64 sides, concave ones, ones with collinear runs, discs, and circular and square
+    /// is valid by construction: an evaluation checking each feature leaves only its SMLib form
+    /// to make at its end, no check, the body is known so (a blend takes it as checked), and
+    /// SMLib's full check passes on every such solid all the same, over polygons of 3 to 64
+    /// sides, concave ones, ones with collinear runs, discs, and circular and square
     /// holes, small and large. Where every step is checked the extrusion is still checked. A
     /// region with a partial arc is not proven: its solid is checked at the feature's end.
     #[test]
@@ -1309,10 +1433,19 @@ mod tests {
             assert!(cad_geom::simple_region::prism_proven(r, 3.0), "region {i} is proven");
             let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
             let bodies = bodies.unwrap_or_else(|e| panic!("region {i}: {e}"));
-            assert!(!deferred, "region {i}: no check left for the feature's end");
-            for b in &bodies {
-                assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made, as the skipped check made it");
+            assert!(deferred, "region {i}: its form is left for the feature's end");
+            for (j, b) in bodies.iter().enumerate() {
+                assert!(!b.holds_kernel_form(), "region {i}: no SMLib form made on the evaluation's thread");
                 assert!(constructed_now(b), "region {i}: known valid by construction, for a blend of it");
+                let before = VERDICTS.get();
+                // as the feature's end runs it beside the evaluation, and in line
+                if j % 2 == 0 {
+                    detach_kept(b).run().unwrap();
+                } else {
+                    check_kept(b).unwrap();
+                }
+                assert_eq!(VERDICTS.get(), before, "region {i}: no check at the feature's end");
+                assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made there, as the check made it");
                 assert_eq!(failing_check(b).unwrap(), Checked::Passed, "region {i}");
             }
             let (checked, _) = validating(Validation::EachStep, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
@@ -1330,8 +1463,12 @@ mod tests {
         let r = Region2 { outer: slot, holes: vec![] };
         assert!(!cad_geom::simple_region::prism_proven(&r, 3.0));
         let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(&r), 0.0, 3.0));
-        assert!(bodies.is_ok() && deferred, "the slot's solid is left for the feature's check");
-        assert!(bodies.unwrap().iter().all(|b| !constructed_now(b)), "the slot is not known valid by construction");
+        assert!(deferred, "the slot's solid is left for the feature's check");
+        let bodies = bodies.unwrap();
+        assert!(bodies.iter().all(|b| !constructed_now(b)), "the slot is not known valid by construction");
+        let before = VERDICTS.get();
+        check_kept(&bodies[0]).unwrap();
+        assert_eq!(VERDICTS.get(), before + 1, "the slot's solid is checked");
     }
 
     /// The check at a feature's end is the record's check ([`Known::check`]): kept for the body
@@ -2248,6 +2385,98 @@ mod tests {
         assert!(accepts_inherited(Some(&cut), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(Some(&cut.clone().without_history()), &detail, &checks, &[&part, &tool]));
         assert!(!accepts_inherited(None, &detail, &checks, &[&part, &tool]));
+    }
+
+    /// #38693: cuts of a ball made in turn leave what they leave one by one, to the bit, and run
+    /// once each. From an answer that is refused on they are made again: with the second of five
+    /// refused, the first stays and four run twice, and an error of a cut made on the refused one
+    /// is not the answer. A cut that leaves nothing is the last.
+    #[test]
+    fn cuts_of_a_ball_in_turn_are_the_cuts_one_by_one() {
+        use solidcore_record::Vec3;
+        let bore = |at: Vec3| crate::cylinder(at * 7.0, at, 1.5, 10.0).unwrap();
+        let ball = crate::sphere(Vec3::ZERO, 10.0).unwrap();
+        let bores = [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y].map(bore);
+        let all = crate::sphere(Vec3::ZERO, 20.0).unwrap();
+        let tools: Vec<&Body> = bores.iter().collect();
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut);
+        let ran = |tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>| {
+            let before = crate::smlib_boolean::tries();
+            let (made, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, tools, cut).unwrap());
+            (made, crate::smlib_boolean::tries() - before)
+        };
+        let (one_by_one, _) = validating(Validation::EachFeature, || {
+            let mut left = vec![ball.clone()];
+            for tool in &tools {
+                let next = cut(left.last().unwrap(), tool).unwrap().unwrap();
+                left.push(next);
+            }
+            left.split_off(1)
+        });
+        let same = |made: &[Option<Body>]| {
+            assert_eq!(made.len(), one_by_one.len());
+            for (i, (made, one)) in made.iter().zip(&one_by_one).enumerate() {
+                let made = made.as_ref().expect("a body");
+                assert_eq!(format!("{:?}", made.record()), format!("{:?}", one.record()), "cut {i}");
+                assert_eq!(made.face_count(), 1 + 2 * (i + 1));
+            }
+        };
+
+        let (made, tries) = ran(&tools, &cut);
+        same(&made);
+        assert_eq!(tries, 5);
+        let last = made.last().unwrap().as_ref().unwrap();
+        assert!(last.known.lock().unwrap().check.is_some(), "judged as it was made");
+        check_kept(last).unwrap();
+
+        crate::smlib_boolean::refuse_ahead(1);
+        let (made, tries) = ran(&tools, &cut);
+        same(&made);
+        assert_eq!(tries, 5 + 4);
+
+        let calls = std::cell::Cell::new(0);
+        let fails_once = |a: &Body, b: &Body| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 { Err(crate::KernelError::Failed("on a refused cut".into())) } else { cut(a, b) }
+        };
+        crate::smlib_boolean::refuse_ahead(1);
+        same(&ran(&tools, &fails_once).0);
+        calls.set(0);
+        let (failed, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, &tools, &fails_once));
+        assert!(failed.is_err_and(|e| e.to_string().contains("on a refused cut")), "no cut before it is refused");
+
+        let [x, y, z, ..] = &bores;
+        let (made, tries) = ran(&[x, y, &all, z], &cut);
+        assert_eq!((made.len(), made.last().unwrap().is_none(), tries), (3, true, 3));
+    }
+
+    /// #37283: a boolean of a part with a ball face runs a second time only where the feature would
+    /// refuse the first answer. A part that comes in with curve warnings fails the check before
+    /// and after every cut, and the feature takes the cut, so each cut runs once.
+    #[test]
+    fn a_ball_faced_part_with_curve_warnings_is_cut_once() {
+        use solidcore_record::Vec3;
+        let part = box_with_a_slow_edge();
+        let slow = part.record().edges.iter().find(|e| matches!(e.curve, solidcore_record::brep::Curve::Spline { .. })).unwrap();
+        let p = part.record().vertices[slow.vertices[0] as usize].point;
+        let far = |c: f64, inset: f64| if c < 5.0 { 10.0 - inset } else { inset };
+        let ball = crate::sphere(Vec3::new(5.0, far(p[1], 0.0), far(p[2], 0.0)), 2.0).unwrap();
+        let peg = |x: f64| {
+            let at = Vec3::new(x, far(p[1], 1.0) - 0.5, far(p[2], 0.0) - 2.0);
+            crate::box_solid(at, at + Vec3::new(1.0, 1.0, 4.0)).unwrap()
+        };
+        let ((), _) = validating(Validation::EachFeature, || {
+            let mut body = part.clone();
+            for tool in [ball, peg(0.5), peg(8.5)] {
+                let before = crate::smlib_boolean::tries();
+                body = crate::boolean(&body, &tool, crate::BoolOp::Cut).unwrap().expect("a body");
+                assert_eq!(crate::smlib_boolean::tries() - before, 1);
+                check_kept(&body).unwrap();
+                let kept = failing_check(&body).unwrap().into_failure().expect("the untouched slow edge still warns");
+                assert!(kept.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "{kept}");
+            }
+            assert!(body.record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. })));
+        });
     }
 
     /// solidcore#3653: Repair Part refused on a part keeps what it found of the part's record (its

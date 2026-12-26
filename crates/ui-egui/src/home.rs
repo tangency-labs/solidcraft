@@ -437,6 +437,8 @@ pub(crate) fn part_picture(key: &str) -> Option<PreviewImage> {
         return Some(img);
     }
     let mut s = Session::default();
+    // A picture shows the parts as read: it does not wait for the check of them.
+    s.set_answers_import_checks(false);
     s.execute("doc.open", &serde_json::json!({ "path": key })).ok()?;
     remember_file(&s, key)
 }
@@ -496,6 +498,8 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         return (key.to_string(), Some(img), None);
     }
     let mut s = Session::default();
+    // A picture shows the parts as read: it does not wait for the check of them.
+    s.set_answers_import_checks(false);
     let built = match sample {
         Some(i) => solidcraft_engine::sample::samples().get(i).is_some_and(|smp| {
             let ok = s.run_script(&(smp.script)()).is_ok();
@@ -704,11 +708,11 @@ fn want(h: &mut HomeState, key: &str) {
     }
 }
 
-/// Open a built-in sample (a copy of the design made for its picture).
+/// Open a built-in sample: a design of its own, from the one made for its picture.
 pub fn open_sample(app: &mut SolveApp, i: usize) {
     match app.home.samples.get(&i) {
         Some(s) => {
-            let mut copy = s.scratch();
+            let mut copy = s.opened_copy();
             copy.mark_saved();
             crate::documents::adopt(app, copy);
             app.home.open = false;
@@ -1171,21 +1175,12 @@ fn recent_kind(app: &SolveApp, path: &str) -> String {
     if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
         return tr!(app, "home.design_workspace").to_string();
     }
-    let label = match ext.to_ascii_lowercase().as_str() {
-        "step" | "stp" => "STEP",
-        "igs" | "iges" => "IGES",
-        "stl" => "STL",
-        "3mf" => "3MF",
-        "obj" => "OBJ",
-        "glb" | "gltf" => "glTF",
-        "fcstd" => "FreeCAD",
-        "3dm" => "Rhino",
-        "prt" | "asm" => "Creo",
-        "usd" | "usda" | "usdc" | "usdz" => "OpenUSD",
-        other if !other.is_empty() => return other.to_ascii_uppercase(),
-        _ => return tr!(app, "home.design_workspace").to_string(),
-    };
-    label.to_string()
+    // A CAD or mesh format by its name; any other file by its extension.
+    match solidcraft_engine::io::formats::import_for_path(path) {
+        Some(format) if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) => format.label.to_string(),
+        _ if !ext.is_empty() => ext.to_ascii_uppercase(),
+        _ => tr!(app, "home.design_workspace").to_string(),
+    }
 }
 
 fn recent_time(app: &SolveApp, path: &str) -> String {

@@ -142,10 +142,12 @@ pub(crate) fn next_frame(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Repair the part with the command's defaults (it says why when nothing applies).
+/// Repair the part with the command's defaults (it says why when nothing applies). The repair
+/// checks and heals the whole part, which takes seconds on a large import: it computes off the
+/// window thread when it takes a while, with a Cancel, as a history change does (#34348).
 pub(crate) fn repair(app: &mut SolveApp, body: &str) {
-    if let Err(e) = app.run(REPAIR, json!({ "body": body })) {
-        app.set_status(e, true);
+    if let Err(e) = app.run_heavy(REPAIR, json!({ "body": body })) {
+        app.set_status(crate::friendly_error(REPAIR, &e), true);
     }
 }
 

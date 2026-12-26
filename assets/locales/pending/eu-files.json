@@ -173,7 +173,7 @@
     "sketch_panel.redefine_title": "{command}: {name}",
     "sketch_panel.text_hint": "Editatu testua eta haren kokapena, eta sakatu «Ados».",
     "sketch_panel.use_plane": "Erabili {plane} planoa",
-    "pattern.components_placed_once": "Kokapen hauek behin bakarrik jartzen dira eta ez dira historian gordetzen. Azpimuntaketa guztietatik kanpo dauden eta beste patroi batek sortu ez dituen kokapenek soilik ematen dute geroago edita daitekeen patroi bat. Mugitutako edo biratutako osagai bat aktibo dagoen bitartean, osagai baten lehen kokapena ez diren hautatutako kokapenak behin bakarrik jartzen dira beti.",
+    "pattern.components_placed_once": "Kokapen hauek behin bakarrik jartzen dira eta ez dira historian gordetzen. Azpimuntaketa guztietatik kanpo dauden edo guztiak azpimuntaketa bakar baten lehen kokapenaren barruan dauden, eta beste patroi batek sortu ez dituen kokapenek soilik ematen dute geroago edita daitekeen patroi bat. Mugitutako edo biratutako osagai bat aktibo dagoen bitartean, osagai baten lehen kokapena ez diren hautatutako kokapenak behin bakarrik jartzen dira beti.",
     "gear.backlash": "Jokoa",
     "gear.backlash_thicker": "Jokoak hortzak loditzen ditu",
     "gear.base_diameter": "Oinarri-diametroa",

@@ -1,1 +1,0 @@
-make: Blend Surface reads a station beside a closed rim's seam at the seam where the rim's last edge ends a little off its first (an imported tube, 1e-6 apart); it was read somewhere else along the last edge, which folded the blend (#35723)

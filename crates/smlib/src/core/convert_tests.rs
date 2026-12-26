@@ -691,6 +691,42 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
     assert!(thickened >= 1e-5 && thickened <= 1e-5 + thickened_bound, "{thickened} (bound {thickened_bound})");
 }
 
+/// `z = 0.01 x² + 0.0003 x³ - 0.015 y²` over 40 x 30 about the origin as four bicubic patches that
+/// meet smoothly, stitched, then thickened 2 half each way. The skin behind is four implicit
+/// offsets, each of a patch extended past its neighbours. `ApproximateSurface` ends above the
+/// tolerance on such a face, so its certified net is written, though its knots are not proved
+/// smooth. The record is a valid solid. Its faces lie within 1e-5 of the wall's, and the skin
+/// behind has an area below 2000 (1200 in plan, slopes at most 0.76 and 0.45, moved 1 with
+/// curvatures below 0.05: 1200 x 1.34 x 1.05²), so its volume is within 0.02 of the wall's.
+#[test]
+fn a_sheet_of_smooth_patches_thickened_half_each_way_is_written() {
+    // a cubic's control values over `[a, b]`: its blossom at (a, a, a) to (b, b, b)
+    let control = |[a, b]: [f64; 2], square: f64, cube: f64| {
+        [[a, a, a], [a, a, b], [a, b, b], [b, b, b]].map(|[p, q, r]| square * (p * q + p * r + q * r) / 3.0 + cube * p * q * r)
+    };
+    let thirds = |[a, b]: [f64; 2]| [a, a + (b - a) / 3.0, b - (b - a) / 3.0, b];
+    let mut patches = Vec::new();
+    for x in [[-20.0, 0.0], [0.0, 20.0]] {
+        for y in [[-15.0, 0.0], [0.0, 15.0]] {
+            let (f, g) = (control(x, 0.01, 3e-4), control(y, -0.015, 0.0));
+            let points: Vec<Vec<[f64; 3]>> =
+                thirds(x).iter().zip(f).map(|(&px, fx)| thirds(y).iter().zip(g).map(|(&py, gy)| [px, py, fx + gy]).collect()).collect();
+            let (patch, _) = super::sheet_from_net([3, 3], None, &points, None).unwrap().unwrap();
+            patches.push(patch);
+        }
+    }
+    let sheet = solidcore_ops::stitch::sew(&patches.iter().collect::<Vec<_>>(), 1e-4).unwrap().body;
+    assert_eq!(counts(&sheet).unwrap(), [4, 12, 9]);
+    let wall = super::offset::thicken(&sheet, 2.0, true).unwrap();
+    assert_eq!(counts(&wall).unwrap(), [16, 32, 18]);
+    let back = from_arrays(&import::arrays(&record(&to_arrays(&wall).unwrap()), true).unwrap()).unwrap();
+    assert_eq!(counts(&back).unwrap(), [16, 32, 18]);
+    let report = super::check(&back, crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (written, built) = (volume(&back, 1e-8).unwrap(), volume(&wall, 1e-8).unwrap());
+    assert!((written - built).abs() < 0.02, "{written} against {built}");
+}
+
 /// A rotated cuboid keeps its geometry when each plane origin moves within its plane.
 /// Once imported, its record must be a fixed point, including the UV trims and domains.
 #[test]

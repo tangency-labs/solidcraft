@@ -1,1 +1,0 @@
-make: a surface intersection trace ends on a boundary of both surfaces only where the two run along each other there, not where they touch in one point

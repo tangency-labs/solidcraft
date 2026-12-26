@@ -1,0 +1,1 @@
+offset: a cylinder or cone beside a face moved by Offset Face stays one, where it became a spline surface (#33860)
