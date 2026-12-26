@@ -17,6 +17,7 @@
 // The range tests refuse NaN by negation (`!(x > y)`), kept as written.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use cad_geom::disjoint::root;
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::boolean::api_brep::{boolean_2d, boolean_2d_with_edge_history, Boolean2dOutcome};
 use solidcore::boolean::edge_history::{BoundaryHistory, EdgeSources};
@@ -1947,21 +1948,6 @@ fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
         }
     }
     (0..boxes.len()).map(|i| root(&mut parent, i)).collect()
-}
-
-/// The root of `i` in the union-find `parent`, halving the path on the way.
-pub(crate) fn root(parent: &mut [usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i) {
-        if p == i {
-            break;
-        }
-        let up = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(i) {
-            *slot = up;
-        }
-        i = p;
-    }
-    i
 }
 
 #[cfg(test)]

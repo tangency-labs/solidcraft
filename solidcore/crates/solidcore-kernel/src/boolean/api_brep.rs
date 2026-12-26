@@ -104,6 +104,7 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::p1::{self as brep_p1, BoundaryTessellation};
 use crate::topology::brep::p2::CopyNotifyState;
 use crate::topology::{Brep, EdgeId};
+use cad_geom::disjoint::{join_least, root};
 
 /// The planar 2D boolean operations of [`boolean_2d`] (`Sm2DBooleanOperationType`).
 pub use crate::primitive::primitive_creation::p1::Boolean2d;
@@ -2637,22 +2638,6 @@ pub fn faces_that_meet(
     faces: &[crate::topology::FaceId],
 ) -> Result<Vec<Vec<usize>>> {
     const OP: &str = "boolean::api_brep::faces_that_meet";
-    // the root of `i`, halving the path on the way (each face linked to its grandparent);
-    // at most as many steps as there are faces, as a root always links to a smaller index
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        for _ in 0..parent.len() {
-            let Some(&up) = parent.get(i) else { break };
-            if up == i {
-                break;
-            }
-            let grand = parent.get(up).copied().unwrap_or(up);
-            if let Some(slot) = parent.get_mut(i) {
-                *slot = grand;
-            }
-            i = grand;
-        }
-        i
-    }
     let grow = b.tolerance();
     // each face's grown box, vertices, and edges with their grown boxes
     let mut boxes = Vec::new();
@@ -2725,12 +2710,7 @@ pub fn faces_that_meet(
             if x.are_disjoint(y, 0.0) || !touch(i, j)? {
                 continue;
             }
-            let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
-            if ri != rj {
-                if let Some(slot) = parent.get_mut(ri.max(rj)) {
-                    *slot = ri.min(rj);
-                }
-            }
+            join_least(&mut parent, i, j);
         }
     }
     let mut groups: Vec<Vec<usize>> = Vec::new();

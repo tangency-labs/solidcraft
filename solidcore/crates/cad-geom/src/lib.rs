@@ -44,6 +44,7 @@ pub mod cylinder;
 pub mod det;
 pub mod dimension;
 pub mod dimension_snap;
+pub mod disjoint;
 pub mod drawing_break;
 pub mod edge_ends;
 pub mod eigen;

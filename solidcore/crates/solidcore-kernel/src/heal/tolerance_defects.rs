@@ -101,6 +101,7 @@ use crate::topology::loopuse as lu1;
 use crate::topology::{
     vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, NamingScheme, VertexId, VertexuseId,
 };
+use cad_geom::disjoint::{join_least, root};
 
 const OP: &str = "heal::tolerance_defects";
 
@@ -343,30 +344,6 @@ pub fn short_edge_bound(
     })
 }
 
-/// The root of `i`'s cluster in the disjoint-set forest `parent` ([`squeeze_targets`]): its
-/// smallest vertex index, as a parent is always a smaller index (so the walk ends). Every
-/// vertex on the walk is pointed at the root afterwards (path compression), so a cluster
-/// joined as a chain is walked in full once, not once per vertex; the roots stay the same.
-fn root(parent: &mut [usize], i: usize) -> usize {
-    let mut r = i;
-    while let Some(&q) = parent.get(r) {
-        if q == r {
-            break;
-        }
-        r = q;
-    }
-    let mut x = i;
-    while x != r {
-        let Some(slot) = parent.get_mut(x) else {
-            break;
-        };
-        let next = *slot;
-        *slot = r;
-        x = next;
-    }
-    r
-}
-
 /// The point each vertex goes to when the short edges around it are squeezed: vertices joined
 /// by edges whose ends lie within the edge's tolerance of each other (the candidates) form
 /// clusters, and a cluster goes to the centre of the box of its points, which no point of it is
@@ -398,11 +375,7 @@ pub fn squeeze_targets(k: &Kernel, b: &Brep) -> Result<Vec<(VertexId, Point3)>> 
         let (Some(i), Some(j)) = (index(v), index(w)) else {
             continue;
         };
-        let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
-        let (lo, hi) = (ri.min(rj), ri.max(rj));
-        if let Some(slot) = parent.get_mut(hi) {
-            *slot = lo;
-        }
+        join_least(&mut parent, i, j);
         for x in [i, j] {
             if let Some(slot) = joined.get_mut(x) {
                 *slot = true;
@@ -4289,7 +4262,7 @@ pub fn heal_short_edges_and_slivers(
 
 #[cfg(test)]
 mod tests {
-    use super::{multiplicities, multiplicity, multiplicity_in, root};
+    use super::{multiplicities, multiplicity, multiplicity_in};
 
     /// The table gives every knot's multiplicity and last copy as the scan of the whole vector
     /// does: clamped and repeated knots, signed zeros, a NaN, and an unsorted vector.
@@ -4352,24 +4325,6 @@ mod tests {
         ];
         let bound = piece_deviation_bound(&piece, p_rat, true).unwrap();
         assert!(bound.is_finite() && bound >= 0.0);
-    }
-
-    /// A cluster joined as a chain (each vertex's parent the one before) is walked once: after
-    /// one root lookup every vertex on the walk points at the root, which is unchanged.
-    #[test]
-    fn a_root_lookup_compresses_the_chain_it_walks() {
-        let n: usize = 1000;
-        let mut parent: Vec<usize> = (0..n).map(|i| i.saturating_sub(1)).collect();
-        assert_eq!(root(&mut parent, n - 1), 0);
-        assert!(
-            parent.iter().all(|&q| q == 0),
-            "every vertex walked points at the root"
-        );
-        // a lookup off the forest is its own root, and changes nothing
-        assert_eq!(root(&mut parent, n + 5), n + 5);
-        let mut forest = vec![0, 0, 2, 2, 3];
-        assert_eq!(root(&mut forest, 4), 2);
-        assert_eq!(forest, vec![0, 0, 2, 2, 2]);
     }
 
     #[test]
