@@ -179,6 +179,21 @@ pub enum BooleanFailure {
         /// The bound on the passes.
         passes: usize,
     },
+    /// Not upstream (#35697): two planar faces of the operands cross at so small an angle that
+    /// the intersection declared their pieces beside the crossing one coincident pair and made
+    /// no edge where they cross (`topology_intersector::coincident_strip`), yet the result keeps
+    /// a face on each of the two planes, both bounded by the same edges: the merge did not treat
+    /// the pair as the intersection declared it (a coincident pair leaves at most one face), and
+    /// the two faces close a sliver thinner than the tolerance between them. The faces stay in
+    /// the fields (of the result the Boolean refused); the message names neither, so it reads
+    /// the same however the arenas are numbered. A defect ([`ErrorKind::StageFailed`]); status
+    /// `SM_ERR`.
+    CoincidentPairKeptTwice {
+        /// The result face on the first face's plane.
+        face: FaceId,
+        /// The result face on the other face's plane, bounded by the same edges.
+        other_face: FaceId,
+    },
     /// A failure that is the kernel's fault, reviewed at its site, with the written reason:
     /// `why` names the step of `stage` that failed and why that is the kernel's fault, not
     /// the geometry's. A defect ([`ErrorKind::StageFailed`]); status `SM_ERR` unless its
@@ -474,6 +489,14 @@ impl BooleanFailure {
         the tolerance of the other body's face beside it, which the Boolean does not support \
         (lay the sweep's walls out in half turns)";
 
+    /// Not upstream (#35697): the message of [`Self::CoincidentPairKeptTwice`], shared with
+    /// `solidcore-ops`, which reports by it.
+    pub const COINCIDENT_PAIR_KEPT_TWICE: &'static str = "two faces of the bodies cross at so \
+        small an angle that the intersection took them for one coincident pair and made no edge \
+        where they cross, but the merge kept a face on each of them, bounded by the same edges: \
+        the result would hold a sliver thinner than the tolerance between them, not one valid \
+        solid";
+
     /// Not upstream (#31708): the message of [`Self::ResultBoundsNoMaterial`], shared with
     /// `solidcore-ops` so the kernel and its callers report the same named cause.
     pub const RESULT_BOUNDS_NO_MATERIAL: &'static str = "the result of two solids keeps faces \
@@ -528,6 +551,7 @@ impl BooleanFailure {
             | Self::FaceListLimit { .. }
             | Self::EdgeListLimit { .. }
             | Self::CoincidentFacesNotSettled { .. }
+            | Self::CoincidentPairKeptTwice { .. }
             | Self::IntervalEdgeNotMade
             | Self::IntersectionNotImprinted
             | Self::OverlapGroupNotReplaced
@@ -546,6 +570,7 @@ impl BooleanFailure {
             | Self::CoincidentEdgeEndMatesConflict
             | Self::CoincidentEdgeEndsDiffer
             | Self::CoincidentFacesNotSettled { .. }
+            | Self::CoincidentPairKeptTwice { .. }
             | Self::Defect { .. }
             | Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
@@ -629,7 +654,9 @@ impl BooleanFailure {
             | Self::StageFailed { .. }
             | Self::TreeBooleanFailed
             | Self::VertexInNoRegion => ErrorKind::Failed,
-            Self::Defect { .. } | Self::ResultBoundsNoMaterial => ErrorKind::StageFailed,
+            Self::Defect { .. }
+            | Self::ResultBoundsNoMaterial
+            | Self::CoincidentPairKeptTwice { .. } => ErrorKind::StageFailed,
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
             | Self::FaceListLimit { .. }
@@ -685,6 +712,7 @@ impl core::fmt::Display for BooleanFailure {
                 f,
                 "the coincident faces still change after {passes} passes of merging their curves"
             ),
+            Self::CoincidentPairKeptTwice { .. } => f.write_str(Self::COINCIDENT_PAIR_KEPT_TWICE),
             Self::Defect { stage, why } => {
                 write!(f, "{}: {stage} failed: {why}", ErrorKind::StageFailed)
             }
@@ -1142,6 +1170,22 @@ mod tests {
         assert_eq!(
             void_result.to_string(),
             format!("boolean::op: {}", F::RESULT_BOUNDS_NO_MATERIAL)
+        );
+        // named defect cause (#35697): a coincident pair kept twice, the faces in the fields only
+        let kept_twice = SolidError::boolean(
+            "boolean::op",
+            F::CoincidentPairKeptTwice {
+                face: FaceId::from_index(2),
+                other_face: FaceId::from_index(13),
+            },
+        );
+        assert!(kept_twice.is_defect(), "{kept_twice:?}");
+        assert_eq!(kept_twice.sm_status(), Some(SM_ERR));
+        assert_eq!(kept_twice.kind(), K::StageFailed);
+        assert_eq!(kept_twice.entity(), None);
+        assert_eq!(
+            kept_twice.to_string(),
+            format!("boolean::op: {}", F::COINCIDENT_PAIR_KEPT_TWICE)
         );
     }
 

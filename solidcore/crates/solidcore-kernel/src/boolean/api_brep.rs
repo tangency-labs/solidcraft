@@ -1396,6 +1396,7 @@ fn merge_boolean_with_driver_in(
     // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
     // angle 0, both computed by the constructor.
     use crate::boolean::merge::p3::BooleanDriver;
+    use crate::boolean::merge::p4::ManifoldIntersector;
     // (not upstream) counted, for tests of how many booleans an operation runs
     k.work_counters.add_boolean();
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
@@ -1468,6 +1469,23 @@ fn merge_boolean_with_driver_in(
     move_seams_off_new_edges(k, &mut result, &edges)?;
     if manifold_solids {
         if let Err(err) = solid_result_holds(k, &mut result, operation) {
+            return Err(maybe_operand_self_intersects(
+                k,
+                err,
+                Some(&mut result),
+                other.as_mut(),
+                primary_orig_slots,
+                other_orig_slots,
+            ));
+        }
+        let kept_once = driver.engine().map_or(Ok(()), |engine| {
+            coincident_strips_kept_once(
+                &result,
+                operation,
+                engine.intersector.coincident_strip_normals(),
+            )
+        });
+        if let Err(err) = kept_once {
             return Err(maybe_operand_self_intersects(
                 k,
                 err,
@@ -1721,24 +1739,102 @@ fn solid_result_holds(
             BooleanFailure::ResultBoundsNoMaterial,
         ));
     }
-    let mut crowded = Vec::new();
-    for e in brep_p1::edges(result, None)? {
-        if crate::topology::edge::faces(result, e, None)?.len() > 2 {
-            crowded.push(e);
-        }
-    }
-    if crowded.is_empty() {
-        return Ok(());
-    }
-    // the radial order alone, read from the geometry: it needs no naming scheme, which a
-    // result of B-reps recording none lacks though it is valid
-    if !crate::topology::brep::validation::edges_read_in_radial_order(k, result, &crowded)? {
+    if !crate::boolean::merge::p4::crowded_edges_in_radial_order(k, result)? {
         return Err(SolidError::boolean_defect(
             OP_BOOLEAN,
             BooleanStage::Merge,
             "the result of two solids has an edge where more than two faces meet whose faces \
              do not read in order round it: the merge put a face in the wrong sector there",
         ));
+    }
+    Ok(())
+}
+
+/// Not upstream (#35697): the post-condition of the coincident pairs the intersection declared
+/// across a crossing (`topology_intersector::coincident_strip`), for the union, intersection or
+/// difference of two manifold solids. Where two planar faces of the operands cross at a small
+/// angle and lie within the intersection tolerance of each other wherever both are beside the
+/// crossing, the intersection takes their pieces there for one coincident pair and makes no
+/// curve, edge or vertex for the crossing. The merge's rule for a coincident pair
+/// (`merge::p4::coincident_keep`) keeps it as one face or deletes it whole: a pair leaves at most
+/// one face, and the merge deletes a piece of the result that the two faces of a pair close by
+/// themselves (`merge::p4::drop_coincident_pair_lenses`). What is left for this check is a
+/// sliver that is part of a body (one of its two faces lies between it and the body), and a
+/// result that is nothing else. `normals` are the z axes of the two planes of each declared
+/// pair (`TopologyIntersector::coincident_strip_normals`), which the faces cut from them carry
+/// bit for bit.
+///
+/// The result is refused when it keeps a face on each plane of a declared pair and the two are
+/// bounded by exactly the same edges. Two faces with one boundary are one piece of the pair kept
+/// twice: their boundary lies on both planes within the edges' tolerances, so it lies along the
+/// crossing, and the two faces close a lens between them thinner than those tolerances (a
+/// bow-tie where they cross with no edge there), which no right result holds: the right one
+/// keeps that piece once or not at all. A right result keeps pieces of both faces only where
+/// they lie apart or meet along an edge as neighbours; neighbours on two crossing planes have
+/// different boundaries (each face's boundary also runs where the other face is not), so they
+/// are never refused, and neither is a result with no declared pair (no `normals`), nor one
+/// where only one face of a pair is left. Only planar faces are compared: the rule declares
+/// pairs of planes only. A two-faced lens of curved faces (two spherical caps sharing a circle)
+/// is a valid solid and is never read here.
+///
+/// # Errors
+///
+/// [`SolidError::Failed`] ([`BooleanFailure::CoincidentPairKeptTwice`]) for such a result; those
+/// of the topology walks.
+fn coincident_strips_kept_once(
+    result: &Brep,
+    operation: BooleanOperation,
+    normals: &[[crate::math::Vec3; 2]],
+) -> Result<()> {
+    use crate::surface::surface::p2::SurfaceKind;
+    if normals.is_empty()
+        || !matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Intersection | BooleanOperation::Difference
+        )
+    {
+        return Ok(());
+    }
+    // the same direction, either way round: the merge reverses a face, not its plane's axis
+    let on = |axis: crate::math::Vec3, z: crate::math::Vec3| axis == z || axis == -z;
+    // the result's planar faces on a plane of a declared pair, with their boundary edges
+    let mut planar = Vec::new();
+    for f in brep_p1::faces(result, None)? {
+        let Some(surface) = crate::topology::face::p2::surface(result, f)? else {
+            continue;
+        };
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            continue;
+        };
+        let z = plane.position().z_axis();
+        if !normals.iter().flatten().any(|&n| on(n, z)) {
+            continue;
+        }
+        let edges: std::collections::BTreeSet<EdgeId> =
+            crate::topology::topology_traverser::face_edges(result, f)?
+                .into_iter()
+                .collect();
+        if !edges.is_empty() {
+            planar.push((f, z, edges));
+        }
+    }
+    for [a, b] in normals {
+        for (fa, za, ea) in &planar {
+            if !on(*a, *za) {
+                continue;
+            }
+            for (fb, zb, eb) in &planar {
+                if fb != fa && on(*b, *zb) && eb == ea {
+                    return Err(SolidError::boolean(
+                        OP_BOOLEAN,
+                        BooleanFailure::CoincidentPairKeptTwice {
+                            face: *fa,
+                            other_face: *fb,
+                        },
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }

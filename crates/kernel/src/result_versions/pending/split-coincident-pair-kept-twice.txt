@@ -1,0 +1,1 @@
+split: a split whose boolean keeps both faces of a pair the intersection took for one coincident pair gives its pieces without the one the two faces close by themselves, or is refused with that cause, instead of returning a result that is not manifold (#35697)

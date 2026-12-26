@@ -20960,6 +20960,42 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
     }
 }
 
+/// tangency-labs/solidcraft#35697: the block x in [0, 14.4], y in [0, 2], z in [-3, 0] cut by a
+/// prism along x from -13.6 to 1 whose top is two planes over the block's top, from a ridge at
+/// y = 1.4, 2e-6 above it, down to (2.5, -3e-5) on one side and (-0.6, -6e-6) on the other
+/// (`data/coincident_pair_crumb.bodies.json.gz`, the operands as SolidCraft 0.69.0 made them).
+/// The cut left the 13.4 x 2 x 3 block right and, beside it, a lens over y in [1.4, 2] of 4e-6
+/// mm³ closed by the two faces of one pair the intersection took for coincident: the lens goes.
+/// Exactly, the cut also leaves the material between the tool's top and the block's, two wedges
+/// thinner than the tolerance, 0.9 x 3.6e-6 / 2 and 0.53125 x 1.5455e-5 / 2 mm³, less than
+/// 6e-6 together, so the volume lies between the block's and 6e-6 above it.
+#[test]
+fn a_cut_leaves_no_crumb_beside_the_block() {
+    all_fixes();
+    let gz: &[u8] = include_bytes!("data/coincident_pair_crumb.bodies.json.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: Value = serde_json::from_str(&text).unwrap();
+    let body = |name: &str| {
+        let record: Record = serde_json::from_value(records[name].clone()).unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let r = boolean(body("block"), body("tool"), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(r.is_manifold_solid().unwrap(), "one solid");
+    assert_eq!(
+        r.counts().unwrap()[0],
+        6,
+        "a box: the lens's two faces went"
+    );
+    let v = r.volume(1e-8).unwrap();
+    assert!(v > 80.4 - 1e-7 && v < 80.4 + 6e-6 + 1e-7, "volume {v}");
+    assert!(r.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// #38174: a block with two leaning sides (`LEANING_SIDES`) and a cylinder of radius 4.5 and
 /// length 8 about a leaning axis. The axis leans 0.000106 and 0.0000996 from the two sides, so over
 /// the cylinder's length its wall runs from 0.00033 past the first side to 0.00052 short of it, and

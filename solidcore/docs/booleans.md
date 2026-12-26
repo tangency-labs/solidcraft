@@ -430,6 +430,16 @@ intersected, and makes no curve, edge definition or vertex definition for such a
 (`topology_intersector/coincident_strip.rs`, `crossing_inside_coincident_pair`; test
 `solidcore/tests/wr_614_coincident_strip_crossing.rs`). The rule is for planes only and the default.
 
+The merge classifies each face of such a pair by itself and can keep both. A region of the result
+bounded by faces on the pair's two planes and no other is then no solid: the normals of a bounded
+solid's planar faces span space, so a wall of it is missing, and only one lower than the tolerance
+is, made one edge by the imprint. The merge deletes that region's faces
+(`drop_coincident_pair_lenses`, `merge/p4.rs`) when one region, void where it is solid, lies on the
+other side of all of them, and when a solid is left without it. Its size is never read: a part with
+a face on any third plane stays, however small. A sliver that shares a face with the body, and a
+result that is nothing but the sliver, are refused (`coincident_strips_kept_once`,
+`boolean/api_brep.rs`; tests `solidcore/tests/wr_619_imprint_skips_collapsed_definition.rs`).
+
 Two decisions it relies on are made once, before intersecting, for line edges. A vertex of one
 operand within the intersection tolerance of a line edge of the other, off its ends and off its line
 by more than rounding (a near miss), is an event there: the edge is split at the vertex's drop and

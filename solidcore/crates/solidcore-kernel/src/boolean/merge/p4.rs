@@ -503,6 +503,10 @@ pub trait ManifoldIntersector {
         faces: &[FaceId],
         keep_wires: Option<&[EdgeId]>,
     ) -> Result<()>;
+    /// Not upstream (#35697): the planar face pairs whose crossing the intersection declared
+    /// to lie inside one coincident pair of their pieces, each as the z axes of the two
+    /// planes' frames (`TopologyIntersector::coincident_strip_normals`).
+    fn coincident_strip_normals(&self) -> &[[Vec3; 2]];
 }
 
 /// Typed entities used for attribute identities; ids stay operand-local.
@@ -4713,6 +4717,171 @@ fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
         && pc.object() == without.infinite_region().map(EntityRef::Region))
 }
 
+/// Not upstream: whether at each edge of `b` with more than two faces, where the radial order is
+/// the merge's reading of faces that meet there, the faces read in order round the edge
+/// (`edges_read_in_radial_order`, which reads the order alone from the geometry: it needs no
+/// naming scheme, which a result of B-reps recording none lacks though it is valid). Such edges
+/// are few, so the check costs little.
+///
+/// # Errors
+///
+/// Those of the topology walks and of the radial walk.
+pub(crate) fn crowded_edges_in_radial_order(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    let mut crowded = Vec::new();
+    for e in bp::edges(b, None)? {
+        if edge::faces(b, e, None)?.len() > 2 {
+            crowded.push(e);
+        }
+    }
+    Ok(crowded.is_empty()
+        || crate::topology::brep::validation::edges_read_in_radial_order(k, b, &crowded)?)
+}
+
+/// Not upstream (#35697): a region of a Boolean's result that a declared coincident pair closes
+/// by itself ([`coincident_pair_lens`]).
+struct PairLens {
+    /// The region between the pair's faces.
+    region: RegionId,
+    /// The one region on the other side of every face that bounds it.
+    around: RegionId,
+    /// The faces that bound it, all on the pair's two planes.
+    faces: Vec<FaceId>,
+}
+
+/// Not upstream (#35697): the first region of `b` that the faces of one declared coincident pair
+/// close by themselves, a separate piece that is no solid (or a gap that is no void). `pairs`
+/// are the z axes of the two planes of each pair of faces the intersection took for one
+/// coincident pair and made no edge for where they cross
+/// ([`ManifoldIntersector::coincident_strip_normals`]).
+///
+/// The region is told by its boundary alone: every face with the region on one side lies on a
+/// plane with one of the pair's two axes, both axes are among them, and the other side of all of
+/// them is one region, solid where this one is void and void where it is solid.
+///
+/// No part, however small, is bounded so. The boundary of a bounded solid whose faces are planar
+/// has face normals that span space: with every normal in the span of two directions `a` and
+/// `b`, a line along `a x b` through an inside point would never leave the solid. So a region
+/// with such a boundary has no wall across `a x b`: the walls it should have there were less
+/// than the tolerance high, and the imprint made each one edge. Its thickness is bounded by those
+/// edges too, with no tolerance of this rule's own: each lies on both planes within its
+/// tolerance, and the distance from one plane is affine over a face on the other, so it is
+/// largest on the face's boundary. The two faces are the one coincident pair the intersection
+/// declared, which bounds nothing between them.
+///
+/// A sliver joined to the body round it (a face of the region on a third plane, or on a curved
+/// surface, or two regions on the other side) is part of that body and is not returned, nor is a
+/// solid lens when `b` has no other solid region: nothing would be left.
+///
+/// # Errors
+///
+/// Those of the topology walks.
+fn coincident_pair_lens(b: &Brep, pairs: &[[Vec3; 2]]) -> Result<Option<PairLens>> {
+    use crate::surface::surface::{Surface, SurfaceKind};
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    // each face with the axis of its plane (none on another surface) and its two sides
+    let mut sides = Vec::new();
+    for f in bp::faces(b, None)? {
+        let axis = match b.face(f)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(plane)) => Some(plane.position().z_axis()),
+            _ => None,
+        };
+        sides.push((f, axis, face::face_side_regions(b, f)?));
+    }
+    let infinite = b.infinite_region();
+    let regions = bp::regions(b, None)?;
+    let mut solids = 0_usize;
+    for &r in &regions {
+        solids += usize::from(Some(r) != infinite && void(b, r)? == 0);
+    }
+    // the same direction, either way round: the merge reverses a face, not its plane's axis
+    let on = |axis: Vec3, z: Vec3| axis == z || axis == -z;
+    for &region in &regions {
+        let is_void = void(b, region)?;
+        if Some(region) == infinite || (is_void == 0 && solids < 2) {
+            continue;
+        }
+        let bounding: Vec<_> = sides
+            .iter()
+            .filter(|(_, _, s)| s.contains(&Some(region)))
+            .collect();
+        let closed_by = |[p, q]: &[Vec3; 2]| {
+            let on_plane = |n: Vec3| {
+                bounding
+                    .iter()
+                    .any(|(_, axis, _)| axis.is_some_and(|z| on(n, z)))
+            };
+            on_plane(*p)
+                && on_plane(*q)
+                && bounding
+                    .iter()
+                    .all(|(_, axis, _)| axis.is_some_and(|z| on(*p, z) || on(*q, z)))
+        };
+        if !pairs.iter().any(closed_by) {
+            continue;
+        }
+        let beyond: BTreeSet<Option<RegionId>> = bounding
+            .iter()
+            .map(|(_, _, s)| match s {
+                [Some(one), other] if *one == region => *other,
+                [one, _] => *one,
+            })
+            .collect();
+        let (Some(&Some(around)), 1) = (beyond.first(), beyond.len()) else {
+            continue;
+        };
+        if around == region || !matches!((is_void, void(b, around)?), (0, 1) | (1, 0)) {
+            continue;
+        }
+        return Ok(Some(PairLens {
+            region,
+            around,
+            faces: bounding.iter().map(|(f, _, _)| *f).collect(),
+        }));
+    }
+    Ok(None)
+}
+
+/// Not upstream (#35697): deletes every piece of the result that a declared coincident pair
+/// closes by itself ([`coincident_pair_lens`]), and leaves the region round it as it was. The
+/// merge's rule for a coincident pair (`coincident_keep`) leaves at most one face of it; a pair
+/// both of whose faces were kept, each classified without the other, is deleted whole where the
+/// two close a piece of their own. One left in the body is refused by the result's check
+/// (`api_brep::coincident_strips_kept_once`).
+///
+/// The regions are read from the faces' order round the edges, so where that order is wrong at
+/// an edge of more than two faces ([`crowded_edges_in_radial_order`]) they say nothing and no
+/// piece is deleted: the result's check refuses the body for it.
+///
+/// # Errors
+///
+/// Those of the topology walks and of the deletion; cancellation.
+fn drop_coincident_pair_lenses(
+    kernels: &mut BooleanKernels<'_>,
+    primary: &mut Brep,
+    intersector: &mut impl ManifoldIntersector,
+    attributes: &mut AttributeStore,
+) -> Result<()> {
+    // each turn deletes the faces of one region, so the loop ends with the faces
+    while let Some(lens) = coincident_pair_lens(primary, intersector.coincident_strip_normals())? {
+        kernels.primary.check_cancelled(OP)?;
+        if !crowded_edges_in_radial_order(kernels.primary, primary)? {
+            break;
+        }
+        let flag = void(primary, lens.around)?;
+        // no edge of the piece stays behind as a wire
+        intersector.delete_faces(kernels, primary, attributes, &lens.faces, Some(&[]))?;
+        // the deletion joins the two regions and keeps either
+        for r in [lens.around, lens.region] {
+            if primary.region(r).is_ok() {
+                primary.region_mut(r)?.set_is_void(flag);
+            }
+        }
+    }
+    Ok(())
+}
+
 // true means imprint-only or imprint/classify: preserve normal topology and exit.
 fn editing_stages(
     kernels: &mut BooleanKernels<'_>,
@@ -5024,6 +5193,14 @@ fn editing_stages(
         primary.region_mut(r)?.set_is_void(flag);
     }
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
+    if solid_operands
+        && matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+    {
+        drop_coincident_pair_lenses(kernels, primary, intersector, attributes)?;
+    }
     // #2963: remove only an extraneous cone sheet in an otherwise solid result.
     // Region flags alone are provisional during extrusion and cannot prove this.
     if solid_operands

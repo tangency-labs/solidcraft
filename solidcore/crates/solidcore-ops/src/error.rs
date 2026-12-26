@@ -2775,6 +2775,21 @@ fn typed(e: SolidError) -> Error {
         {
             Error::ResultBoundsNoMaterial
         }
+        // a Boolean whose merge kept both faces of a pair the intersection took for one
+        // coincident pair (#35697): the kernel's own fault, named, to report
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::CoincidentPairKeptTwice { .. })
+        ) =>
+        {
+            Error::Invariant {
+                class: e.kind(),
+                defect: true,
+                operation: e.operation(),
+                reason: BooleanFailure::COINCIDENT_PAIR_KEPT_TWICE,
+            }
+        }
+
         // face building that finds no radial sector of an edge for a new face's edge use, by its
         // name: a generic failure still, which the callers that retry a bare status retry
         e if matches!(
@@ -3155,7 +3170,7 @@ mod named_primitive_refusal_tests {
 /// it and on nothing else.
 #[cfg(test)]
 mod not_one_foot_tests {
-    use super::{status, Error};
+    use super::{status, Error, Remedy};
     use solidcore::error::{intersect::IntersectFailure, Failure, Reason};
 
     #[test]
@@ -3186,6 +3201,40 @@ mod not_one_foot_tests {
         assert_eq!(
             typed.to_string(),
             solidcore::error::boolean::BooleanFailure::RESULT_BOUNDS_NO_MATERIAL
+        );
+    }
+
+    /// #35697: a coincident pair the merge kept twice reaches the caller as the kernel's own
+    /// named defect, to report, not a bare status; so it is no generic failure to retry.
+    #[test]
+    fn a_coincident_pair_kept_twice_becomes_a_named_defect() {
+        use solidcore::error::boolean::BooleanFailure;
+        use solidcore::topology::FaceId;
+        let e = Failure::new(
+            "boolean::api_brep::boolean",
+            Reason::Boolean(BooleanFailure::CoincidentPairKeptTwice {
+                face: FaceId::from_index(2),
+                other_face: FaceId::from_index(13),
+            }),
+        )
+        .into_error();
+        let typed = status(e);
+        assert_eq!(
+            typed,
+            Error::Invariant {
+                class: solidcore::error::ErrorKind::StageFailed,
+                defect: true,
+                operation: "boolean::api_brep::boolean",
+                reason: BooleanFailure::COINCIDENT_PAIR_KEPT_TWICE,
+            }
+        );
+        assert!(!typed.is_generic_kernel_failure());
+        assert_eq!(typed.remedy(), Some(Remedy::Report));
+        assert!(
+            typed
+                .to_string()
+                .ends_with(BooleanFailure::COINCIDENT_PAIR_KEPT_TWICE),
+            "{typed}"
         );
     }
 }
