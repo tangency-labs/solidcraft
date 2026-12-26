@@ -75,7 +75,7 @@ struct Slide {
 ///
 /// A cancellation, and those of reading the topology; `b` is then as it came in.
 pub fn slide_face(k: &mut Kernel, b: &mut Brep, face: FaceId, by: Vec3) -> Result<bool> {
-    let Some(slide) = plan(k, b, face, by)? else {
+    let Some(slide) = plan(b, face, by)? else {
         return Ok(false);
     };
     if passes_a_skin(k, b, face, slide.by)? {
@@ -83,6 +83,9 @@ pub fn slide_face(k: &mut Kernel, b: &mut Brep, face: FaceId, by: Vec3) -> Resul
     }
     let made = b.with_rollback_untouched(
         |b| {
+            if !runs_smoothly_on(k, b, &slide)? {
+                return Ok(false);
+            }
             let mut input = InputStanding::of(b)?;
             apply(k, b, face, &slide)?;
             refuse_unsound(k, b, &mut input)?;
@@ -113,7 +116,7 @@ fn off_the_wall(wall: &Surface, by: Vec3) -> Option<f64> {
 }
 
 /// The slide that moving `face` by `by` is, `None` where it is none ([`slide_face`]).
-fn plan(k: &Kernel, b: &mut Brep, face: FaceId, by: Vec3) -> Result<Option<Slide>> {
+fn plan(b: &Brep, face: FaceId, by: Vec3) -> Result<Option<Slide>> {
     let Some(own) = face_ops::surface(b, face)? else {
         return Ok(None);
     };
@@ -172,20 +175,26 @@ fn plan(k: &Kernel, b: &mut Brep, face: FaceId, by: Vec3) -> Result<Option<Slide
             runners.push(runner);
         }
     }
+    Ok(Some(Slide {
+        by,
+        edges,
+        vertices,
+        walls,
+        runners,
+    }))
+}
+
+/// Whether the moved face runs smoothly into one of its walls. The question can give `b`'s edges
+/// trims they lack, so it is asked where a refusal puts `b` back.
+fn runs_smoothly_on(k: &Kernel, b: &mut Brep, slide: &Slide) -> Result<bool> {
     // the angle up to which the local operation takes two faces as smooth, and so does not cross them
     let smooth = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
-    for &e in &edges {
+    for &e in &slide.edges {
         if edge::faces(b, e, None)?.len() == 2 && edge::is_tangent_edge(k, b, e, smooth, false)? {
-            return Ok(Some(Slide {
-                by,
-                edges,
-                vertices,
-                walls,
-                runners,
-            }));
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Edge `e`, which ends at the vertex `v` that moves by `by`, after the move. `None` where it is no
