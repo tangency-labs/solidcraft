@@ -206,7 +206,7 @@ pub fn auto_rotations_for(contour: &[[f64; 2]]) -> Vec<f64> {
             let radii: Vec<f64> = contour.iter().map(|p| ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt()).collect();
             let mean_r = radii.iter().sum::<f64>() / (n as f64);
             let expected_area = std::f64::consts::PI * mean_r * mean_r;
-            let actual_area = polygon_area(contour).abs();
+            let actual_area = contour_area(contour);
             let area_matches = expected_area > EPS && (actual_area - expected_area).abs() / expected_area < 0.05;
             if mean_r > EPS && area_matches && radii.iter().all(|r| (r - mean_r).abs() / mean_r < 0.015) {
                 return vec![0.0];
@@ -513,7 +513,7 @@ pub fn parse_dxf_part(
     let mut best_idx = 0;
     let mut best_area = -1.0_f64;
     for (idx, (_, pts)) in cut_loops.iter().enumerate() {
-        let area = polygon_area(pts).abs();
+        let area = contour_area(pts);
         if area > best_area {
             best_area = area;
             best_idx = idx;
@@ -741,7 +741,7 @@ pub fn nest_parts_live(sheet: &SheetSpec, parts: &[NestPart], mut on_step: impl 
         if part.contour.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
             return Err(Refused::invalid(OP, "part contour coordinates must be finite"));
         }
-        let area = polygon_area(&part.contour).abs();
+        let area = contour_area(&part.contour);
         if area <= EPS {
             return Err(Refused::invalid(OP, "part contour must have non-zero area"));
         }
@@ -958,19 +958,13 @@ fn find_blf_position<'a>(sheet: &SheetSpec, existing: &[PlacedPoly], orientation
     best.map(|(_, _, ori, pos, poly)| (ori, pos, poly))
 }
 
-/// Signed shoelace area of a closed 2D polygon.
-pub fn polygon_area(pts: &[[f64; 2]]) -> f64 {
-    let n = pts.len();
-    if n < 3 {
+/// Area of a closed 2D contour polygon, computed through `solidcraft_kernel::midsurface::corners_area`.
+pub fn contour_area(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
         return 0.0;
     }
-    let mut sum = 0.0;
-    for i in 0..n {
-        let Some(&a) = pts.get(i) else { continue };
-        let Some(&b) = pts.get((i + 1) % n) else { continue };
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    sum * 0.5
+    let pts_3d: Vec<[f64; 3]> = pts.iter().map(|p| [p[0], p[1], 0.0]).collect();
+    solidcraft_kernel::midsurface::corners_area(&pts_3d).unwrap_or(0.0).abs()
 }
 
 /// Returns `true` when two simple closed polygons neither intersect nor contain each other and
