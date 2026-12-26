@@ -1,1 +1,0 @@
-offset: a shell of a part with holes builds where a cut leaves a strip of it as thin as 1e-5 mm standing, instead of being refused or left solid (#38060)
