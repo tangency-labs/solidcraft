@@ -32,9 +32,7 @@ serde_json = { workspace = true }
 # a failed operation's kernel case: its operand records, gzipped (src/kernel_case.rs)
 flate2 = { workspace = true }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 log = { workspace = true }
-spade = { workspace = true }
 web-time = { workspace = true }
 
 # Open CASCADE behind its C ABI module, linked dynamically; only with `backend-occt`
