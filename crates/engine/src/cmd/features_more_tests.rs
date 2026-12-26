@@ -11373,6 +11373,114 @@ fn a_loft_along_a_rail_meets_the_extrusion_below_with_the_continuity_asked() {
     }
 }
 
+/// Three rails round the loft of [`a_loft_along_a_rail_meets_the_extrusion_below_with_the_continuity_asked`]
+/// (#7830): in each of three sketches standing on the Z axis at 0°, 120° and 240°, the arc `bow`
+/// of [`rail_from_the_rim`] (leaving the rim straight up, radius R = 42.5) or the straight
+/// `slant`. solidcore's railed skin along three or more rails takes the ends too: each order
+/// holds across the rim (the slants, which leave the rim leaning in, turn to square within
+/// the rails' certified tolerance of it), and along the bows a g1 loft is the arcs' solid of revolution,
+/// 1000π + π(20C² + 2C(375 + (R²/2) asin(20/R)) + 20R² − 8000/3) with C = 10 − R, within the
+/// 2e-3 the rails' chords allow.
+#[test]
+fn a_loft_along_three_rails_meets_the_extrusion_below_with_the_continuity_asked() {
+    use std::f64::consts::PI;
+    const R: f64 = 42.5;
+    const C: f64 = 10.0 - R;
+    let at = |z: f64| C + (R * R - (z - 10.0) * (z - 10.0)).sqrt();
+    let root = 10.0 * 37.5 + R * R / 2.0 * (20.0 / R).det_asin();
+    let expected = PI * 100.0 * 10.0 + PI * (20.0 * C * C + 2.0 * C * root + 20.0 * R * R - 8000.0 / 3.0);
+    let from_top = json!([{"sketch": "Top"}, {"sketch": "Small"}]);
+    for rail in ["bow", "slant"] {
+        for g in ["g1", "g2", "g3"] {
+            let mut s = stock_and_small_circle();
+            let mut rails = Vec::new();
+            for (i, turn) in [0.0_f64, 120.0, 240.0].into_iter().enumerate() {
+                let name = format!("Rail{i}");
+                let (sin, cos) = turn.to_radians().det_sin_cos();
+                // The sketch's x runs out from the axis at `turn`, its y up world Z.
+                run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, 0], "x_dir": [cos, sin, 0], "y_dir": [0, 0, 1]}}));
+                if rail == "bow" {
+                    run(&mut s, "sketch.arc.three_point", json!({"start": [10, 10], "end": [5, 30], "through": [at(20.0), 20], "id": "r"}));
+                } else {
+                    run(&mut s, "sketch.line", json!({"points": [[10, 10], [5, 30]], "ids": ["r"]}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                rails.push(json!({"sketch": name, "curves": ["r"]}));
+            }
+            run(&mut s, "solid.loft", neck_params(json!({"sections": from_top.clone(), "rails": rails, "continuity": [g, "g0"]})));
+            let volume = {
+                let state = s.model.state();
+                let stock = &state.body("Stock").unwrap().body;
+                let validity = stock.validity();
+                assert!(validity.is_empty(), "{rail} {g}: {validity:?}");
+                solidcraft_kernel::measure(stock).unwrap().volume
+            };
+            let (order, angle, bend, change) = rim_seam(&mut s);
+            eprintln!(
+                "3 x {rail} {g}: volume {volume}, order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2"
+            );
+            assert_eq!(order, g, "{rail}: {order} {angle} {bend} {change}");
+            let k = g[1..].parse::<u8>().unwrap();
+            assert!(angle < 1e-4, "{rail} {g}: {angle}");
+            if k >= 2 {
+                assert!(bend < 1e-6, "{rail} {g}: {bend}");
+            }
+            if k >= 3 {
+                // Three orders under the analysis's 0.001 /mm²: along the slants the change of
+                // curvature beside the rim reaches 1e3 /mm² (the walls turn from square to the
+                // rails within the certified tolerance), and the analysis's foot points read
+                // it to about 1e-10 of that.
+                assert!(change < 1e-6, "{rail} {g}: {change}");
+            }
+            if rail == "bow" && k == 1 {
+                assert!((volume - expected).abs() < 2e-3 * expected, "volume {volume} vs {expected}");
+            }
+        }
+    }
+}
+
+/// The loft of [`a_loft_along_three_rails_meets_the_extrusion_below_with_the_continuity_asked`]
+/// along three rails that are not alike: the arc at 0° bulges out to 14 halfway up, the two at
+/// 120° and 240° to 9. Each order holds across the rim, and halfway up the wall is on every
+/// rail: 0.05 mm inside it is in the body, 0.05 mm outside it is not. Rails and sections are the
+/// same seen in the plane y = 0, so the body is too, and its centroid lies in that plane, on the
+/// bulging rail's side.
+#[test]
+fn a_loft_along_three_unlike_rails_keeps_to_them_with_the_continuity_asked() {
+    use solidcraft_kernel::PointClass;
+    let rails_at = [(0.0_f64, 14.0), (120.0, 9.0), (240.0, 9.0)];
+    let from_top = json!([{"sketch": "Top"}, {"sketch": "Small"}]);
+    for g in ["g1", "g2", "g3"] {
+        let mut s = stock_and_small_circle();
+        let mut rails = Vec::new();
+        let mut points = Vec::new();
+        for (i, (turn, out)) in rails_at.into_iter().enumerate() {
+            let name = format!("Rail{i}");
+            let (sin, cos) = turn.to_radians().det_sin_cos();
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, 0], "x_dir": [cos, sin, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [10, 10], "end": [5, 30], "through": [out, 20], "id": "r"}));
+            run(&mut s, "sketch.finish", json!({}));
+            rails.push(json!({"sketch": name, "curves": ["r"]}));
+            for r in [out - 0.05, out + 0.05] {
+                points.push(Vec3::new(r * cos, r * sin, 20.0));
+            }
+        }
+        run(&mut s, "solid.loft", neck_params(json!({"sections": from_top.clone(), "rails": rails, "continuity": [g, "g0"]})));
+        let (centroid, classes) = {
+            let state = s.model.state();
+            let stock = &state.body("Stock").unwrap().body;
+            let validity = stock.validity();
+            assert!(validity.is_empty(), "{g}: {validity:?}");
+            (solidcraft_kernel::measure(stock).unwrap().centroid, stock.classify_points(&points).unwrap())
+        };
+        let (order, angle, bend, change) = rim_seam(&mut s);
+        eprintln!("unlike rails {g}: centroid {centroid:?}, order {order}, {angle:.3e} deg, {bend:.3e} /mm, {change:.3e} /mm2");
+        assert_eq!(order, g, "{order} {angle} {bend} {change}");
+        assert_eq!(classes, [PointClass::Inside, PointClass::Outside].repeat(3), "{g}");
+        assert!(centroid.y.abs() < 1e-3 && centroid.x > 0.1, "{g}: {centroid:?}");
+    }
+}
+
 /// A loft end above g0 on a body's face follows the faces beside it (#20545). Straight walls
 /// square to the face (a disc's cylinder, an ellipse's splines extruded along the face's
 /// normal) take g1 to g3 as the face's extrusion does. Walls drafted at one angle (a disc and a

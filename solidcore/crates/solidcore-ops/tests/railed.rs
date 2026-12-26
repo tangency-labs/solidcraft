@@ -88,6 +88,139 @@ fn four_straight_rails_loft_the_square_frustum() {
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
 }
 
+/// Ends square to their sections on a loft along four rails (tangency-labs/solidcraft#7830):
+/// four straight rails up the corners of a square of side 2 from z = 0 to 10 leave every
+/// station that square and leave each section square already, so with either end square, to
+/// any order, the solid is still the box, 2 · 2 · 10 = 40. Along the frustum's slanting rails
+/// (as [`four_straight_rails_loft_the_square_frustum`]) square ends bend the walls near the
+/// sections; the loft still builds with every guided edge certified within the tolerance asked
+/// (`RailLoft::relative(1e-4)`, the application's): the certificate is what is checked.
+#[test]
+fn four_rails_take_square_ends() {
+    use solidcore_ops::sweep::LoftEnd;
+    let corners = [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0]];
+    let up: Vec<Curve> = corners
+        .iter()
+        .map(|c| line([c[0], c[1], 0.0], [c[0], c[1], 10.0]))
+        .collect();
+    for order in 1..=3 {
+        let square = LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        };
+        for ends in [
+            [square, LoftEnd::Free],
+            [LoftEnd::Free, square],
+            [square, square],
+        ] {
+            let how = RailLoft {
+                ends,
+                ..RailLoft::new(1e-6)
+            };
+            let body = loft_rails(&[section(1.0, 0.0), section(1.0, 10.0)], &up, &how).unwrap();
+            let v = body.volume(1e-10).unwrap();
+            assert!((v - 40.0).abs() <= 1e-6 * 40.0, "{ends:?}: {v}");
+        }
+    }
+    let slanting: Vec<Curve> = corners
+        .iter()
+        .map(|c| line([c[0], c[1], 0.0], [2.0 * c[0], 2.0 * c[1], 10.0]))
+        .collect();
+    for order in 1..=3 {
+        let square = LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        };
+        let how = RailLoft {
+            ends: [square, square],
+            ..RailLoft::relative(1e-4)
+        };
+        let body = loft_rails(&[section(1.0, 0.0), section(2.0, 10.0)], &slanting, &how)
+            .unwrap_or_else(|e| panic!("order {order}: {e}"));
+        let v = body.volume(1e-10).unwrap();
+        assert!(v > 0.0, "order {order}: {v}");
+    }
+    // Both free, the loft is the frustum as before.
+    let how = RailLoft {
+        ends: [LoftEnd::Free; 2],
+        ..RailLoft::new(1e-6)
+    };
+    let body = loft_rails(&[section(1.0, 0.0), section(2.0, 10.0)], &slanting, &how).unwrap();
+    let want = 10.0 / 3.0 * 28.0;
+    let v = body.volume(1e-10).unwrap();
+    assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}
+
+/// Square ends along three rails that are not alike, on a circle of radius 10 carried a quarter
+/// turn round an axis 40 away: each rail runs 45° round the circle on the way, and one bulges
+/// out by 2 between the ends. The stations are started alike, as the rails guide them, so the
+/// wall comes in the same three faces whichever order the ends are square to. (A station started
+/// instead at its knot nearest the one before slides round the circle by a knot now and then,
+/// which cuts the wall into seven.) The ends bend the wall only near the sections: the volume is
+/// the loft's with free ends to a ten-thousandth.
+#[test]
+#[allow(clippy::disallowed_methods)] // the rails' own points, not ops computing geometry
+fn unlike_rails_with_square_ends_keep_the_stations_starts() {
+    use solidcore_ops::sweep::LoftEnd;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
+    // The point at angle `t` of the circle of radius `r`, the part `s` of the quarter turn on.
+    let on = |s: f64, t: f64, r: f64| {
+        let (sin, cos) = (s * FRAC_PI_2).sin_cos();
+        let out = 40.0 + r * t.cos();
+        [out * cos, out * sin, r * t.sin()]
+    };
+    let circle = |s: f64, normal: [f64; 3]| RailSection {
+        origin: on(s, 0.0, 0.0),
+        normal,
+        curves: vec![Curve::Nurbs {
+            degree: 2,
+            points: (0..9)
+                .map(|i| {
+                    let w = if i % 2 == 1 { FRAC_1_SQRT_2 } else { 1.0 };
+                    let [x, y, z] = on(s, f64::from(i) * FRAC_PI_4, 10.0 / w);
+                    [x, y, z, w]
+                })
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+        }],
+    };
+    let sections = [circle(0.0, [0.0, 1.0, 0.0]), circle(1.0, [-1.0, 0.0, 0.0])];
+    let rail = |start: f64, bulge: f64| {
+        let points: Vec<[f64; 3]> = (0..=64)
+            .map(|i| {
+                let s = f64::from(i) / 64.0;
+                // Level at both ends, so the rail leaves each section square.
+                let round = FRAC_PI_4 * s * s * (3.0 - 2.0 * s);
+                on(s, start + round, 10.0 + bulge * (PI * s).sin().powi(2))
+            })
+            .collect();
+        polyline_rail(&points).unwrap()
+    };
+    let rails = [rail(0.3, 2.0), rail(2.4, 0.0), rail(4.5, 0.0)];
+    let made = |end: LoftEnd| {
+        let how = RailLoft {
+            ends: [end, end],
+            ..RailLoft::relative(1e-3)
+        };
+        loft_rails(&sections, &rails, &how).unwrap()
+    };
+    let free = made(LoftEnd::Free).volume(1e-9).unwrap();
+    for order in 1..=2 {
+        let body = made(LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        });
+        assert_eq!(body.counts().unwrap(), [5, 9, 6], "order {order}");
+        let v = body.volume(1e-9).unwrap();
+        assert!((v - free).abs() < 1e-4 * free, "order {order}: {v}, {free}");
+    }
+}
+
 /// The kernel's refusal past the wires reaches ops as its own error, naming the bound.
 #[test]
 fn a_rail_loft_past_its_wires_is_refused_naming_the_bound() {
