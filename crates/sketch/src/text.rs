@@ -1052,7 +1052,14 @@ pub(crate) fn lay_text_with_missing_in(
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
 
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
-    let (other_data, found) = sketch_fallback_faces(dirs, &lacking, style);
+    let (mut other_data, mut found) = sketch_fallback_faces(dirs, &lacking, style);
+    // A diameter copied from a dimension or imported from DXF needs the same outline offline.
+    // Only installed fallbacks can vary between computers and trigger a saved-font warning.
+    let system_faces = other_data.len();
+    if text.contains('⌀') && metrics.is_missing('⌀') {
+        other_data.push(crate::fonts::drawing_symbols());
+        found.insert('⌀', other_data.len());
+    }
     let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
     let other_metrics = other_data.iter().map(|d| TextMetrics::new(d, style)).collect::<Result<Vec<_>>>()?;
     let mut faces = vec![&metrics];
@@ -1088,7 +1095,7 @@ pub(crate) fn lay_text_with_missing_in(
         let start = style.align.start(laid.width);
         let mut line_missing: Vec<(usize, char)> = Vec::new();
         for run in &laid.runs {
-            if run.face != 0 {
+            if run.face != 0 && run.face <= system_faces {
                 used_fallback = true;
             }
             let (face_metrics, face_scale, face_shear) = (faces[run.face], scales[run.face], shears[run.face]);
@@ -1149,13 +1156,15 @@ pub(crate) fn lay_text_with_missing_in(
                     ob.loops
                 };
                 let mut loops = outline(origin, dir, up, rise);
-                // Asked of the glyph upright at the sketch's origin, so every copy of a letter gets
-                // the same answer, whatever way it faces, and it is worked out once.
+                // Asked of the glyph upright at the sketch's origin and cut there, then set in its
+                // place, so every copy of a letter is cut alike, whatever way it faces, and the
+                // answer is worked out once.
                 let upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
                 if let Some(how) = text_corners::corner_for(&upright, noise, height)?
-                    && let Some(cut) = text_corners::cut_as(&upright, &loops, noise, how)
+                    && let Some(cut) = text_corners::cut(&upright, noise, how)
                 {
-                    loops = cut;
+                    let place = Rigid2::along_unit(dir, origin + up * rise);
+                    loops = cut.iter().map(|contour| contour.iter().map(|s| place.seg(s)).collect()).collect();
                 }
                 out.extend(loops.iter().flatten().filter_map(LinkGeom::from_seg));
                 // A font can give a glyph any number of points: stop where the link would be refused anyway.
@@ -1328,39 +1337,118 @@ impl Path {
     }
 }
 
+fn map_link_geom(frame: &Rigid2, g: LinkGeom) -> LinkGeom {
+    match g {
+        LinkGeom::Point(p) => LinkGeom::Point(frame.point(p)),
+        LinkGeom::Line(a, b) => LinkGeom::Line(frame.point(a), frame.point(b)),
+        LinkGeom::Circle(c, r) => LinkGeom::Circle(frame.point(c), r),
+        LinkGeom::Arc { c, a, b } => LinkGeom::Arc { c: frame.point(c), a: frame.point(a), b: frame.point(b) },
+        LinkGeom::Conic { a, apex, b, rho } => LinkGeom::Conic { a: frame.point(a), apex: frame.point(apex), b: frame.point(b), rho },
+        LinkGeom::Ellipse { c, major, minor } => LinkGeom::Ellipse { c: frame.point(c), major: frame.point(major), minor },
+        LinkGeom::Spline { pts, control, degree, periodic, nurbs } => {
+            LinkGeom::Spline { pts: pts.into_iter().map(|p| frame.point(p)).collect(), control, degree, periodic, nurbs }
+        }
+    }
+}
+
+fn map_geom_in_frame(mut geom: Vec<LinkGeom>, out_frame: Option<Rigid2>) -> Result<Vec<LinkGeom>> {
+    if let Some(frame) = out_frame {
+        geom = geom.into_iter().map(|g| map_link_geom(&frame, g)).collect();
+        if geom.iter().any(|g| !geom_finite(g)) {
+            return Err(SketchError::Invalid("the text does not fit its path".into()));
+        }
+    }
+    Ok(geom)
+}
+
 impl Sketch {
     /// The outline geometry of a text source of this sketch: its path, when it has one, is a
     /// curve of this sketch as it is now.
     pub fn text_source_geometry(&self, src: &LinkSource) -> Result<Vec<LinkGeom>> {
-        self.text_source_geometry_with_missing(src).map(|(geom, _)| geom)
+        self.text_source_geometry_with_missing_in_frame(src, None).map(|(geom, _)| geom)
+    }
+
+    /// [`Sketch::text_source_geometry`], anchoring closed-path text in `frame` (`(origin, angle)`)
+    /// when given.
+    pub fn text_source_geometry_in_frame(&self, src: &LinkSource, frame: Option<(Vec2, f64)>) -> Result<Vec<LinkGeom>> {
+        let frame = frame
+            .filter(|(origin, angle)| origin.is_finite() && angle.is_finite())
+            .and_then(|(origin, angle)| Rigid2::onto(Vec2::ZERO, Vec2::X, origin, Vec2::from_angle(angle)));
+        self.text_source_geometry_with_missing_in_frame(src, frame).map(|(geom, _)| geom)
+    }
+
+    /// [`Sketch::text_source_geometry`] for an existing text link `link_id`, anchoring closed-path
+    /// text in its sketch group's own frame when the link belongs to a group.
+    pub fn text_source_geometry_for(&self, link_id: &str, src: &LinkSource) -> Result<Vec<LinkGeom>> {
+        self.text_source_geometry_with_missing_for(link_id, src).map(|(geom, _)| geom)
     }
 
     /// [`Sketch::text_source_geometry`] together with unique characters in the text that lack a
     /// glyph in the resolved font (and were not placed on a fallback font), in order of first
     /// appearance.
     pub fn text_source_geometry_with_missing(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Vec<char>)> {
+        self.text_source_geometry_with_missing_in_frame(src, None)
+    }
+
+    /// [`Sketch::text_source_geometry_with_missing`] for an existing text link `link_id`,
+    /// anchoring closed-path text in its sketch group's own frame when the link belongs to a
+    /// group.
+    pub fn text_source_geometry_with_missing_for(&self, link_id: &str, src: &LinkSource) -> Result<(Vec<LinkGeom>, Vec<char>)> {
+        self.text_source_geometry_with_missing_in_frame(src, self.text_group_frame(link_id))
+    }
+
+    fn text_source_geometry_with_missing_in_frame(&self, src: &LinkSource, frame: Option<Rigid2>) -> Result<(Vec<LinkGeom>, Vec<char>)> {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };
-        let path = self.text_path(style)?;
-        text_geometry_styled_with_missing(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+        let path = self.text_path_in_frame(style, frame)?;
+        let (pts, out_frame) = match path {
+            Some((pts, out_frame)) => (Some(pts), out_frame),
+            None => (None, None),
+        };
+        let (geom, missing) = text_geometry_styled_with_missing(font.as_deref(), text, *at, *height, *angle, style, pts.as_deref())?;
+        Ok((map_geom_in_frame(geom, out_frame)?, missing))
     }
 
     /// [`Sketch::text_source_geometry`] for a text saved in the design: set in what this computer
     /// has when it lacks the text's font, with a note saying so ([`saved_text_geometry`], #19230).
     pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
-        let out = self.saved_text_source_geometry_with_missing(src)?;
+        let out = self.saved_text_source_geometry_with_missing_in_frame(src, None)?;
+        Ok((out.geom, out.note))
+    }
+
+    /// [`Sketch::saved_text_source_geometry`] for an existing text link `link_id`, anchoring
+    /// closed-path text in its sketch group's own frame when the link belongs to a group.
+    pub fn saved_text_source_geometry_for(&self, link_id: &str, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
+        let out = self.saved_text_source_geometry_with_missing_for(link_id, src)?;
         Ok((out.geom, out.note))
     }
 
     /// [`Sketch::saved_text_source_geometry`] together with missing glyphs and whether the resolved
     /// font fell back to the built-in font.
     pub fn saved_text_source_geometry_with_missing(&self, src: &LinkSource) -> Result<SavedTextGeometry> {
+        self.saved_text_source_geometry_with_missing_in_frame(src, None)
+    }
+
+    /// [`Sketch::saved_text_source_geometry_with_missing`] for an existing text link `link_id`,
+    /// anchoring closed-path text in its sketch group's own frame when the link belongs to a
+    /// group.
+    pub fn saved_text_source_geometry_with_missing_for(&self, link_id: &str, src: &LinkSource) -> Result<SavedTextGeometry> {
+        self.saved_text_source_geometry_with_missing_in_frame(src, self.text_group_frame(link_id))
+    }
+
+    fn saved_text_source_geometry_with_missing_in_frame(&self, src: &LinkSource, frame: Option<Rigid2>) -> Result<SavedTextGeometry> {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };
-        let path = self.text_path(style)?;
-        saved_text_geometry_with_missing(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+        let path = self.text_path_in_frame(style, frame)?;
+        let (pts, out_frame) = match path {
+            Some((pts, out_frame)) => (Some(pts), out_frame),
+            None => (None, None),
+        };
+        let mut out = saved_text_geometry_with_missing(font.as_deref(), text, *at, *height, *angle, style, pts.as_deref())?;
+        out.geom = map_geom_in_frame(out.geom, out_frame)?;
+        Ok(out)
     }
 
     /// Would the usual left-to-right layout swap ends after a group turns?
@@ -1377,20 +1465,39 @@ impl Sketch {
         now.reads_forward() != before.reads_forward()
     }
 
-    /// The points of the curve a text runs along, if it runs along one.
-    fn text_path(&self, style: &TextStyle) -> Result<Option<Vec<Vec2>>> {
-        Ok(match &style.path {
-            None => None,
-            Some(id) => {
-                let ci = self.curve_index(id).ok_or_else(|| SketchError::Invalid(format!("the text's path `{id}` is not a curve of this sketch")))?;
-                let of_text =
-                    self.curves.get(ci).and_then(|c| c.link.as_deref()).and_then(|l| self.link(l)).is_some_and(|l| l.kind == LinkKind::Text);
-                if of_text {
-                    return Err(SketchError::Invalid("a text cannot follow the outline of a text".into()));
+    /// The points of the curve a text runs along, if it runs along one. When `frame` is given and
+    /// the path is closed, the polyline is expressed in that frame so the closed-path anchor picks
+    /// the highest point in the group's own frame, returning the rigid frame that maps the
+    /// laid-out outlines back into sketch coordinates.
+    fn text_path_in_frame(&self, style: &TextStyle, frame: Option<Rigid2>) -> Result<Option<(Vec<Vec2>, Option<Rigid2>)>> {
+        let Some(id) = &style.path else {
+            return Ok(None);
+        };
+        let ci = self.curve_index(id).ok_or_else(|| SketchError::Invalid(format!("the text's path `{id}` is not a curve of this sketch")))?;
+        let of_text = self.curves.get(ci).and_then(|c| c.link.as_deref()).and_then(|l| self.link(l)).is_some_and(|l| l.kind == LinkKind::Text);
+        if of_text {
+            return Err(SketchError::Invalid("a text cannot follow the outline of a text".into()));
+        }
+        if let Some(frame) = frame {
+            if let Some(crate::model::CurveKind::Circle { c, r }) = self.curves.get(ci).map(|cu| &cu.kind)
+                && let Some(center) = self.point(*c)
+            {
+                let mut pts: Vec<Vec2> = cad_values::Loop2::circle(Vec2::ZERO, *r).polyline(1e-3).into_iter().collect();
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
                 }
-                Some(self.polyline(ci))
+                let out_frame = Rigid2::onto(Vec2::ZERO, Vec2::X, center, frame.vector(Vec2::X)).unwrap_or(frame);
+                return Ok(Some((pts, Some(out_frame))));
             }
-        })
+            let pts = self.polyline(ci);
+            if matches!(Path::prepare(&pts), Ok((_, None))) {
+                let inv = frame.inverse();
+                let local = pts.into_iter().map(|p| inv.point(p)).collect();
+                return Ok(Some((local, Some(frame))));
+            }
+            return Ok(Some((pts, None)));
+        }
+        Ok(Some((self.polyline(ci), None)))
     }
 }
 
@@ -1654,16 +1761,14 @@ mod tests {
     }
 
     /// A letter's direction has no part in whether it needs a corner, so turned copies share the
-    /// upright letter's answer and are cut as it is. The font's one letter is an arch as wide as it
-    /// is high that turns within a 600th of its width in the middle of its curve, so the kernel
-    /// refuses it as drawn: a turn beside a curve's end is no such case, that curve is cut in two.
+    /// upright letter's answer and are cut as it is.
     #[test]
     fn turned_copies_of_a_letter_share_one_answer() {
-        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-tight-arch.otf");
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-tight-curves.otf");
         let data = crate::fonts::font_data(Some(font)).unwrap();
-        let (height, style) = (12.0, TextStyle::default());
+        let (height, style) = (5.0, TextStyle::default());
         let lay = |degrees: f64| {
-            let (geom, ..) = lay_text_in(&[], &data, false, "A", Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap();
+            let (geom, ..) = lay_text_in(&[], &data, false, "M", Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap();
             let source = LinkSource::Text {
                 text: String::new(),
                 at: Vec2::ZERO,
@@ -1681,14 +1786,35 @@ mod tests {
         };
         let before = text_corners::WORKED_OUT.get();
         let (curves, area) = lay(0.0);
-        // As drawn A is one arch and its foot line: corners add to them.
-        assert!(curves > 2, "{curves}");
+        // As drawn M has thirteen segments: corners add to them.
+        assert!(curves > 13, "{curves}");
         for degrees in [17.0, 45.0, 90.0, 137.0, 180.0, -60.0] {
             let (turned_curves, turned_area) = lay(degrees);
-            assert!(turned_curves > 2, "{degrees}: {turned_curves}");
+            assert!(turned_curves > 13, "{degrees}: {turned_curves}");
             assert!((turned_area - area).abs() < 1e-4 * area, "{degrees}: {turned_area} (upright {area})");
         }
         assert_eq!(text_corners::WORKED_OUT.get() - before, 1);
+    }
+
+    /// `text-turned-curves.otf` has two letters of our own whose curves pass upright and fail
+    /// turned. A's radius is just above the smallest the kernel takes for its box upright, and below
+    /// it for the larger box it has turned. B's is far too small, and a bar stands so close to the
+    /// place that the corner's box touches the bar's once it is turned.
+    #[test]
+    fn a_letter_is_cut_alike_whatever_way_it_faces() {
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-turned-curves.otf");
+        let data = crate::fonts::font_data(Some(font)).unwrap();
+        let style = TextStyle::default();
+        for (letter, drawn) in [("A", 2), ("B", 6), ("H", 4)] {
+            for height in [3.0, 5.0, 12.0, 19.05, 50.0] {
+                let lay = |degrees: f64| lay_text_in(&[], &data, false, letter, Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap().0;
+                let upright = lay(0.0);
+                assert_eq!(upright.len() > drawn, letter != "H", "{letter} {height}: {}", upright.len());
+                for degrees in [15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 135.0, 200.0, -10.0] {
+                    assert_eq!(lay(degrees).len(), upright.len(), "{letter} {height} at {degrees}");
+                }
+            }
+        }
     }
 
     #[test]
