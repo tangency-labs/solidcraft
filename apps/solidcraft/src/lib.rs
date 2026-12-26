@@ -455,6 +455,8 @@ impl eframe::App for App {
         }
         #[cfg(target_os = "macos")]
         macos_fullscreen_title_bar();
+        #[cfg(target_os = "macos")]
+        native_titlebar_macos::center_traffic_lights(ctx.zoom_factor());
         // Before the app's own hook, which adds the control channel's events.
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let read = self.space_mouse.as_mut().map(|space_mouse| {
