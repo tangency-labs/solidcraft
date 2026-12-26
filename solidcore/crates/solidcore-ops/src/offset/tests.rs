@@ -4005,6 +4005,173 @@ fn a_feature_narrower_than_twice_the_wall_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// A body of two blocks apart, one or both with a closed cavity, shelled inward: each block keeps
+/// a wall of its own and a skin of the wall's thickness round its cavity, which stays empty. Only
+/// a body of one solid was shelled shell by shell; any other had its cavities filled with
+/// material and came back as a success.
+///
+/// Closed forms: a 20 block with a 4 cube cut from its middle, wall 2: 8000 - 16^3 and the skin
+/// 8^3 - 4^3. The 10 block beside it, wall 2: 1000 - 6^3. With the 20 block's top open and the
+/// wall 1: 8000 - 18 18 19 + 6^3 - 4^3 and 1000 - 8^3. A 4 cube loose in the 12 cube cut from a
+/// 20 block, wall 1: 8000 - 18^3 + 14^3 - 12^3 and 4^3 - 2^3.
+#[test]
+fn a_body_in_two_pieces_shelled_inward_keeps_its_cavities_empty() {
+    all_fixes();
+    let cube = |at: [f64; 3], a: f64| make_box(at, [a; 3]).unwrap();
+    let joined = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let hollow = |x: f64| {
+        joined(
+            cube([x, 0.0, 0.0], 20.0),
+            cube([x + 8.0, 8.0, 8.0], 4.0),
+            crate::BooleanOp::Subtract,
+        )
+    };
+    let walled = 8000.0 - 4096.0 + 512.0 - 64.0;
+
+    let b = joined(
+        hollow(0.0),
+        cube([30.0, 0.0, 0.0], 10.0),
+        crate::BooleanOp::Union,
+    );
+    shells_to(
+        &b,
+        &[],
+        2.0,
+        walled + 1000.0 - 216.0,
+        "a cavity in one piece",
+    );
+    // the cavity in the piece that comes second
+    let b = joined(cube([0.0; 3], 10.0), hollow(30.0), crate::BooleanOp::Union);
+    shells_to(
+        &b,
+        &[],
+        2.0,
+        walled + 1000.0 - 216.0,
+        "a cavity in the other",
+    );
+    let b = joined(hollow(0.0), hollow(30.0), crate::BooleanOp::Union);
+    shells_to(&b, &[], 2.0, 2.0 * walled, "a cavity in both pieces");
+
+    let want = 8000.0 - 6156.0 + 216.0 - 64.0 + 1000.0 - 512.0;
+    for (what, one, other) in [
+        (
+            "the first piece open",
+            hollow(0.0),
+            cube([30.0, 0.0, 0.0], 10.0),
+        ),
+        ("the second piece open", cube([0.0; 3], 10.0), hollow(30.0)),
+    ] {
+        let b = joined(one, other, crate::BooleanOp::Union);
+        let top = face(&b, &order(&b), |x| (x.min.z - 20.0).abs() < 1e-6);
+        shells_to(&b, &[top], 1.0, want, what);
+    }
+
+    let shut = joined(
+        cube([0.0; 3], 20.0),
+        cube([4.0; 3], 12.0),
+        crate::BooleanOp::Subtract,
+    );
+    let b = joined(shut, cube([8.0; 3], 4.0), crate::BooleanOp::Union);
+    let want = 8000.0 - 5832.0 + 2744.0 - 1728.0 + 64.0 - 8.0;
+    shells_to(&b, &[], 1.0, want, "a piece in the other's hollow");
+}
+
+/// A 20 block with a closed 4 cube cut from its middle and a piece beside it no thicker than two
+/// walls, wall 2: the block is hollowed round its cavity and the piece stays solid, as it does
+/// beside a block without a cavity. Shelled on its own, the piece was refused, and the body with
+/// it. A piece with a side open stays solid too. A body whose pieces the wall all fills is still
+/// refused, and stays unchanged.
+///
+/// Closed form: 8000 - 16^3 + 8^3 - 4^3 and the piece's own volume, 4652 with the 10 x 10 x 3
+/// plate.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_piece_the_wall_fills_stays_solid_beside_a_block_with_a_cavity() {
+    all_fixes();
+    let joined = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let hollow = || {
+        joined(
+            make_box([0.0; 3], [20.0; 3]).unwrap(),
+            make_box([8.0; 3], [4.0; 3]).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+    };
+    let walled = 8000.0 - 4096.0 + 512.0 - 64.0;
+    let plate = |x: f64| make_box([x, 0.0, 0.0], [10.0, 10.0, 3.0]).unwrap();
+    for (what, piece, own) in [
+        ("a plate", plate(30.0), 300.0),
+        (
+            "a pin",
+            make_cylinder([35.0, 5.0, 0.0], 1.5, 10.0).unwrap(),
+            PI * 22.5,
+        ),
+        (
+            "a ball",
+            make_sphere([35.0, 5.0, 5.0], 1.5).unwrap(),
+            PI * 4.5,
+        ),
+    ] {
+        let b = joined(hollow(), piece, crate::BooleanOp::Union);
+        shells_to(&b, &[], 2.0, walled + own, what);
+    }
+    let b = joined(plate(-20.0), hollow(), crate::BooleanOp::Union);
+    shells_to(&b, &[], 2.0, walled + 300.0, "the plate first");
+    let b = joined(hollow(), plate(30.0), crate::BooleanOp::Union);
+    let side = face(&b, &order(&b), |x| (x.min.x - 40.0).abs() < 1e-6);
+    shells_to(&b, &[side], 2.0, walled + 300.0, "the plate's side open");
+    let solid = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let b = joined(solid, plate(30.0), crate::BooleanOp::Union);
+    let side = face(&b, &order(&b), |x| (x.min.x - 40.0).abs() < 1e-6);
+    shells_to(&b, &[side], 2.0, 8000.0 - 4096.0 + 300.0, "no cavity");
+
+    let thin = joined(
+        make_box([0.0; 3], [3.0; 3]).unwrap(),
+        make_box([1.0; 3], [1.0; 3]).unwrap(),
+        crate::BooleanOp::Subtract,
+    );
+    let b = joined(thin, plate(30.0), crate::BooleanOp::Union);
+    assert!(shell(&b, &order(&b), &[], -2.0).is_err());
+    assert!(rel(volume(&b), 326.0) < 1e-9, "the refused body changed");
+}
+
+/// A block made of two, with a closed cavity cut in it, shelled 1 inward with each of its sides
+/// open in turn: the side picked is the one that opens. The shell copies the body, and the copy
+/// numbers its faces afresh, so the open face is found through the copy's map. The cavity is 1.5
+/// from the low side on each axis, so its skin runs into the wall there, and less of it stands
+/// free when the low side is shut: opening the side opposite gives another volume.
+///
+/// Closed form, the 20 x 26 x 32 block with a 4 cube cut from it, x open at 20: 16640 less
+/// 19 24 30, the skin (a 6 cube, 0.5 of it in each wall) 5.5^3, and the cavity 4^3 out; x open
+/// at 0, the skin is 6 5.5 5.5; the others alike.
+#[test]
+fn a_block_with_a_cavity_opens_at_the_side_picked() {
+    all_fixes();
+    let size = [20.0, 26.0, 32.0];
+    for side in 0..6 {
+        let (axis, at) = (side / 2, if side % 2 == 0 { 0.0 } else { size[side / 2] });
+        let halves = crate::boolean::boolean(
+            make_box([0.0, 16.0, 0.0], [20.0, 10.0, 32.0]).unwrap(),
+            make_box([0.0; 3], [20.0, 16.0, 32.0]).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let cavity = make_box([1.5; 3], [4.0; 3]).unwrap();
+        let b = crate::boolean::boolean(halves, cavity, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let open = face(&b, &order(&b), |x| {
+            let (lo, hi) = ([x.min.x, x.min.y, x.min.z], [x.max.x, x.max.y, x.max.z]);
+            (lo[axis] - at).abs() < 1e-6 && (hi[axis] - at).abs() < 1e-6
+        });
+        let mut inner = size.map(|s| s - 2.0);
+        inner[axis] += 1.0;
+        let skin = 5.5 * 5.5 * if at == 0.0 { 6.0 } else { 5.5 };
+        let want = 16640.0 - inner[0] * inner[1] * inner[2] + skin - 64.0;
+        shells_to(&b, &[open], 1.0, want, &format!("side {side} open"));
+    }
+}
+
 /// The same features on a block shelled with a face open (an enclosure standing on thin feet, a
 /// lid with a locating pin): the wall in front of the open face is gone, but the feature is
 /// still filled by the wall of its own sides, so it stays solid on the hollow of the block

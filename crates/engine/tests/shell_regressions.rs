@@ -857,6 +857,31 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }
 
+/// `shell-pieces-cavity-0.70.0.sc` was saved by a SolidCraft CLI built from the v0.70.0 tag: the
+/// design of #37666, a 20 mm block with a closed 4 mm cavity in its middle and a 10 mm block beside
+/// it in one body, shelled 2 mm with no face open, when the shell filled the cavity:
+/// 5200 mm³. Opened now, the rebuild says the body came out differently and keeps it as saved; Undo
+/// shows it rebuilt, the cavity empty: 8000 − 16³ + 8³ − 4³ + 1000 − 6³ = 5136 mm³.
+#[test]
+fn a_shell_of_two_pieces_over_a_cavity_saved_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-pieces-cavity-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-9 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 5200.0), "shown as 0.70.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = volume(&opened);
+    assert!(near(kept, 5200.0), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 5136.0), "rebuilt with the cavity empty: {rebuilt}");
+}
+
 /// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with
 /// no face open. With its corner at the origin or 10 mm from it, the shell was refused ("Control
 /// Net doubles back on itself"): the pole of the cavity's corner patch, one point, was noise of

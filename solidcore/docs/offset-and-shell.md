@@ -1265,6 +1265,14 @@ With faces left open, only a feature clear of the opening comes off (`clear_of`)
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
 
+An inward shell of a body with closed cavities is taken shell by shell
+(`offset_executive/by_shell.rs`): the outer shell's solid shelled by itself, a skin round each
+cavity, and the cavities emptied last. A body of several solids with a cavity in any of them is
+first taken apart (`solids_apart`), each solid shelled so on its own and the results united: the
+wall is measured inside the material, so one solid's does not depend on another. A solid the wall
+fills (no room by `shell_wall_room`) stays as it is; where the wall fills every solid, the shell is
+refused.
+
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
 edge run straight on through its faces' contact, the corner opened by its convex and concave
