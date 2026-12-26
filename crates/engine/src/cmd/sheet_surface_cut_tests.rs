@@ -3464,6 +3464,40 @@ fn bend_of(t: f64, k: f64, radius: f64) -> Session {
     s
 }
 
+/// #38533: a hole of radius 2.5 straight down through a bend, reaching both the plate and the
+/// flange, took the bend on one side of it as well, 448.5 mm³ too much, without a message. Refused,
+/// naming the hole and the bend, with the part left as it was, or cut right, at 17194.7057 mm³: the
+/// hole squared through the sheet, integrated apart from the kernel.
+/// `sheet-cut-loses-a-bends-side-0.72.0.sc` is that part saved by the 0.72.0 release: it opens as
+/// saved, says that it came out differently, and Undo shows it with its bend.
+#[test]
+fn a_hole_through_a_bend_never_takes_the_bend_beside_it() {
+    let mut s = bend_of(2.0, 0.33, 2.0);
+    // The plate past the bend, the flange past it, and the quarter ring between radius 2 and 4.
+    let whole = (56.0 + 26.0) * 100.0 * 2.0 + 100.0 * PI / 4.0 * 12.0;
+    assert!((exact_volume(&s) - whole).abs() < 1e-6 * whole, "{} vs {whole}", exact_volume(&s));
+    let hole = json!({"radius": 2.5, "height": 24, "base": [50, 2.05, -10], "axis": "Z", "operation": "cut", "name": "Drill"});
+    let rebuilt = match s.execute("solid.cylinder", &hole) {
+        Ok(_) => 17194.7057,
+        Err(e) => {
+            // Only the start: #36867 may refuse this drill first, with a reason of its own.
+            assert!(e.to_string().contains("what Drill cut"), "{e}");
+            whole
+        }
+    };
+    assert!((exact_volume(&s) - rebuilt).abs() < 0.05, "{} vs {rebuilt}", exact_volume(&s));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-loses-a-bends-side-0.72.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 16746.1878;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
+}
+
 /// #38758: two 6 mm holes straight down through a bend, 4.5 apart, took the whole bend without a
 /// message. The part keeps the bend: the second hole is refused, as 0.70.0 refused it, or cut
 /// right, at 8486.63 mm³ (integrated apart from the kernel). Boxes that really take the bend,

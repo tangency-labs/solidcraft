@@ -2088,7 +2088,7 @@ pub(crate) fn cut(
         return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
     }
     let built = out.build().map_err(|e| e.to_string())?;
-    kept_bends(&read.stretches, now, &built, &out.regions)?;
+    kept_bends(&read, now, &built, &out.regions)?;
     let moved = bends_off(sk, &out, read.bend_gone);
     if weigh {
         weighed(sk, &out, &built, now, read.shadowed, 0.0)?;
@@ -2284,7 +2284,8 @@ fn names(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], reach: &BTreeSet<usize>
 struct Read {
     shadowed: bool,
     claimed: BTreeSet<usize>,
-    /// The stretches of bends its cuts across joints reach.
+    /// What its cuts across joints took of the flat, and the stretches of bends they reach.
+    across: Vec<Region2>,
     stretches: Vec<Stretch>,
     /// Whether the cut took a stretch of a bend whole, with no wall of its own there.
     bend_gone: bool,
@@ -2546,6 +2547,11 @@ fn without_surviving_panels(
 /// How deep a fiber of a bend is looked at, in thicknesses: just within both faces, and between.
 const DEPTHS: [f64; 9] = [0.5, 0.001, 0.999, 0.125, 0.25, 0.375, 0.625, 0.75, 0.875];
 
+/// How near a cut's outline in the flat a fiber says nothing (mm), the grain the outline is drawn
+/// and a fiber is looked at in: a hole's outline held a fiber 0.01 from it that the hole left
+/// standing.
+const GRAIN: f64 = 0.05;
+
 /// A fiber of a bend: its place in the flat, and its points in the body before the cut, at
 /// [`DEPTHS`].
 type Fiber = (Vec2, [Vec3; DEPTHS.len()]);
@@ -2607,12 +2613,10 @@ fn stretches(sk: &SurfaceSheet, dev: &Development, fold: Option<&Fold>, pieces: 
 /// Refuses a cut whose regions `across` of the flat take a bend's stretch that `now`, the body the
 /// cut left, still has: an outline read inside out takes the sheet round the hole for the hole,
 /// and the bend went without a message (#38758). A cut takes the fibers it meets, so one that
-/// still stands whole is not its to take, unless it lies beside the outline, within the grain the
-/// outline is drawn and a fiber is looked at in. Refused where the regions hold all of the stretch
-/// and any fiber stands, or where several stand and are more than half of those the regions hold.
+/// still stands whole is not its to take, unless it lies beside the outline (see [`GRAIN`]).
+/// Refused where the regions hold all of the stretch and any fiber stands, or where several stand
+/// and are more than half of those the regions hold.
 fn keeps_bends(stretches: &[Stretch], now: &Body, across: &[Region2]) -> std::result::Result<(), String> {
-    // The grain (mm): a hole's outline held a fiber 0.01 from it that the hole left standing.
-    const GRAIN: f64 = 0.05;
     // Fewer standing than this are no sign of a lost bend, but where all of the stretch goes: a
     // small hole holds one or two fibers in all.
     const SEVERAL: usize = 4;
@@ -2627,17 +2631,31 @@ fn keeps_bends(stretches: &[Stretch], now: &Body, across: &[Region2]) -> std::re
     Ok(())
 }
 
-/// Refuses a cut that left a bend's stretch standing in `now`, where `built`, the sheet built again
-/// with its flat `regions`, has none of it: cutting a right outline out of the flat can lose the
-/// stretch as well (#38758).
-fn kept_bends(stretches: &[Stretch], now: &Body, built: &Body, regions: &[Region2]) -> std::result::Result<(), String> {
-    for s in stretches {
-        if s.fibers.iter().any(|(p, _)| regions.iter().any(|r| region_holds(r, *p))) {
+/// Refuses a cut that left a bend's stretch, or part of it, standing in `now`, where `built`, the
+/// sheet built again with its flat `regions`, has lost it: cutting a right outline out of the flat
+/// can lose the whole stretch (#38758), or the bend on one side of a hole (#38533). Part of it is
+/// lost where any fiber is that lies clear of what the cuts across joints took (see [`GRAIN`]). A
+/// fiber the flat still holds is not looked at: the strip a cut leaves hanging on one side of a
+/// bend lies flat in `built` (a tab), and is not where it stood in `now`.
+fn kept_bends(read: &Read, now: &Body, built: &Body, regions: &[Region2]) -> std::result::Result<(), String> {
+    for s in &read.stretches {
+        let mut lost: Vec<_> = s.fibers.iter().filter(|(p, _)| !regions.iter().any(|r| region_holds(r, *p))).collect();
+        let whole = lost.len() == s.fibers.len();
+        if !whole {
+            lost.retain(|(p, _)| !read.across.iter().any(|r| region_holds(r, *p)));
+        }
+        if lost.is_empty() {
             continue;
         }
-        let left = Stretch::standing(s.fibers.iter(), now)?.is_some_and(|f| !f.is_empty());
-        if left && Stretch::standing(s.fibers.iter(), built)?.is_some_and(|f| f.is_empty()) {
-            return Err(took(&s.bend));
+        let Some(mut left) = Stretch::standing(lost.into_iter(), now)? else { continue };
+        // How far off the outlines a fiber lies comes last, for the few that are left: it takes the
+        // longest, and a pattern has hundreds of outlines.
+        if !whole {
+            left.retain(|(p, _)| read.across.iter().all(|r| outline_gap(r, *p) > GRAIN));
+        }
+        let stood = left.len();
+        if stood > 0 && Stretch::standing(left.into_iter(), built)?.is_some_and(|f| f.len() < stood) {
+            return Err(took(&if whole { s.bend.clone() } else { format!("part of {}", s.bend) }));
         }
     }
     Ok(())
@@ -3150,6 +3168,7 @@ fn onto_panels(
     if strict {
         keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
     }
+    taken.across = across;
     Ok((out, taken))
 }
 
