@@ -418,12 +418,13 @@ fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
 }
 
 /// Whether `e` says the parts of a sweep did not join into one solid: the kernel failed on them,
-/// what it made is no solid, or it lost a part ([`NOT_JOINED`]). The other refusals name what a
+/// what it made is no solid, the curves where they meet do not close, or it lost a part
+/// ([`NOT_JOINED`]). The other refusals name what a
 /// face or the motion is, which cutting the tool does not change.
 fn unjoined(e: &Error) -> bool {
     match e {
         Error::Unsupported(why) => *why == NOT_JOINED,
-        Error::NotSolid | Error::NotSolidBecause(_) | Error::Empty => true,
+        Error::NotSolid | Error::NotSolidBecause(_) | Error::LoopLeftOpen(_) | Error::Empty => true,
         e => e.is_generic_kernel_failure(),
     }
 }
@@ -441,7 +442,8 @@ fn named(e: Error) -> Error {
 /// The swept volume of `body` under a slide whose parts did not join, by the other ways round to
 /// the same solid: its halves' ([`in_halves`]), then the slide taken back from where it ends,
 /// whole and in halves. A tool sweeps the same points either way, and going back it is the faces
-/// behind that are swept: a torus with its seam on the one side has none on the other.
+/// behind that are swept: a torus with its seam on the one side has none on the other. Last, the
+/// slide as it is with one prism for the faces side by side on one surface ([`fronts_together`]).
 ///
 /// `cut` is `body` cut at its characteristics.
 ///
@@ -462,9 +464,75 @@ fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
     };
     let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
     match swept_from_cut(&ended, &ended_cut, &back, false) {
-        Err(e) if !stops(&e) => in_halves(&ended, &ended_cut, &back),
+        Err(e) if !stops(&e) => {}
+        swept => return swept,
+    }
+    match in_halves(&ended, &ended_cut, &back) {
+        Err(e) if !stops(&e) => with_fronts_together(cut, motion),
         swept => swept,
     }
+}
+
+/// The body united with one prism for each group of [`fronts_together`]: prisms that share a wall
+/// along one surface may not unite where the one prism of their faces does.
+///
+/// `cut` is the body cut at its characteristics.
+///
+/// # Errors
+/// [`Error::Unsupported`] where no two front faces go together, and for parts that do not join;
+/// those of [`parts_from_cut`].
+fn with_fronts_together(cut: &Body, motion: &Motion) -> Result<Body> {
+    let sorted = sort(cut, motion)?;
+    let groups = fronts_together(&sorted, motion);
+    if groups.iter().all(|g| g.len() == 1) {
+        return Err(Error::Unsupported(NOT_JOINED));
+    }
+    // a slide folds no wall, so none lies on a sphere
+    let bodies = parts_from_cut(cut, &sorted, motion, &groups, false)?;
+    joined(bodies, cut, motion)
+}
+
+/// The front faces of `s` in groups that each sweep one prism: under a slide, the faces on one
+/// surface joined edge to edge (as the seams of a torus and the cuts of its characteristic leave
+/// them); under any other motion, each face alone.
+///
+/// A slide's prism is embedded where every line along the slide leaves its faces at most once.
+/// A line leaves a plane, a cylinder, a cone or a sphere at most once, so all the front faces on
+/// it together are left at most once. A torus slid along or square to its axis is left at most
+/// once on each piece its characteristic cuts it into ([`kernel::prism_embeds`]), and two front
+/// faces with an edge between them lie on one such piece: across an edge between two pieces the
+/// side changes.
+fn fronts_together(s: &Sorted, motion: &Motion) -> Vec<Vec<usize>> {
+    let faces = &s.record.faces;
+    let front = |f: usize| s.front.get(f) == Some(&true);
+    let mut group: Vec<usize> = (0..faces.len()).collect();
+    if matches!(motion, Motion::Slide { .. }) {
+        for edge in &s.record.edges {
+            let [a, b] = edge.uses.as_slice() else {
+                continue;
+            };
+            let (a, b) = (a.face as usize, b.face as usize);
+            let on_one = matches!((faces.get(a), faces.get(b)), (Some(x), Some(y)) if x.surface == y.surface);
+            if a == b || !front(a) || !front(b) || !on_one {
+                continue;
+            }
+            let (Some(&from), Some(&to)) = (group.get(a), group.get(b)) else {
+                continue;
+            };
+            for g in &mut group {
+                if *g == from {
+                    *g = to;
+                }
+            }
+        }
+    }
+    let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (f, &g) in group.iter().enumerate() {
+        if front(f) {
+            out.entry(g).or_default().push(f);
+        }
+    }
+    out.into_values().collect()
 }
 
 /// The swept volume of `body` under a turn as the outline of what its section sweeps
@@ -582,7 +650,7 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
     let sorted = sort(&cut, &motion)?;
     // a wall that folds at an end closes its own part as it is: only the joined shell needs the
     // sphere it lies on
-    parts_from_cut(&cut, &sorted, &motion, false)
+    parts_from_cut(&cut, &sorted, &motion, &one_each(&sorted), false)
 }
 
 /// [`swept_volume`] of `body`, given as `cut` at its characteristics, under the checked `motion`;
@@ -609,7 +677,18 @@ fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Re
         }
     }
     // otherwise the solid united with the prism of each front face
-    let bodies = parts_from_cut(cut, &sorted, motion, spheres)?;
+    let bodies = parts_from_cut(cut, &sorted, motion, &one_each(&sorted), spheres)?;
+    joined(bodies, cut, motion)
+}
+
+/// The front faces of `s`, each a group of its own.
+fn one_each(s: &Sorted) -> Vec<Vec<usize>> {
+    let front = s.front.iter().enumerate().filter(|(_, &front)| front);
+    front.map(|(f, _)| vec![f]).collect()
+}
+
+/// `bodies`, the parts `cut` sweeps under `motion`, united and checked.
+fn joined(bodies: Vec<Body>, cut: &Body, motion: &Motion) -> Result<Body> {
     // a union can lose a piece that lies along another within its tolerance and say nothing
     let mut why = Error::Unsupported(NOT_JOINED);
     let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
@@ -627,35 +706,35 @@ fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Re
     Err(why)
 }
 
-/// The cut body and the prism each of its front faces sweeps ([`swept_parts`]); `spheres` as
-/// [`assemble`]'s.
+/// The cut body and the prism each of `groups` of its front faces sweeps ([`swept_parts`]);
+/// `spheres` as [`assemble`]'s.
 fn parts_from_cut(
     cut: &Body,
     sorted: &Sorted,
     motion: &Motion,
+    groups: &[Vec<usize>],
     spheres: bool,
 ) -> Result<Vec<Body>> {
     let mut bodies = vec![cut.copy()?];
-    for (fi, &is_front) in sorted.front.iter().enumerate() {
-        if !is_front {
-            continue;
-        }
-        let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
-        let surface = surface_of(&face.surface)?;
-        let edges = face_curves(&sorted.record, face)?;
-        // the prism's certificate holds for faces cut where the closed forms say
-        if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+    for group in groups {
+        let mut mark = vec![false; sorted.front.len()];
+        for &fi in group {
+            let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
+            let surface = surface_of(&face.surface)?;
+            let edges = face_curves(&sorted.record, face)?;
+            // the prism's certificate holds for faces cut where the closed forms say
+            if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+                if !kernel::prism_embeds(&surface, motion, &edges) {
+                    return Err(Error::Unsupported(ACROSS_ITSELF));
+                }
+                return Err(refused(why));
+            }
             if !kernel::prism_embeds(&surface, motion, &edges) {
                 return Err(Error::Unsupported(ACROSS_ITSELF));
             }
-            return Err(refused(why));
-        }
-        if !kernel::prism_embeds(&surface, motion, &edges) {
-            return Err(Error::Unsupported(ACROSS_ITSELF));
-        }
-        let mut mark = vec![false; sorted.front.len()];
-        if let Some(m) = mark.get_mut(fi) {
-            *m = true;
+            if let Some(m) = mark.get_mut(fi) {
+                *m = true;
+            }
         }
         bodies.push(assemble(sorted, motion, &mark, true, &mark, true, spheres)?);
     }
@@ -703,6 +782,9 @@ fn read_back(swept: Body) -> Result<Body> {
 /// - so is a face of the solid where it ends that moves into it;
 /// - no point of the boundary is inside the solid, where it starts or where it ends.
 ///
+/// A sliver beside a characteristic can leave the solid by less than the tolerance before it
+/// turns back: a union that left that out lost nothing ([`left_within_tolerance`]).
+///
 /// Every face of the union lies in one face of its operands, so which of them it lies in is the
 /// same all over it, and one point tells. The walls the edges sweep are on neither boundary
 /// between their ends, though a wall next to where the motion runs along a face stays within
@@ -746,8 +828,12 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
         if on(start) == on(end) || record.faces.get(i).is_some_and(|f| screw_wall(f, motion)) {
             continue;
         }
+        let mut normal = None;
         let side = match swept.face_normal_at_point(&order, i, p) {
-            Ok(Some(normal)) => motion.side(p, normal.value),
+            Ok(Some(n)) => {
+                normal = Some(n.value);
+                motion.side(p, n.value)
+            }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             // the point is singular (a cone's apex): another of the face's tells
             Ok(None) | Err(_) => {
@@ -765,10 +851,82 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
             Side::Along => false,
         };
         if left {
-            return Ok(false);
+            let face = record.faces.get(i).ok_or(Error::Exception)?;
+            let &(_, outward) = sides.get(&i).ok_or(Error::Exception)?;
+            let face = (i, face, outward);
+            let at = normal.map(|n| (p, n));
+            match left_within_tolerance(swept, &order, face, at, solid, motion, side) {
+                Ok(true) => {}
+                Err(e) if stops(&e) => return Err(e),
+                // deeper, or not to be measured
+                _ => return Ok(false),
+            }
         }
     }
     Ok(true)
+}
+
+/// Whether what the sweep of `solid` under `motion` holds over a face of `swept` is nowhere
+/// deeper than the tolerance of `swept`. The face `(i, face, outward)` is one of the solid's own
+/// that moves to `side`: a front face where the solid starts, a back face where it ends. Judged
+/// at `at`, a point of it with its outward normal, and at the points of a grid over it: a point
+/// the tolerance off the face there must stay clear of the solid all along the motion.
+///
+/// A point that cannot be placed counts as deeper, and so does a face with no point to judge at.
+///
+/// # Errors
+/// Those of finding the grid's points, a cancel and spent fuel.
+fn left_within_tolerance(
+    swept: &Body,
+    order: &solidcore_convert::brep::Order,
+    (i, face, outward): (usize, &Face, bool),
+    at: Option<([f64; 3], [f64; 3])>,
+    solid: &Body,
+    motion: &Motion,
+    side: Side,
+) -> Result<bool> {
+    use crate::measure::PointClass;
+    let tolerance = swept.to_record()?.0.tolerance;
+    let clear = |points: &[([f64; 3], [f64; 3])]| -> Result<bool> {
+        let met: Vec<[f64; 3]> = points
+            .iter()
+            .flat_map(|&(p, n)| kernel::met_beyond(motion, p, n, tolerance, side == Side::Back))
+            .collect();
+        match solid.classify_points(&met) {
+            Err(e) if stops(&e) => Err(e),
+            Err(_) => Ok(false),
+            Ok(placed) => Ok(placed
+                .iter()
+                .all(|at| matches!(at, Ok(PointClass::Outside | PointClass::OnBoundary)))),
+        }
+    };
+    // a real dent mostly shows at the first point, which spares it the grid
+    if !at.map_or(Ok(true), |at| clear(&[at]))? {
+        return Ok(false);
+    }
+    let id = *order.faces.get(i).ok_or(Error::Exception)?;
+    let surface = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+    let found = crate::session::with_body("swept_volume::left", swept, |k, b| {
+        let mut points = Vec::new();
+        for uv in kernel::grid(face.domain) {
+            let class = solidcore::query::api_queries::face_classify_uv(
+                k,
+                b,
+                id,
+                solidcore::math::Point2::new(uv[0], uv[1]),
+            )?;
+            if class == solidcore::intersect::point_class::PointClassType::Face {
+                points.extend(
+                    kernel::point_and_normal(&surface, uv, outward)
+                        .filter(|&(p, n)| motion.side(p, n) == side),
+                );
+            }
+        }
+        Ok(Some(points))
+    })?;
+    let mut points = found.unwrap_or_default();
+    points.extend(at);
+    Ok(!points.is_empty() && clear(&points)?)
 }
 
 /// Whether `face` lies on a surface the screw `motion` itself sweeps, so that it moves along itself
@@ -2047,6 +2205,26 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
     upright_along(body, &surfaces, point, axis, start, tangent, path)
 }
 
+/// What [`swept_volume_moved`] and [`swept_volume_framed`] make.
+#[derive(Debug)]
+pub struct Swept {
+    /// The swept solid.
+    pub body: Body,
+    /// The narrow slits of the swept volume that `body` may have filled. Empty where none is.
+    pub closed: Vec<ClosedSlit>,
+}
+
+/// A narrow slit of a swept volume that the solid may have filled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosedSlit {
+    /// A point in it, in the plane the prism's section is read in (the slit runs the prism's
+    /// height); `None` where the look gave up, and it may be anywhere along the section's outline.
+    pub at: Option<[f64; 3]>,
+    /// How far the solid's outline may be off there. A slit deeper than this is at most twice this
+    /// wide; a shallower one can be of any width.
+    pub off: f64,
+}
+
 /// The swept volume of `body` under `moves`, a motion made of simple ones done together
 /// ([`Moves`]: a turn and a slide that roll a wheel, a turn carried round by another turn):
 /// everything it passes through. `body` is unchanged.
@@ -2063,8 +2241,10 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
 /// to a ten-millionth of the motion's size, and extruded ([`crate::prism::extrude_planar_regions`]).
 ///
 /// A slit in that region narrower than 40 ten-millionths of the motion's size and no deeper than
-/// about twice that may be closed up **without a refusal or any other sign** (on a 10 mm part,
-/// some 1e-4 mm wide and 2e-4 mm deep). A caller such a slit matters to must look for it.
+/// about twice that may be closed up (on a 10 mm part, some 1e-4 mm wide and 2e-4 mm deep), and so
+/// may one of any width that is no deeper than 20 ten-millionths. Where it may have been,
+/// [`Swept::closed`] says so ([`kernel::planar::closed_slits`]): only what lies
+/// within 10 ten-millionths of the motion's size of the outline goes unsaid.
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
@@ -2075,14 +2255,17 @@ fn along_curve_at_once(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body
 ///   move sweeps only itself, and is returned as itself);
 /// - [`Error::Cancelled`] and [`Error::OutOfFuel`], asked for all the while the region is built;
 /// - those of [`Body::to_record`].
-pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
+pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Swept> {
     let rigid = moves.rigid().map_err(refused)?;
     let (record, _) = body.to_record()?;
     if let Some((centre, radius)) = ball_of(&record) {
         let tolerance = kernel::moves::tolerance(&rigid, centre, radius);
         let (path, _error) =
             kernel::moves::path(rigid.moves(), centre, tolerance).map_err(refused)?;
-        return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
+        return Ok(Swept {
+            body: swept_volume_along_curve(body, &[sweep_curve(&path)?])?,
+            closed: Vec::new(),
+        });
     }
     // a prism moved in the plane of its section: that section's swept region, extruded
     swept_prism(body, &record, &rigid, unsupported_moved)
@@ -2098,7 +2281,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
 /// normal) sweeps its section's region, extruded between its ends, as under
 /// [`swept_volume_moved`]: the region's loops built from its corners' paths and its edges'
 /// envelopes, fitted to a ten-millionth of the motion's size. A very thin, shallow slit in that
-/// region may be closed up without a refusal or any other sign, as there.
+/// region may be closed up, and [`Swept::closed`] then says so, as there.
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body that is not one closed solid, one other than
@@ -2106,7 +2289,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
 ///   a line or NURBS, does not lie in a plane square to `up` or whose tangent vanishes, loops
 ///   that do not close;
 /// - those of [`Body::to_record`] and [`crate::prism::extrude_planar_regions`].
-pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]) -> Result<Body> {
+pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]) -> Result<Swept> {
     let (degree, knots, points) = match path {
         crate::sweep::Curve::Line { start, end } => (
             1,
@@ -2143,7 +2326,7 @@ fn swept_prism(
     record: &Record,
     moves: &dyn kernel::moves::Rigid,
     unsupported: fn() -> Error,
-) -> Result<Body> {
+) -> Result<Swept> {
     // the prism is read from its planes and one end's corners: with a wall missing they are the
     // same, and it would be swept as if it were filled
     if !(one_material(record) && body.is_manifold_solid()?) {
@@ -2189,6 +2372,16 @@ fn swept_prism(
             crate::cancel::is_cancelled()
         })
         .map_err(refused)?;
+    let closed = kernel::planar::closed_slits(moves, plane, &polygon, tolerance, &loops, &|| {
+        crate::cancel::is_cancelled()
+    })
+    .map_err(refused)?
+    .into_iter()
+    .map(|s| ClosedSlit {
+        at: s.at.map(|q| plane.lift(q)),
+        off: s.off,
+    })
+    .collect();
     let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };
     let loop2 = |lp: &[kernel::planar::Seg]| solidcore_record::Loop2 {
         segs: lp
@@ -2243,7 +2436,10 @@ fn swept_prism(
     if on_ends != 2 * loops.len() {
         return Err(Error::Unsupported(NOT_EXTRUDED));
     }
-    read_back(swept)
+    Ok(Swept {
+        body: read_back(swept)?,
+        closed,
+    })
 }
 
 fn unsupported_moved() -> Error {
@@ -3065,6 +3261,53 @@ mod tests {
     fn polygon(points: &[[f64; 2]]) -> Vec<Curve> {
         let next = points.iter().cycle().skip(1);
         points.iter().zip(next).map(|(a, b)| line(*a, *b)).collect()
+    }
+
+    /// Whether the check lets the sweep of a 4 by 4 by 4 box, slid 1,000 along X while it rises
+    /// `rise`, be the box alone, seen at its top where it starts or its bottom where it ends.
+    ///
+    /// A point `x` in from the box's trailing side is under the box until it has moved `x`, so
+    /// the sweep covers it `x · rise / 1000` deep: at most `rise / 250` anywhere on the face.
+    fn left_as_it_is(rise: f64, at_end: bool) -> bool {
+        let by = [1000.0, 0.0, rise];
+        let solid = crate::body::make_box([0.0; 3], [4.0; 3]).unwrap();
+        let swept = solid.copy().unwrap();
+        if at_end {
+            swept
+                .transform(&crate::affine::translation(by).unwrap())
+                .unwrap();
+        }
+        let (record, order) = swept.to_record().unwrap();
+        let up = if at_end { -1.0 } else { 1.0 };
+        let points = swept.face_internal_points(&order).unwrap();
+        let normal = |i: usize| {
+            let n = swept.face_normal_at_point(&order, i, points[i]).unwrap();
+            n.unwrap().value
+        };
+        let i = (0..6).find(|&i| normal(i)[2] * up > 0.9).unwrap();
+        let outward = face_sides(&record)[&i].1;
+        left_within_tolerance(
+            &swept,
+            &order,
+            (i, &record.faces[i], outward),
+            Some((points[i], normal(i))),
+            &solid,
+            &Motion::Slide { by },
+            if at_end { Side::Back } else { Side::Front },
+        )
+        .unwrap()
+    }
+
+    /// The check of a swept volume passes over what is thinner than the tolerance, 2e-5, and
+    /// nothing else: 4e-6 deep it is left, 4e-3 and 4e-4 deep it is a dent (issue 40583).
+    #[test]
+    fn only_a_dent_deeper_than_the_tolerance_counts() {
+        for at_end in [false, true] {
+            assert!(left_as_it_is(1e-3, at_end), "at the end: {at_end}");
+            for rise in [1.0, 0.1] {
+                assert!(!left_as_it_is(rise, at_end), "{rise}, at the end: {at_end}");
+            }
+        }
     }
 
     /// A section's area, the squares of the radii its arcs run between, and the distances of its

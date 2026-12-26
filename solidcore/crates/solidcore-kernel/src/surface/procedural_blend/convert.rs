@@ -881,7 +881,7 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
                 None => analytic(SupportKind::Torus, form)?,
             }
         }
-        ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
+        ExactNetKindRecord::Revolution => AnalyticSupport::derive_labelled_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
     };

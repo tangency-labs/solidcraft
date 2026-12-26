@@ -11,6 +11,8 @@
 //! builds for wasm. The readers' own hand-written cases stay; they cover particular lies (a
 //! length in a container header) that random changes rarely hit. STEP, IGES and FreeCAD/Rhino
 //! files are read by the kernel, which is moving to solidcore (#1597), and keep their own tests.
+//!
+//! Also [`named_font`]: a font with the names and style a test of the font search needs.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -317,6 +319,39 @@ pub fn survives(what: &str, inputs: &[Vec<u8>], cap: usize, mut read: impl FnMut
         slowest = slowest.max((took, i));
     }
     eprintln!("{what}: {} mutations, {read_ok} read, slowest case {} in {:?}", inputs.len(), slowest.1, slowest.0);
+}
+
+/// The TrueType font `font` with these names (name id, text) and this style, for tests that choose
+/// an installed face by its name. Its outlines stay; the new name table goes at the end of the
+/// file. `None` when it has no `OS/2` or `name` table.
+pub fn named_font(font: &[u8], names: &[(u16, &str)], bold: bool, italic: bool) -> Option<Vec<u8>> {
+    let mut bytes = font.to_vec();
+    let tables = usize::from(u16::from_be_bytes([*bytes.get(4)?, *bytes.get(5)?]));
+    let record = |bytes: &[u8], tag: &[u8]| (0..tables).map(|i| 12 + 16 * i).find(|&r| bytes.get(r..r + 4) == Some(tag));
+    let os2 = record(&bytes, b"OS/2")?;
+    let selection = u32::from_be_bytes(bytes.get(os2 + 8..os2 + 12)?.try_into().ok()?) as usize + 62;
+    let regular = u16::from(!bold && !italic);
+    let flags = u16::from(italic) | (u16::from(bold) << 5) | (regular << 6);
+    bytes.get_mut(selection..selection + 2)?.copy_from_slice(&flags.to_be_bytes());
+    let (mut table, mut text) = (Vec::new(), Vec::new());
+    for part in [0, names.len(), 6 + 12 * names.len()] {
+        table.extend((part as u16).to_be_bytes());
+    }
+    for (id, name) in names {
+        let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for part in [3, 1, 0x409, *id, utf16.len() as u16, text.len() as u16] {
+            table.extend(part.to_be_bytes());
+        }
+        text.extend(utf16);
+    }
+    table.extend(text);
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    let name = record(&bytes, b"name")?;
+    let (offset, length) = (bytes.len() as u32, table.len() as u32);
+    bytes.get_mut(name + 8..name + 12)?.copy_from_slice(&offset.to_be_bytes());
+    bytes.get_mut(name + 12..name + 16)?.copy_from_slice(&length.to_be_bytes());
+    bytes.extend(table);
+    Some(bytes)
 }
 
 #[cfg(test)]

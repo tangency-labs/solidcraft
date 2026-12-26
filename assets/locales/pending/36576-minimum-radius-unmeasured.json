@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.minimum_radius_unmeasured": "Minimum radius: this face could not be measured"
+  },
+  "ar": {
+    "ui.minimum_radius_unmeasured": "أصغر نصف قطر: تعذّر قياس هذا الوجه"
+  },
+  "de": {
+    "ui.minimum_radius_unmeasured": "Mindestradius: Diese Fläche konnte nicht gemessen werden"
+  },
+  "he": {
+    "ui.minimum_radius_unmeasured": "רדיוס מינימלי: לא ניתן היה למדוד את הפאה הזו"
+  },
+  "ja": {
+    "ui.minimum_radius_unmeasured": "最小半径: この面は測定できませんでした"
+  },
+  "ko": {
+    "ui.minimum_radius_unmeasured": "최소 반경: 이 면을 측정할 수 없습니다"
+  },
+  "vi": {
+    "ui.minimum_radius_unmeasured": "Bán kính tối thiểu: không đo được mặt này"
+  },
+  "zh": {
+    "ui.minimum_radius_unmeasured": "最小半径：无法测量此面"
+  }
+}

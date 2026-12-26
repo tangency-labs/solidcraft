@@ -15,6 +15,9 @@
 // GitHub take the github-script `github` client and `context`, so the tests can pass fakes.
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+
 const SKIP_LABEL = 'not-a-duplicate';
 const DEFAULT_LABEL = 'changes-default';
 const OWNER_APPROVED_LABEL = 'owner-approved';
@@ -103,7 +106,7 @@ function isDocsOnly(files) {
 }
 
 // Open PRs with a lower number than `number` that close one of `issues`, by someone else.
-// `pulls` is a list of REST pull objects.
+// `pulls` is a list of pull objects as REST gives them.
 function findDuplicates({ number, author, issues, pulls, repoFullName }) {
   const out = [];
   for (const p of pulls) {
@@ -120,6 +123,105 @@ function hasLabel(pull, name) {
   return (pull.labels || []).some((l) => l.name === name);
 }
 
+// The longest a check waits for GitHub's limit to come back, in seconds: the job has 10 minutes for all.
+const LIMIT_WAIT = 60;
+
+// Seconds until GitHub answers again when `e` says a rate limit is used up (null: it says something
+// else). REST answers 403 or 429, GraphQL answers 200 with an error of type RATE_LIMITED or RATE_LIMIT.
+function rateLimitWait(e, now = Date.now()) {
+  const headers = (e && (e.headers || (e.response && e.response.headers))) || {};
+  const limited = ((e && (e.status === 403 || e.status === 429)) &&
+      (/rate limit/i.test(e.message || '') || headers['x-ratelimit-remaining'] === '0' || e.status === 429))
+    || ((e && e.errors) || []).some((x) => /^RATE_LIMIT/.test(x.type || ''))
+    || /API rate limit (?:already )?exceeded/i.test((e && e.message) || '');
+  if (!limited) return null;
+  if (Number(headers['retry-after']) > 0) return Number(headers['retry-after']);
+  if (Number(headers['x-ratelimit-reset']) > 0) return Math.max(1, Math.ceil(Number(headers['x-ratelimit-reset']) - now / 1000) + 1);
+  return 3600;
+}
+
+// Runs `check`. With GitHub's rate limit used up it waits once if that is short, and otherwise fails
+// saying so: the check has not run, so it must not pass, but nothing is wrong with the pull request.
+// The step's `rate_limited` output tells the job's summary.
+async function withRateLimit(check, args) {
+  const { core, sleep = (s) => new Promise((done) => setTimeout(done, s * 1000)) } = args;
+  for (let again = true; ; again = false) {
+    try {
+      return await check(args);
+    } catch (e) {
+      const wait = rateLimitWait(e);
+      if (wait === null) throw e;
+      if (again && wait <= LIMIT_WAIT) {
+        core.info(`GitHub's rate limit is used up: waiting ${wait} s.`);
+        await sleep(wait);
+        continue;
+      }
+      core.setOutput('rate_limited', 'true');
+      core.setFailed(
+        `This check did not run: GitHub's hourly limit for this repository's checks is used up (about ${Math.ceil(wait / 60)} min left). ` +
+          'Nothing is wrong with your pull request. The check runs again with the next push, edit or label, or when a maintainer re-runs it.',
+      );
+      return { rateLimited: true };
+    }
+  }
+}
+
+// The PR's changed files, as REST pull-file objects. Each check is a step of its own, so the first one
+// keeps the list in the runner's temp folder for the others.
+async function changedFiles({ github, context, temp = process.env.RUNNER_TEMP }) {
+  const pull = context.payload.pull_request;
+  const kept = temp && pull.head && path.join(temp, `pr-files-${pull.number}-${pull.head.sha}.json`);
+  if (kept && fs.existsSync(kept)) return JSON.parse(fs.readFileSync(kept, 'utf8'));
+  const files = await github.paginate(github.rest.pulls.listFiles, {
+    ...context.repo, pull_number: pull.number, per_page: 100,
+  });
+  if (kept) fs.writeFileSync(kept, JSON.stringify(files));
+  return files;
+}
+
+// The two kinds an issue number can be have connections of different types, so the fields are given twice.
+const MENTION_FIELDS = `timelineItems(first: 100, after: $after, itemTypes: [CROSS_REFERENCED_EVENT]) {
+  pageInfo { hasNextPage endCursor }
+  nodes { ... on CrossReferencedEvent { source { ... on PullRequest {
+    number title url state isDraft body author { login } labels(first: 100) { nodes { name } } repository { nameWithOwner }
+  } } } }
+}`;
+const MENTIONS = `query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) { issueOrPullRequest(number: $number) {
+    ... on Issue { ${MENTION_FIELDS} } ... on PullRequest { ${MENTION_FIELDS} }
+  } }
+}`;
+
+// The open PRs of this repository that mention one of `issues`, as `findDuplicates` takes them: GitHub
+// lists every mention with the issue, so one call per issue answers it, not the list of all open PRs
+// (20 calls). Its own list of closing PRs (closedByPullRequestsReferences) leaves some out, such as a
+// PR to another branch: `parseClosing` decides which of these close the issue.
+async function pullsMentioning({ github, context, issues, repoFullName }) {
+  const found = new Map();
+  for (const number of issues) {
+    let after = null;
+    do {
+      let data;
+      try {
+        data = await github.graphql(MENTIONS, { ...context.repo, number, after });
+      } catch (e) {
+        // No such issue: nothing mentions it.
+        if (!(e.errors && e.errors.length && e.errors.every((x) => x.type === 'NOT_FOUND'))) throw e;
+        break;
+      }
+      const page = data.repository.issueOrPullRequest.timelineItems;
+      for (const { source: p } of page.nodes) {
+        if (!p || !p.number || p.state !== 'OPEN' || p.repository.nameWithOwner.toLowerCase() !== repoFullName.toLowerCase()) continue;
+        found.set(p.number, {
+          number: p.number, title: p.title, html_url: p.url, state: 'open', draft: p.isDraft, body: p.body, user: p.author, labels: p.labels.nodes,
+        });
+      }
+      after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+    } while (after);
+  }
+  return [...found.values()];
+}
+
 async function checkDuplicate({ github, context, core }) {
   const pull = context.payload.pull_request;
   const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
@@ -127,11 +229,11 @@ async function checkDuplicate({ github, context, core }) {
   if (hasLabel(pull, SKIP_LABEL)) return { skipped: SKIP_LABEL };
   const issues = parseClosing(pull.body, repoFullName);
   if (!issues.length) return { skipped: 'no closing keyword' };
-  const pulls = await github.paginate(github.rest.pulls.list, {
-    ...context.repo, state: 'open', per_page: 100,
-  });
+  const pulls = await pullsMentioning({ github, context, issues, repoFullName });
   const dups = findDuplicates({ number: pull.number, author: pull.user.login, issues, pulls, repoFullName });
-  if (!dups.length) return { dups };
+  // `mentions` is for the log: this PR mentions its own issue, so 0 means GitHub gave no list.
+  const mentions = pulls.length;
+  if (!dups.length) return { dups, mentions };
   const lines = dups.map(
     (d) => `  #${d.number}${d.draft ? ' (draft)' : ''} ${d.title}\n    ${d.url}  (closes ${d.issues.map((n) => '#' + n).join(', ')})`,
   );
@@ -140,7 +242,7 @@ async function checkDuplicate({ github, context, core }) {
       `Close this one or help on that one. If this is not a duplicate (a different fix that happens to name the same issue), ` +
       `change "Fixes" to "Refs" or ask a maintainer to add the \`${SKIP_LABEL}\` label.`,
   );
-  return { dups };
+  return { dups, mentions };
 }
 
 // A picture or video someone can see in the description: not one in a comment, a code block or the
@@ -161,9 +263,7 @@ async function checkPicture({ github, context, core }) {
   const pull = context.payload.pull_request;
   if (isBot(pull.user)) return { skipped: 'bot' };
   if (!(Date.parse(pull.created_at) >= PICTURE_ENFORCED_FROM)) return { skipped: 'opened before enforcement' };
-  const files = (await github.paginate(github.rest.pulls.listFiles, {
-    ...context.repo, pull_number: pull.number, per_page: 100,
-  })).map((f) => f.filename);
+  const files = (await changedFiles({ github, context })).map((f) => f.filename);
   if (!needsPicture(files)) return { skipped: 'nothing to show' };
   const shown = hasPicture(pull.body);
   if (!shown) core.setFailed(`This PR adds something to look at, but the description shows no picture. ${PICTURE_HELP}`);
@@ -250,9 +350,7 @@ function testEdits(files) {
 async function checkTestChange({ github, context, core }) {
   const pull = context.payload.pull_request;
   if (isBot(pull.user)) return { skipped: 'bot' };
-  const files = await github.paginate(github.rest.pulls.listFiles, {
-    ...context.repo, pull_number: pull.number, per_page: 100,
-  });
+  const files = await changedFiles({ github, context });
   const { kernel, edited } = testEdits(files);
   if (!kernel.length) return { skipped: 'no kernel source' };
   if (!edited.length) return { edited };
@@ -315,9 +413,7 @@ const SLOWDOWN_HELP =
 async function checkSlowdown({ github, context, core }) {
   const pull = context.payload.pull_request;
   if (isBot(pull.user)) return { skipped: 'bot' };
-  const files = await github.paginate(github.rest.pulls.listFiles, {
-    ...context.repo, pull_number: pull.number, per_page: 100,
-  });
+  const files = await changedFiles({ github, context });
   const added = addedSlowdowns(files);
   if (!added.length) return { added };
   const list = added.map((e) => `  ${e.case}${e.reason ? ` — ${e.reason}` : ''}`).join('\n');
@@ -339,9 +435,7 @@ async function checkSlowdown({ github, context, core }) {
 async function syncSlowdownLabel({ github, context, core }) {
   const pull = context.payload.pull_request;
   if (!hasLabel(pull, SLOWDOWN_LABEL)) return { kept: false };
-  const files = await github.paginate(github.rest.pulls.listFiles, {
-    ...context.repo, pull_number: pull.number, per_page: 100,
-  });
+  const files = await changedFiles({ github, context });
   if (addedSlowdowns(files).length) return { kept: true };
   try {
     await github.rest.issues.removeLabel({ ...context.repo, issue_number: pull.number, name: SLOWDOWN_LABEL });
@@ -364,9 +458,7 @@ async function checkDefaults({ github, context, core }) {
     core.notice('The "Changes a default:" line is only enforced on pull requests opened on or after 2026-10-25; this one predates it. Please add the line when you next push.');
     return { skipped: 'opened before enforcement' };
   }
-  const files = (await github.paginate(github.rest.pulls.listFiles, {
-    ...context.repo, pull_number: pull.number, per_page: 100,
-  })).map((f) => f.filename);
+  const files = (await changedFiles({ github, context })).map((f) => f.filename);
   if (isDocsOnly(files)) return { skipped: 'docs only' };
   const result = parseDefaults(pull.body, { ownerApproved: hasLabel(pull, OWNER_APPROVED_LABEL) });
   if (result.status === 'missing') {
@@ -400,6 +492,7 @@ async function syncDefaultLabel({ github, context, core }) {
 }
 
 module.exports = {
+  LIMIT_WAIT, rateLimitWait, withRateLimit, changedFiles, pullsMentioning,
   DEFAULTS_ENFORCED_FROM,  SKIP_LABEL, DEFAULT_LABEL, stripNoise, parseClosing, parseDefaults, isBot, isDocsOnly,
   findDuplicates, checkDuplicate, checkDefaults, syncDefaultLabel,
   PICTURE_ENFORCED_FROM, hasPicture, needsPicture, checkPicture,

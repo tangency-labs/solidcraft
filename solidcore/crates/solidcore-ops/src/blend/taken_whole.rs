@@ -28,6 +28,13 @@
 //! of the face (a plus's) a blend alone ends at the corner, where the blends together go on to
 //! meet, and the intersection would keep the wedge between.
 //!
+//! Chamfers need no mitres: a chamfer of a straight edge between two planes, built alone, is the
+//! part cut by the chamfer's plane, so the chamfers alone intersected are the part cut by every
+//! chamfer's plane, corners of three chamfers included (a cube 6 across, its twelve edges
+//! chamfered at 3: the rhombic dodecahedron `|x| + |y|, |y| + |z|, |z| + |x| <= 3` about its
+//! centre). Every edge at their ends is convex, as a mitre's third edge is: at an inside corner
+//! a chamfer alone ends at the corner, not at its plane.
+//!
 //! Volumes of the limiting bodies (pinned in the blend tests): a block `L × W × H` (`L ≥ W`), its
 //! four top edges chamfered at `W / 2`, keeps `L W (H − W/2) + W² (3L − W) / 12` (a hip roof);
 //! rounded at `r = W / 2`, `L W (H − r) + π r² (L − W) / 2 + 8 r³ / 3` (at height `t` over the
@@ -38,8 +45,8 @@ use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 
 use super::{
-    blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, EdgeOverflow, InTurn,
-    SplitEnds,
+    blend_expect, blend_impl_in, done, Blend, BlendOptions, Blended, Contract, Corners,
+    EdgeOverflow, Expect, InTurn, LeftWithout, SplitEnds,
 };
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -109,14 +116,28 @@ pub(super) fn at_limit_apart(
             if !straight {
                 return Ok(Ok(None));
             }
-            // each end a mitre: a vertex of three edges, two of them picked
+            // a chamfer of a straight edge between planes, alone, is the part cut by its plane
+            // (its ends cut through the planes it ends on), so the chamfers alone intersected
+            // are the part cut by every chamfer's plane, however many meet at a convex corner
+            let mut mitres = kind == Blend::Round;
+            if kind == Blend::Chamfer {
+                for f in edge::faces(b, e, None)? {
+                    let planar = match solidcore::topology::face::p2::surface(b, f)? {
+                        Some(surface) => surface.is_planar(k, solidcore::math::EFF_ZERO)?.is_planar,
+                        None => false,
+                    };
+                    mitres |= !planar;
+                }
+            }
+            // each end of any other a mitre: a vertex of three edges, two of them picked. No edge
+            // at an end of either is concave: there the blend alone ends at the corner
             for v in edge::vertices(b, e, None)? {
                 let Some(v) = v else {
                     return Ok(Ok(None));
                 };
                 let at = vertex::edges(b, v, None)?;
                 let picks = at.iter().filter(|x| picked.contains(x)).count();
-                if at.len() != 3 || picks != 2 {
+                if mitres && (at.len() != 3 || picks != 2) {
                     return Ok(Ok(None));
                 }
                 for third in at.into_iter().filter(|x| !picked.contains(x)) {
@@ -169,34 +190,151 @@ pub(super) fn at_limit_apart(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
         };
-        with_body("taken_whole_at_limit", &alone, |_, b| {
-            let faces = b.face_list().to_vec();
-            for f in made.iter().filter_map(|&m| faces.get(m)) {
-                b.add_attribute(
-                    EntityRef::Face(*f),
-                    Attribute::application(TAKEN_WHOLE_MADE_ID, Behavior::Copy, TakenWholeMade),
-                )?;
-            }
-            Ok(Ok::<_, Error>(()))
-        })??;
+        mark_made(&alone, &made)?;
         out = Some(match out {
             None => alone,
-            Some(so_far) => {
-                match crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
-                    crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)
-                })? {
-                    Some(both) => both,
-                    None => return Ok(None),
-                }
-            }
+            Some(so_far) => match intersected(so_far, alone)? {
+                Some(both) => both,
+                None => return Ok(None),
+            },
         });
     }
     let Some(out) = out else {
         return Ok(None);
     };
-    let made = with_body("taken_whole_at_limit", &out, |k, b| {
+    let made = finished(&out, expect, options.contract)?;
+    let Some(made) = made else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// The blends of `left`'s edges added to `body`, on which a larger blend of the same call, going
+/// first past its faces, took those edges off whole and left material their own blends take off
+/// (#33887): each built alone on the body before the blends, and what is left by it intersected
+/// with `body`. Every asked edge is convex, so a blend only takes material off, and the
+/// intersection is the part less what each takes: a 10 x 10 x 3 block with a top edge and the
+/// upright at its end both rounded at 3.5 keeps 269.975402 of its 300, where the top edge's round
+/// alone leaves 273.770982. `body` takes the result; the faces all the blends made, by index in its
+/// face list (`made` are those it has now). `None`, `body` untouched, where one alone is refused
+/// or an intersection gives nothing, or where the blends `body` has took more off than each of them
+/// takes alone: two rounds wider than the face between them can run through each other and come out
+/// wrong (tangency-labs/solidcraft#40783), and taking more off would put the part further off.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, a kernel failure of the
+/// intersection or the check, and [`Error::ChangedMeanwhile`] where `body` changed meanwhile.
+pub(super) fn with_taken_edges(
+    body: &Body,
+    kind: Blend,
+    made: &[usize],
+    left: LeftWithout,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    let (mut out, seen) = body.copy_counted()?;
+    mark_made(&out, made)?;
+    let input = Body::new(left.input);
+    let expect = with_body("taken_edges", &input, |k, b| {
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        Ok(Ok::<_, Error>(expect))
+    })??;
+    let inner = BlendOptions {
+        judge: None,
+        edge_overflow: EdgeOverflow::RollPast,
+        ..options
+    };
+    let alone_at = |edge: usize, size: f64| -> Result<(Body, Blended)> {
+        let alone = input.copy()?;
+        let blended = crate::attempts::run("ops.blend.taken_edge_alone", || {
+            blend_impl_in(
+                &alone,
+                None,
+                kind,
+                &[edge],
+                &[size],
+                &[],
+                &[],
+                Corners::Filled,
+                inner,
+                InTurn::Yes,
+                SplitEnds::No,
+            )
+        })?;
+        Ok((alone, blended))
+    };
+    if !left.together.is_empty() {
+        let mut alone = Vec::with_capacity(left.together.len());
+        for &(edge, size) in &left.together {
+            alone.push(alone_at(edge, size)?.0.volume(VOLUME_ACCURACY)?);
+        }
+        let (whole, made) = (input.volume(VOLUME_ACCURACY)?, out.volume(VOLUME_ACCURACY)?);
+        if takes_more_than_each(whole, made, &alone) {
+            return Ok(None);
+        }
+    }
+    for (_, edge, size) in left.edges {
+        let (alone, blended) = alone_at(edge, size)?;
+        mark_made(&alone, &blended.made)?;
+        out = match intersected(out, alone)? {
+            Some(both) => both,
+            None => return Ok(None),
+        };
+    }
+    let Some(made) = finished(&out, expect, options.contract)? else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// The relative accuracy [`with_taken_edges`] measures its volumes to.
+const VOLUME_ACCURACY: f64 = 1e-6;
+
+/// Whether a part of volume `whole`, blended to `made` by blends that alone would leave `alone`, has
+/// lost more than all of them take off together. A blend of convex edges takes no more beside others
+/// than it does alone (a corner's ball takes less than its rounds one by one), so such a part is
+/// wrong. By more than a thousandth of what they take: the volumes are measured, not exact.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "measured volumes compared with one another, not a geometric quantity (docs/layers.md)"
+)]
+fn takes_more_than_each(whole: f64, made: f64, alone: &[f64]) -> bool {
+    let each: f64 = alone.iter().map(|v| whole - v).sum();
+    whole - made > each * 1.001
+}
+
+/// Marks the faces of `body` a blend `made` (by index in its face list), for [`finished`].
+fn mark_made(body: &Body, made: &[usize]) -> Result<()> {
+    with_body("taken_whole_at_limit", body, |_, b| {
+        let faces = b.face_list().to_vec();
+        for f in made.iter().filter_map(|&m| faces.get(m)) {
+            b.add_attribute(
+                EntityRef::Face(*f),
+                Attribute::application(TAKEN_WHOLE_MADE_ID, Behavior::Copy, TakenWholeMade),
+            )?;
+        }
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+/// The intersection of two blended copies of one part; `None` where nothing is left.
+fn intersected(a: Body, b: Body) -> Result<Option<Body>> {
+    crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
+        crate::boolean::boolean(a, b, BooleanOp::Intersect)
+    })
+}
+
+/// `body` finished as a blend's result, `expect` of it: the faces marked by [`mark_made`], by index in
+/// its face list, their marks taken off; `None` where it has none.
+fn finished(body: &Body, expect: Expect, contract: Contract) -> Result<Option<Vec<usize>>> {
+    with_body("taken_whole_at_limit", body, |k, b| {
         let finished = crate::attempts::run("ops.blend.taken_whole_done", || {
-            done(k, b, expect, options.contract)
+            done(k, b, expect, contract)
         })?;
         if let Err(e) = finished {
             return Ok(Err(e));
@@ -220,12 +358,5 @@ pub(super) fn at_limit_apart(
             return Ok(Ok(None));
         }
         Ok(Ok(Some(made)))
-    })??;
-    let Some(made) = made else {
-        return Ok(None);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    Ok(Some(made))
+    })?
 }
