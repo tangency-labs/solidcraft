@@ -7,9 +7,9 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
+pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::tries;
-pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{refuse_ahead, tries};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -27,12 +27,118 @@ mod smlib {
     thread_local! {
         /// For tests: how often this thread ran a boolean of two bodies, further tries counted.
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// For tests: the answer the next cuts run ahead are to find refused.
+        static REFUSE_AHEAD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// For tests: the next [`cut_in_turn`] on this thread finds its answer `n` refused.
+    #[cfg(test)]
+    pub(crate) fn refuse_ahead(n: usize) {
+        REFUSE_AHEAD.set(Some(n));
     }
 
     /// For tests: the count of [`TRIES`].
     #[cfg(test)]
     pub(crate) fn tries() -> usize {
         TRIES.get()
+    }
+
+    /// A cut whose answer is still to be judged ([`cut_in_turn`]): its operands and what it made.
+    struct Unjudged {
+        operands: [Body; 2],
+        made: Body,
+    }
+
+    thread_local! {
+        /// Where this thread's cuts leave the judging of their answers, while [`cut_in_turn`]
+        /// runs ahead; `None` otherwise.
+        static AHEAD: std::cell::RefCell<Option<Vec<Unjudged>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The most cuts made before their answers are judged: what is thrown away at most where the
+    /// first of them is refused.
+    const RUN_AHEAD: usize = 32;
+
+    /// How many answers are judged at once.
+    const JUDGED_AT_ONCE: usize = 16;
+
+    /// `f`, with the cuts of parts with a ball face in it left unjudged, and those cuts.
+    fn running_ahead<R>(f: impl FnOnce() -> R) -> (R, Vec<Unjudged>) {
+        struct Restore(Option<Vec<Unjudged>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                AHEAD.with(|a| a.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(AHEAD.with(|a| a.replace(Some(Vec::new()))));
+        let r = f();
+        (r, AHEAD.with(|a| a.borrow_mut().as_mut().map(std::mem::take)).unwrap_or_default())
+    }
+
+    /// `body` cut by `tools` one after the other, each cut made by `cut` (a [`boolean`], however
+    /// it is reached): what each left, up to the first that left nothing.
+    ///
+    /// The answers are those of the cuts made one by one. A cut of a part with a ball face is
+    /// judged as it is made, to be tried a second way where the feature would refuse it
+    /// ([`settled`]), and that check takes the time of the whole part, not of the cut (#38693).
+    /// So up to [`RUN_AHEAD`] cuts are made first and then judged beside each other. From the
+    /// first that is refused on, the cuts are made again one by one.
+    pub(crate) fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
+        let mut ahead = tools.len() > 2
+            && crate::validation::step() == Step::Defer
+            && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
+            && std::iter::once(&body).chain(tools).any(|b| has_ball_face(b));
+        let mut left: Vec<Option<Body>> = Vec::new();
+        while let Some(tool) = tools.get(left.len()) {
+            let from = match left.last() {
+                Some(Some(last)) => last.clone(),
+                Some(None) => break,
+                None => body.clone(),
+            };
+            if !ahead {
+                left.push(cut(&from, tool)?);
+                continue;
+            }
+            // each with how many cuts were unjudged before it
+            let mut made: Vec<(usize, Option<Body>)> = Vec::new();
+            let (ran, unjudged) = running_ahead(|| -> Result<()> {
+                let mut from = from;
+                for tool in tools.iter().skip(left.len()).take(RUN_AHEAD) {
+                    let before = AHEAD.with(|a| a.borrow().as_ref().map_or(0, Vec::len));
+                    let next = cut(&from, tool)?;
+                    made.push((before, next.clone()));
+                    let Some(next) = next else { break };
+                    from = next;
+                }
+                Ok(())
+            });
+            let stands = crate::par::map_on_threads(&unjudged, JUDGED_AT_ONCE, |u| {
+                let [a, b] = &u.operands;
+                passes(Ok(Some(&u.made)), &[a, b])
+            });
+            let refused = stands.iter().position(|s| *s != Some(true));
+            #[cfg(test)]
+            let refused = refused.or(REFUSE_AHEAD.take());
+            match refused {
+                // the cuts made on a refused one are not the ones to keep, nor is their error
+                Some(refused) => {
+                    ahead = false;
+                    // (a cut's own answer is noted after `before` others: it is kept where that
+                    // answer and all before it stand)
+                    let kept = made
+                        .iter()
+                        .zip(made.iter().skip(1).map(|(n, _)| *n).chain([unjudged.len()]))
+                        .take_while(|(_, noted)| *noted <= refused)
+                        .count();
+                    left.extend(made.into_iter().take(kept).map(|(_, m)| m));
+                }
+                None => {
+                    ran?;
+                    left.extend(made.into_iter().map(|(_, m)| m));
+                }
+            }
+        }
+        Ok(left)
     }
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
@@ -66,6 +172,25 @@ mod smlib {
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
+        if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
+            // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
+            // the second way now
+            let made = contacts();
+            match &made {
+                Ok(Some(body)) => {
+                    let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
+                    AHEAD.with(|h| {
+                        if let Some(h) = h.borrow_mut().as_mut() {
+                            h.push(unjudged);
+                        }
+                    });
+                    return made;
+                }
+                Ok(None) => return made,
+                Err(e) if stopped(e) => return made,
+                Err(_) => {}
+            }
+        }
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
@@ -80,13 +205,34 @@ mod smlib {
     /// the bodies' tolerances takes away, far below a face or a piece gone missing.
     const LOST: f64 = 1e-4;
 
+    /// How far (as a share of its volume) a union must stand clear of every piece by the rough
+    /// volumes to hold it without a closer look: ten times what those are measured to.
+    const CLEAR: f64 = 10.0 * crate::body::ROUGH;
+
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
     /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
     /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    ///
+    /// Most unions stand well clear, and a rough volume shows it: a piece holds at most its box,
+    /// so only the pieces whose box is larger than the union are measured, roughly too. Where
+    /// that leaves a doubt, every volume is measured in full.
     fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
+        if clear_of(body, pieces) {
+            return false;
+        }
         let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
         volume < largest * (1.0 - LOST)
+    }
+
+    /// Whether rough volumes already show that `body` holds more than each of `pieces`.
+    fn clear_of(body: &Body, pieces: &[&Body]) -> bool {
+        let Some(volume) = body.rough_volume() else { return false };
+        let reach = volume * (1.0 - CLEAR);
+        pieces.iter().all(|p| {
+            let boxed = p.exact_bounds().ok().map(|b| b.volume());
+            boxed.is_some_and(|v| v < reach) || p.rough_volume().is_some_and(|v| v < reach)
+        })
     }
 
     /// The refusal of a union that [`lost_a_piece`].
@@ -414,9 +560,8 @@ mod smlib {
         let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
             return Ok(());
         };
-        // Each operand is checked as a copy: a check edits the body it is given, and an operand may
-        // be its body's own form, shared (`crate::native::smlib_operand_ordered`).
-        let checks: Vec<_> = operands.iter().map(|s| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))).collect();
+        // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
+        let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
         if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
             return Ok(());
         }

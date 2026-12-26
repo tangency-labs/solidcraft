@@ -200,7 +200,8 @@ pub struct CurvatureCombParams {
     #[schemars(schema_with = "multiplier_schema")]
     pub length: Option<f64>,
     /// Keep the combs shown and add these, every comb again at one scale. With nothing picked it
-    /// draws those shown again with this call's options.
+    /// draws those shown again with this call's options. Saved picks that cannot be drawn are
+    /// reported in `missing`.
     #[serde(default, deserialize_with = "flag")]
     pub add: Option<bool>,
     /// Turn the analysis off.
@@ -281,6 +282,10 @@ pub struct CurvatureCombs {
     pub combs: Vec<Comb>,
     /// The tooth length per unit of curvature used for every comb (mm²).
     pub scale: f64,
+    /// With `add`, English messages naming each missing saved pick and why it could not be drawn.
+    /// Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

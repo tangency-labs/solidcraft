@@ -712,10 +712,19 @@ fn polygon_area(faces: &Faces, f: usize) -> f64 {
 /// (#35280).
 pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let body_tol = b.tolerance().max(1e-9);
-    let faces = Faces::of(b, body_tol);
+    // Of a moved part, its record is not made for the counts: that proves the bound of every
+    // offset face again, which nothing here reads (#26513).
+    let looked_at = b.record.moved_to_look_at();
+    let faces = match &looked_at {
+        Some(record) => Faces::new(b, record, body_tol),
+        None => Faces::of(b, body_tol),
+    };
     let nf = faces.face_count();
     let tiny = (body_tol * 1e-3).min(1e-9).det_powi(2);
-    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
+    // A move keeps every area, so a moved part's faces are measured where it was made.
+    let made_at = OnceCell::new();
+    let area = |f: usize| face_area_exact(made_at.get_or_init(|| b.before_its_move()).as_ref().unwrap_or(b), f);
+    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && area(f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
     // Edge → faces, edge → vertices. Vertices and edges lying on each other count once (two
