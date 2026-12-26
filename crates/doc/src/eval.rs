@@ -2475,6 +2475,7 @@ impl GrownFaces {
     pub fn notice(&self) -> String {
         let n = self.faces.len();
         let why = match (self.growth, n) {
+            (kernel::Growth::Continued, _) => "the rest of the same curved face",
             (kernel::Growth::Enclosed, 1) => "the face closed in by the pick",
             (kernel::Growth::Enclosed, _) => "the faces closed in by the pick",
             (kernel::Growth::Lump, _) => "the rest of this boss or pocket",
