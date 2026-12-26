@@ -1113,6 +1113,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork) The blends from this one on are put back once the others are there: a
     /// bend's outside round, once its inside one is ([`Self::rounds_behind`]).
     behind_from: Option<usize>,
+    /// (not in the fork) How many inner outlines ([`inner_outlines`]) the faces have before the
+    /// move whose blends are put back: with fewer after, a hole opened over an edge.
+    outlines: usize,
     /// (not in the fork, tangency-labs/solidcraft#33860) The axes of the cylinders, cones, spheres
     /// and tori the move extended that are on their own surface again at the end
     /// ([`local_operation::keep_analytic`]).
@@ -5181,6 +5184,7 @@ impl OffsetFacesExecutive {
         // back keeping them, in a session of its own: a session keeps them only for a round
         // that is alone in it
         let alone = rounds_alone(b, &edges, &keeps)?;
+        let outlines = self.outlines;
         // one session for the edges not in `keeping`, then one for each of those
         let put = |k: &mut Kernel,
                    b: &mut Brep,
@@ -5259,7 +5263,12 @@ impl OffsetFacesExecutive {
             match put(k, b, roll_over_at_joints, keep, past_gaps, &alone) {
                 Ok(made) => {
                     let done = match &made.status {
-                        Ok(()) => !closed || crate::topology::brep::p2::is_closed_manifold(b)?,
+                        // (a hole that the move opens over an edge leaves its rim there, and that
+                        // is no edge to keep: the round would roll on it, off its corner)
+                        Ok(()) => {
+                            (!closed || crate::topology::brep::p2::is_closed_manifold(b)?)
+                                && inner_outlines(b)? >= outlines
+                        }
                         Err(e) => e.is_unported_or_cancelled(),
                     };
                     if done {
@@ -7387,6 +7396,11 @@ impl OffsetFacesExecutive {
             0
         } else {
             hanging_feet(k, b)?
+        };
+        self.outlines = if blends.is_empty() {
+            0
+        } else {
+            inner_outlines(b)?
         };
         // 2. What each stands for, kept, and marks on the faces around it.
         self.keep_and_mark(b, &mut blends)?;
