@@ -742,3 +742,32 @@ fn a_face_with_one_straight_edge_is_as_long_as_its_arc() {
         assert!((after - 19_702.311).abs() < 1e-2, "floor {floor}: {after}");
     }
 }
+
+/// What the blend `id` adds at the foot of a lip 6 high and 3 thick on a plate 1200 long is what it
+/// adds without a hole, less the hole's column: with a recess 0.3 deep in the lip, and with a hole
+/// through it. Both were refused as too shallow, which was measured by the plate.
+fn holes_in_a_lip_on_a_long_plate(id: &str, blend: &serde_json::Value) {
+    for from in [0.3, 5.0] {
+        let part = |hole_first: bool| {
+            let mut s = Session::default();
+            let plate = json!({"corner": [0, -60, -20], "length": 1200, "width": 60, "height": 20, "operation": "new", "body_name": "B"});
+            run(&mut s, "solid.box", plate);
+            let lip = json!({"corner": [0, 0, -20], "length": 1200, "width": 3, "height": 26, "operation": "join", "targets": ["B"]});
+            run(&mut s, "solid.box", lip);
+            let hole = json!({"base": [600, from, 3], "radius": 2, "height": 60, "axis": [0, -1, 0], "operation": "cut", "targets": ["B"]});
+            let steps = if hole_first { [("solid.cylinder", hole), (id, blend.clone())] } else { [(id, blend.clone()), ("solid.cylinder", hole)] };
+            for (id, params) in steps {
+                run(&mut s, id, params);
+            }
+            volume(&mut s)
+        };
+        let (after, before) = (part(true), part(false));
+        assert!((after - before).abs() < 1e-3, "{from} deep: {after} against {before}");
+    }
+}
+
+/// #39498: how shallow a hole may be goes by the hole and the round, not by how large the part is.
+#[test]
+fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_round() {
+    holes_in_a_lip_on_a_long_plate("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 10}));
+}
