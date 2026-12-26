@@ -501,7 +501,7 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         _ => true,
     });
     let mut found = crate::viewport::candidates(app, &hits);
-    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    let section = app.dialog.as_ref().is_some_and(|d| d.places_section());
     if section {
         found.extend(hits.iter().flat_map(|hit| crate::dialogs::section::alternatives(&app.session, hit)));
     }
@@ -1379,7 +1379,7 @@ pub(crate) fn hovered_profile(app: &SolveApp) -> Option<(u64, usize)> {
 /// While the list is open, the hovered row is what the viewport lights up.
 pub fn hover_override(app: &mut SolveApp) {
     let Some(popup) = active_popup(app) else { return };
-    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    let section = app.dialog.as_ref().is_some_and(|d| d.places_section());
     app.viewport.hover =
         popup.hovered.and_then(|i| popup.rows.get(i)).filter(|row| !matches!(row.sel, Sel::Body { .. } | Sel::Occurrence { .. })).map(|row| {
             match (&row.hit, &row.sel) {

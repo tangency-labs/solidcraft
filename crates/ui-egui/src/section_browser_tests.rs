@@ -1992,6 +1992,40 @@ fn section_picking_the_only_plane_again_keeps_the_cut() {
     assert_eq!(crate::dialogs::section_cut(&h.app.session, &d).unwrap(), before);
 }
 
+/// While the bodies to cut are picked, a click in the view, a box, a row's remove button and the
+/// clear button change those bodies alone: the plane stays as it was picked.
+#[test]
+fn picking_the_bodies_to_cut_leaves_the_sections_plane() {
+    use crate::dialogs;
+    use crate::viewport::{Hit, candidate};
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    let block = Sel::Body { name: "Block".into() };
+    let face = dialogs::face_sel(&h.app.session, cad_values::Vec3::new(60., 18., 15.)).unwrap();
+    let Sel::Face { body, index, point } = face else { panic!() };
+    h.app.session.selection = vec![xy.clone()];
+    h.app.start("inspect.section");
+    h.frames(3);
+    choose_scope(&mut h, "Only selected");
+    let (_, clicked) = candidate(&h.app, &[Hit::Face { body, index, point }]).unwrap();
+    assert_eq!(clicked, block);
+    let mut d = h.app.dialog.take().unwrap();
+    let s = &h.app.session;
+    let check = |d: &dialogs::Dialog, bodies: &[Sel], after: &str| {
+        assert_eq!((&d.inputs[0].items[..], &d.inputs[1].items[..]), (std::slice::from_ref(&xy), bodies), "{after}");
+        assert!(d.error.is_none(), "{after}: {:?}", d.error);
+    };
+    d.pick(s, clicked);
+    check(&d, std::slice::from_ref(&block), "a click");
+    d.remove_listed(s, 1, 0, &block);
+    check(&d, &[], "the row's remove button");
+    d.take_box(s, vec![block.clone()], false);
+    check(&d, std::slice::from_ref(&block), "a box");
+    dialogs::clear_input(&mut d, 1);
+    check(&d, &[], "the clear button");
+}
+
 #[test]
 fn section_through_bores_previews_without_features_and_replaces_one_reference() {
     use crate::dialogs::{self, section};

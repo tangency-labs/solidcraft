@@ -327,7 +327,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
 /// A ghost is deliberately separate from the clipping state. Clipping a bore on
 /// hover could remove the very rim under the pointer before the click arrives.
 pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
-    if d.list_hover.is_some() {
+    if d.list_hover.is_some() || !d.places_section() {
         return None;
     }
     d.candidate(&app.session, app.viewport.hover.as_ref()?)
@@ -488,6 +488,7 @@ pub(super) fn pivot_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
         [uv.x, uv.y].map(|v| crate::length_input::precise(&s.doc, v))
     });
     let old = current.clone();
+    let target = placement.target;
     let [x, y] = &mut current;
     let enter = render(
         host,
@@ -507,6 +508,10 @@ pub(super) fn pivot_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBod
             ],
         )],
     );
+    if placement.target != target {
+        // The next pick is a point of the plane, not one of the bodies to cut.
+        d.active = 0;
+    }
     if old != current {
         placement.xy = Some(current);
         refresh_pivot(s, d);

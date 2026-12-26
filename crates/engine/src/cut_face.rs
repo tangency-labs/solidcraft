@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cad_values::{Plane, Vec2, Vec3};
-use solidcraft_doc::{ModelBody, ModelState};
+use solidcraft_doc::{Document, ModelBody, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{
     self as kernel, Body,
@@ -278,14 +278,15 @@ impl Session {
         planes_at(&section_for_body(&self.section_scopes, &self.section_cuts(), body), plane, point).ok().map(|(at, _)| at)
     }
 
-    /// Drop the picked cut faces the section let go of since `before` ([`let_go`]).
-    pub(crate) fn drop_moved_cut_faces(&mut self, before: &SectionState) {
+    /// Drop the picked cut faces the section let go of since `before`, as it was in `design`
+    /// ([`let_go`]). A body with a new name is cut as before, and its pick follows the name later.
+    pub(crate) fn drop_moved_cut_faces(&mut self, before: &SectionState, design: &Document) {
         if !self.selection.iter().any(|x| matches!(x, Sel::CutFace { .. })) {
             return;
         }
         let (old, new) = (section_cuts(&before.planes, &before.slices), self.section_cuts());
         // A copy a command is computed on has no section ([`Session::scratch`]), and what is picked.
-        if old != new || before.scopes != self.section_scopes {
+        if old != new || !self.cuts_same_bodies(&before.scopes, design) {
             self.selection.retain(|x| !let_go(x, &old, &new, &self.section_scopes));
         }
     }

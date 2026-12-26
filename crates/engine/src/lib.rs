@@ -6875,7 +6875,7 @@ impl Session {
         self.prune_drawing_selection();
         // A refused command puts the section back, and leaves what is picked of it.
         if r.is_ok() {
-            self.drop_moved_cut_faces(&section_before);
+            self.drop_moved_cut_faces(&section_before, &before.doc);
         }
         let crash_outcome = if outermost && crash::enabled() {
             let failed = r.as_ref().err().map(ToString::to_string);

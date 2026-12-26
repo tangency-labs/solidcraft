@@ -2941,6 +2941,11 @@ impl Dialog {
         self.inputs.get(self.active)
     }
 
+    /// Whether picks place the Section Analysis plane: its other input takes the bodies to cut.
+    pub(crate) fn places_section(&self) -> bool {
+        self.active == 0 && matches!(self.kind, Kind::Section { .. })
+    }
+
     /// A pick in the active input takes the whole of what it stands for (a text's letters, a
     /// surface's faces) rather than the one item clicked. The chat's picks stay what was clicked
     /// (a rim is one edge there, not its pieces), as do Measure's and the print faces' (a click on
@@ -3298,7 +3303,9 @@ impl Dialog {
     /// ([`Dialog::face_snap`] of the same hits). A face place picked on or near a sketch point that
     /// lies on that face (a circle's centre) is taken at the point, as a points input picks it.
     pub(crate) fn candidate_on(&self, s: &Session, h: &Hit, snap: Option<&FaceSnap>) -> Option<Sel> {
-        if let Kind::Section { placement, .. } = &self.kind {
+        if let Kind::Section { placement, .. } = &self.kind
+            && self.places_section()
+        {
             let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
             let r = section::reference(s, &item)?;
             return (placement.target == 0 || matches!(r, section::Reference::Point(_))).then_some(item);
@@ -3720,7 +3727,7 @@ impl Dialog {
         }
         self.awaiting_pick = false;
         self.pick_refused = None;
-        if matches!(self.kind, Kind::Section { .. }) {
+        if self.places_section() {
             section::pick(s, self, sel);
             return;
         }
@@ -4000,7 +4007,9 @@ impl Dialog {
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
-        if let Kind::Section { placement, .. } = &self.kind {
+        if let Kind::Section { placement, .. } = &self.kind
+            && self.places_section()
+        {
             if placement.target != 0 {
                 return;
             }
@@ -4339,7 +4348,7 @@ impl Dialog {
     /// profile choice follow. A face a Shell's tangent chain opens goes with the picks whose
     /// chain holds it. In Frame Member's path only row `row`'s entries go: a line, or a pair's two points.
     pub(crate) fn remove_listed(&mut self, s: &Session, i: usize, row: usize, item: &Sel) {
-        if matches!(self.kind, Kind::Section { .. }) {
+        if i == 0 && matches!(self.kind, Kind::Section { .. }) {
             section::remove(s, self, row);
             return;
         }
@@ -7052,7 +7061,9 @@ fn clear_hole_saved_targets(d: &mut Dialog, index: usize) {
 
 /// The clear button of input `i`: its picks go and it becomes the active, waiting input.
 pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
-    if let Kind::Section { placement, .. } = &mut d.kind {
+    if i == 0
+        && let Kind::Section { placement, .. } = &mut d.kind
+    {
         **placement = Default::default();
         if let Some(input) = d.inputs.first_mut() {
             input.multi = false;

@@ -659,6 +659,21 @@ impl Session {
         }
     }
 
+    /// Whether the section on show cuts the bodies `scopes` said in the design `previous`, under
+    /// the names they have now.
+    pub(crate) fn cuts_same_bodies(&self, scopes: &crate::SectionScopes, previous: &solidcraft_doc::Document) -> bool {
+        if *scopes == self.section_scopes {
+            return true;
+        }
+        let renames = previous.body_renames_to(&self.doc);
+        let names = Self::section_renames(previous, &self.doc, &self.model.state(), &renames, scopes.values());
+        let mut scopes = scopes.clone();
+        for scope in scopes.values_mut() {
+            rename_scope(scope, &names);
+        }
+        scopes == self.section_scopes
+    }
+
     /// The worker has no live section. Translate the cut as it stands at acceptance
     /// into each step's names. Record only the steps that actually change its scope.
     pub(crate) fn accept_section_renames(
