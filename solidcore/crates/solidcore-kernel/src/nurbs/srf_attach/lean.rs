@@ -10,9 +10,14 @@
 //! slant, or beside an arc that turns at the edge's end, swung in and back over its first cells: a
 //! dent. So the row is turned down into the tangent plane in the upright plane it stands in, at its own
 //! length: `|D| (cos ψ s + sin ψ t)`, `s` square to the edge, `t` along it, `ψ` the angle of `D` from
-//! `s` seen from above ([`lean_of`]). Two things limit `ψ`:
+//! `s` seen from above ([`lean_of`]). Three things limit `ψ`:
 //! - A row within [`UPRIGHT`] of standing straight up has no direction to speak of from above. Its part
-//!   square to the edge counts as that much, so `ψ` does not spin as such a row is dragged.
+//!   square to the edge counts as that much, so `ψ` does not spin as such a row is dragged. The one runs
+//!   into the other smoothly: `β` followed a kink there in cells so small that a wall folded at them.
+//! - A short row has little direction either. Where the edge turns towards the sheet it may reach the
+//!   sheet's own first row. What is left of the row there is a remnant that points any way. It leaned the
+//!   strip back over itself. So a row shorter than [`SHORT`] of the longer row at the side's free ends
+//!   leans by less, down to 0 in a cubic step.
 //! - `tan ψ` is at most [`MOST_ASIDE`], eased in. A row along the edge would leave no sheet beside it.
 //!
 //! **All along the side.** With a lean at the end alone and square rows beside it, the rows run together
@@ -36,6 +41,14 @@
 //! - It falls from the end by no more than the way there has room for: the rows keep [`KEPT`] of the
 //!   edge's spacing where the cubic step is steepest, 3/2 of its mean. Where the orders differ the rows
 //!   that stand out farthest decide, wherever the step is steepest.
+//!
+//! **Where the orders differ.** A G1 edge reads the first inner row of the cage and a G2 edge the second.
+//! These are two rows, and they lean differently. At a joint of the two the G2 row is read, by both
+//! sides. So on the G1 side the lean is read from a row that turns from the one into the other as it
+//! nears the joint, in a cubic step over one cage span ([`RowOrders`]). With the G1 row read right up to the
+//! joint the lean jumped there. `β` followed the jump in cells of a four thousandth of a span, and `T_1`
+//! left the joint with their slope. The eased second row at G2 carried that on over a whole span, and the
+//! sheet ran out to thousands of times its size.
 //!
 //! The pull of a leaning row is its length times `cos ψ`. The length changes slowly and is read at the
 //! grid's lines, but `ψ` turns with the edge, so `cos ψ` is read wherever the pull is: held to the lines,
@@ -76,6 +89,10 @@ use super::targets::{
 /// notes, The direction).
 const UPRIGHT: f64 = 0.125;
 
+/// The length below which a row leans less, as a part of the longer row at the side's free ends (module
+/// notes, The direction).
+const SHORT: f64 = 0.5;
+
 /// The most a row leans along the edge for each step square to it.
 const MOST_ASIDE: f64 = 2.0;
 
@@ -95,19 +112,21 @@ const SLIP: f64 = 1.0 / 32.0;
 pub(super) type Lean = [CurveFunction; 5];
 
 /// How far the free row `d` leans along the edge for each step square to it, seen from above the
-/// neighbour (module notes, The direction).
-pub(super) fn lean_of(f: &Frame, d: Vec3) -> f64 {
+/// neighbour, `longest` the longer of the side's rows at its free ends (module notes, The direction).
+pub(super) fn lean_of(f: &Frame, d: Vec3, longest: f64) -> f64 {
     let (Some((_, along)), Some((_, square))) =
         (f.t.length_and_unit(), f.leave().length_and_unit())
     else {
         return 0.0;
     };
     let size = d.length();
-    if !(size > 0.0) {
+    if !(size > 0.0 && longest > 0.0) {
         return 0.0;
     }
-    let lean = d.dot(along) / d.dot(square).abs().max(UPRIGHT * size);
-    lean.signum() * eased(lean.abs(), MOST_ASIDE)[0]
+    // the greater of the two, one running into the other smoothly
+    let (own, least) = (d.dot(square).abs(), UPRIGHT * size);
+    let lean = d.dot(along) / (own + least - eased(own, least)[0]);
+    lean.signum() * eased(lean.abs(), MOST_ASIDE)[0] * step(size / (SHORT * longest))
 }
 
 /// How much of the free row's lean the places of a reach take (module notes, All along the side): what
@@ -169,6 +188,71 @@ impl Share {
         }
         out.push(least);
         out
+    }
+}
+
+/// Which free row a place of a side reads: the row of the order there, the higher at a joint of two.
+#[derive(Clone, Debug)]
+pub(super) struct RowOrders {
+    /// Per stretch, its interval of the side's parameter and its order.
+    stretches: Vec<([f64; 2], usize)>,
+    /// The joints of two orders above G0: the place, how far into the side of the lower order the row
+    /// turns (negative before the joint), and the higher order.
+    turns: Vec<(f64, f64, usize)>,
+}
+
+impl RowOrders {
+    pub(super) fn of(plan: &SidePlan) -> Result<Self> {
+        let mut stretches = Vec::new();
+        for (i, r) in plan.rows.iter().enumerate() {
+            let (lo, hi) = r.bounds();
+            stretches.push(([lo, hi], plan.stretch_order(i)?));
+        }
+        // how far the stretches of one order run on from a joint
+        let same = |of: usize, along: &mut dyn Iterator<Item = &([f64; 2], usize)>| -> f64 {
+            let run = along.take_while(|(_, order)| *order == of);
+            run.map(|([lo, hi], _)| hi - lo).sum()
+        };
+        let mut turns = Vec::new();
+        for (k, w) in stretches.windows(2).enumerate() {
+            let &[([_, u], a), (_, b)] = w else { continue };
+            if a == b || a.min(b) == 0 {
+                continue;
+            }
+            let span = |i: usize, end: usize| {
+                let fades = plan.fades.get(i).and_then(|f| f.get(end));
+                fades.copied().unwrap_or(0.0)
+            };
+            let way = if a < b {
+                -span(k, 1).min(same(a, &mut stretches.iter().take(k + 1).rev()))
+            } else {
+                span(k + 1, 0).min(same(b, &mut stretches.iter().skip(k + 1)))
+            };
+            turns.push((u, way, a.max(b)));
+        }
+        Ok(Self { stretches, turns })
+    }
+
+    /// The order of the row read at `u`.
+    pub(super) fn at(&self, u: f64) -> usize {
+        let there = self
+            .stretches
+            .iter()
+            .filter(|([lo, hi], _)| *lo <= u && u <= *hi);
+        there.map(|(_, order)| *order).max().unwrap_or(0)
+    }
+
+    /// The row whose lean is read at `u` (module notes, Where the orders differ), `row` the cage's of
+    /// an order there.
+    pub(super) fn leaning(&self, u: f64, row: &dyn Fn(f64, usize) -> Result<Vec3>) -> Result<Vec3> {
+        let mut d = row(u, self.at(u))?;
+        for &(joint, way, order) in &self.turns {
+            let t = (u - joint) / way;
+            if t > 0.0 && t < 1.0 {
+                d = d + (row(u, order)? - d) * step(1.0 - t);
+            }
+        }
+        Ok(d)
     }
 }
 

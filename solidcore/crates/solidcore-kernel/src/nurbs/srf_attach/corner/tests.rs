@@ -654,7 +654,7 @@ fn a_corners_lean_runs_on_through_a_joint() {
             lines: &[],
         };
         let mut pa = side_plan(&side, None).unwrap();
-        pa.follow(&[], &mut |_| Ok(Vec3::Y)).unwrap();
+        pa.follow(&[], &mut |_, _| Ok(Vec3::Y)).unwrap();
         let pb = plan_of(&fb, order, Vec3::X, false);
         let [ca, _] = corner_solve(
             CornerSide { plan: &pa, at_end },

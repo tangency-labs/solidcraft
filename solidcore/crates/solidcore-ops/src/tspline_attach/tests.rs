@@ -4096,6 +4096,195 @@ fn a_sheet_beside_a_small_arc_that_turns_towards_it_does_not_fold() {
     }
 }
 
+/// A flat cage of `spans` cells, each of its points put where `place` says, attached to the plate's edges
+/// from each of `chain` to the next at `orders` along its side `side`, in the plate's top plane `z = 0`. The
+/// sheet is attached again to the cage that is saved, as the app does.
+fn attached_twice(
+    profile: &[Profile],
+    chain: &[[f64; 2]],
+    (size, spans): ([f64; 2], [usize; 2]),
+    place: &dyn Fn(f64, f64) -> [f64; 3],
+    side: Side,
+    orders: &[usize],
+) -> AttachedSheet {
+    let depth = 0.1 * size[0];
+    let plate = extrude(
+        profile,
+        [0.0, 0.0, -1.0],
+        depth,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .unwrap();
+    let rec = plate.to_record().unwrap().0;
+    let face = face_where(&rec, |p| p[2].abs() < 1e-9 * size[0]);
+    let links: Vec<(usize, bool)> = chain
+        .windows(2)
+        .map(|w| edge_between(&rec, [w[0][0], w[0][1], 0.0], [w[1][0], w[1][1], 0.0]))
+        .collect();
+    let flat = TSpline::flat_cage(size, spans, 3).unwrap();
+    let points: Vec<solidcore_record::Vec3> = flat
+        .points()
+        .iter()
+        .map(|p| {
+            let [x, y, z] = place(p.x, p.y);
+            solidcore_record::Vec3::new(x, y, z)
+        })
+        .collect();
+    let cage = TSpline::new(flat.mesh().clone(), flat.degree(), &points, &flat.weights()).unwrap();
+    let order = *orders.iter().max().unwrap();
+    let own: Vec<(usize, usize)> = (orders.iter().copied().enumerate())
+        .filter(|&(_, o)| o != order)
+        .collect();
+    let ties = [(
+        0,
+        Tied::Edges(Tie {
+            side,
+            order,
+            target: &rec,
+            pins: links.iter().map(|&(e, _)| (e, face)).collect(),
+            chain: links,
+        }),
+    )];
+    let attached = |cage: &TSpline| {
+        let (ruled, _) = cage.attach_rule_report(&[(0, side, order)]).unwrap();
+        attached_sheet_banded(
+            &ruled,
+            &ties,
+            &[],
+            std::slice::from_ref(&own),
+            &[Band::Spread],
+        )
+        .unwrap()
+    };
+    attached(&attached(&cage).cage)
+}
+
+/// A sheet in a plate's plane beside a line that runs on into an arc covers its outline and nothing else, and
+/// its wall holds that area times the thickness. The outline: the edge, two straight sides and the far side,
+/// `x` from 0 to the arc's end. An arc of the radius `r` that turns by `a` leaves the line's height by
+/// `r² (sin a - a / 2 - sin 2a / 4)` in area. The area is held to a thousandth: the sheet's own side may still
+/// swing out by less than that in all where the edge ends at Tangent. Two things ran such a sheet out of it:
+/// - The line at one order and the arc at the other. The lean read the one order's row up to the joint and
+///   the other's at it, and the sheet of 3 400 ran out to three million.
+/// - An arc that turns towards the sheet down to the cage's own first row. The lean followed what was left
+///   of that row, and the strip was laid back over itself.
+#[test]
+fn a_flat_sheet_beside_a_line_and_an_arc_covers_its_outline() {
+    crate::test_corpus::rig_fixes();
+    // the line, the radius, the turn (positive towards the sheet), the depth; the cells, the orders
+    let sheets: [([f64; 4], [usize; 2], [usize; 2]); 8] = [
+        ([60.0, 12.0, 40.0, 50.0], [6, 4], [1, 2]),
+        ([60.0, 12.0, 40.0, 50.0], [6, 4], [2, 1]),
+        ([60.0, 12.0, -40.0, 50.0], [6, 4], [1, 2]),
+        ([60.0, 12.0, -40.0, 50.0], [6, 4], [2, 1]),
+        ([3000.0, 2000.0, 25.0, 4000.0], [5, 5], [1, 2]),
+        ([3.0, 2.0, -25.0, 4.0], [5, 5], [2, 1]),
+        ([34.0, 50.0, 45.0, 55.0], [4, 4], [1, 1]),
+        ([3.4, 5.0, 45.0, 5.5], [4, 4], [1, 1]),
+    ];
+    for ([len, r, degrees, depth], spans, orders) in sheets {
+        let name = format!("line {len}, radius {r}, {degrees} degrees, {orders:?}");
+        let a = f64::to_radians(degrees.abs());
+        let (sin, cos) = det::sin_cos(a);
+        let away = -degrees.signum();
+        let joint = [len, 0.0];
+        let end = [len + r * sin, away * r * (1.0 - cos)];
+        let line = |a: [f64; 2], b: [f64; 2]| Profile::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        };
+        let far = 2.0 * r + len;
+        let profile = [
+            line([0.0, 0.0], joint),
+            Profile::Arc {
+                center: [len, away * r, 0.0],
+                axis: [0.0, 0.0, away],
+                reference: [0.0, -away, 0.0],
+                radius: r,
+                start: 0.0,
+                end: a,
+            },
+            line(end, [end[0], far]),
+            line([end[0], far], [0.0, far]),
+            line([0.0, far], [0.0, 0.0]),
+        ];
+        let sheet = attached_twice(
+            &profile,
+            &[[0.0, 0.0], joint, end],
+            ([end[0], depth], spans),
+            &|x, y| [x, y - depth, 0.0],
+            Side::T1,
+            &orders,
+        );
+        let left = r * r * (sin - 0.5 * a - 0.5 * sin * cos);
+        let want = end[0] * depth + away * left;
+        let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+        let body = Body::from_record(&rec, false).unwrap().0;
+        let check = body.check(crate::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{name}: {check}");
+        let area = body.area(1e-9).unwrap();
+        assert!((area - want).abs() < 1e-3 * want, "{name}: {area}, {want}");
+        let wall = 0.01 * len;
+        crate::offset::thicken(&body, wall, false).unwrap();
+        let volume = body.volume(1e-9).unwrap();
+        assert!(
+            (volume - area * wall).abs() < 1e-6 * area * wall,
+            "{name}: {volume}, {}",
+            area * wall
+        );
+    }
+}
+
+/// A slanted sheet at Curvature beside a line, an arc of about 80 degrees and a line takes a wall of 0.5. Its
+/// cage's rows run along the edge towards the arc's end, where the lean is limited. The limit set in at a
+/// kink, the lean's spline followed it in very small cells, and the wall folded there at 0.31.
+#[test]
+fn a_slanted_sheet_beside_a_long_arc_thickens() {
+    crate::test_corpus::rig_fixes();
+    let (len, r, a) = (58.26, 23.707, f64::to_radians(80.2));
+    let (sin, cos) = det::sin_cos(a);
+    let joint = [len, 0.0];
+    let end = [len + r * sin, r * (1.0 - cos)];
+    let last = [end[0] + 18.2 * cos, end[1] + 18.2 * sin];
+    let line = |a: [f64; 2], b: [f64; 2]| Profile::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let far = last[1] + 30.0;
+    let profile = [
+        line([0.0, 0.0], joint),
+        Profile::Arc {
+            center: [len, r, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: a,
+        },
+        line(end, last),
+        line(last, [last[0], far]),
+        line([last[0], far], [0.0, far]),
+        line([0.0, far], [0.0, 0.0]),
+    ];
+    // along the chord of the edge, and away from the plate at 30 degrees to its plane
+    let ((s, c), (up, out)) = (det::sin_cos(0.41165), det::sin_cos(PI / 6.0));
+    let sheet = attached_twice(
+        &profile,
+        &[[0.0, 0.0], joint, end, last],
+        ([92.8, 67.5], [6, 6]),
+        &|x, y| [x * c + y * out * s, x * s - y * out * c, -y * up],
+        Side::T0,
+        &[2, 2, 2],
+    );
+    let rec = crate::tspline_sheet::sheet_record(&sheet.faces, 1e-6).unwrap();
+    let body = Body::from_record(&rec, false).unwrap().0;
+    crate::offset::thicken(&body, 0.5, false).unwrap();
+    let check = body.check(crate::check::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
 /// A sheet attached to a straight wall along x of the size `k`, its next side along a curve at Touch, their
 /// corner at the start or the end (`at_end`) of the wall's edge. The edge's control points lie at `places`
 /// from the corner, each with the wall's width there, on `knots` from the corner.

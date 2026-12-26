@@ -1,0 +1,1 @@
+make: a T-spline sheet attached to edges places its joints where the speed along its side is continuous and leans its rows with its cage, so it has no crease or fold there and covers its outline (#40362)

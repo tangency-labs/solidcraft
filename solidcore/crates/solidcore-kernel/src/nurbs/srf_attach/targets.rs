@@ -348,6 +348,11 @@
 //! - A row well within its room is not changed by a bit; from [`EASE`] under it on it is eased in
 //!   ([`eased`]), so nothing jumps as an edge is dragged.
 //!
+//! A fill's and a replacement's rows are not shortened ([`SidePlan::keep_lengths`]). Such a sheet is laid
+//! out inside its rim before it is attached, and its cage is fitted to these rows. Shortened at a corner
+//! smaller than a span, they moved the cage's points beside it by more than the rows gained: of 96 fills of
+//! rounded pockets the check then passed three more and four fewer.
+//!
 //! Where two reaches meet, their rows stand out by different lengths (`k` may differ, and the pull where
 //! the two faces make an edge), so both keep the same part of them. A meeting held that way takes room
 //! from the rest of its reach, so the parts of all the meetings are found together ([`settle`]).
@@ -443,7 +448,7 @@ use super::corner::{CornerEnd, CornerHold};
 use super::field::{
     combo, deriv, dir4, ffmul, fmul, join, knots_of_multiplicity, lin4, map_pts, ops, scaled, xyz,
 };
-use super::lean::{self, lean_of, Lean};
+use super::lean::{self, lean_of, Lean, RowOrders};
 use super::slopes::{one_slope, Between, Slopes, Stretch};
 use super::strip::{onto_knots, KNOT_REACH};
 use super::{CrossField, FieldKind, PieceTargets, MAX_ORDER};
@@ -2696,6 +2701,8 @@ pub struct SidePlan {
     /// rows at the anchor are `K` times the first stretch's (module notes of [`super::loops`]).
     /// `None` for an open side.
     pub(super) wrap: Option<f64>,
+    /// Whether rows are shortened where the edge turns towards the sheet ([`SidePlan::keep_lengths`]).
+    shortens: bool,
     /// The first knot span across the strip, in the parameter `T_1` is a derivative by
     /// ([`SidePlan::set_depth`]).
     pub(super) depth: f64,
@@ -2773,7 +2780,7 @@ impl SidePlan {
     }
 
     /// The plan with its pull following the free row all along the side (module notes, The pull
-    /// between vertices): `row` gives the free row's vector at a place of the side, asked at
+    /// between vertices): `row` gives the vector of an order's free row at a place of the side, asked at
     /// `lines`, the lines of the sheet's grid (increasing), and at the cuts. The vertices keep their
     /// values, but the rows beside a free end lean with the free row ([`super::lean`]), and all are
     /// shortened where the edge turns towards the sheet more tightly than its row allows. Called before the
@@ -2783,12 +2790,15 @@ impl SidePlan {
     pub fn follow(
         &mut self,
         lines: &[f64],
-        row: &mut dyn FnMut(f64) -> Result<Vec3>,
+        row: &mut dyn FnMut(f64, usize) -> Result<Vec3>,
     ) -> Result<()> {
         let count = self.rows.len();
         let missing = || invalid("a stretch without its rows");
         let row = RefCell::new(row);
-        let row = |u: f64| -> Result<Vec3> { (row.borrow_mut())(u) };
+        let read = |u: f64, order: usize| -> Result<Vec3> { (row.borrow_mut())(u, order) };
+        let which = RowOrders::of(self)?;
+        let row = |u: f64| read(u, which.at(u));
+        let leaning = |u: f64| which.leaning(u, &read);
         // the reaches: stretches of an order above G0 joined at breaks and at cuts whose two sides
         // are one field
         let mut reaches = Vec::new();
@@ -2870,13 +2880,14 @@ impl SidePlan {
         }
         // what the rows lean, for each step square to the edge
         let shares = self.shares(&reaches)?;
+        let longest = self.free.iter().map(|d| d.length()).fold(0.0, f64::max);
         let lean = |i: usize, u: f64, f: &Frame| -> Result<f64> {
             match shares.get(i).map_or(0.0, |s| s.at(u)) {
                 0.0 => Ok(0.0),
-                share => Ok(share * lean_of(f, row(u)?)),
+                share => Ok(share * lean_of(f, leaning(u)?, longest)),
             }
         };
-        self.lean_lengths(&reaches, &mut known, &shares, &row, &lean)?;
+        self.lean_lengths(&reaches, &mut known, &shares, &leaning, &lean)?;
         // the slope of the pull where two reaches meet smoothly, one for both
         let mut slopes = vec![[0.0; 2]; reaches.len()];
         for i in 0..reaches.len() {
@@ -2974,6 +2985,13 @@ impl SidePlan {
             }
         }
         self.lean_values()
+    }
+
+    /// Leaves the rows as long as the free row has them where the edge turns towards the sheet, for a
+    /// sheet laid out before its attachment (module notes, A turn towards the sheet). Called before
+    /// [`SidePlan::follow`].
+    pub fn keep_lengths(&mut self) {
+        self.shortens = false;
     }
 
     /// How far a pull of 1 takes a row of stretch `i` from the edge: the sheet follows `T_1` alone over
@@ -3221,7 +3239,8 @@ impl SidePlan {
         let mut rooms = Vec::new();
         for p in &places {
             let mut room = f64::INFINITY;
-            if let Some((i, length)) = p.reach.and_then(|i| Some((i, lengths.get(i)?))) {
+            let reach = p.reach.filter(|_| self.shortens);
+            if let Some((i, length)) = reach.and_then(|i| Some((i, lengths.get(i)?))) {
                 let first = reaches.get(i).map_or(0, |r| r.0);
                 let cos = 1.0 / (1.0 + p.lean * p.lean).sqrt();
                 let out = pull_at(length, p.u)?[0] * cos * self.stands_out(first)?;
@@ -3665,6 +3684,7 @@ fn plan_with(
         joined: through.clone(),
         through,
         wrap: None,
+        shortens: true,
         depth: 1.0,
     };
     run_values(&mut plan)?;
@@ -3913,6 +3933,28 @@ pub fn side_rows(
     corners: [Option<&CornerEnd>; 2],
     cancel: Option<&CancelToken>,
 ) -> Result<SideTargets> {
+    rows_of(plan, corners, true, cancel)
+}
+
+/// [`side_rows`] with the functions' slopes at the joints left as they are: what a cage laid out before
+/// the attachment is fitted to ([`super::slopes`], What a cage is fitted to).
+///
+/// Refused: as [`side_rows`].
+pub fn side_rows_unturned(
+    plan: &SidePlan,
+    corners: [Option<&CornerEnd>; 2],
+    cancel: Option<&CancelToken>,
+) -> Result<SideTargets> {
+    rows_of(plan, corners, false, cancel)
+}
+
+/// [`side_rows`], with one slope at every joint where `turned`.
+fn rows_of(
+    plan: &SidePlan,
+    corners: [Option<&CornerEnd>; 2],
+    turned: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<SideTargets> {
     if plan.corners[0] != corners[0].is_some() || plan.corners[1] != corners[1].is_some() {
         return Err(invalid(
             "a corner's values without its corner, or a corner without them",
@@ -4063,14 +4105,18 @@ pub fn side_rows(
             }
         })
         .collect();
-    let passed = one_slope(
-        &mut stretches,
-        &between,
-        plan.wrap.is_some(),
-        plan.corners,
-        &plan.places,
-        plan.depth,
-    )?;
+    let passed = if turned {
+        one_slope(
+            &mut stretches,
+            &between,
+            plan.wrap.is_some(),
+            plan.corners,
+            &plan.places,
+            plan.depth,
+        )?
+    } else {
+        Vec::new()
+    };
     let mut parts = Vec::new();
     let mut bounds = Vec::new();
     for (i, (s, fixed)) in stretches.iter().zip(&sized).enumerate() {

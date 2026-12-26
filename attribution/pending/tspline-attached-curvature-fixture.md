@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/tspline-attached-curvature-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a flat T-spline sheet attached to a plate beside a line and an arc, thickened and rounded, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

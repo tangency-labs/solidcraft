@@ -485,7 +485,7 @@ fn a_followed_pull_takes_the_free_row_all_along_the_side() {
         let plain = side_plan(&side, None).unwrap();
         let made = |row: &dyn Fn(f64) -> Vec3| {
             let mut plan = plain.clone();
-            plan.follow(&lines, &mut |u| Ok(row(u)))?;
+            plan.follow(&lines, &mut |u, _| Ok(row(u)))?;
             side_rows(&plan, [None, None], None)
         };
         let even = made(&|u| Vec3::Z * (1.0 + u)).unwrap();
@@ -523,7 +523,7 @@ fn a_followed_pull_takes_the_free_row_all_along_the_side() {
         .unwrap();
         let pulls = |lines: &[f64], row: &dyn Fn(f64) -> Vec3| {
             let mut plan = between.clone();
-            plan.follow(lines, &mut |u| Ok(row(u))).unwrap();
+            plan.follow(lines, &mut |u, _| Ok(row(u))).unwrap();
             plan.pulls
         };
         let even = |u: f64| Vec3::Z * (1.0 + u);
@@ -560,7 +560,7 @@ fn a_followed_pull_keeps_its_length_where_the_edge_changes_speed() {
             lines: &[1.0],
         };
         let mut plan = side_plan(&side, None).unwrap();
-        plan.follow(&[1.0], &mut |_| Ok(row)).unwrap();
+        plan.follow(&[1.0], &mut |_, _| Ok(row)).unwrap();
         side_rows(&plan, [None, None], None).unwrap().pieces[0].clone()
     };
     for order in [1, 2] {
@@ -673,7 +673,7 @@ fn a_followed_pull_does_not_see_the_curves_speed_at_a_joint() {
                 lines: &lines,
             };
             let mut plan = side_plan(&side, None).unwrap();
-            plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+            plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
             assert_eq!(
                 plan.pulls.len(),
                 reaches,
@@ -737,7 +737,7 @@ fn a_free_end_leaves_with_its_row_with_a_joint_or_without() {
             lines: &lines,
         };
         let mut plan = side_plan(&side, None).unwrap();
-        plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
         side_rows(&plan, [None, None], None).unwrap().pieces[0].clone()
     };
     for order in [1, 2] {
@@ -807,7 +807,7 @@ fn a_row_stops_short_of_the_centre_the_edge_turns_about() {
             lines: &lines,
         };
         let mut plan = side_plan(&side, None).unwrap();
-        plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
         side_rows(&plan, [None, None], None).unwrap().pieces
     };
     let near = |x: f64, want: f64| (x - want).abs() <= 1e-9 * want;
@@ -970,7 +970,7 @@ fn meetings_in_a_row_are_shortened_alike() {
             } else {
                 side_plan_orders(&side, &orders, None).unwrap()
             };
-            plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+            plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
             let made = side_rows(&plan, [None, None], None).unwrap().pieces;
             let mut longest = 0.0_f64;
             for i in 0..if closed { 5 } else { 4 } {
@@ -1035,7 +1035,7 @@ fn what_a_vertex_brings_runs_on_through_a_joint() {
             lines: &lines,
         };
         let mut plan = side_plan(&side, None).unwrap();
-        plan.follow(&lines, &mut |_| Ok(free)).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(free)).unwrap();
         side_rows(&plan, [None, None], None).unwrap().pieces[1].clone()
     };
     for order in [1, 2] {
@@ -1492,7 +1492,7 @@ fn a_jump_in_the_edges_curvature_leaves_no_crease_in_the_strip() {
             lines: &lines,
         };
         let mut plan = side_plan(&side, None).unwrap();
-        plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+        plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
         for t in side_rows(&plan, [None, None], None).unwrap().pieces {
             let [a, b] = t.range;
             let step = if order == 1 { 0.25 } else { 0.2 };
@@ -1557,7 +1557,7 @@ fn crease(edge: &Curve, beside: Beside, orders: &[usize], lean: f64) -> f64 {
         lines: &lines,
     };
     let mut plan = side_plan_orders(&side, orders, None).unwrap();
-    plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+    plan.follow(&lines, &mut |_, _| Ok(row)).unwrap();
     let made = side_rows(&plan, [None, None], None).unwrap();
     assert!(!made.faded, "one face lies beside the edge");
     // the face behind, bicubic, cut where the side is

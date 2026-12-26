@@ -42,7 +42,9 @@
 //!    tie rule; on an atlas the runs are fitted in a fixed order, which cannot make the T side
 //!    win at every corner of, say, an n-gon, so there the cage's winner at a corner and
 //!    `corner_block`'s may differ: the faces are exact either way, only the cage's closeness to
-//!    them differs).
+//!    them differs). A fill's and a replacement's cage is fitted at the stations themselves (Smooth
+//!    vertices, below), and to rows without the changes of slope at the joints
+//!    (`side_rows_unturned`); its strips take those.
 //! 6. The sheet's faces: the fitted cage cut into its rectangles (`attached_pieces`), each
 //!    side's strips and corner faces made exact together (`exact_side`), each corner face from
 //!    its two sides' versions (`corner_block`: both edges, the winner's overlap), the core
@@ -108,7 +110,8 @@
 //! The vertices of a closed chain, of a fill and of a replacement stay by arc length too, and leave
 //! theirs. A fill's sheet is laid out by arc length before it is attached, and round a smooth rim the
 //! speeds' ratios multiply from edge to edge: with the vertices moved, 42 of 75 fills of rims with
-//! very uneven handles were refused or not valid that are valid without.
+//! very uneven handles were refused or not valid that are valid without. Nor are a fill's and a
+//! replacement's rows shortened where the rim turns towards the sheet (`SidePlan::keep_lengths`).
 //!
 //! Ops computes no geometric quantity (docs/layers.md §4): every point, direction, length and
 //! derivative comes from a kernel call. The parameter bookkeeping that is left (affine maps of
@@ -262,8 +265,8 @@ use solidcore::nurbs::srf_attach::strip::{
 };
 use solidcore::nurbs::srf_attach::targets::{
     curve_knots, jet_across, joints, meet_at_vertices, regrouped, side_plan, side_plan_orders,
-    side_rows, Piece as TargetPiece, SideInput, SidePlan, SideTargets, Vertex, ROW_ALONG, WRAP_END,
-    WRAP_START,
+    side_rows, side_rows_unturned, Piece as TargetPiece, SideInput, SidePlan, SideTargets, Vertex,
+    ROW_ALONG, WRAP_END, WRAP_START,
 };
 use solidcore::nurbs::srf_attach::{CrossField, FieldKind, PieceTargets};
 use solidcore::nurbs::srf_basic::{Direction, Surface as Net};
@@ -824,16 +827,24 @@ fn attached(
     }
     let corners = solve_corners(&work, &plans, cancel)?;
     let mut targets = Vec::new();
+    // what a fill's and a replacement's cage is fitted to (module notes, step 5)
+    let mut to_fit = Vec::new();
     for ((plan, ends), w) in plans.iter().zip(&corners).zip(work.iter_mut()) {
         cancelled()?;
-        let mut t = side_rows(plan, [ends[0].as_ref(), ends[1].as_ref()], cancel)
-            .map_err(|e| failed(w, e))?;
-        meet_at_vertices(&mut t.pieces).map_err(|e| failed(w, e))?;
-        if let Some(k) = plan.wrap() {
-            meet_at_wrap(&mut t.pieces, k).map_err(|e| failed(w, e))?;
+        let ends = [ends[0].as_ref(), ends[1].as_ref()];
+        let met = |made: solidcore::Result<SideTargets>| -> solidcore::Result<SideTargets> {
+            let mut t = made?;
+            meet_at_vertices(&mut t.pieces)?;
+            if let Some(k) = plan.wrap() {
+                meet_at_wrap(&mut t.pieces, k)?;
+            }
+            Ok(t)
+        };
+        targets.push(met(side_rows(plan, ends, cancel)).map_err(|e| failed(w, e))?);
+        if told != Told::Attach {
+            to_fit.push(met(side_rows_unturned(plan, ends, cancel)).map_err(|e| failed(w, e))?);
         }
         w.wrap = plan.wrap();
-        targets.push(t);
     }
 
     // 5. the cage fit: the saved cage's (a thin side at G0), then, with a thin band, its lines
@@ -843,7 +854,8 @@ fn attached(
         .iter()
         .map(|t| t.pieces.iter().map(|p| (p.range, piece_order(p))).collect())
         .collect();
-    let saved = fit_cage(&ruled, &work, &targets, true)?;
+    let to_fit = if to_fit.is_empty() { &targets } else { &to_fit };
+    let saved = fit_cage(&ruled, &work, to_fit, true, told)?;
     let (fitted, targets) = if run_bands.is_empty() {
         (saved.clone(), targets)
     } else {
@@ -855,7 +867,7 @@ fn attached(
             let pieces = regrouped(&t.pieces, &breaks).map_err(|e| failed(w, e))?;
             on_faces.push(SideTargets { pieces, ..t });
         }
-        (fit_cage(&banded, &work, &on_faces, false)?, on_faces)
+        (fit_cage(&banded, &work, &on_faces, false, told)?, on_faces)
     };
 
     // 6. the faces
@@ -942,10 +954,11 @@ fn fit_cage(
     work: &[SideWork],
     targets: &[SideTargets],
     saved: bool,
+    told: Told,
 ) -> Result<TSpline> {
     let mut jets = Vec::new();
     for (w, t) in work.iter().zip(targets) {
-        jets.push(jets_of(cage_in, w, &t.pieces).map_err(|e| explained_err(w, e))?);
+        jets.push(jets_of(cage_in, w, &t.pieces, told).map_err(|e| explained_err(w, e))?);
     }
     let g0 = |w: &SideWork| saved && w.band.is_some();
     let fit_order = |w: &SideWork, k: usize| if g0(w) { 0 } else { k };
@@ -3387,7 +3400,7 @@ fn plan_of(
     if w.order == 0 {
         return Ok((plan, [0, 0]));
     }
-    // the order whose free row is read at a place of the side: that of the piece there
+    // the order whose free row lies at a place of the side: that of the piece there
     let order_at = |u: f64| {
         let at = orders
             .iter()
@@ -3412,14 +3425,17 @@ fn plan_of(
     // the free row all along the side, at the lines of the grid the side is planned on (module
     // notes, Thin bands); the cage's own refusal is kept past the kernel's call
     let mut refusal: Option<Error> = None;
-    let mut row = |u: f64| {
-        ts.free_direction_on(w.run.chart, w.side, order_at(u), u)
+    let mut row = |u: f64, order: usize| {
+        ts.free_direction_on(w.run.chart, w.side, free_order(w.band, order.max(1)), u)
             .map(Vec3::from)
             .map_err(|e| {
                 refusal = Some(cage(&e));
                 SolidError::invalid_input(OP, "no free row at a place of the side")
             })
     };
+    if told != Told::Attach {
+        plan.keep_lengths();
+    }
     let followed = plan.follow(&lines, &mut row);
     if let Some(e) = refusal {
         return Err(e);
@@ -3477,13 +3493,24 @@ fn solve_corners(
 /// Step 5 for one side: the targets' jets at the run's stations, each read at the place of its edge
 /// the kernel gives it (`spacing::cage_places`), across in the cross parameter of the side of its
 /// name.
-fn jets_of(ts: &TSpline, w: &SideWork, targets: &[PieceTargets]) -> Result<Vec<[[f64; 3]; 3]>> {
+fn jets_of(
+    ts: &TSpline,
+    w: &SideWork,
+    targets: &[PieceTargets],
+    told: Told,
+) -> Result<Vec<[[f64; 3]; 3]>> {
     let mut out = Vec::new();
     let stations = ts
         .side_stations_on(w.run.chart, w.side)
         .map_err(|e| cage(&e))?;
     let [lo, hi] = w.run.range();
-    for u in places_of(ts, w, targets, stations)? {
+    // a fill's and a replacement's cage is laid out by arc length (module notes, Smooth vertices)
+    let places = if told == Told::Attach {
+        places_of(ts, w, targets, stations)?
+    } else {
+        stations
+    };
+    for u in places {
         // the first piece holding the station, or a later one of a higher order (at an order
         // change the higher piece's jet, as the cage's fit reads the station; module notes); a
         // closed run's anchor is held by its first piece and, one period on, by its last

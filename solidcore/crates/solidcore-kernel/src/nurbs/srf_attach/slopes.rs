@@ -79,6 +79,12 @@
 //! folded, and made bodies that did not check. The crease stays there: an arc whose radius is under
 //! about half the row's step (`x > 2`) is a corner to the strip.
 //!
+//! **What a cage is fitted to.** A change is local: at a corner shorter than a cage span it is made within
+//! the corner. A cage laid out before its attachment, a fill's or a replacement's, has no lines there.
+//! Fitted to the changed rows its points beside the corner moved by a hundredth of the sheet, and its net
+//! turned back on itself. So such a cage is fitted to the rows without the changes
+//! ([`super::targets::side_rows_unturned`]), and the strips alone take them.
+//!
 //! A jump within the rounding of its terms (`γ_n` over their sizes, each derivative of a spline
 //! lifting its coefficients' rounding by the degree over the span) is none, and adds nothing.
 //!

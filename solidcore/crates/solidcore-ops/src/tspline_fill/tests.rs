@@ -1453,6 +1453,71 @@ fn bend_and_heights(made: &Filled, k: f64) -> [f64; 3] {
     [bend, high, low]
 }
 
+/// A flat fill of a pocket with rounded corners, much smaller than a span of its grid, is a sheet that takes a
+/// wall: the pocket's own area, `4 x y - (4 - π) r²`, times 0.5, from whichever edge its rim starts. The
+/// changes made to the first rows at the corners moved the fill's cage, and it turned back on itself.
+#[test]
+fn a_flat_fill_of_a_rounded_pocket_thickens() {
+    crate::test_corpus::rig_fixes();
+    let l = |a: [f64; 2], b: [f64; 2]| Profile::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let q = PI / 2.0;
+    // half the pocket's sides, its corners' radius; the order, the spans, the edges the rim starts at
+    for ([x, y, r], order, spans, starts) in [
+        ([39.2, 20.0, 5.0], 1, 6, vec![0, 1, 5]),
+        ([25.0, 20.0, 2.0], 2, 2, vec![5]),
+    ] {
+        let pocket = [
+            l([-x + r, -y], [x - r, -y]),
+            arc([x - r, -y + r], r, 3.0 * q, 4.0 * q),
+            l([x, -y + r], [x, y - r]),
+            arc([x - r, y - r], r, 0.0, q),
+            l([x - r, y], [-x + r, y]),
+            arc([-x + r, y - r], r, q, 2.0 * q),
+            l([-x, y - r], [-x, -y + r]),
+            arc([-x + r, -y + r], r, 2.0 * q, 3.0 * q),
+        ];
+        let block = make_box(
+            [-x - 15.0, -y - 15.0, -20.0],
+            [2.0 * x + 30.0, 2.0 * y + 30.0, 20.0],
+        )
+        .unwrap();
+        let body = boolean(block, prism(&pocket, 10.0), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let rec = body.to_record().unwrap().0;
+        let picked = edges_where(&rec, |p| {
+            p[2].abs() < 1e-9 && p[0].abs() < x + 1.0 && p[1].abs() < y + 1.0
+        });
+        let chain = rim_loops(&rec, &picked).unwrap().rim;
+        for start in starts {
+            let mut chain = chain.clone();
+            chain.rotate_left(start);
+            let name = format!("{x} by {y}, radius {r}, G{order}, from edge {start}");
+            let made = fill(
+                &FillRim {
+                    order,
+                    spans,
+                    ..rim(&body, &chain)
+                },
+                false,
+            )
+            .unwrap();
+            crate::offset::thicken(&made.body, 0.5, false).unwrap();
+            let check = made.body.check(crate::check::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{name}: {check}");
+            let want = 0.5 * (4.0 * x * y - (4.0 - PI) * r * r);
+            let volume = made.body.volume(1e-9).unwrap();
+            assert!(
+                (volume - want).abs() < 1e-6 * want,
+                "{name}: {volume}, {want}"
+            );
+        }
+    }
+}
+
 /// A rectangle 50 high and 100 long, its two corners at y = 5 rounded to a radius of 3.
 fn rounded_rectangle() -> Vec<Profile> {
     let line = |a: [f64; 2], b: [f64; 2]| Profile::Line {
