@@ -1458,12 +1458,60 @@ pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result
 /// on the original (#9088): refused when given. A negative spacing runs the other way and is kept.
 /// Checked here, where the command is given, so a design saved with such a pattern still builds
 /// as it did.
-fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what: &str) -> Result<()> {
-    let vals = s.doc.evaluation_values();
+fn refuse_zero_spacing(doc: &solidcraft_doc::Document, cmd: &str, count: &str, spacing: &str, what: &str) -> Result<()> {
+    let vals = doc.evaluation_values();
     let copies = solidcraft_doc::expr::eval_count(count, &vals).unwrap_or(0.0);
     let step = solidcraft_doc::Document::eval_as_features(&vals, spacing, Kind::Length).unwrap_or(f64::NAN);
     if copies > 1.0 && step == 0.0 {
         return Err(bad(cmd, format!("`{what}` must not be zero: every copy would sit on the original (a negative {what} runs the other way)")));
+    }
+    Ok(())
+}
+
+/// The spacings of a pattern that put its copies one step apart, as `timeline.edit` names them, each
+/// with its count: those [`refuse_zero_spacing`] is for. The extent and list forms refuse a zero
+/// where the pattern is built.
+fn counted_spacings(kind: &FeatureKind) -> Vec<(&'static str, &Expr, &Expr)> {
+    use solidcraft_doc::PatternKind;
+    let FeatureKind::Pattern { pattern, .. } = kind else { return Vec::new() };
+    let mut out = Vec::new();
+    match pattern {
+        PatternKind::Rectangular { count1, spacing1, reference1, distance1, dir2, count2, spacing2, reference2, distance2, .. } => {
+            if distance1.is_default() && reference1.is_none() {
+                out.push(("pattern.spacing1", count1, spacing1));
+            }
+            if dir2.is_some()
+                && distance2.is_default()
+                && reference2.is_none()
+                && let (Some(count), Some(spacing)) = (count2, spacing2)
+            {
+                out.push(("pattern.spacing2", count, spacing));
+            }
+        }
+        // Even spacing works its step out from the path: the zero it stores is a placeholder.
+        PatternKind::Path { count, spacing, even_spacing: false, .. } => out.push(("pattern.spacing", count, spacing)),
+        PatternKind::Path { .. } | PatternKind::Circular { .. } => {}
+    }
+    out
+}
+
+/// Refuses an edit of the pattern `id` that puts its copies on the original, by a spacing of zero or
+/// by a count that makes more than one copy at such a spacing (#9088). A pattern that already had
+/// them there can still have its other values edited. `before` and `after` are the design without and
+/// with the edit, each read with its own values: one of the pattern's values can be written in terms
+/// of another that the same edit changes.
+pub(super) fn refuse_edit_to_zero_spacing(before: &solidcraft_doc::Document, after: &solidcraft_doc::Document, id: u64, cmd: &str) -> Result<()> {
+    let (Some(old), Some(new)) = (before.feature(id), after.feature(id)) else { return Ok(()) };
+    for (what, count, spacing) in counted_spacings(&new.kind) {
+        let had_it = || {
+            let mut old = counted_spacings(&old.kind).into_iter();
+            old.any(|(at, count, spacing)| at == what && refuse_zero_spacing(before, cmd, count, spacing, at).is_err())
+        };
+        if let Err(why) = refuse_zero_spacing(after, cmd, count, spacing, what)
+            && !had_it()
+        {
+            return Err(why);
+        }
     }
     Ok(())
 }
@@ -6966,7 +7014,7 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
         && distance.is_default()
         && let (Some(c), Some(sp)) = (&count, &spacing)
     {
-        refuse_zero_spacing(s, cmd, c, sp, &key("spacing"))?;
+        refuse_zero_spacing(&s.doc, cmd, c, sp, &key("spacing"))?;
     }
     let mut direction = PatternDirection {
         distance,
@@ -7129,7 +7177,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     // Even spacing computes the step from the path. Its stored zero is a placeholder.
     if !even_spacing {
         check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
-        refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
+        refuse_zero_spacing(&s.doc, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
     }
     let orient = match str_(p, "orientation") {
         None | Some("identical") => false,

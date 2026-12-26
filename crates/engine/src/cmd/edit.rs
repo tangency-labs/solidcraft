@@ -3372,9 +3372,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => occurrences.clone(),
         _ => Vec::new(),
     };
+    let unedited = matches!(f.kind, FeatureKind::Pattern { .. }).then(|| s.doc.clone());
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
         super::piece_names::touching_chosen(s.doc_mut(), &f);
+    }
+    // On the design as edited; a refusal puts it back, as a failed rebuild below does.
+    if let Some(unedited) = unedited {
+        super::features::refuse_edit_to_zero_spacing(&unedited, &s.doc, id, cmd)?;
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
