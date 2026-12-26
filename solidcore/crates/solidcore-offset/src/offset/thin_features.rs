@@ -50,6 +50,8 @@
 //! pinched the face where the footprint touches the face's outer edge (a boss whose side is
 //! tangent to that edge, or within the contact tolerance of it, solidcraft#22785), and the
 //! offset, which moves that touching vertex along both loops, refused the edge as vanishing.
+//! Where the footprint touches another feature's (two bosses side by side), the two share one
+//! hole of that face, and are parted first ([`part_from_neighbours`], solidcraft#18284).
 
 use std::collections::BTreeSet;
 
@@ -68,6 +70,7 @@ use crate::primitive::api_primitives::create_sphere;
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::vertex_fans::split_kept_face_pinches;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
@@ -651,12 +654,56 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
     Ok(steps)
 }
 
+/// The outline of the feature of `faces` on the face `on` parted from what it touches there.
+///
+/// Two bosses that touch, or overlap by so little that the boolean made one vertex of it, have
+/// one hole in `on` between them, whose loop runs round one footprint and then the other,
+/// through that vertex twice. That hole is no outline of either: closed as it is, it covers
+/// both. It is cut at the vertex into the feature's own loop and the rest, and the vertex
+/// split in two, where one side of the touch is bounded by the feature's faces alone and the
+/// other by none of them. The body is the same point set. Whether the hole was cut or a vertex
+/// split.
+fn part_from_neighbours(k: &Kernel, b: &mut Brep, on: FaceId, faces: &[FaceId]) -> Result<bool> {
+    let own = |side: &[FaceId]| side.iter().filter(|f| faces.contains(f)).count();
+    let loops = face_loop_count(b, on)?;
+    let split = split_kept_face_pinches(k, b, &[on], &mut |_, _, _, [one, other]| {
+        Ok((own(one) == one.len() && own(other) == 0)
+            || (own(other) == other.len() && own(one) == 0))
+    })?;
+    // a loop may be cut and its vertex still be left whole
+    let parted = !split.is_empty() || face_loop_count(b, on)? != loops;
+    if parted {
+        b.refresh_cached_topology();
+    }
+    Ok(parted)
+}
+
+/// How many loops bound the face `f` of `b`.
+fn face_loop_count(b: &Brep, f: FaceId) -> Result<usize> {
+    match b.face(f)?.faceuse {
+        Some(fu) => Ok(eu1::faceuse_loopuses(b, fu, false, None)?.len()),
+        None => Ok(0),
+    }
+}
+
+/// A feature [`take_off`] took off a body.
+struct TakenOff {
+    /// The body without the feature, closed by a planar cap on the footprint.
+    base: Brep,
+    /// The feature, closed by the same cap.
+    feature: Brep,
+    /// Where the wall under the footprint is then thicker than asked, if it is
+    /// ([`thicker_under_a_cap`]).
+    thick: Option<ThickWall>,
+    /// Whether the feature touched a neighbour ([`part_from_neighbours`]).
+    parted: bool,
+}
+
 /// `b` with `faces` taken off as a feature: the base and the feature, each closed by a planar
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
 /// search goes on to the next candidate), or has room for a cavity of `wall`. The room is
-/// not looked for where the certificate shows there is none ([`proved_thin`]). With them, where
-/// the wall under its footprint is then thicker than asked, if it is ([`thicker_under_a_cap`]);
+/// not looked for where the certificate shows there is none ([`proved_thin`]). A thicker wall is
 /// not asked of a dome whose inset is a `void` of its own, which the shell cuts out
 /// ([`dome_void`]).
 fn take_off(
@@ -665,16 +712,16 @@ fn take_off(
     faces: &[FaceId],
     wall: f64,
     void: bool,
-) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
+) -> Result<Option<TakenOff>> {
     // the footprint capped with its plane (the module's claim holds over a planar one only):
     // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
     // hole's edges can lie too far off the face for the cap's rim to come out; over any other
     // footprint there is no one face to take it from, and the plane is fitted
-    let on_one_plane = match foot(b, faces)? {
-        Some((on, _)) => plane(b, on)?.is_some(),
-        None => false,
+    let on_plane = match foot(b, faces)? {
+        Some((on, _)) if plane(b, on)?.is_some() => Some(on),
+        _ => None,
     };
-    let [for_base, for_feature] = if on_one_plane {
+    let [for_base, for_feature] = if on_plane.is_some() {
         [
             RebuildBrepType::ExtendSurface,
             RebuildBrepType::FromOtherBrep,
@@ -684,6 +731,10 @@ fn take_off(
     };
     // the base is shelled and the feature joined back, so both keep the faces' definitions
     let mut base = b.clone_standing_for_self_keeping_definitions()?;
+    let parted = match on_plane {
+        Some(on) => part_from_neighbours(k, &mut base, on, faces)?,
+        None => false,
+    };
     let mut feature = match defeature_and_rebuild(k, &mut base, faces, for_base, for_feature) {
         Ok(Some(feature)) => feature,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -701,7 +752,12 @@ fn take_off(
     // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
     // modelled thread's winding faces the search took a minute and a half (solidcraft#29710)
     if proved_thin(k, b, faces, wall)? {
-        return Ok(Some((base, feature, None)));
+        return Ok(Some(TakenOff {
+            base,
+            feature,
+            thick: None,
+            parted,
+        }));
     }
     // a feature with room for a cavity is not one the wall fills
     Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
@@ -711,7 +767,12 @@ fn take_off(
             } else {
                 thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
             };
-            Some((base, feature, thick))
+            Some(TakenOff {
+                base,
+                feature,
+                thick,
+                parted,
+            })
         }
         _ => None,
     })
@@ -824,6 +885,7 @@ fn taking_off(
     let mut taken: Vec<Brep> = Vec::new();
     let mut voids: Vec<(Point3, f64)> = Vec::new();
     let mut thick: Vec<ThickWall> = Vec::new();
+    let mut parted = false;
     let mut wide = Wide::new();
     if let Some(e) = refused {
         wide.note(b, e)?;
@@ -844,18 +906,22 @@ fn taking_off(
                 },
                 _ => None,
             };
-            let Some((base, feature, wall_there)) =
-                take_off(k, &current, &faces, wall, void.is_some())?
-            else {
+            let Some(off) = take_off(k, &current, &faces, wall, void.is_some())? else {
                 continue;
             };
-            if wall_there.is_some() && !(open.is_empty() && wide.allowed(k, wall)?) {
+            if off.thick.is_some() && !(open.is_empty() && wide.allowed(k, wall)?) {
                 continue;
             }
-            thick.extend(wall_there);
+            // [`Wide`] keeps the parts 0.69.0 made, and it refused every feature that had to be
+            // parted from its neighbour: none comes off beside a wall left thicker than asked
+            if (parted || off.parted) && (off.thick.is_some() || !thick.is_empty()) {
+                continue;
+            }
+            parted |= off.parted;
+            thick.extend(off.thick);
             voids.extend(void);
-            taken.push(feature);
-            current = base;
+            taken.push(off.feature);
+            current = off.base;
             took = true;
         }
         if !took {

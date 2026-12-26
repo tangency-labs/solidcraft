@@ -5221,6 +5221,83 @@ fn a_thin_boss_touching_its_faces_rim_stays_solid_without_winding_its_footprint(
     assert!(certified < 1_000, "{certified} stretches certified");
 }
 
+/// solidcraft#18284: two bosses r 10, h 20 on a 100 x 100 x 50 block, their axes 20 + `apart`
+/// apart, shelled by a wall as thick as their radius or thicker. The boolean makes one
+/// vertex of a touch within its tolerance, so the block's top has one hole for both footprints,
+/// through that vertex twice. Neither boss holds a cavity, so each is taken off and joined back
+/// solid; the hole closed whole covered both footprints and enclosed neither, and the shell was
+/// refused, naming the bosses' radius. By hand: the block, 500000, and the bosses, 2 * 20 * 100 pi,
+/// less the block's hollow (100 - 2t)^2 (50 - 2t), or (100 - 2t)^2 (50 - t) with its bottom open;
+/// two discs r 10 that overlap by 1e-5 share under 5e-7, so their lens is left out.
+#[test]
+fn two_thin_bosses_that_touch_stay_solid() {
+    all_fixes();
+    for apart in [-1e-5, -1e-6, 1e-6, 1e-5] {
+        for t in [10.0, 12.0] {
+            for open_below in [false, true] {
+                let mut b = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+                for side in [-1.0, 1.0] {
+                    let y = side * (20.0 + apart) / 2.0;
+                    let boss = make_cylinder([20.0, y, 50.0], 10.0, 20.0).unwrap();
+                    b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                        .unwrap()
+                        .unwrap();
+                }
+                let (open, walls) = if open_below {
+                    (vec![face(&b, &order(&b), |x| x.max.z.abs() < 1e-6)], 1.0)
+                } else {
+                    (Vec::new(), 2.0)
+                };
+                let inner = 100.0 - 2.0 * t;
+                let want = 500_000.0 + 4000.0 * PI - inner * inner * (50.0 - walls * t);
+                shells_to(
+                    &b,
+                    &open,
+                    t,
+                    want,
+                    &format!("{apart} apart, open {open_below}"),
+                );
+            }
+        }
+    }
+}
+
+/// S0407 of the public stress corpus (solidcraft#18284): the upper half of a torus R 1500, r 400,
+/// with two bosses r 48, h 96 under it at x = 1820 whose sides overlap by 1e-5, less a cylinder
+/// r 80 along y at (1500, 40), shelled closed by the bosses' radius, 48. The bosses stay solid, as
+/// in [`two_thin_bosses_that_touch_stay_solid`]. The hand value: with S(R, h) = R^2 acos(h / R) -
+/// h sqrt(R^2 - h^2) the area of a disc past a chord h from its centre, the half torus is
+/// 3000 pi S(400, 0), the channel 640 S(80, -40) and the bosses 2 * 96 * 48^2 pi, less the hollow
+/// 3000 pi S(352, 48) - 736 S(128, 8).
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test body, not ops geometry
+fn two_thin_bosses_that_touch_under_a_half_torus_stay_solid() {
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let torus = crate::make_torus([0.0; 3], 1500.0, 400.0).unwrap();
+    let below = make_box([-1901.0, -1901.0, -401.0], [3802.0, 3802.0, 401.0]).unwrap();
+    let mut b = join(torus, below, crate::BooleanOp::Subtract);
+    for side in [-1.0, 1.0] {
+        let boss = make_cylinder([1820.0, side * 47.999_995, -96.0], 48.0, 96.0).unwrap();
+        b = join(b, boss, crate::BooleanOp::Union);
+    }
+    let channel = make_cylinder([0.0; 3], 80.0, 640.0).unwrap();
+    // z to y, y to -z
+    channel
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1500.0, -320.0, 40.0, 1.0],
+        ])
+        .unwrap();
+    b = join(b, channel, crate::BooleanOp::Subtract);
+    shell(&b, &order(&b), &[], -48.0).unwrap();
+    let want = 860_344_928.604_488;
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert!(b.is_manifold_solid().unwrap());
+}
+
 /// A basin: a 100 x 60 x 30 slab less a ruled pocket (60 x 46 at the top, 4 from the front, 40 x
 /// 20 at its floor 20 down), shelled open at its bottom, each wall moved in by t with sharp
 /// edges. The cavity is the slab shrunk by t (open at z = 0) less the pocket grown by t, each
