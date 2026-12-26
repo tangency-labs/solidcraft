@@ -25692,10 +25692,11 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
 }
 
 /// A hole along a wall, closing on the way out, over what is between the two: the floor of a
-/// ledge right across the wall, or a wall that leans back under the hole. Nothing comes out from
-/// under the hole there, so the body is built. A slim rib or groove on the wall, a step cut into
-/// its end, the wall of a tilted pocket that comes out on the far side of the hole, or a wall whose
-/// very edge the hole goes through, does come out: built right, or refused.
+/// ledge right across the wall, a wall that leans back under the hole, or a thin round hole that
+/// it still covers. Nothing comes out from under the hole there, so the body is built. A slim rib
+/// or groove on the wall, a step cut into its end, the wall of a tilted pocket that comes out on the
+/// far side of the hole, a wall whose very edge the hole goes through, or one that the hole has
+/// taken whole, does come out: built right, or refused.
 #[test]
 #[allow(clippy::disallowed_methods)] // the bodies' placement, not ops geometry
 fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
@@ -25783,6 +25784,52 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         let b = cut(b, y_cylinder([x, 9.1], 1.5, end));
         cut(b, y_cylinder([4.0, 9.3], 1.0, 3.0))
     };
+    // a pocket with its side at x = 10, a shallow step beside its end with its own at x = 9.5, and a
+    // hole that takes all of the step's side
+    let taken = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [8.0, 7.0, 60.0]).unwrap());
+        let b = cut(b, make_box([9.5, -1.0, 8.5], [4.5, 6.0, 60.0]).unwrap());
+        cut(b, y_cylinder([9.0, 9.0], 1.8, 10.0))
+    };
+    // a pocket under a ball, a hollow below it with its sides in line with the pocket's
+    let hollowed = |h: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([10.0, 8.0, 3.0], [2.0, 2.0, 60.0]).unwrap());
+        let b = cut(b, make_box([10.0, 4.0, 3.0], [1.0, 4.0, 4.0]).unwrap());
+        let b = cut(b, make_box([12.0, 8.0, 3.0], [4.0, 1.0, 4.0]).unwrap());
+        let b = cut(b, make_box([11.0, 10.0, 3.0], [1.0, 4.0, 4.0]).unwrap());
+        let b = cut(b, make_box([6.0, 9.0, 3.0], [4.0, 1.0, 4.0]).unwrap());
+        let b = cut(b, make_sphere([11.0, 9.0, 9.6], 1.8).unwrap());
+        cut(b, x_cylinder(-5.0, 18.6, 9.3, 0.8, 7.0))
+    };
+    // a round pocket with leaning sides under a ball
+    let conical = |h: f64| {
+        let cone = crate::make_cone([15.0, 10.0, 5.0], 0.2, 2.2, 10.0).unwrap();
+        let b = cut(block([30.0, 20.0, h]), cone);
+        let b = cut(b, make_sphere([15.0, 10.0, 9.5], 1.5).unwrap());
+        cut(b, x_cylinder(-5.0, 18.6, 9.3, 0.8, 7.0))
+    };
+    // a thin round hole from above, a little narrower at its top, that ends at a side hole
+    let pin = |h: f64, foot: f64| {
+        let cone = crate::make_cone([15.0, 10.0, 5.0], foot, foot - 0.1, 10.0).unwrap();
+        let b = cut(block([30.0, 20.0, h]), cone);
+        let b = cut(b, y_cylinder([15.0, 9.2], 1.5, 16.0));
+        cut(b, x_cylinder(-5.0, 18.6, 9.3, 0.8, 7.0))
+    };
+    // a post in front of a step, leaning over its wall at x = 10 and clear of it `past` before
+    // the old plane
+    let post = |h: f64, past: f64| {
+        let b = block([30.0, 20.0, h]);
+        let b = cut(b, make_box([-1.0, -1.0, 5.0], [11.0, 22.0, 60.0]).unwrap());
+        let at = 10.0 + past;
+        let b = join(
+            b,
+            leaning([at, 3.0, 0.0], [3.0, 5.0, 14.0], [at, 10.0], 45.0),
+        );
+        let b = cut(b, make_box([-20.0, -20.0, h], [80.0, 80.0, 40.0]).unwrap());
+        cut(b, x_cylinder(22.0, 16.0, 9.3, 0.8, 20.0))
+    };
     // the edge between the hole and the wall below it rounded
     let rounded = |h: f64| {
         let b = block([30.0, 20.0, h]);
@@ -25815,7 +25862,7 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
         offset_faces_with(b, &o, &top, d, Contract::Proved).map(|_| volume(b))
     };
     let mut wrong = Vec::new();
-    let shapes: [(&str, Shape<'_>, &[f64], bool); 14] = [
+    let shapes: [(&str, Shape<'_>, &[f64], bool); 21] = [
         ("ledge", &ledge, &[0.3, 1.0, 1.14, 1.4], true),
         ("leaning back", &back, &[0.5, 0.997, 1.05], true),
         ("tilted", &|h| tilted(h, 31.5, 5.7), &[3.3], true),
@@ -25844,6 +25891,13 @@ fn a_flat_moved_out_past_a_hole_over_a_ledge_builds_and_never_loses_a_rib() {
             false,
         ),
         ("the edge", &|h| along(h, 11.2, 25.0), &[0.3, 0.5], false),
+        ("a step's side taken", &taken, &[1.0, 1.6], false),
+        ("over a hollow", &hollowed, &[0.8, 1.2], false),
+        ("a cone", &conical, &[0.45, 0.6], false),
+        ("a pin", &|h| pin(h, 0.3), &[0.15, 0.3, 0.6], true),
+        ("a pin past the hole", &|h| pin(h, 0.9), &[0.6], false),
+        ("a post past a wall", &|h| post(h, 0.05), &[0.3, 0.6], true),
+        ("a post at a wall", &|h| post(h, 0.0), &[0.3, 0.6], false),
         (
             "tilted, a short way",
             &|h| tilted(h, 31.5, 5.7),
