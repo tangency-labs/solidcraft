@@ -5584,12 +5584,12 @@ fn fillet_side(
                 }
             }
             // (the prisms only a fallback where the general builder took every pick)
-            let mut joins = fillet_joins(&picks, parts);
+            let mut built = BuiltWeld { bodies, notices, joins: fillet_joins(&picks, parts) };
             if quick_left.is_none() {
-                bodies.extend(quick_bodies);
-                joins.extend(quick_joins);
+                built.bodies.extend(quick_bodies);
+                built.join(quick_joins);
             }
-            Ok((BuiltWeld { bodies, notices, joins }, f.start.and_then(|st| start_pick(parts, &order, st))))
+            Ok((built, f.start.and_then(|st| start_pick(parts, &order, st))))
         }
         // two parts apart, several joints picked as pairs of faces (a tab's four sides through a
         // slot, T264): the fillet across the gap along each, one body wrapped round the corners
