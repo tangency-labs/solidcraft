@@ -569,6 +569,7 @@ mod smlib {
             crate::validation::grazing_cut_face(body, &detail, &checks, a.face_count(), b.face_count()).map(|face| (a.solid_id(), face))
         });
         let detail = crate::validation::with_fold_note(&detail, &checks);
+        let detail = crate::validation::with_boolean_note(&detail, &checks);
         let why = crate::validation::refuses(checks.into_iter());
         Err(crate::validation::cut_refusal(format!("SMLib boolean: {why}: {detail}"), face))
     }
