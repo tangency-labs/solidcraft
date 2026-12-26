@@ -3295,7 +3295,8 @@ fn occurrence_rows_inner(
         cut,
         radio: Some(active),
         badges,
-        icon_badge: link.as_ref().map(|link| link.icon_badge()),
+        // a linked component's placements have no instance badge, so one place is enough
+        icon_badge: link.as_ref().map(|link| link.icon_badge()).or_else(|| placement.instance_of.as_ref().map(|_| instance_badge())),
         emphasis,
         mark: if selected { Mark::Here } else { acts.lit.placement(&app.session.doc, path, placement.component) },
         status: cache.defects.get(&placement.component).map(|_| Status::Warning),
@@ -3364,6 +3365,9 @@ fn occurrence_rows_inner(
         let inherited = if own_visible && !visible { "\nHidden by a parent placement. Show the parent to reveal this instance." } else { "" };
         resp.clone().backing_on_hover_ui(|ui| {
             ui.label(&placement.tooltip);
+            if let Some((component, first)) = &placement.instance_of {
+                ui.label(solidcraft_ui_text::format("ui.browser_instance_of", &[("component", component), ("placement", first)]));
+            }
             if let Some(link) = &link {
                 ui.label(link.tooltip());
             }
@@ -3557,6 +3561,13 @@ fn occurrence_rows_inner(
             cache,
         );
     }
+}
+
+/// The badge on a further placement's icon (#21458): two squares, one behind the other, on a quiet
+/// disc, so the link badge keeps the accent.
+pub(crate) fn instance_badge() -> crate::ui_kit::IconBadge<'static> {
+    let t = Tokens::get();
+    crate::ui_kit::IconBadge { glyph: "instance", fill: t.hover, ink: t.text, outlined: false }
 }
 
 /// The Document Settings group. A second click on an entry closes the window it opened, the way

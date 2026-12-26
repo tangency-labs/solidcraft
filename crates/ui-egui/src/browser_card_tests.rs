@@ -2963,19 +2963,59 @@ fn component_rows_carry_the_identification_colour() {
     assert!(rows.iter().any(|(label, ..)| label.contains("Block")), "the component's row is drawn: {rows:?}");
 }
 
-/// A component's body placed twice appears as two Browser rows.
+/// #21458: a component placed three times lists its body under every placement; the two further
+/// ones carry an instance badge and name the first placement.
 #[test]
-fn the_browser_lists_one_body_per_placement() {
-    let (mut h, _, _) = crate::test_support::component_box();
+fn a_components_further_placements_carry_an_instance_badge() {
+    let (mut h, component, occurrence) = crate::test_support::component_box();
     h.app.preferences.browser_components_open = true;
     h.settle();
-    h.app.run("occurrence.copy", json!({"component": "Block", "translate": [0, 40, 0]})).unwrap();
+    for y in [40, 80] {
+        h.app.run("occurrence.copy", json!({"component": "Block", "translate": [0, y, 0]})).unwrap();
+    }
     h.settle();
-    assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 2);
-    // One body row under each placement's row, both labelled with the body's own name.
+    assert_eq!(crate::open_meshing::session_world(&h.app.session).bodies.len(), 3);
+    let placements = drawn_occurrences();
+    assert_eq!(placements.len(), 3, "{placements:?}");
+    // One body row under each placement's row, all labelled with the body's own name.
     let rows = drawn_rows();
-    let body_rows = rows.iter().filter(|(label, ..)| label == "Body1").count();
-    assert_eq!(body_rows, 2, "a body row per placement: {rows:?}");
+    assert_eq!(rows.iter().filter(|(label, ..)| label == "Body1").count(), 3, "a body row per placement: {rows:?}");
+    assert_eq!(h.app.session.doc.first_path(component), vec![occurrence]);
+    let cache = h.app.tree.cache.as_ref().expect("the Browser's rows");
+    for (path, name, ..) in &placements {
+        let node = cache.occurrences.get(path).expect("a cached placement row");
+        if *path == [occurrence] {
+            assert_eq!(node.instance_of, None, "{name} is the component's own placement");
+        } else {
+            assert_eq!(node.instance_of, Some(("Block".to_string(), "Block:1".to_string())), "{name} copies Block:1");
+        }
+    }
+    let tip = solidcraft_ui_text::format("ui.browser_instance_of", &[("component", "Block"), ("placement", "Block:1")]);
+    assert_eq!(tip, "Instance of Block, first placed as Block:1.");
+    assert_eq!(instance_badge().glyph, "instance");
+}
+
+/// #21458: every placement of a linked component is a copy of the other file and none is its
+/// original, so a further placement keeps its link badge alone.
+#[test]
+fn a_linked_components_further_placements_carry_no_instance_badge() {
+    let mut h = Harness::new();
+    let part = h.dir.join("part.solidcraft");
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    let inserted = h.app.run("component.insert_design", json!({"path": part})).unwrap();
+    let component = inserted["component"].as_u64().unwrap();
+    h.app.run("occurrence.copy", json!({"component": component, "translate": [0, 40, 0]})).unwrap();
+    h.app.preferences.browser_components_open = true;
+    h.settle();
+    assert!(h.app.session.doc.links.contains_key(&component), "the component is linked");
+    let placements = drawn_occurrences();
+    assert_eq!(placements.len(), 2, "{placements:?}");
+    let cache = h.app.tree.cache.as_ref().expect("the Browser's rows");
+    for (path, name, ..) in &placements {
+        assert_eq!(cache.occurrences.get(path).expect("a cached placement row").instance_of, None, "{name} is a linked copy, no instance");
+    }
 }
 
 /// A body dropped on the row of a component placed twice, or on that placement's Bodies folder,
