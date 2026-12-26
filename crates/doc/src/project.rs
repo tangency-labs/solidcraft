@@ -3777,7 +3777,7 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
         .collect();
     let mut warn = Vec::new();
     for (id, source) in texts {
-        match sk.saved_text_source_geometry(&source) {
+        match sk.saved_text_source_geometry_for(&id, &source) {
             Ok((geom, _)) if geom.is_empty() => warn.push(format!("the {} makes no outline", source.describe())),
             Ok((_, Some(note))) if !sk.link_curves(&id).is_empty() => {
                 warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
@@ -4198,7 +4198,7 @@ pub(crate) fn refresh_sketch_links_with(
                 }
             });
             let found = found.or_else(|| {
-                if !crate::name_lookup::refound_at_saved_point(name, st.body(body)) {
+                if !crate::name_lookup::refound_at_saved_point(name, *at, st.body(body)) {
                     return None;
                 }
                 let hit = unchanged_face_at_saved_point(st, plane, l, sk, body, *at)?;
@@ -4218,7 +4218,11 @@ pub(crate) fn refresh_sketch_links_with(
         let mut recovered_rim = None;
         let mut keep_numbered_pick = false;
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
-            let found = locate_named_edge(st, l.kind, body, name, *at);
+            let found = locate_named_edge(st, l.kind, body, name, *at).or_else(|| {
+                let edge = relative.is_none().then(|| unchanged_edge_at_saved_point(st, plane, l, sk, body, name, *at)).flatten()?;
+                warn.push(format!("projected edge `{name}` has a new name; it was found again at its saved point, with the same geometry"));
+                Some((body.clone(), crate::naming::EdgeHit { edge, point: *at, verified: false, on_point: true }))
+            });
             if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
                 recovered_rim = recover_projected_numbered_arc(doc, st, plane, sk, l)
                     .or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source))
@@ -4309,7 +4313,7 @@ pub(crate) fn refresh_sketch_links_with(
         // leaves the plane still becomes 3D.
         let in_space = l.kind == LinkKind::Include && !sk.link_wires(&l.id).is_empty();
         let resolved = if let LinkSource::Text { font, style, exprs, .. } = &source {
-            let outlines = sk.saved_text_source_geometry_with_missing(&source);
+            let outlines = sk.saved_text_source_geometry_with_missing_for(&l.id, &source);
             // A static text's stored source describes its stored curves, and so does a text whose
             // only expression is a font parameter resolving to the same saved family. Explicit edits
             // generate new curves before recording a new source. Keep the old curve IDs only when
@@ -4551,28 +4555,47 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
     }
     let target = st.body(body)?;
     let tolerance = (target.body.size() * 1e-6).max(1e-6);
-    let held: Vec<Vec2> = sk.link_points(&l.id).iter().filter_map(|i| sk.points.get(*i).map(|p| p.pos)).collect();
-    if held.is_empty() {
-        return None;
-    }
     let unchanged = |index: usize, p: Vec3| {
-        let Ok(r) = resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false, l.scan_fit) else {
-            return false;
-        };
-        let mut probe = sk.clone();
-        let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
-        let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
-        // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
-        // point: a read that moved none of the points can still have changed them.
-        let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
-            (Some(held), Some(now)) => held.kind.same_values(&now.kind),
-            _ => false,
-        });
-        !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
+        resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false, l.scan_fit)
+            .is_ok_and(|r| holds_geometry(sk, l, &r.geom, tolerance))
     };
     let mut same = crate::name_lookup::faces_at_saved_point(target, at).into_iter().filter(|(index, p)| unchanged(*index, *p));
     let found = same.next()?;
     same.next().is_none().then_some(found)
+}
+
+/// An edge link whose stored `name` finds no edge of `body` now, found again as the one edge its
+/// saved point `at` lies on, when that is an edge 0.30.1 named from geometry after a later extrude
+/// ([`crate::name_lookup::edge_named_by_height`], #15891) and projecting it gives exactly the
+/// geometry the link holds, as for a face ([`unchanged_face_at_saved_point`]).
+fn unchanged_edge_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &Sketch, body: &str, name: &str, at: Vec3) -> Option<usize> {
+    if l.kind != LinkKind::Project {
+        return None;
+    }
+    let target = st.body(body)?;
+    let edge = crate::name_lookup::edge_named_by_height(target, name, at)?;
+    let tolerance = (target.body.size() * 1e-6).max(1e-6);
+    let r = resolve_named_edge(st, plane, l.kind, body, edge, at, false).ok()?;
+    holds_geometry(sk, l, &r.geom, tolerance).then_some(edge)
+}
+
+/// Whether link `l` of `sk`, read again as `geom`, keeps exactly the curves it holds: the same
+/// curves, their points within `tolerance` of where they were.
+fn holds_geometry(sk: &Sketch, l: &Link, geom: &[LinkGeom], tolerance: f64) -> bool {
+    let held: Vec<Vec2> = sk.link_points(&l.id).iter().filter_map(|i| sk.points.get(*i).map(|p| p.pos)).collect();
+    if held.is_empty() {
+        return false;
+    }
+    let mut probe = sk.clone();
+    let Ok(update) = probe.update_link_detail(&l.id, geom) else { return false };
+    let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
+    // A circle's radius, a conic's rho or a spline's knots are kept on the curve, not on a
+    // point: a read that moved none of the points can still have changed them.
+    let same_values = sk.link_curves(&l.id).iter().all(|i| match (sk.curves.get(*i), probe.curves.get(*i)) {
+        (Some(held), Some(now)) => held.kind.same_values(&now.kind),
+        _ => false,
+    });
+    !update.rebuilt && now.len() == held.len() && now.iter().zip(&held).all(|(a, b)| a.dist(*b) <= tolerance) && same_values
 }
 
 /// A link whose face or edge `name` finds nothing, keeping its geometry. The sketch fails naming
@@ -4933,7 +4956,7 @@ fn plane_point(plane: Plane, at: Vec3) -> Option<(f64, f64)> {
 /// Signed area of an ordered B-rep loop, evaluated on its exact pcurve geometry.
 /// Homogeneous rational weights are retained: this does not flatten a rational circle to its
 /// control polygon or consult the display tessellation.
-fn loop_area(edges: &[solidcraft_kernel::api::body_values::UsePcurve]) -> Option<f64> {
+pub(crate) fn loop_area(edges: &[solidcraft_kernel::api::body_values::UsePcurve]) -> Option<f64> {
     let mut work = HOLE_MAX_AREA_WORK;
     let mut area = 0.0;
     for used in edges {

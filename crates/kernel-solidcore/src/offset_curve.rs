@@ -333,23 +333,62 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
 /// point). A point within `on` (the face's own tolerance) of the curve lies on it; the step is
 /// less than the point's distance, so a point near the curve still has its side.
 fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
-    let nearest = |c: &brep::Curve, r: [f64; 2]| -> Option<f64> {
-        solidcore_ops::curve::closest_point_over(c, r, toward.into(), size * 1e-9).ok().flatten().map(|p| p.distance)
-    };
-    let here = nearest(curve, range).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+    let nearest = |c: &brep::Curve, r: [f64; 2]| solidcore_ops::curve::closest_point_over(c, r, toward.into(), size * 1e-9).ok().flatten();
+    let foot = nearest(curve, range).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
+    let here = foot.distance;
     let on_curve = || KernelError::Invalid("offset curve: the side point lies on the curve; pick a point on the side to offset to".into());
     if here <= on {
         return Err(on_curve());
     }
     let step = (size * 1e-3).min(0.5 * distance).min(0.5 * here);
-    for (probe, toward_is) in [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])] {
-        let Ok(o) = solidcore_ops::curve::offset_on_surface_over(curve, range, sheet, step, probe, step * 1e-2) else { continue };
-        let Some(there) = curve_range(&o.curve).and_then(|r| nearest(&o.curve, r)) else { continue };
-        if (there - here).abs() <= step * 1e-3 {
+    // Keep the whole curve whenever either side fits. At opposite edges both probes can leave
+    // the surface, one at each end. Then pull the ends halfway toward the nearest parameter so
+    // the distance comparison still includes the foot, even for a pick near an end.
+    let [a, b] = range;
+    let at = foot.parameter.clamp(a.min(b), a.max(b));
+    let local = [a.midpoint(at), b.midpoint(at)];
+    for (idx, span) in [range, local].into_iter().enumerate() {
+        let mut both_leave = true;
+        for (probe, [nearer, farther]) in
+            [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])]
+        {
+            let offset = solidcore_ops::curve::offset_on_surface_over(curve, span, sheet, step, probe, step * 1e-2);
+            if matches!(&offset, Err(e) if leaves_surface(e)) {
+                continue;
+            }
+            both_leave = false;
+            let o = match offset {
+                Ok(o) => o,
+                Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("offset curve", e)),
+                Err(_) => continue,
+            };
+            let Some(r) = curve_range(&o.curve) else { continue };
+            if idx == 0 {
+                let Some(there) = nearest(&o.curve, r) else { continue };
+                if (there.distance - here).abs() <= step * 1e-3 {
+                    return Err(on_curve());
+                }
+                return Ok(if there.distance < here { nearer } else { farther });
+            }
+            // For a local retry (which may have an endpoint foot whose total distance is dominated
+            // by tangential offset past the end), compare the signed transverse projection onto the
+            // probe's displacement from `foot.point` so probe step size cannot overshoot and invert
+            // the side.
+            let Some(o_foot) = solidcore_ops::curve::closest_point_over(&o.curve, r, foot.point, size * 1e-9).ok().flatten() else {
+                continue;
+            };
+            let Some(dir) = cad_geom::vector::direction_between(foot.point, o_foot.point) else {
+                continue;
+            };
+            let signed = cad_geom::vector::distance_along(toward.into(), foot.point, dir);
+            if signed.abs() <= on.max(step * 1e-3) {
+                return Err(on_curve());
+            }
+            return Ok(if signed > 0.0 { nearer } else { farther });
+        }
+        if !both_leave {
             break;
         }
-        let [nearer, farther] = toward_is;
-        return Ok(if there < here { nearer } else { farther });
     }
     Err(on_curve())
 }
