@@ -3541,7 +3541,8 @@ mod tests {
     fn a_cable_along_a_guide_moves_with_the_part() {
         let guide = GuideProfile::over_edge(Vec3::ZERO, Vec3::X, Vec3::Y, 8.0, 2.0).unwrap();
         let eyes = [v(-40.0, 6.0, 0.0), v(6.0, -40.0, 0.0)].map(tied);
-        let length = [70.0];
+        // The shortest way over this guide is two tangents of 33.47 mm and 13.27 mm of arc, 80.2 mm.
+        let length = [90.0];
         let [x, y, _] = cad_geom::frame::frame([0.3, -0.8, 0.5], [0.9, 0.4, 0.1]).unwrap();
         let turn = Rigid3::frame(v(40.0, -7.0, 3.0), Vec3::from(x), Vec3::from(y)).unwrap();
         let at = |frame| ShapeOptions { frame: Some(frame), ..ShapeOptions::default() };
