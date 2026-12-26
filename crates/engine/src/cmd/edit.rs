@@ -6874,6 +6874,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.sheet_walls = new.sheet_walls;
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
+        slot.sheet_by_order = new.sheet_by_order;
         slot.param_names = param_names;
         if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;
