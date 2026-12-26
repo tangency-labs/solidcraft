@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            representations: Vec::new(),
             schema: String::new(),
             system: String::new(),
             preprocessor: String::new(),
@@ -4477,6 +4478,756 @@ fn ap242_tessellation_stands_in_for_an_exact_solid_that_cannot_be_read() {
         assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 6.0) < 1e-12);
         assert_eq!(imp.tree[0].bodies, [0]);
         assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    }
+}
+
+const CENTIMETRES: &str = "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.))";
+/// The part's exact shape: the cube #101, given by #61.
+const EXACT: &str = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+/// The same part as triangles: the mesh `LOD_1` #770, given by #761, and `LOD_2` #790, given by #764.
+const LOD_1: &str = "#760=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n";
+const LOD_2: &str = "#763=TESSELLATED_SHAPE_REPRESENTATION('LOD_2',(#790),#20);\n#764=SHAPE_DEFINITION_REPRESENTATION(#54,#763);\n";
+const LOD_1_IS_ALTERNATIVE: &str = "#762=NAME_ATTRIBUTE('alternative shape representation',#761);\n";
+const LOD_2_IS_ALTERNATIVE: &str = "#765=NAME_ATTRIBUTE('alternative shape representation',#764);\n";
+
+/// An AP242 part 'Block', a cube of side 1 in `unit`, given by those of its `shapes` listed: an
+/// exact solid, a mesh of 12 triangles and a coarser one (a tetrahedron, a sixth of the cube).
+fn shaped_block(unit: &str, shapes: &[&str]) -> String {
+    let mesh = BOX_FACES.replace(",2.,", ",1.,").replace(",3.)", ",1.)");
+    tessellated_plate(unit, "TESSELLATED_SOLID('',(#781,#782,#783),$)")
+        .replace("'Plate'", "'Block'")
+        .replace("#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n", "")
+        .replace(BOX_FACES, &mesh)
+        .replace(
+            TAIL,
+            &format!(
+                "{}#790={TETRAHEDRON};\n#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n{}{TAIL}",
+                cube_entities(),
+                shapes.concat()
+            ),
+        )
+}
+
+/// Each of the import's bodies: whether it is a mesh, and its volume.
+fn kinds_and_volumes(imp: &StepImport) -> Vec<(bool, f64)> {
+    imp.bodies.iter().map(|b| (b.body.is_mesh(), measure(&b.body).unwrap().volume)).collect()
+}
+
+/// Each shape the import lists: its name, whether it is a mesh, whether it came in.
+fn listed(imp: &StepImport) -> Vec<(&str, bool, bool)> {
+    assert!(imp.representations.iter().all(|s| s.part == "Block"), "{:?}", imp.representations);
+    imp.representations.iter().map(|s| (s.name.as_str(), s.tessellated, s.used)).collect()
+}
+
+const BOTH_COUNT: &str =
+    "part 'Block' came in as an exact body and a mesh body, and both count towards its mass; if they show the same shape, delete one of them";
+
+/// #36644: a part the file gives as an exact solid and as a mesh it names an alternative comes in
+/// once. Of meshes alone the main one does. A mesh and a solid with nothing to say that they are
+/// the same shape both come in, and the import says that both count.
+#[test]
+fn a_part_with_alternative_shapes_comes_in_once() {
+    let linked = LOD_1.replace("#770", "#772") + "#772=TESSELLATED_SOLID('',(#781,#782,#783),#101);\n";
+    for (unit, side) in [(CENTIMETRES, 10.0_f64), (INCHES, 25.4)] {
+        let (exact, mesh) = ((false, side.det_powi(3)), (true, side.det_powi(3)));
+        let used = ("", false, true);
+        let cases: [(&[&str], &[(bool, f64)], &[(&str, bool, bool)], &[&str]); 7] = [
+            (&[EXACT], &[exact], &[], &[]),
+            (&[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE], &[exact], &[used, ("LOD_1", true, false)], &[]),
+            (
+                &[EXACT, LOD_1, LOD_2, LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE],
+                &[exact],
+                &[used, ("LOD_1", true, false), ("LOD_2", true, false)],
+                &[],
+            ),
+            (&[EXACT, &linked], &[exact], &[], &[]),
+            (&[LOD_1, LOD_2, LOD_2_IS_ALTERNATIVE], &[mesh], &[("LOD_1", true, true), ("LOD_2", true, false)], &[]),
+            (&[EXACT, LOD_1], &[mesh, exact], &[], &[BOTH_COUNT]),
+            // An attribute of no shape changes nothing.
+            (&[EXACT, LOD_1, "#762=NAME_ATTRIBUTE('alternative shape representation',#999);\n"], &[mesh, exact], &[], &[BOTH_COUNT]),
+        ];
+        for (shapes, bodies, representations, warnings) in cases {
+            let imp = step_import(&shaped_block(unit, shapes)).unwrap();
+            let got = kinds_and_volumes(&imp);
+            let mut want = bodies.to_vec();
+            let mut sorted = got.clone();
+            want.sort_by_key(|(mesh, _)| *mesh);
+            sorted.sort_by_key(|(mesh, _)| *mesh);
+            assert_eq!(sorted.len(), want.len(), "{shapes:?}: {:?}", imp.warnings);
+            assert!(sorted.iter().zip(&want).all(|(a, b)| a.0 == b.0 && rel(a.1, b.1) < 1e-9), "{shapes:?}: {got:?}");
+            assert_eq!(listed(&imp), representations, "{shapes:?}");
+            assert_eq!(imp.warnings, warnings, "{shapes:?}");
+            assert_eq!(imp.report.parts, bodies.len(), "a shape left out is no part that failed: {shapes:?}");
+            assert!(imp.bodies.iter().all(|b| b.closed));
+        }
+    }
+}
+
+/// The exact shape comes in also where the file calls the mesh the main one, and the import says so.
+#[test]
+fn an_exact_alternative_comes_in_for_a_mesh_that_is_the_main_shape() {
+    let exact_is_alternative = "#62=NAME_ATTRIBUTE('alternative shape representation',#61);\n";
+    let imp = step_import(&shaped_block(CENTIMETRES, &[EXACT, exact_is_alternative, LOD_1])).unwrap();
+    assert_eq!(kinds_and_volumes(&imp).iter().map(|(mesh, _)| *mesh).collect::<Vec<_>>(), [false]);
+    assert_eq!(listed(&imp), [("", false, true), ("LOD_1", true, false)]);
+    assert_eq!(
+        imp.warnings,
+        ["part 'Block': the file gives a mesh as its main shape and an exact shape as an alternative; the exact shape was imported"]
+    );
+    assert_eq!(imp.report.issues[0].kind, IssueKind::File);
+}
+
+/// Where the shape that stands for a part gives no body, the next best does, and only that one.
+#[test]
+fn the_next_shape_stands_in_for_one_that_cannot_be_read() {
+    let all = [EXACT, LOD_1, LOD_2, LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE];
+    let no_solid = shaped_block(CENTIMETRES, &all)
+        .replace("(#101),#20", "(#102),#20")
+        .replace(TAIL, &format!("#102=MANIFOLD_SOLID_BREP('',#103);\n#103=CLOSED_SHELL('',());\n{TAIL}"));
+    let no_mesh = no_solid.replace("TESSELLATED_SOLID('',(#781,#782,#783),$)", "TESSELLATED_SOLID('',(),$)");
+    for workers in [1, 8] {
+        for (text, source, name) in [(&no_solid, 770, "LOD_1"), (&no_mesh, 790, "LOD_2")] {
+            let imp = step_import_with_workers(text, workers).unwrap();
+            assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [source], "{:?}", imp.warnings);
+            assert_eq!(imp.representations.iter().filter(|s| s.used).map(|s| s.name.as_str()).collect::<Vec<_>>(), [name]);
+            assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("both count")), "{:?}", imp.warnings);
+        }
+    }
+}
+
+/// A part placed twice, each time once, at its two places; its own body numbers stay those of
+/// the file's bodies, so one chosen by its number is read whichever shape it is of.
+#[test]
+fn a_part_with_alternative_shapes_is_placed_once_at_each_place() {
+    let mesh = format!("{LOD_1}{LOD_1_IS_ALTERNATIVE}#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n");
+    let text = two_instance_assembly().replace(TAIL, &format!("{BOX_FACES}{mesh}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let boxes: Vec<_> = imp.bodies.iter().map(|b| measure(&b.body).unwrap()).collect();
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes.iter().all(|m| rel(m.volume, 1000.0) < 1e-9));
+    assert!(boxes[0].bbox.min.dist(Vec3::ZERO) < 1e-9 && boxes[1].bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-9);
+    let places: Vec<_> = imp.tree[0].children.iter().map(|n| (n.bodies.as_slice(), n.items.as_slice(), n.left_out.len())).collect();
+    assert_eq!(places, [(&[0][..], &[101][..], 1), (&[1][..], &[101][..], 1)]);
+    assert_eq!(listed(&imp), [("", false, true), ("LOD_1", true, false)], "listed once for the part, not for each place");
+    let mut read = Vec::new();
+    for index in 0..4 {
+        let one = step_import_selection_shared(&text, Some(index)).unwrap();
+        assert_eq!(one.bodies.len(), 1);
+        assert_eq!(one.representations.iter().filter(|s| s.used).count(), 1);
+        read.push(one.bodies[0].source_item);
+    }
+    read.sort();
+    assert_eq!(read, [101, 101, 770, 770]);
+}
+
+const NO_SOLID: &str = "#102=MANIFOLD_SOLID_BREP('',#103);\n#103=CLOSED_SHELL('',());\n";
+
+/// The names of the import's root products, each with the STEP items of its bodies.
+fn root_items(imp: &StepImport) -> Vec<(&str, &[u64])> {
+    imp.tree.iter().map(|n| (n.name.as_str(), n.items.as_slice())).collect()
+}
+
+/// A mesh is an alternative of one part only: another part whose own shape it is keeps it, and a
+/// part whose exact shape gives no body gets it, whatever came in of the first part. Files saved
+/// from either are read again as they were.
+#[test]
+fn a_mesh_two_parts_share_is_left_out_of_each_for_itself() {
+    let shared = format!("{}#961=SHAPE_DEFINITION_REPRESENTATION(#904,#760);\n", product(900, "Cover"));
+    let named = "#962=NAME_ATTRIBUTE('alternative shape representation',#961);\n";
+    let broken = format!(
+        "{shared}{named}{NO_SOLID}#970=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#102),#20);\n#971=SHAPE_DEFINITION_REPRESENTATION(#904,#970);\n"
+    );
+    for (cover, warned) in [(&shared, 0), (&broken, 1)] {
+        let text = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE, cover]);
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Cover", &[770])], "{:?}", imp.warnings);
+            assert!(imp.bodies.iter().all(|b| rel(measure(&b.body).unwrap().volume, 1000.0) < 1e-9));
+            assert_eq!(imp.warnings.len(), warned, "{:?}", imp.warnings);
+            let used: Vec<_> = imp.representations.iter().filter(|s| s.used).map(|s| (s.part.as_str(), s.tessellated)).collect();
+            assert_eq!(used[0], ("Block", false));
+            assert!(used[1..].iter().all(|s| *s == ("Cover", true)) && used.len() == warned + 1, "{used:?}");
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// A part 'Block' with a mesh as its alternative, whose exact shape a second part 'Holder' maps
+/// 5 cm along X (and `more` of the block, if anything): the block is no part of its own.
+fn mapped_block(shapes: &[&str], more: &str) -> String {
+    let more_items = if more.is_empty() { "" } else { ",#980" };
+    let holder = format!(
+        "{}#960=SHAPE_REPRESENTATION('',(#963{more_items}),#20);\n#961=SHAPE_DEFINITION_REPRESENTATION(#904,#960);\n#963=MAPPED_ITEM('',#964,#966);\n\
+         #964=REPRESENTATION_MAP(#965,#60);\n#965=AXIS2_PLACEMENT_3D('',#967,$,$);\n#966=AXIS2_PLACEMENT_3D('',#968,$,$);\n\
+         #967=CARTESIAN_POINT('',(0.,0.,0.));\n#968=CARTESIAN_POINT('',(5.,0.,0.));\n{more}",
+        product(900, "Holder")
+    );
+    shaped_block(CENTIMETRES, &[shapes, &[LOD_1, &holder]].concat())
+}
+
+/// A part that is only the mapped shape of another one comes in there, once: the mesh in its place
+/// where the exact shape gives no body, and both where the file maps both. The shapes listed as used
+/// are those that came in.
+#[test]
+fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
+    let no_solid = [&EXACT.replace("#101", "#102"), NO_SOLID, LOD_1_IS_ALTERNATIVE];
+    let both = "#980=MAPPED_ITEM('',#981,#966);\n#981=REPRESENTATION_MAP(#965,#760);\n";
+    for (text, items) in [
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], ""), &[101][..]),
+        (mapped_block(&no_solid, ""), &[770]),
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], both), &[101, 770]),
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], both).replace("(#963,#980)", "(#980,#963)"), &[770, 101]),
+    ] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Holder", items)], "{:?}", imp.warnings);
+            assert_eq!(listed(&imp), [("", false, items.contains(&101)), ("LOD_1", true, items.contains(&770))]);
+            for b in &imp.bodies {
+                let m = measure(&b.body).unwrap();
+                assert!(rel(m.volume, 1000.0) < 1e-9 && m.bbox.min.dist(Vec3::new(50.0, 0.0, 0.0)) < 1e-6, "{:?}", m.bbox);
+            }
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// A second main shape of the block, the exact solid #106: the part is made of both.
+const MORE_EXACT: &str = "#106=MANIFOLD_SOLID_BREP('Other half',#100);\n#107=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#106),#20);\n\
+    #108=SHAPE_DEFINITION_REPRESENTATION(#54,#107);\n";
+
+/// A mapping places the shape it names. The part's other main shape is no stand-in for it: it stays
+/// at the part's own place.
+#[test]
+fn a_mapping_brings_no_other_main_shape_with_it() {
+    let text = mapped_block(&[EXACT, MORE_EXACT, LOD_1_IS_ALTERNATIVE], "");
+    for workers in [1, 8] {
+        let imp = step_import_with_workers(&text, workers).unwrap();
+        assert_eq!(root_items(&imp), [("Block", &[106, 101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+    }
+    // Nor does it come in there when the shape mapped gives no body. That place gets the mesh where
+    // no main shape gives one.
+    let unread = |shape: &str| shape.replace("',#100)", "',#109)").replace("(#101)", "(#105)");
+    let none = "#105=MANIFOLD_SOLID_BREP('',#109);\n#109=CLOSED_SHELL('',());\n";
+    let text = mapped_block(&[&unread(EXACT), &unread(MORE_EXACT), none, LOD_1_IS_ALTERNATIVE], "");
+    assert_eq!(root_items(&step_import(&text).unwrap()), [("Block", &[770][..]), ("Holder", &[770])]);
+    let text = mapped_block(&[&unread(EXACT), MORE_EXACT, none, LOD_1_IS_ALTERNATIVE], "");
+    assert_eq!(root_items(&step_import(&text).unwrap()), [("Block", &[106][..]), ("Holder", &[])]);
+}
+
+/// A mesh `Holder LOD` of the holder of [`mapped_block`], an alternative of its main shape.
+const HOLDER_MESH: &str = "#983=TESSELLATED_SHAPE_REPRESENTATION('Holder LOD',(#790),#20);\n#984=SHAPE_DEFINITION_REPRESENTATION(#904,#983);\n\
+    #985=NAME_ATTRIBUTE('alternative shape representation',#984);\n";
+
+/// A shape left out of a part stays out whole, also what it maps of another part: a block that a
+/// second shape of the holder shows again, at another place or the same one, is there once.
+#[test]
+fn a_shape_left_out_brings_no_mapped_part_with_it() {
+    let named = "#992=NAME_ATTRIBUTE('alternative shape representation',#991);\n";
+    let second = "#990=SHAPE_REPRESENTATION('exploded',(#993),#20);\n#991=SHAPE_DEFINITION_REPRESENTATION(#904,#990);\n\
+        #993=MAPPED_ITEM('',#964,#994);\n#994=AXIS2_PLACEMENT_3D('',#995,$,$);\n#995=CARTESIAN_POINT('',(9.,0.,0.));\n";
+    let own = "#980=MANIFOLD_SOLID_BREP('Own',#100);\n";
+    let exact = [EXACT, LOD_1_IS_ALTERNATIVE];
+    let text = |more: &str, main: &str| mapped_block(&exact, &(second.to_string() + named + more)).replace("(#963,#980)", main);
+    let moved = |text: &str, x: &str| text.replace("(9.,0.,0.)", x);
+    // The holder's main shape maps the block too, or is a solid of its own.
+    for (text, items) in [
+        (text("", "(#963)"), vec![("Holder", &[101][..])]),
+        (moved(&text("", "(#963)"), "(5.,0.,0.)"), vec![("Holder", &[101])]),
+        (text(own, "(#980)"), vec![("Block", &[101]), ("Holder", &[980])]),
+    ] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), items, "{:?}", imp.warnings);
+            assert!(rel(imp.bodies.iter().map(|b| measure(&b.body).unwrap().volume).sum(), 1000.0 * items.len() as f64) < 1e-9);
+            let holder: Vec<_> = imp.representations.iter().filter(|s| s.part == "Holder").map(|s| (s.name.as_str(), s.used)).collect();
+            assert_eq!(holder, [("", true), ("exploded", false)]);
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+        // A design from before the reader knew alternatives keeps what it has.
+        for text in [&text, &text.replace(LOD_1, "").replace(LOD_1_IS_ALTERNATIVE, "")] {
+            let then = step_import(&text.replace("NAME_ATTRIBUTE('alternative", "NAME_ATTRIBUTE('other")).unwrap();
+            let kept = step_import_of_design(text, None, None, true, &then.tree).unwrap();
+            assert_eq!(root_items(&kept), root_items(&then), "{:?}", kept.warnings);
+        }
+    }
+    // The same for a holder that a third part maps.
+    let top = "#950=PRODUCT_DEFINITION('design','',#951,#8);\n#951=PRODUCT_DEFINITION_FORMATION('','',#952);\n#952=PRODUCT('T','Top','',());\n\
+        #953=PRODUCT_DEFINITION_SHAPE('','',#950);\n#954=SHAPE_REPRESENTATION('',(#956),#20);\n#955=SHAPE_DEFINITION_REPRESENTATION(#953,#954);\n\
+        #956=MAPPED_ITEM('',#957,#966);\n#957=REPRESENTATION_MAP(#965,#960);\n";
+    for (text, items) in
+        [(text(top, "(#963)"), vec![("Top", &[101][..])]), (text(&format!("{own}{top}"), "(#980)"), vec![("Block", &[101]), ("Top", &[980])])]
+    {
+        let imp = step_import(&text).unwrap();
+        assert_eq!(root_items(&imp), items, "{:?}", imp.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+    }
+    // It comes in with the block where the holder's main shape gives no body.
+    let imp = step_import(&text("#980=MANIFOLD_SOLID_BREP('Own',#982);\n#982=CLOSED_SHELL('',());\n", "(#980)")).unwrap();
+    assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
+}
+
+/// Where a mapped part cannot be read, one body stands in for it, not one for it and one more for
+/// the part that maps it: its own next shape, and the holder's only where the block has none.
+#[test]
+fn one_shape_stands_in_for_a_part_within_a_part() {
+    let text = |named: &str| mapped_block(&[&EXACT.replace("#101", "#102"), NO_SOLID, named, HOLDER_MESH], "");
+    // The block's mesh cannot be read either.
+    let unread = text(LOD_1_IS_ALTERNATIVE).replace("#770=TESSELLATED_SOLID('',(#781,#782,#783),$)", "#770=TESSELLATED_SOLID('',(),$)");
+    for (text, item, holder) in [(text(LOD_1_IS_ALTERNATIVE), 770, false), (unread, 790, true)] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Holder", &[item][..])], "{:?}", imp.warnings);
+            let used: Vec<_> = imp.representations.iter().filter(|s| s.used && s.tessellated).map(|s| s.part.as_str()).collect();
+            assert_eq!(used, [if holder { "Holder" } else { "Block" }]);
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// A mesh mapped for itself comes in where it is mapped, beside the exact shape at the part's own
+/// place, and is listed as used. A design from before the reader knew alternatives, with the mesh at
+/// the part's place too, keeps it.
+#[test]
+fn a_mesh_mapped_for_itself_is_listed_as_used() {
+    let file = |named: &str| mapped_block(&[EXACT, named], "").replace("REPRESENTATION_MAP(#965,#60)", "REPRESENTATION_MAP(#965,#760)");
+    let (then, now) = (step_import(&file("")).unwrap(), step_import(&file(LOD_1_IS_ALTERNATIVE)).unwrap());
+    assert_eq!(root_items(&now), [("Block", &[101][..]), ("Holder", &[770])]);
+    assert_eq!(listed(&now), [("", false, true), ("LOD_1", true, true)]);
+    assert_eq!(then.tree[0].items.len(), 2);
+    let kept = step_import_of_design(&file(LOD_1_IS_ALTERNATIVE), None, None, true, &then.tree).unwrap();
+    assert_eq!(kept.tree, then.tree);
+    // A link between the two shapes makes a mapping of either one of the block: it comes in once.
+    let linked = LOD_1_IS_ALTERNATIVE.to_string() + "#986=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#760);\n";
+    for text in [file(&linked), mapped_block(&[EXACT, &linked], "")] {
+        assert_eq!(root_items(&step_import(&text).unwrap()), [("Holder", &[101][..])]);
+    }
+}
+
+/// The number that chooses one body counts the bodies of every shape and of every part, as it did
+/// before the reader knew alternatives, so the number a design or a script holds means the same
+/// body. A design made then keeps its parts too.
+#[test]
+fn alternative_shapes_do_not_renumber_the_bodies() {
+    let two_parts = |named: &str| mapped_block(&[EXACT, named], "");
+    let one_part = |named: &str| shaped_block(CENTIMETRES, &[EXACT, LOD_1, named]);
+    for (then, now, count) in [(two_parts(""), two_parts(LOD_1_IS_ALTERNATIVE), 3), (one_part(""), one_part(LOD_1_IS_ALTERNATIVE), 2)] {
+        let before = step_import(&then).unwrap();
+        assert_eq!(before.bodies.len(), count);
+        assert_eq!(step_import(&now).unwrap().bodies.len(), 1);
+        for (index, body) in before.bodies.iter().enumerate() {
+            for saved in [&[][..], &before.tree] {
+                let one = step_import_of_design(&now, None, Some(index), true, saved).unwrap();
+                assert_eq!((one.bodies.len(), one.bodies[0].source_item, &one.bodies[0].path), (1, body.source_item, &body.path), "{index}");
+                assert_eq!(one.tree, step_import_selection_shared(&then, Some(index)).unwrap().tree);
+                assert_eq!(one.representations.iter().filter(|s| s.used).count(), 1);
+            }
+        }
+        let past = step_import_selection_shared(&now, Some(count)).unwrap_err().to_string();
+        assert!(past.contains(&format!("the file has {count} body slots")), "{past}");
+        assert_eq!(step_import_of_design(&now, None, None, true, &before.tree).unwrap().tree, before.tree);
+    }
+}
+
+/// A design holds the shapes it was saved with, not every shape of the part: a third one that no
+/// reader of its time could read stays out, at the part's own place and where the part is mapped.
+#[test]
+fn a_shape_a_design_does_not_hold_stays_out_of_it() {
+    let no_lod_2 = |text: String| text.replace(TETRAHEDRON, "TRIANGULATED_SURFACE_SET('',#771,4,(),(),())");
+    let names = [LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE];
+    let one = |names: [&str; 2]| shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_2, names[0], names[1]]);
+    let mapped = |names: [&str; 2]| mapped_block(&[EXACT, LOD_2, names[0], names[1]], "");
+    let holder = ("Holder", &[101][..]);
+    for (then, now, items) in [
+        (no_lod_2(one(["", ""])), one(names), vec![("Block", &[770, 101][..])]),
+        (no_lod_2(mapped(["", ""])), mapped(names), vec![("Block", &[770, 101]), holder]),
+    ] {
+        let then = step_import(&then).unwrap();
+        assert_eq!(root_items(&then), items);
+        for workers in [1, 8] {
+            let kept = step_import_of_design(&now, Some(workers), None, true, &then.tree).unwrap();
+            assert_eq!(root_items(&kept), items, "{:?}", kept.warnings);
+            assert_eq!(kept.representations.iter().map(|s| s.used).collect::<Vec<_>>(), [true, true, false]);
+        }
+    }
+}
+
+/// A design keeps what it was made with: one saved when each shape of a part was a body of its
+/// own is read again with all of them, known by the items its product tree lists; one from before
+/// it listed them is as old. A design that holds only the mesh of a part, because no reader of its
+/// time could read the exact shape, keeps the mesh its later steps work on. A design made now reads
+/// as a new import does.
+#[test]
+fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
+    let text = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE]);
+    let now = step_import_shared(&text).unwrap();
+    // The same file without the name is read as 0.71.0 read it with the name.
+    let then = step_import(&shaped_block(CENTIMETRES, &[EXACT, LOD_1])).unwrap();
+    assert_eq!((now.bodies.len(), then.bodies.len()), (1, 2));
+    let mut unnamed = then.tree.clone();
+    unnamed[0].items.clear();
+    let read = |saved: &[StepNode], index| step_import_of_design(&text, None, index, true, saved).unwrap();
+    for saved in [&then.tree, &unnamed, &Vec::new()] {
+        let kept = read(saved, None);
+        assert_eq!(kept.tree, then.tree);
+        assert!(kept.bodies.iter().zip(&then.bodies).all(|(a, b)| a.source_item == b.source_item && a.body.is_mesh() == b.body.is_mesh()));
+    }
+    assert_eq!(read(&now.tree, None).tree, now.tree);
+    let mut only_mesh = now.tree.clone();
+    only_mesh[0].items = vec![770];
+    let kept = read(&only_mesh, None);
+    assert_eq!(kinds_and_volumes(&kept).iter().map(|(mesh, _)| *mesh).collect::<Vec<_>>(), [true]);
+    assert_eq!((kept.tree[0].items.as_slice(), listed(&kept)), (&[770][..], vec![("", false, false), ("LOD_1", true, true)]));
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+    assert_eq!(read(&then.tree, Some(0)).bodies.len(), 1);
+    // Kept between runs, the read of one shape comes back with the shapes it lists, and is not
+    // taken for the read of every shape. (One a caller still holds is not read again.)
+    use std::sync::atomic::Ordering;
+    let shapes = now.representations.clone();
+    drop(now);
+    let store = Arc::new(MemoryStore::default());
+    for hits in [0, 1] {
+        super::forget_recent_step_imports();
+        let one = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
+        one.report.checks.wait();
+        store.wait_for(1);
+        assert_eq!((one.bodies.len(), &one.representations, store.hits.load(Ordering::SeqCst)), (1, &shapes, hits));
+    }
+    assert_eq!(super::with_import_store(store.clone(), || read(&then.tree, None)).bodies.len(), 2);
+}
+
+/// The mark of the state given by `#61` (machined) or by `#96` (cast) as another one than the main.
+const MACHINED_IS_ALTERNATIVE: &str = "#62=NAME_ATTRIBUTE('alternative shape representation',#61);\n";
+const CAST_IS_ALTERNATIVE: &str = "#97=NAME_ATTRIBUTE('alternative shape representation',#96);\n";
+/// The casting comes before the machined part.
+const CAST_FIRST: &str = "#98=PRODUCT_DEFINITION_RELATIONSHIP('','process state relationship','',#90,#50);\n";
+/// The part 'Block' machined (`#50`, the cube #101 of side 1 in cm) and cast (`#90`, the cube #102 of
+/// side 1 in `unit`): two definitions of one part number and revision.
+fn cast_state(unit: &str) -> String {
+    let cast = "#90=PRODUCT_DEFINITION('design','',#53,#8);\n#94=PRODUCT_DEFINITION_SHAPE('','',#90);\n#102=MANIFOLD_SOLID_BREP('Raw',#100);\n\
+         #95=ADVANCED_BREP_SHAPE_REPRESENTATION('cast',(#102,#65),#40);\n#96=SHAPE_DEFINITION_REPRESENTATION(#94,#95);\n";
+    context(40, unit) + cast
+}
+
+/// The two states of [`cast_state`], with `more` of the file.
+fn block_in_two_states(more: &[&str]) -> String {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, CENTIMETRES);
+    t += &product(50, "Block");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('machined',(#101,#65),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += "#65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t + &cast_state(INCHES) + &more.concat() + TAIL
+}
+
+/// One more view `#d` of the part whose revision is `#formation`, called `name`, with the solid
+/// `#item` as its shape, given by `#d+4`.
+fn more_view(d: u64, formation: u64, name: &str, item: u64) -> String {
+    format!(
+        "#{d}=PRODUCT_DEFINITION('design','',#{formation},#8);\n#{}=PRODUCT_DEFINITION_SHAPE('','',#{d});\n\
+         #{}=ADVANCED_BREP_SHAPE_REPRESENTATION('{name}',(#{item},#65),#20);\n#{}=SHAPE_DEFINITION_REPRESENTATION(#{},#{});\n",
+        d + 1,
+        d + 3,
+        d + 4,
+        d + 1,
+        d + 3
+    )
+}
+
+/// The STEP items of the bodies.
+fn read_from(imp: &StepImport) -> Vec<u64> {
+    imp.bodies.iter().map(|b| b.source_item).collect()
+}
+
+/// Each state the import lists: its name, its order and whether it came in.
+fn listed_states(imp: &StepImport) -> Vec<(&str, Option<usize>, bool)> {
+    assert!(imp.representations.iter().all(|s| s.part == "Block"), "{:?}", imp.representations);
+    let states = imp.representations.iter().map(|s| (s.state.as_ref().unwrap(), s.used));
+    states.map(|(state, used)| (state.name.as_str(), state.order, used)).collect()
+}
+
+/// Links between the shapes of the two states: a plain one, and two by way of `#120`.
+const STATES_LINKED: [&str; 2] = [
+    "#99=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#95);\n",
+    "#120=SHAPE_REPRESENTATION('',(#65),#20);\n#121=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#120);\n\
+     #122=SHAPE_REPRESENTATION_RELATIONSHIP('','',#120,#95);\n",
+];
+
+const MACHINED_USED: [(&str, Option<usize>, bool); 2] = [("machined", Some(2), true), ("cast", Some(1), false)];
+
+/// #40823: a part the file gives machined and cast, two views of one part number and revision, comes
+/// in once, as its main state. The other is listed, with its place among the steps.
+#[test]
+fn a_part_in_two_states_comes_in_as_its_main_one() {
+    let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST]);
+    // The casting before the machined part in the file, and with the lower number.
+    let swapped = text.replace("#90", "#49").replace("#94", "#48");
+    for (text, workers) in [(&text, 1), (&text, 8), (&swapped, 1)] {
+        let imp = step_import_with_workers(text, workers).unwrap();
+        assert_eq!(read_from(&imp), [101], "{:?}", imp.warnings);
+        assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 1000.0) < 1e-9);
+        assert_eq!(listed_states(&imp), MACHINED_USED);
+        // One part in the tree, with nothing missing from it.
+        assert_eq!((imp.tree.len(), imp.tree[0].items.as_slice(), imp.tree[0].left_out.len()), (1, &[101][..], 0));
+        assert!(imp.report.single_root && (imp.report.parts, imp.report.solids) == (1, 1), "{:?}", imp.report);
+        // A file that follows the practice has no problem to report.
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    }
+    // Without the mark and the step nothing says that they are states: two parts, as before.
+    let imp = step_import(&block_in_two_states(&[])).unwrap();
+    assert_eq!((read_from(&imp), imp.tree.len(), imp.representations.len(), imp.warnings.len()), (vec![101, 102], 2, 0, 0));
+    // A plain link between their shapes makes neither the other's, nor do links through another
+    // representation.
+    for link in STATES_LINKED {
+        let linked = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, link]);
+        assert_eq!(read_from(&step_import(&linked).unwrap()), [101], "{link}");
+        let cast = step_import(&block_in_two_states(&[])).unwrap().tree.split_off(1);
+        assert_eq!(read_from(&step_import_of_design(&linked, None, None, true, &cast).unwrap()), [102], "{link}");
+    }
+}
+
+/// A part that is no state of the block, but whose shape is linked to the casting's, has the casting
+/// as its own body. It has one block where the link leads to both states.
+#[test]
+fn a_part_linked_to_a_state_left_out_keeps_its_body() {
+    let cover = |rep: u64| {
+        product(900, "Cover")
+            + &format!(
+                "#905=SHAPE_REPRESENTATION('',(#65),#40);\n#906=SHAPE_DEFINITION_REPRESENTATION(#904,#905);\n\
+                 #907=SHAPE_REPRESENTATION_RELATIONSHIP('','',#905,#{rep});\n"
+            )
+    };
+    let cast = step_import(&block_in_two_states(&[])).unwrap().tree.split_off(1);
+    for (rep, link, of_cover) in [(95, "", 102), (60, "", 101), (120, STATES_LINKED[1], 101)] {
+        let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, link, &cover(rep)]);
+        let imp = step_import(&text).unwrap();
+        assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Cover", &[of_cover])], "#{rep}: {:?}", imp.warnings);
+        assert_eq!(listed_states(&imp), MACHINED_USED);
+        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        // Beside a block that a design holds as cast.
+        let of_cover = if link.is_empty() { of_cover } else { 102 };
+        let kept = step_import_of_design(&text, None, None, true, &cast).unwrap();
+        assert_eq!(root_items(&kept), [("Block", &[102][..]), ("Cover", &[of_cover])], "#{rep}: {:?}", kept.warnings);
+    }
+}
+
+/// With no main state in the file the first comes in, and the import says so.
+#[test]
+fn the_first_state_comes_in_where_the_file_names_no_main_one() {
+    for marks in [&[MACHINED_IS_ALTERNATIVE, CAST_IS_ALTERNATIVE][..], &[CAST_FIRST]] {
+        let imp = step_import(&block_in_two_states(marks)).unwrap();
+        assert_eq!(read_from(&imp), [101]);
+        let note = "part 'Block': the file does not say which of its states is the main one; the first, 'machined', was imported";
+        assert_eq!(imp.warnings, [note]);
+    }
+}
+
+/// A mesh `LOD_1` #770 of the casting, which the file names an alternative of its exact shape.
+const CAST_MESH: &str = "#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n#91=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#40);\n\
+    #92=SHAPE_DEFINITION_REPRESENTATION(#94,#91);\n#93=NAME_ATTRIBUTE('alternative shape representation',#92);\n";
+
+/// A part 'Assembly' that maps the representation `#rep`.
+fn mapping(rep: u64) -> String {
+    format!(
+        "#70=PRODUCT_DEFINITION('design','',#73,#8);\n#71=PRODUCT('A','Assembly','',());\n#73=PRODUCT_DEFINITION_FORMATION('','',#71);\n\
+         #74=PRODUCT_DEFINITION_SHAPE('','',#70);\n#75=SHAPE_REPRESENTATION('',(#77),#20);\n#76=SHAPE_DEFINITION_REPRESENTATION(#74,#75);\n\
+         #77=MAPPED_ITEM('',#78,#65);\n#78=REPRESENTATION_MAP(#65,#{rep});\n"
+    )
+}
+
+/// An assembly keeps each part it places: both states where it places both, and the one it places
+/// where that is not the main one.
+#[test]
+fn every_state_an_assembly_places_comes_in() {
+    let marks = format!("{}{CAST_IS_ALTERNATIVE}{CAST_FIRST}{TAIL}", cast_state(CENTIMETRES));
+    let text = two_instance_assembly().replace("REPRESENTATION('',(#101,#65)", "REPRESENTATION('machined',(#101,#65)").replace(TAIL, &marks);
+    let cast_at = |text: &str, place: u64| {
+        let n = 600 + place * 10;
+        let usage = format!("#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{place}','Block:{place}','',#70,");
+        let relation = format!("#{}=(REPRESENTATION_RELATIONSHIP('','',", n + 3);
+        text.replace(&format!("{usage}#50"), &format!("{usage}#90")).replace(&format!("{relation}#60"), &format!("{relation}#95"))
+    };
+    let one = cast_at(&text, 1);
+    let both = cast_at(&one, 0);
+    let placed = "part 'Block': its assembly places the state 'cast', so its main state 'machined' was not imported";
+    let cases: [(&str, [u64; 2], [(&str, Option<usize>, bool); 2], &[&str]); 3] = [
+        (&text, [101, 101], MACHINED_USED, &[]),
+        (&one, [101, 102], [("machined", Some(2), true), ("cast", Some(1), true)], &[]),
+        (&both, [102, 102], [("cast", Some(1), true), ("machined", Some(2), false)], &[placed]),
+    ];
+    for (text, items, states, warnings) in cases {
+        let imp = step_import(text).unwrap();
+        assert_eq!((read_from(&imp).as_slice(), listed_states(&imp).as_slice()), (&items[..], &states[..]));
+        assert_eq!(imp.warnings, warnings);
+        assert_eq!((imp.tree.len(), imp.tree[0].children.len()), (1, 2));
+        let second = measure(&imp.bodies[1].body).unwrap();
+        assert!(second.bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-9, "{:?}", second.bbox);
+    }
+    // An assembly made of mapped items places a state too.
+    for link in ["", STATES_LINKED[0], STATES_LINKED[1]] {
+        let imp = step_import(&block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, &mapping(95), link])).unwrap();
+        assert_eq!((read_from(&imp), imp.warnings.as_slice()), (vec![102], &[placed.to_string()][..]), "{link}");
+    }
+    // One that maps the casting's mesh places that shape only. It is listed as used, and the
+    // casting's exact shape is not.
+    let imp = step_import(&block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, BOX_FACES, CAST_MESH, &mapping(91)])).unwrap();
+    assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Assembly", &[770])], "{:?}", imp.warnings);
+    assert_eq!(listed(&imp), [("machined", false, true), ("cast", false, false), ("LOD_1", true, true)]);
+}
+
+/// A state that gives no body does not take the part with it, and a body chosen by its number in
+/// the file is read whichever state it is of.
+#[test]
+fn another_state_stands_in_for_one_that_cannot_be_read() {
+    let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, BOX_FACES, CAST_MESH]);
+    let states = |imp: &StepImport| listed_states(imp).iter().filter(|s| s.2).map(|s| s.0.to_string()).collect::<Vec<_>>();
+    let empty = "#103=CLOSED_SHELL('',());\n";
+    let no_machined = text.replace("#101=MANIFOLD_SOLID_BREP('Cube',#100)", &format!("{empty}#101=MANIFOLD_SOLID_BREP('Cube',#103)"));
+    let only_mesh = no_machined.replace("'Raw',#100", "'Raw',#103");
+    assert!(no_machined != text && only_mesh != no_machined);
+    for workers in [1, 8] {
+        for (text, item) in [(&text, 101), (&no_machined, 102), (&only_mesh, 770)] {
+            let imp = step_import_with_workers(text, workers).unwrap();
+            assert_eq!(read_from(&imp), [item], "{:?}", imp.warnings);
+            let used = if item == 101 { "machined" } else { "cast" };
+            assert_eq!(states(&imp), [used]);
+            assert_eq!(listed(&imp), [("machined", false, item == 101), ("cast", false, item == 102), ("LOD_1", true, item == 770)]);
+            let instead = "part 'Block': its state 'machined' could not be read, so 'cast' was imported instead".to_string();
+            assert_eq!(imp.warnings.contains(&instead), item != 101, "{:?}", imp.warnings);
+        }
+    }
+    let one = |index| step_import_selection_shared(&text, Some(index)).unwrap();
+    let mut read: Vec<u64> = (0..3).map(|index| read_from(&one(index))[0]).collect();
+    assert_eq!((states(&one(0)), one(0).warnings.len()), (vec!["machined".to_string()], 0));
+    read.sort();
+    assert_eq!(read, [101, 102, 770]);
+}
+
+/// A state that stands in for the one an assembly places comes in at each place of that one, and a
+/// design keeps it there once the placed one can be read.
+#[test]
+fn another_state_stands_in_at_each_place_of_the_part() {
+    let marks = [&cast_state(CENTIMETRES), CAST_IS_ALTERNATIVE, CAST_FIRST, CAST_MESH, BOX_FACES].concat();
+    let usages = two_instance_assembly().replace("REPRESENTATION('',(#101,#65)", "REPRESENTATION('machined',(#101,#65)");
+    let twice = mapping(60).replace("(#77)", "(#77,#170)")
+        + "#170=MAPPED_ITEM('',#78,#171);\n#171=AXIS2_PLACEMENT_3D('',#172,$,$);\n#172=CARTESIAN_POINT('',(9.,0.,0.));\n";
+    let mapped = block_in_two_states(&[&twice]).replace(&cast_state(INCHES), "");
+    let unread = |text: &str, name: &str| text.replace(&format!("'{name}',#100"), &format!("'{name}',#103"));
+    for (text, nodes) in [(usages, 2), (mapped, 1)] {
+        let text = text.replace(TAIL, &(marks.clone() + "#103=CLOSED_SHELL('',());\n" + TAIL));
+        let (cast, mesh) = (unread(&text, "Cube"), unread(&unread(&text, "Cube"), "Raw"));
+        assert!(cast != text && mesh != cast);
+        let items = |imp: &StepImport| -> Vec<u64> { solidcraft_kernel_api::import::nodes(&imp.tree).iter().flat_map(|n| n.items.clone()).collect() };
+        for (unread, item) in [(&text, 101), (&cast, 102), (&mesh, 770)] {
+            for workers in [1, 8] {
+                let imp = step_import_with_workers(unread, workers).unwrap();
+                assert_eq!((imp.tree.len(), items(&imp)), (1, vec![item, item]), "{:?}", imp.warnings);
+                let with_bodies = solidcraft_kernel_api::import::nodes(&imp.tree).iter().filter(|n| !n.bodies.is_empty()).count();
+                assert_eq!(with_bodies, nodes);
+                let at: Vec<Vec3> = imp.bodies.iter().map(|b| measure(&b.body).unwrap().bbox.min).collect();
+                // The assembly turns the second one, and the mesh is 20 mm deep.
+                let second = if (item, nodes) == (770, 2) { 80.0 } else { 90.0 };
+                assert!(at[0].dist(Vec3::ZERO) < 1e-6 && at[1].dist(Vec3::new(second, 0.0, 0.0)) < 1e-6, "{at:?}");
+                let instead = "part 'Block': its state 'machined' could not be read, so 'cast' was imported instead".to_string();
+                assert_eq!(imp.warnings.contains(&instead), item != 101, "{:?}", imp.warnings);
+                // The same design opened again, also once every state can be read.
+                for text in [unread, &text] {
+                    let kept = step_import_of_design(text, Some(workers), None, true, &imp.tree).unwrap();
+                    assert_eq!((kept.tree.len(), items(&kept)), (1, vec![item, item]), "{:?}", kept.warnings);
+                }
+            }
+        }
+        // A design from before the reader knew states has the casting beside the assembly.
+        let then = step_import(&text.replace(CAST_IS_ALTERNATIVE, "").replace(CAST_FIRST, "")).unwrap();
+        assert_eq!(items(&then).len(), 3, "{:?}", then.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, true, &then.tree).unwrap().tree, then.tree);
+    }
+}
+
+/// A design made when each state came in as a part of its own is read again with both, one made now
+/// with one, and one that holds another state than the main one with that state.
+#[test]
+fn a_design_saved_with_every_state_as_a_part_keeps_them() {
+    let mesh = "#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n#91=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#40);\n\
+         #92=SHAPE_DEFINITION_REPRESENTATION(#94,#91);\n";
+    let lod = "#93=NAME_ATTRIBUTE('alternative shape representation',#92);\n";
+    let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, BOX_FACES, mesh, lod]);
+    let now = step_import_shared(&text).unwrap();
+    // As an older reader read the file: every shape and every state, or the states' best shapes.
+    let every_shape = step_import(&block_in_two_states(&[BOX_FACES, mesh])).unwrap();
+    let every_state = step_import(&block_in_two_states(&[BOX_FACES, mesh, lod])).unwrap();
+    assert_eq!([&now.bodies, &every_state.bodies, &every_shape.bodies].map(Vec::len), [1, 2, 3]);
+    let read = |saved: &[StepNode]| step_import_of_design(&text, None, None, true, saved).unwrap().tree.clone();
+    let without_items = |tree: &[StepNode]| tree.iter().cloned().map(|n| StepNode { items: Vec::new(), ..n }).collect::<Vec<_>>();
+    for old in [&every_shape.tree, &without_items(&every_shape.tree), &Vec::new()] {
+        assert_eq!(read(old), every_shape.tree);
+    }
+    assert_eq!(read(&every_state.tree), every_state.tree);
+    assert_eq!(read(&now.tree), now.tree);
+    // The casting came in alone, since no reader of its time could read the machined part, and stays.
+    let kept = step_import_of_design(&text, None, None, true, &every_state.tree[1..]).unwrap();
+    let place = |n: &StepNode| (n.name.clone(), n.items.clone(), n.bodies.clone());
+    assert_eq!(kept.tree.iter().map(place).collect::<Vec<_>>(), [("Block".to_string(), vec![102], vec![0])]);
+    assert_eq!(listed_states(&kept), [("machined", Some(2), false), ("cast", Some(1), true), ("cast", Some(1), false)]);
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+    assert_eq!(read(&kept.tree), kept.tree);
+}
+
+/// A view that nothing calls a state, such as a fixture beside the part machined and cast, is a part
+/// of its own. It does not stand for a state that cannot be read, and a design that holds it beside
+/// the casting holds one state.
+#[test]
+fn a_view_that_is_no_state_does_not_stand_for_one() {
+    let fixture = more_view(140, 53, "fixture", 142) + "#142=MANIFOLD_SOLID_BREP('Fixture',#100);\n";
+    let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, &fixture]);
+    let unread = text.replace("#101=MANIFOLD_SOLID_BREP('Cube',#100)", "#103=CLOSED_SHELL('',());\n#101=MANIFOLD_SOLID_BREP('Cube',#103)");
+    let items = |imp: &StepImport| imp.bodies.iter().map(|b| b.source_item).collect::<BTreeSet<u64>>();
+    assert_eq!(items(&step_import(&text).unwrap()), [101, 142].into());
+    let imp = step_import(&unread).unwrap();
+    assert_eq!(items(&imp), [102, 142].into(), "{:?}", imp.warnings);
+    let instead = "part 'Block': its state 'machined' could not be read, so 'cast' was imported instead".to_string();
+    assert!(imp.warnings.contains(&instead), "{:?}", imp.warnings);
+    assert_eq!(items(&step_import_of_design(&text, None, None, true, &imp.tree).unwrap()), [102, 142].into());
+    // An assembly that places the fixture places no state.
+    let placed = step_import(&text.replace(TAIL, &(mapping(143) + TAIL))).unwrap();
+    assert_eq!(items(&placed), [101, 142].into(), "{:?}", placed.warnings);
+}
+
+/// Which states a design holds is said for each part of the file: by the solid and the part's name,
+/// since two parts can share a solid. A state that no reader could read when the design was made
+/// stays out of it.
+#[test]
+fn a_design_holds_the_states_of_each_part_for_itself() {
+    // 'Cover' in two states, the main one before the block in the file: `#item`, and #906.
+    let cover = |item: u64| {
+        product(900, "Cover")
+            + &more_view(45, 903, "cover", item)
+            + "#906=MANIFOLD_SOLID_BREP('Flat',#100);\n#907=ADVANCED_BREP_SHAPE_REPRESENTATION('flat',(#906,#65),#20);\n\
+               #908=SHAPE_DEFINITION_REPRESENTATION(#904,#907);\n#47=MANIFOLD_SOLID_BREP('Cover',#100);\n"
+    };
+    let raw = more_view(140, 53, "raw", 142) + "#142=MANIFOLD_SOLID_BREP('Raw 2',#100);\n";
+    let marks = "#909=NAME_ATTRIBUTE('alternative shape representation',#908);\n#145=NAME_ATTRIBUTE('alternative shape representation',#144);\n";
+    for (more, unread, held) in [
+        // The cover shares the block's solid, or has one of its own. The block's casting is unread.
+        (cover(101), "'Raw',", vec![("Cover", 101), ("Block", 101), ("Cover", 906)]),
+        (cover(47), "'Raw',", vec![("Cover", 47), ("Block", 101), ("Cover", 906)]),
+        // The third state of a block held in the two others.
+        (raw, "'Raw 2',", vec![("Block", 101), ("Block", 102)]),
+    ] {
+        let then = block_in_two_states(&[&more, "#103=CLOSED_SHELL('',());\n"]);
+        let then = step_import(&then.replace(&format!("{unread}#100"), &format!("{unread}#103"))).unwrap();
+        let items =
+            |imp: &StepImport| -> Vec<(String, u64)> { imp.tree.iter().flat_map(|n| n.items.iter().map(|item| (n.name.clone(), *item))).collect() };
+        let held: Vec<(String, u64)> = held.into_iter().map(|(name, item)| (name.to_string(), item)).collect();
+        assert_eq!(items(&then), held, "{:?}", then.warnings);
+        let now = block_in_two_states(&[&more, marks, CAST_IS_ALTERNATIVE, CAST_FIRST]);
+        for workers in [1, 8] {
+            let kept = step_import_of_design(&now, Some(workers), None, true, &then.tree).unwrap();
+            assert_eq!(items(&kept), held, "{:?}", kept.warnings);
+        }
     }
 }
 

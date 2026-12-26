@@ -298,6 +298,10 @@ struct Matched {
     kept: Vec<(Vec<usize>, usize, u64)>,
 }
 
+/// In a stored tree, the STEP item of a body that stands in for one of several of its part, with
+/// nothing to say for which ([`stand_ins`]). Not 0, which is an item of an import from records.
+const NO_ITEM: u64 = u64::MAX;
+
 /// The STEP item of each of `node`'s bodies, as the stored tree says (`None` for a tree saved
 /// before items were kept, or one whose lists disagree).
 fn stored_items(node: &StepNode) -> Option<&[u64]> {
@@ -353,7 +357,7 @@ fn matched_bodies(stored: &[StepNode], imp: &StepImport, stored_names: &[String]
             let now = planned(b, imp);
             // Each stored body's solid, by its STEP item.
             let solids: Vec<(usize, Option<u64>)> = match stored_items(a) {
-                Some(items) => a.bodies.iter().copied().zip(items.iter().copied().map(Some)).collect(),
+                Some(items) => a.bodies.iter().copied().zip(items.iter().map(|item| Some(*item).filter(|item| *item != NO_ITEM))).collect(),
                 None if a.bodies.len() == now.len() => a.bodies.iter().copied().zip(now.iter().map(|(_, item)| Some(*item))).collect(),
                 None => a.bodies.iter().map(|old| (*old, None)).collect(),
             };
@@ -418,7 +422,8 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         return false;
     }
     let count = imp.bodies.len();
-    let Some(matched) = matched_bodies(components, imp, &f.body_names) else { return false };
+    let Some(mut matched) = matched_bodies(components, imp, &f.body_names) else { return false };
+    let stand_ins = stand_ins(&mut matched, imp);
     let stored_count = {
         let mut all = Vec::new();
         for n in components {
@@ -447,6 +452,11 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         .collect();
     // The tree as read, with a slot after the read's bodies for each stored body it lacks.
     let mut tree = imp.tree.clone();
+    for (path, at, item) in &stand_ins {
+        if let Some(stored) = node_at(&mut tree, path).and_then(|n| n.items.get_mut(*at)) {
+            *stored = *item;
+        }
+    }
     let mut slots = matched.by_new.clone();
     for (path, old, item) in &matched.kept {
         let Some(n) = node_at(&mut tree, path) else { continue };
@@ -479,6 +489,76 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         *stored = skip;
     }
     true
+}
+
+/// A stored body whose STEP item gives none now, where another shape or state of its part came in at
+/// the same place: that body takes its number and with it its name, and is no body beside it. Only
+/// one body for one: of several bodies of a part nothing says which is which, so the stored ones
+/// keep their numbers and names. Returns each such body's node, its place there and the item the
+/// tree names for it: the stored one, or [`NO_ITEM`]. The tree so goes on naming the design's own
+/// shape, and the design gets that back once a reader reads it.
+fn stand_ins(matched: &mut Matched, imp: &StepImport) -> Vec<(Vec<usize>, usize, u64)> {
+    let mut out = Vec::new();
+    if imp.representations.is_empty() {
+        return out;
+    }
+    // The parts that have each item in a shape that came in, and in one that did not. Parts can
+    // share an item: the one meant is the one whose other shape came in at the same place.
+    let mut shown: HashMap<(u64, bool), Vec<u64>> = HashMap::new();
+    for shape in &imp.representations {
+        for item in &shape.items {
+            shown.entry((*item, shape.used)).or_default().push(shape.part_id());
+        }
+    }
+    let parts = |item: u64, used: bool| shown.get(&(item, used)).into_iter().flatten().copied();
+    let mut lost: BTreeMap<&[usize], Vec<(usize, u64)>> = BTreeMap::new();
+    for (path, old, item) in &matched.kept {
+        lost.entry(path).or_default().push((*old, *item));
+    }
+    for (path, lost) in lost {
+        let mut node = path.split_first().and_then(|(first, rest)| Some((imp.tree.get(*first)?, rest)));
+        while let Some((n, [next, rest @ ..])) = node {
+            node = n.children.get(*next).map(|n| (n, rest));
+        }
+        let Some((node, _)) = node else { continue };
+        // Each part's stored bodies that are lost here, and its bodies that came in.
+        let mut here: BTreeMap<u64, (BTreeSet<(usize, u64)>, BTreeSet<usize>)> = BTreeMap::new();
+        for (old, item) in lost {
+            for part in parts(item, false) {
+                here.entry(part).or_default().0.insert((old, item));
+            }
+        }
+        for (at, item) in node.items.iter().enumerate() {
+            for part in parts(*item, true) {
+                here.entry(part).or_default().1.insert(at);
+            }
+        }
+        let free = |at: &usize| node.bodies.get(*at).and_then(|body| matched.by_new.get(*body)).is_some_and(Option::is_none);
+        // Nothing stands in for a shape that came in with its other bodies.
+        here.retain(|_, (lost, came)| !lost.is_empty() && came.iter().all(free));
+        let one_for_one = here.values().filter(|(lost, came)| lost.len() == 1 && came.len() == 1);
+        let pairs: BTreeSet<((usize, u64), usize)> = one_for_one.filter_map(|(lost, came)| Some((*lost.first()?, *came.first()?))).collect();
+        // Two parts can share the item that is lost, or the one that came in.
+        let (mut of_lost, mut of_came) = (HashMap::<usize, usize>::new(), HashMap::<usize, usize>::new());
+        for ((old, _), at) in &pairs {
+            *of_lost.entry(*old).or_default() += 1;
+            *of_came.entry(*at).or_default() += 1;
+        }
+        let mut unsaid: BTreeSet<usize> = here.values().flat_map(|(_, came)| came).copied().collect();
+        for ((old, item), at) in &pairs {
+            if (of_lost.get(old), of_came.get(at)) == (Some(&1), Some(&1))
+                && let Some(slot) = node.bodies.get(*at).and_then(|body| matched.by_new.get_mut(*body))
+            {
+                *slot = Some(*old);
+                out.push((path.to_vec(), *at, *item));
+                unsaid.remove(at);
+            }
+        }
+        out.extend(unsaid.into_iter().map(|at| (path.to_vec(), at, NO_ITEM)));
+    }
+    let named: BTreeSet<usize> = matched.by_new.iter().flatten().copied().collect();
+    matched.kept.retain(|(_, old, _)| !named.contains(old));
+    out
 }
 
 /// The node at `path` (child indices from the roots).
@@ -519,9 +599,10 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     #[cfg(target_arch = "wasm32")]
     let cores = 1usize;
     if targets.len() > 1 && cores > 1 && !solidcraft_doc::progress::cancelled() {
-        enum RealignPayload {
-            /// The text, and how the feature reads it (`Feature::closed_surface_models`).
-            Step(std::sync::Arc<str>, bool),
+        enum RealignPayload<'a> {
+            /// The text, and how the feature reads it (`Feature::closed_surface_models`, and the
+            /// product tree it kept).
+            Step(std::sync::Arc<str>, bool, &'a [solidcraft_kernel::StepNode]),
             Records(solidcraft_doc::SharedRecords),
         }
         // Deduplicate identical STEP or records payloads so shared imports decode once across worker threads.
@@ -529,7 +610,7 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
         let mut by_key: HashMap<(u8, u64, usize), Vec<usize>> = HashMap::new();
         let mut target_job: Vec<usize> = Vec::with_capacity(targets.len());
         for &idx in &targets {
-            let FeatureKind::Import { step, records, .. } = &doc.features[idx].kind else { continue };
+            let FeatureKind::Import { step, records, components, .. } = &doc.features[idx].kind else { continue };
             let closed_surface_models = doc.features[idx].closed_surface_models;
             let (key, payload) = match records {
                 Some(r) => {
@@ -541,14 +622,14 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
                     step.hash(&mut h);
                     (
                         (if closed_surface_models { 2u8 } else { 0u8 }, h.finish(), step.len()),
-                        RealignPayload::Step(step.clone(), closed_surface_models),
+                        RealignPayload::Step(step.clone(), closed_surface_models, components),
                     )
                 }
             };
             let found = by_key.get(&key).and_then(|jobs| {
                 jobs.iter().copied().find(|&j| match (&unique[j], &payload) {
-                    (RealignPayload::Step(a, ca), RealignPayload::Step(b, cb)) => {
-                        ca == cb && (std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+                    (RealignPayload::Step(a, ca, ta), RealignPayload::Step(b, cb, tb)) => {
+                        ca == cb && (std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()) && ta == tb
                     }
                     (RealignPayload::Records(a), RealignPayload::Records(b)) => a == b,
                     _ => false,
@@ -573,7 +654,9 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
                     return None;
                 }
                 match payload {
-                    RealignPayload::Step(step, closed) => solidcraft_doc::kernel::step_import_shared_with_workers_mode(step, inner, *closed).ok(),
+                    RealignPayload::Step(step, closed, saved) => {
+                        solidcraft_doc::kernel::step_import_of_design(step, Some(inner), None, *closed, saved).ok()
+                    }
                     RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared_with_workers(r, inner).ok(),
                 }
             })
@@ -584,7 +667,7 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
             unique
                 .iter()
                 .map(|payload| match payload {
-                    RealignPayload::Step(step, closed) => solidcraft_doc::kernel::step_import_selection_shared_mode(step, None, *closed).ok(),
+                    RealignPayload::Step(step, closed, saved) => solidcraft_doc::kernel::step_import_of_design(step, None, None, *closed, saved).ok(),
                     RealignPayload::Records(r) => solidcraft_doc::kernel::records_import_shared(r).ok(),
                 })
                 .collect()
@@ -604,11 +687,11 @@ pub(crate) fn realign_imports(doc: &mut solidcraft_doc::Document) -> Vec<std::sy
     let mut reads = Vec::with_capacity(targets.len());
     for idx in targets {
         let f = &mut doc.features[idx];
-        let FeatureKind::Import { step, records, .. } = &f.kind else { continue };
+        let FeatureKind::Import { step, records, components, .. } = &f.kind else { continue };
         // A file that doesn't read fails the feature when it is evaluated, which reports it.
         let Ok(imp) = (match records {
             Some(r) => solidcraft_doc::kernel::records_import_shared(r),
-            None => solidcraft_doc::kernel::step_import_selection_shared_mode(step, None, f.closed_surface_models),
+            None => solidcraft_doc::kernel::step_import_of_design(step, None, None, f.closed_surface_models, components),
         }) else {
             continue;
         };

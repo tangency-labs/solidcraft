@@ -2154,6 +2154,10 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
+    /// A STEP file that gives several shapes of a part, naming all but one as alternatives or as other
+    /// states of the part: every shape of each such part, and which ones the bodies come from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub representations: Vec<super::insert_step::StepRepresentation>,
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
