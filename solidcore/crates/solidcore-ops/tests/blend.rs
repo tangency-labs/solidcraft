@@ -45336,17 +45336,11 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// #39736: a curved blade that leans, on a cone: the foot of its inner end and the foot of the
-/// side that leans away, rounded together. Their rails meet the upright edge between them at
-/// two heights, and the patch that closes the gap was cut on the blade's side continued as its
-/// mirror image, off the straight continuation the rounds run on. Each round alone, and the
-/// inner end with the other side, always built.
-#[test]
-fn issue_39736_two_feet_of_a_leaning_curved_blade_rounded_together() {
+/// #39736's part: a curved blade that leans, joined to a cone. `lean` is the way it leans, 1
+/// or -1.
+fn leaning_curved_blade(scale: f64, lean: f64) -> Body {
     use solidcore_ops::sweep::{loft, revolve};
     use solidcore_ops::{boolean::boolean, BooleanOp};
-    all_fixes();
-
     let outline = |points: &[[f64; 3]], scale: f64| -> Vec<Curve> {
         let at = |i: usize| points[i % points.len()].map(|c| c * scale);
         (0..points.len())
@@ -45356,78 +45350,87 @@ fn issue_39736_two_feet_of_a_leaning_curved_blade_rounded_together() {
             })
             .collect()
     };
-    // `lean` is the way the blade leans, 1 or -1
-    let part = |scale: f64, lean: f64| -> Body {
-        let half_hub = [
-            [0.0, 0.0, 0.0],
-            [40.0, 0.0, 0.0],
-            [8.0, 0.0, 30.0],
-            [0.0, 0.0, 30.0],
+    let half_hub = [
+        [0.0, 0.0, 0.0],
+        [40.0, 0.0, 0.0],
+        [8.0, 0.0, 30.0],
+        [0.0, 0.0, 30.0],
+    ];
+    let hub = revolve(
+        &outline(&half_hub, scale),
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        2.0 * PI,
+        true,
+    )
+    .unwrap();
+    // a section 2 wide at the distance y from the axis, its top moved over by `over`
+    let section = |y: f64, [low, high]: [f64; 2], over: f64| {
+        let over = over * lean;
+        let corners = [
+            [1.0, y, low],
+            [-1.0, y, low],
+            [-1.0 - over, y, high],
+            [1.0 - over, y, high],
         ];
-        let hub = revolve(
-            &outline(&half_hub, scale),
-            [0.0; 3],
-            [0.0, 0.0, 1.0],
-            2.0 * PI,
-            true,
-        )
-        .unwrap();
-        // a section 2 wide at the distance y from the axis, its top moved over by `over`
-        let section = |y: f64, [low, high]: [f64; 2], over: f64| {
-            let over = over * lean;
-            let corners = [
-                [1.0, y, low],
-                [-1.0, y, low],
-                [-1.0 - over, y, high],
-                [1.0 - over, y, high],
-            ];
-            outline(&corners, scale)
-        };
-        let blade = loft(
-            &[
-                section(10.0, [0.0, 34.0], 10.0),
-                section(20.0, [0.0, 28.0], 4.0),
-                section(38.0, [-4.0, 8.0], 0.0),
-            ],
-            2,
-            true,
-        )
-        .unwrap();
-        boolean(hub, blade, BooleanOp::Union).unwrap().unwrap()
+        outline(&corners, scale)
     };
-    // the foot edges: of the inner end, and of the sides at -X and +X, by their middles
-    let feet = |b: &Body, scale: f64| -> [usize; 3] {
-        let order = b.own_order();
-        let samples = b.edge_samples(&order, &[0.0, 0.25, 0.5, 1.0]).unwrap();
-        let foot = |p: &[f64; 3]| {
-            let [x, y, z] = p.map(|c| c / scale);
-            (z - (37.5 - 0.9375 * x.hypot(y))).abs() < 1e-3
-        };
-        let on_foot: Vec<(usize, [f64; 3])> = (0..samples.len())
-            .filter(|&e| samples[e].len() == 4 && samples[e].iter().all(foot))
-            .map(|e| (e, samples[e][2].map(|c| c / scale)))
-            .collect();
-        let end = on_foot
-            .iter()
-            .find(|(_, p)| (p[1] - 10.0).abs() < 1e-6)
-            .unwrap()
-            .0;
-        let mut sides: Vec<_> = on_foot
-            .iter()
-            .filter(|(_, p)| p[1] > 12.0 && p[1] < 37.0)
-            .collect();
-        sides.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
-        assert_eq!(sides.len(), 2, "{on_foot:?}");
-        [end, sides[0].0, sides[1].0]
+    let blade = loft(
+        &[
+            section(10.0, [0.0, 34.0], 10.0),
+            section(20.0, [0.0, 28.0], 4.0),
+            section(38.0, [-4.0, 8.0], 0.0),
+        ],
+        2,
+        true,
+    )
+    .unwrap();
+    boolean(hub, blade, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The foot edges of [`leaning_curved_blade`]: of the inner end, and of the sides at -X and +X,
+/// by their middles.
+fn leaning_blade_feet(b: &Body, scale: f64) -> [usize; 3] {
+    let order = b.own_order();
+    let samples = b.edge_samples(&order, &[0.0, 0.25, 0.5, 1.0]).unwrap();
+    let foot = |p: &[f64; 3]| {
+        let [x, y, z] = p.map(|c| c / scale);
+        (z - (37.5 - 0.9375 * x.hypot(y))).abs() < 1e-3
     };
+    let on_foot: Vec<(usize, [f64; 3])> = (0..samples.len())
+        .filter(|&e| samples[e].len() == 4 && samples[e].iter().all(foot))
+        .map(|e| (e, samples[e][2].map(|c| c / scale)))
+        .collect();
+    let end = on_foot
+        .iter()
+        .find(|(_, p)| (p[1] - 10.0).abs() < 1e-6)
+        .unwrap()
+        .0;
+    let mut sides: Vec<_> = on_foot
+        .iter()
+        .filter(|(_, p)| p[1] > 12.0 && p[1] < 37.0)
+        .collect();
+    sides.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+    assert_eq!(sides.len(), 2, "{on_foot:?}");
+    [end, sides[0].0, sides[1].0]
+}
+
+/// #39736: a curved blade that leans, on a cone: the foot of its inner end and the foot of the
+/// side it leans over, rounded together. Their rails meet the upright edge between them at
+/// two heights, and the patch that closes the gap was cut on the blade's side continued as its
+/// mirror image, off the straight continuation the rounds run on. Each round alone, and the
+/// inner end with the other side, always built.
+#[test]
+fn issue_39736_two_feet_of_a_leaning_curved_blade_rounded_together() {
+    all_fixes();
 
     for (scale, lean, sizes) in [
         (1.0, 1.0, &[0.15, 0.8][..]),
         (1.0, -1.0, &[0.3]),
         (1000.0, 1.0, &[0.3]),
     ] {
-        let base = part(scale, lean);
-        let [end, low_x, high_x] = feet(&base, scale);
+        let base = leaning_curved_blade(scale, lean);
+        let [end, low_x, high_x] = leaning_blade_feet(&base, scale);
         // the side the blade leans to, and the one it leans away from
         let (under, over) = if lean > 0.0 {
             (low_x, high_x)
@@ -45469,6 +45472,28 @@ fn issue_39736_two_feet_of_a_leaning_curved_blade_rounded_together() {
             assert!(
                 (three - pairs).abs() < 1e-5,
                 "scale={scale} lean={lean} r={r}: {three}, want {pairs}"
+            );
+        }
+    }
+}
+
+/// #39736: chamfers on the same feet, picked together, stay refused where the gap between them
+/// needs the blade's side carried on straight. Chamfers that meet on one face get one offset for
+/// the whole edge (#41144): let through at these sizes, they would come out 6 to 8% too small
+/// without a word.
+#[test]
+fn issue_39736_two_feet_of_a_leaning_curved_blade_chamfered_together_stay_refused() {
+    all_fixes();
+    let base = leaning_curved_blade(1.0, 1.0);
+    let [end, under, over] = leaning_blade_feet(&base, 1.0);
+    for edges in [&[end, under][..], &[end, under, over]] {
+        for d in [0.4, 0.8] {
+            let b = base.copy().unwrap();
+            let sizes = vec![d; edges.len()];
+            let made = blend(&b, Blend::Chamfer, edges, &sizes, &[], Corners::Filled);
+            assert!(
+                matches!(made, Err(Error::BlendFailed { .. })),
+                "edges={edges:?} d={d}: {made:?}"
             );
         }
     }

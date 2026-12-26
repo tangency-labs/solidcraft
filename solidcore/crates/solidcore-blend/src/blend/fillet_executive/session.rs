@@ -5367,16 +5367,16 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 // the corner code notes into its own identities, replayed into the
                 // executive's record.
                 let mut note = ErrorInfo::default();
-                // Not upstream (#39736): a mitre's gap is cut, and then patched, on its side face
-                // carried on straight where the mitre's end lies on that and off the surface
-                // held for the face. Under a global merge the side cut is left as it was.
+                // Not upstream (#39736): a gap between two mitred rounds is cut, and then
+                // patched, on its side face carried on straight where the mitre's end lies on
+                // that and off the surface held for the face. Under a global merge the side cut is left as it was.
                 if !context.do_global_merge {
                     match corner.straight_gap_side(
                         context.k,
                         context.target,
                         context.pseudo,
                         edge,
-                        context.lookup.extended_surfaces,
+                        &context.lookup,
                     ) {
                         Ok(Some(side)) => context.lookup.straight_side = Some(side),
                         Err(e) if e.is_cancelled() => return Err(e),
