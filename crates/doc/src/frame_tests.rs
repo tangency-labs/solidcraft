@@ -1008,6 +1008,50 @@ fn a_joint_that_no_longer_meets_fails_by_name() {
     }
 }
 
+/// The K joint with a top member closing the triangle: its three joints, the K joint first for a
+/// pick near it, the corners at equal distance by their line indices.
+#[test]
+fn joints_in_plane_lists_the_k_joint_and_corners() {
+    let lines = vec![
+        ("chord", (-500.0, 0.0), (500.0, 0.0)),
+        ("b1", (0.0, 0.0), (300.0, 300.0)),
+        ("b2", (0.0, 0.0), (-300.0, 300.0)),
+        ("top", (-300.0, 300.0), (300.0, 300.0)),
+    ];
+    let (doc, model, id) = joint_design(&[(shs("SHS 100x100x5"), "XY", lines)], &["chord", "b1", "b2"], serde_json::json!({}));
+    let f = doc.feature(id).unwrap();
+    let crate::FeatureKind::FrameJointPlate { joints, .. } = &f.kind else { panic!("a joint plate") };
+    let crate::PlaneRef::Face { plane, name, anchor, .. } = joints[0].plane.clone() else { panic!("a face") };
+    let picked = crate::PlaneRef::Face { plane, at: Vec3::new(10.0, 0.0, 50.0), name, anchor, centred: false };
+    let found = crate::joint_plate::joints_in_plane(&doc, &doc.evaluation_values(), &model.state_before(id), f.component, &picked).unwrap();
+    let member = joints[0].members[0].member.feature;
+    let names: Vec<Vec<&str>> = found
+        .iter()
+        .map(|joint| {
+            assert!(joint.iter().all(|m| m.feature == member), "{found:?}");
+            joint.iter().map(|m| m.line.as_str()).collect()
+        })
+        .collect();
+    assert_eq!(names, [vec!["chord", "b1", "b2"], vec!["b1", "top"], vec!["b2", "top"]]);
+}
+
+/// A round brace at the K joint is no member the plate takes: no joint offered holds it, and the
+/// chord and the square brace are still a joint.
+#[test]
+fn joints_in_plane_leaves_out_members_the_plate_cant_take() {
+    let chs = serde_json::json!({"source": "library", "profile": {"size": "CHS 48.3x3.2"}});
+    let square = vec![("chord", (-500.0, 0.0), (500.0, 0.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = [(shs("SHS 100x100x5"), "XY", square), (chs, "XY", vec![("b1", (0.0, 0.0), (300.0, 300.0))])];
+    let (doc, model, id) = joint_design(&members, &["chord", "b2"], serde_json::json!({}));
+    let f = doc.feature(id).unwrap();
+    let crate::FeatureKind::FrameJointPlate { joints, .. } = &f.kind else { panic!("a joint plate") };
+    let crate::PlaneRef::Face { plane, name, anchor, .. } = joints[0].plane.clone() else { panic!("a face") };
+    let picked = crate::PlaneRef::Face { plane, at: Vec3::new(10.0, 0.0, 50.0), name, anchor, centred: false };
+    let found = crate::joint_plate::joints_in_plane(&doc, &doc.evaluation_values(), &model.state_before(id), f.component, &picked).unwrap();
+    let names: Vec<Vec<&str>> = found.iter().map(|j| j.iter().map(|m| m.line.as_str()).collect()).collect();
+    assert_eq!(names, [vec!["chord", "b2"]]);
+}
+
 /// The checks of the K joint with `extra` settings, as (level, text).
 fn k_joint_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Level, String)> {
     let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
@@ -1074,7 +1118,7 @@ fn joint_plate_checks_warn_of_an_arc_refused_and_a_cutback_limited() {
     joints[0].members[1].reach = Some("400".into());
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
-    let arc = crate::joint_plate::Check { level: warn, text: "Arc refused: the corners don't sit on one circle; straight edges used".into() };
+    let arc = crate::joint_plate::Check::new(warn, "Arc refused: the corners don't sit on one circle; straight edges used");
     assert!(checks.contains(&arc), "{checks:?}");
     let limited = (warn, "Corner cut-back limited by a short edge".to_string());
     assert!(k_joint_checks(serde_json::json!({"cutback": "200"})).contains(&limited));
@@ -1245,4 +1289,510 @@ fn joint_plate_checks_name_a_member_without_holes() {
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
     assert!(!checks.iter().any(|c| c.text.starts_with("No holes fit")), "{checks:?}");
+}
+
+/// Under a rule set's Enforce a member with no hole is an Error, and the plate is refused like a
+/// broken limit; under Warn only it stays a Warn and the plate builds. Fitting the reach to the
+/// holes changes neither: no reach gives lines off the flat face a hole.
+#[test]
+fn enforce_refuses_a_member_without_holes() {
+    use crate::joint_plate::Level;
+    for (mode, level, fit) in
+        [("enforce", Level::Error, None), ("warn", Level::Warn, None), ("enforce", Level::Error, Some(2)), ("warn", Level::Warn, Some(2))]
+    {
+        let mut extra = eurocode_k_joint(mode, "65");
+        extra["lines"] = "two".into();
+        extra["gauge"] = "70".into();
+        extra["fit_holes"] = fit.into();
+        let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+        let f = doc.feature(id).unwrap();
+        let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+        let bare: Vec<_> = checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).collect();
+        assert!(!bare.is_empty() && bare.iter().all(|c| c.level == level), "{mode}: {checks:?}");
+        assert!(checks.iter().all(|c| !c.text.starts_with("Can't fit ")), "{mode}: {checks:?}");
+        let error = error_of(&model, id);
+        if mode == "enforce" {
+            assert!(error.contains("No holes fit on chord: "), "{error}");
+        } else {
+            assert!(!joint_plate_bodies(&model, id).is_empty());
+        }
+    }
+}
+
+/// The Eurocode rule set as a joint plate stores it: M20, Typical, 8.8, EXC2, P1, drilled, exposed,
+/// in `mode`.
+fn eurocode_rules(mode: &str) -> serde_json::Value {
+    let snapshot = crate::joint_rules::snapshot(crate::joint_rules::Set::Eurocode).unwrap();
+    serde_json::json!({"snapshot": snapshot, "mode": mode, "preset": "typical", "bolt": "M20", "bolt_grade": "8.8",
+        "exc": "exc2", "edge_grade": "p1", "holes": "drilled", "exposed": true})
+}
+
+/// The K joint's plate (t 10 on SHS walls 5) with one hole line at M20's d₀ 22, e 35, p `pitch`,
+/// end clearance 35, under the Eurocode set in `mode`.
+fn eurocode_k_joint(mode: &str, pitch: &str) -> serde_json::Value {
+    serde_json::json!({"lines": "one", "hole_diameter": "22", "edge_distance": "35", "pitch": pitch, "end_clearance": "35",
+        "rules": eurocode_rules(mode)})
+}
+
+/// The checks of the K joint with `extra` that a rule applies to: (level, text, clause).
+fn k_joint_rule_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Level, String, String)> {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    checks.into_iter().filter_map(|c| Some((c.level, c.text, c.clause?))).collect()
+}
+
+/// The warning feature `id`'s evaluation gave, or "".
+fn warning_of(model: &crate::Model, id: u64) -> String {
+    model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone()).unwrap_or_default()
+}
+
+/// The K joint under Eurocode at the Typical spacings for M20 (e 35, p 65, gauge 55, end 35):
+/// the set named first, then every limit met with its clause; a pitch under 2.2 d₀ is a Warn
+/// under Warn only, and the plate still builds with a warning.
+#[test]
+fn eurocode_checks_on_the_k_joint() {
+    use crate::joint_plate::Level;
+    let mut extra = eurocode_k_joint("warn", "65");
+    extra["lines"] = "two".into();
+    extra["gauge"] = "55".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    assert!(!joint_plate_bodies(&model, id).is_empty());
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let head = &checks[0];
+    assert_eq!(head.level, Level::Info);
+    assert_eq!(head.text, "Eurocode rules, EN 1993-1-8:2005 + EN 1090-2:2018 (draft: not yet signed off against the standards)");
+    assert_eq!(head.edition.as_deref(), Some("EN 1993-1-8:2005 + EN 1090-2:2018"));
+    let limits: Vec<_> = checks.iter().filter(|c| c.clause.is_some()).collect();
+    let t11 = "EN 1090-2 6.6.1 Table 11";
+    for c in &limits {
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert_eq!(c.confidence, Some(crate::joint_rules::Confidence::Checked), "{c:?}");
+        let edition = if c.clause.as_deref() == Some(t11) { "EN 1090-2:2018" } else { "EN 1993-1-8:2005" };
+        assert_eq!(c.edition.as_deref(), Some(edition), "{c:?}");
+    }
+    let got: Vec<(&str, &str)> = limits.iter().map(|c| (c.text.as_str(), c.clause.as_deref().unwrap_or(""))).collect();
+    let t33 = "EN 1993-1-8 Table 3.3";
+    assert_eq!(
+        got,
+        [
+            ("hole 22 mm = M20 + 2 mm", t11),
+            ("edge distance 35 mm ≥ 1.2 d₀ = 26.4 mm", t33),
+            ("edge distance 35 mm ≤ 4t + 40 = 60 mm for t = 5 mm", t33),
+            ("pitch 65 mm ≥ 2.2 d₀ = 48.4 mm", t33),
+            ("pitch 65 mm ≤ min(14t, 200) = 70 mm for t = 5 mm", t33),
+            ("gauge 55 mm ≥ 2.4 d₀ = 52.8 mm", t33),
+            ("end clearance 35 mm ≥ 1.2 d₀ = 26.4 mm", "EN 1993-1-8 1.5"),
+        ]
+    );
+    assert_eq!(warning_of(&model, id), "");
+    // A pitch of 40 breaks 2.2 d₀ = 48.4: kept and marked under Warn only.
+    extra["pitch"] = "40".into();
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    assert!(!joint_plate_bodies(&model, id).is_empty());
+    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+    let broken =
+        (Level::Warn, "pitch 40 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm".to_string(), t33.to_string());
+    let checks = k_joint_rule_checks(extra.clone());
+    assert!(checks.contains(&broken), "{checks:?}");
+    assert_eq!(checks.iter().filter(|c| c.0 == Level::Warn).count(), 1, "{checks:?}");
+    // An edge of 20 breaks 1.2 d₀ too: two breaks.
+    extra["edge_distance"] = "20".into();
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks");
+    // Not exposed: no greatest edge distance.
+    extra["rules"]["exposed"] = false.into();
+    let checks = k_joint_rule_checks(extra);
+    assert!(checks.iter().any(|c| c.1.starts_with("edge distance 20 mm is under")), "{checks:?}");
+    assert!(!checks.iter().any(|c| c.1.contains("4t + 40")), "{checks:?}");
+}
+
+/// The hole is held to the bolt's: an M20 plate whose stored hole is edited to 18 mm (as
+/// `timeline.edit` or a parameter can) breaks EN 1090-2 Table 11 rather than passing the d₀ limits
+/// at 18; a Warn under Warn only, and the feature fails under Enforce.
+#[test]
+fn joint_plate_hole_must_be_the_bolts_normal_hole() {
+    use crate::joint_plate::Level;
+    let text = "hole 18 mm isn't M20's normal round hole 22 mm (EN 1090-2 6.6.1 Table 11); make it 22 mm";
+    let mut extra = eurocode_k_joint("warn", "65");
+    extra["hole_diameter"] = "18".into();
+    let checks = k_joint_rule_checks(extra.clone());
+    assert!(checks.contains(&(Level::Warn, text.to_string(), "EN 1090-2 6.6.1 Table 11".to_string())), "{checks:?}");
+    extra["rules"]["mode"] = "enforce".into();
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra);
+    assert!(error_of(&model, id).contains(text), "{}", error_of(&model, id));
+    assert!(!model.state().bodies.iter().any(|b| b.feature == id));
+}
+
+/// t in Table 3.3 is the thinner of the plate and the tube walls: a 10 mm plate on 5 mm walls
+/// takes 14 × 5 = 70 as the greatest pitch, not 14 × 10 = 140; a 4 mm plate takes 56.
+#[test]
+fn t_is_the_thinner_of_plate_and_wall() {
+    use crate::joint_plate::Level;
+    let t33 = "EN 1993-1-8 Table 3.3".to_string();
+    let wall = (Level::Ok, "pitch 65 mm ≤ min(14t, 200) = 70 mm for t = 5 mm".to_string(), t33.clone());
+    let checks = k_joint_rule_checks(eurocode_k_joint("warn", "65"));
+    assert!(checks.contains(&wall), "{checks:?}");
+    let mut thin = eurocode_k_joint("warn", "65");
+    thin["thickness"] = "4".into();
+    let plate =
+        (Level::Warn, "pitch 65 mm is over min(14t, 200) = 56 mm for t = 4 mm (EN 1993-1-8 Table 3.3); make it at most 56 mm".to_string(), t33);
+    let checks = k_joint_rule_checks(thin);
+    assert!(checks.contains(&plate), "{checks:?}");
+}
+
+/// The rest of the Eurocode checks on the K joint (M20, d₀ 22, plate 10 on walls 5, Warn only):
+/// - two staggered lines at gauge 36 and pitch 54: the gauge meets 1.2 d₀ = 26.4, but the holes of
+///   the two lines are √(36² + 27²) = 45 apart, under 2.4 d₀ = 52.8 (note 5);
+/// - punched holes with 8.8 bolts and P3 edges: 10 ≤ d₀ = 22 passes, with the 8.8 note (EXC2) and
+///   the P3 note;
+/// - M12 (d₀ 13) punched through braces of 20 mm wall: the thickest part, 20, breaks d₀ = 13,
+///   though the plate (10) and t (5) are under it; with 4.6 bolts and P1 edges, no notes;
+/// - under EXC3, punched holes get an unconfirmed note on what the class asks of them.
+#[test]
+fn rule_checks_cover_staggered_lines_punching_and_notes() {
+    use crate::joint_plate::Level;
+    let (note5, punch) = ("EN 1993-1-8 Table 3.3 note 5".to_string(), "EN 1090-2 6.6.3".to_string());
+    let mut extra = eurocode_k_joint("warn", "54");
+    extra["lines"] = "two".into();
+    extra["pattern"] = "staggered".into();
+    extra["gauge"] = "36".into();
+    extra["rules"]["holes"] = "punched".into();
+    extra["rules"]["edge_grade"] = "p3".into();
+    let checks = k_joint_rule_checks(extra);
+    let want = [
+        (Level::Ok, "gauge 36 mm ≥ 1.2 d₀ = 26.4 mm".to_string(), note5.clone()),
+        (
+            Level::Warn,
+            "staggered hole spacing 45 mm is under 2.4 d₀ = 52.8 mm (EN 1993-1-8 Table 3.3 note 5); make the gauge or the pitch larger, for at least 52.8 mm"
+                .to_string(),
+            note5,
+        ),
+        (Level::Ok, "punched holes: thickness 10 mm ≤ 1 d₀ = 22 mm".to_string(), punch.clone()),
+        (
+            Level::Info,
+            "Punched holes not reamed don't suit fatigue loading, slip-resistant joints or lap joints with 8.8 bolts (EXC2)".to_string(),
+            punch.clone(),
+        ),
+        (
+            Level::Info,
+            "Edge grade P3 needs edges rounded to a radius of at least 2 mm; the plate's edges are drawn square".to_string(),
+            "ISO 8501-3 Table 1".to_string(),
+        ),
+    ];
+    for w in &want {
+        assert!(checks.contains(w), "{w:?} in {checks:?}");
+    }
+    assert_eq!(checks.iter().filter(|c| c.0 != Level::Ok).count(), 3, "{checks:?}");
+
+    // M12 punched through 20 mm brace walls, 4.6 bolts, P1 edges.
+    let mut extra = eurocode_k_joint("warn", "65");
+    extra["hole_diameter"] = "13".into();
+    extra["rules"]["bolt"] = "M12".into();
+    extra["rules"]["holes"] = "punched".into();
+    extra["rules"]["bolt_grade"] = "4.6".into();
+    let thick = serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "100", "height": "100", "wall": "20", "outer_radius": "10"}});
+    let (doc, model, id) = k_joint(Some((thick, "XY")), (0.0, 0.0), extra);
+    let f = doc.feature(id).unwrap();
+    let checks: Vec<_> = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id))
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| Some((c.level, c.text, c.clause?)))
+        .collect();
+    let broken = (Level::Warn, "punched holes: thickness 20 mm is over 1 d₀ = 13 mm (EN 1090-2 6.6.3); drill the holes".to_string(), punch.clone());
+    assert!(checks.contains(&broken), "{checks:?}");
+    let (warns, infos): (Vec<_>, Vec<_>) = checks.iter().filter(|c| c.0 != Level::Ok).partition(|c| c.0 == Level::Warn);
+    assert_eq!(warns, [&broken], "{checks:?}");
+    assert!(infos.is_empty(), "no 4.6 punching note, no P1 note: {checks:?}");
+    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+
+    // Punched under EXC3.
+    let mut extra = eurocode_k_joint("warn", "65");
+    extra["rules"]["holes"] = "punched".into();
+    extra["rules"]["exc"] = "exc3".into();
+    let checks = k_joint_rule_checks(extra);
+    let exc3 = "EXC3: what EN 1090-2 6.6.3 asks of punched holes in this class (reaming) isn't confirmed here; check it by hand";
+    assert!(checks.contains(&(Level::Info, exc3.to_string(), punch)), "{checks:?}");
+}
+
+/// Note 5 holds every pair of staggered holes, two of one line too: at pitch 50 and gauge 48 the
+/// diagonal pairs are √(48² + 25²) = 54.12 apart, over 2.4 d₀ = 52.8, but the holes of one line are
+/// 50 apart, under it.
+#[test]
+fn staggered_lines_hold_the_holes_of_one_line_to_note_5() {
+    use crate::joint_plate::Level;
+    let mut extra = eurocode_k_joint("warn", "50");
+    extra["lines"] = "two".into();
+    extra["pattern"] = "staggered".into();
+    extra["gauge"] = "48".into();
+    let checks = k_joint_rule_checks(extra);
+    let broken = (
+        Level::Warn,
+        "staggered hole spacing 50 mm is under 2.4 d₀ = 52.8 mm (EN 1993-1-8 Table 3.3 note 5); make the gauge or the pitch larger, for at least 52.8 mm"
+            .to_string(),
+        "EN 1993-1-8 Table 3.3 note 5".to_string(),
+    );
+    assert!(checks.contains(&broken), "{checks:?}");
+}
+
+/// A hole edited under the bolt's normal one doesn't lower the limits on d₀ (Warn only): M20 with
+/// an 18 mm hole still holds the pitch to 2.2 × 22 = 48.4, so 42 is a break, not a pass of
+/// 2.2 × 18 = 39.6.
+#[test]
+fn an_edited_smaller_hole_keeps_the_bolts_limits() {
+    use crate::joint_plate::Level;
+    let mut extra = eurocode_k_joint("warn", "42");
+    extra["hole_diameter"] = "18".into();
+    let checks = k_joint_rule_checks(extra);
+    let broken = (
+        Level::Warn,
+        "pitch 42 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm".to_string(),
+        "EN 1993-1-8 Table 3.3".to_string(),
+    );
+    assert!(checks.contains(&broken), "{checks:?}");
+}
+
+/// Review Focus 1: an Enforce plate that builds on SHS walls of 5 fails on rebuild when the
+/// members thin to 4 mm walls (greatest pitch 14 × 4 = 56 under the plate's 65), with the break and
+/// its fix; the members still build; Warn only builds it again, with a warning.
+#[test]
+fn enforce_plate_fails_on_rebuild_when_a_wall_thins() {
+    let (mut doc, model, id) = k_joint(None, (0.0, 0.0), eurocode_k_joint("enforce", "65"));
+    assert_eq!(joint_plate_bodies(&model, id).len(), 1);
+    assert_eq!(warning_of(&model, id), "");
+    // The wall edited on the standard size, as the member's dialog edits a dimension: the body
+    // keeps its name, so the plate's face is still found.
+    let member = doc.features.iter().find(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).unwrap().id;
+    let Some(crate::FeatureKind::FrameMember { profile: crate::frame::MemberProfile::Library { profile }, .. }) =
+        doc.feature_mut(member).map(|f| &mut f.kind)
+    else {
+        panic!("a library member")
+    };
+    profile.dims.insert("wall".into(), "4".into());
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let error = error_of(&model, id);
+    let want = "pitch 65 mm is over min(14t, 200) = 56 mm for t = 4 mm (EN 1993-1-8 Table 3.3); make it at most 56 mm: edit the plate, or switch to Warn only";
+    assert!(error.contains(want), "{error}");
+    assert!(model.results.iter().filter(|r| r.id != id).all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!(model.state().bodies.iter().any(|b| b.feature == member));
+    assert!(!model.state().bodies.iter().any(|b| b.feature == id));
+    let Some(crate::FeatureKind::FrameJointPlate { rules: Some(rules), .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!("rules") };
+    rules.mode = crate::joint_rules::Mode::Warn;
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert_eq!(joint_plate_bodies(&model, id).len(), 1);
+    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+}
+
+/// The saved joint plate feature's JSON in `json`, a saved design.
+fn saved_joint_plate(json: &mut serde_json::Value) -> &mut serde_json::Value {
+    fn path(v: &serde_json::Value, at: String) -> Option<String> {
+        match v {
+            serde_json::Value::Object(o) if o.get("type").and_then(|t| t.as_str()) == Some("frame_joint_plate") => Some(at),
+            serde_json::Value::Object(o) => o.iter().find_map(|(k, v)| path(v, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")))),
+            serde_json::Value::Array(a) => a.iter().enumerate().find_map(|(i, v)| path(v, format!("{at}/{i}"))),
+            _ => None,
+        }
+    }
+    let at = path(json, String::new()).expect("a saved joint plate");
+    json.pointer_mut(&at).unwrap()
+}
+
+/// Review Focus 2: a plate saved before rule sets (no `rules`) saves no `rules` key, and reloads
+/// to the same feature and bodies.
+#[test]
+fn a_plate_without_rules_round_trips_unchanged() {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let saved = saved_joint_plate(&mut json);
+    assert!(saved.as_object().is_some_and(|o| !o.contains_key("rules")), "{saved}");
+    let back = crate::Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.feature(id).map(|f| &f.kind), doc.feature(id).map(|f| &f.kind));
+    let mut reloaded = crate::Model::new();
+    reloaded.evaluate(&back);
+    let volumes = |m: &crate::Model| joint_plate_bodies(m, id).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    assert_eq!(volumes(&reloaded), volumes(&model));
+}
+
+/// A plate with the Eurocode set saves it and reloads to the same feature.
+#[test]
+fn a_plate_with_rules_round_trips() {
+    let (doc, _, id) = k_joint(None, (0.0, 0.0), eurocode_k_joint("enforce", "65"));
+    let Some(crate::FeatureKind::FrameJointPlate { rules: Some(rules), .. }) = doc.feature(id).map(|f| &f.kind) else { panic!("rules") };
+    assert_eq!(rules.bolt, "M20");
+    let back = crate::Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.feature(id), doc.feature(id));
+}
+
+/// Review Focus 3: a rebuild reads the plate's stored snapshot, not the built-in table: an edge
+/// factor of 2.0 in the saved design makes e 35 break 2 d₀ = 44 mm.
+#[test]
+fn rebuild_uses_the_stored_snapshot() {
+    use crate::joint_plate::Level;
+    let (doc, _, id) = k_joint(None, (0.0, 0.0), eurocode_k_joint("warn", "65"));
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let saved = saved_joint_plate(&mut json);
+    saved["rules"]["snapshot"]["edge_min"]["value"] = 2.0.into();
+    let back = crate::Document::from_json(&json.to_string()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&back);
+    let f = back.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&back, &back.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let edge = checks.iter().find(|c| c.text.starts_with("edge distance 35 mm is under")).unwrap_or_else(|| panic!("{checks:?}"));
+    assert_eq!(edge.level, Level::Warn);
+    assert_eq!(edge.text, "edge distance 35 mm is under 2 d₀ = 44 mm (EN 1993-1-8 Table 3.3); make it at least 44 mm");
+    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+}
+
+/// Company set "Acme" on the Eurocode set, changed by `change`.
+fn acme(change: impl FnOnce(&mut crate::joint_rules::Company)) -> crate::joint_rules::Company {
+    let mut c = crate::joint_rules::Company {
+        name: "Acme".into(),
+        base: crate::joint_rules::Set::Eurocode,
+        edge_factor: 1.0,
+        pitch_factor: 1.0,
+        bolts: Vec::new(),
+        thicknesses: Vec::new(),
+        punching: true,
+    };
+    change(&mut c);
+    c
+}
+
+/// [`eurocode_k_joint`] with the snapshot `company` resolves to.
+fn company_k_joint(mode: &str, pitch: &str, company: &crate::joint_rules::Company) -> serde_json::Value {
+    let mut extra = eurocode_k_joint(mode, pitch);
+    extra["rules"]["snapshot"] = serde_json::to_value(crate::joint_rules::resolve(company).unwrap()).unwrap();
+    extra
+}
+
+/// A company set's restrictions on the K joint (M20, plate 10, drilled): a bolt outside its list, a
+/// plate thickness outside its list and punching it forbids are each the one break, citing the set
+/// by name with no edition: an error that fails the plate under Enforce, a warning under Warn only.
+#[test]
+fn company_restrictions_are_checked() {
+    use crate::joint_plate::{Check, Level};
+    let cases: [(_, fn(&mut serde_json::Value), _); 3] = [
+        (acme(|c| c.bolts = vec!["M16".into(), "M24".into()]), |_| (), "bolt M20 isn't one of Acme's bolt sizes (M16, M24); pick one of them"),
+        (
+            acme(|c| c.thicknesses = vec![8.0, 10.0, 12.0]),
+            |e| e["thickness"] = "9".into(),
+            "plate thickness 9 mm isn't one of Acme's thicknesses (8, 10, 12 mm); pick one of them",
+        ),
+        (acme(|c| c.punching = false), |e| e["rules"]["holes"] = "punched".into(), "punched holes: Acme doesn't allow punching; drill the holes"),
+    ];
+    for (company, change, text) in cases {
+        for (mode, level) in [("warn", Level::Warn), ("enforce", Level::Error)] {
+            let mut extra = company_k_joint(mode, "65", &company);
+            change(&mut extra);
+            let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+            let f = doc.feature(id).unwrap();
+            let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+            let want = Check {
+                level,
+                text: text.into(),
+                clause: Some("Acme".into()),
+                edition: None,
+                confidence: Some(crate::joint_rules::Confidence::Checked),
+            };
+            assert!(checks.contains(&want), "{want:?} in {checks:?}");
+            let breaks = checks.iter().filter(|c| c.clause.is_some() && matches!(c.level, Level::Warn | Level::Error)).count();
+            assert_eq!(breaks, 1, "{checks:?}");
+            if level == Level::Warn {
+                assert!(!joint_plate_bodies(&model, id).is_empty());
+                assert_eq!(warning_of(&model, id), "1 rule break (Acme, draft): see the plate's checks");
+            } else {
+                assert!(error_of(&model, id).contains(&format!("{text}: edit the plate, or switch to Warn only")), "{}", error_of(&model, id));
+                assert!(!model.state().bodies.iter().any(|b| b.feature == id));
+            }
+        }
+    }
+    // Within the lists: met.
+    let company = acme(|c| {
+        c.bolts = vec!["M16".into(), "M20".into()];
+        c.thicknesses = vec![10.0];
+        c.punching = false;
+    });
+    let checks = k_joint_rule_checks(company_k_joint("enforce", "65", &company));
+    for ok in ["plate thickness 10 mm is one of Acme's thicknesses", "bolt M20 is one of Acme's bolt sizes"] {
+        assert!(checks.contains(&(Level::Ok, ok.into(), "Acme".into())), "{ok} in {checks:?}");
+    }
+    assert!(checks.iter().all(|c| c.0 == Level::Ok), "{checks:?}");
+    // Factors of 1 leave stage 4a's texts and clauses as they were.
+    let t33 = "EN 1993-1-8 Table 3.3".to_string();
+    for want in [
+        (Level::Ok, "edge distance 35 mm ≥ 1.2 d₀ = 26.4 mm".to_string(), t33.clone()),
+        (Level::Ok, "pitch 65 mm ≥ 2.2 d₀ = 48.4 mm".to_string(), t33),
+        (Level::Ok, "end clearance 35 mm ≥ 1.2 d₀ = 26.4 mm".to_string(), "EN 1993-1-8 1.5".to_string()),
+    ] {
+        assert!(checks.contains(&want), "{want:?} in {checks:?}");
+    }
+}
+
+/// Review Focus 2: a plate made with a company set (edge × 1.1, pitch × 1.25) rebuilds from the
+/// snapshot it stored after the set it was made with changes and is gone: the same checks, citing
+/// the tightened limits, and the same plate. A hand-edited design can't loosen its base through
+/// the stored set: an edge factor of 0.5, or a base that isn't the snapshot's set, fails the plate.
+#[test]
+fn company_snapshot_wins_on_rebuild() {
+    use crate::joint_plate::Level;
+    let mut company = acme(|c| {
+        c.edge_factor = 1.1;
+        c.pitch_factor = 1.25;
+        c.bolts = vec!["M20".into()];
+    });
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), company_k_joint("warn", "58", &company));
+    let checks_of = |doc: &crate::Document, model: &crate::Model| {
+        crate::joint_plate::checks(doc, &doc.evaluation_values(), doc.feature(id).unwrap(), &model.state_before(id)).unwrap()
+    };
+    let before = checks_of(&doc, &model);
+    assert_eq!(before[0].text, "Acme rules, EN 1993-1-8:2005 + EN 1090-2:2018 (draft: not yet signed off against the standards)");
+    // A tightened limit cites its clause "× factor, Acme", met or broken; an untightened one, its own.
+    let t33 = "EN 1993-1-8 Table 3.3".to_string();
+    let ruled: Vec<_> = before.iter().filter_map(|c| Some((c.level, c.text.clone(), c.clause.clone()?))).collect();
+    for want in [
+        (Level::Ok, "edge distance 35 mm ≥ 1.2 d₀ × 1.1 = 29.04 mm".to_string(), format!("{t33} × 1.1, Acme")),
+        (
+            Level::Warn,
+            "pitch 58 mm is under 2.2 d₀ × 1.25 = 60.5 mm (EN 1993-1-8 Table 3.3 × 1.25, Acme); make it at least 60.5 mm".to_string(),
+            format!("{t33} × 1.25, Acme"),
+        ),
+        (Level::Ok, "pitch 58 mm ≤ min(14t, 200) = 70 mm for t = 5 mm".to_string(), t33),
+        (Level::Ok, "end clearance 35 mm ≥ 1.2 d₀ × 1.1 = 29.04 mm".to_string(), "EN 1993-1-8 1.5 × 1.1, Acme".to_string()),
+        (Level::Ok, "bolt M20 is one of Acme's bolt sizes".to_string(), "Acme".to_string()),
+    ] {
+        assert!(ruled.contains(&want), "{want:?} in {ruled:?}");
+    }
+    // The tightened limit keeps its base edition and confidence.
+    let edge = before.iter().find(|c| c.text.starts_with("edge distance 35 mm ≥ 1.2 d₀ × 1.1")).unwrap();
+    assert_eq!((edge.edition.as_deref(), edge.confidence), (Some("EN 1993-1-8:2005"), Some(crate::joint_rules::Confidence::Checked)));
+    assert_eq!(warning_of(&model, id), "1 rule break (Acme, draft): see the plate's checks");
+    // The set is changed in preferences, then the design is opened where it doesn't exist.
+    company.edge_factor = 2.0;
+    company.bolts = vec!["M16".into()];
+    let Some(crate::FeatureKind::FrameJointPlate { rules: Some(stored), .. }) = doc.feature(id).map(|f| &f.kind) else { panic!("rules") };
+    assert_ne!(crate::joint_rules::resolve(&company).as_ref(), Ok(&stored.snapshot));
+    let back = crate::Document::from_json(&doc.to_json()).unwrap();
+    let mut rebuilt = crate::Model::new();
+    rebuilt.evaluate(&back);
+    assert_eq!(checks_of(&back, &rebuilt), before);
+    assert_eq!(warning_of(&rebuilt, id), warning_of(&model, id));
+    let volumes = |m: &crate::Model| joint_plate_bodies(m, id).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    assert_eq!(volumes(&rebuilt), volumes(&model));
+    // Loosened by hand in the saved file.
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    saved_joint_plate(&mut json)["rules"]["snapshot"]["company"]["edge_factor"] = 0.5.into();
+    let loosened = crate::Document::from_json(&json.to_string()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&loosened);
+    assert!(error_of(&model, id).contains("company set \"Acme\": edge_factor must be 1 to 5"), "{}", error_of(&model, id));
+    // A stored set whose base isn't the snapshot's set is refused too.
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    saved_joint_plate(&mut json)["rules"]["snapshot"]["set"] = "none".into();
+    let mismatched = crate::Document::from_json(&json.to_string()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&mismatched);
+    assert!(error_of(&model, id).contains("company set \"Acme\": base Eurocode isn't the stored rule set None"), "{}", error_of(&model, id));
 }

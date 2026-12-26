@@ -945,11 +945,58 @@ packers, `Joint plate packer N`, after its plates.
 
 The other settings are `edges` (`straight` or `arc`), `cutback` (corner cut-back), `setback`
 (edge set-back), `pattern` (`opposite` or `staggered` for two lines), `hole_diameter`,
-`edge_distance`, `gauge`, `end_clearance` and a member's own `reach`. `frame.joint_plate.check`
-`{feature}` reads a joint plate's layout without changing anything: the packers it adds, gaps too
-thin to pack, an arc refused or a cut-back limited, and members that can't fit their holes.
+`edge_distance`, `gauge`, `end_clearance`, a member's own `reach` and `rules` (below).
+`frame.joint_plate.check` takes `{feature}`, a joint plate, or `{params}`, the parameters
+`frame.joint_plate` would take, and changes nothing. It returns the checks as
+`{checks: [{level, text, clause?, edition?, confidence?}]}`, `level` being `ok`, `info`, `warn` or
+`error`: the rule set's limits, met or broken, each with its clause, edition and confidence
+(`checked` or `unconfirmed`), then the layout's notes: the packers it adds, gaps too thin to pack,
+an arc refused or a cut-back limited, and members that can't fit their holes.
 
 The members must be rectangular or square hollow sections, square to the plate (not turned about
 their axes), parallel to it and meeting at one point within 0.5 mm. For now a joint plate makes
-no holes in the members, no welds and follows no rule set: hole sizes and distances are what you
-enter.
+no holes in the members and no welds.
+
+**Rule sets.** Without `rules` (or with `rules: {"set": "none"}`) the hole sizes and distances are
+what you enter, and only the geometry is checked. `rules: {"set": "eurocode", "bolt": "M20"}` lays
+the holes out by EN 1993-1-8:2005 and EN 1090-2:2018. The Eurocode set is a **draft**: its values
+are not yet signed off against a bought copy of the standards, and its checks say so. With a set:
+
+- The hole is the bolt's normal round hole (EN 1090-2 Table 11: M12–M14 + 1 mm, M16–M24 + 2 mm, M27
+  and up + 3 mm), so `hole_diameter` is refused, and a hole edited to another size is a break.
+  `bolt` is one of M12, M14, M16, M18, M20, M22, M24, M27, M30 and M36.
+- `preset` fills the spacings you leave out: `minimum` (the limits themselves), `typical` (the
+  default: the minimum × 1.25, rounded up to a whole 5 mm) or `custom` (every spacing given).
+  Staggered lines keep every pair of holes 2.4 d₀ apart, two holes of one line too: the pitch is
+  at least 2.4 d₀, and the gauge the least that keeps the diagonal pairs apart at the preset's
+  pitch (M20: pitch 52.8 mm and gauge 45.8 mm for Minimum, 70 mm and 50 mm for Typical).
+- `mode: "enforce"` (the default) refuses a plate breaking a limit, with the rule's clause and the
+  fix; if a later edit, such as a thinner tube wall, breaks it, the feature fails with that text
+  and the rest of the design still builds. `mode: "warn"` keeps the values and lists the breaks.
+- `bolt_grade` (`4.6`, `5.6`, `8.8` default, `10.9`), `exc` (`exc1`–`exc4`, default `exc2`),
+  `edge_grade` (`p1` default, `p2`, `p3`), `holes` (`drilled` default or `punched`) and `exposed`
+  (default true: the greatest edge distance applies) are recorded and read by the checks.
+- `company` takes a company set in full, as one set of a rule-set file
+  ([joint-rule-sets.md](formats/joint-rule-sets.md)) without `edition`: bigger spacings and only
+  the listed bolts, thicknesses and hole making. `set` must be its `base`; a looser value is
+  refused, and the set's restrictions are checked like the limits. Scripts carry the set
+  themselves: the command never reads your preferences.
+
+The plate keeps the rule set's numbers as they were when it was made or last edited, so a later
+edition of a built-in set doesn't change it.
+
+Joint Plate on the Weldments toolbar opens a dialog. Pick a face of a member on the plate's side:
+`frame.joint_plate.joints` `{face}` lists the joints of 2 to 6 members in that face's plane,
+nearest the picked point first, and the dialog ticks the nearest; tick the others to plate them
+too. Add Joint adds a joint of the members picked under it, on the picked face. Each ticked joint's
+members can have their own reach. The Rules section chooses the rule set and, with one, its mode,
+bolt, preset and fabrication choices: the hole then shows as the bolt's ("22 mm (M20 + 2)"), the
+spacings are filled from the preset, and typing one makes the preset Custom. Under Custom and
+Enforce a bigger bolt moves each spacing below its new minimum up to it, with a note per value moved
+("Edge distance 28 → 36 mm for M27"); under Custom and Warn only they're kept; a preset refills
+them. The Checks section lists `frame.joint_plate.check` `{params}` for the dialog's values, each
+rule's check with its clause, edition and ✓ or ?: under Enforce every break is listed and OK is
+disabled until they're fixed or you switch to Warn only.
+Editing a joint plate opens the dialog with each joint on its own face. A joint whose member was
+deleted stays ticked and says which line is gone: OK is refused until you untick or remove it, so
+no joint is dropped without you seeing it.

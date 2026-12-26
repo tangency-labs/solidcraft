@@ -21,7 +21,7 @@ const EXTRUDE_TOLERANCE: f64 = 1e-7;
 pub type Error = JointPlateFailure<KernelError>;
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub use crate::joint_plate::{Axes, Edges, Lines, Note};
+pub use crate::joint_plate::{Axes, Edges, Lines, Note, stagger_gauge, stagger_pair};
 pub use crate::joint_plate_data::{Measured, Sides, Slab};
 
 /// A joint: the plate's frame (origin J on the picked face's plane, z its outward normal) and each
@@ -178,6 +178,14 @@ pub fn joint(face: &Plane, lines: &[(Vec3, Vec3)]) -> Result<Joint> {
     let j = kj::joint_frame(&face_frame, lines).map_err(kernel)?;
     let axes = lines.iter().map(|&l| kj::axes(&j, l)).collect::<crate::Result<_>>().map_err(kernel)?;
     Ok(Joint { frame: j.frame.to_plane(), axes })
+}
+
+/// The joints in the picked face's plane: each a set of line indices, nearest `near` first.
+///
+/// # Errors
+/// The kernel's refusals ([`kj::find_joints`]) as [`Error::Refused`].
+pub fn find_joints(face: &Plane, lines: &[(Vec3, Vec3)], band: f64, near: Vec3) -> Result<Vec<Vec<usize>>> {
+    kj::find_joints(&kj::Frame::from_plane(face), lines, band, near).map_err(kernel)
 }
 
 /// The plates and packers at `joint` for its members `measured` (one per line, in line order).

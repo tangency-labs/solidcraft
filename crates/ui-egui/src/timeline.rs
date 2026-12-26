@@ -623,6 +623,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::FrameEndCap { .. } => "end_cap",
         FeatureKind::FrameEndPlate { .. } => "end_plate",
         FeatureKind::FrameGusset { .. } => "gusset",
+        FeatureKind::FrameJointPlate { .. } => "joint_plate",
         FeatureKind::FrameMember { .. } => "frame_member",
         FeatureKind::FrameCope { .. } => "frame_cope",
         FeatureKind::FrameMemberTurn { .. } => "rotate_member",

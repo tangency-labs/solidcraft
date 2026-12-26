@@ -17,6 +17,7 @@
 //! | [`hole_loops`]      | the hole circles, clockwise, for subtracting from packers             |
 //! | [`plate_region`]    | the plate's boundary less its hole circles                            |
 //! | [`joint_frame`]     | J and the plate's frame, where the members' lines meet on a face      |
+//! | [`find_joints`]     | every joint in a face's plane: the sets of lines meeting at a point   |
 //! | [`axes`]            | a member line's direction at J, through or a branch, and its frame    |
 //! | [`laid`]            | the layout member from its body's bounds in that frame                |
 //! | [`lifted`]          | a frame moved along its normal: a plate's or a packer's plane         |
@@ -34,9 +35,11 @@
 use std::f64::consts::{PI, TAU};
 
 use cad_geom::Aabb3;
+use cad_geom::det;
 use cad_geom::plate_layout::{
-    self, Arm, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops, line_at_origin,
-    lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point, seg_distance, seg_length, strip_point,
+    self, Arm, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops, distances_to,
+    line_at_origin, line_meets_inside, lines_near, lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point, seg_distance,
+    seg_length, strip_point,
 };
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_math::prelude::*;
@@ -1008,6 +1011,81 @@ pub fn joint_frame(face: &Frame, lines: &[(Point3, Point3)]) -> Result<JointFram
     Ok(JointFrame { frame: Frame { origin: plane_point(&plane, j, 0.0).to_array(), x_axis: face.x_axis, y_axis: face.y_axis } })
 }
 
+/// Most member lines in the face's plane [`find_joints`] searches for joints.
+pub const MAX_FIND_LINES: usize = 512;
+
+/// Most member lines [`find_joints`] takes, in any plane: only those in the face's plane are
+/// searched, so a frame with many more members than one plane holds still lists its joints.
+pub const MAX_FIND_INPUT: usize = 8192;
+
+/// The joints in `face`'s plane: each a set of line indices, ascending.
+///
+/// A line takes part when it is finite and within 1e6 mm, has length, lies parallel to the face
+/// and both its ends lie between −[`MEET_TOLERANCE`] and `band` + [`MEET_TOLERANCE`] below the
+/// face's plane (along −n, n = x × y); other lines are skipped. The candidate points, in the
+/// plane, are every end of a taking-part line and every meet of two non-parallel ones lying on
+/// both, or past an end by less than [`MEET_TOLERANCE`]. A candidate's joint is every taking-part
+/// line passing within [`MEET_TOLERANCE`] of it; one of 2 to [`MAX_MEMBERS`] lines is kept when
+/// [`joint_frame`] and [`axes`] take its lines, as a plate's evaluation does. Joints are
+/// deduplicated by their index set, each at its candidate point nearest `near` projected into the
+/// plane, and sorted by that distance, ties by the index set.
+///
+/// # Errors
+///
+/// `InvalidInput` for a `face` whose axes are not orthonormal, more than [`MAX_FIND_INPUT`]
+/// lines, more than [`MAX_FIND_LINES`] of them taking part, a `band` not finite or not in
+/// (0, 1e6] mm, and a `near` not finite or past 1e6 mm.
+pub fn find_joints(face: &Frame, lines: &[(Point3, Point3)], band: f64, near: Point3) -> Result<Vec<Vec<usize>>> {
+    let plane = face.to_plane();
+    if !plane_is_orthonormal(&plane) {
+        return Err(invalid("a face frame that is not orthonormal"));
+    }
+    if lines.len() > MAX_FIND_INPUT {
+        return Err(invalid("more than 8192 lines to search for joints"));
+    }
+    if !(band.is_finite() && band > 0.0 && band <= MAX_COORD) {
+        return Err(invalid("a band not finite or not in (0, 1e6] mm"));
+    }
+    if !near.to_array().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD) {
+        return Err(invalid("a near point not finite or past 1e6 mm"));
+    }
+    // A NaN depth is outside the range, so a line not finite is skipped here or by `in_plane`.
+    let deep_enough = |p: Point3| (-MEET_TOLERANCE..=band + MEET_TOLERANCE).contains(&-plane.height(p));
+    let flat: Vec<(usize, Point2, Point2, Vec2)> = lines
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(a, b))| deep_enough(a) && deep_enough(b))
+        .filter_map(|(i, &l)| in_plane(face, l).ok().map(|(a, b, u)| (i, a, b, u)))
+        .collect();
+    if flat.len() > MAX_FIND_LINES {
+        return Err(invalid("more than 512 lines in the face's plane to search for joints"));
+    }
+    let ends: Vec<(Point2, Point2)> = flat.iter().map(|&(_, a, b, _)| (a, b)).collect();
+    let mut candidates: Vec<Point2> = ends.iter().flat_map(|&(a, b)| [a, b]).collect();
+    candidates.extend(line_meets_inside(&flat.iter().map(|&(_, a, b, u)| (a, b, u)).collect::<Vec<_>>(), MEET_TOLERANCE));
+    let distances = distances_to(&candidates, plane.to_local(near));
+    // ponytail: O(n³) scan over every candidate and line, fine up to MAX_FIND_LINES (512); bucket
+    // the lines on a grid like SolidCraft's `frame_corners::meetings` if trusses grow past that.
+    // Each set at its candidate point nearest `near`.
+    let mut nearest: std::collections::BTreeMap<Vec<usize>, f64> = std::collections::BTreeMap::new();
+    for (&x, &d) in candidates.iter().zip(&distances) {
+        let set: Vec<usize> = lines_near(&ends, x, MEET_TOLERANCE).into_iter().filter_map(|k| flat.get(k).map(|&(i, ..)| i)).collect();
+        if (MIN_MEMBERS..=MAX_MEMBERS).contains(&set.len()) {
+            let at = nearest.entry(set).or_insert(d);
+            *at = at.min(d);
+        }
+    }
+    // Only the sets a plate can be laid on, as evaluation finds them: lines meeting at one point
+    // that each runs through or ends at.
+    let takes = |set: &[usize]| {
+        let ls: Vec<(Point3, Point3)> = set.iter().filter_map(|&i| lines.get(i).copied()).collect();
+        joint_frame(face, &ls).is_ok_and(|j| ls.iter().all(|&l| axes(&j, l).is_ok()))
+    };
+    let mut joints: Vec<(f64, Vec<usize>)> = nearest.into_iter().filter(|(s, _)| takes(s)).map(|(s, d)| (d, s)).collect();
+    joints.sort_by(|(d, s), (e, t)| d.total_cmp(e).then_with(|| s.cmp(t)));
+    Ok(joints.into_iter().map(|(_, s)| s).collect())
+}
+
 /// `line`'s axes at J: through when J lies within [`MEET_TOLERANCE`] of the line and inside it by
 /// more than that from both ends (`dir` from its first end to its second), a branch when one end
 /// is within [`MEET_TOLERANCE`] of J (`dir` away from J).
@@ -1154,6 +1232,19 @@ const FLUSH: f64 = 1e-6;
 /// [`MIN_PACKER`], in member order. For [`Levels::near_gaps`] or [`Levels::far_gaps`].
 pub fn thin_gaps(gaps: &[f64]) -> Vec<(usize, f64)> {
     gaps.iter().copied().enumerate().filter(|&(_, g)| FLUSH < g && g < MIN_PACKER).collect()
+}
+
+/// The distance between neighbouring holes of two staggered lines `gauge` apart, whose holes
+/// sit `pitch` apart along each line with the second line's half a pitch along.
+pub fn stagger_pair(gauge: f64, pitch: f64) -> f64 {
+    det::hypot(gauge, pitch / 2.0)
+}
+
+/// The gauge of two staggered lines whose neighbouring holes, `pitch` apart along each line with
+/// the second line's half a pitch along, are `pair` apart: the inverse of [`stagger_pair`], 0
+/// when half a pitch already reaches `pair`.
+pub fn stagger_gauge(pair: f64, pitch: f64) -> f64 {
+    (pair * pair - (pitch / 2.0) * (pitch / 2.0)).max(0.0).sqrt()
 }
 
 #[cfg(test)]

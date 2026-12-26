@@ -11331,6 +11331,39 @@ fn joint_plate_check_reports_packers() {
     assert!(s.execute("frame.joint_plate.check", &json!({"feature": "Chord"})).is_err());
 }
 
+/// The chord's top face of the K joint lists the K joint alone (the far ends meet nothing), by
+/// the member bodies `frame.joint_plate` takes, and changes nothing.
+#[test]
+fn joint_plate_joints_round_trip_into_the_command() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let face = gusset_pick(&s, &members[0], [-400., 0., 50.], [0., 0., 1.]);
+    let before = s.doc.to_json();
+    let r = run(&mut s, "frame.joint_plate.joints", json!({ "face": face }));
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(r["joints"], json!([{ "members": members }]), "{r}");
+    let names: Vec<String> = r["joints"][0]["members"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect();
+    let p = joint_plate_args(&s, &names);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+}
+
+#[test]
+fn joints_need_a_frame_member_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let face = gusset_pick(&s, "Block", [5., 5., 10.], [0., 0., 1.]);
+    let r = s.execute("frame.joint_plate.joints", &json!({ "face": face }));
+    assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains("pick a face of a frame member"), "{r:?}");
+}
+
+#[test]
+fn joint_plate_joints_refuses_unknown_keys() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let face = gusset_pick(&s, &members[0], [-400., 0., 50.], [0., 0., 1.]);
+    let r = s.execute("frame.joint_plate.joints", &json!({"face": face, "extra": 1}));
+    assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains("unknown parameter `extra`"), "{r:?}");
+}
+
 #[test]
 fn joint_plate_refuses_hostile_params() {
     let (mut s, members) = joint_plate_k("SHS 100x100x5");
@@ -11566,6 +11599,380 @@ fn a_pasted_joint_plate_keeps_its_empty_name_slots() {
     assert_eq!(names.len(), 6, "{names:?}");
     assert_eq!(names.iter().filter(|n| n.starts_with("Joint plate (")).count(), 2, "{names:?}");
     assert!(names.iter().all(|n| n.starts_with("Joint plate")), "{names:?}");
+}
+
+/// The K joint's plate with one hole line under Eurocode for M20 in `mode`, and `pitch` when
+/// given (the rest from the Typical preset).
+fn joint_plate_eurocode(s: &Session, members: &[String], mode: &str, pitch: Option<&str>) -> Value {
+    let mut p = joint_plate_args(s, members);
+    p["lines"] = json!("one");
+    p["rules"] = json!({"set": "eurocode", "mode": mode, "bolt": "M20"});
+    if let Some(pitch) = pitch {
+        p["pitch"] = json!(pitch);
+    }
+    p
+}
+
+/// Eurocode, M20 and no lengths: the hole is M20's normal round hole (22) and the spacings are
+/// Typical's (e 35, p 65, gauge 70, end 35); the rule set's defaults are stored with its
+/// snapshot and read back the same from the saved design. `set: none` stores no rules.
+#[test]
+fn joint_plate_rules_round_trip_into_the_command() {
+    use solidcraft_doc::joint_rules::{self, BoltGrade, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set};
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut p = joint_plate_args(&s, &members);
+    p["lines"] = json!("one");
+    p["rules"] = json!({"set": "eurocode", "bolt": "M20"});
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+    let kind = s.doc.feature(id).unwrap().kind.clone();
+    let solidcraft_doc::FeatureKind::FrameJointPlate { hole_diameter, edge_distance, pitch, gauge, end_clearance, rules: Some(rules), .. } = &kind
+    else {
+        panic!("a joint plate with rules: {kind:?}")
+    };
+    let lengths = [hole_diameter, edge_distance, pitch, gauge, end_clearance].map(|e| e.as_ref());
+    assert_eq!(lengths, ["22 mm", "35 mm", "65 mm", "70 mm", "35 mm"]);
+    let want = joint_rules::Use {
+        snapshot: joint_rules::snapshot(Set::Eurocode).unwrap(),
+        mode: Mode::Enforce,
+        preset: Preset::Typical,
+        bolt: "M20".into(),
+        bolt_grade: BoltGrade::G8_8,
+        exc: Exc::Exc2,
+        edge_grade: EdgeGrade::P1,
+        holes: HoleMaking::Drilled,
+        exposed: true,
+    };
+    assert_eq!(**rules, want);
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.feature(id).unwrap().kind, kind);
+
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut p = joint_plate_args(&s, &members);
+    p["rules"] = json!({"set": "none"});
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let Some(solidcraft_doc::FeatureKind::FrameJointPlate { rules, hole_diameter, .. }) = s.doc.feature(id).map(|f| &f.kind) else {
+        panic!("a joint plate")
+    };
+    assert!(rules.is_none() && hole_diameter == "22 mm", "{rules:?} {hole_diameter}");
+}
+
+/// Spec §8: under Enforce a script's pitch under 2.2 d₀ is refused with Table 3.3's text and the
+/// fix, and the design is left as it was.
+#[test]
+fn enforce_refuses_a_script_value_that_breaks_the_rules() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_eurocode(&s, &members, "enforce", Some("40 mm"));
+    let (before, steps) = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("frame.joint_plate", &p).unwrap_err().to_string();
+    let want = "pitch 40 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm: edit the plate, or switch to Warn only";
+    assert!(e.contains(want), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.undo.len(), steps);
+}
+
+/// Warn only keeps the pitch of 40 and builds the plate, saying so; its checks list the break as
+/// a `warn` with its clause, edition and confidence, and the limits met as `ok`.
+#[test]
+fn warn_only_keeps_the_value_and_reports_it() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_eurocode(&s, &members, "warn", Some("40 mm"));
+    let made = run(&mut s, "frame.joint_plate", p);
+    let id = made["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+    assert!(made["warning"].as_str().unwrap().contains("1 rule break (Eurocode, draft)"), "{made}");
+    let r = run(&mut s, "frame.joint_plate.check", json!({"feature": id}));
+    let checks = r["checks"].as_array().unwrap();
+    let warns: Vec<&Value> = checks.iter().filter(|c| c["level"] == "warn").collect();
+    let want = json!({
+        "level": "warn",
+        "text": "pitch 40 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm",
+        "clause": "EN 1993-1-8 Table 3.3",
+        "edition": "EN 1993-1-8:2005",
+        "confidence": "checked",
+    });
+    assert_eq!(warns, [&want], "{r}");
+    let edge = checks.iter().find(|c| c["text"].as_str().unwrap().starts_with("edge distance 35 mm ≥")).unwrap();
+    assert_eq!(edge["level"], "ok", "{r}");
+    assert_eq!(edge["clause"], "EN 1993-1-8 Table 3.3", "{r}");
+}
+
+/// `.check {params}` checks the plate the dialog's parameters would make: both breaks of an
+/// Enforce plate (pitch 40, edge 20), with nothing made, changed or put on the undo stack.
+#[test]
+fn check_takes_the_dialogs_parameters() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut p = joint_plate_eurocode(&s, &members, "enforce", Some("40 mm"));
+    p["edge_distance"] = json!("20 mm");
+    let (before, steps, features) = (s.doc.to_json(), s.undo.len(), s.doc.features.len());
+    let r = run(&mut s, "frame.joint_plate.check", json!({ "params": p }));
+    let errors: Vec<&str> = r["checks"].as_array().unwrap().iter().filter(|c| c["level"] == "error").map(|c| c["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        errors,
+        [
+            "edge distance 20 mm is under 1.2 d₀ = 26.4 mm (EN 1993-1-8 Table 3.3); make it at least 26.4 mm",
+            "pitch 40 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm",
+        ],
+        "{r}"
+    );
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!((s.undo.len(), s.doc.features.len()), (steps, features));
+    // One of `feature` and `params`, not both or neither.
+    for bad in [json!({}), json!({"feature": "Joint plate", "params": p})] {
+        let r = s.execute("frame.joint_plate.check", &bad);
+        assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains("one of `feature` and `params`"), "{r:?}");
+    }
+}
+
+/// Note 5 under the default Enforce: two staggered lines with no spacings take the preset's pitch
+/// and gauge that keep every pair of holes 2.4 d₀ = 52.8 apart (M20: Minimum 45.8 at pitch 52.8,
+/// Typical 50 at pitch 70), so the check has no error and the plate is made.
+#[test]
+fn joint_plate_staggered_presets_meet_note_5() {
+    for (preset, want) in [("minimum", "45.8 mm"), ("typical", "50 mm")] {
+        let (mut s, members) = joint_plate_k("SHS 100x100x5");
+        let mut p = joint_plate_eurocode(&s, &members, "enforce", None);
+        p["lines"] = json!("two");
+        p["pattern"] = json!("staggered");
+        p["rules"]["preset"] = json!(preset);
+        let r = run(&mut s, "frame.joint_plate.check", json!({ "params": p }));
+        assert!(!r["checks"].as_array().unwrap().iter().any(|c| c["level"] == "error"), "{preset}: {r}");
+        let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+        assert_eq!(joint_plate_bodies(&s, id).len(), 1, "{preset}");
+        let Some(solidcraft_doc::FeatureKind::FrameJointPlate { gauge, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("a joint plate") };
+        assert_eq!(gauge.as_ref(), want, "{preset}");
+    }
+}
+
+/// `timeline.edit` can set a ruled plate's stored hole, which the command refuses: the check
+/// holds it to the bolt's, so 18 mm on M20 is a Table 11 break, not a pass of the d₀ limits.
+#[test]
+fn joint_plate_hole_edited_off_the_bolt_is_a_break() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_eurocode(&s, &members, "warn", None);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole_diameter": "18 mm"}}));
+    let r = run(&mut s, "frame.joint_plate.check", json!({ "feature": id }));
+    let warns: Vec<&str> = r["checks"].as_array().unwrap().iter().filter(|c| c["level"] == "warn").map(|c| c["text"].as_str().unwrap()).collect();
+    assert_eq!(warns, ["hole 18 mm isn't M20's normal round hole 22 mm (EN 1090-2 6.6.1 Table 11); make it 22 mm"], "{r}");
+}
+
+/// A redefine with the same set, company set and bolt keeps what the command can't be told
+/// (design 6.6): the stored snapshot, though today's edition differs, and a hole edited through
+/// `timeline.edit`. Another bolt takes the set's numbers afresh.
+#[test]
+fn joint_plate_redefine_keeps_its_snapshot_and_edited_hole() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_eurocode(&s, &members, "warn", None);
+    let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+    if let Some(solidcraft_doc::FeatureKind::FrameJointPlate { rules: Some(r), .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        r.snapshot.edge_min.value = 1.3;
+        r.snapshot.edition = "an older edition".into();
+    }
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole_diameter": "24 mm"}}));
+    let stored = |s: &Session| match s.doc.feature(id).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::FrameJointPlate { rules: Some(r), hole_diameter, reach, .. }) => {
+            (r.snapshot.edge_min.value, r.snapshot.edition.clone(), hole_diameter.as_ref().to_string(), reach.as_ref().to_string())
+        }
+        _ => panic!("a ruled joint plate"),
+    };
+    let mut q = p.clone();
+    q["reach"] = json!("250 mm");
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": q}));
+    assert_eq!(stored(&s), (1.3, "an older edition".to_string(), "24 mm".to_string(), "250 mm".to_string()));
+    let mut q = p;
+    q["rules"]["bolt"] = json!("M24");
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": q}));
+    let (edge, edition, hole, _) = stored(&s);
+    assert_eq!((edge, hole.as_str()), (1.2, "26 mm"));
+    assert_ne!(edition, "an older edition");
+}
+
+/// A redefine to Enforce takes the bolt's own hole in place of one edited while the plate was Warn
+/// only, which Enforce would refuse.
+#[test]
+fn joint_plate_redefine_changes_a_typed_hole() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let hole = |s: &Session, id: u64| match s.doc.feature(id).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::FrameJointPlate { hole_diameter, .. }) => hole_diameter.as_ref().to_string(),
+        _ => panic!("a joint plate"),
+    };
+    let p = joint_plate_eurocode(&s, &members, "warn", None);
+    let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole_diameter": "24 mm"}}));
+    let mut q = p;
+    q["rules"]["mode"] = json!("enforce");
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": q}));
+    assert_eq!(hole(&s, id), "22 mm");
+}
+
+/// `frame.joint_plate.check`'s `feature`: a number is the id even when another plate is named
+/// it, and a name is the active component's.
+#[test]
+fn joint_plate_check_resolves_its_feature_as_the_timeline_does() {
+    let ruled_text = |r: &Value| r["checks"].as_array().unwrap().iter().any(|c| c["text"].as_str().is_some_and(|t| t.starts_with("Eurocode rules")));
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let (p, q) = (joint_plate_eurocode(&s, &members, "warn", None), joint_plate_args(&s, &members));
+    let ruled = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let plain = run(&mut s, "frame.joint_plate", q)["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.rename", json!({"feature": plain, "name": ruled.to_string()}));
+    assert!(ruled_text(&run(&mut s, "frame.joint_plate.check", json!({"feature": ruled}))));
+    // "Node" in two components: the active one's.
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name": "A", "grounded": false}))["component"].as_u64().unwrap();
+    let (mut s, members) = joint_plate_k_in(s, "SHS 100x100x5");
+    let mut p = joint_plate_eurocode(&s, &members, "warn", None);
+    p["name"] = json!("Node");
+    run(&mut s, "frame.joint_plate", p);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "B", "grounded": false}));
+    let (mut s, members) = joint_plate_k_in(s, "SHS 100x100x5");
+    let mut p = joint_plate_args(&s, &members);
+    p["name"] = json!("Node");
+    run(&mut s, "frame.joint_plate", p);
+    assert!(!ruled_text(&run(&mut s, "frame.joint_plate.check", json!({"feature": "Node"}))));
+    run(&mut s, "component.activate", json!({"component": a}));
+    assert!(ruled_text(&run(&mut s, "frame.joint_plate.check", json!({"feature": "Node"}))));
+}
+
+/// Review Focus 4: hostile rules from a script are refused by name, by the command and by its
+/// check of the same parameters, and change nothing.
+#[test]
+fn joint_plate_rules_refuse_hostile_values() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let good = joint_plate_eurocode(&s, &members, "enforce", None);
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut p = good.clone();
+        change(&mut p);
+        p
+    };
+    let cases = [
+        ("`M999`", with(&|p| p["rules"]["bolt"] = json!("M999"))),
+        ("`m20`", with(&|p| p["rules"]["bolt"] = json!("m20"))),
+        ("`m20 `", with(&|p| p["rules"]["bolt"] = json!("m20 "))),
+        ("`NaN`", with(&|p| p["rules"]["bolt"] = json!("NaN"))),
+        ("`rules.bolt`", with(&|p| p["rules"]["bolt"] = json!(20))),
+        ("unknown bolt ``", with(&|p| p["rules"]["bolt"] = json!(""))),
+        ("`rules.bolt` is required", with(&|p| p["rules"].as_object_mut().unwrap().retain(|k, _| k != "bolt"))),
+        ("`maybe`", with(&|p| p["rules"]["mode"] = json!("maybe"))),
+        ("`rules.exposed`", with(&|p| p["rules"]["exposed"] = json!("yes"))),
+        ("`extra`", with(&|p| p["rules"]["extra"] = json!(1))),
+        ("`hole_diameter`", with(&|p| p["hole_diameter"] = json!("22 mm"))),
+        ("`edge_distance` is required with `rules.preset` custom", with(&|p| p["rules"]["preset"] = json!("custom"))),
+    ];
+    for (name, p) in cases {
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (command, params) in [("frame.joint_plate", p.clone()), ("frame.joint_plate.check", json!({ "params": p }))] {
+            let r = s.execute(command, &params);
+            assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains(name), "{command} {name}: {r:?}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
+        }
+    }
+    // Custom with every spacing typed builds.
+    let p = with(&|p| {
+        p["rules"]["preset"] = json!("custom");
+        for (k, v) in [("edge_distance", "30"), ("pitch", "60"), ("gauge", "60"), ("end_clearance", "30")] {
+            p[k] = json!(v);
+        }
+    });
+    run(&mut s, "frame.joint_plate", p);
+}
+
+/// A company set tightening Eurocode: edge × 1.1, pitch × 1.1, M16/M20/M24, 8/10/12 mm plate,
+/// no punching.
+fn acme_company() -> Value {
+    json!({"name": "Acme Fab", "base": "eurocode", "edge_factor": 1.1, "pitch_factor": 1.1, "bolts": ["M16", "M20", "M24"], "thicknesses": [8, 10, 12], "punching": false})
+}
+
+/// Ruling 1: the company set comes inline. Its Typical preset follows the tightened minimums
+/// (M20: edge 1.2 × 1.1 × 22 = 29.04 → 40, pitch 2.2 × 1.1 × 22 = 53.24 → 70, within 14t of the 5 mm wall), the stored snapshot
+/// carries the set through a reopen, and both kinds of check list its restrictions. Under Enforce
+/// a bolt outside its list is refused by the command.
+#[test]
+fn company_rules_make_a_plate_and_check_it() {
+    use solidcraft_doc::joint_rules::{self, Company};
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut p = joint_plate_eurocode(&s, &members, "enforce", None);
+    p["rules"]["company"] = acme_company();
+    let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+    let kind = s.doc.feature(id).unwrap().kind.clone();
+    let solidcraft_doc::FeatureKind::FrameJointPlate { edge_distance, pitch, rules: Some(rules), .. } = &kind else {
+        panic!("a joint plate with rules: {kind:?}")
+    };
+    assert_eq!([edge_distance.as_ref(), pitch.as_ref()], ["40 mm", "70 mm"]);
+    let company: Company = serde_json::from_value(acme_company()).unwrap();
+    assert_eq!(rules.snapshot, joint_rules::resolve(&company).unwrap());
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.feature(id).unwrap().kind, kind);
+
+    let restrictions = |r: &Value| -> Vec<(String, String)> {
+        r["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["clause"] == "Acme Fab")
+            .map(|c| (c["level"].as_str().unwrap().to_string(), c["text"].as_str().unwrap().to_string()))
+            .collect()
+    };
+    let ok = [
+        ("ok".to_string(), "plate thickness 10 mm is one of Acme Fab's thicknesses".to_string()),
+        ("ok".to_string(), "bolt M20 is one of Acme Fab's bolt sizes".to_string()),
+    ];
+    assert_eq!(restrictions(&run(&mut s, "frame.joint_plate.check", json!({"feature": id}))), ok);
+    assert_eq!(restrictions(&run(&mut s, "frame.joint_plate.check", json!({"params": p.clone()}))), ok);
+
+    p["rules"]["bolt"] = json!("M12");
+    let r = run(&mut s, "frame.joint_plate.check", json!({ "params": p }));
+    let bolt = "bolt M12 isn't one of Acme Fab's bolt sizes (M16, M20, M24); pick one of them";
+    assert!(restrictions(&r).contains(&("error".to_string(), bolt.to_string())), "{r}");
+    let (before, steps) = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("frame.joint_plate", &p).unwrap_err().to_string();
+    assert!(e.contains(bolt), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps));
+}
+
+/// Review Focus 3: a script's company set looser than its base, or malformed, is refused by name
+/// by the command and its check, and changes nothing.
+#[test]
+fn company_rules_refuse_looser_values() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut good = joint_plate_eurocode(&s, &members, "enforce", None);
+    good["rules"]["company"] = acme_company();
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut p = good.clone();
+        change(&mut p);
+        p
+    };
+    let cases = [
+        ("edge_factor must be 1 to 5, not 0.9", with(&|p| p["rules"]["company"]["edge_factor"] = json!(0.9))),
+        ("pitch_factor must be 1 to 5, not 6", with(&|p| p["rules"]["company"]["pitch_factor"] = json!(6))),
+        ("`rules.company.edge_factor`", with(&|p| p["rules"]["company"]["edge_factor"] = json!(f64::NAN))),
+        ("`rules.company.pitch_factor`", with(&|p| p["rules"]["company"]["pitch_factor"] = json!("NaN"))),
+        ("M99", with(&|p| p["rules"]["company"]["bolts"] = json!(["M20", "M99"]))),
+        ("thicknesses must be over 0 and at most 1000 mm, not -1", with(&|p| p["rules"]["company"]["thicknesses"] = json!([10, -1]))),
+        ("`rules.set` must be the company set's `base`", with(&|p| p["rules"]["set"] = json!("none"))),
+        ("base must be eurocode", with(&|p| p["rules"]["company"]["base"] = json!("none"))),
+        // Set None with a None base: the company is still validated, never silently dropped.
+        (
+            "base must be eurocode",
+            with(&|p| {
+                p["rules"]["set"] = json!("none");
+                p["rules"]["company"]["base"] = json!("none");
+                p["rules"]["company"]["edge_factor"] = json!(0.9);
+            }),
+        ),
+        ("unknown field `extra`", with(&|p| p["rules"]["company"]["extra"] = json!(1))),
+        ("`rules.company.punching` is required", with(&|p| p["rules"]["company"].as_object_mut().unwrap().retain(|k, _| k != "punching"))),
+    ];
+    for (name, p) in cases {
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (command, params) in [("frame.joint_plate", p.clone()), ("frame.joint_plate.check", json!({ "params": p }))] {
+            let r = s.execute(command, &params);
+            assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains(name), "{command} {name}: {r:?}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
+        }
+    }
 }
 
 /// Braces meeting 20 mm off the chord: refused at creation, naming the joint.

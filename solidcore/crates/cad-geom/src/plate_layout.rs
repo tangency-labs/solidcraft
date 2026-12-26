@@ -2,8 +2,9 @@
 //! the joint point at the origin: its outline round the members' ends (straight or on one circle,
 //! set back and with its corners cut), the half-plane clip of a boundary of lines and arcs, the
 //! runs of that boundary on the members, the members' side edges under it, hole centre runs along
-//! a member, and the area on one member and a packer's pieces. SolidCraft's joint plate layout
-//! (#21885) calls it and keeps the plate's choices: which members, rule values, refusal text.
+//! a member, the area on one member and a packer's pieces, and the crossings of members' lines and
+//! the lines through a point (a frame's joints). SolidCraft's joint plate layout (#21885) calls it
+//! and keeps the plate's choices: which members, rule values, refusal text.
 //!
 //! A member's body is a [`Strip`]: a band of its width about a line, from its start out (both ways
 //! for a member running through the joint). Every function takes plain values and returns a
@@ -1051,4 +1052,46 @@ pub fn circle_loops(centres: &[Vec2], radius: f64) -> Vec<Loop2> {
             }],
         })
         .collect()
+}
+
+/// The meets of every pair of `lines` (each its two ends and its unit direction, a later line
+/// after an earlier one) that lie on both, or past an end of either by less than `tol`, measured
+/// along each line: two branches that start just short of where their lines meet meet there.
+/// Parallel pairs (and directions not finite) give none.
+#[must_use]
+pub fn line_meets_inside(lines: &[(Vec2, Vec2, Vec2)], tol: f64) -> Vec<Vec2> {
+    let inside = |x: Vec2, a: Vec2, b: Vec2, u: Vec2| {
+        let t = (x - a).dot(u);
+        t > -tol && t < (b - a).dot(u) + tol
+    };
+    let mut out = Vec::new();
+    for (k, &(a, b, u)) in lines.iter().enumerate() {
+        for &(c, d, v) in lines.iter().skip(k + 1) {
+            if let Some(x) = lines_meet(a, u, c, v)
+                && inside(x, a, b, u)
+                && inside(x, c, d, v)
+            {
+                out.push(x);
+            }
+        }
+    }
+    out
+}
+
+/// The indices, ascending, of the segments of `lines` (each its two ends) passing within `tol` of
+/// `x`; none for an `x` that is not finite.
+#[must_use]
+pub fn lines_near(lines: &[(Vec2, Vec2)], x: Vec2, tol: f64) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(a, b))| seg_distance(&Seg2::Line { a, b }, x) <= tol)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// The distance from each of `points` to `at`.
+#[must_use]
+pub fn distances_to(points: &[Vec2], at: Vec2) -> Vec<f64> {
+    points.iter().map(|p| p.distance(at)).collect()
 }

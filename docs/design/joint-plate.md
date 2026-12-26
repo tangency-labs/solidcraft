@@ -399,8 +399,10 @@ Eurocode set, in full:
   - p ≤ min(14t, 200);
   - staggered rows: gauge 1.2 d₀ with every pair ≥ 2.4 d₀ apart (note 5).
 - **Distance to a tube end:** e₁ is measured "to the adjacent end of any part" (1.5).
-- **Holes (EN 1090-2:2018):** clearances from Table 11; punching allowed when t ≤ 1.4 d₀
-  (6.6.3), with its note on fatigue, slip-resistant and lap joints above 8.8.
+- **Holes (EN 1090-2:2018):** clearances from Table 11; punching allowed when the nominal
+  thickness is no greater than the nominal hole diameter, t ≤ d₀ (6.6.3), with its note on
+  fatigue, slip-resistant and lap joints above 8.8. What EXC3 and EXC4 ask of punched holes
+  (reaming) is not confirmed: a punched plate in those classes gets a note to check it by hand.
 - **Setscrew engagement (EN 1993-1-8:2024 Table 5.10):** by bolt class and steel grade, M12–M36.
 - **Edge finish (ISO 8501-3):** grades P1–P3, with P3 needing a radius of at least 2 mm.
 - **Welds:** the fillet and flare rules in 6.5.
@@ -501,7 +503,9 @@ on rule values and lengths, not coordinates.
    run the recipe in `solidcraft_feature_frames::ops::frame_joint_plate` (the plate's choices in
    `solidcraft_feature_frames::joint_plate`, its geometry in `cad_geom::plate_layout`, the packers'
    hole subtraction through `solidcraft_kernel::planar_regions_boolean`). The values cross as
-   `solidcraft_feature_frames::joint_plate_data`.
+   `solidcraft_feature_frames::joint_plate_data`. The joints on a picked face come from
+   `joint_plate_find_joints`, and the checks take a staggered pair's spacing from
+   `joint_plate_stagger_pair`.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
    the edges.
 4. Builds the packer bodies.
@@ -739,7 +743,7 @@ edition before a set ships as anything other than "draft".
 | Min pitch | 2.2 d₀ along, 2.4 d₀ across · T3.3 ✓ | 2⅔ d (3 d preferred) · J3.4 ✓ | 2.5 d · 9.5.1 ✓ |
 | Max pitch | 14t ≤ 200 · T3.3 ✓ | 24t ≤ 300 painted; 14t ≤ 180 bare weathering · J3.6 ✓ | 15t ≤ 200 · 1998 9.6.3 ✓ |
 | Staggered rows | gauge 1.2 d₀ if every pair ≥ 2.4 d₀ · T3.3 note 5 ✓ | 2⅔ d between centres ✓ | 2.5 d between centres ✓ |
-| Punched holes | t ≤ 1.4 d₀; unreamed unsuited to fatigue, slip-resistant, lap joints above 8.8 · 1090-2:2018 6.6.3 ✓ | no thickness limit · M2.5 → RCSC 3.3 ✓ | AS/NZS 5131 6.7 ? |
+| Punched holes | t ≤ d₀; unreamed unsuited to fatigue, slip-resistant, lap joints above 8.8 · 1090-2:2018 6.6.3 ✓ | no thickness limit · M2.5 → RCSC 3.3 ✓ | AS/NZS 5131 6.7 ? |
 | Weld preparation | single bevel β 35–60°, root face 1–2, gap 2–4, t 3–10 · ISO 9692-1:2013 ref 1.9.1 ✓; plate flat on a tube face ? | BTC-P4: 45° (+10/−0), root face ≥ 3, no gap · D1.1:2025 Fig 5.2 ✓ | AS/NZS 1554.1 4.5, App E ? |
 | Fillet weld size | a ≥ 3 · 4.5.2 ✓; length ≥ max(30, 6a) · 4.5.1 ✓; no max | min leg 3/5/6/8 by thinner part · T J2.4 ✓; max t under 6, t − 2 from 6 · J2.2b ✓; length ≥ 4 × leg ✓ | min by table, ≤ thinner part · 9.6.3.2 ? |
 | Flare-bevel weld | a = depth into the groove, face line to root, no reinforcement · 4.3.6, 7.3.1(7), Fig 7.5 ✓; weld all round · 7.3.1(2) ✓ | 5/8 R (GMAW, FCAW-G), 5/16 R (SMAW, FCAW-S, SAW), R = 2t for HSS; R < 10: reinforcing fillet only · J2.1a, T J2.2 ✓; BTC-P10 ✓ | none found ? |

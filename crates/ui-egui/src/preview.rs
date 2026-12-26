@@ -241,6 +241,8 @@ pub struct Built {
     /// The model the preview evaluated, with the commands it ran and the design's revision: OK
     /// takes its build of a round or chamfer and only checks it (#27101).
     pub evaluated: Option<Evaluation>,
+    /// The checks of a previewed Joint Plate (`dialogs_frame::joint_plate_checks`).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
 }
 
 /// A preview's evaluation ([`Built::evaluated`]).
@@ -504,6 +506,8 @@ pub struct PreviewState {
     /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
     /// body's mesh under the pointer only where the ray meets its box.
     row_boxes: Vec<(String, Aabb3)>,
+    /// The checks of the previewed Joint Plate, for its dialog (see [`Built::joint_plate_checks`]).
+    pub joint_plate_checks: Option<Vec<solidcraft_engine::doc::joint_plate::Check>>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -754,6 +758,7 @@ impl PreviewState {
         self.axes.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
+        self.joint_plate_checks = None;
         self.sketches.clear();
         self.busy = false;
         self.rolled_back = false;
@@ -901,6 +906,7 @@ impl PreviewState {
                 self.members = b.members;
                 let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
                 self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
+                self.joint_plate_checks = b.joint_plate_checks;
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -952,6 +958,7 @@ impl PreviewState {
                 self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
+                self.joint_plate_checks = None;
             }
         }
     }
@@ -1765,12 +1772,25 @@ fn offers_trim_pieces(command: &str, params: &Value) -> bool {
 /// Features that add or remove a tool body (extrude, revolve, primitives with join, cut or
 /// intersect) show the tool itself: tinted for join, see-through red for cut. Other features
 /// show their result in place of the bodies they change. When the feature fails (a boolean the
-/// kernel can't do yet), the tool body is still shown, with the error.
+/// kernel can't do yet), the tool body is still shown, with the error. A Joint Plate's checks come
+/// with it, even when the plate is refused: nothing is drawn then, and the error stands.
 pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
     compute_outcome(s, cmds, colors).job
 }
 
 fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
+    let outcome = compute_scene(s, cmds, colors);
+    let Some(checks) = crate::dialogs_frame::joint_plate_checks(s, cmds) else { return outcome };
+    let mut b = match outcome.job {
+        Ok(b) => b,
+        // Empty states: a scene with nothing in it.
+        Err(e) => Built { error: Some(e), ..build_tool(&ModelState::default(), &ModelState::default(), colors, "join") },
+    };
+    b.joint_plate_checks = Some(checks);
+    WorkerResult { job: Ok(b), unretried: outcome.unretried }
+}
+
+fn compute_scene(s: &Session, cmds: &[(String, Value)], colors: Colors) -> WorkerResult {
     if cmds.iter().any(|(command, params)| {
         matches!(
             command.as_str(),
@@ -2250,6 +2270,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
     }
 }
 
@@ -2354,6 +2375,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
     }
 }
 
@@ -2875,6 +2897,7 @@ fn build_scene(
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
+        joint_plate_checks: None,
     }
 }
 
@@ -3622,6 +3645,7 @@ mod tests {
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,
+            joint_plate_checks: None,
         }
     }
 
