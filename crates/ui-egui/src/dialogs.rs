@@ -364,10 +364,8 @@ crate::dialog_descriptor::dialog_descriptors! {
         ; custom {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
-            /// Parting Draft (#12626): the parting plane, the angle and the method
-            /// (enlarge at the parting line, or shrink at the far ends); the body is the only one
-            /// unless one is picked.
-            PartingDraft { angle: String, enlarge: bool, split: bool, pos_name: String, neg_name: String },
+            /// Parting Draft (#12626). An empty second angle keeps both sides linked.
+            PartingDraft { angle: String, angle2: String, enlarge: bool, split: bool, pos_name: String, neg_name: String },
             ScaleInk { strokes: Vec<Value>, factor: String },
             EditInk(crate::brush_3d::EditStroke),
             Extrude {
@@ -471,8 +469,11 @@ crate::dialog_descriptor::dialog_descriptors! {
                 operation: usize,
                 opts: crate::dialogs_sweep::SweepOpts,
             },
-            /// Halfway between two planes or planar faces.
-            Midplane,
+            /// Halfway between two planes or planar faces. Of planes that meet, `other_bisector`
+            /// halves the larger angle (#36621).
+            Midplane {
+                other_bisector: bool,
+            },
             /// An imported mesh body rebuilt as editable faces (#3001).
             MeshConvert {
                 tolerance: String,
@@ -755,6 +756,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 tolerance: f64,
                 /// Put the drawing's 0,0 on the model's origin instead of the camera target.
                 zero_origin: bool,
+                /// Leave out the edges where two faces run smoothly into each other (#37109).
+                omit_tangent: bool,
             },
             /// Insert SVG / DXF: where the picked drawing goes (`dialogs_insert_drawing`).
             InsertDrawing(crate::dialogs_insert_drawing::Place),
@@ -1046,6 +1049,7 @@ pub struct Dialog {
     repeat_after_apply: bool,
     /// Parameters the dialog doesn't show but the command needs (kept when editing).
     pub extra: serde_json::Map<String, Value>,
+    pub(crate) align_matches: Option<Box<crate::dialogs_align::cumulative::Draft>>,
     split_trim: split_trim::Draft,
     /// Picks retained by the inactive Geometry or Bodies mode of Project and Intersect.
     projection_alternate: Option<Box<SelInput>>,
@@ -1294,8 +1298,16 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
+    } else if d.align_matches.is_some() {
+        // Each selected occurrence gets its own placement in the same Align transaction.
+        prepared.coalesce_undo("Align");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
+    } else if matches!(d.kind, Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }))
+        && crate::sketch_modify_ui::several_destinations(&d.inputs, &d.extra)
+    {
+        // One command for each To point (#36933), one Undo for all the copies.
+        prepared.coalesce_undo("Move/Copy Sketch Entities");
     }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -1602,6 +1614,7 @@ impl Dialog {
             missing_bodies: Vec::new(),
             left_out_bodies: std::collections::BTreeMap::new(),
             chain_applied,
+            align_matches: None,
             other_objects: Default::default(),
             whole_components: None,
             skipped_pattern_slots: Vec::new(),
@@ -1701,7 +1714,14 @@ impl Dialog {
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
             "solid.parting_draft" => {
                 let mut d = Dialog::new(
-                    Kind::PartingDraft { angle: "3 deg".into(), enlarge: true, split: false, pos_name: String::new(), neg_name: String::new() },
+                    Kind::PartingDraft {
+                        angle: "3 deg".into(),
+                        angle2: String::new(),
+                        enlarge: true,
+                        split: false,
+                        pos_name: String::new(),
+                        neg_name: String::new(),
+                    },
                     vec![
                         SelInput::new("Parting plane", PLANES | PLANAR_FACES, false).tip("ui.parting_draft.plane_tip"),
                         SelInput::new("Body", BODIES, false).tip("ui.parting_draft.body_tip"),
@@ -1872,7 +1892,7 @@ impl Dialog {
             // Plane, Axis and Point open as the method their picks call for (`dialogs_auto`).
             _ if solidcraft_engine::cmd::is_construct_tool(id) => return auto::start(app, id),
             "construct.plane.midplane" => Dialog::new(
-                Kind::Midplane,
+                Kind::Midplane { other_bisector: false },
                 vec![SelInput::new("First plane", PLANES | PLANAR_FACES, false), SelInput::new("Second plane", PLANES | PLANAR_FACES, false)],
             ),
             // Its Plane may stay empty: a straight edge or sketch line alone places the plane (#17274).
@@ -2754,7 +2774,7 @@ impl Dialog {
                 | Kind::AnglePlane { .. }
                 | Kind::TangentPlane { .. }
                 | Kind::PathPlane { .. }
-                | Kind::Midplane
+                | Kind::Midplane { .. }
                 | Kind::Construct { .. }
                 | Kind::Move { .. }
                 // Its editor shows each part where the feature puts it (#28548).
@@ -5408,7 +5428,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Mirror => "MIRROR",
         Kind::Measure { .. } => "MEASURE",
         Kind::Material { .. } => "PHYSICAL MATERIAL",
-        Kind::Midplane => "MIDPLANE",
+        Kind::Midplane { .. } => "MIDPLANE",
         Kind::MeshConvert { .. } => "CONVERT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
@@ -7631,6 +7651,26 @@ pub(crate) fn parting_draft_core_note(app: &SolveApp, d: &Dialog) -> Option<Stri
     (!cores.is_empty()).then(|| tr!("parting_draft.may_need_core", features = &refused_feature_list(&cores)).to_string())
 }
 
+/// Keep the reason and the advice together at the angle requested on this side.
+pub(crate) fn refused_group_text(
+    group: &solidcraft_engine::doc::RefusedGroup,
+    head: solidcraft_engine::doc::RefusedHead,
+    index: usize,
+) -> (String, String) {
+    use solidcraft_engine::doc::RefusedHead;
+    let mut reason = solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).0).to_string();
+    let head = match head {
+        _ if group.why == solidcraft_engine::doc::RefusedWhy::KeptTangent => RefusedHead::Keep,
+        RefusedHead::Parting { positive_groups, positive, negative } => {
+            let degrees = if index < positive_groups { positive } else { negative };
+            reason = format!("{} · {reason}", refused_angle(degrees));
+            RefusedHead::Draft { degrees }
+        }
+        other => other,
+    };
+    (reason, refused_advice(group, &head))
+}
+
 /// The faces behind `error`, when it is the preview's refusal of faces: one row per face, named
 /// by the feature that made it and what kind of face it is, repeats numbered ("TopRound · round 2").
 fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
@@ -7661,12 +7701,13 @@ fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
                     }
                 })
                 .collect();
+            let (reason, advice) = refused_group_text(group, refused.head, g);
             RefusedRows {
                 heading_id: format!("refused_reason_{g}"),
                 advice_id: format!("refused_advice_{g}"),
                 rows_id: format!("refused_rows_{g}"),
-                reason: solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).0).to_string(),
-                advice: refused_advice(group, &refused.head),
+                reason,
+                advice,
                 rows,
                 faces: group.faces.iter().map(|f| (f.face, f.name.clone())).collect(),
             }
@@ -9663,6 +9704,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         }
         (Kind::Hole { opts, .. }, Kind::Hole { opts: fresh, .. }) => opts.refs = fresh.refs.clone(),
         (Kind::Primitive { at, .. }, Kind::Primitive { at: fresh, .. }) => *at = *fresh,
+        // Every export starts with the tangent edges in it, so that none goes missing unnoticed.
+        (Kind::ViewDxf { omit_tangent, .. }, Kind::ViewDxf { omit_tangent: fresh, .. }) => *omit_tangent = *fresh,
         // Whether to place the tool, and the next rule's values, come back; the rules added were
         // picked on that Combine's bodies, so a new Combine picks its own (#23542).
         (Kind::Combine { placement, .. }, Kind::Combine { placement: fresh, .. }) => placement.rules = fresh.rules.clone(),
@@ -10983,8 +11026,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
     }
-    if let Kind::ViewDxf { dashed, tolerance, zero_origin } = &d.kind {
-        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin);
+    if let Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } = &d.kind {
+        return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin, *omit_tangent);
     }
     if let Kind::ViewNavigator(form) = &d.kind {
         return crate::view_gizmo::run_dialog(app, form, &d.inputs);
@@ -11540,6 +11583,9 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
 }
 
 fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    if let Some(matches) = &d.align_matches {
+        return matches.commands(app, d, preview);
+    }
     // Remove Tube on every tube of an edited Frame Member: OK deletes it, as `frame.remove_member`
     // does with its last tube. (All Lines with nothing loaded is a sketch that lost its lines,
     // not tubes taken out.)
@@ -12443,7 +12489,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             ("solid.draft", json!({"body": body, "faces": face_points(0), "neutral": neutral}))
         }
-        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
+        Kind::PartingDraft { angle, angle2, enlarge, split, pos_name, neg_name } => {
             // An explicit plane kept from the feature being edited, until another is picked.
             let plane = match d.extra.get("plane") {
                 Some(saved) => saved.clone(),
@@ -12454,6 +12500,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
             };
             let mut p = json!({"plane": plane, "angle": angle, "method": if *enlarge { "enlarge" } else { "shrink" }});
+            put(&mut p, &[("angle2", angle2)]);
             let target = sels(d, 1).body_names().first().cloned();
             if let Some(body) = &target {
                 p["body"] = json!(body);
@@ -12736,7 +12783,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 _ => return Err("pick the mesh body to reduce".into()),
             };
             if *mode == 0 {
-                let value = percentage.trim().parse::<f64>().map_err(|_| "enter a retained percentage between 0 and 100")?;
+                let value = crate::ui_kit::parse_number(percentage).ok_or("enter a retained percentage between 0 and 100")?;
                 if !value.is_finite() || value <= 0.0 || value >= 100.0 {
                     return Err("enter a retained percentage between 0 and 100".into());
                 }
@@ -12766,12 +12813,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.section_stack", p)
         }
-        Kind::Midplane => {
+        Kind::Midplane { other_bisector } => {
             need(0, "the first plane")?;
             need(1, "the second plane")?;
             let a = plane_arg(app, sels(d, 0).first())?;
             let b = plane_arg(app, sels(d, 1).first())?;
-            ("construct.plane.midplane", json!({"a": a, "b": b}))
+            let mut p = json!({"a": a, "b": b});
+            if *other_bisector {
+                p["other_bisector"] = json!(true);
+            }
+            ("construct.plane.midplane", p)
         }
         Kind::Construct { command, keys, t, chain, other_side, .. } => {
             let mut p = serde_json::Map::new();
@@ -15022,6 +15073,27 @@ const FIXED_OFFER: &str = "fixed_offer";
 /// refusal that "Use fixed plane" answers.
 const FIXED_PLANE_REMEDY: &str = "\"fixed\": true to the face pick";
 
+/// Whether a command's refusal names a fixed plane as the way out.
+pub(crate) fn names_fixed_plane(error: &str) -> bool {
+    error.contains(FIXED_PLANE_REMEDY)
+}
+
+/// The way out offered under the refusal of a face that can't keep an attachment, the same in
+/// Create Sketch, Offset Plane, Plane at Angle, Canvas, and Decal: what is wrong, what a fixed
+/// plane does there (`explanation`), and "Use fixed plane". Returns whether that was clicked.
+pub(crate) fn fixed_plane_offer(host: &mut impl tool_body::ToolBody, explanation: &str) -> bool {
+    use crate::tool_form::Field;
+    use tool_body::render;
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
+    render(host, [Field::hint("fixed_plane_explanation", explanation)]);
+    let mut use_fixed = false;
+    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+    use_fixed
+}
+
 /// The commands whose Plane pick (the first input) can be a face taken as a fixed plane.
 fn takes_fixed_face(kind: &Kind) -> bool {
     matches!(kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
@@ -15057,15 +15129,14 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
     } else {
         tr!("ui.offset_plane_use_fixed_plane_explained")
     };
-    let explained = || Field::hint("fixed_plane_explanation", explanation);
     if plane_face_fixed(d) {
         d.extra.remove(FIXED_OFFER);
-        render(host, [explained()]);
+        render(host, [Field::hint("fixed_plane_explanation", explanation)]);
         return;
     }
     // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
     d.extra.remove(FIXED_FACE);
-    let names_remedy = |error: Option<&String>| error.is_some_and(|error| error.contains(FIXED_PLANE_REMEDY));
+    let names_remedy = |error: Option<&String>| error.is_some_and(|error| names_fixed_plane(error));
     // OK's refusal is for the picks as they are (a new pick clears it).
     let refused_ok = names_remedy(d.error.as_ref());
     let refused = refused_ok || names_remedy(app.preview.error.as_ref());
@@ -15080,14 +15151,7 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
         host.request_repaint();
         return;
     }
-    render(
-        host,
-        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
-    );
-    render(host, [explained()]);
-    let mut use_fixed = false;
-    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-    if use_fixed {
+    if fixed_plane_offer(host, explanation) {
         d.extra.insert(FIXED_FACE.into(), face);
         d.error = None;
     }
@@ -16031,10 +16095,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::PartingDraft { plane, angle, method, split, body, exclude, .. } => {
+        FeatureKind::PartingDraft { plane, angle, angle2, method, split, body, exclude, .. } => {
             let mut d = start("solid.parting_draft")?;
             d.kind = Kind::PartingDraft {
                 angle: shown_expr(angle, ValueKind::Angle),
+                angle2: angle2.as_ref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
                 enlarge: method.is_enlarge(),
                 split: *split,
                 pos_name: f.body_names.first().cloned().unwrap_or_default(),
@@ -17239,8 +17304,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, other_bisector, .. } } => {
             let mut d = start("construct.plane.midplane")?;
+            d.kind = Kind::Midplane { other_bisector: *other_bisector };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = geo_sel(s, a).into_iter().collect();
             }

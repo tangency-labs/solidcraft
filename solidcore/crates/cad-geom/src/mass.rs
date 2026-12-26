@@ -178,11 +178,14 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
         })
     };
     let origin = corners().next()?[0];
-    let key = |p: [f64; 3]| p.map(f64::to_bits);
+    let key = |p: [f64; 3]| p.map(|v| (v + 0.0).to_bits());
     let mut edges: HashMap<([u64; 3], [u64; 3]), i64> = HashMap::new();
     let mut six = 0.0;
     let mut first = [0.0; 3];
     for [a, b, c] in corners() {
+        if !a.iter().chain(&b).chain(&c).all(|v| v.is_finite()) {
+            return None;
+        }
         for (p, q) in [(a, b), (b, c), (c, a)] {
             *edges.entry((key(p), key(q))).or_default() += 1;
             *edges.entry((key(q), key(p))).or_default() -= 1;
@@ -196,7 +199,15 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
     if !volume.is_finite() || edges.values().any(|&n| n != 0) {
         return None;
     }
-    let centroid = (six.abs() > 1e-12).then(|| add(origin, first.map(|f| f / (4.0 * six))));
+    let centroid = if six.abs() > 1e-12 {
+        let c = add(origin, first.map(|f| f / (4.0 * six)));
+        if !c.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(c)
+    } else {
+        None
+    };
     Some((volume, centroid))
 }
 
@@ -316,5 +327,54 @@ mod tests {
         let doubled = [triangles[0], triangles[0]];
         assert_eq!(closed_mesh_mass_properties(&points, &doubled), None);
         assert_eq!(closed_mesh_mass_properties(&points, &[[0, 1, 99]]), None);
+    }
+
+    /// Unwelded vertices that differ only by `-0.0` vs `+0.0` still represent the same shared
+    /// corner on a closed surface; non-finite coordinates or an overflowing centroid are refused.
+    #[test]
+    fn closed_surface_volume_normalizes_signed_zero_and_checks_centroid_finiteness() {
+        // Unit cube anchored at the origin so several faces lie on x = 0, y = 0, z = 0.
+        let (base_points, triangles) = cube();
+        let mut points: Vec<[f64; 3]> = triangles
+            .iter()
+            .flatten()
+            .map(|&i| {
+                let p = base_points[i as usize];
+                [p[0] - 1.0, p[1] - 2.0, p[2] - 3.0]
+            })
+            .collect();
+        let corners: Vec<[u32; 3]> = (0..12).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+
+        // Flip every 0.0 coordinate in the first triangle to -0.0 so adjacent triangles disagree
+        // on the sign bit of zero.
+        for coord in points[0..3].iter_mut().flatten() {
+            if *coord == 0.0 {
+                *coord = -0.0;
+            }
+        }
+        let (volume, centroid) = closed_surface_volume(&points, &corners).unwrap();
+        assert!((volume - 1.0).abs() < 1e-12, "{volume}");
+        for (c, want) in centroid.unwrap().iter().zip([0.5, 0.5, 0.5]) {
+            assert!((c - want).abs() < 1e-12, "{c}");
+        }
+
+        // Large cube whose volume (~1e300) is finite, while `first` overflows to non-finite so
+        // the computed centroid is non-finite and must be refused.
+        let huge_points: Vec<[f64; 3]> = base_points
+            .iter()
+            .map(|p| {
+                [
+                    (p[0] - 1.0) * 1e100,
+                    (p[1] - 2.0) * 1e100,
+                    (p[2] - 3.0) * 1e100,
+                ]
+            })
+            .collect();
+        assert_eq!(closed_surface_volume(&huge_points, &triangles), None);
+
+        // Non-finite vertex coordinate must be refused even when edges balance.
+        let mut nan_points = base_points;
+        nan_points[0][0] = f64::NAN;
+        assert_eq!(closed_surface_volume(&nan_points, &triangles), None);
     }
 }

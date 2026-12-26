@@ -77,7 +77,7 @@ pub(super) mod placing;
 #[path = "component_properties.rs"]
 pub(super) mod properties;
 #[path = "component_reparent.rs"]
-mod reparent;
+pub(super) mod reparent;
 #[path = "component_reparent_items.rs"]
 mod reparent_items;
 #[path = "component_sketches_to_parts.rs"]
@@ -1022,19 +1022,21 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         if removed.features.contains(feat) {
             d.materials.remove(body);
             d.appearances.bodies.remove(body);
+            d.identification.bodies.remove(body);
             d.appearances.faces.retain(|face| face.body != *body);
         }
     }
     for (feature, made, skipped) in imported {
-        // A body an outside Import keeps building only drops its material and appearances when it
-        // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
-        // assigned.
+        // A body an outside Import keeps building only drops its material, appearances and
+        // identification colour when it is one of the skipped (deleted) parts; a surviving
+        // feature's body keeps what it was assigned.
         if let Some(f) = d.feature(feature) {
             let slots = f.body_name_slots(made.len());
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
                     d.materials.remove(name);
                     d.appearances.bodies.remove(name);
+                    d.identification.bodies.remove(name);
                     d.appearances.faces.retain(|face| face.body != *name);
                 }
             }
@@ -2623,6 +2625,9 @@ fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let c = s.doc_mut().components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(cmd, "choose a component below the design root"))?;
     c.identification_color = color;
+    if color.is_none() {
+        s.doc_mut().identification.assemblies.remove(&id);
+    }
     reply(SetColorResult { component: id, color: s.doc.component_identification_color(id), own: color.is_some(), param_warnings: Vec::new() })
 }
 

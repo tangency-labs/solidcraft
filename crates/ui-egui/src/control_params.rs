@@ -151,7 +151,7 @@ impl Execute {
     }
 }
 
-/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?}`.
+/// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?, discard?}`.
 #[derive(Deserialize)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
@@ -163,6 +163,9 @@ pub(crate) struct Batch {
     pub profile: bool,
     #[serde(default)]
     pub coalesce_parameters: bool,
+    /// A dry run: the client puts the design back afterwards, and the app the user's library picks.
+    #[serde(default)]
+    pub discard: bool,
 }
 
 /// `ui.move {x, y, shift?, ctrl?, alt?, cmd?}`.
