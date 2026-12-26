@@ -3015,6 +3015,9 @@ pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool)
     let f = In(a);
     let s = validate(&f).ok_or(Error::Record(crate::import::Unsupported::Invalid("flat arrays")))?;
     let (b, proven, written) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
+    if written {
+        solidcore_ops::session::note_written_cylinder();
+    }
     Ok((Body::from_kernel(b), proven, written))
 }
 

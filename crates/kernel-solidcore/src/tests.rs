@@ -4612,6 +4612,40 @@ fn released_kernel_forms_are_made_again_from_the_record() {
     forms.release();
 }
 
+/// #38997: a boolean is looked at for another try on the found cylinders only where a body was read
+/// on a written cylinder off the found one, as 100 m out. A look is a full check and makes the
+/// result's form, so an ordinary cut near the origin is to have none, with its bodies' forms kept
+/// or not. The cut takes 5 x 10 x 5 out of a drilled block, clear of the hole.
+#[test]
+fn only_a_boolean_on_a_far_written_cylinder_is_looked_at_for_another_try() {
+    use crate::smlib_boolean::{boolean_as_read, cylinders_found};
+    for (at, looks) in [(Vec3::ZERO, 0), (Vec3::new(100_009.999_98, -200_000.0, 50_000.0), 1)] {
+        let block = box_solid(at, at + Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let hole = cylinder(at + Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+        let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let slot = box_solid(at + Vec3::new(5.0, 10.0, 5.0), at + Vec3::new(10.0, 20.0, 15.0)).unwrap();
+        for kept in [false, true] {
+            drilled.release_kernel_form();
+            if kept {
+                drilled.smlib().unwrap();
+            }
+            let asked = std::cell::Cell::new(0);
+            let made = cylinders_found(
+                &[&drilled, &slot],
+                || boolean_as_read(&drilled, &slot, BoolOp::Cut),
+                |r| {
+                    asked.set(asked.get() + 1);
+                    r.is_ok()
+                },
+            );
+            assert_eq!(asked.get(), looks, "at {at:?}, form kept: {kept}");
+            assert_eq!(drilled.holds_kernel_form(), kept, "at {at:?}: the question makes no form");
+            let (volume, exact) = (made.unwrap().unwrap().measured_volume().unwrap(), 12_000.0 - 250.0 * std::f64::consts::PI - 250.0);
+            assert!((volume - exact).abs() < 1e-6 * exact, "at {at:?}: {volume} against {exact}");
+        }
+    }
+}
+
 /// #881: a pleated band lofted to a nearly flat one, both 18 vertices from (-26, 3), counter-
 /// clockwise and mirror-symmetric about x = 0. The zig-zag's centroid sits well above its first
 /// vertex, so that vertex pointed nowhere near the lead's: the loft started three vertices round,

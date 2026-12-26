@@ -2090,6 +2090,11 @@ impl Body {
         }
     }
 
+    /// The body's SMLib form where it keeps one now; none is made.
+    pub(crate) fn kept_smlib(&self) -> Option<std::sync::Arc<solidcraft_smlib::Brep>> {
+        self.own().unwrap_or(self).smlib.get()
+    }
+
     /// [`Body::smlib`] for an operation that consumes the form: the form the body keeps, when it
     /// keeps one, else one made from the record now and not kept, so that the operation may take
     /// it over rather than copy it. Made as [`Body::smlib`] makes it, so it is the same form; a

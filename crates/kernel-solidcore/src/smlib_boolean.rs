@@ -209,10 +209,11 @@ mod smlib {
         solidcore_ops::session::settling_cylinders(attempt, passes, || operands.iter().any(|b| reads_written_cylinders(b)))
     }
 
-    /// Whether `body`'s SMLib form has a face on a written cylinder off the found one
-    /// ([`solidcraft_smlib::Brep::reads_written_cylinders`]).
+    /// Whether the SMLib form `body` keeps has a face on a written cylinder off the found one
+    /// ([`solidcraft_smlib::Brep::reads_written_cylinders`]). None is made for the question: a form
+    /// made for the operation says so itself ([`solidcore_ops::session::note_written_cylinder`]).
     fn reads_written_cylinders(body: &Body) -> bool {
-        !body.is_mesh() && body.smlib().is_ok_and(|s| s.reads_written_cylinders())
+        body.kept_smlib().is_some_and(|s| s.reads_written_cylinders())
     }
 
     /// Whether `body` is a B-rep with a spherical face.

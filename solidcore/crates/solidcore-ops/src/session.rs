@@ -803,19 +803,21 @@ pub fn settling_splits_held<T>(
 /// `attempt`, an operation on bodies read with a cylinder written on a face where the cylinder
 /// found in the face's NURBS form differs from it by rounding (tangency-labs/solidcraft#38997):
 /// far from the origin, some operations build only on the written cylinder (#29904) and others
-/// only on the found one, which every face was read on before. Where the first answer does not
-/// stand (`stands`) and `read_written` says a body of the operation was read so, the operation
-/// runs once more with every such face read on the found cylinder ([`cylinders_as_found`]), and
-/// the second answer, `stands` asked of it in that reading too, is returned only where it stands;
-/// else the first, with its failure's words and code for [`take_failure_detail`] and
+/// only on the found one, which every face was read on before. Where a body was read so in the
+/// operation ([`note_written_cylinder`]) or had been before (`kept_written`, for the bodies whose
+/// form was kept), and the first answer does not stand (`stands`), the operation runs once more
+/// with every such face read on the found cylinder ([`cylinders_as_found`]), and the second
+/// answer, `stands` asked of it in that reading too, is returned only where it stands; else the
+/// first, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`]. The tries that only a first try is given do not start again in the
 /// second ([`trying_again`]).
 ///
+/// `stands` can cost a full check, so it is asked only of an operation with such a body.
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_cylinders<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
-    read_written: impl FnOnce() -> bool,
+    kept_written: impl FnOnce() -> bool,
 ) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -823,8 +825,10 @@ pub fn settling_cylinders<T>(
             CYLINDERS_AS_FOUND.with(|c| c.set(self.0));
         }
     }
+    let noted = READ_WRITTEN.with(|c| c.replace(false));
     let first = attempt();
-    if cylinders_as_found() || stands(&first) || !read_written() {
+    let read_written = READ_WRITTEN.with(|c| c.replace(noted || c.get()));
+    if cylinders_as_found() || !(read_written || kept_written()) || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
@@ -840,6 +844,12 @@ pub fn settling_cylinders<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// Says that a body was read on this thread with a face on its written cylinder where the one found
+/// in the face's NURBS form differs, for the operation it was read for ([`settling_cylinders`]).
+pub fn note_written_cylinder() {
+    READ_WRITTEN.with(|c| c.set(true));
 }
 
 /// Whether this thread reads a face written as a cylinder on the cylinder found in its NURBS
@@ -1276,6 +1286,8 @@ thread_local! {
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// Whether this thread reads written cylinders as found ([`settling_cylinders`]).
     static CYLINDERS_AS_FOUND: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread read a body on a written cylinder ([`note_written_cylinder`]).
+    static READ_WRITTEN: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
