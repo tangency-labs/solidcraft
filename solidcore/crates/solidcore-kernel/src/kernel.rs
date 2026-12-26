@@ -386,6 +386,8 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    /// Whether an edge is split beside its end ([`Self::splitting_beside_ends`]).
+    beside_ends: BesideEnds,
 }
 
 /// Whether an operation kept a face on a sphere short of a pole, where a sphere that takes its poles
@@ -419,6 +421,19 @@ struct LooseEdges {
     /// The vertex is merged as without the seam ([`ContactReadings::on_loose_edges`]).
     kept: bool,
     /// Whether some vertex was put on the seam that would have been merged otherwise.
+    left: Arc<AtomicBool>,
+}
+
+/// Whether a boolean splits an edge where another edge crosses it at a vertex that stands beside its
+/// end, more than the tolerance and less than ten times the tolerance away (not upstream,
+/// tangency-labs/solidcraft#41625). Left whole, the edge runs on past a vertex other edges end at,
+/// and a boolean may be refused for it; another may build only so. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+struct BesideEnds {
+    /// Such an edge is split ([`ContactReadings::splitting_beside_ends`]).
+    split: bool,
+    /// Whether some edge was left whole there.
     left: Arc<AtomicBool>,
 }
 
@@ -796,6 +811,34 @@ impl ContactReadings {
     #[must_use]
     pub fn left_a_loose_edge(&self) -> bool {
         self.loose_edges.left.load(Ordering::Relaxed)
+    }
+}
+
+impl ContactReadings {
+    /// These readings with an edge split also where another edge crosses it at a vertex that stands
+    /// beside its end, within ten times the tolerance of it. They note into the same record.
+    #[must_use]
+    pub fn splitting_beside_ends(&self) -> Self {
+        let mut readings = self.clone();
+        readings.beside_ends.split = true;
+        readings
+    }
+
+    /// Whether an edge that such a vertex stands on is split there
+    /// ([`Self::splitting_beside_ends`]); where it is not, that is noted
+    /// ([`Self::left_whole_beside_end`]).
+    pub(crate) fn splits_beside_end(&self) -> bool {
+        if !self.beside_ends.split {
+            self.beside_ends.left.store(true, Ordering::Relaxed);
+        }
+        self.beside_ends.split
+    }
+
+    /// Whether an edge was left whole that [`Self::splitting_beside_ends`] splits, so an operation
+    /// that failed with these may succeed with those.
+    #[must_use]
+    pub fn left_whole_beside_end(&self) -> bool {
+        self.beside_ends.left.load(Ordering::Relaxed)
     }
 }
 

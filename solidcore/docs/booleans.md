@@ -849,6 +849,16 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+Two proto vertices can stand nearer each other than an edge is split from its end: a split keeps ten
+times the edge definition's tolerance (5e-5 where that is 5e-6) from either end, so as not to leave
+scraps. A cylinder as wide as a bar, its axis 3e-5 below the bar's top, touches the bar's side that
+far below the corner its circle runs on to: other edges end there, and the circle was left whole. The
+cut and the intersection were refused, and the join failed its check. Such an edge is noted, and an
+operation whose answer does not stand is done again with it split there
+(`ContactReadings::splitting_beside_ends`, tried by `settling_splits` in solidcore-ops). It is not
+split so at first: a boolean that stands with the edge whole keeps its answer. An overlap that ends
+that near an edge's end is still refused.
+
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
 `intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's

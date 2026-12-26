@@ -1085,7 +1085,25 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         mid_pv: Option<ProtoVertexId>,
         top_pe: Option<ProtoEdgeId>,
     ) -> Result<(Option<VertexDefId>, Option<EdgeDefId>)> {
-        let Some(crv_pt) = self.edge_definition_split_point(k, &*geometry, ed, param_pe)? else {
+        self.edge_definition_split_in(k, geometry, ed, param_pe, mid_pv, top_pe, false)
+    }
+
+    /// Not upstream (#41625): [`Self::edge_definition_split`], where `at_a_vertex` says that a
+    /// proto vertex other than the ends stands at the point
+    /// ([`Self::edge_definition_split_point`]).
+    fn edge_definition_split_in(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ProtoBrep<O>,
+        ed: EdgeDefId,
+        param_pe: f64,
+        mid_pv: Option<ProtoVertexId>,
+        top_pe: Option<ProtoEdgeId>,
+        at_a_vertex: bool,
+    ) -> Result<(Option<VertexDefId>, Option<EdgeDefId>)> {
+        let Some(crv_pt) =
+            self.edge_definition_split_point(k, &*geometry, ed, param_pe, at_a_vertex)?
+        else {
             return Ok((None, None));
         };
         let tol = self
@@ -1205,6 +1223,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// its ends, measured to the definition's own ends rather than to the vertex
     /// definitions.
     ///
+    /// Not upstream (#41625): where `at_a_vertex` says that another proto vertex than the
+    /// definition's ends stands at the point, only a point within the tolerance itself is
+    /// refused, as for the proto edge.
+    ///
     /// # Errors
     ///
     /// [`SolidError::InvalidInput`] for a deleted definition, a missing proto edge or
@@ -1215,6 +1237,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         geometry: &impl ProtoBrep<O>,
         ed: EdgeDefId,
         param_pe: f64,
+        at_a_vertex: bool,
     ) -> Result<Option<Vec3>> {
         /// `cbiFudge`.
         const CBI_FUDGE: f64 = 10.0;
@@ -1227,7 +1250,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if !d.xsect_interval().contains_value(param_pe, -EFF_ZERO) {
             return Ok(None);
         }
-        let tol = d.raw_tolerance();
+        let reach = d.raw_tolerance() * if at_a_vertex { 1.0 } else { CBI_FUDGE };
 
         // Takes reversal into account; status ignored.
         let crv_pt = d
@@ -1242,7 +1265,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             .ok_or(dangling("edge definition has no proto edge"))?;
         for end_pv in [pe.start_proto_vertex(), pe.end_proto_vertex()] {
             let pt = self.edge_def_end_position_at(k, geometry, ed, end_pv)?;
-            if crv_pt.distance(pt) < tol * CBI_FUDGE {
+            if crv_pt.distance(pt) < reach {
                 return Ok(None);
             }
         }
@@ -1330,13 +1353,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Where [`Self::proto_edge_split`] splits `pe` at `dt`: the point, or `None` when it
     /// does no work there (`dt` is not interior, is within the proto edge's tolerance of
-    /// an end, or (not upstream) no edge definition of `pe` splits there).
+    /// an end, or (not upstream) no edge definition of `pe` splits there, `at_a_vertex` as for
+    /// [`Self::edge_definition_split_point`]).
     fn proto_edge_split_point(
         &self,
         k: &Kernel,
         geometry: &impl ProtoBrep<O>,
         pe: ProtoEdgeId,
         dt: f64,
+        at_a_vertex: bool,
     ) -> Result<Option<Vec3>> {
         let e = self
             .proto_edge(pe)
@@ -1378,7 +1403,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let mut any_splits = false;
         for &ed in &eds {
             if self
-                .edge_definition_split_point(k, geometry, ed, dt)?
+                .edge_definition_split_point(k, geometry, ed, dt, at_a_vertex)?
                 .is_some()
             {
                 any_splits = true;
@@ -1414,7 +1439,63 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         pe: ProtoEdgeId,
         dt: f64,
     ) -> Result<(Option<ProtoVertexId>, Option<ProtoEdgeId>)> {
-        let Some(crv_pt) = self.proto_edge_split_point(k, &*geometry, pe, dt)? else {
+        self.proto_edge_split_in(k, geometry, pe, dt, false)
+    }
+
+    /// Not upstream (#41625): [`Self::proto_edge_split`] where `pe` crosses another proto edge.
+    /// Where that leaves `pe` whole because the crossing is within ten times its definitions'
+    /// tolerance of its own end, a listed proto vertex stands there already (the one the split
+    /// would use, [`Self::find_or_create_proto_vertex`]) and neither end of `pe` does, `pe` is
+    /// split there where the operation says so
+    /// ([`crate::kernel::ContactReadings::splitting_beside_ends`]). Other edges end at that proto
+    /// vertex, and `pe` runs on past it: a cylinder touching a bar's side a hair below the bar's
+    /// top edge puts one there, and its circle on the bar's end runs through it to the corner.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::proto_edge_split`].
+    fn proto_edge_split_at_crossing(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ProtoBrep<O>,
+        pe: ProtoEdgeId,
+        dt: f64,
+    ) -> Result<(Option<ProtoVertexId>, Option<ProtoEdgeId>)> {
+        let split = self.proto_edge_split(k, geometry, pe, dt)?;
+        if split.1.is_some() {
+            return Ok(split);
+        }
+        let Some(point) = self.proto_edge_split_point(k, &*geometry, pe, dt, true)? else {
+            return Ok(split);
+        };
+        let tol = zone_tol3d(k, self.raw_tolerance());
+        let e = self
+            .proto_edge(pe)
+            .ok_or(dangling("proto edge is deleted"))?;
+        let ends = [e.start_proto_vertex(), e.end_proto_vertex()];
+        let at_an_end = self
+            .find_proto_vertex_within_if(k, point, tol, None, |id| Ok(ends.contains(&Some(id))))?;
+        if at_an_end.is_some()
+            || self
+                .find_proto_vertex_within(k, point, tol, None)?
+                .is_none()
+            || !k.contact_readings().splits_beside_end()
+        {
+            return Ok(split);
+        }
+        self.proto_edge_split_in(k, geometry, pe, dt, true)
+    }
+
+    /// [`Self::proto_edge_split`], `at_a_vertex` as for [`Self::edge_definition_split_point`].
+    fn proto_edge_split_in(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ProtoBrep<O>,
+        pe: ProtoEdgeId,
+        dt: f64,
+        at_a_vertex: bool,
+    ) -> Result<(Option<ProtoVertexId>, Option<ProtoEdgeId>)> {
+        let Some(crv_pt) = self.proto_edge_split_point(k, &*geometry, pe, dt, at_a_vertex)? else {
             return Ok((None, None));
         };
 
@@ -1496,7 +1577,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.pe_clear_edge_defs(new_pe)?;
 
         for ed in eds {
-            self.edge_definition_split(k, geometry, ed, dt, Some(new_pv), Some(new_pe))?;
+            self.edge_definition_split_in(
+                k,
+                geometry,
+                ed,
+                dt,
+                Some(new_pv),
+                Some(new_pe),
+                at_a_vertex,
+            )?;
         }
 
         // relate newPE to this_PE->CoincPFs
@@ -1738,11 +1827,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let t2 = sol.start.param(1)?;
 
                 if let Some(p1) = self.piece_holding(&pieces1, t1, t1, -EFF_ZERO) {
-                    let (_, split_off) = self.proto_edge_split(k, geometry, p1, t1)?;
+                    let (_, split_off) = self.proto_edge_split_at_crossing(k, geometry, p1, t1)?;
                     pieces1.extend(split_off);
                 }
                 if let Some(p2) = self.piece_holding(&pieces2, t2, t2, -EFF_ZERO) {
-                    let (_, split_off) = self.proto_edge_split(k, geometry, p2, t2)?;
+                    let (_, split_off) = self.proto_edge_split_at_crossing(k, geometry, p2, t2)?;
                     pieces2.extend(split_off);
                 }
             } else if sol.solution_type == SolutionType::RangeOfValues {
@@ -2124,7 +2213,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         if soft(
-            self.proto_edge_split_point(k, geometry, other, t)
+            self.proto_edge_split_point(k, geometry, other, t, false)
                 .map(|p| p.is_some()),
         )? {
             Ok(true)
@@ -2159,8 +2248,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if nearer_start(ta) == nearer_start(tb) {
             return Ok(false);
         }
-        Ok(self.proto_edge_split_point(k, geometry, pe, ta)?.is_none()
-            && self.proto_edge_split_point(k, geometry, pe, tb)?.is_none())
+        Ok(self
+            .proto_edge_split_point(k, geometry, pe, ta, false)?
+            .is_none()
+            && self
+                .proto_edge_split_point(k, geometry, pe, tb, false)?
+                .is_none())
     }
 
     /// Not upstream: of `pieces` (a proto edge and the pieces split off it so far in
@@ -2201,8 +2294,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if nearer_start(ta) != nearer_start(tb) {
             return Ok(false);
         }
-        Ok(self.proto_edge_split_point(k, geometry, pe, ta)?.is_none()
-            && self.proto_edge_split_point(k, geometry, pe, tb)?.is_none())
+        Ok(self
+            .proto_edge_split_point(k, geometry, pe, ta, false)?
+            .is_none()
+            && self
+                .proto_edge_split_point(k, geometry, pe, tb, false)?
+                .is_none())
     }
 
     /// The combine-and-delete step of `SplitIntersectingProtoEdges`: when both proto
@@ -6016,6 +6113,70 @@ mod tests {
         assert_eq!(m.proto_edges(), [pe]);
         assert_eq!(m.proto_edge(pe).unwrap().edge_definitions(), [ed]);
         assert_eq!(m.proto_edge(pe).unwrap().xsect_interval(), ivl);
+    }
+
+    /// #41625: a line from `x = 0` to `x = 10` met 3e-5 short of its end, within ten times its
+    /// definition's tolerance (5e-6), by a line that ends on it. That line's proto vertex is apart
+    /// from the end's, so the first line is split at it where the operation says so, and else is
+    /// left whole and noted. Met 8e-6 short, within the proto vertices' tolerance (1e-5) of its
+    /// end, it stays whole.
+    #[test]
+    fn an_edge_is_split_at_a_vertex_that_stands_beside_its_end() {
+        for (short, asked, splits) in [
+            (3e-5, true, true),
+            (3e-5, false, false),
+            (8e-6, true, false),
+        ] {
+            let mut k = Kernel::default();
+            let noted = k.contact_readings().clone();
+            if asked {
+                k.set_contact_readings(noted.splitting_beside_ends());
+            }
+            let x = 10.0 - short;
+            let mut pool = Pool::new();
+            let ends = [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 5.0, 0.0)];
+            let across = Line::create_line_segment(3, ends[0], ends[1], None).unwrap();
+            pool.curves.push(Curve::from(across));
+            let b = H(100, ClassObjectKind::Other);
+            let e = Brep::new();
+            let mut m =
+                ProtoTopologyManager::new(&k, (b, &e), (b, &e), b, 5e-6, 1e-3, -1.0).unwrap();
+            let mut edge = |m: &mut ProtoTopologyManager<H>, ci: usize, ends: [Point3; 2]| {
+                let ivl = pool.curves[ci].natural_interval();
+                let [s, t] = ends.map(|p| m.new_proto_vertex(p, 5e-6).unwrap());
+                m.add_proto_vertex(s);
+                m.add_proto_vertex(t);
+                let pe = m.new_proto_edge(&k, Some(s), Some(t), ivl).unwrap();
+                m.add_proto_edge(pe);
+                for pv in [s, t] {
+                    m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+                }
+                let curve = Some(H(ci, ClassObjectKind::Curve));
+                let (on1, on2) = (edg(2 * ci), edg(2 * ci + 1));
+                let ed = EdgeDefinition::new(curve, ivl, on1, on2, 5e-6, None, None, None);
+                let ed = m.insert_edge_definition(ed).unwrap();
+                m.add_edge_definition(&k, &mut pool, pe, ed).unwrap();
+                (pe, s, t)
+            };
+            let (pe1, _, end) = edge(&mut m, 0, [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)]);
+            let (pe2, start, _) = edge(&mut m, 1, ends);
+
+            m.split_intersecting_proto_edges(&k, &mut pool, pe1, pe2)
+                .unwrap();
+            assert_eq!(noted.left_whole_beside_end(), short > 1e-5 && !asked);
+            if !splits {
+                assert_eq!(m.proto_edge(pe1).unwrap().end_proto_vertex(), Some(end));
+                continue;
+            }
+            assert_eq!(m.proto_edge(pe1).unwrap().end_proto_vertex(), Some(start));
+            let &[_, _, rest] = m.proto_edges() else {
+                panic!("{:?}", m.proto_edges());
+            };
+            let rest = m.proto_edge(rest).unwrap();
+            assert_eq!(rest.start_proto_vertex(), Some(start));
+            assert_eq!(rest.end_proto_vertex(), Some(end));
+            assert_eq!(rest.edge_definitions().len(), 1);
+        }
     }
 
     /// Two coincident lines overlapping along 5e-5 (`x = 0..10` and `x = 9.99995..20`)

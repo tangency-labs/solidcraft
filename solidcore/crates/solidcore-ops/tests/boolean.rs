@@ -22710,3 +22710,82 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// tangency-labs/solidcraft#41625: a bar and a cylinder of the bar's width whose axis lies a hair
+/// below the bar's top. The cylinder touches the bar's sides at the axis's height, and its circle
+/// on each end of the bar runs through that point on to the top's corner, 2e-5 to 5e-5 mm away.
+/// The two points are farther apart than the tolerances, so they are two vertices, but the circle
+/// was not split at the first: an edge refused a split within ten times its tolerance of its end.
+/// Intersect and Cut were refused, and a Join failed the check (test 34). Such an answer is tried
+/// again with the circle split there. The volumes: below its axis the cylinder is half a disc, and
+/// above it a slab as wide as the bar.
+#[test]
+fn a_cylinder_touching_a_bars_sides_a_hair_below_its_top_combines() {
+    all_fixes();
+    let place = |b: Body, far: bool| {
+        // as drawn, or tilted and 300 mm out
+        let m = [
+            [12.0 / 13.0, 5.0 / 13.0, 0.0, 0.0],
+            [-3.0 / 13.0, 7.2 / 13.0, 10.4 / 13.0, 0.0],
+            [4.0 / 13.0, -9.6 / 13.0, 7.8 / 13.0, 0.0],
+            [170.0, -210.0, 130.0, 1.0],
+        ];
+        if far {
+            b.transform(&m).unwrap();
+        }
+        b
+    };
+    let mut failed = Vec::new();
+    for over in [1e-8, 1e-7, 1e-6, 1e-5] {
+        for below in [2.5e-5, 3e-5, 4e-5, 6e-5] {
+            for far in [false, true] {
+                let r = 5.0 + over;
+                let bar = || place(make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 5.0]).unwrap(), far);
+                let rod = || {
+                    // SolidCraft's seam, turned from z to y
+                    let c = cylinder_with_seam([0.0; 3], r, 30.0, 35.128);
+                    c.transform(&[
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, -1.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, -15.0, 5.0 - below, 1.0],
+                    ])
+                    .unwrap();
+                    place(c, far)
+                };
+                let shared = 10.0 * (0.5 * PI * r * r + 10.0 * below);
+                let whole = 30.0 * PI * r * r;
+                for (name, bar_first, op, expected) in [
+                    ("Intersect", true, BooleanOp::Intersect, shared),
+                    ("Intersect back", false, BooleanOp::Intersect, shared),
+                    ("Cut the bar", true, BooleanOp::Subtract, 500.0 - shared),
+                    ("Cut the rod", false, BooleanOp::Subtract, whole - shared),
+                    ("Join", true, BooleanOp::Union, 500.0 + whole - shared),
+                ] {
+                    let row = format!("{name}, {over:e} over, {below:e} below, far {far}");
+                    let attempt = || {
+                        let (a, b) = if bar_first {
+                            (bar(), rod())
+                        } else {
+                            (rod(), bar())
+                        };
+                        boolean(a, b, op)
+                    };
+                    let valid = |r: &solidcore_ops::Result<Option<Body>>| matches!(r, Ok(Some(c)) if c.check(CheckLevel::All).unwrap().is_valid());
+                    match session::settling_splits(attempt, valid, |_| true) {
+                        Ok(Some(c)) => {
+                            let report = c.check(CheckLevel::All).unwrap();
+                            if !report.is_valid() {
+                                failed.push(format!("{row}: {}", report.text));
+                            } else if (volume(&c) - expected).abs() > 1e-4 {
+                                failed.push(format!("{row}: {}, not {expected}", volume(&c)));
+                            }
+                        }
+                        other => failed.push(format!("{row}: {:?}", other.map(|_| "nothing"))),
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}\n{}", failed.len(), failed.join("\n"));
+}
