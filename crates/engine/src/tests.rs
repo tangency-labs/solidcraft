@@ -1644,52 +1644,6 @@ fn a_body_cut_in_pieces_twice_gets_pieces_of_their_own_names() {
     assert!(names.contains(&"Bar (2)".to_string()), "{names:?}");
 }
 
-/// The pieces a cut leaves of a body are made of what the body was: each takes its physical
-/// material and appearance. Before, a piece past the first came out with neither.
-#[test]
-fn pieces_cut_off_a_body_keep_its_material_and_appearance() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 40, "width": 5, "height": 5, "body_name": "Bar"}));
-    run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Steel"}));
-    run(&mut s, "appearance.assign", json!({"bodies": ["Bar"], "color": "#d01c1c"}));
-    run(&mut s, "solid.box", json!({"corner": [19, -1, -1], "length": 2, "width": 7, "height": 7, "body_name": "Gap"}));
-    let r = run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Gap"], "operation": "cut"}));
-    let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    assert_eq!(pieces.len(), 2, "{pieces:?} {r}");
-    let look = s.doc.appearances.bodies.get("Bar").cloned();
-    assert!(look.is_some());
-    for piece in &pieces {
-        assert_eq!(s.doc.materials.get(piece).map(String::as_str), Some("Steel"), "{piece}");
-        assert_eq!(s.doc.appearances.bodies.get(piece), look.as_ref(), "{piece}");
-    }
-    // Undone, the cut takes the pieces' material and look with it.
-    run(&mut s, "edit.undo", json!({}));
-    assert!(pieces.iter().filter(|p| *p != "Bar").all(|p| !s.doc.materials.contains_key(p) && !s.doc.appearances.bodies.contains_key(p)));
-}
-
-/// #30359: Split Body's pieces are made of what the body was, as a cut's are: the second piece,
-/// `blk (1)`, takes the body's physical material and appearance too. Before, it came out in the
-/// default colour.
-#[test]
-fn pieces_of_a_split_body_keep_its_material_and_appearance() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "operation": "new", "body_name": "blk"}));
-    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
-    run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#ffffff", "name": "white"}));
-    let r = run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "YZ"}));
-    let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    assert_eq!(pieces, ["blk", "blk (1)"], "{r}");
-    let look = s.doc.appearances.bodies.get("blk").cloned();
-    assert_eq!(look.as_ref().map(|l| l.name.as_str()), Some("white"));
-    for piece in &pieces {
-        assert_eq!(s.doc.materials.get(piece).map(String::as_str), Some("Steel"), "{piece}");
-        assert_eq!(s.doc.appearances.bodies.get(piece), look.as_ref(), "{piece}");
-    }
-    // Undone, the split takes the new piece's material and look with it.
-    run(&mut s, "edit.undo", json!({}));
-    assert!(!s.doc.materials.contains_key("blk (1)") && !s.doc.appearances.bodies.contains_key("blk (1)"));
-}
-
 /// #41593: the pieces of a body left out of the mass stay out of it, and take its edge lines, triangle
 /// edges and collision shape too: those of Split Body, of a cut, and of a join that leaves blocks
 /// touching along an edge as bodies of their own. A piece split again passes on its own settings,
@@ -1700,11 +1654,9 @@ fn pieces_of_a_body_keep_whether_it_adds_mass_its_edges_and_its_collision_shape(
     let plane = |x: i32| json!({"origin": [x, 0, 0], "normal": [1, 0, 0]});
     let slot = json!({"corner": [4, -1, -1], "length": 2, "width": 12, "height": 12, "operation": "cut", "targets": "Cable"});
     let corner_block = json!({"corner": [10, 10, 0], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": "Cable"});
-    for (command, params, volume) in [
-        ("solid.split_body", json!({"body": "Cable", "plane": plane(5)}), 500.0),
-        ("solid.box", slot, 400.0),
-        ("solid.box", corner_block, 1000.0),
-    ] {
+    for (command, params, volume) in
+        [("solid.split_body", json!({"body": "Cable", "plane": plane(5)}), 500.0), ("solid.box", slot, 400.0), ("solid.box", corner_block, 1000.0)]
+    {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cable"}));
         run(&mut s, "material.assign", json!({"bodies": ["Cable"], "material": "Steel"}));
@@ -1760,6 +1712,52 @@ fn pieces_of_a_body_keep_whether_it_adds_mass_its_edges_and_its_collision_shape(
     assert_eq!(names, ["Cable", "Cable (1)", "Cable (1) (1)"]);
     assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Cable"]);
     assert_eq!(s.doc.collision_shapes.keys().collect::<Vec<_>>(), ["Cable (1)", "Cable (1) (1)"]);
+}
+
+/// The pieces a cut leaves of a body are made of what the body was: each takes its physical
+/// material and appearance. Before, a piece past the first came out with neither.
+#[test]
+fn pieces_cut_off_a_body_keep_its_material_and_appearance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 5, "height": 5, "body_name": "Bar"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Bar"], "color": "#d01c1c"}));
+    run(&mut s, "solid.box", json!({"corner": [19, -1, -1], "length": 2, "width": 7, "height": 7, "body_name": "Gap"}));
+    let r = run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Gap"], "operation": "cut"}));
+    let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(pieces.len(), 2, "{pieces:?} {r}");
+    let look = s.doc.appearances.bodies.get("Bar").cloned();
+    assert!(look.is_some());
+    for piece in &pieces {
+        assert_eq!(s.doc.materials.get(piece).map(String::as_str), Some("Steel"), "{piece}");
+        assert_eq!(s.doc.appearances.bodies.get(piece), look.as_ref(), "{piece}");
+    }
+    // Undone, the cut takes the pieces' material and look with it.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(pieces.iter().filter(|p| *p != "Bar").all(|p| !s.doc.materials.contains_key(p) && !s.doc.appearances.bodies.contains_key(p)));
+}
+
+/// #30359: Split Body's pieces are made of what the body was, as a cut's are: the second piece,
+/// `blk (1)`, takes the body's physical material and appearance too. Before, it came out in the
+/// default colour.
+#[test]
+fn pieces_of_a_split_body_keep_its_material_and_appearance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "operation": "new", "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#ffffff", "name": "white"}));
+    let r = run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "YZ"}));
+    let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(pieces, ["blk", "blk (1)"], "{r}");
+    let look = s.doc.appearances.bodies.get("blk").cloned();
+    assert_eq!(look.as_ref().map(|l| l.name.as_str()), Some("white"));
+    for piece in &pieces {
+        assert_eq!(s.doc.materials.get(piece).map(String::as_str), Some("Steel"), "{piece}");
+        assert_eq!(s.doc.appearances.bodies.get(piece), look.as_ref(), "{piece}");
+    }
+    // Undone, the split takes the new piece's material and look with it.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.doc.materials.contains_key("blk (1)") && !s.doc.appearances.bodies.contains_key("blk (1)"));
 }
 
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
