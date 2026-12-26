@@ -3079,6 +3079,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
     let sup = match power {
         2 => "²",
         3 => "³",
+        4 => "⁴",
         _ => "",
     };
     let value = v * k.det_powi(power);
@@ -3102,6 +3103,7 @@ pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> Stri
     let sup = match power {
         2 => "²",
         3 => "³",
+        4 => "⁴",
         _ => "",
     };
     format!("{value:.precision$} {suffix}{sup}")
@@ -4543,7 +4545,8 @@ pub fn take_theme_drops(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let files = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-    for f in files.iter().take(8) {
+    // Every file, as in the browser: one the list has no room for says so.
+    for f in &files {
         // The browser reads dropped files only asynchronously: the web shell takes them first and
         // hands a theme's bytes to `import_theme_bytes` (#8226), so none reach this on wasm.
         #[cfg(not(target_arch = "wasm32"))]
@@ -10292,6 +10295,21 @@ mod tests {
         h.frames(2);
         assert!(has(&h, "dropped"));
         assert_eq!(h.app.docs.count(), tabs, "the drop opened no design");
+
+        // Many themes dropped together all import; none is left out unsaid.
+        let many: Vec<egui::DroppedFileHandle> = (0..12)
+            .map(|i| {
+                let file = dir.join(format!("pack-{i}.json"));
+                std::fs::write(&file, theme(&format!("Pack {i}"))).unwrap();
+                std::sync::Arc::new(File(file)) as egui::DroppedFileHandle
+            })
+            .collect();
+        let tile = h.app.prefs_window.import_tile.expect("the Import tile is still drawn");
+        h.frame_with(vec![egui::Event::PointerMoved(tile.center())]);
+        h.drop_files(tile.center(), many);
+        h.frames(2);
+        let missing: Vec<usize> = (0..12).filter(|i| !has(&h, &format!("pack-{i}"))).collect();
+        assert!(missing.is_empty(), "themes not imported: {missing:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

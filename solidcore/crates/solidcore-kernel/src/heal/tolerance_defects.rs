@@ -1831,9 +1831,10 @@ pub(super) struct EditCheckScope<'a> {
     pub(super) cut: bool,
 }
 
-/// Runs `edit` inside a `Brep::with_rollback` transaction, also rolling back `env`'s records and
-/// attributes on refusal or soft error, and rejecting any edit that grows a watched tolerance or
-/// introduces a new local SMLib check failure on the surviving affected faces and edges.
+/// Runs `edit` so that a refusal or a soft error leaves nothing of it, in `b` or in `env`'s
+/// records and attributes, and rejects any edit that grows a watched tolerance or introduces a
+/// new local SMLib check failure on the surviving affected faces and edges. What it copies to
+/// put back is what the edit and its checks write ([`Brep::with_undo_log`]), not the body.
 pub(super) fn try_certified_edit<T>(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1846,41 +1847,47 @@ pub(super) fn try_certified_edit<T>(
     ) -> Result<std::result::Result<T, Refusal>>,
 ) -> Result<std::result::Result<T, Refusal>> {
     let tols = snapshot_tolerances(b, scope.watched_edges, scope.extra_vertices)?;
-    let saved_records = env.records.clone();
     let saved_attributes = env.attributes.clone();
-    let out = b.with_rollback(
-        |b| {
-            let before = local_check(k, b, scope.check_faces, scope.check_edges)?;
-            let res = match edit(k, b, env)? {
-                Ok(v) => v,
-                Err(why) => return Ok(Err(why)),
-            };
-            let mut rebind_edges = scope.check_edges.to_vec();
-            rebind_edges.extend(face_incident_edges(b, scope.check_faces)?);
-            rebind_affected_edges(b, env, &rebind_edges)?;
-            if tolerances_grew(b, &tols) {
-                return Ok(Err(Refusal::TrimWouldGrow { cut: scope.cut }));
-            }
-            let after = match local_check(k, b, scope.check_faces, scope.check_edges) {
-                Ok(c) => c,
-                Err(e) if is_fatal_error(&e) => return Err(e),
-                Err(_) => return Ok(Err(Refusal::CheckRegressed { cut: scope.cut })),
-            };
-            let regressed = match (before.as_ref(), after.as_ref()) {
-                (Some(before), Some(after)) => after.regressed_from(before),
-                _ => false,
-            };
-            if regressed {
-                return Ok(Err(Refusal::CheckRegressed { cut: scope.cut }));
-            }
-            Ok(Ok(res))
-        },
-        |r| matches!(r, Ok(Ok(_))),
-    );
-    if !matches!(out, Ok(Ok(_))) {
-        *env.records = saved_records;
+    let records = env.records.undo_point();
+    let tried = catch_unwind(AssertUnwindSafe(|| {
+        b.with_undo_log(
+            |b| {
+                let before = local_check(k, b, scope.check_faces, scope.check_edges)?;
+                let res = match edit(k, b, env)? {
+                    Ok(v) => v,
+                    Err(why) => return Ok(Err(why)),
+                };
+                let mut rebind_edges = scope.check_edges.to_vec();
+                rebind_edges.extend(face_incident_edges(b, scope.check_faces)?);
+                rebind_affected_edges(b, env, &rebind_edges)?;
+                if tolerances_grew(b, &tols) {
+                    return Ok(Err(Refusal::TrimWouldGrow { cut: scope.cut }));
+                }
+                let after = match local_check(k, b, scope.check_faces, scope.check_edges) {
+                    Ok(c) => c,
+                    Err(e) if is_fatal_error(&e) => return Err(e),
+                    Err(_) => return Ok(Err(Refusal::CheckRegressed { cut: scope.cut })),
+                };
+                let regressed = match (before.as_ref(), after.as_ref()) {
+                    (Some(before), Some(after)) => after.regressed_from(before),
+                    _ => false,
+                };
+                if regressed {
+                    return Ok(Err(Refusal::CheckRegressed { cut: scope.cut }));
+                }
+                Ok(Ok(res))
+            },
+            |r| matches!(r, Ok(Ok(_))),
+        )
+    }));
+    let keep = matches!(tried, Ok((Ok(Ok(_)), _)));
+    let copied = env.records.settle_undo(records, keep);
+    if !keep {
         *env.attributes = saved_attributes;
     }
+    let (out, records) = tried.unwrap_or_else(|panic| resume_unwind(panic));
+    k.work_counters
+        .add_heal_undo_records(copied.saturating_add(records));
     out
 }
 
@@ -1921,6 +1928,25 @@ pub fn collapse_short_edge_onto(
     e: EdgeId,
     survivor: VertexId,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let reach = edge::tolerance(b, e)?;
+    collapse_short_edge_onto_within(k, b, env, e, survivor, reach)
+}
+
+/// [`collapse_short_edge_onto`] for an edge certified to lie within `reach` of `survivor`, where
+/// the caller knows by more than the edge's own tolerance that its two ends are one place. The
+/// edges of the vertex that goes are certified as there.
+///
+/// # Errors
+///
+/// As [`collapse_short_edge_onto`].
+pub fn collapse_short_edge_onto_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+    reach: f64,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
     let Some((v, w)) = ends(b, e)? else {
         return Ok(Err(Refusal::Closed));
     };
@@ -1935,7 +1961,7 @@ pub fn collapse_short_edge_onto(
     let held = env.context.as_deref_mut().map(Context::open_candidate);
     // a squeeze that unwinds is refused too
     let out = catch_unwind(AssertUnwindSafe(|| {
-        collapse_short_edge_into(k, b, &mut *env, e, survivor, removed, p, false)
+        collapse_short_edge_into_within(k, b, &mut *env, e, survivor, removed, p, reach, false)
     }));
     if let (Some(held), Some(context)) = (held, env.context.as_deref_mut()) {
         context.close_candidate(held, matches!(out, Ok(Ok(Ok(_)))));
@@ -1969,11 +1995,37 @@ fn collapse_short_edge_into(
     p: Point3,
     defer_two_edge_faces: bool,
 ) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let reach = edge::tolerance(b, e)?;
+    collapse_short_edge_into_within(
+        k,
+        b,
+        env,
+        e,
+        survivor,
+        removed,
+        p,
+        reach,
+        defer_two_edge_faces,
+    )
+}
+
+/// [`collapse_short_edge_into`] for an edge certified to lie within `reach` of `p`.
+fn collapse_short_edge_into_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+    removed: VertexId,
+    p: Point3,
+    reach: f64,
+    defer_two_edge_faces: bool,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
     let bound = match short_edge_bound(b, e, Some(p))? {
         Ok(found) => found,
         Err(why) => return Ok(Err(why)),
     };
-    if !within(bound, edge::tolerance(b, e)?) {
+    if !within(bound, reach) {
         return Ok(Err(Refusal::TooLong(bound)));
     }
     let ps = vertex::point(b, survivor)?;

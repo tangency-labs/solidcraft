@@ -918,6 +918,7 @@ pub struct WorkCounters {
     face_trim_domains: Cell<u64>,
     flat_wall_snapshots: Cell<u64>,
     heal_candidate_snapshots: Cell<u64>,
+    heal_undo_records: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
 }
@@ -1693,13 +1694,22 @@ impl WorkCounters {
         self.flat_wall_snapshots.get()
     }
 
-    /// Copies of a whole B-rep that the partial-coincidence heal took to try a candidate edit
-    /// and roll it back if refused (`heal::partial_coincidence`'s rollback guard). A candidate
-    /// its certification refuses takes none (#32995): with one copy each, the heal grew with
-    /// the candidates times the body's size. Not the fork's.
+    /// Candidate edits the partial-coincidence heal tried so that it could roll them back if
+    /// refused (`heal::partial_coincidence`'s rollback guard). A candidate its certification
+    /// refuses is not tried (#32995): with a copy of the B-rep each, the heal grew with the
+    /// candidates times the body's size. Not the fork's.
     #[must_use]
     pub fn heal_candidate_snapshots(&self) -> u64 {
         self.heal_candidate_snapshots.get()
+    }
+
+    /// Records (topology and its geometry, and the notification records) copied so that a
+    /// refused heal edit could be put back (`Brep::with_undo_log`): those the edit wrote.
+    /// With a copy of the whole B-rep for each edit, the heal grew with its edits times the
+    /// body's size (#36256). Not the fork's.
+    #[must_use]
+    pub fn heal_undo_records(&self) -> u64 {
+        self.heal_undo_records.get()
     }
 
     /// Checks of a B-rep as it was before a candidate edit of the partial-coincidence heal
@@ -1815,6 +1825,7 @@ impl WorkCounters {
         self.face_trim_domains.set(0);
         self.flat_wall_snapshots.set(0);
         self.heal_candidate_snapshots.set(0);
+        self.heal_undo_records.set(0);
         self.heal_candidate_checks.set(0);
         self.inner_shell_ray_solves.set(0);
     }
@@ -2200,10 +2211,17 @@ impl WorkCounters {
             .set(self.flat_wall_snapshots.get().saturating_add(1));
     }
 
-    /// Counts one copy of a B-rep taken to try a partial-coincidence heal candidate.
+    /// Counts one partial-coincidence heal candidate tried under the rollback guard.
     pub(crate) fn add_heal_candidate_snapshot(&self) {
         self.heal_candidate_snapshots
             .set(self.heal_candidate_snapshots.get().saturating_add(1));
+    }
+
+    /// Counts `records` copied to be able to put back a heal edit.
+    pub(crate) fn add_heal_undo_records(&self, records: usize) {
+        let records = u64::try_from(records).unwrap_or(u64::MAX);
+        self.heal_undo_records
+            .set(self.heal_undo_records.get().saturating_add(records));
     }
 
     /// Counts one check of a B-rep as it was before a partial-coincidence heal candidate.
@@ -2335,6 +2353,7 @@ impl WorkCounters {
             face_trim_domains,
             flat_wall_snapshots,
             heal_candidate_snapshots,
+            heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
         } = self;
@@ -2434,6 +2453,7 @@ impl WorkCounters {
             face_trim_domains,
             flat_wall_snapshots,
             heal_candidate_snapshots,
+            heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
         ]

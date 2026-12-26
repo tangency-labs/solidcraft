@@ -378,6 +378,7 @@ pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
+pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
 mod plane_resize;
 mod plugin_events;
@@ -508,6 +509,7 @@ pub(crate) mod small_window;
 pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
+mod snap_cycle;
 pub mod snap_wake;
 pub mod space_mouse;
 pub mod space_mouse_calibration;
@@ -2108,6 +2110,8 @@ impl SolveApp {
         self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
+        // wgpu rewrites each depth as `2z - w` there.
+        self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);
@@ -2871,6 +2875,7 @@ impl SolveApp {
                 // A drawing inserted with curves kept as drawn that the curve check refuses says so,
                 // as other imports' warnings do (#16190).
                 "sketch.insert_svg" | "sketch.insert_dxf" => {
+                    timeline::keep_warnings(self, v);
                     if let Some(w) = v.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty()) {
                         use i18n::LocaleNames as _;
                         let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
@@ -2899,6 +2904,13 @@ impl SolveApp {
                         self.set_status(w.to_string(), false);
                     }
                 }
+                // What a paste left out (a body transfer) or left attached outside the copy: the
+                // features are pasted, so nothing else would say it.
+                "timeline.paste" => {
+                    for n in v.get("notices").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        self.set_status(n.to_string(), false);
+                    }
+                }
                 "mesh.reduce" => {
                     if let (Some(original), Some(target), Some(achieved)) = (
                         v.get("original_triangles").and_then(Value::as_u64),
@@ -2917,6 +2929,7 @@ impl SolveApp {
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -4009,6 +4022,8 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.snap.next"
+                | "sketch.snap.previous"
                 | "tab.view.open"
                 | "tab.view.reopen"
                 | "browser.expand_all"
@@ -5726,6 +5741,7 @@ impl SolveApp {
         let mut said = left_out.is_some();
         // The import's warnings, as the desktop's open says them (`file_load`), before the
         // notices that follow it there too.
+        timeline::keep_warnings(self, &r);
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             said = true;
             self.set_status(summary, false);
@@ -5867,6 +5883,7 @@ impl SolveApp {
         let r = self.run(cmd, params)?;
         self.fit_view();
         stand_up::offer(self, path, &before, Some(&r));
+        timeline::keep_warnings(self, &r);
         let warning = timeline::import_warning_status(self, &r);
         let said = warning.is_some();
         if let Some(summary) = warning {
