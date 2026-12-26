@@ -305,6 +305,9 @@ Tool calls read, write and delete files only inside the server's folders:
   `doc.recovery_discard` work out of the box (discarding deletes only real recovery entries);
 - the server's own scratch folder (a new private `solidcraft-mcp-*` folder in the temporary
   folder), where `screenshot` without a `path` goes;
+- bridged with `--connect` and no `--allow-path`, the one file a `screenshot` or `finalize_part`
+  has just had the app write, to read it back into the reply. The app checks the write against its
+  own open design's folder, which the server does not learn;
 - every `--allow-path DIR` (repeat it for more). A folder named here is reached in full,
   hidden files included. A folder that does not exist (or can't be resolved) is left out and
   stderr says so (`allow-path DIR ignored: it doesn't exist`); the server still starts. In a

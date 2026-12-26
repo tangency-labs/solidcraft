@@ -2763,6 +2763,7 @@ mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
+mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod curvature_mitre_saved;
 mod curvature_radius;
@@ -12939,6 +12940,65 @@ fn hole_reference_box() -> Session {
     run(&mut s, "parameters.add", json!({"name": "D", "expression": "12 mm"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "20 mm - D", "name": "Floor"}));
     s
+}
+
+/// A Hole's, Cylinder's or Cone's reference edges sent again with `timeline.edit` after the part
+/// changed size are the edges it is on, as `timeline.inspect` gives them back. On a 100 x 80 x 20
+/// box the feature is placed from the back edge (picked at (50, 80, 20)) and the right edge (at
+/// (100, 40, 20)). With the box then 70 x 130, the first point lies nearer the right edge than the
+/// back one: the edit was refused ("the reference edges are parallel"), and with one reference the
+/// feature moved to the right edge without a word.
+#[test]
+fn reference_edges_sent_again_keep_the_edges_they_were_on() {
+    let back = json!({"edge": [50, 80, 20], "distance": 10});
+    let right = json!({"edge": [100, 40, 20], "distance": 15});
+    let cases = [
+        ("solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5})),
+        ("solid.cylinder", json!({"base": [60, 70, 20], "radius": 4, "height": 5, "operation": "join"})),
+        ("solid.cone", json!({"base": [60, 70, 20], "radius": 4, "top_radius": 2, "height": 5, "operation": "join"})),
+    ];
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let c = &m["bodies"][0]["center_of_mass"];
+        [m["bodies"][0]["volume_mm3"].as_f64().unwrap(), c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap()]
+    };
+    for (cmd, params) in cases {
+        for references in [vec![back.clone(), right.clone()], vec![back.clone()]] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+            run(&mut s, "parameters.add", json!({"name": "D", "expression": "80"}));
+            run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+            let mut params = params.clone();
+            params["references"] = json!(references);
+            let id = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": "70"}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": "130"}));
+            let names = |s: &Session| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.param_names.clone())).unwrap();
+            let (before, was) = (names(&s), measured(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["references"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": sent}}));
+            assert_eq!(names(&s), before, "{cmd} {}", references.len());
+            let now = measured(&mut s);
+            assert!(was.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6), "{cmd} {}: {was:?} {now:?}", references.len());
+        }
+    }
+    // Two saved points closer together than that, at a corner: each keeps its own edge.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+    let corner = json!([{"edge": [99.9999999996, 80, 20], "distance": 10}, {"edge": [100, 79.9999999996, 20], "distance": 15}]);
+    let id =
+        run(&mut s, "solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5, "references": corner}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": corner}}));
+    assert_eq!(s.doc.feature(id).map(|f| f.edge_names.clone()), names);
+    // A point the edit moved is its own pick: the left edge, 10 in from it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+    let id =
+        run(&mut s, "solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5, "references": [back]}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": [{"edge": [0, 40, 20], "distance": 10}]}}));
+    assert_ne!(s.doc.feature(id).map(|f| f.edge_names.clone()), names);
 }
 
 /// Hole To Object on a construction plane keeps the plane, so the hole follows it when a
