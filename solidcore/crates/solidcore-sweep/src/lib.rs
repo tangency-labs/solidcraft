@@ -14,8 +14,8 @@ pub mod prism;
 pub mod sweep;
 
 pub(crate) use solidcore_kernel::{
-    blend, curve, error, eval, geom, kernel, math, nurbs, primitive, profile, query, surface,
+    blend, curve, error, eval, geom, kernel, mass, math, nurbs, primitive, profile, query, surface,
     topology, Brep, FaceId, Kernel, Result, SolidError,
 };
 #[cfg(test)]
-pub(crate) use solidcore_kernel::{boolean, mass, CancelToken};
+pub(crate) use solidcore_kernel::{boolean, CancelToken};
