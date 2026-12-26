@@ -4105,7 +4105,7 @@ pub fn fix_uv_trim_curves_notified(
     let mut left = false;
     if poles.is_some_and(|found| found.singular | found.approx_singular != 0) {
         for (eu, holder, before) in edited {
-            left = left || leaves_edge(k, b, eu, holder, before.as_ref(), tol_3d)?;
+            left = left || leaves_edge(k, b, eu, holder, before.as_ref(), tol_3d, &on_surface)?;
         }
     }
     if left {
@@ -4313,8 +4313,7 @@ const KEEP_COVERED_PIECES: usize = 64;
 
 /// Not upstream (#29854): whether the UV trim held at `holder` for `eu` is seen farther from its
 /// edge than its edge's tolerance and `reach`, the tolerance its corner is joined within, and was
-/// not so `before` its edit. A step that closes a gap moves a trim on the surface about as far as
-/// it moves the trim's end, but not beside a pole, where the end hardly moves.
+/// not so `before` its edit, by a step beside a pole ([`turned_at_a_pole`], on `surface`).
 fn leaves_edge(
     k: &Kernel,
     b: &Brep,
@@ -4322,13 +4321,46 @@ fn leaves_edge(
     holder: EdgeuseId,
     before: Option<&TrimBefore>,
     reach: f64,
+    surface: &Surface,
 ) -> Result<bool> {
     let Some(before) = before else {
         return Ok(false);
     };
     let reach = before.tolerance.max(reach);
     let past = |trim| crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, trim, reach);
-    Ok(past(held_curve(b, holder)?)? && !past(&before.trim)?)
+    let trim = held_curve(b, holder)?;
+    Ok(past(trim)? && !past(&before.trim)? && turned_at_a_pole(k, surface, &before.trim, trim)?)
+}
+
+/// Not upstream (#29854): whether the edit of a trim's end that made `after` of `before` moved the
+/// trim on `surface` over ten times as far as it moved the end. A step that closes a gap moves a
+/// trim about as far as its end, but not beside a pole, where the end hardly moves. A surface can
+/// have a pole far from the corner, as a torus wider than its ring has where it crosses its axis
+/// (#40001): a trim there is no farther off its edge than the gap was wide. Where a point can't be
+/// evaluated the step counts as one beside a pole.
+fn turned_at_a_pole(k: &Kernel, surface: &Surface, before: &Curve, after: &Curve) -> Result<bool> {
+    const PIECES: u32 = 8;
+    let ivl = before.natural_interval();
+    let (mut ends, mut inside) = (0.0_f64, 0.0_f64);
+    for i in 0..=PIECES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(PIECES));
+        let point = |trim: &Curve| -> Result<Option<Point3>> {
+            let Some(uv) = ignored(trim.evaluate_point(k, t))? else {
+                return Ok(None);
+            };
+            ignored(surface.evaluate_point(k, Point2::new(uv.x, uv.y)))
+        };
+        let (Some(p), Some(q)) = (point(before)?, point(after)?) else {
+            return Ok(true);
+        };
+        let moved = p.distance(q);
+        if i == 0 || i == PIECES {
+            ends = ends.max(moved);
+        } else {
+            inside = inside.max(moved);
+        }
+    }
+    Ok(inside > 10.0 * ends)
 }
 
 /// Not upstream (#18162): after [`fix_uv_trim_curves_notified`] edited the UV trim held at
