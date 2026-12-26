@@ -1374,6 +1374,238 @@ fn a_point_at_the_center_of_mass_of_a_deleted_placement_takes_no_body_of_that_na
     }
 }
 
+/// `Other`, a 10 mm cube around (505, 5, 5), beside [`part_placed_twice`], with `Near` at its center
+/// of mass, `Far` at that of the second `Block`, and `Cut`, which takes both of them away from `Bar`
+/// and keeps them. A sketch projects a face of each.
+fn other_beside_two_placements() -> Session {
+    let mut s = part_placed_twice();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "body_name": "Other", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 510, "width": 210, "height": 5, "corner": [0, 0, 0], "body_name": "Bar", "operation": "new"}));
+    weigh_near_and_far(&mut s, "Other", "Block (Part:2)");
+    s
+}
+
+/// The names `Cut` takes its tools by, and the bodies the links of the sketch `Seen` are on.
+fn tools_and_links(s: &Session) -> (Vec<String>, Vec<String>) {
+    let kind = |name: &str| &s.doc.features.iter().find(|f| f.name == name).unwrap().kind;
+    let solidcraft_doc::FeatureKind::Combine { tools, .. } = kind("Cut") else { panic!("{:?}", kind("Cut")) };
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = kind("Seen") else { panic!("{:?}", kind("Seen")) };
+    let links = sketch.links.iter().map(|l| match &l.source {
+        solidcraft_sketch::LinkSource::Vertex { body, .. } => body.clone(),
+        other => panic!("{other:?}"),
+    });
+    (tools.iter().map(|t| t.0.clone()).collect(), links.collect())
+}
+
+/// #36623: a body can be given the name a placed body has, which then has another, and give it
+/// back. Each step follows the body it had: the two renames are one, not one after the other.
+#[test]
+fn a_point_at_the_center_of_mass_follows_its_body_to_the_name_of_a_placement_and_back() {
+    let other = Some(Vec3::new(505.0, 5.0, 5.0));
+    let mut s = other_beside_two_placements();
+    let placed = "Block (Part:2)";
+    let key = at_gone(&s, "Block", "Part:2");
+    let near_and_far = |s: &Session, what: &str, near: &str, far: &str| {
+        assert_weighed(s, what, &[("Near", &[near], other), ("Far", &[far], Some(cube_at(1.0)))]);
+        no_errors(s);
+    };
+    near_and_far(&s, "made", "Other", placed);
+    run(&mut s, "body.rename", json!({"body": "Other", "name": placed}));
+    near_and_far(&s, "renamed", placed, &key);
+    run(&mut s, "body.rename", json!({"body": placed, "name": "Other"}));
+    near_and_far(&s, "renamed back", "Other", placed);
+}
+
+/// So do a Combine's tools and a sketch's projections, which keep a placed body by the same name.
+#[test]
+fn tools_and_projections_follow_their_body_to_the_name_of_a_placement_and_back() {
+    let mut s = other_beside_two_placements();
+    let placed = "Block (Part:2)";
+    let key = at_gone(&s, "Block", "Part:2");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Seen"}));
+    let corners = json!([{"body": "Other", "vertex": [510, 10, 10]}, {"body": placed, "vertex": [20, 220, 20]}]);
+    run(&mut s, "sketch.project", json!({"refs": corners}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A projection made now has a placed body by its own name and the placement, one of an older
+    // design by the name in the world.
+    if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().features.iter_mut().find(|f| f.name == "Seen").unwrap().kind {
+        sketch.links[1].source = solidcraft_sketch::LinkSource::Vertex { body: placed.into(), at: Vec3::new(20.0, 220.0, 20.0) };
+        sketch.links[1].placement = None;
+    }
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Other"], "operation": "cut", "keep_tools": true, "name": "Cut"}));
+    let named = |a: &str, b: &str| (vec![a.to_string()], vec![a.to_string(), b.to_string()]);
+    assert_eq!(tools_and_links(&s), named("Other", placed), "made");
+    run(&mut s, "body.rename", json!({"body": "Other", "name": placed}));
+    assert_eq!(tools_and_links(&s), named(placed, &key), "renamed");
+    no_errors(&s);
+    no_errors(&reopened(&s));
+    run(&mut s, "body.rename", json!({"body": placed, "name": "Other"}));
+    assert_eq!(tools_and_links(&s), named("Other", placed), "renamed back");
+    no_errors(&s);
+    no_errors(&reopened(&s));
+}
+
+/// #36623: relinking a component to another design can give its body the name of a placed one.
+#[test]
+fn a_point_at_the_center_of_mass_follows_its_body_when_a_relink_names_it_like_a_placement() {
+    let dir = folder("relink-names");
+    let placed = "Block (Part:2)";
+    let save = |file: &std::path::Path, body: &str| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "body_name": body}));
+        run(&mut s, "file.save", json!({"path": file}));
+    };
+    let (one, two) = (dir.join("one.sc"), dir.join("two.sc"));
+    save(&one, "Other");
+    save(&two, placed);
+    let mut s = part_placed_twice();
+    run(&mut s, "component.insert_design", json!({"path": one, "name": "Unit"}));
+    weigh_near_and_far(&mut s, "Other", placed);
+    let key = at_gone(&s, "Block", "Part:2");
+    let other = Some(Vec3::new(505.0, 5.0, 5.0));
+    run(&mut s, "component.relink", json!({"component": "Unit", "path": two, "names": "sync"}));
+    assert_weighed(&s, "relinked", &[("Near", &[placed], other), ("Far", &[&key], Some(cube_at(1.0)))]);
+    run(&mut s, "component.relink", json!({"component": "Unit", "path": one, "names": "sync"}));
+    assert_weighed(&s, "relinked back", &[("Near", &["Other"], other), ("Far", &[placed], Some(cube_at(1.0)))]);
+    no_errors(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Part` with the cube `Block`, placed `n` times, `gap` apart along Y, by the pattern `Row`, and
+/// `Near`, `Mid` and `Far` at the centers of mass of the first, the second and the third one.
+fn cubes_in_a_row() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "200 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [0, 1, 0], "count1": "n", "spacing1": "gap", "name": "Row"}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:3)");
+    weigh(&mut s, "Mid", "Block (Part:2)");
+    s
+}
+
+/// #36623: a point at the center of mass of a pattern's copy goes with it when the pattern's
+/// spacing changes, and has its body by the new name when the component is renamed while the
+/// pattern is suppressed.
+#[test]
+fn a_point_at_the_center_of_mass_follows_a_pattern_copy_through_spacing_and_a_rename() {
+    let mut s = cubes_in_a_row();
+    let at = |bodies: [&'static str; 2]| [("Mid", bodies[0], cube_at(1.5)), ("Far", bodies[1], cube_at(3.0))];
+    let check = |s: &Session, what: &str, bodies: [&'static str; 2]| {
+        for (name, body, place) in at(bodies) {
+            assert_weighed(s, what, &[(name, &[body], Some(place))]);
+        }
+    };
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "300 mm"}));
+    check(&s, "wider", ["Block (Part:2)", "Block (Part:3)"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Row", "suppressed": true}));
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Row", "suppressed": false}));
+    check(&s, "renamed while suppressed", ["Block (Arm:2)", "Block (Arm:3)"]);
+    no_errors(&s);
+}
+
+/// #36623: a pattern of components with fewer copies removes the last ones. The point that weighed
+/// a body there fails, and goes on failing once a new copy has the name of the one it had.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_removed_pattern_copy_takes_no_new_copy_of_that_name() {
+    let count = |s: &mut Session, by: &str, n: u32| match by {
+        "parameter" => run(s, "parameters.change", json!({"name": "n", "expression": n.to_string()})),
+        "edit" => run(s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": n}})),
+        _ => run(
+            s,
+            "timeline.redefine",
+            json!({
+                "feature": "Row", "command": "solid.pattern.rectangular",
+                "params": {"components": ["Part"], "dir1": [0, 1, 0], "count1": n, "spacing1": 200}
+            }),
+        ),
+    };
+    for by in ["parameter", "edit", "redefine"] {
+        let mut s = cubes_in_a_row();
+        let made: &[(&str, &[&str], Option<Vec3>)] = &[
+            ("Near", &["Block"], Some(cube_at(0.0))),
+            ("Mid", &["Block (Part:2)"], Some(cube_at(1.0))),
+            ("Far", &["Block (Part:3)"], Some(cube_at(2.0))),
+        ];
+        assert_weighed(&s, "made", made);
+        let gone = at_gone(&s, "Block", "Part:3");
+        let fewer: &[(&str, &[&str], Option<Vec3>)] =
+            &[("Near", &["Block"], Some(cube_at(0.0))), ("Mid", &["Block (Part:2)"], Some(cube_at(1.0))), ("Far", &[&gone], None)];
+        let r = count(&mut s, by, 2);
+        assert!(by != "edit" || r["failing"].to_string().contains("Far"), "{by}: {r}");
+        assert_weighed(&s, &format!("{by}: two"), fewer);
+        count(&mut s, by, 3);
+        assert!(s.doc.occurrences.iter().any(|o| o.name == "Part:3"), "{by}: the third one is back");
+        assert_weighed(&s, &format!("{by}: three again"), fewer);
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_weighed(&s, &format!("{by}: undone"), made);
+        no_errors(&s);
+    }
+}
+
+/// #36623: so it is when the pattern goes with all its copies, also one that is suppressed or
+/// comes after the history marker then, whose copies are not placed.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_deleted_patterns_copy_takes_no_new_placement_of_that_name() {
+    for how in ["deleted", "suppressed first", "rolled back first", "of another component"] {
+        let mut s = cubes_in_a_row();
+        let row = s.doc.find_feature("Row").unwrap().id;
+        let (second, third) = (at_gone(&s, "Block", "Part:2"), at_gone(&s, "Block", "Part:3"));
+        match how {
+            "suppressed first" => {
+                run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+            }
+            "rolled back first" => {
+                run(&mut s, "timeline.rollback", json!({"position": 1}));
+            }
+            _ => {}
+        }
+        if how == "of another component" {
+            run(&mut s, "component.create", json!({"name": "Else", "parent": "root", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [900, 0, 0], "body_name": "Small"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            // Before the pattern, which can copy only what is there.
+            let small = s.doc.features.iter().find(|f| f.body_names.iter().any(|n| n == "Small")).unwrap().id;
+            run(&mut s, "timeline.reorder", json!({"feature": small, "before": row}));
+            let params = json!({"components": ["Else"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 200});
+            run(&mut s, "timeline.redefine", json!({"feature": row, "command": "solid.pattern.rectangular", "params": params}));
+        } else {
+            run(&mut s, "timeline.delete", json!({"features": [row]}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let left: &[(&str, &[&str], Option<Vec3>)] = &[("Near", &["Block"], Some(cube_at(0.0))), ("Mid", &[&second], None), ("Far", &[&third], None)];
+        assert_weighed(&s, how, left);
+        for y in [400, 600] {
+            run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, y, 0]}));
+        }
+        assert!(["Part:2", "Part:3"].iter().all(|name| s.doc.occurrences.iter().any(|o| o.name == *name)), "{how}: placed again");
+        assert_weighed(&s, &format!("{how}, placed again"), left);
+    }
+}
+
+/// #36623: a Combine makes the placement it changes a component of its own. A pattern that copies
+/// from that placement goes with its copies, and a point that weighed a body at one of them fails.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_pattern_copy_fails_once_a_combine_takes_the_patterns_source() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 600, 0]}))["occurrence"].clone();
+    run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[second]], "dir1": [0, 1, 0], "count1": 2, "spacing1": 200, "name": "Row"}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:3)");
+    let gone = at_gone(&s, "Block", "Part:3");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "corner": [-10, 600, 0], "body_name": "Bar", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "Block (Part:2)", "tools": ["Bar"], "operation": "join"}));
+    assert!(!s.doc.features.iter().any(|f| f.name == "Row"), "the pattern goes with the placement it copies");
+    assert_weighed(&s, "joined", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &[&gone], None)]);
+}
+
 /// #36623: a body whose features move to another component is named by that one's placements.
 #[test]
 fn a_point_at_the_center_of_mass_stays_on_a_body_whose_features_move_to_another_component() {
