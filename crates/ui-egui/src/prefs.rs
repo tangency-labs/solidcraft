@@ -14479,6 +14479,34 @@ mod tests {
         assert!(crate::scenario::rect_of("dialog:table:space_mouse_buttons:viewport").is_some());
     }
 
+    /// #38987: while the driver's profile turns axes off, a note above the axis table names the
+    /// motions to switch on there, whichever motions the rows read; with every axis on there is no note.
+    #[test]
+    fn mouse3d_axes_name_the_motions_the_drivers_profile_turns_off() {
+        use crate::space_mouse::DriverMapping;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.space_mouse.mapping = Some(DriverMapping::default());
+        h.call("ui.resize", json!({"width":1600,"height":4000}));
+        h.call("ui.prefs", json!({"language":"en","open":"3D mouse"}));
+        h.frames(4);
+        assert!(crate::scenario::rect_of("prefs:space_mouse_axes_off").is_none());
+
+        let mut mapping = DriverMapping::default();
+        mapping.axes[4].enabled = false;
+        mapping.axes[5].enabled = false;
+        h.app.space_mouse.mapping = Some(mapping);
+        // Rows 5 and 6 are off; row 6 reads the motion of row 1, and row 1 that of row 6.
+        h.app.preferences.space_mouse_axis_source = [5, 1, 2, 3, 4, 0];
+        h.frames(4);
+        let note = crate::scenario::rect_of("prefs:space_mouse_axes_off").expect("a note");
+        let table = crate::scenario::rect_of("dialog:table:space_mouse_axes:viewport").expect("the axis table");
+        assert!(note.bottom() <= table.top() + 1.0, "{note:?} is above {table:?}");
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let texts: Vec<&str> = nodes.iter().filter_map(|(_, node)| node.value().or(node.label())).collect();
+        assert!(texts.iter().any(|text| text.contains("Rotation Y, Rotation Z.")), "{texts:?}");
+    }
+
     #[test]
     fn navigation_dropdown_escape_retains_live_edits_then_cancels_the_snapshot() {
         for theme in ["light", "dark"] {
