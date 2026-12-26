@@ -143,6 +143,7 @@ mod rim_round;
 mod room;
 mod round_into_wall;
 mod taken_whole;
+mod tangent_end;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
@@ -5658,6 +5659,41 @@ fn blend_routes(
                 }
             }
         }
+        // (not upstream, solidcraft#41179) equal chamfers of edges whose faces run smoothly into
+        // each other at an end (a loft's corner up to a circle), which the executives build with
+        // one offset, their size far off along the edge: the cuts through their lines
+        // ([`tangent_end`]). Where that does not apply or fails the blend goes on as before
+        if setbacks.is_empty()
+            && edge_turns.is_empty()
+            && !any_swept(turn, edge_turns)
+            && options.chamfer_corner == ChamferCorner::Mitre
+        {
+            let build = TurnBuild::Blend {
+                kind,
+                each: &each,
+                edge_turns,
+                options,
+                split,
+            };
+            if let Some(made) = to_tangent_end(|| {
+                tangent_end::chamfer_to_tangent_end(
+                    body,
+                    order,
+                    edges,
+                    tangent_end::Ask::Equal(&each),
+                    false,
+                    options.contract,
+                    options.judge,
+                    |body, order, rest| these_first(body, order, edges, rest, build),
+                )
+            })? {
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+        }
     }
     // (#26813) rounds whose chain passes a vertex where two plane faces only touch: the round
     // between those faces first, then the chain on what it left
@@ -7913,24 +7949,7 @@ fn sides_turned_over_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(false),
     };
-    // each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place
-    // in the body's native face list (a copy keeps it)
-    let faces = with_body("chamfer_sides_turns", body, |k, b| {
-        let native = b.edge_list().to_vec();
-        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
-        let Some(picked) = picked else {
-            return Ok(None);
-        };
-        let Some(first) = first_faces(k, b, order, &picked, along)? else {
-            return Ok(None);
-        };
-        let list = b.face_list();
-        Ok(first
-            .iter()
-            .map(|f| list.iter().position(|g| g == f))
-            .collect::<Option<Vec<usize>>>())
-    });
-    let faces = match faces {
+    let faces = match first_face_places(body, order, edges, along) {
         Ok(Some(faces)) => faces,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(false),
@@ -7961,6 +7980,38 @@ fn sides_turned_over_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(None) | Err(_) => Ok(false),
     }
+}
+
+/// Each edge's first face, as the one-step chamfer takes it ([`first_faces`]), by its place in
+/// `body`'s native face list (a copy keeps it); `edges` through `order`, or in the body's own edge
+/// order. `None` where an edge or its face is not found.
+///
+/// # Errors
+/// The kernel's, from measuring the edges' faces.
+fn first_face_places(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+) -> Result<Option<Vec<usize>>> {
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    with_body("chamfer_sides_turns", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let Some(first) = first_faces(k, b, order, &picked, along)? else {
+            return Ok(None);
+        };
+        let list = b.face_list();
+        Ok(first
+            .iter()
+            .map(|f| list.iter().position(|g| g == f))
+            .collect::<Option<Vec<usize>>>())
+    })
 }
 
 /// Whether a later turn in [`in_turns`] may share an edge between a non-planar round face it
@@ -13001,12 +13052,14 @@ fn chamfer_sides_tried(
 
 /// (not upstream) An equal chamfer of `edges` (distances `each`) that everything else has `refused`,
 /// between flat faces whose ends are flat: the half-space it takes, cut as its prism
-/// ([`RunOutPlan::ChamferCut`]), and the faces made. Tried last, so nothing built otherwise
-/// changes, and only for want of room or a blend that failed to build: invalid input (a face
-/// picked that is not its edge's) stands, as the cut is not told the faces picked and would build
-/// past the mistake. Chamfers that meet at a vertex are cut only where their corner is `mitred`, which
-/// is what the cuts leave of it, and where the blend failed to build: a refusal for want of room
-/// names what does fit, and stands.
+/// ([`RunOutPlan::ChamferCut`]), and the faces made. Along any other open convex edges it is cut
+/// through its lines ([`tangent_end`]): the foot of a loft beside a chamfered corner, whose line
+/// passes that chamfer's end and runs on over the next wall (solidcraft#41179). Tried last, so
+/// nothing built otherwise changes, and only for want of room or a blend that failed to build:
+/// invalid input (a face picked that is not its edge's) stands, as the cut is not told the faces
+/// picked and would build past the mistake. Chamfers that meet at a vertex are cut only where their
+/// corner is `mitred`, which is what the cuts leave of it; as prisms only where the blend failed to
+/// build: a refusal for want of room names what does fit, and stands.
 ///
 /// # Errors
 /// `refused`, with what was noted of it, where the cut is not made; a cancel, a spent budget or a
@@ -13050,7 +13103,17 @@ fn cut_where_refused(
         Ok(None) | Err(_) => {
             crate::session::note_back(note);
             crate::session::code_back(code);
-            Err(refused)
+            if !mitred {
+                return Err(refused);
+            }
+            let made = to_tangent_end(|| {
+                let ask = tangent_end::Ask::Equal(each);
+                let none = |_: &Body, _: Option<&crate::Order>, _: &[bool]| Ok(None);
+                tangent_end::chamfer_to_tangent_end(
+                    body, order, edges, ask, true, contract, judge, none,
+                )
+            })?;
+            made.ok_or(refused)
         }
     }
 }
@@ -13202,6 +13265,55 @@ fn held_or_one_offset<T>(
     }
 }
 
+/// The chamfers `build` says of those of `body`'s edges `edges` (through `order`, or the body's own
+/// edge order) that `these` marks, on a copy, and the faces they made ([`in_turns`]).
+///
+/// # Errors
+/// Those of [`in_turns`].
+fn these_first(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    these: &[bool],
+    build: TurnBuild<'_>,
+) -> Result<Option<(Body, Vec<usize>)>> {
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    let turn_of: Vec<Option<usize>> = these.iter().map(|&t| t.then_some(0)).collect();
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build,
+        caps: None,
+        whole: false,
+        strips: 0,
+        measured: false,
+        tag: PICKED_ID,
+        alone: false,
+        later_contact: LaterContact::Allow,
+    };
+    Ok(in_turns(body, turned, &[0])?.map(|(out, made, _)| (out, made)))
+}
+
+/// `chamfer` ([`tangent_end::chamfer_to_tangent_end`]), a failure of it as `None`: the chamfer is
+/// then the executives', as before. The session's note and code are left as they were.
+///
+/// # Errors
+/// A cancellation, a spent budget, or a change of the body meanwhile.
+fn to_tangent_end<T>(chamfer: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
+    let (note, code) = (crate::session::note(), crate::session::code_now());
+    match crate::attempts::run_opt("ops.blend.chamfer_to_tangent_end", chamfer) {
+        Ok(Some(made)) => Ok(Some(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Ok(None)
+        }
+    }
+}
+
 /// [`chamfer_sides_impl`]'s one attempt.
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_once(
@@ -13266,6 +13378,36 @@ fn chamfer_sides_once(
             return Err(e);
         }
         Ok(None) | Err(_) => {}
+    }
+    // (not upstream, solidcraft#41179) two distances along edges whose faces run smoothly into
+    // each other at an end, as the equal chamfers there ([`tangent_end`])
+    if let (InTurn::No, ChamferSecond::Distance(other)) = (in_turn, second) {
+        let made = to_tangent_end(|| {
+            tangent_end::chamfer_to_tangent_end(
+                body,
+                order,
+                edges,
+                tangent_end::Ask::Sides(along, [distance, other]),
+                false,
+                contract,
+                None,
+                |body, order, rest| {
+                    let Some(along) = first_face_places(body, order, edges, along)? else {
+                        return Ok(None);
+                    };
+                    let build = TurnBuild::Sides {
+                        along: &along,
+                        distance,
+                        second,
+                        contract,
+                    };
+                    these_first(body, order, edges, rest, build)
+                },
+            )
+        })?;
+        if made.is_some() {
+            return Ok(());
+        }
     }
     let size = match second {
         ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),
