@@ -156,7 +156,11 @@ fn resolve(s: &Session, items: &[Sel], placement: &Placement) -> Result<Option<P
 }
 
 pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, String> {
-    let Kind::Section { placement, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    let Kind::Section { placement, to_box, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    if to_box.on() {
+        // Its picks are the box's parts: there is no plane to show or turn.
+        return Err(tr!("section.refs_tip").into());
+    }
     let items = sels(d, 0);
     if items.is_empty()
         && let Some(p) = d.extra.get("plane")
