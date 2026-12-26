@@ -789,10 +789,10 @@ fn a_blind_holes_floor_moved_past_its_mouth_is_a_boss() {
     let hole = cut(&block, &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap());
     let square = cut(&block, &box_solid(Vec3::new(14.0, 14.0, 10.0), Vec3::new(26.0, 26.0, 20.0)).unwrap());
     let stepped = cut(&hole, &cylinder(Vec3::new(20.0, 20.0, 15.0), Vec3::Z, 9.0, 5.0).unwrap());
-    // the hole's axis 2 inside the side at y = 18
-    let open = cut(&box_solid(Vec3::new(0.0, 18.0, 0.0), Vec3::new(40.0, 58.0, 20.0)).unwrap(), &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap());
+    // the hole's axis 3 inside the side at y = 17: a third of the round is outside
+    let open = cut(&box_solid(Vec3::new(0.0, 17.0, 0.0), Vec3::new(40.0, 57.0, 20.0)).unwrap(), &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap());
     let (disc, round) = (std::f64::consts::PI * 36.0, std::f64::consts::TAU * 6.0);
-    let (half, chord) = (std::f64::consts::PI - (1.0f64 / 3.0).acos(), 2.0 * 32f64.sqrt());
+    let (half, chord) = (std::f64::consts::PI * 2.0 / 3.0, 2.0 * 27f64.sqrt());
     let area = |b: &Body| (0..b.face_count()).map(|f| b.face_area(f).unwrap().unwrap()).sum::<f64>();
     let (axis, way) = (Vec3::new(2.0, 3.0, 5.0), Vec3::new(20_000.0, -5_000.0, 7_000.0));
     let far = |b: &Body| crate::transform(b, way, floor, axis, 0.7).unwrap();
@@ -802,7 +802,7 @@ fn a_blind_holes_floor_moved_past_its_mouth_is_a_boss() {
         ("a round hole", &hole, 10.0, disc, round, 6400.0, 8),
         ("a square pocket", &square, 10.0, 144.0, 48.0, 6400.0, 11),
         ("a hole under a wider one", &stepped, 5.0, disc, round, 6400.0 + std::f64::consts::TAU * 9.0 * 5.0, 10),
-        ("a hole open at the side", &open, 10.0, 36.0 * half + chord, 12.0 * half + chord, 6400.0, 9),
+        ("a hole open at the side", &open, 10.0, 36.0 * half + 1.5 * chord, 12.0 * half + chord, 6400.0, 9),
     ] {
         for by in [deep + 0.001, deep + 0.5, 12.0, 13.0, 40.0] {
             for (b, at) in [(b.clone(), floor), (far(b), floor + way)] {
