@@ -97,7 +97,11 @@ keeps the throat, refuses the switch, named. Every weld switches or none
 does: a weld whose symbol still has no form under the new standard (a deep
 penetration fillet under AWS) refuses the switch, named. Clearing is allowed only in a design with no welds; new welds
 then fall back to the preference. The preference itself reinterprets nothing: each new graphic
-saves `symbol_standard` when it is made. The panel uses the same
+saves `symbol_standard` when it is made. On a drawing sheet the drawing's drafting profile
+decides instead: its `weld_symbols` say `iso2553` or `aws_a2_4` (`drawing.set`, `profile`), a
+company's copy of a built-in profile keeps them under any id, and each symbol chooses ISO's
+system A or B itself (`system_b`). `drawing.check` lists the symbols that differ from
+`weld.standard` as `weld_standard_mismatch` and changes none. The panel uses the same
 convention: ISO A puts the identification line above for arrow side and below
 for other side. All conventions keep the arrow leader. The symbol and shared
 action bar remain pinned below the scrolling form. **New weld bead** is a framed
