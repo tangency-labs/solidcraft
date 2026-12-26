@@ -454,6 +454,20 @@ fn a_spot_on_a_stack_that_builds_ties_every_sheet() {
     assert_eq!(groups_sorted(&report), vec![all], "{:?}", report.groups);
 }
 
+#[test]
+fn a_spot_with_no_sheet_under_it_joins_nothing() {
+    // sheet 2 lies on sheet 1 up to x = 20 and hangs over from there to x = 40; the spot is on the
+    // overhang, where it is drawn as its mark alone
+    let model = evaluated(vec![boxed(1, [-20.0, -20.0, 0.0], [40.0, 40.0, 1.5]), boxed(2, [0.0, -20.0, 1.5], [40.0, 40.0, 1.0])]);
+    let st = model.state();
+    let settings = spot_on_top(&st, 2, [30.0, 0.0, 2.5]);
+    let built = crate::weld_follow::follow_weld(&settings, &parts(&st)).built.unwrap();
+    assert_eq!(built.notices, [crate::weld_build::WeldNotice::SpotJoinsNothing { count: 1 }]);
+    assert_eq!(built.joins, []);
+    let report = unwelded(&parts(&st), &[record(settings)], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
+    assert_eq!(listed(&st, &report), [[1, 2]], "{:?}", report.unwelded);
+}
+
 /// The three parts' names, features 1, 2 and 3.
 fn names3(st: &ModelState) -> [String; 3] {
     [part(st, 1).name.clone(), part(st, 2).name.clone(), part(st, 3).name.clone()]
