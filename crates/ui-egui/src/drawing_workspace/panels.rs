@@ -890,7 +890,42 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let labels = ["0", "1", "2", "3", "4", "5", "6"];
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
-        ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        let text_label = tr!("ui.drawing_panel.text");
+        ui_kit::text_row(ui, text_label, &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        ui_kit::below_row_control(ui, text_label, ui.available_width(), |ui| {
+            ui.horizontal(|ui| {
+                for (symbol, slug, prefix) in
+                    [("Ø", "diameter", true), ("R", "radius", true), ("□", "square", true), ("±", "plus_minus", false), ("°", "degree", false)]
+                {
+                    let button = ui_kit::button(ui, symbol, Button::Normal);
+                    crate::scenario::publish_target(&format!("drawing:dimension:symbol:{slug}"), button.rect);
+                    if button.clicked() {
+                        insert_dimension_symbol(&mut edit.text, symbol, prefix);
+                    }
+                }
+                ui_kit::dropdown_menu(ui, "drawing_dimension_more_symbols", "⋯", |ui| {
+                    for (symbol, slug, prefix) in [
+                        ("SØ", "spherical_diameter", true),
+                        ("SR", "spherical_radius", true),
+                        ("CR", "controlled_radius", true),
+                        ("M", "metric_thread", true),
+                        ("×", "times", false),
+                        ("µ", "micro", false),
+                        ("≤", "less_equal", false),
+                        ("≥", "greater_equal", false),
+                        ("≈", "approx", false),
+                        ("∠", "angle", true),
+                        ("⊥", "perpendicular", true),
+                        ("∥", "parallel", true),
+                    ] {
+                        if ui_kit::list_picker(ui, &format!("drawing_dimension_symbol_{slug}"), symbol, false).clicked() {
+                            insert_dimension_symbol(&mut edit.text, symbol, prefix);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
         let mut ends_labels = vec![tr!("ui.drawing_panel.as_sheet")];
         ends_labels.extend(end_style_labels());
         let rows = [
@@ -1768,5 +1803,41 @@ fn clip_to_bytes(text: &mut String, most: usize) {
     if text.len() > most {
         let end = (0..=most).rev().find(|&at| text.is_char_boundary(at)).unwrap_or_default();
         text.truncate(end);
+    }
+}
+
+/// Inserts a drafting symbol (`Ø`, `R`, `□`, `±`, `°`) into a dimension's override text while
+/// preserving `{value}` when the field is empty.
+fn insert_dimension_symbol(text: &mut String, symbol: &str, prefix: bool) {
+    let token = solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN;
+    if text.trim().is_empty() {
+        *text = if prefix { format!("{symbol}{token}") } else { format!("{token}{symbol}") };
+    } else if prefix {
+        *text = format!("{symbol}{text}");
+    } else {
+        text.push_str(symbol);
+    }
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    use super::insert_dimension_symbol;
+
+    #[test]
+    fn dimension_symbols_preserve_value_token() {
+        let mut text = String::new();
+        insert_dimension_symbol(&mut text, "Ø", true);
+        assert_eq!(text, "Ø{value}");
+
+        insert_dimension_symbol(&mut text, "±", false);
+        assert_eq!(text, "Ø{value}±");
+
+        let mut suffix_first = String::new();
+        insert_dimension_symbol(&mut suffix_first, "°", false);
+        assert_eq!(suffix_first, "{value}°");
+
+        let mut custom = "2× {value} THRU".to_string();
+        insert_dimension_symbol(&mut custom, "R", true);
+        assert_eq!(custom, "R2× {value} THRU");
     }
 }
