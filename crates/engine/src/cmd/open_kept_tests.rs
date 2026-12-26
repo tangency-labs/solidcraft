@@ -2164,3 +2164,136 @@ fn a_linked_design_with_two_equal_bodies_keeps_both() {
     s.execute("component.insert_design", &json!({"path": part})).unwrap();
     assert_eq!(volumes(&s).len(), 2);
 }
+
+/// #41547: a design holds a linked block A (40 mm cube, 64,000 mm³) and a body B (20 mm cube,
+/// 8,000 mm³, overlapping A by 10 × 20 × 20 = 4,000 mm³). Saved with C1 (A cut by B) failing and
+/// a later C2 (B joined with or cut by a 10 mm cube D/K, 1,000 mm³) building, opening in a build
+/// where C1 succeeds cuts A to 60,000 mm³ and leaves C2 failing: B is kept as saved (9,000 or
+/// 7,000 mm³) and D/K must be left out even though linked A is shown as rebuilt. Conversely, if
+/// the failing Join targeted linked A itself, its tool stays so nothing is lost.
+#[test]
+fn a_body_used_up_by_a_later_combine_is_left_out_beside_a_linked_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let linked_part = {
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "A", "length": 40, "width": 40, "height": 40, "corner": [0, 0, 0]})).unwrap();
+        let path = dir.path().join("linked_a.sc");
+        part.execute("file.save", &json!({"path": path})).unwrap();
+        path
+    };
+
+    // Cases 1 & 2: C1 (A cut by B) failed when saved and succeeds now; C2 (Join D or Cut K on B)
+    // built when saved and fails now. Linked A is shown as rebuilt (60,000), B is kept as saved
+    // (9,000 or 7,000), and D/K is left out.
+    for (op, tool_name, corner, want_b) in [("join", "D", [50, 15, 15], 9_000.0), ("cut", "K", [40, 15, 15], 7_000.0)] {
+        let mut s = Session::default();
+        s.execute("component.insert_design", &json!({"path": linked_part})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "length": 20, "width": 20, "height": 20, "corner": [30, 10, 10], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})).unwrap();
+        let c1 = s.doc.features.last().unwrap().id;
+        // Make C1 fail while saving so B survives for C2.
+        let mut failing_c1 = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = failing_c1.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("Missing".into()));
+        }
+        s.set_doc(failing_c1);
+        s.refresh();
+        assert_eq!(volumes(&s).len(), 2, "{op}: C1 failed as saved: {:?}", volumes(&s));
+        s.execute("solid.box", &json!({"body_name": tool_name, "length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "B", "tools": [tool_name], "operation": op})).unwrap();
+        assert_eq!(volumes(&s).len(), 2, "{op}: C2 built as saved: {:?}", volumes(&s));
+        assert!((volume(&s, "B") - want_b).abs() < 1e-6, "{op}: {:?}", volumes(&s));
+        let saved = s.model.saved(&s.doc).unwrap();
+        // Now let C1 build on rebuild (remove the missing tool), so C1 consumes B and C2 fails.
+        let mut working_c1 = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = working_c1.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.retain(|t| t.0 != "Missing");
+        }
+        let path = with_stale_model(dir.path(), &format!("linked_{op}.sc"), &working_c1, &saved);
+        for (mut opened, said) in opened_both_ways(&path) {
+            let now = volumes(&opened);
+            assert_eq!(now.len(), 2, "{op}: {now:?}\n{said}");
+            assert!((volume(&opened, "A") - 60_000.0).abs() < 1e-6, "{op}: {now:?}\n{said}");
+            assert!((volume(&opened, "B") - want_b).abs() < 1e-6, "{op}: {now:?}\n{said}");
+            assert!(opened.model.state().body(tool_name).is_none(), "{op}: {tool_name} should be left out: {now:?}\n{said}");
+            assert!(said.contains(&format!("{tool_name} is left out")), "{op}: {said}");
+            // Undo restores the rebuilt state: A cut (60,000), B consumed, D/K back (1,000).
+            opened.execute("edit.undo", &json!({})).unwrap();
+            let undone = volumes(&opened);
+            assert_eq!(undone.len(), 2, "{op} undo: {undone:?}");
+            assert!((volume(&opened, "A") - 60_000.0).abs() < 1e-6, "{op} undo: {undone:?}");
+            assert!((volume(&opened, tool_name) - 1_000.0).abs() < 1e-6, "{op} undo: {undone:?}");
+        }
+    }
+
+    // Case 3: a failing Join whose own target IS linked A (which is shown as rebuilt, not kept
+    // as saved) must keep its tool D so D is not lost from the design.
+    {
+        let mut s = Session::default();
+        s.execute("component.insert_design", &json!({"path": linked_part})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "D", "length": 10, "width": 10, "height": 10, "corner": [40, 15, 15], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["D"], "operation": "join"})).unwrap();
+        assert!((volume(&s, "A") - 65_000.0).abs() < 1e-6, "{:?}", volumes(&s));
+        let saved = s.model.saved(&s.doc).unwrap();
+        let join = s.doc.features.last().unwrap().id;
+        let mut failing_join = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = failing_join.feature_mut(join).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("A".into()));
+        }
+        let path = with_stale_model(dir.path(), "linked_target_fails.sc", &failing_join, &saved);
+        for (opened, said) in opened_both_ways(&path) {
+            let now = volumes(&opened);
+            assert_eq!(now.len(), 2, "linked target: {now:?}\n{said}");
+            assert!((volume(&opened, "A") - 64_000.0).abs() < 1e-6, "linked target: {now:?}\n{said}");
+            assert!((volume(&opened, "D") - 1_000.0).abs() < 1e-6, "linked target: {now:?}\n{said}");
+            assert!(!said.contains("D is left out"), "linked target: {said}");
+        }
+    }
+
+    // Case 4: linked A differs (not kept, so no kept candidates at all), while an unrelated
+    // failing Intersect(X, Y) leaves X matching saved: Y must still be left out.
+    {
+        let mut s = Session::default();
+        s.execute("component.insert_design", &json!({"path": linked_part})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "length": 20, "width": 20, "height": 20, "corner": [30, 10, 10], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"})).unwrap();
+        let c1 = s.doc.features.last().unwrap().id;
+        // Make C1 fail when saved, and remove B so only A differs on rebuild.
+        let mut doc = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("Missing".into()));
+        }
+        s.set_doc(doc);
+        s.refresh();
+        s.execute("solid.remove", &json!({"bodies": ["B"]})).unwrap();
+        // Unrelated X (10 mm cube) inside Y (20 mm cube): Intersect(X, Y) leaves X unchanged at 1,000.
+        s.execute("solid.box", &json!({"body_name": "X", "length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.box", &json!({"body_name": "Y", "length": 20, "width": 20, "height": 20, "corner": [95, -5, -5], "operation": "new"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "X", "tools": ["Y"], "operation": "intersect"})).unwrap();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let intersect = s.doc.features.last().unwrap().id;
+        let mut rebuilt_doc = (*s.doc).clone();
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = rebuilt_doc.feature_mut(c1).map(|f| &mut f.kind) {
+            tools.retain(|t| t.0 != "Missing");
+        }
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = rebuilt_doc.feature_mut(intersect).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("X".into()));
+        }
+        let path = with_stale_model(dir.path(), "linked_plus_unchanged_target.sc", &rebuilt_doc, &saved);
+        for (opened, said) in opened_both_ways(&path) {
+            let now = volumes(&opened);
+            assert_eq!(now.len(), 2, "unchanged target: {now:?}\n{said}");
+            assert!((volume(&opened, "A") - 60_000.0).abs() < 1e-6, "unchanged target: {now:?}\n{said}");
+            assert!((volume(&opened, "X") - 1_000.0).abs() < 1e-6, "unchanged target: {now:?}\n{said}");
+            assert!(opened.model.state().body("Y").is_none(), "Y should be left out: {now:?}\n{said}");
+            assert!(said.contains("Y is left out"), "unchanged target: {said}");
+        }
+    }
+    crate::wait_for_kept_designs();
+}
