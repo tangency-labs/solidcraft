@@ -6,7 +6,7 @@
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::project::resolve_at;
-use solidcraft_doc::{Document, FeatureKind};
+use solidcraft_doc::{Document, FeatureKind, ProfileSel, selection_after_text_break};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, LinkKind, LinkPlacement, LinkSource, Sketch, SurfaceDirection};
 
@@ -2046,10 +2046,51 @@ fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, FitSectionResult { curves, created: None, param_warnings: Vec::new() })
 }
 
+/// Before the links `links` of sketch `id` are broken: the features built from a text among them
+/// keep the letters they take, holes and all, once its outlines are plain curves (#39807).
+fn keep_text_picks(s: &Session, doc: &mut Document, id: u64, sk: &Sketch, links: &[String], cmd: &str) {
+    let texts: Vec<String> = links.iter().filter(|l| sk.link(l).is_some_and(|link| link.kind == LinkKind::Text)).cloned().collect();
+    let st = s.model.state();
+    let Some(ss) = st.sketch(id).filter(|_| !texts.is_empty()) else { return };
+    let changed = |kind: &FeatureKind, default_pick: bool| {
+        let mut kind = kind.clone();
+        let mut any = false;
+        // A frame member's "every profile" leaves the loops inside others open by itself.
+        let nested = matches!(kind, FeatureKind::FrameMember { .. });
+        let mut keep = |sel: &mut ProfileSel| {
+            if !(nested && *sel == ProfileSel::All)
+                && let Some(new) = selection_after_text_break(ss, sel, &texts, default_pick)
+            {
+                *sel = new;
+                any = true;
+            }
+        };
+        // The outline a thin extrude's wall follows is not among the walker's selections.
+        if let FeatureKind::Extrude { sketch, profiles, thin: Some(thin), .. } = &mut kind {
+            if sketch.0 == id && thin.outline {
+                keep(profiles);
+            }
+        } else {
+            kind.profile_sels_mut().into_iter().filter(|(of, _)| *of == id).for_each(|(_, sel)| keep(sel));
+        }
+        any.then_some(kind)
+    };
+    for f in &mut doc.features {
+        let Some(kind) = changed(&f.kind, true) else { continue };
+        if super::features::check_drawn_material(&kind, cmd).is_ok() {
+            f.kind = kind;
+        } else if let Some(kind) = changed(&f.kind, false) {
+            f.kind = kind;
+        }
+    }
+}
+
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break_link";
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
-    let links = sketch_store::update(s, id, |s, doc, sk| {
+    // The features built from a text are read as the model has it now.
+    s.flush_deferred_edits();
+    let links = sketch_store::update_with_features(s, id, |s, doc, sk| {
         let mut links: Vec<String> = Vec::new();
         if let Some(l) = str_(p, "link") {
             if sk.link(l).is_none() {
@@ -2090,6 +2131,7 @@ fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         refresh(s, doc, id, sk);
+        keep_text_picks(s, doc, id, sk, &links, cmd);
         for l in &links {
             sk.break_link(l)?;
         }

@@ -141,6 +141,7 @@ pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
+pub use profile_refs::selection_after_text_break;
 pub use profile_refs::{capture_patch_loops, patch_loop_mostly_new, patch_loops};
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub use profile_refs::{default_profile_selection, material_profiles};

@@ -590,6 +590,174 @@ fn a_cut_of_two_texts_that_new_words_run_together_is_an_error() {
     assert!(cut.error.as_deref().is_some_and(|e| e.contains("cut into")), "{:?}", cut.error);
 }
 
+/// How feature `name` saves its profile pick.
+fn saved_pick(s: &Session, name: &str) -> Value {
+    serde_json::to_value(&s.doc.find_feature(name).unwrap().kind).unwrap()["profiles"].clone()
+}
+
+/// Explode Text for the text `link` of sketch `S`.
+fn explode(s: &mut Session, link: &str) {
+    run(s, "sketch.edit", json!({"sketch": "S"}));
+    run(s, "sketch.break_link", json!({"link": link}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Letter areas in mm² at a capital height of 10 mm, summed from the Liberation Sans contours (as
+/// in `text_extrudes_with_its_counters_and_beside_other_curves`), less the letters' holes.
+const A: f64 = 39.2159 - 9.0647;
+const B: f64 = 68.9283 - 12.9336 - 16.6277;
+const I: f64 = 13.5557;
+
+/// #39807: Explode Text turns the outlines into plain curves where they are, so what was built from
+/// the text keeps its shape: the hole of the A stays open in a join, a cut and an emboss of every
+/// profile, and in the wall of a thin extrude. Undo brings the text and the saved pick back.
+#[test]
+fn exploding_a_text_leaves_the_holes_of_its_letters_open() {
+    let block = json!({"corner": [-10, -10, -3], "length": 80, "width": 60, "height": 3});
+    let cases = [
+        ("extrude", "solid.extrude", json!({"distance": 3}), Some(3.0 * (A + I))),
+        ("extrude of all", "solid.extrude", json!({"distance": 3, "profiles": "all"}), Some(3.0 * (A + I))),
+        ("cut", "solid.extrude", json!({"distance": -3, "operation": "cut"}), Some(14400.0 - 3.0 * (A + I))),
+        ("emboss", "solid.emboss", json!({"depth": 1}), Some(14400.0 + A + I)),
+        // Three walls: outside and inside the A, and around the I.
+        ("thin", "solid.extrude", json!({"distance": 3, "profiles": "all", "thin": true, "thickness": 0.2}), None),
+    ];
+    for (what, id, mut params, expected) in cases {
+        let mut s = crate::session();
+        if matches!(what, "cut" | "emboss") {
+            run(&mut s, "solid.box", block.clone());
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let link = run(&mut s, "sketch.text", json!({"text": "AI", "at": [0, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        params["sketch"] = json!("S");
+        params["name"] = json!("Built");
+        run(&mut s, id, params);
+        let before = volume(&mut s);
+        if let Some(expected) = expected {
+            assert!((before - expected).abs() < 0.02, "{what}: {before} against {expected}");
+        }
+        assert_eq!(saved_pick(&s, "Built")["type"], "all", "{what}");
+
+        run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+        run(&mut s, "sketch.break_link", json!({"link": link}));
+        let pick = saved_pick(&s, "Built");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(saved_pick(&s, "Built")["type"], "all", "{what}: one undo takes the explode back whole");
+        assert_eq!(words(&s, &link), "AI", "{what}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(saved_pick(&s, "Built"), pick, "{what}");
+        run(&mut s, "sketch.finish", json!({}));
+        no_trouble(&s);
+        let after = volume(&mut s);
+        assert!((after - before).abs() < 1e-6, "{what}: {after} after the explode, {before} before");
+        // Where the feature may hold it, the pick stays a rule that follows the sketch.
+        let rule = matches!(what, "extrude" | "extrude of all" | "cut");
+        assert_eq!(pick["type"] == "drawn_material_filled", rule, "{what}: {pick}");
+        let mut again = reopened(&s);
+        no_trouble(&again);
+        assert!((volume(&mut again) - before).abs() < 1e-6, "{what}: after a save");
+    }
+}
+
+/// #39807: every profile asked for by name fills a drawn hole, and still does after the text beside
+/// it is exploded, while the letter's hole stays open.
+#[test]
+fn exploding_a_text_beside_a_filled_hole_changes_neither() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -5], "p1": [-30, 15]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-45, 0], "p1": [-35, 10]}));
+    let link = run(&mut s, "sketch.text", json!({"text": "AI", "at": [0, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "profiles": "all"}));
+    // The 20 mm square with its 10 mm hole filled, and the letters.
+    let expected = 3.0 * (400.0 + A + I);
+    let before = volume(&mut s);
+    assert!((before - expected).abs() < 0.02, "{before} against {expected}");
+    explode(&mut s, &link);
+    no_trouble(&s);
+    let after = volume(&mut s);
+    assert!((after - before).abs() < 1e-6, "{after} after the explode, {before} before");
+}
+
+/// #39807: where letters overlap, the pieces they cut each other into are not all taken from a text,
+/// and the default pick of the plain curves takes one more (478.77 mm³ here): the feature keeps the
+/// pieces it had by their curves instead.
+#[test]
+fn exploding_a_text_with_overlapping_letters_changes_nothing() {
+    for letter_spacing in [-3, -6] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let text = json!({"text": "OO", "at": [0, 0], "height": 10, "letter_spacing": letter_spacing});
+        let link = run(&mut s, "sketch.text", text)["link"].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "name": "Built"}));
+        assert_eq!(saved_pick(&s, "Built")["type"], "all", "{letter_spacing}");
+        let before = volume(&mut s);
+        explode(&mut s, &link);
+        no_trouble(&s);
+        let after = volume(&mut s);
+        assert!((after - before).abs() < 1e-3, "{letter_spacing}: {after} after the explode, {before} before");
+        assert_ne!(saved_pick(&s, "Built")["type"], "drawn_material_filled", "{letter_spacing}");
+    }
+}
+
+/// #39807: an emboss of every profile can't hold the default pick. The exploded text is kept by its
+/// curves, and the text beside it still brings its new words.
+#[test]
+fn an_emboss_follows_the_text_beside_an_exploded_one() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-10, -10, -3], "length": 80, "width": 60, "height": 3}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let first = run(&mut s, "sketch.text", json!({"text": "AI", "at": [0, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    let second = run(&mut s, "sketch.text", json!({"text": "B", "at": [40, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1}));
+    let near = |got: f64, want: f64| assert!((got - want).abs() < 0.02, "{got} against {want}");
+    near(volume(&mut s), 14400.0 + A + I + B);
+    explode(&mut s, &first);
+    no_trouble(&s);
+    near(volume(&mut s), 14400.0 + A + I + B);
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.edit_text", json!({"link": second, "text": "I"}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    near(volume(&mut s), 14400.0 + A + 2.0 * I);
+}
+
+/// #39807: a feature of picked whole texts finds them by their links, so an exploded one was lost
+/// to it. It keeps the letters, by their curves; a text that stays a text still brings its new words.
+#[test]
+fn exploding_a_picked_text_keeps_its_letters_in_the_feature() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let first = run(&mut s, "sketch.text", json!({"text": "AI", "at": [0, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    let second = run(&mut s, "sketch.text", json!({"text": "B", "at": [40, 0], "height": 10}))["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    // The profiles are A, its hole, I, B and the two holes of the B.
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 3, "profiles": [0, 2, 3], "name": "Built"}));
+    assert_eq!(saved_pick(&s, "Built")["type"], "text_regions");
+    let near = |got: f64, want: f64| assert!((got - want).abs() < 0.02, "{got} against {want}");
+    near(volume(&mut s), 3.0 * (A + I + B));
+
+    explode(&mut s, &first);
+    no_trouble(&s);
+    near(volume(&mut s), 3.0 * (A + I + B));
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    run(&mut s, "sketch.edit_text", json!({"link": second, "text": "I"}));
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    near(volume(&mut s), 3.0 * (A + 2.0 * I));
+
+    explode(&mut s, &second);
+    no_trouble(&s);
+    near(volume(&mut s), 3.0 * (A + 2.0 * I));
+    let mut again = reopened(&s);
+    no_trouble(&again);
+    near(volume(&mut again), 3.0 * (A + 2.0 * I));
+}
+
 /// #9281: a number parameter in a text's words shows its value in the design's units
 /// (`number()` without the unit, with chosen decimals); a parameter edit rewrites the words
 /// and the cut follows in the same rebuild, also after a save; a rename reaches the words and
