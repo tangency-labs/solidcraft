@@ -324,6 +324,11 @@ pub enum ProfileSel {
         /// several profiles after a change (#23291): the one that lies the same way is taken.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sides: Vec<Vec<SidedCurve>>,
+        /// For each loop, the curves of each hole the picked profile had; left out when no loop had
+        /// one, and in older designs. A hint, used only with one entry per loop and when other curves
+        /// cut the outline: the pieces inside a hole stay out, while its curves are all drawn (#40937).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holes: Vec<Vec<Vec<String>>>,
     },
     /// Complete current boundaries of topology-aware analytic offset associations.
     /// The local association identity survives retirement and resurrection of arc roles.
@@ -4475,6 +4480,13 @@ pub enum FeatureKind {
         /// changes: only a loft made anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_ends: bool,
+        /// Where an open section has fewer curves than another, its longest is cut in half, and of
+        /// two equally long ones always the last (#38790, #39427), as in every surface loft made
+        /// since. Off in a loft saved before: the rounding of their lengths says which, as it did
+        /// then, so its shape stays as it was (`format/pending/surface-loft-steady-halves.rs`),
+        /// whatever an edit changes: only a loft made anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        steady_halves: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4879,6 +4891,7 @@ pub enum FeatureKind {
     /// cut back and sewn (the default), only `a`, or neither (the round alone, a new body). One of
     /// `a` and `b` may name a solid body: the round rolls on its face at the point and the solid
     /// is left as it was; `both` and `first` then cut back only the surface and sew it to the round.
+    /// With a `hold` line, the round meets `a` along that line and its radius varies to do so.
     SurfaceFillet {
         #[walk(picks_faces)]
         a: FaceAt,
@@ -4890,6 +4903,11 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// A hold line on `a`'s surface (#30367): a chain of sketch curves the round meets `a`
+        /// along, in place of `radius`. The radius then varies along the seam: at each point of
+        /// the line it is the rolling ball's that touches `a` there and `b` too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold: Option<SweepRail>,
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
@@ -8443,6 +8461,15 @@ pub struct Document {
     /// be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pieces_named_before: bool,
+    /// An older build saved this design, and may have named the faces of its rounds otherwise than this
+    /// one (#36528): the open gives the steps made on them the names of today ([`crate::round_names`]).
+    /// Saved only while that is still to be done, so a later open does it; ignored by equality.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rounds_named_before: bool,
+    /// The names that gave them, for a copy of the design edited meanwhile. Never saved; ignored by
+    /// equality.
+    #[serde(skip)]
+    pub renamed_faces: crate::RenamedFaces,
     /// The build that saved this design stores the name of a join's piece with each new step, but left older steps
     /// of some designs without one and asked nothing (#38829): such a step's pieces may have the wrong names in the
     /// saved model too. Never saved; ignored by equality.
@@ -9219,6 +9246,7 @@ impl Document {
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
+            .chain(self.saved_sections.iter().map(|s| s.id))
             .max()
             .unwrap_or(0);
         let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
@@ -9253,6 +9281,7 @@ impl Document {
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
+            .chain(self.saved_sections.iter().map(|s| s.id))
     }
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
@@ -9306,6 +9335,8 @@ impl Document {
             load_warnings: Vec::new(),
             faces_renumbered: false,
             pieces_named_before: false,
+            rounds_named_before: false,
+            renamed_faces: Vec::new(),
             pieces_never_asked: false,
             joins_saved_as_one: Default::default(),
             body_name_log: BodyNameLog::default(),
@@ -9444,6 +9475,13 @@ impl Document {
             set.extend(moved);
         }
 
+        for plane in self.saved_sections.iter_mut().flat_map(|section| &mut section.planes) {
+            if let Some(key) = plane.attachment.as_mut().and_then(|a| a.support.output.as_mut())
+                && let Some((_, name)) = pairs.iter().find(|(old, _)| *old == key.as_str())
+            {
+                *key = (*name).to_owned();
+            }
+        }
         for drawing in &mut self.drawings {
             // An untouched drawing keeps its `Arc`: history tells changes by it.
             if let Some(renamed) = crate::drawing::with_bodies_renamed(drawing, pairs) {
@@ -9799,6 +9837,8 @@ impl Document {
             load_warnings,
             faces_renumbered: _,
             pieces_named_before: _,
+            rounds_named_before: _,
+            renamed_faces: _,
             pieces_never_asked: _,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
