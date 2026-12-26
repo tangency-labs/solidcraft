@@ -163,7 +163,8 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   `per_point: true` adds every distance in sampling order.
 - **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
   to apply visibility and up to four point filters before sampling. This uses the placed
-  points, regardless of camera position or occlusion. A hidden cloud gives no measurements.
+  points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point
+  Clouds folder, gives no measurements.
   The command refuses mesh inputs, filters on other elements and more than four filters
   with this option. `left_out` counts excluded points before sampling. `left_out_by` lists
   the active filter properties or `visibility`. With `per_point: true`, `sample_indices`

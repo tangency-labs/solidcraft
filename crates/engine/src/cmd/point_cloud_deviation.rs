@@ -95,22 +95,29 @@ fn find_cloud(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 /// Borrow the mesh body's own vertices, so shared corners count once and the result's indices
 /// address the placed mesh directly. No display tessellation or temporary cloud is involved.
 enum Samples<'a> {
-    Cloud(&'a solidcraft_doc::point_cloud::PointCloud),
-    Mesh { name: &'a str, vertices: &'a [Vec3] },
+    /// `shown`: the view draws the cloud now ([`crate::view::point_cloud_shown`]).
+    Cloud {
+        cloud: &'a solidcraft_doc::point_cloud::PointCloud,
+        shown: bool,
+    },
+    Mesh {
+        name: &'a str,
+        vertices: &'a [Vec3],
+    },
 }
 
 impl Samples<'_> {
     fn point(&self, index: usize) -> Option<Vec3> {
         match self {
-            Self::Cloud(cloud) => cloud.world_point(index),
+            Self::Cloud { cloud, .. } => cloud.world_point(index),
             Self::Mesh { vertices, .. } => vertices.get(index).copied(),
         }
     }
 
     fn describe(&self, shown_only: bool, warnings: &mut Vec<String>) -> DeviationSource {
         match self {
-            Self::Cloud(cloud) => {
-                if !shown_only && (!cloud.filters.is_empty() || !cloud.visible) {
+            Self::Cloud { cloud, shown } => {
+                if !shown_only && (!cloud.filters.is_empty() || !shown) {
                     warnings.push(
                         "the cloud's filters and visibility change only what the view shows: every point was a candidate to measure".to_string(),
                     );
@@ -187,7 +194,7 @@ fn shown_points(samples: &Samples<'_>, count: usize, shown_only: bool, cmd: &str
     let mut eligible = count;
     let mut selected = Vec::new();
     if shown_only {
-        let Samples::Cloud(cloud) = samples else {
+        let Samples::Cloud { cloud, shown } = samples else {
             return Err(bad(cmd, "`shown_only` needs a point cloud"));
         };
         // The viewport can draw only the first four filters. Never silently measure
@@ -203,7 +210,7 @@ fn shown_points(samples: &Samples<'_>, count: usize, shown_only: bool, cmd: &str
                 left_out_by.push(f.property.clone());
             }
         }
-        if !cloud.visible {
+        if !shown {
             left_out_by = vec!["visibility".to_string()];
             eligible = 0;
         } else if !cloud.filters.is_empty() {
@@ -245,7 +252,10 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let st = s.world_state()?;
     let samples = match (p.get("cloud"), p.get("mesh")) {
-        (Some(_), None) => Samples::Cloud(s.doc.point_clouds.get(find_cloud(s, p, cmd)?).ok_or_else(|| bad(cmd, "point cloud"))?),
+        (Some(_), None) => {
+            let cloud = s.doc.point_clouds.get(find_cloud(s, p, cmd)?).ok_or_else(|| bad(cmd, "point cloud"))?;
+            Samples::Cloud { cloud, shown: crate::view::point_cloud_shown(s, cloud) }
+        }
         (None, Some(Value::String(name))) => {
             let scan = st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
             let (vertices, _) = scan.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{name}` is not a mesh body")))?;
@@ -288,7 +298,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let (count, kind, unit) = match &samples {
-        Samples::Cloud(cloud) => (cloud.len(), "cloud", "points"),
+        Samples::Cloud { cloud, .. } => (cloud.len(), "cloud", "points"),
         Samples::Mesh { vertices, .. } => (vertices.len(), "mesh", "vertices"),
     };
     let (eligible, selected, left_out_by) = shown_points(&samples, count, shown_only, cmd)?;
@@ -765,6 +775,22 @@ mod tests {
         assert_eq!(hidden["left_out"], 8);
         assert_eq!(hidden["left_out_by"], json!(["visibility"]));
         assert!(hidden["rms_mm"].is_null());
+    }
+
+    #[test]
+    fn a_cloud_in_a_hidden_folder_has_no_shown_points() {
+        let mut s = box_and_cloud("folder", &[[1.0, 5.0, 11.0], [2.0, 5.0, 11.0]]);
+        let params = json!({"cloud": "scan", "body": "Box", "shown_only": true});
+        for visible in [true, false] {
+            s.execute("browser.visibility", &json!({"tree_folders": [crate::view::POINT_CLOUDS_FOLDER], "visible": visible})).unwrap();
+            let drawn = crate::view::shown_point_clouds(&s).count();
+            let r = s.execute("pointcloud.deviation", &params).unwrap();
+            assert_eq!((drawn, r["measured"].as_u64()), if visible { (1, Some(2)) } else { (0, Some(0)) }, "{r}");
+            assert_eq!(r["left_out_by"], if visible { json!([]) } else { json!(["visibility"]) });
+            // Without `shown_only` every point counts, in a hidden folder too.
+            let all = s.execute("pointcloud.deviation", &json!({"cloud": "scan", "body": "Box"})).unwrap();
+            assert_eq!(all["measured"], 2, "{all}");
+        }
     }
 
     #[test]

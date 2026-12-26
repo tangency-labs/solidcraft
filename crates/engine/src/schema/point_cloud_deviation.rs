@@ -208,7 +208,7 @@ pub struct PointCloudDeviationResult {
     /// With shown_only, points excluded before sampling, regardless of max_samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<usize>,
-    /// With shown_only, active point filter names or visibility if the cloud is hidden.
+    /// With shown_only, active point filter names or visibility if the cloud or its folder is hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out_by: Option<Vec<String>>,
     /// Source point indices in distances order with shown_only and per_point.
