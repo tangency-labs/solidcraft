@@ -1575,6 +1575,11 @@ mod smlib {
             };
             assert!(e.contains(&format!("{why}; a wall of 0.79375 mm builds")), "{e}");
         }
+        // a result that closes but that a check refuses is not said to be open (#40400)
+        let refused = SmError::ResultRefused(solidcore_ops::Error::NotSolid);
+        let first = crate::KernelError::Failed(format!("SMLib shell: operation: {refused}"));
+        let e = thinner_shell_hint(1.5875, &refused, first, |w| w <= 0.8).to_string();
+        assert!(e.contains("the walls offset from this body come out with a faulty face or edge; a wall of 0.79375 mm builds"), "{e}");
     }
 
     /// The kernel's typed causes as the shell's hint names them (#18284, #18239): an edge of the

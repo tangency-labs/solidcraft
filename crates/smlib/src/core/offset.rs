@@ -19,9 +19,11 @@ use crate::{Error, Result, ShellRules};
 /// their fields; other typed refusals keep the kernel diagnostic alongside them.
 pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error {
     use solidcore_ops::Error as Ops;
-    // this crate words a named solid test as the bare NotSolid it always was
-    if error.not_solid_test().is_some() {
-        return Error::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic };
+    // an open result as the bare NotSolid it always was; one a check refuses says so (#40400)
+    match Error::no_solid(&error) {
+        Some(Error::NotSolid) => return Error::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic },
+        Some(_) => return Error::RefusedWithDiagnostic { refusal: error, diagnostic },
+        None => {}
     }
     match error {
         Ops::WallsTouch => Error::WallsTouch,
@@ -49,12 +51,12 @@ fn distance_ok(x: f64) -> bool {
 
 /// solidcore-ops' refusal of an offset as this crate's error: the moves and walls that have
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
-/// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
+/// that is not a solid as [`Error::no_solid`] does (with the kernel's words where the kernel said
 /// why), and the rest as [`refused`] words them.
 fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
-    if e.not_solid_test().is_some() && detail.is_none() {
-        return Error::NotSolid;
+    if let Some(no_solid) = Error::no_solid(&e).filter(|_| detail.is_none()) {
+        return no_solid;
     }
     // (a kernel failure ops names by where it stopped is still the generic failure it was)
     if let Some(code) = e.generic_status() {
@@ -161,10 +163,8 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
-    )
+    e.is_no_solid()
+        || matches!(e, Error::Status(_) | Error::Solidcore(_) | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. }))
 }
 
 /// `smlib_offset_faces`: the faces nearest `points` (each within `tolerance`) of a solid moved

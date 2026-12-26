@@ -16,14 +16,16 @@ use solidcore::geom::object::ObjectRef;
 use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
-use solidcore::query::api_queries::brep_is_closed_touching_solids;
+use solidcore::query::api_queries::{brep_is_closed_touching_solids, curve_length_and_midpoint};
 use solidcore::query::brep::KeptFaceCaches;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::brep::primitive_outward::{is_outward_primitive, Template};
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::topology::brep::validation::{check_brep, BrepCheck, CheckLevel};
+use solidcore::topology::brep::validation::{
+    check_brep, edge_of_report_key, BrepCheck, CheckLevel,
+};
 use solidcore::topology::brep::{is_outward_solid, valid_and_outward_failure, SolidTest};
 use solidcore::topology::brep_cache::{make_brep_cache, BrepCache, CacheObject, CacheSource};
 use solidcore::topology::edgeuse::p1 as edgeuse_p1;
@@ -1529,8 +1531,8 @@ fn finish_proved_or_keep(
     }
     if !expect.solid {
         // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
-        if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-            return Ok(Err((Error::NotSolidBecause(test), b)));
+        if let Some((test, at)) = invalid_as_held(k, &mut b, expect)? {
+            return Ok(Err((Error::NotSolidBecause(test, at), b)));
         }
         return Ok(Ok((b, None)));
     }
@@ -1543,21 +1545,24 @@ fn finish_proved_or_keep(
     let outward = if closed {
         match prove_naming(k, &mut b)? {
             Ok(outward) => outward,
-            Err(test) => return Ok(Err((Error::NotSolidBecause(test), b))),
+            Err(test) => return Ok(Err((Error::NotSolidBecause(test, None), b))),
         }
     } else {
         // the topology test failed first, so it is the one named
         return Ok(Err((
-            Error::NotSolidBecause(if expect.touching {
-                SolidTest::NotClosedSolids
-            } else {
-                SolidTest::NotManifold
-            }),
+            Error::NotSolidBecause(
+                if expect.touching {
+                    SolidTest::NotClosedSolids
+                } else {
+                    SolidTest::NotManifold
+                },
+                None,
+            ),
             b,
         )));
     };
-    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err((Error::NotSolidBecause(test), b)));
+    if let Some((test, at)) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err((Error::NotSolidBecause(test, at), b)));
     }
     Ok(Ok((b, Some(outward))))
 }
@@ -1704,7 +1709,7 @@ fn invalid_as_held(
     k: &mut Kernel,
     b: &mut Brep,
     expect: Expect,
-) -> solidcore::Result<Option<SolidTest>> {
+) -> solidcore::Result<Option<(SolidTest, Option<[f64; 3]>)>> {
     if !expect.valid {
         return Ok(None);
     }
@@ -1717,16 +1722,31 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
-    if !c.is_valid() {
-        crate::session::keep_findings(&c.lines());
+    if c.is_valid() {
+        return Ok(None);
     }
-    Ok(if c.is_valid() {
-        None
-    } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
-        Some(SolidTest::PointersInvalid)
+    crate::session::keep_findings(&c.lines());
+    let test = if !c.pointers.is_passed() || c.assert_valid.is_none() {
+        SolidTest::PointersInvalid
     } else {
-        Some(SolidTest::Invalid)
-    })
+        SolidTest::Invalid
+    };
+    Ok(Some((test, failing_edge_point(k, b, &c))))
+}
+
+/// The middle of the first edge that `c`, the check of `b`, names in a failure (the edge, one
+/// of its uses, or its curve on a face). `None` where no failure names an edge, or its curve has
+/// no point there.
+fn failing_edge_point(k: &Kernel, b: &Brep, c: &BrepCheck) -> Option<[f64; 3]> {
+    let e = c.failures().find_map(|r| {
+        [r.owner, r.reporter]
+            .into_iter()
+            .flatten()
+            .find_map(|key| edge_of_report_key(b, key))
+    })?;
+    let edge = b.edge(e).ok()?;
+    let (_, p) = curve_length_and_midpoint(k, edge.curve.as_ref()?, &edge.interval).ok()??;
+    Some([p.x, p.y, p.z])
 }
 
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives
@@ -1768,8 +1788,8 @@ pub(crate) fn finish_under_or_keep(
     {
         return Ok(Err((Error::NotSolid, b)));
     }
-    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err((Error::NotSolidBecause(test), b)));
+    if let Some((test, at)) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err((Error::NotSolidBecause(test, at), b)));
     }
     Ok(Ok((b, None)))
 }

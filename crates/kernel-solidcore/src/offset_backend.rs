@@ -509,8 +509,10 @@ fn rules_may_cure(e: &SmError) -> bool {
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
 fn shell_may_be_thinner(e: &SmError) -> bool {
-    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. })
-        || e.is_generic_kernel_failure()
+    matches!(
+        e,
+        SmError::WallFolds { .. } | SmError::NotSolid | SmError::ResultRefused(_) | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. }
+    ) || e.is_generic_kernel_failure()
 }
 
 /// The walls tried under a refused one of `thickness`: from just under the wall the kernel
@@ -655,16 +657,18 @@ fn not_settled(failure: &SmError) -> Option<Option<usize>> {
 fn shell_refusal_cause(failure: &SmError) -> String {
     use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
     const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
+    const FAULTY: &str = "the walls offset from this body come out with a faulty face or edge";
     let refusal = match failure {
         SmError::WallFolds { .. } => return "a face curves tighter than the wall is thick, so its offset would fold".into(),
         SmError::NotSolid => return NOT_SOLID.into(),
+        SmError::ResultRefused(_) => return FAULTY.into(),
         SmError::Refused(r) | SmError::RefusedWithDiagnostic { refusal: r, .. } => r,
         _ => return "the kernel cannot offset this body's faces into that wall".into(),
     };
     let mm = crate::blend::trimmed_mm;
     match refusal {
         Ops::NotSolid => NOT_SOLID.into(),
-        r if r.not_solid_test().is_some() => NOT_SOLID.into(),
+        r if r.not_solid_test().is_some() => FAULTY.into(),
         Ops::OffsetRefused { why, .. } => match why {
             Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
             Why::NotCertified { .. } => "the kernel could not tell whether a face moved in that far would fold over itself".into(),

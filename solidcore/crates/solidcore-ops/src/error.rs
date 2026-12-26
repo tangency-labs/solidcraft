@@ -104,9 +104,10 @@ pub enum Error {
     /// [`SolidTest`], the first that fails in the order the tests run). [`Error::NotSolid`]
     /// stays for the calls that return it; [`crate::Body::check_solid`], the result check of
     /// an operation under [`crate::Contract::Proved`], and a blend's result that fails the
-    /// validity check at level 2 where its solid input passes it return this one.
+    /// validity check at level 2 where its solid input passes it return this one. Then, where the
+    /// check names an edge, a point of the first it names ([`Error::not_solid_at`]).
     #[non_exhaustive]
-    NotSolidBecause(SolidTest),
+    NotSolidBecause(SolidTest, Option<[f64; 3]>),
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
     /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
     /// that leaves none is [`Error::WallLeavesNoRoom`].
@@ -781,7 +782,17 @@ impl Error {
     #[must_use]
     pub const fn not_solid_test(&self) -> Option<SolidTest> {
         match self {
-            Error::NotSolidBecause(test) => Some(*test),
+            Error::NotSolidBecause(test, _) => Some(*test),
+            _ => None,
+        }
+    }
+
+    /// Where a blend's result failed the validity check: the middle of the first edge the check
+    /// names. `None` for any other error, and where the check names no edge.
+    #[must_use]
+    pub const fn not_solid_at(&self) -> Option<[f64; 3]> {
+        match self {
+            Error::NotSolidBecause(_, at) => *at,
             _ => None,
         }
     }
@@ -2230,8 +2241,17 @@ impl std::fmt::Display for Error {
                 "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
-            Error::NotSolidBecause(test) => {
-                write!(f, "the body is not a closed solid facing out: {test}")
+            Error::NotSolidBecause(
+                test @ (SolidTest::NotManifold | SolidTest::NotClosedSolids),
+                _,
+            ) => write!(f, "the body is not a closed solid: {test}"),
+            // it may well be closed (tangency-labs/solidcraft#40400)
+            Error::NotSolidBecause(test, at) => {
+                write!(f, "the body did not pass the solid check: {test}")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, ", on the edge through ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                Ok(())
             }
             Error::NoRoom => write!(f, "no room"),
             &Error::WallLeavesNoRoom {
@@ -3896,7 +3916,7 @@ mod remedy_tests {
             // a piece was marked as void: the kernel's fault
             (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),
-            (Error::NotSolidBecause(SolidTest::NotManifold), None),
+            (Error::NotSolidBecause(SolidTest::NotManifold, None), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
             (Error::NoRoom, None),
             (

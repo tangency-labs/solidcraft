@@ -63,6 +63,11 @@ pub enum Error {
     Empty,
     /// SMLib reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
+    /// SMLib reported success, but a check refuses the result for something else than being open:
+    /// solidcore-ops' `NotSolidBecause`, kept whole ([`Error::no_solid`] tells the two apart). A
+    /// caller that tries again after [`Error::NotSolid`] does after this one too
+    /// ([`Error::is_no_solid`]).
+    ResultRefused(solidcore_ops::Error),
     /// Selection point `point` is farther than the tolerance from every candidate vertex, edge or face.
     NoMatch { point: usize },
     /// Selection point `point` is equally near to two candidate vertices, edges or faces.
@@ -199,6 +204,22 @@ pub use solidcore_ops::RoomReason;
 pub use solidcore_ops::offset::{ShellRules, ThickWall};
 
 impl Error {
+    /// The error for a result `e` says is no solid, `None` for any other error: open (or solids
+    /// touching where they may not) is [`Error::NotSolid`], refused by a later check
+    /// [`Error::ResultRefused`].
+    pub(crate) fn no_solid(e: &solidcore_ops::Error) -> Option<Error> {
+        use solidcore_ops::SolidTest;
+        Some(match e.not_solid_test()? {
+            SolidTest::NotManifold | SolidTest::NotClosedSolids => Error::NotSolid,
+            _ => Error::ResultRefused(e.clone()),
+        })
+    }
+
+    /// Whether the call gave a result that is no solid: open, or refused by a check.
+    pub fn is_no_solid(&self) -> bool {
+        matches!(self, Error::NotSolid | Error::ResultRefused(_))
+    }
+
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
     /// union can be retried in reverse order or on rebuilt native operands.
     pub(crate) fn is_radial_sector_failure(&self) -> bool {
@@ -252,6 +273,7 @@ impl std::fmt::Display for Error {
             Error::Argument => write!(f, "invalid argument for SMLib"),
             Error::Empty => write!(f, "SMLib returned an empty body"),
             Error::NotSolid => write!(f, "SMLib's result is not a closed solid"),
+            Error::ResultRefused(e) => refused_result_words(f, e),
             Error::NotOneFoot { found } => write!(f, "a classification found {found} nearest points on the face's surface, where one is needed"),
             Error::NoMatch { point } => write!(f, "selection point {} is not near any vertex, edge or face", point + 1),
             Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two vertices, edges or faces", point + 1),
@@ -389,6 +411,25 @@ impl std::fmt::Display for Error {
             Error::Unported(what) => write!(f, "not supported yet: {what}"),
             Error::Cancelled(call) => write!(f, "{call}: cancelled"),
         }
+    }
+}
+
+/// The words of [`Error::ResultRefused`]: what the check found and where, and what to try. Never
+/// "at the edge at (x, y, z)", which a blend's own refusals say of an edge that was picked: the
+/// app looks that edge up among the picks.
+fn refused_result_words(f: &mut std::fmt::Formatter<'_>, e: &solidcore_ops::Error) -> std::fmt::Result {
+    use solidcore_ops::SolidTest;
+    match e.not_solid_test() {
+        Some(SolidTest::VolumeNegative) => return write!(f, "the result came out inside out. Try a slightly different size or position"),
+        Some(SolidTest::VolumeUndecided) => {
+            return write!(f, "SMLib could not tell the inside of the result from its outside. Try a slightly different size or position");
+        }
+        _ => {}
+    }
+    write!(f, "the result has a faulty face or edge")?;
+    match e.not_solid_at() {
+        Some([x, y, z]) => write!(f, " near ({x:.3}, {y:.3}, {z:.3}). Look at the faces that meet there, or try a slightly different size"),
+        None => write!(f, ", so it was not kept. Try a slightly different size or position"),
     }
 }
 

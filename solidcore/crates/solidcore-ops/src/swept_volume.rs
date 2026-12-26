@@ -424,7 +424,9 @@ fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
 fn unjoined(e: &Error) -> bool {
     match e {
         Error::Unsupported(why) => *why == NOT_JOINED,
-        Error::NotSolid | Error::NotSolidBecause(_) | Error::LoopLeftOpen(_) | Error::Empty => true,
+        Error::NotSolid | Error::NotSolidBecause(..) | Error::LoopLeftOpen(_) | Error::Empty => {
+            true
+        }
         e => e.is_generic_kernel_failure(),
     }
 }
