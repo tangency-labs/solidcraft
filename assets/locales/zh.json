@@ -4317,7 +4317,7 @@
   "prefs.browser_hover_shows_origin": "在浏览器中显示指针下的原点项目",
   "prefs.browser_hover_shows_origin_help": "在浏览器中将指针悬停在原点的平面、轴或点上时，即使它已隐藏，也会在视图中显示。关闭：只有已显示的原点平面会高亮。",
   "prefs.browser_reveal_on_hover": "悬停时显示",
-  "prefs.browser_scroll_wheel": "浏览器中的滚轮",
+  "prefs.browser_scroll_wheel": "滚轮",
   "prefs.browser_scroll_wheel.always_pan": "始终平移",
   "prefs.browser_scroll_wheel.always_zoom": "始终缩放",
   "prefs.browser_scroll_wheel.automatic": "自动",

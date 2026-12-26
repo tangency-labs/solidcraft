@@ -16,7 +16,7 @@ use solidcore::math::Point3;
 use solidcore::topology::edge;
 
 use super::{point, round_bands, BandFeatureKind};
-use crate::blend::{side_sizes, Blend, ChamferSecond};
+use crate::blend::{side_size, Blend, ChamferSecond};
 use crate::body::Body;
 use crate::{Error, Order, PointClass, Result};
 
@@ -50,7 +50,7 @@ pub fn lost_beside(
             picked.extend(bands.into_iter().map(|band| (e, band)));
         }
         if let Some(second) = second {
-            let size = side_sizes(reach, second);
+            let size = side_size(reach, second);
             for first in edge::faces(b, e, None)? {
                 picked.push((e, BandSize::Setbacks(size, first)));
             }
