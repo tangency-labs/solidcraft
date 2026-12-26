@@ -29336,13 +29336,22 @@ fn pattern_seed_center(
             // Where the Moves after it carried it, as its copies are (#32379 review): a seed
             // drawn at X = 20 and moved by -50 is measured from X = -30.
             let carry = carried_once(vals, st, src, moves_since(doc, st, src, component, copier));
+            // A source in a component placed elsewhere is in its own frame: it goes to the
+            // pattern's first, where the end it is spaced to was picked (#40322), and the Moves,
+            // whose motion is given in that frame, carry it from there. One placed by references
+            // is found in the pattern's frame already (#34880).
+            let at = if hole_references(src).is_empty() { kept_in(doc, st, component, src) } else { None };
+            let placed = |p: Vec3| {
+                let p = at.as_ref().map_or(p, |at| crate::apply_point(at, p));
+                carry.as_ref().map_or(p, |c| crate::apply_point(c, p))
+            };
             let mut seed = solidcraft_geom::Aabb3::EMPTY;
             if matches!(src.kind, FeatureKind::Hole { .. }) {
                 // each spot where the Moves took it: the image of their box under a rotation
                 // would take in corners no hole is at (#32379 review)
                 let (spots, _) = hole_spots_before_moves(doc, vals, st, src, component, copier)?;
                 for spot in spots {
-                    seed.add(carry.as_ref().map_or(spot.at, |c| crate::apply_point(c, spot.at)));
+                    seed.add(placed(spot.at));
                 }
                 bounds = bounds.union(&seed);
                 continue;
@@ -29369,10 +29378,12 @@ fn pattern_seed_center(
             }
             // only the Moves before the Pattern that copies it (`copier`): a later Move or body
             // transfer is none of its timeline (#32379 review)
-            let seed = match carry {
-                Some(carry) => seed.image_bounds(|p| crate::apply_point(&carry, p)),
-                None => seed,
-            };
+            if let Some(at) = &at {
+                seed = seed.image_bounds(|p| crate::apply_point(at, p));
+            }
+            if let Some(carry) = &carry {
+                seed = seed.image_bounds(|p| crate::apply_point(carry, p));
+            }
             bounds = bounds.union(&seed);
         }
     }
