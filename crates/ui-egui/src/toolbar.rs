@@ -6404,12 +6404,17 @@ mod header_report_tests {
         quits_in_time(&mut h);
         assert!(first.exists() && second.exists(), "both are on disk before the app may close");
 
+        // The same quit again (the app that is closing takes no new export).
+        h.app.quit_requested = false;
         let (started_tx, started) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         h.app.file_load.worker_gate = Some((started_tx, release_rx));
         export(&mut h.app, "step");
         held_export(&mut h, &started);
-        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested && !h.app.ready_to_quit(), "the export is still to be written");
         h.app.file_load.cancel();
         quits_in_time(&mut h);
         drop(release);
