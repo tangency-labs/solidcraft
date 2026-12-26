@@ -1481,8 +1481,8 @@ fn a_part_joined_to_its_copies_has_its_file_hole_as_often() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A STEP file of a plate with two holes, `Left` 8 mm wide at x = 15 and `Right` 6 mm at x = 45,
-/// each with the record that says so.
+/// A STEP file of a plate with two holes, `Left` 8 mm wide and through at x = 15, `Right` 5 mm wide
+/// and 8 deep at x = 45, each with the record that says so, and the record of a thread.
 fn two_holes_file(tag: &str) -> (std::path::PathBuf, String) {
     let dir = std::env::temp_dir().join(format!("solidcraft-file-holes-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1490,29 +1490,33 @@ fn two_holes_file(tag: &str) -> (std::path::PathBuf, String) {
     let path = dir.join("plate.step").to_string_lossy().to_string();
     let mut s = crate::session();
     plate(&mut s);
-    for (x, d) in [(15, 8), (45, 6)] {
-        run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "diameter": d}));
-    }
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 8}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "diameter": 5, "depth": 8}));
     run(&mut s, "file.export_step", json!({"path": path}));
     let text = std::fs::read_to_string(&path).unwrap();
     let id = |has: &dyn Fn(&str) -> bool| text.lines().find(|line| has(line)).unwrap().split('=').next().unwrap().to_string();
     let (unit, context) = (id(&|l| l.contains("(LENGTH_UNIT()")), id(&|l| l.contains("GEOMETRIC_REPRESENTATION_CONTEXT(3)")));
     let (shape, part) = (id(&|l| l.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION(")), id(&|l| l.contains("=PRODUCT_DEFINITION_SHAPE(")));
-    let mut records = String::new();
-    for (n, name, x, d) in [(900_000, "Left", 15, 8.0), (900_100, "Right", 45, 6.0)] {
+    let mut records = "#900200=EXTERNALLY_DEFINED_FEATURE_DEFINITION('M6','thread',IDENTIFIER('M6'),#900201);\n\
+         #900201=EXTERNAL_SOURCE(IDENTIFIER('ISO 261'));\n"
+        .to_string();
+    for (n, name, x, d, through) in [(900_000, "Left", 15, 8.0, true), (900_100, "Right", 45, 5.0, false)] {
         let radius = |l: &str| l.rsplit(',').next().and_then(|r| r.trim_end_matches(");").parse::<f64>().ok());
         let surface = id(&|l| l.contains("=CYLINDRICAL_SURFACE(") && radius(l).is_some_and(|r| (2.0 * r - d).abs() < 1e-6));
         let face = id(&|l| l.contains("=ADVANCED_FACE(") && l.contains(&format!(",{surface},")));
-        let [occurrence, size, place, axes, point, down, usage] = [1, 2, 3, 4, 5, 6, 7].map(|i| n + i);
+        let [occurrence, size, place, axes, point, down, usage, deep] = [1, 2, 3, 4, 5, 6, 7, 8].map(|i| n + i);
+        let extent = if through { ("$".to_string(), "T") } else { (format!("#{deep}"), "F") };
         records += &format!(
-            "#{n}=BASIC_ROUND_HOLE('','',$,$,#{size},$,#{place},.T.);\n\
+            "#{n}=BASIC_ROUND_HOLE('','',{},$,#{size},$,#{place},.{}.);\n\
              #{occurrence}=BASIC_ROUND_HOLE_OCCURRENCE('{name}','',{part},.T.,#{n});\n\
              #{size}=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE({d:.1}),{unit});\n\
              #{place}=SHAPE_REPRESENTATION('',(#{axes}),{context});\n\
              #{axes}=AXIS2_PLACEMENT_3D('',#{point},#{down},$);\n\
              #{point}=CARTESIAN_POINT('',({x}.,20.,10.));\n\
              #{down}=DIRECTION('',(0.,0.,-1.));\n\
-             #{usage}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{occurrence},{shape},{face});\n"
+             #{usage}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{occurrence},{shape},{face});\n\
+             #{deep}=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(8.),{unit});\n",
+            extent.0, extent.1
         );
     }
     let end = text.rfind("ENDSEC;").unwrap();
@@ -1552,6 +1556,32 @@ fn a_copy_of_a_piece_has_the_file_hole_of_that_piece() {
     let mut both = listed(&mut s).remove("Base").unwrap_or_default();
     both.sort();
     assert_eq!(both, [("Left".to_string(), true), ("Right".to_string(), true)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A blind hole a file states has one depth, the file's, which is the one measured on its faces. A
+/// thread the design puts on it says how far it goes on the measured hole alone, and the file's own
+/// thread is named as not read.
+#[test]
+fn a_threaded_blind_hole_of_a_file_has_one_depth() {
+    let (dir, path) = two_holes_file("threaded");
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let mut covered = Vec::new();
+    for threaded in [false, true] {
+        if threaded {
+            run(&mut s, "solid.thread", json!({"face": [47.5, 20, 6], "designation": "M6", "length": 5, "from": [45, 20, 10], "modeled": false}));
+        }
+        let r = run(&mut s, "inspect.holes", json!({}));
+        let stated = file_holes(&r).into_iter().map(|(_, h)| h).find(|h| h["name"] == "Right").unwrap();
+        let measured = at(&r, 45.0, 20.0);
+        assert_eq!((&stated["depth"], &stated["through"], finding_kinds(&stated).len()), (&json!(8.0), &json!(false), 0), "{r}");
+        assert!(close(&measured["depth"], 8.0) && stated.get("thread_depth").is_none(), "{r}");
+        let not_read = r["file_holes"]["not_read"].as_array().cloned().unwrap_or_default();
+        assert!(not_read.iter().any(|n| n.as_str().is_some_and(|n| n.contains("threads are named here and not read"))), "{r}");
+        covered.push(measured["thread_depth"].as_f64());
+    }
+    assert_eq!(covered, [None, Some(5.0)]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1625,4 +1655,73 @@ fn a_repeated_parts_file_holes_are_at_each_of_its_places() {
     let alone = run(&mut s, "file.insert_step", json!({"path": path, "body_index": 1}));
     assert_eq!(places(&alone), vec![second], "{alone}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Tapped holes alike in all but how far they are threaded are different holes in a hole table.
+/// The thread starts below a counterbore, so the depth it covers is the feature's `thread_depth`.
+#[test]
+fn tapped_holes_threaded_to_different_depths_are_grouped_apart() {
+    let mut s = crate::session();
+    plate(&mut s);
+    for hole in [
+        json!({"position": [10, 10, 10], "thread": "M6", "thread_depth": 4}),
+        json!({"position": [25, 10, 10], "thread": "M6", "thread_depth": 7}),
+        // Drilled from the other face: the same specification as the first.
+        json!({"position": [40, 10, 0], "direction": [0, 0, 1], "thread": "M6", "thread_depth": 4}),
+        json!({"position": [25, 30, 10], "thread": "M6", "thread_depth": 4, "type": "counterbore", "cb_diameter": 11, "cb_depth": 3}),
+    ] {
+        run(&mut s, "solid.hole", hole);
+    }
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let groups = r["groups"].as_array().cloned().unwrap_or_default();
+    assert_eq!(groups.len(), 3, "{r}");
+    let plain = |depth: f64| groups.iter().find(|g| g.get("counterbore").is_none() && close(&g["thread_depth"], depth));
+    assert!(plain(4.0).is_some_and(|g| g["quantity"] == 2), "{r}");
+    assert!(plain(7.0).is_some_and(|g| g["quantity"] == 1), "{r}");
+    for (x, y, depth) in [(10.0, 10.0, 4.0), (25.0, 10.0, 7.0), (40.0, 10.0, 4.0), (25.0, 30.0, 4.0)] {
+        let h = at(&r, x, y);
+        assert!(close(&h["thread_depth"], depth) && close(&h["depth"], 10.0), "{h}");
+    }
+}
+
+/// The thread depth reported is what the hole is threaded to: a `thread_depth` past the material
+/// covers the whole wall, as no `thread_depth` does, so the two are one specification.
+#[test]
+fn a_thread_depth_past_the_wall_is_reported_as_the_wall() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 20, 10], "thread": "M6"}));
+    run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "thread": "M6", "thread_depth": 20}));
+    run(&mut s, "solid.hole", json!({"position": [40, 20, 10], "thread": "M6", "thread_depth": 4, "modeled": true}));
+    run(&mut s, "solid.hole", json!({"position": [50, 20, 10], "diameter": 6}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    for (x, depth) in [(10.0, 10.0), (25.0, 10.0), (40.0, 4.0), (-10.0, 10.0), (-25.0, 10.0), (-40.0, 4.0)] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["thread_depth"], depth), "{h}");
+    }
+    assert!(at(&r, 50.0, 20.0).get("thread_depth").is_none(), "{r}");
+    let right: Vec<usize> =
+        (0..holes(&r).len()).filter(|&i| close(&r["holes"][i]["thread_depth"], 10.0) && r["holes"][i]["thread"]["hand"] == "right").collect();
+    let groups = r["groups"].as_array().cloned().unwrap_or_default();
+    assert!(groups.iter().any(|g| g["holes"] == json!(right) && g["quantity"] == 2), "{r}");
+}
+
+/// A thread's record stays as it was when a later cut takes some of its wall away: the depth
+/// reported is what is left, whether the cut opens the hole's mouth or a groove inside it.
+#[test]
+fn a_thread_depth_leaves_out_wall_a_later_cut_removed() {
+    let mut s = crate::session();
+    plate(&mut s);
+    for x in [15, 45] {
+        run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "thread": "M6"}));
+    }
+    for (x, z, height) in [(15, 7, 3), (45, 4, 2)] {
+        run(&mut s, "solid.cylinder", json!({"diameter": 11, "height": height, "base": [x, 20, z], "operation": "cut", "targets": ["Plate"]}));
+    }
+    let r = run(&mut s, "inspect.holes", json!({}));
+    for (x, depth) in [(15.0, 7.0), (45.0, 8.0)] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["depth"], 10.0) && close(&h["thread_depth"], depth), "{h}");
+    }
 }

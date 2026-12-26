@@ -2593,6 +2593,20 @@ impl Document {
     /// dimension, favourite and comment that refers to it follows. Returns how many
     /// references were updated.
     pub fn rename_param(&mut self, old: &str, new: &str) -> Result<usize> {
+        // A newer feature input is restored verbatim on save. Renaming a parameter
+        // it uses would leave a dangling reference or silently bind it to a reused name.
+        let references_old = |field: &serde_json::Value| {
+            let mut used = false;
+            solidcraft_format::newer::strings_in(field, &mut |s| {
+                if !used && s.contains(old) {
+                    used = expr::references(s).iter().any(|name| name == old);
+                }
+            });
+            used
+        };
+        if old != new.trim() && self.newer_file.as_ref().is_some_and(|f| f.any_unread_field_in("features", references_old)) {
+            return Err(DocError::Invalid(format!("update SolidCraft before renaming `{old}`: an unread input may use it")));
+        }
         self.rename_param_with(old, new, &|e| expr::rename_reference(e, old, new.trim()))
     }
 

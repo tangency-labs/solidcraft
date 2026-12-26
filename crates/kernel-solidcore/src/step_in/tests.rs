@@ -2126,6 +2126,38 @@ fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports
     }
 }
 
+/// #38757: a ball of radius 10 with a hole of radius 2.5 whose edge runs 0.00003 to 0.001 mm past its
+/// sphere's pole, so the pole is just inside the hole: straight down, past both poles, and at a slant,
+/// past one. The edge's angle about the axis turns by nearly half a turn within that distance, and the
+/// ball came back from its file open, or closed with a part of its volume. The hole takes 2√(R² − ρ²)
+/// at each distance ρ from the parallel through the ball's centre: the volumes are the ball's less
+/// that, integrated over the hole's disc.
+#[test]
+fn a_ball_with_a_hole_edge_just_past_its_pole_reads_back_whole() {
+    let ball = sphere(Vec3::ZERO, 10.0).unwrap();
+    for (tilt, past, volume) in [
+        (0.0, 0.00003, 3815.196994),
+        (0.0, 0.0001, 3815.196258),
+        (0.0, 0.001, 3815.186796),
+        (0.3, 0.00003, 3833.022445),
+        (0.3, 0.0001, 3833.021669),
+        (0.3, 0.001, 3833.011691),
+    ] {
+        let along = Vec3::new(tilt, 0.0, 1.0).normalized().unwrap();
+        let axis_at = Vec3::new(0.0, 2.5 - past, 10.0);
+        let hole = cylinder(axis_at - along * 40.0, along, 2.5, 60.0).unwrap();
+        let body = boolean(&ball, &hole, BoolOp::Cut).unwrap().unwrap();
+        let text = step_export(&[&body], "test").unwrap();
+        assert!(!text.contains("VERTEX_LOOP("), "{tilt} {past}: the face is bounded by its seam and the hole's edges");
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{tilt} {past}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("repair")), "{tilt} {past}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-6, "{tilt} {past}: {} vs {volume}", m.volume);
+        assert_eq!(m.faces, 2, "{tilt} {past}");
+    }
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
@@ -2180,6 +2212,45 @@ fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
     assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
+/// #39482: the same ball with its sphere's axis written 40 ways all round it. The axis says nothing
+/// about the ball, whose seam still runs between the two points where it was.
+#[test]
+fn a_ball_whose_own_seam_is_not_along_its_axis_imports_whole() {
+    let text = include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step");
+    let (axis, x_axis) = ("#449=DIRECTION('',(0.0,-0.0,1.0));", "#448=DIRECTION('',(1.0,6.129543372433333E-16,0.0));");
+    assert!(text.contains(axis) && text.contains(x_axis));
+    let mut wrong = Vec::new();
+    for k in 0..40 {
+        // Axes all round the ball, each with an x axis square to it.
+        let (s, c) = (0.13 + 0.07 * f64::from(k)).det_sin_cos();
+        let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
+        let turned = text
+            .replace(axis, &format!("#449=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
+            .replace(x_axis, &format!("#448=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
+        let imp = step_import(&turned).unwrap();
+        let [body] = imp.bodies.as_slice() else { panic!("axes {k}: {:?}", imp.warnings) };
+        let m = measure(&body.body).unwrap();
+        if !(body.closed && imp.warnings.is_empty() && m.faces == 3 && rel(m.volume, 3_739.897_664) < 1e-6) {
+            wrong.push((k, body.closed, m.volume, m.faces, imp.warnings));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 40: {wrong:?}", wrong.len());
+}
+
+/// The same for a ball of radius 27.054 with two holes at a right angle, its sphere's axis passing
+/// 0.27 mm inside the edge of the smaller one: it came in as the walls of its holes. Each hole takes
+/// 2√(R² − ρ²) at each distance ρ from the parallel through the ball's centre, integrated over its
+/// disc; the two do not meet.
+#[test]
+fn a_ball_whose_axis_passes_just_inside_a_hole_beside_its_own_seam_imports_whole() {
+    let imp = step_import(include_str!("../../tests/fixtures/ball_two_holes_axis_inside_a_rim.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 76_969.100_380) < 1e-6, "{}", m.volume);
     assert_eq!(m.faces, 3);
 }
 
@@ -7703,6 +7774,48 @@ fn edges_written_off_their_spline_face_carry_their_gap_as_their_tolerance() {
     assert!(refused, "{far:?}");
 }
 
+/// #38418, `box_top_face_above_its_edges.step`: a 20 x 20 x 10 mm box whose top plane stands
+/// 0.0055 mm above the four edges round it, in a file stating 0.00002 mm. A 5 x 5 x 20 box in its
+/// corner is joined to it.
+///
+/// The kernel's body tolerance is half the file's, 1e-5, and its check takes an edge under 1000
+/// times that, 0.01. The reader gives an edge three times its gap, 1.5 times as the kernel holds
+/// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
+/// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
+/// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
+/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
+///
+/// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
+/// its area times the gap, `400 x gap`.
+#[test]
+fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
+    let text = include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step");
+    assert_eq!(text.matches("10.0055000000").count(), 1, "the top plane's height");
+    let post = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 20.0)).unwrap();
+    for (height, gap, sound) in [("10.0000000000", 0.0, true), ("10.0055000000", 0.0055, true), ("10.0067000000", 0.0067, false)] {
+        let imp = step_import(&text.replace("10.0055000000", height)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{height}: {:?}", imp.warnings);
+        let part = &imp.bodies[0].body;
+        let says = |words: &str| imp.warnings.iter().any(|w| w.contains(words));
+        assert_eq!(says("edges lie off their faces' surfaces"), gap > 0.0, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("rebuild the faces there so that they meet"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("needs repair"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(crate::validation::check_kept(part).is_ok(), sound, "{height}: the part's own check");
+        let joined = boolean(part, &post, BoolOp::Union).and_then(|made| {
+            let made = made.expect("two solids that overlap");
+            crate::validation::check_kept(&made).map(|()| made)
+        });
+        if !sound {
+            let why = joined.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(why.contains("SMLib's check refuses the result"), "{height}: {why}");
+            continue;
+        }
+        let made = joined.unwrap_or_else(|e| panic!("{height}: {e}"));
+        let volume = measure(&made).unwrap().volume;
+        assert!((volume - 4250.0).abs() <= 400.0 * gap + 1e-6, "{height}: {volume}");
+    }
+}
+
 #[test]
 fn spline_edges_off_their_plane_by_less_than_the_file_states_get_their_closed_form() {
     // 0.8e-6 mm off, inside the file's 1e-6 mm but past the half of it a closed-form pcurve is
@@ -8127,6 +8240,27 @@ fn elliptic_rings_whose_splines_ends_are_a_rounding_apart_are_whole_solids() {
     for (text, faces, want) in [
         (include_str!("../../../../tests/step-regressions/elliptic_ring_ends_a_rounding_apart.step"), 3, 132.398945298),
         (include_str!("../../../../tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step"), 2, 44.484154720),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, faces);
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
+/// Rings on one closed rational spline surface whose ends lie up to 2e-8 mm apart along both
+/// parameters, as a file written with few digits has them (#38635): farther than a rounding, far
+/// within the file's 1e-5 mm. The one in four faces came in closed with 3.2590 mm³, the stretched
+/// and tilted one in two faces with 63.0660 mm³. The volume is Pappus' 2π · M · π · a · b, times the
+/// stretch, for the ring each was written from.
+#[test]
+fn rings_whose_splines_ends_are_within_the_files_uncertainty_keep_their_volume() {
+    for (text, faces, want) in [
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart.step"), 4, 75.5943),
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart_two_faces.step"), 2, 69.751140239),
     ] {
         let imp = step_import(text).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);

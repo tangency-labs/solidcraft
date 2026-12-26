@@ -30,7 +30,7 @@ use super::{
     same_link_target, session_bodies, stored,
 };
 use crate::params::{bad, str_};
-use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
+use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "component.extract";
@@ -1094,6 +1094,14 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
+    // The host's root colour belongs to the assembly. Only marks on objects in the new file travel with it.
+    part.identification.root = None;
+    part.identification.bodies.retain(|b, _| property_bodies.contains(b));
+    part.identification.assemblies.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
+    if !part.identification.features.is_empty() {
+        let kept: BTreeSet<_> = part.features.iter().map(|f| f.id).collect();
+        part.identification.features.retain(|id, _| kept.contains(id));
+    }
     // A later body can reuse the name and have its own look. Discard that override before
     // giving the removed body the look it inherited from the component being extracted.
     keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
@@ -1269,6 +1277,7 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     d.gears.retain(|c, _| !children.contains(c) && *c != comp);
     d.links.retain(|c, _| !children.contains(c));
     d.appearances.components.retain(|c, _| !children.contains(c));
+    d.identification.assemblies.retain(|c, _| !children.contains(c));
     d.canvases.retain(|c| !sc.subtree.contains(&c.component));
     d.browser_groups.retain(|g| !children.contains(&g.component) && (g.component != comp || g.folder == "bodies"));
     d.browser_order.retain(|key, _| {
@@ -1686,7 +1695,8 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("component").is_some() {
         targets.push(component_key(s, p, "component", cmd)?);
     }
-    for v in p.get("components").and_then(Value::as_array).into_iter().flatten().take(1000) {
+    let listed = p.get("components").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for v in listed.iter().take(MAX_REPLACE) {
         targets.push(component_key(s, &json!({"component": v}), "component", cmd)?);
     }
     targets.dedup();
@@ -1760,6 +1770,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
         d.appearances.components.remove(&t);
+        d.identification.assemblies.remove(&t);
         // What was set on its bodies by name (materials, looks, offsets, configuration columns and
         // the like): a later body given one of those names must not take it up.
         d.forget_bodies(&sc.bodies);
@@ -1777,6 +1788,11 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = inserted {
         s.doc_mut().occurrences.retain(|x| x.id != o);
         s.refresh();
+    }
+    // A longer list is read only so far: the reply says so.
+    if listed.len() > MAX_REPLACE {
+        let ignored = listed.len() - MAX_REPLACE;
+        warnings.push(format!("only the first {MAX_REPLACE} of {} `components` were read (ignored: {ignored})", listed.len()));
     }
     reply(cmd, ReplaceWithLinkResult { component: linked, name: lname, replaced, warnings, param_warnings: Vec::new() })
 }
@@ -1859,6 +1875,9 @@ pub(crate) fn unlinked(s: &Session) -> Result<Unlinked> {
     let mut t = s.scratch();
     // The links read their files from the design's folder.
     t.path = s.path.clone();
+    // The copy holds its drawings itself: saving it must not rewrite the design's drawing files
+    // to draw the package.
+    t.drawing_files.clear();
     let (mut brought_in, mut not_included, mut notices, mut warnings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Break Link needs the whole timeline built; the marker comes back once every link is broken.
     let mut marker = t.doc.marker.filter(|m| *m < t.doc.features.len());
@@ -2067,6 +2086,10 @@ fn bring_history(
                 Some(look) => d.appearances.bodies.insert(old.name.clone(), look.clone()),
                 None => d.appearances.bodies.remove(&old.name),
             };
+            match s.doc.identification_body(&old.name) {
+                Some(tint) => d.identification.bodies.insert(old.name.clone(), tint),
+                None => d.identification.bodies.remove(&old.name),
+            };
             match s.doc.materials.get(&old.name) {
                 Some(m) => d.materials.insert(old.name.clone(), m.clone()),
                 None => d.materials.remove(&old.name),
@@ -2249,6 +2272,49 @@ mod tests {
         let cable = row(&mut new);
         assert_eq!((&cable["quantity"], &cable["part_number"]), (&json!(1450.0), &json!("CAB-9")), "{cable}");
         assert!(!new.doc.params.iter().any(|p| p.name == "unused"), "a parameter nothing names still stays behind");
+    }
+
+    #[test]
+    fn extract_keeps_only_the_parts_identification_colors() {
+        let dir = folder("identification-colors");
+        let file = dir.join("plate.sc");
+        let mut s = Session::default();
+        let plate = run(&mut s, "component.create", json!({"name":"Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        let pocket = run(&mut s, "solid.hole", json!({"position":[15,15,10],"diameter":16,"depth":3}))["feature"].as_u64().unwrap();
+        let pin = run(&mut s, "component.create", json!({"name":"Pin","parent":plate}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":3,"width":3,"height":6,"corner":[50,0,0],"body_name":"PinBody"}));
+        let other = run(&mut s, "component.create", json!({"name":"Other","parent":0}))["component"].as_u64().unwrap();
+        let outside = run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"body_name":"Secret"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        for mark in [
+            json!({"feature":pocket,"color":"#ff0000"}),
+            json!({"body":"Plate","color":"#808080"}),
+            json!({"component":pin,"color":"#ffaa00","uniform":true}),
+            json!({"body":"Secret","color":"#00ff00"}),
+            json!({"feature":outside["feature"],"color":"#00ff00"}),
+            json!({"component":other,"color":"#00ff00"}),
+            json!({"component":0,"color":"#0000ff"}),
+        ] {
+            run(&mut s, "appearance.identification_color", mark);
+        }
+        run(&mut s, "component.extract", json!({"component":plate,"path":file}));
+        assert_eq!(s.doc.identification_component(0).unwrap().color, [0, 0, 255]);
+        assert_eq!(s.doc.identification_body("Secret").unwrap().color, [0, 255, 0]);
+        assert_eq!(s.doc.identification.assemblies, BTreeMap::from([(other, false)]));
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path":file}));
+        let marks = &part.doc.identification;
+        assert!(marks.root.is_none());
+        assert_eq!(marks.assemblies, BTreeMap::from([(pin, true)]));
+        assert_eq!(marks.features, BTreeMap::from([(pocket, [255, 0, 0])]));
+        assert_eq!(marks.bodies.len(), 1);
+        assert_eq!(marks.bodies["Plate"].color, [128; 3]);
+        run(&mut part, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"operation":"new","body_name":"Secret"}));
+        assert!(part.model.state().body("Secret").is_some());
+        assert!(part.doc.identification_body("Secret").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The extracted component's own placement keeps its display opacity; those of the placements
@@ -2891,6 +2957,23 @@ mod tests {
     }
 
     #[test]
+    fn break_link_keeps_the_hosts_identification_color() {
+        let dir = folder("break-color");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length":10,"width":20,"height":5,"body_name":"Plate"}));
+        run(&mut part, "appearance.identification_color", json!({"body":"Plate","color":"#ff0000"}));
+        run(&mut part, "file.save", json!({"path":file}));
+        let mut s = Session::default();
+        let link = run(&mut s, "component.insert_design", json!({"path":file}));
+        run(&mut s, "appearance.identification_color", json!({"body":"Plate","color":"#0000ff"}));
+        let result = run(&mut s, "component.break_link", json!({"component":link["component"]}));
+        assert_eq!(result["history"], true);
+        assert_eq!(s.doc.identification_body("Plate").unwrap().color, [0, 0, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn break_link_brings_the_history_in_and_keeps_one_component_for_all_placements() {
         let dir = folder("break-history");
         let file = dir.join("plate.sc");
@@ -3344,6 +3427,45 @@ mod tests {
         assert!(opened.doc.links.is_empty() && opened.doc.params.is_empty(), "no links and no history to drive");
         assert!(opened.model.results.iter().all(|r| r.error.is_none()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A package without history holds the identification colours of the bodies and components in
+    /// it only. The colour of a body that a cut used up stays out, so a new body of that name
+    /// starts without one, and the features' colours are named as left out.
+    #[test]
+    fn package_without_history_keeps_only_its_bodies_identification_colors() {
+        let dir = folder("package-identification-colors");
+        let mut s = Session::default();
+        let holder = run(&mut s, "component.create", json!({"name":"Holder"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[10,10,5],"operation":"new","body_name":"Tool"}));
+        run(&mut s, "appearance.identification_color", json!({"body":"Tool","color":"#00ff00"}));
+        let cut = run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Tool"],"operation":"cut"}))["feature"].as_u64().unwrap();
+        for mark in [
+            json!({"feature":cut,"color":"#ff0000"}),
+            json!({"body":"Plate","color":"#808080"}),
+            json!({"component":holder,"color":"#ffaa00","uniform":true}),
+            json!({"component":0,"color":"#0000ff"}),
+        ] {
+            run(&mut s, "appearance.identification_color", mark);
+        }
+        let marked = s.doc.identification.clone();
+        let package = dir.join("flat.sc");
+        let out = run(&mut s, "file.package", json!({"path": package, "keep_history": false}));
+        assert!(out["left_out"].as_array().unwrap().contains(&json!("the identification colours of 1 feature")), "{out}");
+        assert_eq!(s.doc.identification, marked, "the open design keeps its own");
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": package}));
+        let marks = &opened.doc.identification;
+        assert_eq!(marks.bodies.iter().map(|(body, tint)| (body.as_str(), tint.color)).collect::<Vec<_>>(), [("Plate", [128; 3])]);
+        assert!(marks.features.is_empty());
+        assert_eq!(marks.assemblies, BTreeMap::from([(holder, true)]));
+        assert_eq!(marks.root.unwrap().color, [0, 0, 255]);
+        run(&mut opened, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[70,0,0],"operation":"new","body_name":"Tool"}));
+        assert!(opened.model.state().body("Tool").is_some());
+        assert!(opened.doc.identification_body("Tool").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3834,6 +3956,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `components` list longer than one call reads says how many entries were ignored, and
+    /// leaves what they name alone.
+    #[test]
+    fn components_past_the_limit_are_named_as_ignored() {
+        let dir = folder("replace-limit");
+        let (mut s, plate, _) = assembly();
+        let plate_occ = s.doc.occurrence_of(plate).map(|o| o.id).unwrap();
+        let copy = run(&mut s, "component.paste_new", json!({"component": plate, "occurrence": plate_occ, "translate": [0, 80, 0]}));
+        let copy = copy["component"].as_u64().unwrap();
+        run(&mut s, "component.extract", json!({"component": "Plate", "path": dir.join("plate.solidcraft")}));
+        let mut list = vec![json!(copy); 1000];
+        list.push(json!("Other"));
+        let out = run(&mut s, "component.replace_with_link", json!({"components": list, "with": plate}));
+        assert!(s.doc.components.iter().all(|c| c.id != copy) && s.doc.components.iter().any(|c| c.name == "Other"));
+        let warning = "only the first 1000 of 1001 `components` were read (ignored: 1)";
+        assert!(out["warnings"].as_array().unwrap().contains(&json!(warning)), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #20050: a linked design's mesh bodies are part of what its link brings in, so a component
     /// with only the same solids is no copy of it and can't be replaced by it.
     #[test]
@@ -4055,13 +4196,15 @@ mod tests {
         run(&mut part, "file.save", json!({"path": file}));
         let mut s = Session::default();
         let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
-        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        let copy = run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "appearance.identification_color", json!({"component": copy, "color": "#ff0000"}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Nub"}));
         run(&mut s, "body.edge_lines", json!({"body": "Nub", "show": false}));
         run(&mut s, "body.print_face", json!({"body": "Nub", "point": [5, 10, 0]}));
         run(&mut s, "component.activate", json!({"component": 0}));
         run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
         run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [50, 0, 0], "body_name": "Nub"}));
+        assert!(!s.doc.identification.assemblies.contains_key(&copy));
         assert!(!s.doc.edgeless_bodies.contains("Nub"), "{:?}", s.doc.edgeless_bodies);
         assert!(!s.doc.print_faces.contains_key("Nub"), "{:?}", s.doc.print_faces.keys().collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
