@@ -7405,24 +7405,36 @@ fn a_picture_in_a_heading_or_a_table_header_is_drawn() {
     let _ = std::fs::remove_file(&file);
 }
 
-/// A picture outside every folder an agent may read by itself, at its resolved path.
-fn outside_picture() -> std::path::PathBuf {
-    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/branding/logo/solidcraft-mark-512.png");
-    std::fs::canonicalize(file).expect("a picture in the repository")
+/// [`chat_with_answer`] of an endpoint's model that may read pictures without asking: only in the
+/// chat's working folder and the allowed folders.
+fn chat_with_models_answer(text: String) -> crate::scenario::Harness {
+    let mut h = chat_with_answer(text);
+    h.app.agent_chat.running_kind = Some(agents::Kind::Api);
+    agents::remember(&mut h.app.preferences, "claude-test", "canvas.insert");
+    h
+}
+
+/// A picture in a folder of its own beside the chat's working folder, at its resolved path.
+fn outside_picture(folder: &str) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("sc-{folder}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let file = folder.join("outside.png");
+    std::fs::write(&file, test_png([30, 30, 200, 255], 512)).expect("a picture");
+    std::fs::canonicalize(file).expect("its resolved path")
 }
 
 /// An answer can name any file on the computer. One outside the folders its agent may read is not
 /// opened: the path it leads to shows with a button that draws that one file, in this chat (#23593).
 #[test]
 fn a_picture_outside_the_agents_folders_asks_first() {
-    let outside = outside_picture();
-    let link = std::env::temp_dir().join(format!("sc-link-{}.png", std::process::id()));
+    let outside = outside_picture("asks-first");
+    let link = super::working_dir().join(format!("sc-link-{}.png", std::process::id()));
     let _ = std::fs::remove_file(&link);
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, &link).expect("a link");
-    let named = if cfg!(unix) { &link } else { &outside };
-    let (named, direct) = (named.display().to_string(), super::pictures::shown(&outside));
-    let mut h = chat_with_answer(format!("![Front](<{named}>)"));
+    let direct = super::pictures::shown(&outside);
+    let named = if cfg!(unix) { link.display().to_string() } else { direct.clone() };
+    let mut h = chat_with_models_answer(format!("![Front](<{named}>)"));
     assert!(until(&mut h, |h| h.widget("Show picture").is_some()), "a link out of the folder counts as the file it leads to");
     assert!(h.widget(&direct).is_some(), "the file the click reads stands there");
     assert_eq!(h.widget(&named).is_none(), named != direct, "not the link the agent wrote");
@@ -7438,22 +7450,24 @@ fn a_picture_outside_the_agents_folders_asks_first() {
     h.app.agent_chat.on_event(Event::Text { thought: false, text: format!("![Front](<{direct}>)") });
     assert!(until(&mut h, |h| h.widget("Show picture").is_some()), "another chat asks again");
     let _ = std::fs::remove_file(&link);
+    std::fs::remove_dir_all(outside.parent().expect("a folder")).expect("removed");
 }
 
 /// A file is judged again when what the agent may read changes: one in a folder allowed later is
 /// drawn without a click (#23593).
 #[test]
 fn a_picture_in_a_folder_allowed_later_is_drawn() {
-    let inside = std::env::temp_dir().join(format!("sc-allowed-picture-{}.png", std::process::id()));
+    let inside = super::working_dir().join(format!("sc-allowed-picture-{}.png", std::process::id()));
     std::fs::write(&inside, test_png([200, 30, 30, 255], 64)).expect("a picture");
-    let outside = outside_picture();
+    let outside = outside_picture("allowed-later");
     let asks = |at: usize| solidcraft_ui_registry::handle_at(&format!("agent_chat:show_picture:0:{at}")).is_some();
     let drawn = |h: &crate::scenario::Harness| drawn_files(h).iter().map(Picture::look).collect::<Vec<_>>();
-    let mut h = chat_with_answer(format!("![In](<{}>)\n\n![Out](<{}>)", inside.display(), outside.display()));
+    let mut h = chat_with_models_answer(format!("![In](<{}>)\n\n![Out](<{}>)", inside.display(), super::pictures::shown(&outside)));
     assert!(until(&mut h, |h| asks(1) && drawn(h) == [Look::Sized([64, 4])]) && !asks(0), "outside its folders it asks");
     h.app.preferences.agent_allowed_paths = vec![outside.parent().expect("a folder").display().to_string()];
-    assert!(until(&mut h, |h| drawn(h) == [Look::Sized([64, 4]), Look::Sized([512, 512])]));
+    assert!(until(&mut h, |h| drawn(h) == [Look::Sized([64, 4]), Look::Sized([512, 4])]));
     std::fs::remove_file(&inside).expect("removed");
+    std::fs::remove_dir_all(outside.parent().expect("a folder")).expect("removed");
 }
 
 /// Where an answer's pictures are drawn by themselves: an agent program's own folders and what the
