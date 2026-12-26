@@ -3093,6 +3093,7 @@ impl Document {
         // Placement coordinates get no parameter name, so no named input reads them for the
         // feature: a parameter only a hole's position read looked unused.
         names.extend(f.kind.placement_exprs().into_iter().flat_map(expr::references));
+        names.extend(f.suppress_expr.as_deref().into_iter().flat_map(expr::references));
         names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
@@ -3154,6 +3155,7 @@ impl Document {
             let mut hit = f.param_names.iter().any(|n| affected.contains(n));
             hit |= sheet || plastic;
             hit |= f.kind.expressions().iter().any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
+            hit |= f.suppress_expr.as_deref().is_some_and(|e| expr::references(e).iter().any(|r| affected.contains(r)));
             hit |= f.kind.thread_size().is_some_and(|e| thread_size_references(e).iter().any(|r| affected.contains(r)));
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 hit |= sketch.dimension_params().into_iter().any(|p| affected.contains(p));
