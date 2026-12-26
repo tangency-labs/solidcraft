@@ -13406,6 +13406,152 @@ mod drafts {
         assert_eq!(b.to_smb(false).unwrap(), before);
     }
 
+    /// The turn by `z` degrees about z and then by `x` degrees about x, both through the origin:
+    /// what it does to a body, and to a point.
+    fn turned(z: f64, x: f64) -> (impl Fn(&crate::Body), impl Fn([f64; 3]) -> [f64; 3]) {
+        let turns = [(Z, z), ([1.0, 0.0, 0.0], x)]
+            .map(|(axis, by)| crate::affine::rotation([0.0; 3], axis, by * PI / 180.0).unwrap());
+        let body = move |b: &crate::Body| {
+            for m in &turns {
+                b.transform(m).unwrap();
+            }
+        };
+        let point = move |p: [f64; 3]| {
+            turns.iter().fold(p, |p, m| {
+                [0, 1, 2].map(|i| p[0] * m[0][i] + p[1] * m[1][i] + p[2] * m[2][i])
+            })
+        };
+        (body, point)
+    }
+
+    /// The record indices (through the order) of the two inside walls of `b` and of the round
+    /// between them: `b` is [`rounded_l`]'s block with a round of `r`, as `at` carries its points.
+    fn turned_l_faces(
+        b: &crate::Body,
+        r: f64,
+        at: impl Fn([f64; 3]) -> [f64; 3],
+    ) -> (Order, [usize; 3]) {
+        let o = order(b);
+        // the middle of the round lies on the diagonal, `r` from its axis at (12 + r, 12 + r)
+        let q = 12.0 + r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let faces = [[25.0, 12.0, 12.0], [12.0, 25.0, 12.0], [q, q, 12.0]]
+            .map(|p| super::through(b, &o, at(p)));
+        (o, faces)
+    }
+
+    /// The block of [`an_inside_round_a_draft_uses_up_half_way_ends_in_a_point`] drafts to the
+    /// same volume however it is turned (solidcraft#38434). The faces nearest the corner's wedge
+    /// are the outer walls x = 0 and y = 0, `12 + r - 1.59 = 11.46` from it, but turned 45
+    /// degrees the box of a 30 long wall is 21 wide each way and holds the wedge's: the draft
+    /// was refused there and at every other of these turns but the first, "a drafted cone would
+    /// close within the face".
+    #[test]
+    fn a_round_that_runs_out_drafts_the_same_however_the_part_is_turned() {
+        all_fixes();
+        let r = 12.0 * TAN_FIVE;
+        let want = sharp_l() + CORNER * r * r * 12.0 / 3.0;
+        for (z, x) in [
+            (0.0, 0.0),
+            (45.0, 0.0),
+            (0.0, 45.0),
+            (20.0, 30.0),
+            (45.0, 45.0),
+            (137.0, 73.0),
+        ] {
+            let (b, _, _) = rounded_l(r);
+            let (turn, at) = turned(z, x);
+            turn(&b);
+            let (o, faces) = turned_l_faces(&b, r, &at);
+            draft(&b, &o, &faces, [0.0; 3], at(Z), at(Z), -five())
+                .unwrap_or_else(|e| panic!("{z} {x}: {e:?}"));
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{z} {x}: {} {want}",
+                volume(&b)
+            );
+            valid(&b, 9);
+        }
+    }
+
+    /// The outside corners of [`four_outside_rounds_a_draft_uses_up_half_way_end_in_points`] too
+    /// draft to the same volume however the block is turned (solidcraft#38434): there the wedge
+    /// lies in the air, 14 or more from every wall but its own two.
+    #[test]
+    fn outside_rounds_that_run_out_draft_the_same_however_the_part_is_turned() {
+        all_fixes();
+        let (h, s) = (24.0, TAN_FIVE);
+        let r = 12.0 * s;
+        // the middle of a round, from the sharp corner along x and along y
+        let q = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let sharp = 320.0 * h - 36.0 * s * h * h + 4.0 * s * s * h * h * h / 3.0;
+        let want = sharp - 4.0 * CORNER * r * r * 12.0 / 3.0;
+        for (z, x) in [(45.0, 0.0), (0.0, 45.0), (20.0, 30.0)] {
+            let b = make_box([0.0; 3], [20.0, 16.0, h]).unwrap();
+            let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 16.0], [0.0, 16.0]];
+            round(&b, &corners.map(|[x, y]| [x, y, 12.0]), r);
+            let (turn, at) = turned(z, x);
+            turn(&b);
+            let o = order(&b);
+            let faces = [
+                [10.0, 0.0],
+                [20.0, 8.0],
+                [10.0, 16.0],
+                [0.0, 8.0],
+                [q, q],
+                [20.0 - q, q],
+                [20.0 - q, 16.0 - q],
+                [q, 16.0 - q],
+            ]
+            .map(|[x, y]| super::through(&b, &o, at([x, y, 12.0])));
+            draft(&b, &o, &faces, [0.0; 3], at(Z), at(Z), five())
+                .unwrap_or_else(|e| panic!("{z} {x}: {e:?}"));
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "{z} {x}: {} {want}",
+                volume(&b)
+            );
+            valid(&b, 10);
+        }
+    }
+
+    /// Turned, the draft still fills no hollow in the wedge (solidcraft#38434): the small cube
+    /// of [`a_round_that_runs_out_beside_a_small_hollow_is_refused_not_filled`], which lies
+    /// inside the wedge and touches none of its faces, and a channel 0.002 square along y at
+    /// x = 11.8, 1.25 from the round's axis, that crosses the wedge with both its ends outside.
+    /// At the height 0.5 the wedge ends 1.53 from the axis, so the channel is in it for
+    /// `sqrt(1.53^2 - 1.25^2) = 0.88`: 3.5e-6 of a wedge of 4.5, less than the volume check can
+    /// tell.
+    #[test]
+    fn a_hollow_in_the_way_of_a_round_that_runs_out_is_kept_however_the_part_is_turned() {
+        all_fixes();
+        let r = 12.0 * TAN_FIVE;
+        for (corner, size) in [
+            ([11.80, 12.83, 0.5], [0.01; 3]),
+            ([11.80, 9.0, 0.5], [0.002, 5.5, 0.002]),
+        ] {
+            for (z, x) in [(0.0, 0.0), (45.0, 0.0), (20.0, 30.0)] {
+                let (b, _, _) = rounded_l(r);
+                let hollow = make_box(corner, size).unwrap();
+                let b = crate::boolean::boolean(b, hollow, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                let (turn, at) = turned(z, x);
+                turn(&b);
+                let (o, faces) = turned_l_faces(&b, r, &at);
+                let before = b.to_smb(false).unwrap();
+                assert_eq!(
+                    draft(&b, &o, &faces, [0.0; 3], at(Z), at(Z), -five()).unwrap_err(),
+                    Error::OffsetRefused {
+                        face: None,
+                        why: crate::OffsetRefusal::DraftConeCloses,
+                    },
+                    "{size:?} {z} {x}"
+                );
+                assert_eq!(b.to_smb(false).unwrap(), before, "{size:?} {z} {x}");
+            }
+        }
+    }
+
     /// The attempt after a refusal leaves the failure reported as the refusal's, whatever
     /// failed inside it (solidcraft#37939).
     #[test]
