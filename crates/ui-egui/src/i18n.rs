@@ -42,6 +42,8 @@ static ENGLISH_UK: Catalog =
     Catalog::numbered("en-GB", "English (UK)", json!("en-GB"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/en-GB.tbl.z")));
 static SPANISH: Catalog = Catalog::numbered("es", "Español (España)", json!("es"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/es.tbl.z")));
 static BASQUE: Catalog = Catalog::numbered("eu", "Euskara", json!("eu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/eu.tbl.z")));
+static PERSIAN: Catalog = Catalog::numbered("fa", "فارسی", json!("fa"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.tbl.z")))
+    .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.reading.tbl.z")));
 static FINNISH: Catalog = Catalog::numbered("fi", "Suomi", json!("fi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fi.tbl.z")));
 static FRENCH: Catalog = Catalog::numbered("fr", "Français", json!("fr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fr.tbl.z")));
 static GALICIAN: Catalog = Catalog::numbered("gl", "Galego", json!("gl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/gl.tbl.z")));
@@ -67,6 +69,7 @@ static PORTUGUESE_PT: Catalog =
     Catalog::numbered("pt-PT", "Português (Portugal)", json!("pt-PT"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/pt-PT.tbl.z")));
 static ROMANIAN: Catalog = Catalog::numbered("ro", "Română", json!("ro"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ro.tbl.z")));
 static RUSSIAN: Catalog = Catalog::numbered("ru", "Русский", json!("ru"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ru.tbl.z")));
+static SLOVAK: Catalog = Catalog::numbered("sk", "Slovenčina", json!("sk"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/sk.tbl.z")));
 static SERBIAN: Catalog = Catalog::numbered("sr", "Српски", json!("sr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/sr.tbl.z")));
 /// Serbian in Latin script: the Cyrillic catalog transliterated at build time (`build.rs`).
 static SERBIAN_LATIN: Catalog =
@@ -94,6 +97,7 @@ pub const LOCALES: &[&Catalog] = &[
     &ENGLISH_UK,
     &SPANISH,
     &BASQUE,
+    &PERSIAN,
     &FINNISH,
     &FRENCH,
     &GALICIAN,
@@ -116,6 +120,7 @@ pub const LOCALES: &[&Catalog] = &[
     &PORTUGUESE_PT,
     &ROMANIAN,
     &RUSSIAN,
+    &SLOVAK,
     &SERBIAN,
     &SERBIAN_LATIN,
     &SWEDISH,
@@ -440,6 +445,42 @@ fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
     changed.then(|| parts.join("; "))
 }
 
+/// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
+/// `text`, wherever it stands: one side of a surface can have one and the next another.
+fn boundary_turns_back(locale: Locale, text: &str) -> Option<String> {
+    const EASED: &str = "Boundary Surface: the tangent across ";
+    const TURNS: &str = "Boundary Surface: the surface turns back over itself near ";
+    // The note `from` starts with, translated, and the text after it.
+    let note = |from: &str| -> Option<(usize, String)> {
+        let (id, side, strength) = if let Some(after) = from.strip_prefix(EASED) {
+            let (side, after) = after.split_once(" is shortened to strength ")?;
+            ("diagnostic.boundary_side_eased", side, after.split_once(", ")?.0)
+        } else {
+            let (side, _) = from.strip_prefix(TURNS)?.split_once(", ")?;
+            ("diagnostic.boundary_side_turns_back", side, "")
+        };
+        let args = [("side", side), ("strength", strength)];
+        let english = Locale::new(&ENGLISH).format(id, &args);
+        from.starts_with(english.as_str()).then(|| (english.len(), locale.format(id, &args)))
+    };
+    const START: &str = "Boundary Surface: the ";
+    let (mut out, mut rest, mut changed) = (String::new(), text, false);
+    while let Some(at) = rest.find(START) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        if let Some((len, translated)) = note(from) {
+            out.push_str(&translated);
+            rest = from.get(len..).unwrap_or_default();
+            changed = true;
+        } else {
+            out.push_str(START);
+            rest = from.strip_prefix(START).unwrap_or_default();
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
 /// The curve-pick errors refuse a cut or extrude when its saved curves no longer name exactly
 /// one profile. The engine has no catalog; translate them where they are shown. Generated
 /// sketch names follow the interface language, curve ids stay as the engine wrote them.
@@ -729,6 +770,9 @@ impl LocaleNames for Locale {
         if let Some(message) = sheet_recognition_refusal(self, text) {
             return message;
         }
+        if let Some(message) = boundary_turns_back(self, text) {
+            return message;
+        }
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
@@ -913,7 +957,7 @@ pub fn tr_engine_error(error: &str) -> String {
 pub(crate) fn panel_direction(preference: &str) -> solidcraft_engine::panels::Direction {
     use solidcraft_engine::panels::Direction;
     match solidcraft_ui_text::effective_language(preference) {
-        "ar" | "he" => Direction::Rtl,
+        "ar" | "fa" | "he" => Direction::Rtl,
         _ => Direction::Ltr,
     }
 }
@@ -965,18 +1009,21 @@ mod tests {
         assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
     }
 
-    /// A release build embeds no JSON for Arabic and Hebrew either: what a design stores is read
+    /// A release build embeds no JSON for Arabic, Persian or Hebrew: what a design stores is read
     /// from their second table. It gives, for every message, what the JSON gives.
     #[test]
     fn a_right_to_left_catalog_without_json_reads_as_its_json_does() {
         static ARABIC_AS_RELEASED: Catalog = Catalog::numbered("ar", "العربية", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")))
             .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.reading.tbl.z")));
+        static PERSIAN_AS_RELEASED: Catalog = Catalog::numbered("fa", "فارسی", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.tbl.z")))
+            .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/fa.reading.tbl.z")));
         static HEBREW_AS_RELEASED: Catalog = Catalog::numbered("he", "עברית", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")))
             .with_reading(include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.reading.tbl.z")));
         install();
         let english: Messages = serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"))).unwrap();
         for (catalog, json) in [
             (&ARABIC_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/ar.json"))),
+            (&PERSIAN_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/fa.json"))),
             (&HEBREW_AS_RELEASED, include_str!(concat!(env!("OUT_DIR"), "/locales/he.json"))),
         ] {
             let json: Messages = serde_json::from_str(json).unwrap();
@@ -1288,6 +1335,7 @@ mod tests {
             assert_eq!(match_system_tags(&tags(&[tag])), want, "{tag}");
         }
         // Other languages keep the exact tag, then the base language.
+        assert_eq!(match_system_tags(&tags(&["sk-SK"])), "sk");
         // Serbian in Latin script is only used when chosen by hand: every Serbian system tag,
         // with or without a script, keeps Cyrillic, as before sr-Latn existed.
         for tag in ["sr-Latn-RS", "sr_Latn", "sr-Latn", "sr-Cyrl-RS", "sr-RS"] {
@@ -1697,6 +1745,32 @@ mod tests {
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
             }
         }
+    }
+
+    #[test]
+    fn boundary_side_notes_are_translated_with_their_side_and_strength() {
+        install();
+        use solidcraft_engine::doc::boundary_notice;
+        use solidcraft_engine::kernel::BoundaryNote;
+        // 0.75^5 = 0.2373
+        let eased = boundary_notice(&BoundaryNote::Eased { label: "U2".into(), strength: 0.237_304_687_5 });
+        let turns = boundary_notice(&BoundaryNote::TurnsBack { label: "V1".into() });
+        let message = format!("{eased}; {turns}");
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let expected = format!(
+                "{}; {}",
+                locale.format("diagnostic.boundary_side_eased", &[("side", "U2"), ("strength", "0.2373")]),
+                locale.format("diagnostic.boundary_side_turns_back", &[("side", "V1")])
+            );
+            let translated = locale.diagnostic(&message);
+            assert_eq!(translated, expected, "{language}");
+            assert!(!translated.contains("turn back") && translated.contains("0.2373"), "{language}: {translated}");
+        }
+        // a look-alike stays as it is
+        let other = "Boundary Surface: the tangent across U2 is long";
+        assert_eq!(Locale::for_language("de").diagnostic(other), other);
     }
 
     #[test]
@@ -3081,6 +3155,26 @@ mod tests {
     }
 
     #[test]
+    fn persian_catalog_matches_system_tags_and_keeps_rtl_with_english_fallback() {
+        use solidcraft_engine::panels::Direction;
+        install();
+        let tags = ["fa-IR".to_owned()];
+        assert_eq!(solidcraft_ui_text::match_system_tags(&tags), "fa");
+        let fa = Locale::for_language("fa");
+        assert!(is_supported("fa"));
+        assert_eq!(fa.name(), "فارسی");
+        assert_eq!(fa.text("ui.new_design"), solidcraft_ui_text::bidi::visual_template("طراحی جدید"));
+        assert_eq!(fa.text("unregistered.caption"), "unregistered.caption");
+        assert_eq!(super::panel_direction("fa"), Direction::Rtl);
+        let saved = tr!(fa, "document.save_changes", name = "Bracket.step");
+        assert!(saved.contains("Bracket.step"), "{saved}");
+        assert!(!saved.contains("{name}"), "{saved}");
+        assert!(saved.contains("ذخیره"), "{saved}");
+        let _scope = scope("fa");
+        assert_eq!(super::panel_direction("system"), Direction::Ltr);
+    }
+
+    #[test]
     fn hebrew_catalog_is_registered_and_comes_back_in_display_order() {
         install();
         let he = Locale::for_language("he");
@@ -3207,6 +3301,7 @@ mod tests {
             ("id", "Bahasa Indonesia", "Preferensi", "Ekstrusi", "Sketsa1", "Simpan perubahan ke My {design}?"),
             ("nl", "Nederlands", "Voorkeuren", "Extruderen", "Schets1", "Wijzigingen in My {design} opslaan?"),
             ("ro", "Română", "Preferințe", "Extrudare", "Schița1", "Salvați modificările în My {design}?"),
+            ("sk", "Slovenčina", "Predvoľby", "Vysunutie", "Náčrt1", "Uložiť zmeny v návrhu My {design}?"),
             ("sv", "Svenska", "Inställningar", "Extrudera", "Skiss1", "Spara ändringar i My {design}?"),
             ("zh-TW", "繁體中文", "偏好設置", "拉伸", "草圖1", "儲存對 My {design} 的更改？"),
         ] {
