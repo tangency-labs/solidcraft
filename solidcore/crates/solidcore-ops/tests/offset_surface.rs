@@ -11,6 +11,58 @@
 
 use std::f64::consts::PI;
 
+#[test]
+fn parabolic_sheet_opposite_offsets_cancel_the_curvature_term() {
+    use solidcore_ops::history::recorded;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{loft_sheet, Curve};
+    let sections: Vec<_> = (0..50)
+        .map(|i| {
+            let z = 120.0 * f64::from(i) / 49.0;
+            vec![Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [-20.0, 0.0, z, 1.0],
+                    [0.0, 4.0, z, 1.0],
+                    [20.0, 0.0, z, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }]
+        })
+        .collect();
+    // y = 2 - x^2/200. The loft runs along +Z and the section along +X,
+    // so their cross product points toward +Y, away from the curvature centre.
+    // The tangent turns from atan(0.2) to -atan(0.2), so at signed distance d
+    // the section length is L + 2*d*atan(0.2).
+    let length = 20.0 * 1.04_f64.sqrt() + 100.0 * 0.2_f64.asinh();
+    let mut volume = 0.0;
+    for t in [-3.0, 3.0] {
+        let (rib, _) = loft_sheet(&sections, 3).unwrap();
+        let (_, order) = rib.to_record().unwrap();
+        let history = recorded(&rib, &order, Made::Offset, || thicken(&rib, t, false)).unwrap();
+        let mut origins: Vec<_> = history
+            .faces
+            .iter()
+            .flat_map(|face| face.origins.iter().copied())
+            .collect();
+        origins.sort_unstable();
+        let mut expected = vec![FaceOrigin::Face(0), FaceOrigin::OffsetOf(0)];
+        expected.extend((0..4).map(FaceOrigin::AlongEdge));
+        expected.sort_unstable();
+        assert_eq!(origins, expected);
+        assert_eq!(rib.counts().unwrap(), [6, 12, 8]);
+        let actual = rib.volume(1e-8).unwrap();
+        let expected = 120.0 * t.abs() * (length + t * 0.2_f64.atan());
+        assert!(
+            rel(actual, expected) < 1e-6,
+            "t={t}: {actual} vs {expected}"
+        );
+        volume += actual;
+    }
+    // Integrating over [-3,3] cancels the curvature term.
+    assert!(rel(volume, 6.0 * 120.0 * length) < 1e-6, "{volume}");
+}
+
 use solidcore_ops::history::{recorded_into, Change, FaceOrigin, Made};
 use solidcore_ops::{make_box, make_cylinder, make_sphere, offset_surface, session, Body, Order};
 use solidcore_record::brep::{
@@ -1466,7 +1518,7 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
             circle_section(origin, r0),
             circle_section([origin[0], origin[1], origin[2] + h], r1),
         ];
-        let runs = loft_runs(&given, true, true).unwrap();
+        let runs = loft_runs(&given, true, true, true).unwrap();
         let sections: Vec<Vec<Curve>> = runs
             .into_iter()
             .map(|sec| {
@@ -2626,4 +2678,106 @@ fn a_pointed_solid_of_revolution_grows_with_rounded_points() {
         let got = body.area(1e-8).unwrap();
         assert!(rel(got, area) < 1e-5, "d {d}: area {got} vs {area}");
     }
+}
+
+/// #3758: a radius-2 through-hole cut by a long tool (z = -20..40) through a 60×40×10 plate
+/// (z = -10..0) and a slotted rib (z = -5..30) is drafted about z = -30 (pull = -Z). The
+/// tool's unused end at z = 40 would close past atan(2/70) ≈ 1.637°, whereas the hole face
+/// ends at z = 30 and closes only past atan(2/60) ≈ 1.909°. At 1.64° and 1.80° it builds
+/// and passes `CheckLevel::All`; at 1.95° it is refused.
+#[test]
+fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::{draft, make_box, make_cylinder, pick, CheckLevel};
+
+    let part_at = || {
+        let plate = make_box([-30.0, -20.0, -10.0], [60.0, 40.0, 10.0]).unwrap();
+        let profile = [
+            SweepCurve::Line {
+                start: [-20.0, 5.0, -5.0],
+                end: [-20.0, 5.0, 25.0],
+            },
+            SweepCurve::Arc {
+                center: [-20.0, 0.0, 25.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+            SweepCurve::Line {
+                start: [-20.0, -5.0, 25.0],
+                end: [-20.0, -5.0, -5.0],
+            },
+            SweepCurve::Arc {
+                center: [-20.0, 0.0, -5.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+        ];
+        let rib = sweep_extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            40.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let with_rib = boolean(plate, rib, BooleanOp::Union).unwrap().unwrap();
+        let tool = make_cylinder([0.0, 0.0, -20.0], 2.0, 60.0).unwrap();
+        boolean(with_rib, tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+
+    for deg in [1.64_f64, 1.80_f64] {
+        let body = part_at();
+        let Ok(picked) = pick::faces(&body, &[[0.0, 2.0, -5.0]], 1e-2).unwrap() else {
+            panic!("hole face not found");
+        };
+        let order = body.own_order();
+        draft(
+            &body,
+            &order,
+            &[picked[0]],
+            [0.0, 0.0, -30.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            deg.to_radians(),
+        )
+        .unwrap_or_else(|e| panic!("{deg}° failed: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{deg}°: {}", report.text);
+    }
+
+    let body = part_at();
+    let Ok(picked) = pick::faces(&body, &[[0.0, 2.0, -5.0]], 1e-2).unwrap() else {
+        panic!("hole face not found");
+    };
+    let order = body.own_order();
+    let err = draft(
+        &body,
+        &order,
+        &[picked[0]],
+        [0.0, 0.0, -30.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        1.95_f64.to_radians(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            solidcore_ops::Error::OffsetRefused {
+                why: solidcore_ops::OffsetRefusal::DraftConeCloses,
+                ..
+            }
+        ),
+        "expected DraftConeCloses refusal at 1.95°, got {err:?}"
+    );
 }
