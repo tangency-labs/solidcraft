@@ -1423,22 +1423,39 @@ fn passes_a_wall(
             .map(|(_, bound)| bound.side_of(&at, m.tol))
             .collect()
     };
-    for &g in &m.beside {
-        if support(g)?.is_none_or(|s| runs_along(&s, m.n)) {
+    let mut seen: Vec<FaceId> = Vec::new();
+    for &side in &m.beside {
+        let Some(s) = support(side)?.filter(|s| !runs_along(s, m.n)) else {
+            continue;
+        };
+        if seen.contains(&side) {
             continue;
         }
+        // the hole's side is one, though its seam may part it in two faces, and only one of them
+        // be beside the moved ones
+        let mut hole = vec![side];
         let mut feet = Vec::new();
         let mut open = false;
-        for e in face4::edges(b, g, None, false, None)? {
-            for h in edge::faces(b, e, None)? {
-                open = open || m.level.contains(&h);
-                let known = h == g || m.picked.contains(&h) || m.beside.contains(&h);
-                if let Some(wall) = support(h)?.filter(|s| !known && runs_along(s, m.n)) {
-                    feet.push((e, h, wall));
+        while let Some(g) = hole.pop() {
+            seen.push(g);
+            for e in face4::edges(b, g, None, false, None)? {
+                for h in edge::faces(b, e, None)? {
+                    open = open || m.level.contains(&h);
+                    if seen.contains(&h) || hole.contains(&h) || m.picked.contains(&h) {
+                        continue;
+                    }
+                    let Some(on) = support(h)? else {
+                        continue;
+                    };
+                    if same_surface(&on, &s, m.tol) {
+                        hole.push(h);
+                    } else if runs_along(&on, m.n) && !m.beside.contains(&h) {
+                        feet.push((g, e, h, on));
+                    }
                 }
             }
         }
-        for (e, h, wall) in feet {
+        for (g, e, h, wall) in feet {
             if open && ends_at_a_level(k, b, m, h)? {
                 continue;
             }

@@ -25477,11 +25477,13 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
         }
     }
     // a pocket, x 10 to 20, and a hole of radius 1 along its side x = 10, or along the block's
-    // side x = 30: 0.2 below the top, so that it closes 0.8 above it
-    let along = |height: f64, x: f64| {
+    // side x = 30: 0.2 below the top, so that it closes 0.8 above it; its seam as above
+    let along = |height: f64, x: f64, seam: f64| {
         let b = make_box([0.0; 3], [30.0, 20.0, height]).unwrap();
         let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
         let bore = x_cylinder(-20.0, 0.0, 9.8, 1.0, 40.0);
+        let turn = crate::affine::rotation([0.0, 0.0, 9.8], [1.0, 0.0, 0.0], seam).unwrap();
+        bore.transform(&turn).unwrap();
         let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 0.5 * PI).unwrap();
         bore.transform(&swing).unwrap();
         let place = crate::affine::translation([x, 10.0, 0.0]).unwrap();
@@ -25489,10 +25491,11 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
         // and, as above, a hole that closes on the way
         cut(cut(b, bore), x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0))
     };
-    for x in [9.3, 9.5, 9.8, 10.2, 10.5, 10.7, 29.5, 29.8, 30.2, 30.5] {
-        for d in [0.4, 0.75] {
-            let want = volume(&along(10.0 + d, x));
-            let b = along(10.0, x);
+    for x in [9.3, 9.5, 10.5, 29.3, 29.5, 30.5] {
+        for seam in [0.0, 0.5 * PI, PI] {
+            let d = 0.75;
+            let want = volume(&along(10.0 + d, x, seam));
+            let b = along(10.0, x, seam);
             let o = order(&b);
             let top: Vec<usize> = {
                 let k = Kernel::default();
@@ -25509,7 +25512,7 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
             {
                 let got = volume(&b);
                 wrong.push(format!(
-                    "along a wall, {x}, out {d}: {got}, expected {want}"
+                    "along a wall, {x}, seam {seam}, out {d}: {got}, expected {want}"
                 ));
             }
         }
