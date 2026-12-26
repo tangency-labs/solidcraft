@@ -4450,7 +4450,7 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         corners: Option<solidcraft_kernel::OffsetCorners>,
         /// A spline face keeps its offset as its definition (the face it came from, the distance
-        /// and its net's bound, #32919), where it has a certified net it can keep. New features
+        /// and its net's bound, #32919), where it has a net it can keep so. New features
         /// save it; designs saved before it get the net fitted to the offset they always had, on
         /// which a later Edit Face or Rebuild Surface was made
         /// (`format/pending/offset-keeps-definition.rs`). A redefine keeps the feature's own.

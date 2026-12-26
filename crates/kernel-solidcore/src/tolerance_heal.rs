@@ -347,10 +347,17 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         log::debug!(target: "repair", "bad-gap repair not kept: no check of the body decided it");
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
-    // The repair only removes faces: one that was not proved is no more proved now (#38550).
+    // The repair only removes faces: one that was not proved is no more proved now (#38550), and one
+    // that is a net fitted to an offset is still that (#32919).
     let was = body.unchecked_faces();
     let unchecked = repaired.face_source.iter().enumerate().filter(|(_, source)| was.contains(source)).map(|(face, _)| face).collect();
-    let out = Body::from_smlib_record_unchecked(repaired.record, unchecked)?.with_color(body.color()).inherit_regularization_protection(body);
+    let was_fitted = body.fitted_faces();
+    let bound = |source: &usize| was_fitted.iter().find(|(f, _)| f == source).map(|&(_, tol)| tol);
+    let fitted = repaired.face_source.iter().enumerate().filter_map(|(face, source)| bound(source).map(|tol| (face, tol))).collect();
+    let out = Body::from_smlib_record_unchecked(repaired.record, unchecked)?
+        .with_fitted_faces(fitted)
+        .with_color(body.color())
+        .inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
         if report.refused.is_empty() {

@@ -43,7 +43,8 @@ impl Body {
     }
 
     /// A copy of a closed body whose non-infinite regions are marked void so STEP and IGES
-    /// export it as a closed surface rather than a solid, keeping colour, paint and material.
+    /// export it as a closed surface rather than a solid, keeping colour, paint, material and the
+    /// faces named fitted ([`Body::fitted_faces`]).
     /// Returns a shallow clone when the body is already a surface.
     pub fn as_closed_surface(&self) -> Result<Body> {
         if self.is_surface() {
@@ -53,7 +54,11 @@ impl Body {
         for reg in record.regions.iter_mut().skip(1) {
             reg.void = true;
         }
-        Ok(Body::from_record(record)?.with_color(self.color()).with_paint(self.paint().cloned()).with_material(self.material().cloned()))
+        Ok(Body::from_record(record)?
+            .with_fitted_faces(self.fitted_faces())
+            .with_color(self.color())
+            .with_paint(self.paint().cloned())
+            .with_material(self.material().cloned()))
     }
 
     /// The number of open boundary edges, read from exact topology. A face's periodic seam
@@ -1030,7 +1035,7 @@ pub fn as_surface(body: &Body) -> Result<Body> {
     let out = emptied(r).unwrap_or_else(|| r.clone());
     let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
     let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
-    let result = Body::from_smlib_record_unchecked(out, body.unchecked_faces())?;
+    let result = Body::from_smlib_record_unchecked(out, body.unchecked_faces())?.with_fitted_faces(body.fitted_faces());
     with_history(result, true, h, &record::counts(&[body]))
 }
 
@@ -1059,7 +1064,7 @@ fn filled(body: &Body) -> Result<Option<Body>> {
     if let Some(inside) = out.regions.get_mut(1) {
         inside.void = false;
     }
-    Ok(Some(Body::from_smlib_record_unchecked(out, body.unchecked_faces())?))
+    Ok(Some(Body::from_smlib_record_unchecked(out, body.unchecked_faces())?.with_fitted_faces(body.fitted_faces())))
 }
 
 /// [`as_surface`] undone: the same faces, edges, vertices, shells and regions in the same order,
@@ -1087,7 +1092,7 @@ pub fn fill_closed_shells(body: &Body) -> Result<Body> {
     }
     let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
     let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
-    let result = Body::from_smlib_record_unchecked(out, body.unchecked_faces())?;
+    let result = Body::from_smlib_record_unchecked(out, body.unchecked_faces())?.with_fitted_faces(body.fitted_faces());
     with_history(result, true, h, &record::counts(&[body]))
 }
 
@@ -9121,13 +9126,17 @@ mod tests {
             crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
         }
 
-        // Two of its faces built fast: the repair keeps the mark on the same two (#38550).
-        let marked = bad.with_unchecked_faces(vec![0, 3]);
+        // Two of its faces built fast: the repair keeps the mark on the same two (#38550). So it does
+        // the mark of a fitted face, with its bound (#32919).
+        let marked = bad.with_unchecked_faces(vec![0, 3]).with_fitted_faces(vec![(0, 0.001), (3, 0.002)]);
         match crate::tolerance_heal::repair_bad_gaps_exempt(&marked, 0.2, None, &[5, 6, 59, 82]).unwrap() {
             crate::tolerance_heal::GapRepairOutcome::Healed(repaired, _, face_source) => {
                 let sources: Vec<usize> = repaired.unchecked_faces().iter().map(|&f| face_source[f]).collect();
                 assert_eq!(sources.len(), 2, "{sources:?}");
                 assert!(sources.contains(&0) && sources.contains(&3), "{sources:?}");
+                let mut fitted: Vec<(usize, f64)> = repaired.fitted_faces().iter().map(|&(f, tol)| (face_source[f], tol)).collect();
+                fitted.sort_by_key(|&(f, _)| f);
+                assert_eq!(fitted, [(0, 0.001), (3, 0.002)]);
             }
             crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
         }

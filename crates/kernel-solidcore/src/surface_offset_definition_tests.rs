@@ -642,3 +642,81 @@ fn faces_offset_apart_after_a_refused_stitch_keep_their_definition() {
         }
     }
 }
+
+/// A moved body still names its fitted face, and its bound is a length that moves with it (#32919):
+/// as it was by a rigid move and by a mirror, twice it by a scale of 2 (mirrored too), and three
+/// times it by scales of 1, 3 and 0.5 along the axes, rounded up and never down. The creased face's
+/// offset alone is moved by mapping its record; beside a cylinder's wall, which no such map keeps,
+/// SMLib moves it (but for the rigid move).
+#[test]
+fn a_moved_fitted_face_keeps_its_mark_and_its_bound_moves_with_it() {
+    use crate::placement::{mapped, reflected};
+    let alone = offset_surface(&ridge(12.00002), &[0], 2.0, 0.01).unwrap();
+    let &[(0, tol)] = alone.fitted_faces().as_slice() else { panic!("one fitted face: {:?}", alone.fitted_faces()) };
+    let rod = crate::cylinder(Vec3::new(400.0, 0.0, 0.0), Vec3::Z, 5.0, 10.0).unwrap();
+    let wall = crate::copy_faces(&rod, &[Vec3::new(405.0, 0.0, 5.0)]).unwrap();
+    let beside = crate::surfaces::stitch(&[&wall, &alone], 0.01).unwrap();
+    assert_eq!((beside.face_count(), beside.fitted_faces().len()), (2, 1));
+    let [x, y, z] = alone.record().vertices[0].point;
+    let scale = |x: f64, y: f64, z: f64| [[x, 0., 0., 0.], [0., y, 0., 0.], [0., 0., z, 0.], [9., 8., 7., 1.]];
+    let turn = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [9., 8., 7., 1.]];
+    for (what, m, grown) in [
+        ("a rigid move", turn, 1.0),
+        ("a mirror", scale(-1., 1., 1.), 1.0),
+        ("a scale of 2", scale(2., 2., 2.), 2.0),
+        ("a scale of 2, mirrored", scale(-2., 2., 2.), 2.0),
+        ("a scale by axis", scale(1., 3., 0.5), 3.0),
+    ] {
+        for (which, body) in [("alone", &alone), ("beside a cylinder", &beside)] {
+            let exact = mapped(body.record(), &m).is_some() || reflected(body.record(), &m).is_some();
+            let expected = which == "alone" && what != "a scale of 2, mirrored";
+            assert_eq!(exact, expected, "{what}, {which}: the way it is moved");
+            let moved = crate::transform_matrix(body, m).unwrap();
+            let at = |i: usize| m[0][i] * x + m[1][i] * y + m[2][i] * z + m[3][i];
+            let on = crate::surfaces::nearest_face(&moved, Vec3::new(at(0), at(1), at(2))).unwrap();
+            let fitted = moved.fitted_faces();
+            let &[(f, bound)] = fitted.as_slice() else { panic!("{what}, {which}: one fitted face: {fitted:?}") };
+            assert_eq!(f, on, "{what}, {which}: on the creased face");
+            let want = grown * tol;
+            let held = if grown == 1.0 { bound == want } else { bound > want && bound <= want * (1.0 + 1e-14) };
+            assert!(held, "{what}, {which}: {bound}, not {want}");
+            let info = face_debug(&moved, f).unwrap();
+            assert_eq!((info.bound, info.proved), (Some(bound), Some(false)), "{what}, {which}");
+        }
+    }
+}
+
+/// What copies a body's faces as they are keeps their fitted marks and bounds (#32919): the body as
+/// a surface, as a closed surface for an export and filled again, two of them joined unsewn, and the
+/// pieces such a join is cut into.
+#[test]
+fn a_copy_of_a_bodys_faces_keeps_its_fitted_marks() {
+    let marked = |x: f64, tol: f64| {
+        let block = crate::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap();
+        let top = crate::surfaces::nearest_face(&block, Vec3::new(x + 5.0, 5.0, 10.0)).unwrap();
+        block.with_fitted_faces(vec![(top, tol)])
+    };
+    let on_top = |b: &Body, x: f64| crate::surfaces::nearest_face(b, Vec3::new(x + 5.0, 5.0, 10.0)).unwrap();
+    let (one, two) = (marked(0.0, 0.001), marked(50.0, 0.002));
+    let sheet = crate::as_surface(&one).unwrap();
+    assert!(sheet.is_surface());
+    assert_eq!(sheet.fitted_faces(), one.fitted_faces(), "as a surface");
+    assert_eq!(crate::fill_closed_shells(&sheet).unwrap().fitted_faces(), one.fitted_faces(), "filled again");
+    let closed = one.as_closed_surface().unwrap();
+    assert!(closed.is_surface());
+    assert_eq!(closed.fitted_faces(), one.fitted_faces(), "as a closed surface");
+    let joined = crate::join_apart(&[one, two]).unwrap().unwrap();
+    let mut want = vec![(on_top(&joined, 0.0), 0.001), (on_top(&joined, 50.0), 0.002)];
+    want.sort_by_key(|&(f, _)| f);
+    assert_eq!(joined.fitted_faces(), want, "joined");
+    let pieces = joined.parts(&[vec![0], vec![1]]).unwrap();
+    let mut bounds = Vec::new();
+    for piece in &pieces {
+        let fitted = piece.fitted_faces();
+        let &[(f, tol)] = fitted.as_slice() else { panic!("one fitted face a piece: {fitted:?}") };
+        assert_eq!(f, on_top(piece, if tol == 0.001 { 0.0 } else { 50.0 }), "its own top");
+        bounds.push(tol);
+    }
+    bounds.sort_by(f64::total_cmp);
+    assert_eq!(bounds, [0.001, 0.002], "each piece its own");
+}

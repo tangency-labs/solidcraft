@@ -125,6 +125,24 @@ pub(crate) fn unchecked_from(history: &crate::history::History, operands: &[&cra
     history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(unchecked)).map(|(i, _)| i).collect()
 }
 
+/// The faces of a result that are its operands' fitted faces ([`crate::Body::fitted_faces`]), or
+/// pieces of them, by the result's history over `operands`, each with its fit's bound: what an
+/// operation that copies faces hands to [`crate::Body::with_fitted_faces`], as [`unchecked_from`]
+/// gives the unchecked ones (#32919). A face of several fitted ones has the largest bound.
+pub(crate) fn fitted_from(history: &crate::history::History, operands: &[&crate::Body]) -> Vec<(usize, f64)> {
+    use crate::history::FaceOrigin;
+    let fitted: Vec<Vec<(usize, f64)>> = operands.iter().map(|b| b.fitted_faces()).collect();
+    if fitted.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    let bound = |o: &FaceOrigin| match o {
+        FaceOrigin::Face { operand, face } => fitted.get(*operand)?.iter().find(|(f, _)| f == face).map(|&(_, tol)| tol),
+        _ => None,
+    };
+    let of = |origins: &[FaceOrigin]| origins.iter().filter_map(bound).reduce(f64::max);
+    history.faces.iter().enumerate().filter_map(|(i, f)| of(&f.origins).map(|tol| (i, tol))).collect()
+}
+
 impl crate::Body {
     /// The faces (indices in the record's face order, sorted) the kernel built with
     /// [`Rigor::Fast`] and has not proved ([`Certainty::Unchecked`]); empty for a body proved

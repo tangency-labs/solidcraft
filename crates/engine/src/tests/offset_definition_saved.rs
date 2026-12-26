@@ -1,6 +1,6 @@
 //! Surface Offset's saved `keeps_definition` (#32919): an offset saved before it builds the net it
 //! always had, so what was edited on that net still is; a new one keeps its offset as its
-//! definition, and is read and edited on the certified net that stands for it.
+//! definition, and is read and edited on the net stored beside it.
 //!
 //! A net depends on the design's "Certify geometry": proved, an offset's net has other knots than
 //! sampled, in every release (0.69.2 gives the loft's offset by 2 147 x 45 knots with it off; with

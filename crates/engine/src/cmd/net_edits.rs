@@ -77,7 +77,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          tangent or curvature continuous stays so) | g0 (position only)",
         feature_common_doc!(),
         ". Refits each picked untrimmed B-spline \
-         face (one that keeps its offset, from its certified net) to the degree and spans asked for, keeping the body's \
+         face (one that keeps its offset, from the net stored beside the offset's definition, its bound certified only where \
+         inspect.face_kernel_info says proved: true) to the degree and spans asked for, keeping the body's \
          faces and edges, and refuses where the kernel \
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed or no spline (trimmed, not_spline). A face on \

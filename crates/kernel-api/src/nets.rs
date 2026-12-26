@@ -18,8 +18,9 @@ pub const MAX_NET_POINTS: usize = 1 << 16;
 pub struct FaceNet {
     /// Whether the surface is rational: then `weights` holds each point's weight.
     pub rational: bool,
-    /// Whether the face is kept as an offset of another surface and this is the certified net that
-    /// stands for it: an edit of the net leaves the face a plain spline, no longer that offset.
+    /// Whether the face is kept as an offset of another surface and this is the net stored beside
+    /// its definition (its bound certified only where the face is not unchecked): an edit of the
+    /// net leaves the face a plain spline, no longer that offset.
     pub offset: bool,
     /// Whether the face is less than its surface's whole natural box. The net is the whole
     /// surface's all the same.

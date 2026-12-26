@@ -275,7 +275,8 @@ pub enum OffsetRecord {
     /// before #32919 build this way, and what they do later to the face counts on that net.
     Net,
     /// The offset as its definition (the face it came from, the distance and its net's bound),
-    /// where it has a certified net it can keep; else the fitted net.
+    /// where it has a net it can keep so (certified, or sampled with "Certify geometry"
+    /// off); else the fitted net.
     Definition,
 }
 
