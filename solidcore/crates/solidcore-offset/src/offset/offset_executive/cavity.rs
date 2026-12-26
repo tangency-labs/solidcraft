@@ -864,7 +864,7 @@ fn clear_of_walls(
 
 /// Whether `p` lies in a material region of the classifier's body: `None` on its boundary, in a
 /// region the kernel is unsure of, or where the classification fails.
-fn material_at(
+pub(in crate::offset) fn material_at(
     kernel: &Kernel,
     classifier: &mut BrepClassifier<'_, '_>,
     zone: f64,

@@ -216,7 +216,8 @@ fn plane_value(p: Plane, point: [Interval; 3]) -> Interval {
         })
 }
 
-fn line_trim(b: &Brep, e: EdgeId) -> Result<Option<[(Point3, f64); 2]>> {
+/// The ends of the straight edge `e` and their parameters, `None` for another curve.
+pub(super) fn line_trim(b: &Brep, e: EdgeId) -> Result<Option<[(Point3, f64); 2]>> {
     let Some(CurveKind::Line(line)) = edge::curve(b, e)?.map(Curve::kind) else {
         return Ok(None);
     };

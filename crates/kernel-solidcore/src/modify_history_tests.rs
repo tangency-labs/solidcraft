@@ -1691,6 +1691,10 @@ mod smlib {
                 "a face's offset collapses onto a line or point, as the face curves with a radius of 1.5 mm",
             ),
             (
+                typed(Why::WallThinner { wall: 2.0, at: [21.9, 22.0, 10.0] }),
+                "the kernel refuses the offset: the wall would come out thinner than 2.0000 at (21.9000, 22.0000, 10.0000), beside a short wall two cuts leave where they cross",
+            ),
+            (
                 typed(Why::VoidsTouch { face: Some(7), at: [0.0, 0.0, 23.0] }),
                 "the kernel refuses the offset: the wall is exactly half the radius of the dome of face 7: its inset ball, kept as a void of its own above that wall, would touch the main cavity at one point (0.0000, 0.0000, 23.0000)",
             ),

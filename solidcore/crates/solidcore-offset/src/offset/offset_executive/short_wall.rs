@@ -848,12 +848,16 @@ impl Wall {
 
     /// Whether nothing of the wall is left at the inset `d` and its neighbours meet there.
     fn closes(&self, d: f64, tol: f64, parallel: f64) -> bool {
-        let (Some((open, _)), Some((shut, _))) = (self.length(0.0, tol), self.length(d, tol))
-        else {
-            return false;
-        };
+        self.meeting(d, tol, parallel).is_some()
+    }
+
+    /// Where the neighbours' insets by `d` meet once nothing of the wall is left between them,
+    /// and the turn from the first's normal to the second's there; `None` where some is left.
+    fn meeting(&self, d: f64, tol: f64, parallel: f64) -> Option<(P2, f64)> {
+        let (open, _) = self.length(0.0, tol)?;
+        let (shut, _) = self.length(d, tol)?;
         if open <= tol || shut > -tol {
-            return false;
+            return None;
         }
         let (mut lo, mut hi) = (0.0, d);
         for _ in 0..EVENT_STEPS {
@@ -861,22 +865,19 @@ impl Wall {
             match self.length(mid, tol) {
                 Some((l, _)) if l > 0.0 => lo = mid,
                 Some(_) => hi = mid,
-                None => return false,
+                None => return None,
             }
         }
-        let Some((_, x)) = self.length(hi, tol) else {
-            return false;
-        };
+        let (_, x) = self.length(hi, tol)?;
         let at = |d| Some((self.beside[0].inset(d, tol)?, self.beside[1].inset(d, tol)?));
-        let (Some((a, b)), Some((a1, b1))) = (at(hi), at(d)) else {
-            return false;
-        };
+        let ((a, b), (a1, b1)) = (at(hi)?, at(d)?);
         let turn = cross(a.normal(x), b.normal(x));
-        turn.abs() > parallel
-            && a1.meet(b1, turn).is_some_and(|m| {
-                let sine = cross(a1.normal(m), b1.normal(m));
-                sine.abs() > parallel
-            })
+        if turn.is_nan() || turn.abs() <= parallel {
+            return None;
+        }
+        let m = a1.meet(b1, turn)?;
+        let sine = cross(a1.normal(m), b1.normal(m));
+        (sine.abs() > parallel).then_some((m, turn))
     }
 }
 
@@ -937,6 +938,166 @@ fn section(
     })
 }
 
+/// A wall between two of its straight edges, read as its section across them.
+struct Read {
+    wall: Wall,
+    /// The section's two axes and the direction of the edges.
+    axes: [Vec3; 3],
+    /// The section's origin, a point of the first edge.
+    origin: Point3,
+    /// The sine within which directions count as one: over the longer edge they drift apart by
+    /// the body's tolerance at most.
+    slack: f64,
+    /// Each edge's two ends, as heights along `axes[2]` from `origin`, the lower first.
+    spans: [[f64; 2]; 2],
+}
+
+impl Read {
+    /// Wall `p` between its edges `e1` and `e2`, the faces `f1` and `f2` beyond them; `None`
+    /// where the edges are not two parallel lines, a face is no plane or cylinder along them, or
+    /// the corners are not one reentrant and one convex.
+    fn of(
+        k: &Kernel,
+        b: &Brep,
+        p: FaceId,
+        [(e1, f1), (e2, f2)]: [(EdgeId, FaceId); 2],
+        parallel: f64,
+    ) -> Result<Option<Self>> {
+        let (Some((q1, v, l1)), Some((q2, v2, l2))) = (ruling(b, e1)?, ruling(b, e2)?) else {
+            return Ok(None);
+        };
+        let slack = b.tolerance() / l1.max(l2);
+        if !slack.is_finite() || v.cross(v2).length() > slack {
+            return Ok(None);
+        }
+        let Ok(x) = (q2 - q1 - v * (q2 - q1).dot(v)).unitize() else {
+            return Ok(None);
+        };
+        let axes = [x, v.cross(x), v];
+        let of = |f| section(k, b, f, axes, q1, slack);
+        let (Some(wall), Some(n1), Some(n2)) = (of(p)?, of(f1)?, of(f2)?) else {
+            return Ok(None);
+        };
+        let flat = |q: Point3| [(q - q1).dot(axes[0]), (q - q1).dot(axes[1])];
+        let from = (q2 - q1).dot(v);
+        let to = from + l2 * v.dot(v2).signum();
+        Ok(
+            Wall::new(wall, [n1, n2], [[0.0, 0.0], flat(q2)], parallel).map(|wall| Self {
+                wall,
+                axes,
+                origin: q1,
+                slack,
+                spans: [[0.0, l1], [from.min(to), from.max(to)]],
+            }),
+        )
+    }
+}
+
+/// A wall that closes up at an inset ([`closing`]), where it stands between two of its edges
+/// that run beside each other: over a part of their length only, it can go on elsewhere.
+#[derive(Clone, Debug)]
+pub(super) struct Closing {
+    /// The wall's reentrant corner, its convex corner and the point where the neighbour beyond
+    /// the first, carried on, meets the other: on the section at the lower end of the part of
+    /// the edges that run beside each other.
+    pub corners: [Point3; 3],
+    /// The direction of the edges.
+    pub along: Vec3,
+    /// How far they run beside each other.
+    pub height: f64,
+    /// Where the neighbours' insets meet, on the same section.
+    pub met: Point3,
+    /// The neighbour beyond the convex corner.
+    pub beside: FaceId,
+    /// The unit directions the two neighbours run on in past `corners[2]`.
+    pub on: [Vec3; 2],
+    /// The sine within which directions count as one.
+    pub slack: f64,
+    /// The area of the section between the wall and its neighbours carried on, where the triangle
+    /// of `corners` holds it and nothing more of the material: between three planes, or two and
+    /// a hole beyond the convex corner.
+    pub sliver: Option<f64>,
+}
+
+/// The wall `p` between its edges `e1` and `e2` (the faces `f1` and `f2` beyond them), where they
+/// run beside each other and its inset by `d` there is empty; `None` where it is not.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+pub(super) fn closing(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    beyond: [(EdgeId, FaceId); 2],
+    d: f64,
+    parallel: f64,
+) -> Result<Option<Closing>> {
+    let Some(read) = Read::of(k, b, p, beyond, parallel)? else {
+        return Ok(None);
+    };
+    let tol = b.tolerance();
+    let [s1, s2] = read.spans;
+    let (low, high) = (s1[0].max(s2[0]), s1[1].min(s2[1]));
+    if high - low <= tol {
+        return Ok(None);
+    }
+    let wall = &read.wall;
+    let (Some((met, turn)), Some((_, first)), [a, b]) = (
+        wall.meeting(d, tol, parallel),
+        wall.length(0.0, tol),
+        wall.beside,
+    ) else {
+        return Ok(None);
+    };
+    let (Some(second), Some(tip)) = (wall.p.meet(b, wall.turns[1]), a.meet(b, turn)) else {
+        return Ok(None);
+    };
+    let (mut ends, mut sides) = ([first, second], [a, b]);
+    let [(_, f1), (_, f2)] = beyond;
+    let beside = if wall.reentrant == 1 { f1 } else { f2 };
+    if wall.reentrant == 1 {
+        ends.reverse();
+        sides.reverse();
+    }
+    let [x, y, v] = read.axes;
+    let lift = |q: P2| read.origin + x * q[0] + y * q[1] + v * low;
+    let turned = |q: P2| x * q[0] + y * q[1];
+    let mut on = [Vec3::ZERO; 2];
+    for (out, (side, from)) in on.iter_mut().zip(sides.iter().zip(ends)) {
+        let n = side.normal(tip);
+        let t = [-n[1], n[0]];
+        let sense = if dot(t, sub(tip, from)) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        *out = turned(t.map(|c| c * sense));
+    }
+    let area = cross(sub(ends[1], ends[0]), sub(tip, ends[0])).abs() / 2.0;
+    let sliver = match (wall.p, sides) {
+        (Section::Line { .. }, [Section::Line { .. }, Section::Line { .. }]) => Some(area),
+        (Section::Line { .. }, [Section::Line { .. }, Section::Circle { r, out, .. }])
+            if out < 0.0 =>
+        {
+            let c = sub(tip, ends[1]);
+            let half = det::asin((dot(c, c).sqrt() / (2.0 * r)).min(1.0));
+            Some(area - r * r * (half - det::sin(half) * det::cos(half)))
+        }
+        _ => None,
+    };
+    Ok(Some(Closing {
+        corners: [lift(ends[0]), lift(ends[1]), lift(tip)],
+        along: v,
+        height: high - low,
+        met: lift(met),
+        beside,
+        on,
+        slack: read.slack,
+        sliver: sliver.filter(|s| *s > 0.0),
+    }))
+}
+
 /// A wall with the two neighbours beyond a pair of its opposite edges, read in the section
 /// across their shared direction.
 struct Across {
@@ -961,34 +1122,17 @@ fn across(
     let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
         return Ok(None);
     };
-    let (Some((q1, v, l1)), Some((q2, v2, l2))) = (ruling(b, e1)?, ruling(b, e2)?) else {
+    let Some(read) = Read::of(k, b, p, [(e1, f1), (e2, f2)], parallel)? else {
         return Ok(None);
     };
-    let tol = b.tolerance();
-    // over the wall's own length the rulings drift apart by the tolerance at most
-    let slack = tol / l1.max(l2);
-    if !slack.is_finite() || v.cross(v2).length() > slack {
-        return Ok(None);
-    }
-    let Ok(x) = (q2 - q1 - v * (q2 - q1).dot(v)).unitize() else {
-        return Ok(None);
-    };
-    let axes = [x, v.cross(x), v];
-    let of = |f| section(k, b, f, axes, q1, slack);
-    let (Some(wall), Some(n1), Some(n2)) = (of(p)?, of(f1)?, of(f2)?) else {
-        return Ok(None);
-    };
-    let second = [(q2 - q1).dot(axes[0]), (q2 - q1).dot(axes[1])];
-    Ok(
-        Wall::new(wall, [n1, n2], [[0.0, 0.0], second], parallel).map(|wall| Across {
-            edges: [e1, e2],
-            faces: [f1, f2],
-            wall,
-            axes,
-            origin: q1,
-            slack,
-        }),
-    )
+    Ok(Some(Across {
+        edges: [e1, e2],
+        faces: [f1, f2],
+        wall: read.wall,
+        axes: read.axes,
+        origin: read.origin,
+        slack: read.slack,
+    }))
 }
 
 /// The side beyond the reentrant corner of wall `p` that the hole across `p` comes back out
