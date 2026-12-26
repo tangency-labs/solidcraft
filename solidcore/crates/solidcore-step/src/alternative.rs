@@ -23,7 +23,8 @@ const NAME: &str = "alternative shape representation";
 
 /// Most shapes of one part. A part with more is read as if the file named no alternatives of it.
 const MAX_SHAPES: usize = 64;
-/// Most representations followed for one shape, through links and mapped items.
+/// Most representations followed for one shape, through links and mapped items. A part with a shape
+/// of more is read as if the file named no alternatives of it: what the shape holds is not known.
 const MAX_REPRESENTATIONS: usize = 1024;
 /// Most representations and items looked at in all. A file that needs more (its parts share shapes
 /// in a way no writer makes) is read as if it named no alternatives.
@@ -84,7 +85,8 @@ pub fn read(ex: &Exchange) -> Vec<Part> {
     for (definition, given) in given {
         let mut shapes = Vec::new();
         if (2..=MAX_SHAPES).contains(&given.len()) && given.values().any(|alternative| *alternative) {
-            shapes.extend(given.iter().map(|(rep, alternative)| walk.shape(*rep, *alternative)).filter(|s| !s.items.is_empty()));
+            shapes = given.iter().map(|(rep, alternative)| walk.shape(*rep, *alternative)).collect::<Option<Vec<Shape>>>().unwrap_or_default();
+            shapes.retain(|s| !s.items.is_empty());
         }
         if shapes.len() > 1 && shapes.iter().any(|s| s.alternative) {
             choose(&mut shapes);
@@ -152,33 +154,35 @@ impl<'a> Walk<'a> {
         self.work.get() <= MAX_WORK
     }
 
-    /// `roots` and the representations linked to them, but no other shape of a part.
-    fn linked(&self, roots: &[u64], limit: usize) -> Vec<u64> {
+    /// `roots` and the representations linked to them, but no other shape of a part. `None` for
+    /// more than are followed.
+    fn linked(&self, roots: &[u64]) -> Option<Vec<u64>> {
         let (mut out, mut seen) = (Vec::new(), HashSet::new());
         let mut queue = roots.to_vec();
         while let Some(rep) = queue.pop() {
-            if out.len() >= limit || !seen.insert(rep) {
+            if !seen.insert(rep) {
                 continue;
             }
             out.push(rep);
             let links = self.links.get(&rep).map(Vec::as_slice).unwrap_or_default();
-            if !self.goes_on(1 + links.len()) {
-                break;
+            if out.len() > MAX_REPRESENTATIONS || !self.goes_on(1 + links.len()) {
+                return None;
             }
             queue.extend(links.iter().filter(|r| !self.given.contains(r)));
         }
-        out
+        Some(out)
     }
 
-    /// The items the bodies of `representations` are read from, through mapped items too.
-    fn items(&self, representations: Vec<u64>, limit: usize) -> Vec<u64> {
+    /// The items the bodies of `representations` are read from, through mapped items too. `None`
+    /// where these lead to more representations than are followed.
+    fn items(&self, representations: Vec<u64>) -> Option<Vec<u64>> {
         let (mut out, mut listed) = (Vec::new(), HashSet::new());
         let mut seen: HashSet<u64> = representations.iter().copied().collect();
         let mut queue = representations;
         while let Some(rep) = queue.pop() {
             let items = self.ex.get(rep).and_then(topology::representation).map(|(items, _)| items).unwrap_or_default();
             if !self.goes_on(items.len()) {
-                break;
+                return None;
             }
             for item in items {
                 let Some(e) = self.ex.get(item) else { continue };
@@ -189,22 +193,25 @@ impl<'a> Walk<'a> {
                     && let Some(source) = map.params().get(1).and_then(Param::as_ref_id)
                     && !seen.contains(&source)
                 {
-                    let room = limit.saturating_sub(seen.len());
-                    queue.extend(self.linked(&[source], room).into_iter().filter(|r| seen.insert(*r)));
+                    queue.extend(self.linked(&[source])?.into_iter().filter(|r| seen.insert(*r)));
+                    if seen.len() > MAX_REPRESENTATIONS {
+                        return None;
+                    }
                 }
             }
         }
-        out
+        Some(out)
     }
 
-    fn shape(&self, rep: u64, alternative: bool) -> Shape {
+    /// The shape given by representation `rep`; `None` where not all of it was followed.
+    fn shape(&self, rep: u64, alternative: bool) -> Option<Shape> {
         let e = self.ex.get(rep);
         // A complex representation keeps its name in the REPRESENTATION record.
         let name = e.and_then(|e| e.record("REPRESENTATION").unwrap_or(e.params()).first()).and_then(Param::as_str);
-        let representations = self.linked(&[rep], MAX_REPRESENTATIONS);
-        let items = self.items(representations.clone(), MAX_REPRESENTATIONS);
+        let representations = self.linked(&[rep])?;
+        let items = self.items(representations.clone())?;
         let tessellated = !items.iter().any(|item| self.ex.get(*item).is_some_and(|e| !tessellated::is_name(e.name())));
-        Shape { name: name.unwrap_or_default().trim().to_string(), alternative, tessellated, used: false, representations, items }
+        Some(Shape { name: name.unwrap_or_default().trim().to_string(), alternative, tessellated, used: false, representations, items })
     }
 }
 

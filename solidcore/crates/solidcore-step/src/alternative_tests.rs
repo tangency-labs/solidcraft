@@ -139,6 +139,45 @@ fn a_part_of_too_many_shapes_names_no_alternatives() {
     assert_eq!(part(&(more(63) + MESH_IS_ALTERNATIVE)), []);
 }
 
+/// A shape spread over more representations than are followed is not known whole: leaving out the
+/// part of it that is known would bring in the rest beside the exact shape. The file is read as if
+/// it named no alternatives of that part. Linked one to the next, and each mapped by the one before.
+#[test]
+fn a_shape_of_too_many_representations_names_no_alternatives() {
+    let linked = |n: u64| -> String {
+        let one = |i: u64| {
+            let before = if i == 0 { 40 } else { 1000 + i - 1 };
+            format!(
+                "#{0}=TESSELLATED_SHAPE_REPRESENTATION('',(#{1}),#5);\n#{1}=TESSELLATED_SOLID('',(),$);\n#{2}=SHAPE_REPRESENTATION_RELATIONSHIP('','',#{before},#{0});\n",
+                1000 + i,
+                3000 + i,
+                5000 + i
+            )
+        };
+        (0..n).map(one).collect()
+    };
+    let mapped = |n: u64| -> String {
+        let one = |i: u64| {
+            let next = if i + 1 < n { format!(",#{}", 5000 + i + 1) } else { String::new() };
+            format!(
+                "#{0}=TESSELLATED_SHAPE_REPRESENTATION('',(#{1}{next}),#5);\n#{1}=TESSELLATED_SOLID('',(),$);\n#{2}=MAPPED_ITEM('',#{3},#6);\n#{3}=REPRESENTATION_MAP(#6,#{0});\n",
+                1000 + i,
+                3000 + i,
+                5000 + i,
+                7000 + i
+            )
+        };
+        let first = "#45=TESSELLATED_SHAPE_REPRESENTATION('',(#5000),#5);\n#46=SHAPE_REPRESENTATION_RELATIONSHIP('','',#40,#45);\n";
+        first.to_string() + &(0..n).map(one).collect::<String>()
+    };
+    // The shape's own representation, and the one that maps the first of the others, are more.
+    for (whole, cut) in [(linked(1023), linked(1024)), (mapped(1022), mapped(1023))] {
+        let parts = part(&(whole.clone() + MESH_IS_ALTERNATIVE));
+        assert_eq!(parts[0].left_out.len(), 1 + whole.matches("=TESSELLATED_SOLID(").count());
+        assert_eq!(part(&(cut + MESH_IS_ALTERNATIVE)), []);
+    }
+}
+
 /// A mesh that is another part's own shape is still only an alternative of this one: what is left
 /// out is said for each part, not for the file.
 #[test]
