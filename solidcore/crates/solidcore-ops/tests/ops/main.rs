@@ -141,6 +141,8 @@ mod offset_over_features;
 mod offset_split_round;
 #[path = "../offset_split_step.rs"]
 mod offset_split_step;
+#[path = "../offset_stepped_corner.rs"]
+mod offset_stepped_corner;
 #[path = "../offset_surface.rs"]
 mod offset_surface;
 #[path = "../offset_turned_top_tangent_boss.rs"]
@@ -183,6 +185,8 @@ mod shell_circle_to_slot;
 mod shell_leaning_loft;
 #[path = "../shell_leaning_rim.rs"]
 mod shell_leaning_rim;
+#[path = "../shell_leg_beside_slot.rs"]
+mod shell_leg_beside_slot;
 #[path = "../shell_narrow_faces.rs"]
 mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
@@ -217,6 +221,8 @@ mod tube_smb_round_trip;
 mod turn_over;
 #[path = "../turns_about.rs"]
 mod turns_about;
+#[path = "../variable_round_on_a_hole_rim.rs"]
+mod variable_round_on_a_hole_rim;
 #[path = "../variable_round_square_to_edge.rs"]
 mod variable_round_square_to_edge;
 #[path = "../wedge.rs"]

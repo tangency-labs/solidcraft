@@ -118,6 +118,20 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert!(app_session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
 }
 
+/// A headless server holds work while its design has changes not saved, and not before or after:
+/// quitting the app may ask it to stop only when it holds none (solidcraft_io::at_work).
+#[test]
+fn a_headless_server_holds_work_while_its_design_is_not_saved() {
+    use crate::Backend;
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    let mut h = Headless::new(solidcraft_engine_app::session());
+    assert!(!h.holds_work(), "a new design holds nothing");
+    h.call("engine.execute", json!({"command": "parameters.add", "params": {"name": "width", "expression": "12 mm"}})).unwrap();
+    assert!(h.holds_work(), "a change not saved");
+    h.call("engine.execute", json!({"command": "file.save", "params": {"path": dir.path().join("Plate.sc")}})).unwrap();
+    assert!(!h.holds_work(), "saved");
+}
+
 /// A headless server's own design, named in `document` by its file's path, is found whichever way
 /// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
 /// letter case, as the desktop app finds an open tab by path.
@@ -873,6 +887,29 @@ fn skill_reference_falls_back_to_skill_md_when_reference_md_is_absent() {
 }
 
 #[test]
+fn skill_reference_default_file_resolves_for_every_skill() {
+    let mut s = server();
+    let r = call(&mut s, 1, "tools/list", json!({}));
+    let t = r["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "skill_reference").expect("skill_reference tool");
+    // A client may fill in the schema's default `file` as well as leave it out; both must resolve.
+    let advertised = t["inputSchema"]["properties"]["file"].get("default").cloned();
+    let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
+    let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+    let skills: Vec<&str> = text.split("Available skills: ").nth(1).expect("list of available skills").split(", ").collect();
+    assert!(skills.len() >= 6, "{skills:?}");
+    for skill in skills {
+        let mut args = json!({"skill": skill});
+        if let Some(file) = &advertised {
+            args["file"] = file.clone();
+        }
+        let r = raw_tool(&mut s, "skill_reference", args);
+        assert!(r.get("error").is_none(), "{skill}: {r}");
+        assert_ne!(r["result"]["isError"], json!(true), "{skill}: {r}");
+        assert!(!r["result"]["content"][0]["text"].as_str().unwrap_or("").is_empty(), "{skill}: {r}");
+    }
+}
+
+#[test]
 fn skill_reference_refuses_unknown_names_and_paths_with_available_choices() {
     let mut s = server();
     let skills = [
@@ -917,7 +954,8 @@ fn skill_reference_is_advertised_as_read_only() {
     assert_eq!(t["annotations"]["destructiveHint"], false);
     assert_eq!(t["annotations"]["openWorldHint"], false);
     assert_eq!(t["inputSchema"]["required"], json!(["skill"]));
-    assert_eq!(t["inputSchema"]["properties"]["file"]["default"], "reference.md");
+    // The default file differs per skill, so the schema names none: a client that fills in schema defaults would ask for a file some skills lack.
+    assert!(t["inputSchema"]["properties"]["file"].get("default").is_none(), "{}", t["inputSchema"]["properties"]["file"]);
     // The description names every skill the tool serves, so an agent that trusts it finds them all (#19633).
     let description = t["description"].as_str().unwrap();
     let refused = raw_tool(&mut s, "skill_reference", json!({"skill": "unknown"}));
@@ -3551,6 +3589,44 @@ fn a_folder_the_agent_saved_a_design_in_stays_its_folder() {
         assert!(!other.join("x.solidcraft").exists());
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A refusal of a path outside the agent's folders names the path once. Each tool put its own
+/// `<path>: ` in front of a refusal that starts with the path, so an agent read
+/// `/work/out/a.glb: /work/out/a.glb: outside the folders this agent may use (...)`.
+#[test]
+fn a_path_outside_the_agents_folders_is_named_once_in_the_refusal() {
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-named-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let at = |f: &str| base.join(f).to_string_lossy().to_string();
+    let mut session = solidcraft_engine_app::session();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(session))).with_path_scope(Some(crate::agent_scope([])));
+    let folder = base.to_string_lossy().to_string();
+    let cases = [
+        ("export", json!({"path": at("a.glb")})),
+        ("export", json!({"path": at("a.stl")})),
+        ("screenshot", json!({"path": at("a.png"), "width": 16, "height": 16})),
+        ("batch", json!({"path": at("steps.json")})),
+        ("execute", json!({"command": "file.insert_step", "params": {"path": at("a.step")}})),
+        ("open", json!({"path": at("b.step")})),
+        ("compare_picture", json!({"reference": at("r.png")})),
+    ];
+    let mut doubled = Vec::new();
+    for (name, args) in cases {
+        let r = raw_tool(&mut s, name, args.clone());
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("outside the folders this agent may use"), "{name} {args}: {r}");
+        for named in [at("a.glb"), at("a.stl"), at("a.png"), at("steps.json"), at("a.step"), at("b.step"), at("r.png"), folder.clone()] {
+            // `script file ``<path>``: <path>: ...` is the same repeat, with the path quoted the first time.
+            if text.contains(&format!("{named}: {named}")) || text.contains(&format!("`{named}`: {named}")) {
+                doubled.push(format!("{name} {args}: {text}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(doubled.is_empty(), "a refusal names its path twice:\n{}", doubled.join("\n"));
 }
 
 /// Tool calls reach files only inside the server's folders (#205): the usual workflow (save,
@@ -8276,6 +8352,76 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     assert_eq!(after["params"], before["params"], "{after}");
 }
 
+/// Every file under `dir`, with what it holds.
+fn files_under(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    files
+}
+
+/// A dry run puts only the design back, so a command that writes a library's files, or changes the
+/// user's stars or library places, is refused before any step runs: with `report` or `expect` too,
+/// and in a `run_script`. No library file is written, changed or removed.
+#[test]
+fn a_dry_run_refuses_library_writes_and_stars_and_touches_no_library_file() {
+    use solidcraft_engine::io::library::{Libraries, Place, PlaceRow, scan};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    let place = dir.path().to_string_lossy().into_owned();
+    let row = PlaceRow { place: Place::Folder(place.clone()), read_only: false };
+    let scans = [Arc::new(scan(&row.place))];
+    let mut session = app_session();
+    session.libraries = Arc::new(Libraries::new(Arc::new(scan(&Place::BuiltIn)), None, vec![row], &scans, &[]));
+    let mut s = Server::new(Box::new(Headless::new(session)));
+    let run = |s: &mut Server, command: &str, params: Value| tool(s, "execute", json!({"command": command, "params": params}));
+
+    let steel = |density: f64| json!({"kind": "material", "value": {"name": "Steel", "density_g_cm3": density}});
+    run(&mut s, "library.create", json!({"place": place, "name": "Shop"}));
+    let added = run(&mut s, "library.entry.add", json!({"library": "user.shop", "definition": steel(7.85)}));
+    let (entry, revision) = (&added["entry"], &added["revision"]);
+    let edit = json!({"entry": entry, "revision": revision, "definition": steel(7.9)});
+    let before = files_under(dir.path());
+    assert!(!before.is_empty());
+
+    for (command, params) in [
+        ("library.create", json!({"place": place, "name": "Second"})),
+        ("library.entry.add", json!({"library": "user.shop", "definition": steel(7.8)})),
+        ("library.entry.copy", json!({"entry": entry, "to": "user.shop"})),
+        ("library.entry.edit", edit.clone()),
+        ("library.entry.remove", json!({"entry": entry, "revision": revision})),
+        ("library.entry.favorite", json!({"entry": entry, "favorite": true})),
+        ("appearance.favorite", json!({"look": {"name": "Blue", "color": [20, 40, 200]}, "favorite": true})),
+        ("library.places.add", json!({"path": dir.path().join("other").to_string_lossy(), "kind": "library"})),
+        ("library.places.set", json!({"path": place, "read_only": true})),
+        ("library.places.remove", json!({"path": place})),
+    ] {
+        let step = json!([{"command": command, "params": params}]);
+        for (name, args) in [
+            ("batch", json!({"dry_run": true, "commands": step})),
+            ("batch", json!({"dry_run": true, "commands": step, "report": true})),
+            ("batch", json!({"dry_run": true, "commands": step, "expect": {"bodies": 0}})),
+            ("run_script", json!({"dry_run": true, "source": format!("cmd({}, {params})", json!(command))})),
+        ] {
+            let r = raw_tool(&mut s, name, args.clone());
+            assert!(files_under(dir.path()) == before, "{command} wrote a library file in a dry run: {args}: {r}");
+            let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default();
+            assert_eq!(r["result"]["isError"], json!(true), "{command} ran in a dry run: {args}: {r}");
+            assert!(text.contains(command) && text.contains("dry"), "{command}: {args}: {text}");
+        }
+    }
+
+    // The same change outside a dry run is written.
+    run(&mut s, "library.entry.edit", edit);
+    assert!(files_under(dir.path()) != before);
+}
+
 #[test]
 fn batch_dry_run_refuses_commands_that_write_part_files() {
     let mut s = server();
@@ -9008,6 +9154,71 @@ fn notifications_cancelled_aborts_local_headless_batch_and_rolls_back() {
     assert_eq!(doc["params"], json!([]), "rolled back parameter `a`: {doc}");
 }
 
+/// #39579: the cancel that ends a call can reach the app late and take the call's way back, which
+/// waits its turn there. It is asked once more; any other refusal is not.
+#[test]
+fn a_way_back_taken_by_the_cancel_is_asked_again() {
+    let cancelled = "cancelled: `engine.execute` was cancelled (control.cancel) before it ran; nothing was applied";
+    let stopped = "stopped: `edit.restore_checkpoint` was cancelled (control.cancel) while it computed; nothing was applied";
+    for (first, asked, back) in [(cancelled, 2, (true, 3)), (stopped, 2, (true, 3)), ("no checkpoint 5", 1, (false, 0))] {
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let (addr, seen) = scripted_app(move |req| {
+            if req["method"] == "engine.execute" && tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                json!({"ok": false, "error": first})
+            } else {
+                json!({"ok": true, "result": {"checkpoint": 5, "restored": true}})
+            }
+        });
+        let mut remote = crate::Remote::connect(&addr).unwrap();
+        assert_eq!(crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3), back, "{first}");
+        assert_eq!(seen.lock().unwrap().1.iter().filter(|m| *m == "engine.execute edit.restore_checkpoint").count(), asked, "{first}");
+    }
+}
+
+/// #39579: `notifications/cancelled` ends a script that would never end, also while it computes
+/// between two commands, and undoes the steps it ran.
+#[test]
+fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
+    use std::io::{BufRead, Write};
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(Headless::new(app_session())));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut answer = |id: u64| loop {
+        let mut line = String::new();
+        assert!(replies.read_line(&mut line).unwrap() > 0, "the server ended without answering {id}");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["method"] == "notifications/progress" || message["id"] == id {
+            return message;
+        }
+    };
+    let source = "solid.box({ length: 10, width: 10, height: 10 });\nwhile (true) {}";
+    let call = json!({"name": "run_script", "arguments": {"source": source}, "_meta": {"progressToken": "p"}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call})).unwrap();
+    // The box is in the design once its progress is reported; then the script only loops.
+    assert_eq!(answer(1)["method"], "notifications/progress");
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).unwrap();
+    let mut reply = answer(1);
+    while reply["method"] == "notifications/progress" {
+        reply = answer(1);
+    }
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!((&body["ok"], &body["rolled_back"]), (&json!(false), &json!(true)), "{body}");
+
+    let measure = json!({"name": "measure", "arguments": {}});
+    writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": measure})).unwrap();
+    let measured = answer(2);
+    drop(to_server);
+    server_thread.join().unwrap();
+    let measured: Value = serde_json::from_str(measured["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
+}
+
 /// `--structured`: every result also carries its reply as data, built from the text every tool
 /// already returns, so a program (the Python client) reads the same tools an agent does, and a
 /// new tool needs no change. Off by default: chat clients get exactly what they got before.
@@ -9356,6 +9567,46 @@ fn resource_subscribe_and_unsubscribe_validate_uris_and_enforce_limit() {
     assert!(s.subscribed_resources().is_empty());
     assert_eq!(call(&mut s, 8, "resources/subscribe", json!({"uri": "solidcraft://commands"}))["result"], json!({}));
     assert_eq!(s.subscribed_resources(), ["solidcraft://commands"]);
+}
+
+/// Every URI `resources/read` serves can be subscribed to, the ones made from templates included.
+#[test]
+fn resource_templates_can_be_subscribed_to() {
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "My Box"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
+    tool(&mut s, "execute", json!({"command": "sketch.finish", "params": {}}));
+    let design_uris = ["solidcraft://body/My%20Box", "solidcraft://feature/1", "solidcraft://sketch/Sketch1"];
+    let fixed_uris = ["solidcraft://command/solid.box", "solidcraft://skill/solidcraft-modeling/SKILL.md"];
+    for uri in design_uris.iter().chain(&fixed_uris) {
+        let sub = call(&mut s, 1, "resources/subscribe", json!({"uri": uri}));
+        assert_eq!(sub["result"], json!({}), "{uri}: {sub}");
+    }
+    for uri in [
+        "solidcraft://body/Nothing",
+        "solidcraft://sketch/Nothing",
+        "solidcraft://feature/999",
+        "solidcraft://command/no.such",
+        "solidcraft://skill/x/y",
+    ] {
+        for method in ["resources/subscribe", "resources/unsubscribe"] {
+            let refused = call(&mut s, 2, method, json!({"uri": uri}));
+            assert_eq!(refused["error"]["code"], -32002, "{method} {uri}: {refused}");
+        }
+    }
+    let _ = s.take_notifications();
+
+    // An edit updates what reflects the design, not the command or skill documents.
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": 20}));
+    let updated: Vec<Value> = s.take_notifications().iter().map(|n| n["params"]["uri"].clone()).collect();
+    assert_eq!(updated, design_uris);
+
+    // Deleting the body keeps its subscription valid: subscribing again and unsubscribing succeed.
+    tool(&mut s, "new_design", json!({"name": "Fresh"}));
+    for method in ["resources/subscribe", "resources/unsubscribe"] {
+        let reply = call(&mut s, 3, method, json!({"uri": "solidcraft://body/My%20Box"}));
+        assert_eq!(reply["result"], json!({}), "{method}: {reply}");
+    }
 }
 
 #[test]
@@ -11373,6 +11624,18 @@ fn failed_script(s: &mut Server, args: Value) -> Value {
     serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+/// A run that fails keeps what it had printed: the results of the checks made before the stop are
+/// not lost with the design's rollback.
+#[test]
+fn run_script_that_fails_keeps_what_it_printed() {
+    let mut s = Server::new(Box::new(Headless::default()));
+    let r = failed_script(&mut s, json!({"source": "console.log('pairs checked', 12);\nthrow new Error('stop here');"}));
+    assert_eq!(r["output"], "pairs checked 12", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("stop here")), "{r}");
+    let r = failed_script(&mut s, json!({"source": "throw new Error('nothing printed');"}));
+    assert!(r.get("output").is_none(), "{r}");
+}
+
 /// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
 /// hold names the step, its line and the measured against the expected numbers, and the design goes
 /// back to where it was before the script.
@@ -11947,6 +12210,76 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     // Degree-valued FOV on screenshot is rejected with a radians hint.
     let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
     assert!(e.contains("`fov` is 32,") && e.contains("radians") && e.contains("0.56"), "{e}");
+}
+
+/// Set in the child that [`a_message_counts_as_at_work_until_its_reply_is_flushed`] starts.
+const AT_WORK_CHILD: &str = "SOLIDCRAFT_MCP_AT_WORK_CHILD";
+
+/// The child half of [`a_message_counts_as_at_work_until_its_reply_is_flushed`]: in a process of
+/// its own, since agreeing to stop is for good and every later message would wait for the end.
+#[test]
+fn at_work_until_flushed_child() {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    if std::env::var_os(AT_WORK_CHILD).is_none() {
+        return;
+    }
+    /// stdout as a client that reads slowly: each flush waits until it is let through.
+    struct Slow {
+        flushing: mpsc::Sender<()>,
+        through: mpsc::Receiver<()>,
+    }
+    impl Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let _ = self.flushing.send(());
+            self.through.recv().map_err(|_| std::io::Error::other("closed"))
+        }
+    }
+    let (flushing_tx, flushing) = mpsc::channel();
+    let (through, through_rx) = mpsc::channel();
+    let (stdin_r, mut stdin_w) = std::io::pipe().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut server = crate::Server::new(Box::new(Headless::default()));
+        server.serve_stdio(std::io::BufReader::new(stdin_r), Slow { flushing: flushing_tx, through: through_rx })
+    });
+    // Two requests at once: the second waits its turn behind the first.
+    for id in [1, 2] {
+        writeln!(stdin_w, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).unwrap();
+    }
+    stdin_w.flush().unwrap();
+    for reply in ["the first", "the second"] {
+        flushing.recv_timeout(Duration::from_secs(30)).expect("a reply reaches stdout");
+        assert!(solidcraft_mcp_server::requests_in_progress() > 0, "{reply} reply, made but not delivered, is at work");
+        assert!(!solidcraft_mcp_server::stop_when_idle(), "no stop while {reply} reply waits to be delivered");
+        through.send(()).unwrap();
+    }
+    // Both delivered: now the process is idle and agrees.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !solidcraft_mcp_server::stop_when_idle() {
+        assert!(Instant::now() < deadline, "idle once both replies are delivered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(stdin_w);
+    drop(through);
+    let _ = server.join();
+}
+
+/// A message counts as at work from when it is read until its reply is written and flushed: a
+/// server never agrees to stop with a reply made but not delivered (a save done, its answer
+/// lost), nor between two requests it has read (solidcraft_io::at_work).
+#[test]
+fn a_message_counts_as_at_work_until_its_reply_is_flushed() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::at_work_until_flushed_child", "--nocapture", "--test-threads=1"])
+        .env(AT_WORK_CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
 }
 
 /// `docs/mcp.md` says which tools the server lists and documents each tool's parameters in one

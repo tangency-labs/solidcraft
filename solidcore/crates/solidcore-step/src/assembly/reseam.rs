@@ -10,7 +10,7 @@
 //! one period further on past the new start, so the face lies on it once.
 
 use crate::kernel::SurfaceEval;
-use solidcore_record::brep::Surface as BSurface;
+use solidcore_record::brep::{Curve as BCurve, Surface as BSurface};
 
 use super::extend::{self, Lines};
 
@@ -44,6 +44,39 @@ pub(crate) fn reseamed(surface: &BSurface, d: usize, at: f64) -> Option<BSurface
         }
         _ => None,
     }
+}
+
+/// The line `surface`, a spline clamped where its range along `d` starts, starts along: its first
+/// control line, on the knots across. `None` for another surface.
+pub(crate) fn first_line(surface: &BSurface, d: usize) -> Option<BCurve> {
+    let (rational, u_knots, v_knots, grid) = extend::grid(surface)?;
+    let (over, knots, line, count) = if d == 0 {
+        (u_knots, v_knots, grid.first()?.clone(), grid.len())
+    } else {
+        (v_knots, u_knots, grid.iter().map(|r| r.first().copied()).collect::<Option<Vec<_>>>()?, grid.first()?.len())
+    };
+    let p = over.len().checked_sub(count)?.checked_sub(1)?;
+    if over.get(..=p)?.iter().any(|k| Some(k) != over.first()) || !line.iter().all(|h| h[3] > 0.0) {
+        return None;
+    }
+    let knots = knots.clone();
+    Some(if rational {
+        BCurve::RationalSpline { knots, homogeneous: line }
+    } else {
+        BCurve::Spline { knots, points: line.iter().map(|h| [h[0], h[1], h[2]]).collect() }
+    })
+}
+
+/// A spline curve run the other way, at the negated parameter; `None` for another curve.
+pub(crate) fn reversed(curve: &BCurve) -> Option<BCurve> {
+    let back = |knots: &[f64]| knots.iter().rev().map(|k| -k).collect();
+    Some(match curve {
+        BCurve::Spline { knots, points } => BCurve::Spline { knots: back(knots), points: points.iter().rev().copied().collect() },
+        BCurve::RationalSpline { knots, homogeneous } => {
+            BCurve::RationalSpline { knots: back(knots), homogeneous: homogeneous.iter().rev().copied().collect() }
+        }
+        _ => return None,
+    })
 }
 
 /// Each closed line's two ends made one, their mean (themselves where they are the same).
