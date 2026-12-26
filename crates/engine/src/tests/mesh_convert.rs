@@ -2277,6 +2277,28 @@ fn open_points_a_material_library_at_its_obj() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Opening a drawing template (a double-click in Finder opens `.scdwgt` with SolidCraft) says it
+/// is a template and how to use it, not to export STEP or to rename it to a drawing.
+#[test]
+fn open_names_a_drawing_template_and_says_how_to_use_it() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-template-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let template = dir.join("company.SCDWGT");
+    let mut maker = Session::default();
+    maker.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+    maker.execute("drawing.create", &json!({})).unwrap();
+    let written = maker.execute("drawing.template.save", &json!({"path": template.to_string_lossy()})).unwrap();
+    let error = Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string();
+    assert!(error.contains("drawing template, not a design") && error.contains("Apply Drawing Template"), "{error}");
+    assert!(!error.contains("export STEP") && !error.contains("importer plugin") && !error.contains(".scdwg name"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": written["path"]})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("--allow-path") && !refused.contains("drawing template"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #18465: a file of another CAD program (a zip as a `.f3d`, text as a `.x_t`) is not a design;
 /// Open says it does not open that kind of file, not what the design reader made of it. A design
 /// under its own extension keeps the reader's words, and a design under an odd name still opens.
