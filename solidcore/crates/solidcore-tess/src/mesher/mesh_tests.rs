@@ -1442,6 +1442,11 @@ fn a_pole_ring_is_moved_only_off_a_boundary_it_meets() {
     assert_eq!(on.len(), 2, "a node on the ring");
     assert!(on.iter().all(|s| s.at == [0.5]));
     assert_eq!(ring_hits(&below, &[[0.5, 0.3], [0.6, 0.4], [0.4, 0.4]], [0.5, 1.0]).len(), 2, "a hole on the pole's side");
+    // A hole penetrating 99% of the way toward the pole jumps halfway into the remaining 1% gap
+    // in one split instead of halving repeatedly.
+    let deep = ring_hits(&below, &[[0.5, 0.99], [0.6, 0.99], [0.55, 0.95]], [0.5, 1.0]);
+    assert_eq!(deep.len(), 2, "a deep hole on the pole's side");
+    assert!((deep[0].at[0] - 0.995).abs() < 1e-12 && (deep[1].at[0] - 0.005).abs() < 1e-12, "deep split: {:?}", deep.iter().map(|s| &s.at).collect::<Vec<_>>());
     // Its upper nodes past the ring's ends, its lower one across it: only its sides cross.
     assert_eq!(ring_hits(&below, &[[-0.1, 0.2], [1.1, 0.2], [0.5, -0.1]], [0.5, 1.0]).len(), 2, "a hole reaching over the ring");
     assert!(ring_hits(&[[0.5, 0.0]], &[], [0.5, f64::NAN]).is_empty(), "no pole side: no split");
@@ -2832,4 +2837,62 @@ fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
 // A tenth over the chord: the farthest point may lie between the places looked at.
         assert!(worst.0 <= 1.1 * tol, "{what}: {} off the side at {:?}", worst.0, worst.1);
     }
+}
+
+/// SolidCraft #41672: a cylinder of radius 10 with a ball of radius 2.5 centred just outside its
+/// top rim at 45° (`(7.0711, 7.0711, 0)`, 0.000046 mm outside) leaves the ball's south pole on the
+/// face just clear of the cylinder wall. When optional Ruppert shaping splits the wall edge closer
+/// to the pole on its last split round, the pole cap must still shrink clear of the boundary rather
+/// than colliding with it ("boundary crosses itself").
+#[test]
+fn a_ball_centred_just_outside_a_cylinder_rim_meshes_closed() {
+    use solidcore_ops::sweep::{Curve, DraftCorner, extrude};
+    let seam = 0.6131;
+    let make_cyl = || {
+        let circle = Curve::Arc {
+            center: [0.0, 0.0, -10.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: seam,
+            end: seam + std::f64::consts::TAU,
+        };
+        extrude(&[circle], [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), true).expect("cyl")
+    };
+    let check = |label: &str, center: [f64; 3], op: BooleanOp, size: f64, expected_vol: Option<f64>| {
+        let ball = make_sphere(center, 2.5).expect("ball");
+        let joined = boolean(make_cyl(), ball, op).expect(label).expect("body");
+        let b = record(&joined);
+        let spec = MeshSpec::chord((size * 2e-4).max(1e-3));
+        let (plan, stats) = crate::mesh_with_planar(&b, &spec, FaceModes::default(), size, None).expect(label);
+        assert!(stats.unmeshed.is_empty(), "{label}: {:?}", stats.unmeshed);
+        let (m, refused) = plan.evaluate();
+        assert!(refused.is_empty(), "{label}: {refused:?}");
+        assert_nothing_folds(&m, label);
+        let (w, refused) = plan.welded().expect("welded");
+        assert!(refused.is_empty(), "{label}: {refused:?}");
+        assert_closed(&w, label);
+        if let Some(want) = expected_vol {
+            let vol: f64 = w
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                    dot([a.x, a.y, a.z], cross([b.x, b.y, b.z], [c.x, c.y, c.z])) / 6.0
+                })
+                .sum();
+            assert!((vol - want).abs() < 2.0, "{label}: volume {vol} vs expected {want}");
+        }
+    };
+    // Exact #41672 case (size matches SolidCraft's edge-sampled `span_of` diagonal) and nearby
+    // rim offsets just outside the cylinder wall.
+    check("issue 41672 exact", [7.0711, 7.0711, 0.0], BooleanOp::Union, 27.44017191061942, Some(3191.44848));
+    for &(off, label) in &[(1e-5, "10um outside"), (1e-4, "100um outside"), (1e-3, "1mm outside")] {
+        let c = (10.0 + off) * std::f64::consts::FRAC_1_SQRT_2;
+        check(label, [c, c, 0.0], BooleanOp::Union, 27.44017191061942, None);
+    }
+    // For a cut, the south pole survives on the pocket face when the ball centre lies just inside
+    // the cylinder rim (symmetric to a join centred just outside the rim).
+    let inside = (10.0 - 4.6e-5) * std::f64::consts::FRAC_1_SQRT_2;
+    check("issue 41672 cut inside rim", [inside, inside, 0.0], BooleanOp::Subtract, 27.44017191061942, None);
 }

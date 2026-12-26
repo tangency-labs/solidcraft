@@ -5751,6 +5751,28 @@ mod tests {
         assert!(m2.state().bodies[0].body.is_closed_mesh());
     }
 
+    /// #41672: a cylinder with a ball centred 0.000046 mm outside its top rim at 45° exports
+    /// closed STL and 3MF at `Standard` quality instead of failing with "boundary crosses itself".
+    #[test]
+    fn cylinder_with_ball_near_rim_exports_closed_stl_and_3mf() {
+        let cyl = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::Z, 10.0, 10.0).unwrap();
+        let ball = solidcraft_kernel::sphere(Vec3::new(7.0711, 7.0711, 0.0), 2.5).unwrap();
+        let solid = solidcraft_kernel::boolean(&cyl, &ball, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+        let mut st = (*model().1.state()).clone();
+        st.bodies[0].body = solid;
+
+        let (stl, _) = export_with_parts_noted(&st, &[], &[], Format::STL_BINARY, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        assert_stl_closed(&stl, "issue-41672-stl");
+        let vol = stl_volume(&stl);
+        assert!((vol - 3191.44848).abs() < 2.0, "expected volume ~3191.45, got {vol}");
+
+        let (threemf, _) = export_with_parts_noted(&st, &[], &[], Format::THREE_MF, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        let (raw_objs, raw_notes) = read_3mf(&threemf).unwrap();
+        assert!(raw_notes.is_empty(), "{raw_notes:?}");
+        assert_eq!(raw_objs.len(), 1);
+        assert_mesh_closed(&raw_objs[0].positions, &raw_objs[0].triangles, true, "issue-41672-3mf");
+    }
+
     /// #20804: the same thin planar crescent solid exports closed with zero `solidcore-tess`
     /// boundary refusals or `f32` folds at chord `0.0061` (exterior slit) and chord `0.012`
     /// (pinched crescent tip lobe) to STL and 3MF.

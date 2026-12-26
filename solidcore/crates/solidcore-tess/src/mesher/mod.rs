@@ -183,6 +183,10 @@ pub(crate) enum Sides {
     /// It may not: the rounds of splitting ran out ([`MAX_SPLIT_ROUNDS`]); where that leaves
     /// it short, the face is named ([`crate::ShapeLimit::Rounds`]).
     Exhausted,
+    /// Optional shaping stopped (recording the given [`crate::ShapeLimit`]), while obstructed
+    /// pole-cap rings may still split their pole-adjacent sides to clear the face boundary
+    /// ([`ring_off_boundary`], [`ring_on_boundary`]).
+    ClearCaps(crate::ShapeLimit),
     /// An incident edge reached the node limit during optional shaping.
     EdgeNodes,
     /// It does not ask to: the face is meshed as its columns ([`Columns::Shared`]).
@@ -207,6 +211,11 @@ enum Columns {
 /// Rounds of putting the boundary sides the mesh path's shaping splits on their edges and
 /// planning the faces of those edges again.
 const MAX_SPLIT_ROUNDS: usize = 16;
+
+/// Extra rounds after [`MAX_SPLIT_ROUNDS`] reserved strictly for shrinking obstructed pole-cap
+/// rings clear of the face boundary ([`ring_off_boundary`], [`ring_on_boundary`]): optional
+/// shaping is off during these rounds, so only pole-adjacent edges can still be split.
+const MAX_CAP_ROUNDS: usize = 8;
 
 /// A face planned: its plan, or on the mesh path the boundary sides its shaping split.
 pub(crate) enum Planned {
@@ -435,13 +444,24 @@ fn plan_with_stations(
         faces.iter().map(|_| None).collect();
     // The faces whose shaping split only sides on no edge: planned with their sides whole.
     let mut kept = vec![false; faces.len()];
+    let mut cap_kept = vec![false; faces.len()];
     let mut capped = vec![false; faces.len()];
     let mut columns = vec![Columns::Own; faces.len()];
     let mut todo: Vec<usize> = (0..faces.len()).collect();
-    // One round past the last that splits sides: for the faces found there to want their columns.
-    for round in 0..=MAX_SPLIT_ROUNDS + 1 {
+    // After `MAX_SPLIT_ROUNDS`, optional shaping stops, while up to `MAX_CAP_ROUNDS` further
+    // rounds remain for clearing obstructed pole-cap rings; one round past that is for faces
+    // found to want their columns.
+    for round in 0..=MAX_SPLIT_ROUNDS + MAX_CAP_ROUNDS + 1 {
         let whole = round >= MAX_SPLIT_ROUNDS;
-        let last = round > MAX_SPLIT_ROUNDS;
+        let cap_done = round >= MAX_SPLIT_ROUNDS + MAX_CAP_ROUNDS;
+        let last = round > MAX_SPLIT_ROUNDS + MAX_CAP_ROUNDS;
+        let caps_only: Vec<bool> = (0..faces.len())
+            .map(|fi| {
+                whole
+                    || capped.get(fi) == Some(&true)
+                    || kept.get(fi).copied().unwrap_or(true)
+            })
+            .collect();
         let done = crate::par::map(
             "face tessellation",
             &todo,
@@ -450,14 +470,27 @@ fn plan_with_stations(
                 let own = columns.get(fi) == Some(&Columns::Own);
                 let purpose = match shape {
                     Some(shape) => {
+                        let can_clear_cap = !cap_done && !cap_kept.get(fi).copied().unwrap_or(true);
                         let sides = if columns.get(fi) == Some(&Columns::Shared) {
                             Sides::Columns
                         } else if capped.get(fi) == Some(&true) {
-                            Sides::EdgeNodes
+                            if can_clear_cap {
+                                Sides::ClearCaps(crate::ShapeLimit::EdgeNodes)
+                            } else {
+                                Sides::EdgeNodes
+                            }
                         } else if whole {
-                            Sides::Exhausted
+                            if can_clear_cap {
+                                Sides::ClearCaps(crate::ShapeLimit::Rounds)
+                            } else {
+                                Sides::Exhausted
+                            }
                         } else if kept.get(fi).copied().unwrap_or(true) {
-                            Sides::Kept
+                            if can_clear_cap {
+                                Sides::ClearCaps(crate::ShapeLimit::SidesOnNoEdge)
+                            } else {
+                                Sides::Kept
+                            }
                         } else {
                             Sides::Split
                         };
@@ -501,7 +534,11 @@ fn plan_with_stations(
                         .get(fi)
                         .map_or_else(Vec::new, |f| on_edges(f, &nodes, &sides));
                     if on.is_empty() {
-                        if let Some(k) = kept.get_mut(fi) {
+                        if caps_only.get(fi).copied().unwrap_or(false) {
+                            if let Some(k) = cap_kept.get_mut(fi) {
+                                *k = true;
+                            }
+                        } else if let Some(k) = kept.get_mut(fi) {
                             *k = true;
                         }
                         again.push(fi);
@@ -520,15 +557,37 @@ fn plan_with_stations(
         let (mut moved, mut lost): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
         for (e, ts) in &split {
             let fs = edge_faces.get(*e).map_or(&[][..], Vec::as_slice);
+            let before_len = nodes.get(*e).map_or(0, |n| n.points.len());
             let inserted = nodes
                 .get_mut(*e)
                 .map_or(Ok(true), |n| edges::insert_at(b, *e, n, ts));
             match inserted {
-                Ok(true) => moved.extend(fs),
+                Ok(true) => {
+                    let grew = nodes.get(*e).is_some_and(|n| n.points.len() > before_len);
+                    if grew {
+                        moved.extend(fs);
+                    } else {
+                        for &fi in fs {
+                            if caps_only.get(fi).copied().unwrap_or(false) {
+                                if let Some(k) = cap_kept.get_mut(fi) {
+                                    *k = true;
+                                }
+                            } else if let Some(k) = kept.get_mut(fi) {
+                                *k = true;
+                            }
+                        }
+                        again.extend(fs);
+                    }
+                }
                 Ok(false) => {
                     // Shape refinement is optional. Replan both sides against the same,
                     // unchanged boundary, even if another incident edge moves this round.
                     for &fi in fs {
+                        if caps_only.get(fi).copied().unwrap_or(false)
+                            && let Some(k) = cap_kept.get_mut(fi)
+                        {
+                            *k = true;
+                        }
                         if let Some(limit) = capped.get_mut(fi) {
                             *limit = true;
                         }
@@ -564,6 +623,9 @@ fn plan_with_stations(
         for pass in 0..=passes {
             for &fi in &fresh {
                 if let Some(k) = kept.get_mut(fi) {
+                    *k = false;
+                }
+                if let Some(k) = cap_kept.get_mut(fi) {
                     *k = false;
                 }
                 let rebuilt = match (faces.get(fi), evals.get(fi), params.get(fi)) {
@@ -672,6 +734,9 @@ fn plan_with_stations(
                         .filter(|fi| left.get(**fi).is_some_and(Option::is_none))
                     {
                         if let Some(k) = kept.get_mut(fi) {
+                            *k = false;
+                        }
+                        if let Some(k) = cap_kept.get_mut(fi) {
                             *k = false;
                         }
                         again.push(fi);
@@ -4208,44 +4273,86 @@ fn ring_off_boundary(
     let crossed = run.iter().any(|&x| x * pole_side < 0.0);
     let ours = |k: usize| k == cap.before || k == cap.after || cap.copies.contains(&k);
     let inside = |t: f64| t > 0.0 && t < span;
-    let near = || {
-        ranges
-            .iter()
-            .flat_map(|r| r.clone())
-            .filter(|k| !ours(*k))
-            .filter_map(|k| uvs.get(k).copied())
-            .any(|q| inside(along(q)) && !(across(q) * pole_side < 0.0))
+    let mut cuts = crossed;
+    // Deepest penetration `s = across(q) / pole_side` in `[0, 1)` of any offending boundary point
+    // toward the pole (`0` on the ring line, `1` at the pole): placing the new ring at
+    // `0.5 * (1 - deepest)` clears a close boundary in one round instead of halving repeatedly.
+    let mut deepest = 0.0_f64;
+    let mut past_pole = false;
+    let mut record = |s: f64| {
+        cuts = true;
+        if !(s.is_finite() && s < 1.0) {
+            past_pole = true;
+        } else if s > deepest {
+            deepest = s;
+        }
     };
+    for q in ranges
+        .iter()
+        .flat_map(|r| r.clone())
+        .filter(|k| !ours(*k))
+        .filter_map(|k| uvs.get(k).copied())
+    {
+        let t = along(q);
+        let x = across(q);
+        if !(x * pole_side < 0.0) && (inside(t) || (x * pole_side > 0.0 && t >= 0.0 && t <= span))
+        {
+            record(x / pole_side);
+        }
+    }
     // A side of a loop that crosses the ring inside its span, though both its ends lie past the
     // ring's ends or across it (a hole reaching over the ring between its nodes). Sides with an
     // end at the ring's ends or on the run are the cap's own.
-    let over = || {
-        ranges.iter().any(|r| {
-            let n = r.len();
-            (0..n).any(|k| {
-                let (i, j) = (r.start + k, r.start + (k + 1) % n);
-                let (Some(&p), Some(&q)) = (uvs.get(i), uvs.get(j)) else {
-                    return false;
-                };
-                let (x, y) = (across(p), across(q));
-                if ours(i) || ours(j) || !(x * y < 0.0) {
-                    return false;
-                }
-                let f = x / (x - y);
-                inside(along([p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f]))
-            })
-        })
-    };
-    let cuts = crossed || near() || over();
+    for r in ranges {
+        let n = r.len();
+        for k in 0..n {
+            let (i, j) = (r.start + k, r.start + (k + 1) % n);
+            let (Some(&p), Some(&q)) = (uvs.get(i), uvs.get(j)) else {
+                continue;
+            };
+            let (x, y) = (across(p), across(q));
+            if ours(i) || ours(j) || !(x * y < 0.0) {
+                continue;
+            }
+            let f = x / (x - y);
+            if !inside(along([p[0] + (q[0] - p[0]) * f, p[1] + (q[1] - p[1]) * f])) {
+                continue;
+            }
+            // Clip the segment to `0 <= along <= span` to measure its deepest excursion toward the
+            // pole inside the ring's span.
+            let (tp, tq) = (along(p), along(q));
+            let (mut u0, mut u1) = (0.0_f64, 1.0_f64);
+            if tq > tp {
+                u0 = u0.max(-tp / (tq - tp));
+                u1 = u1.min((span - tp) / (tq - tp));
+            } else if tq < tp {
+                u0 = u0.max((span - tp) / (tq - tp));
+                u1 = u1.min(-tp / (tq - tp));
+            }
+            let s_at = |u: f64| (x + u * (y - x)) / pole_side;
+            record(s_at(u0).max(s_at(u1)).max(0.0));
+        }
+    }
     if !cuts {
         return Vec::new();
     }
-    into_pole(cap, fixed)
+    let keep = if !past_pole && deepest.is_finite() && deepest < 1.0 {
+        (0.5 * (1.0 - deepest)).clamp(1e-5, 0.5)
+    } else {
+        0.5
+    };
+    into_pole_at(cap, fixed, keep)
 }
 
 /// The sides of `cap` from the nodes either side of its pole to the pole, each to be split at its
 /// middle on its edge, so the next plan's ring passes inside the face.
 fn into_pole(cap: &PoleCap, fixed: &[Vec3]) -> Vec<SplitSide> {
+    into_pole_at(cap, fixed, 0.5)
+}
+
+/// The sides of `cap` from the nodes either side of its pole to the pole, each split at fraction
+/// `keep` of its length from the pole (`0 < keep <= 0.5`).
+fn into_pole_at(cap: &PoleCap, fixed: &[Vec3], keep: f64) -> Vec<SplitSide> {
     let (Some(&c0), Some(&cm)) = (cap.copies.first(), cap.copies.last()) else {
         return Vec::new();
     };
@@ -4261,12 +4368,12 @@ fn into_pole(cap: &PoleCap, fixed: &[Vec3]) -> Vec<SplitSide> {
         SplitSide {
             from: before,
             to: first,
-            at: vec![0.5],
+            at: vec![1.0 - keep],
         },
         SplitSide {
             from: last,
             to: after,
-            at: vec![0.5],
+            at: vec![keep],
         },
     ]
 }
@@ -4788,20 +4895,23 @@ fn plan_face_split(
         } else {
             shape.min_angle.to_radians()
         };
-        if shape.sides == Sides::Split {
+        if matches!(shape.sides, Sides::Split | Sides::ClearCaps(_)) {
+            let allow_reach = shape.sides == Sides::Split;
             let far: Vec<SplitSide> = caps
                 .iter()
                 .map(|cap| {
-                    let (turn, pole, _, _) = ring_turn(s, cap, &uvs, &fixed)?;
-                    let reach = ring_reach(
-                        tol,
-                        size::local(h, shape.size_at, pole),
-                        turn,
-                        ring_segments(turn, ring_angle),
-                    );
-                    let far = ring_too_far(cap, &fixed, reach);
-                    if !far.is_empty() {
-                        return Ok(far);
+                    if allow_reach {
+                        let (turn, pole, _, _) = ring_turn(s, cap, &uvs, &fixed)?;
+                        let reach = ring_reach(
+                            tol,
+                            size::local(h, shape.size_at, pole),
+                            turn,
+                            ring_segments(turn, ring_angle),
+                        );
+                        let far = ring_too_far(cap, &fixed, reach);
+                        if !far.is_empty() {
+                            return Ok(far);
+                        }
                     }
                     let off = ring_off_boundary(cap, &uvs, &fixed, &ranges);
                     // A ring on the boundary by construction, whatever the rounding of the
@@ -5006,6 +5116,7 @@ fn plan_face_split(
             Sides::Split => None,
             Sides::Kept => Some(crate::ShapeLimit::SidesOnNoEdge),
             Sides::Exhausted => Some(crate::ShapeLimit::Rounds),
+            Sides::ClearCaps(limit) => Some(limit),
             Sides::EdgeNodes | Sides::Columns => Some(crate::ShapeLimit::EdgeNodes),
         };
         // How far a flat point lies off the surface: from the point of its parameters, or off a ball
