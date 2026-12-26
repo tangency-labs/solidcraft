@@ -131,6 +131,7 @@ use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreati
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+use crate::surface::surface::assert_valid::fails_internal_pole_test;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -6267,15 +6268,40 @@ pub(super) fn extension_of(
         }
         _ => base,
     };
-    let refused = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
+    let made = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
         // (work given up, a cancel or a proof's budget spent, never becomes another surface)
-        Err(e) if !e.is_unported_or_cancelled() => e,
-        made => return made,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(made) if !blend_has_internal_pole(kernel, &made)? => return Ok(made),
+        made => made,
     };
     // the offset of a blend, as the offset of its net
-    match offset_of_net(kernel, base)? {
-        Some(net) => super::reach::carried_on_by_margin(kernel, &net, margin, round),
-        None => Err(refused),
+    let Some(net) = offset_of_net(kernel, base)? else {
+        return made;
+    };
+    match super::reach::carried_on_by_margin(kernel, &net, margin, round) {
+        Err(e) if !e.is_unported_or_cancelled() => made,
+        carried => carried,
+    }
+}
+
+/// Whether the blend that `s` is an offset of has a net the check refuses for a row drawn into a
+/// point inside it (`SmBSplineSurface` test #2). Near where a varying radius runs down to nothing
+/// a blend's definition is carried on in ever shorter spans, until their rows all but coincide
+/// (solidcraft#40953). `false` for any other surface.
+///
+/// # Errors
+///
+/// Those of the test.
+fn blend_has_internal_pole(kernel: &Kernel, s: &Surface) -> Result<bool> {
+    let mut at = s;
+    while let SurfaceKind::OffsetSurface(o) = at.kind() {
+        at = o.base_surface();
+    }
+    match at.kind() {
+        SurfaceKind::ProceduralBlend(pb) => {
+            fails_internal_pole_test(kernel, &Surface::from(pb.net.clone()))
+        }
+        _ => Ok(false),
     }
 }
 
