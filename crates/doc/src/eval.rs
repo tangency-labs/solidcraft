@@ -4979,6 +4979,15 @@ impl FeatureResult {
         self.state.cut_splits.get(&self.id).map(|split| split.note(&self.state))
     }
 
+    /// How many pieces a cut that split bodies made of them, without the volumes that
+    /// [`FeatureResult::cut_split_note`] measures. `None` when it split none.
+    pub fn cut_split_pieces(&self) -> Option<usize> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        self.state.cut_splits.get(&self.id).map(|split| split.0.iter().map(|(_, pieces)| pieces.len()).sum())
+    }
+
     /// What the command that made or edited a Cell Grid says of its size: a grid of more than
     /// [`cell_grid::SLOW_CUT_CELLS`] cells takes a while to cut. Not the feature's warning, which stays on its
     /// timeline row until something is changed: nothing is wrong with a large grid (#32143).

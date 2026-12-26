@@ -464,6 +464,8 @@ fn a_wheel_whose_file_left_the_step_out_keeps_the_names_of_its_rebuild() {
     let reply = run(&mut s, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
     let warned = reply["warnings"].to_string();
     assert!(warned.contains("Wheel is kept as it was saved") && warned.contains("Wheel (1) is kept as it was saved"), "{reply}");
+    // Each by its feature, as the reply lists the warnings of the features.
+    assert!(reply["warnings"].as_array().unwrap().iter().all(|w| w["feature"].is_string() && w["warning"].is_string()), "{reply}");
 }
 
 /// #37253: `spoked-wheel-4-0.70.0.sc`, saved by SolidCraft 0.70.0: the same wheel with 4 spokes,

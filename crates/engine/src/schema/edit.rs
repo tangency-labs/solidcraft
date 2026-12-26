@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_doc::ids::ObjectId;
 
 use super::check::{located, whole};
+use super::parameters::WarnedFeature;
 use super::types::{not_blank_pattern, present};
 use crate::PickMode;
 
@@ -914,9 +915,13 @@ pub struct TimelineEditResult {
     /// Features that worked before the edit and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
+    /// The features whose warning the edit gave, changed or ended. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<WarnedFeature>,
     /// That a loft saved leaning off its guide rails follows them after this edit, or that a
     /// reduced fillet, kept at the radius an older version saved it with, gets the size this
-    /// version builds. Absent otherwise.
+    /// version builds. Also each cut that the edit makes split a body, or split it into more
+    /// pieces, with the pieces' names and volumes. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -2517,6 +2522,81 @@ mod tests {
             let again = s.execute(command, &params).unwrap();
             assert!(s.model.result(cut_id).unwrap().error.is_some());
             assert!(again.get("failing").is_none(), "{command}: {again}");
+        }
+    }
+
+    /// An edit that leaves a joined wall floating names the wall and its warning (#36378), as
+    /// `parameters.change` does: once when it gives the warning, not while the warning stays, and
+    /// with `null` when it ends.
+    #[test]
+    fn an_edit_that_leaves_a_joined_wall_floating_lists_its_warning() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "length": 40, "width": 20, "height": 10})).unwrap();
+        let wall = json!({"name": "Wall", "corner": [10, 5, 9], "length": 4, "width": 10, "height": 10, "operation": "join", "targets": "Plate"});
+        let wall = s.execute("solid.box", &wall).unwrap()["feature"].as_u64().unwrap();
+        let mut edit = |height: u32| {
+            let reply = s.execute("timeline.edit", &json!({"feature": "Base", "set": {"height": height}})).unwrap();
+            matches(output_schema_for::<TimelineEditResult>(), "timeline.edit", &reply);
+            (reply, s.model.result(wall).unwrap().warning.clone())
+        };
+        let (reply, warning) = edit(12);
+        assert!(warning.is_none() && reply.get("warnings").is_none(), "still one piece: {reply}");
+        let (reply, warning) = edit(5);
+        assert!(warning.as_ref().is_some_and(|w| w.contains("`Plate` is now in 2 separate pieces")), "{warning:?}");
+        assert_eq!(reply["warnings"], json!([{"feature": "Wall", "warning": warning}]), "{reply}");
+        let (reply, still) = edit(6);
+        assert!(still == warning && reply.get("warnings").is_none(), "the same warning as before: {still:?} {reply}");
+        let (reply, warning) = edit(10);
+        assert_eq!((&reply["warnings"], warning), (&json!([{"feature": "Wall", "warning": null}]), None), "{reply}");
+    }
+
+    /// An edit that makes a cut split its body says so in `note` (#36378), with the cut's name and
+    /// the pieces: when the plate gets thinner than the slot is deep, and when the slot itself is
+    /// made deeper. It is not said again while the body stays split, nor when it is whole again.
+    #[test]
+    fn an_edit_that_makes_a_cut_split_the_body_says_so_in_its_note() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"name": "Base", "body_name": "Plate", "length": 40, "width": 20, "height": 10})).unwrap();
+        let slot = json!({"name": "Slot", "corner": [18, -1, -1], "length": 4, "width": 22, "height": 6, "operation": "cut", "targets": "Plate"});
+        s.execute("solid.box", &slot).unwrap();
+        let split = |mm3: u32| json!(format!("Slot: the cut split `Plate` into 2 bodies: `Plate` ({mm3} mm³), `Plate (1)` ({mm3} mm³)"));
+        // Each piece is 18 x 20 mm, as high as the plate.
+        for (feature, height, note) in [
+            ("Base", 4, split(1440)),
+            ("Base", 3, Value::Null),
+            ("Base", 10, Value::Null),
+            ("Slot", 12, split(3600)),
+            ("Slot", 13, Value::Null),
+            ("Slot", 6, Value::Null),
+        ] {
+            let reply = s.execute("timeline.edit", &json!({"feature": feature, "set": {"height": height}})).unwrap();
+            assert_eq!(reply["note"], note, "{feature} {height}: {reply}");
+            assert!(reply.get("warnings").is_none(), "a split is no warning: {reply}");
+            matches(output_schema_for::<TimelineEditResult>(), "timeline.edit", &reply);
+        }
+    }
+
+    /// In a run of edits a batch evaluates once, the last edit's reply lists the warnings the whole
+    /// run gave, also when that edit evaluates the ones before it first, as one of an extrude does.
+    #[test]
+    fn the_last_edit_of_a_run_lists_the_warnings_the_run_gave() {
+        for last in [json!({"feature": "Base", "set": {"height": 7}}), json!({"feature": "Pad", "set": {"extent": {"distance": "7"}}})] {
+            let (mut s, _) = timeline_session(ParamCheck::Strict);
+            for box_params in [
+                json!({"name": "Plate", "body_name": "Slab", "corner": [100, 0, 0], "length": 20, "width": 20, "height": 10}),
+                json!({"name": "Wall", "corner": [105, 5, 9], "length": 4, "width": 10, "height": 10, "operation": "join", "targets": "Slab"}),
+            ] {
+                s.execute("solid.box", &box_params).unwrap();
+            }
+            s.set_defer_edit_refreshes(true);
+            let first = s.execute("timeline.edit", &json!({"feature": "Plate", "set": {"height": 5}})).unwrap();
+            s.set_defer_edit_refreshes(false);
+            assert!(first.get("warnings").is_none(), "not evaluated yet: {first}");
+            let reply = s.execute("timeline.edit", &last).unwrap();
+            let listed = reply["warnings"].as_array().unwrap_or_else(|| panic!("{last}: {reply}"));
+            assert_eq!(listed.len(), 1, "{last}: {reply}");
+            assert_eq!(listed[0]["feature"], "Wall", "{last}: {reply}");
+            assert!(listed[0]["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{last}: {reply}");
         }
     }
 

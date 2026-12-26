@@ -623,9 +623,9 @@ pub(crate) fn warn(id: &str, reply: &mut Value, doc: &Document, bodies: &[String
             "{body} is kept as it was saved, so this change to the features before it does not show in it; {CMD} {{\"bodies\": [{}]}} shows the rebuilt body instead",
             json!(body)
         );
-        // `parameters.change` lists its warnings by feature.
+        // `parameters.change` and `timeline.edit` list their warnings by feature.
         let base = kept.iter().find(|k| k.body == *body).and_then(|k| doc.feature(k.base));
-        warnings.push(match base.filter(|_| id == "parameters.change") {
+        warnings.push(match base.filter(|_| matches!(id, "parameters.change" | "timeline.edit")) {
             Some(base) => json!({ "feature": base.name, "warning": text }),
             None => json!(text),
         });
