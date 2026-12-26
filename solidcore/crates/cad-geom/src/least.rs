@@ -1,8 +1,11 @@
 //! Where a function of one parameter is least: by golden-section search between two parameters,
-//! and in every dip of a range.
+//! in every dip of a range, and along a curve, open or closed, where it comes nearest a point.
 //!
 //! A search along the function's own values comes to the bottom of a dip however shallow it is,
 //! where a search that steps by the slope hardly moves.
+
+use crate::vec_geom::Vec3Geom as _;
+use cad_values::Vec3;
 
 /// The parameter in `[lo, hi]` where `f` is least, and its value there, by golden-section search in
 /// `steps` steps, each of which keeps 0.618 of the bracket: a minimum of `f` in the bracket, the
@@ -72,6 +75,63 @@ pub fn dips(f: &dyn Fn(f64) -> Option<f64>, [lo, hi]: [f64; 2], samples: u32) ->
         out.push(found.filter(|found| found.1 < here.1).unwrap_or(here));
     }
     out
+}
+
+/// The parameter in `[t0, t1]` where the curve `point` comes nearest `p`: the nearest of its points
+/// at `samples` even steps, or that at `near` where it has one, narrowed between its neighbours a
+/// step to either side. The ends count. On a closed curve, whose ends are no more than
+/// `closed_within` apart, a neighbour may lie past the seam, at the other end of the parameters. A
+/// place without a point is as far as can be.
+///
+/// The bracket's middle is given, after steps that read both places anew: the points that distances
+/// between bodies are told with hang on it to the last bit, so it is not [`narrowed`].
+#[must_use]
+pub fn nearest_on_curve(
+    point: &dyn Fn(f64) -> Option<Vec3>,
+    [t0, t1]: [f64; 2],
+    p: Vec3,
+    samples: u32,
+    near: Option<f64>,
+    closed_within: f64,
+) -> Option<f64> {
+    let dist = |t: f64| point(t).map_or(f64::INFINITY, |q| q.dist(p));
+    let step = (t1 - t0) / f64::from(samples.max(1));
+    let start = match near {
+        Some(t) if dist(t).is_finite() => t,
+        _ => (0..=samples.max(1))
+            .map(|k| t0 + step * f64::from(k))
+            .min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?,
+    };
+    let golden = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let middle = |mut lo: f64, mut hi: f64| {
+        for _ in 0..DIP_STEPS {
+            let (x, y) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
+            if dist(x) <= dist(y) {
+                hi = y;
+            } else {
+                lo = x;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let (lo, hi) = (start - step, start + step);
+    // The neighbour the search would miss, past the seam.
+    let past_seam = if lo < t0 {
+        Some(t1 - step)
+    } else {
+        (hi > t1).then_some(t0)
+    };
+    let closed = || {
+        let ends = point(t0).zip(point(t1));
+        ends.is_some_and(|(a, b)| a.dist(b) <= closed_within)
+    };
+    let past_seam = past_seam
+        .filter(|_| closed())
+        .map(|lo| middle(lo, lo + step));
+    [middle(lo.max(t0), hi.min(t1)), t0, t1]
+        .into_iter()
+        .chain(past_seam)
+        .min_by(|a, b| dist(*a).total_cmp(&dist(*b)))
 }
 
 /// How far below the last of `falling`, three values read evenly apart, they still come where each
@@ -148,5 +208,52 @@ mod tests {
         assert!(one.len() == 1 && (one[0].0 - 1.0).abs() < 1e-7, "{one:?}");
         assert!(dips(&|_| None, [0.0, 1.0], 32).is_empty());
         assert!(dips(&|_| Some(f64::NAN), [0.0, 1.0], 32).is_empty());
+    }
+
+    /// A circle of radius 10 that starts on +X, and points 12 out, 0.05 and 0.3 to either side of its
+    /// start: each is 2 from the circle, straight in, on whichever side of the seam that is and also
+    /// where the search begins at the start or at the end of it.
+    #[test]
+    fn the_nearest_place_may_lie_past_the_seam_of_a_closed_curve() {
+        let turn = std::f64::consts::TAU;
+        let at = |r: f64, t: f64| Vec3::new(r * t.det_cos(), r * t.det_sin(), 0.0);
+        // A step is a 32nd of the turn, 0.196: from the start 0.3 is out of its reach.
+        let starts = [None, Some(0.0), Some(turn)];
+        let far = &starts[..1];
+        for (angle, starts) in [
+            (0.05, &starts[..]),
+            (-0.05, &starts),
+            (0.3, far),
+            (-0.3, far),
+        ] {
+            for near in starts {
+                let p = at(12.0, angle);
+                let circle = |t: f64| Some(at(10.0, t));
+                let t = nearest_on_curve(&circle, [0.0, turn], p, 32, *near, 1e-9).unwrap();
+                let want = if angle < 0.0 { turn + angle } else { angle };
+                assert!((t - want).abs() < 1e-6, "{angle}, {near:?}: {t}");
+                assert!((at(10.0, t).dist(p) - 2.0).abs() < 1e-12, "{angle}: {t}");
+            }
+        }
+    }
+
+    /// The same circle without its last 1e-4 of a radian, 1e-3 long, is open where its ends have to
+    /// meet to 1e-6: from its start the search goes no further back, and the end is the nearer of the
+    /// two. Where 1e-2 will do it is closed, and the place is found. A line from 0 to 10 along x is
+    /// nearest (-3, 4) at its start, 5 away.
+    #[test]
+    fn an_open_curve_ends_where_it_ends() {
+        let end = std::f64::consts::TAU - 1e-4;
+        let circle = |t: f64| Some(Vec3::new(t.det_cos(), t.det_sin(), 0.0) * 10.0);
+        let p = Vec3::new(0.05_f64.det_cos(), -0.05_f64.det_sin(), 0.0) * 12.0;
+        let found = |within| nearest_on_curve(&circle, [0.0, end], p, 32, Some(0.0), within);
+        assert_eq!(found(1e-6), Some(end));
+        let place = std::f64::consts::TAU - 0.05;
+        assert!((found(1e-2).unwrap() - place).abs() < 1e-6);
+        let line = |t: f64| Some(Vec3::new(t, 0.0, 0.0));
+        let p = Vec3::new(-3.0, 4.0, 0.0);
+        let t = nearest_on_curve(&line, [0.0, 10.0], p, 32, None, 1e-9).unwrap();
+        assert!((0.0..1e-12).contains(&t), "{t}");
+        assert!((line(t).unwrap().dist(p) - 5.0).abs() < 1e-12, "{t}");
     }
 }

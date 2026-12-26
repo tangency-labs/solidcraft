@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use cad_geom::facing::{Core, Spine, nearest_to_balls, same_way_round};
-use cad_geom::least::left_to_fall;
+use cad_geom::least::{left_to_fall, nearest_on_curve};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -202,38 +202,13 @@ impl<'a> DistanceShape<'a> {
         }
     }
 
-    /// The point of edge `i` nearest `p`, with the edge's direction there: the nearest of evenly
-    /// spaced points along it (or the last call's), narrowed between its neighbours by golden
-    /// section on the record curve's own points. On a closed edge a neighbour may lie past the seam,
-    /// at the other end of its parameters.
+    /// The point of edge `i` nearest `p`, with the edge's direction there ([`nearest_on_curve`], from
+    /// the last call's if there was one), on the record curve's own points.
     fn edge_nearest(&self, i: usize, p: Vec3, hint: &mut Hint) -> Option<(Vec3, Vec3)> {
         let (c, [t0, t1]) = self.edge_eval(i)?;
         let (t0, t1) = (*t0, *t1);
-        let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
-        let n = 32;
-        let step = (t1 - t0) / f64::from(n);
-        let start = match hint.t {
-            Some(t) if dist(t).is_finite() => t,
-            _ => (0..=n).map(|k| t0 + step * f64::from(k)).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?,
-        };
-        let golden = 0.5 * (5f64.sqrt() - 1.0);
-        let narrowed = |mut lo: f64, mut hi: f64| {
-            for _ in 0..80 {
-                let (x, y) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
-                if dist(x) <= dist(y) {
-                    hi = y;
-                } else {
-                    lo = x;
-                }
-            }
-            0.5 * (lo + hi)
-        };
-        let (lo, hi) = (start - step, start + step);
-        // The neighbour the search would miss, past the seam of a closed edge.
-        let past_seam = if lo < t0 { Some(t1 - step) } else { (hi > t1).then_some(t0) };
-        let closed = || c.point(t0).zip(c.point(t1)).is_some_and(|(a, b)| a.dist(b) <= 1e-9 * self.body.size().max(1.0));
-        let past_seam = past_seam.filter(|_| closed()).map(|lo| narrowed(lo, lo + step));
-        let t = [narrowed(lo.max(t0), hi.min(t1)), t0, t1].into_iter().chain(past_seam).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?;
+        let closed_within = 1e-9 * self.body.size().max(1.0);
+        let t = nearest_on_curve(&|t| c.point(t), [t0, t1], p, SPINE_SAMPLES, hint.t, closed_within)?;
         hint.t = Some(t);
         let q = c.point(t)?;
         let h = (t1 - t0) * 1e-6;
