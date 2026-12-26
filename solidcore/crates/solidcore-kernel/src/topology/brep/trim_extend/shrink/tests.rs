@@ -12,6 +12,7 @@ use crate::topology::brep::trim_extend::curved::extend_trim_on_surface;
 use crate::topology::brep::trim_extend::extend_trim;
 
 mod narrow;
+mod one_curve;
 mod seam;
 
 const TOL: f64 = 1e-6;

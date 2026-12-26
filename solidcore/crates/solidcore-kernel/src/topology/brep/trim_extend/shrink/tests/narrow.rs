@@ -9,7 +9,7 @@ use crate::surface::plane::Plane;
 
 /// A step of an outline drawn from a point in a direction.
 #[derive(Clone, Copy)]
-enum Go {
+pub(super) enum Go {
     /// Straight on this far.
     On(f64),
     /// A quarter turn to the left or to the right, from tangent to tangent this long: on a plane
@@ -21,7 +21,7 @@ use Go::{Left, On, Right};
 
 /// The points where the steps `go` from `at` in the direction `way` start and end, and between
 /// each two the middle of a straight one or the corner of the tangents of a turn (`true`).
-fn drawn(mut at: [f64; 2], mut way: [f64; 2], go: &[Go]) -> Vec<([f64; 2], bool)> {
+pub(super) fn drawn(mut at: [f64; 2], mut way: [f64; 2], go: &[Go]) -> Vec<([f64; 2], bool)> {
     let mut out = vec![(at, false)];
     for step in go {
         let (len, next, turns) = match *step {
@@ -270,7 +270,7 @@ fn a_closed_edge_with_a_waist_is_pulled_back_half_its_width() {
 /// (0, 10) and y up it: exactly on it. With `u` the tangent of half the angle `x / 10`, a
 /// quadratic of the parameter as `y` is, its point is (-20 u, 10 (1 - u^2), y (1 + u^2)) over
 /// 1 + u^2: rational of degree 6.
-fn on_half_cylinder(drawn: &[([f64; 2], bool)]) -> Curve {
+pub(super) fn on_half_cylinder(drawn: &[([f64; 2], bool)]) -> Curve {
     let choose = |n: usize, i: usize| (0..i).fold(1.0, |c, j| c * (n - j) as f64 / (j + 1) as f64);
     // the product of two polynomials by their Bezier coefficients
     let times = |a: &[f64], b: &[f64]| -> Vec<f64> {

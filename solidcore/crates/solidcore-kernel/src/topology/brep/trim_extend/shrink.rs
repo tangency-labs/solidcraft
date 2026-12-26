@@ -23,6 +23,8 @@
 //!   edge meets beyond it would take the part of the face beside it away. Each corner the walk
 //!   round the loop reaches is judged ([`side_met`]), and such a one is refused; so is an edge
 //!   the picked one runs on into smoothly that never meets the moved edge.
+//! - An edge that is one piece of a curve kept in several edges (an ellipse's quarter, a spline's
+//!   span) is refused ([`parts_a_curve`]): moved alone it would leave the rest of the curve behind.
 //! - The face is built again from its loops' 3D curves on its own surface, facing the way it
 //!   did, and checked valid.
 //! - A closed edge on a face with a seam (the rim of a whole cylinder, of a cone, of any surface
@@ -85,8 +87,10 @@ use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
 
 mod crossings;
+mod one_curve;
 
 use crossings::{bends_within, crosses_nothing, no_corner, pieces_of, MovedLoop};
+use one_curve::parts_a_curve;
 
 const OP: &str = "topology::brep::trim_extend::shrink_trim";
 
@@ -138,7 +142,8 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 /// - `Unsupported`: a vertex loop, an outer loop of two edges, an edge the outer loop runs along
 ///   twice (a seam), a face whose outer loop does not run round it counter-clockwise about its
 ///   normal, an edge curve that cannot be offset, a picked edge with a corner within it (or where
-///   it closes, the loop's only edge), an inner corner at the moved edge's end or a smooth one
+///   it closes, the loop's only edge), a picked edge that is one piece of a curve kept in several
+///   edges ([`parts_a_curve`]), an inner corner at the moved edge's end or a smooth one
 ///   whose next edge never meets it ([`side_met`]), a closed edge that turns at the seam of its
 ///   surface, an edge that ends on the seam with the face going on beside it, a face rebuilt that
 ///   is not valid for any other reason;
@@ -816,6 +821,12 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     let normal = normal_at(k, &surf, &dom, middle)?;
     let straight = plane && is_straight(&picked.curve, tol)?;
     no_corner(k, &picked.curve, &picked.interval, n == 1, distance, tol)?;
+    // told before the edge is moved, as a corner is: at no distance would it build
+    if parts_a_curve(k, (&surf, &dom), plane, outer, (at, 1), tol)? {
+        return Err(unsupported(
+            "it is one piece of a curve kept in several edges, which would have to move together",
+        ));
+    }
     let (v0, v1) = (picked.start(k)?, picked.end(k)?);
 
     // the face's size: no corner lies farther from the moved edge's end along its continuation

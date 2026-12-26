@@ -193,7 +193,7 @@ fn round_at(z: [f64; 9]) -> Curve {
 
 /// The circle of radius 10 sheared up to z = 14 + 0.3 y: its net mapped by it, which maps the curve
 /// with it.
-fn slanted_rim() -> Curve {
+pub(super) fn slanted_rim() -> Curve {
     round_at([14.0, 17.0, 17.0, 17.0, 14.0, 11.0, 11.0, 11.0, 14.0])
 }
 
