@@ -5110,13 +5110,13 @@ mod tests {
         std::fs::write(&path, step).unwrap();
         let needs_repair = "solid 'BlocoTimeout': needs repair before it can be modelled: SMLib's check fails it: ";
         let stopped_note = "stopped waiting for SMLib's check of the imported parts; the check is still running";
-        let timeout_30s = super::file::import_check_timeout_warning(std::time::Duration::from_secs(30));
+        let timeout_30s = crate::cmd::file::import_check_timeout_warning(std::time::Duration::from_secs(30));
         assert_eq!(
             timeout_30s,
             "SMLib's check of the imported parts did not finish within 30 s; returning the import while the check continues in the background"
         );
         let timeout = std::time::Duration::from_millis(30);
-        let timeout_note = super::file::import_check_timeout_warning(timeout);
+        let timeout_note = crate::cmd::file::import_check_timeout_warning(timeout);
 
         let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
         let mut other = Session::default();
@@ -5128,7 +5128,7 @@ mod tests {
 
         let mut s = Session::default();
         assert!(s.answers_import_checks());
-        let r = super::file::with_import_check_wait_timeout_for_tests(timeout, || {
+        let r = crate::cmd::file::with_import_check_wait_timeout_for_tests(timeout, || {
             run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}))
         });
         let id = r["feature"].as_u64().unwrap_or_else(|| panic!("{r}"));
@@ -5148,7 +5148,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             session_stop.stop();
         });
-        let r_stopped = super::file::with_import_check_wait_timeout_for_tests(std::time::Duration::from_secs(5), || {
+        let r_stopped = crate::cmd::file::with_import_check_wait_timeout_for_tests(std::time::Duration::from_secs(5), || {
             run(&mut s_stopped, "file.insert_step", json!({"path": path.to_string_lossy()}))
         });
         stopper.join().unwrap();
