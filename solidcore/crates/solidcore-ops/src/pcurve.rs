@@ -310,7 +310,7 @@ pub struct TrimFace<'a> {
 
 /// A kernel that makes the pcurves of a face's uses that have no closed form, keeping the given
 /// ones: for each loop, every use's pcurve on its edge's interval in its curve's direction.
-pub trait Trims {
+pub trait Trims: Sync {
     /// The pcurves of every loop's uses.
     ///
     /// # Errors
@@ -325,54 +325,130 @@ pub trait Trims {
     }
 }
 
-/// Pcurves made by the kernel's existing bare-use trim construction.
+/// Pcurves made by the kernel's own trim construction, for a file being read: the face goes to
+/// the kernel alone, a sheet with its bare uses untrimmed, and comes back with the trims the
+/// kernel gives them.
+///
+/// The sheet is taken as it is, and the trims' distances from their edges are sampled, not proved,
+/// as SolidCraft's own import does: the reader measures each pcurve against its edge in any case. A
+/// sheet that gives no pcurve of every use on its edge's interval that way, or not within a limit
+/// on the kernel's work, is healed first and asked again. So is one with a pcurve that runs far
+/// ahead of its edge or behind it, and the nearer pcurves are kept. Healing every sheet cost
+/// several times the read (#35994).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KernelTrims;
 
+/// How many times the kernel may check for a stop while it makes a sheet's trims without healing
+/// it: a count of work, the same on every machine. An edge farther off its surface than its
+/// tolerance is halved again and again and never drops onto it. The most a face that trimmed took
+/// among the spring wires of #20575 was 44,828.
+const AS_IT_IS_POLLS: u64 = 80_000;
+
+/// How many times its edge's tolerance a pcurve may be from the edge at the same parameter before
+/// the healed sheet is asked for a nearer one.
+const FAR_FROM_EDGE: f64 = 10.0;
+
 impl Trims for KernelTrims {
     fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
-        use solidcore_record::brep::Loop;
         let (record, bare) = trim_sheet(face)?;
-        let (body, input) =
-            crate::Body::from_record_bare(&record, false, &bare).map_err(|e| e.to_string())?;
-        let (made, output) = body.to_record().map_err(|e| e.to_string())?;
-        let [made_face] = made.faces.as_slice() else {
-            return Err("trim construction did not keep one face".into());
+        let limit = crate::cancel::CancelToken::after_polls(AS_IT_IS_POLLS);
+        let as_it_is = crate::cancel::within(&limit, || sheet_trims(face, &record, &bare, true));
+        if crate::cancel::is_cancelled() {
+            return as_it_is.map(|(trims, _)| trims);
+        }
+        let Ok((trims, gap)) = as_it_is else {
+            return sheet_trims(face, &record, &bare, false).map(|(trims, _)| trims);
         };
-        let uses: Vec<_> = made_face
-            .loops
-            .iter()
-            .flat_map(|l| match l {
-                Loop::Edges { edges } => edges.as_slice(),
-                Loop::Vertex { .. } => &[],
-            })
-            .collect();
-        face.loops
-            .iter()
-            .map(|l| {
-                l.iter()
-                    .map(|u| {
-                        if let Some(pc) = &u.pcurve {
-                            return Ok(pc.clone());
-                        }
-                        let id = input
-                            .edges
-                            .get(u.edge as usize)
-                            .ok_or("input trim edge lost")?;
-                        let edge = output
-                            .edges
-                            .iter()
-                            .position(|e| e == id)
-                            .ok_or("output trim edge lost")?;
-                        uses.iter()
-                            .find(|m| m.edge as usize == edge && m.forward == u.forward)
-                            .map(|m| m.pcurve.clone())
-                            .ok_or_else(|| "trim use lost".into())
-                    })
-                    .collect()
-            })
-            .collect()
+        if gap <= FAR_FROM_EDGE {
+            return Ok(trims);
+        }
+        match sheet_trims(face, &record, &bare, false) {
+            Ok((healed, healed_gap)) if healed_gap <= gap => Ok(healed),
+            Err(e) if crate::cancel::is_cancelled() => Err(e),
+            _ => Ok(trims),
+        }
     }
+}
+
+/// The pcurves of `face`'s uses from the trims the kernel gives its sheet `record`, the uses `bare`
+/// untrimmed ([`trim_sheet`]): the sheet `as_it_is`, or healed first. With them, the most any made
+/// pcurve is from its edge at the same parameter, in the edge's tolerances ([`k::widest_gap`]).
+fn sheet_trims(
+    face: &TrimFace<'_>,
+    record: &solidcore_record::brep::Brep,
+    bare: &[(u32, u32, u32)],
+    as_it_is: bool,
+) -> std::result::Result<(Vec<Vec<Curve2>>, f64), String> {
+    use solidcore_record::brep::Loop;
+    let (body, input) =
+        crate::Body::from_record_bare(record, as_it_is, bare).map_err(|e| e.to_string())?;
+    let (made, output) = body.to_record_sampled().map_err(|e| e.to_string())?;
+    let [made_face] = made.faces.as_slice() else {
+        return Err("trim construction did not keep one face".into());
+    };
+    let uses: Vec<_> = made_face
+        .loops
+        .iter()
+        .flat_map(|l| match l {
+            Loop::Edges { edges } => edges.as_slice(),
+            Loop::Vertex { .. } => &[],
+        })
+        .collect();
+    let on = solidcore_convert::surface(face.nurbs.unwrap_or(face.surface))
+        .ok()
+        .and_then(|s| solidcore::eval::SurfaceEval::new(&s).ok());
+    let mut widest = 0.0_f64;
+    let trims = face
+        .loops
+        .iter()
+        .map(|l| {
+            l.iter()
+                .map(|u| {
+                    if let Some(pc) = &u.pcurve {
+                        return Ok(pc.clone());
+                    }
+                    let id = input
+                        .edges
+                        .get(u.edge as usize)
+                        .ok_or("input trim edge lost")?;
+                    let edge = output
+                        .edges
+                        .iter()
+                        .position(|e| e == id)
+                        .ok_or("output trim edge lost")?;
+                    let made = uses
+                        .iter()
+                        .find(|m| m.edge as usize == edge && m.forward == u.forward)
+                        .map(|m| m.pcurve.clone())
+                        .ok_or("trim use lost")?;
+                    // An edge that runs past its surface's patch is cut back to it: its pcurve is
+                    // then of a part of the edge. The healed sheet's is the caller's to refuse.
+                    let own = face.edges.get(u.edge as usize).ok_or("edge reference")?;
+                    let whole = made
+                        .interval()
+                        .is_some_and(|i| k::on_edge_interval(i, own.interval));
+                    if as_it_is && !whole {
+                        return Err("the kernel trimmed a part of the edge".into());
+                    }
+                    let along = solidcore_convert::curve(own.nurbs.unwrap_or(own.curve))
+                        .ok()
+                        .and_then(|c| solidcore::eval::CurveEval::new(&c).ok());
+                    let gap = match (&on, &along) {
+                        (Some(on), Some(along)) if whole => k::widest_gap(
+                            on,
+                            along,
+                            &solidcore_convert::curve2(&made),
+                            own.tolerance,
+                        ),
+                        _ => f64::INFINITY,
+                    };
+                    widest = widest.max(gap);
+                    Ok(made)
+                })
+                .collect()
+        })
+        .collect::<std::result::Result<_, String>>()?;
+    Ok((trims, widest))
 }
 
 #[allow(clippy::type_complexity)]

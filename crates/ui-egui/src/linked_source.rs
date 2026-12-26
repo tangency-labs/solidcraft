@@ -1058,6 +1058,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    /// #37056: A is a 40 x 40 x 10 box from z = 30, and B is extruded from a 10 x 10 rectangle
+    /// on XY up to A's underside, so B reads A's history. Extract to File on A is off, saying
+    /// what the command says, once the check beside the window has answered. With B a box of a
+    /// given height instead, it stays on.
+    #[test]
+    fn extract_menu_is_off_when_a_later_feature_depends_on_the_component() {
+        for (extent, why) in [(json!({"to": [0, 0, 30]}), Some("Extrude2 depends on the history of A")), (json!({"distance": 30}), None)] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            app.run("solid.extrude", json!({"distance": 10, "start_offset": 30, "operation": "new"})).unwrap();
+            app.run("component.activate", json!({"component": 0})).unwrap();
+            app.run("component.create", json!({"name": "B"})).unwrap();
+            app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [5, 5]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            let mut extrude = extent;
+            extrude["operation"] = json!("new");
+            app.run("solid.extrude", extrude).unwrap();
+            let before = app.session.revision;
+            let target = Target::Component { id: a };
+            let find = |app: &SolveApp| context_menu::entries(app, &target).into_iter().find(|i| i.id == "ui.extractComponent").unwrap();
+            // Building the entry runs no full check: it is on until the menu's own has answered.
+            assert!(find(&app).enabled);
+            app.menu.target = target.clone();
+            app.viewport.context_menu = Some(egui::Pos2::ZERO);
+            let ctx = egui::Context::default();
+            context_menu::refresh_extract_trial(&mut app, &ctx);
+            while app.menu.extract_trial.busy() {
+                std::thread::yield_now();
+                context_menu::refresh_extract_trial(&mut app, &ctx);
+            }
+            let item = find(&app);
+            assert_eq!(item.enabled, why.is_none());
+            assert_eq!(item.tip.as_deref(), why);
+            // Asking changes nothing.
+            assert_eq!(app.session.revision, before);
+            assert!(!app.session.doc.links.contains_key(&a));
+        }
+    }
+
     #[test]
     fn extract_offers_to_link_identical_copies() {
         let folder = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-extract-copies-ui-{}", std::process::id()));

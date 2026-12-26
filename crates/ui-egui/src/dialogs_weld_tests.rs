@@ -580,6 +580,131 @@ fn weld_panel_saves_the_bead_colour_and_the_texture_switch() {
     assert_eq!((state.panel.bead_colour.as_str(), state.panel.plain_texture), ("#C81E1E", true));
 }
 
+/// W120: an edit of a weld's look alone (its bead's colour, its symbol's tail) keeps the beads it has,
+/// in the preview and once placed, with its picks as saved; an edit of its size builds it again.
+#[test]
+fn weld_edited_in_its_look_only_keeps_its_beads() {
+    let mut app = app();
+    let id = tee_weld(&mut app, 0);
+    let picks = app.session.doc.welds[0].settings.picks.clone();
+    let bead = |app: &SolveApp| {
+        let world = crate::open_meshing::shown_world(app);
+        world.bodies.iter().find(|b| app.session.weld_of_body(&b.name) == Some(id)).expect("its bead").body.clone()
+    };
+    let before = bead(&app);
+    edit(&mut app, id);
+    let mut d = app.dialog.take().expect("Edit Weld opens the Weld panel");
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    assert_eq!(state.preview.0.lock().unwrap().beads[0].body.solid_id(), before.solid_id(), "the preview is the bead it has");
+    state.panel.bead_colour = "#c81e1e".into();
+    state.panel.tail_text = "see note 3".into();
+    app.run("weld.create", request(&d).unwrap()).unwrap();
+    let after = bead(&app);
+    assert_eq!(after.solid_id(), before.solid_id(), "not built again");
+    assert_eq!(after.color(), Some([0xc8, 0x1e, 0x1e].map(|c: u8| f32::from(c) / 255.0)));
+    let saved = &app.session.doc.welds[0].settings;
+    assert_eq!((saved.tail_text.as_deref(), &saved.picks), (Some("see note 3"), &picks));
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.size.a = "4".into();
+    app.run("weld.create", request(&d).unwrap()).unwrap();
+    assert_ne!(bead(&app).solid_id(), before.solid_id(), "another size is another bead");
+}
+
+/// W121: with Tangent Chain on, the previewed weld is the weld Done places, the edges its chain
+/// brings with it, so Done builds nothing on the window thread.
+#[test]
+fn weld_with_a_tangent_chain_is_placed_as_previewed() {
+    let mut app = app();
+    app.run("solid.box", json!({"length":80,"width":80,"height":8,"corner":[-40,-40,-8],"operation":"new","body_name":"Base"})).unwrap();
+    app.run("solid.box", json!({"length":40,"width":40,"height":30,"corner":[-20,-20,0],"operation":"new","body_name":"Post"})).unwrap();
+    let upright = json!([[20, 20, 15], [-20, 20, 15], [-20, -20, 15], [20, -20, 15]]);
+    app.run("solid.fillet", json!({"body":"Post","edges":upright,"radius":5})).unwrap();
+    let foot = [20.0, 0.0, 0.0];
+    let index = app.session.world_state().unwrap().body("Post").unwrap().body.nearest_edge(foot.into(), 1e-6).unwrap().unwrap().0;
+    let p = json!({"weld_type":"fillet","size":{"a":3},"tangent_chain":true,"picks":{"line":[{"edge":foot,"body":"Post","index":index}]}});
+    let (settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    assert_eq!(settings.picks["line"].len(), 8, "four sides and four rounds");
+    // picked all the way round it is all around (W127); with one edge out it is not
+    let closed = |s: &solidcraft_engine::doc::weld::WeldSettings| solidcraft_engine::weld_beads::weld_runs_closed(s, &world, &[]);
+    let mut open = settings.clone();
+    open.picks.get_mut("line").unwrap().pop();
+    assert!(closed(&settings) && !closed(&open));
+    // the post has a loop to go round: All around stays offered (W116)
+    assert!(!solidcraft_engine::weld_beads::weld_no_way_around(&open, &world));
+    // (kept with no bead at all: one built again would be drawn)
+    app.session.keep_weld_preview(settings, &world, Vec::new(), Arc::from([]));
+    app.run("weld.create", p).unwrap();
+    assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");
+}
+
+/// W127: every edge of a foot picked, one side of it flush with the plate's edge and so without a
+/// bead: the weld is not all around, and the panel does not tick All around by itself.
+#[test]
+fn weld_round_a_foot_with_a_flush_side_is_not_all_around_by_itself() {
+    let mut app = app();
+    app.run("solid.box", json!({"length":120,"width":80,"height":8,"corner":[-60,-20,-8],"operation":"new","body_name":"Base"})).unwrap();
+    app.run("solid.box", json!({"length":40,"width":40,"height":30,"corner":[-20,-20,0],"operation":"new","body_name":"Post"})).unwrap();
+    let world = app.session.world_state().unwrap();
+    let post = &world.body("Post").unwrap().body;
+    let foot = [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [-20.0, 0.0, 0.0], [0.0, -20.0, 0.0]];
+    let line: Vec<_> = foot.iter().map(|&p| json!({"edge":p,"body":"Post","index":post.nearest_edge(p.into(), 1e-6).unwrap().unwrap().0})).collect();
+    let p = json!({"weld_type":"fillet","size":{"a":3},"picks":{"line":line}});
+    let (mut settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    assert!(solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &[]), "the edges themselves close a loop");
+    let built = solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
+    assert!(!built.beads.is_empty());
+    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.notices), "{:?}", built.notices);
+}
+
+/// W127, the curved bead builder: every edge picked round the foot of an elliptical bar with one flat
+/// side, where only the flat side gets a bead. The weld is not all around, and the panel does not
+/// tick All around by itself.
+#[test]
+fn weld_round_a_curved_foot_with_roots_left_out_is_not_all_around_by_itself() {
+    let mut app = app();
+    for (command, params) in [
+        ("solid.box", json!({"length":160,"width":160,"height":8,"corner":[-80,-80,-8],"operation":"new","body_name":"Base"})),
+        ("sketch.create", json!({"plane":"XY","name":"S"})),
+        ("sketch.ellipse", json!({"center":[10,0],"major":[10,30],"minor_radius":20})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch":"S","distance":40,"operation":"new","body_name":"Post"})),
+        ("solid.box", json!({"length":60,"width":100,"height":60,"corner":[20,-50,-5],"operation":"cut","targets":["Post"]})),
+    ] {
+        app.run(command, params).unwrap();
+    }
+    let edges = app.run("model.edges", json!({"body":"Post"})).unwrap();
+    let flat = |p: &serde_json::Value| p[2].as_f64().unwrap().abs() < 1e-9;
+    let foot = edges["edges"].as_array().unwrap().iter().filter(|e| ["start", "mid", "end"].iter().all(|at| flat(&e[*at])));
+    let line: Vec<_> = foot.map(|e| json!({"edge":e["mid"],"body":"Post","index":e["index"]})).collect();
+    assert!(line.len() > 1, "{line:?}");
+    let p = json!({"weld_type":"fillet","size":{"a":3},"picks":{"line":line}});
+    let (mut settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
+    assert!(solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &[]), "the edges themselves close a loop");
+    let built = solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
+    assert!(!built.beads.is_empty());
+    assert!(built.notices.iter().filter_map(|n| n.text()).any(|told| told.starts_with("No bead on")), "{:?}", built.notices);
+    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.notices), "{:?}", built.notices);
+}
+
+/// W122: Done on an edit does not wait for a preview no longer asked for.
+#[test]
+fn weld_done_drops_a_preview_no_longer_asked_for() {
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    d.inputs[0].items = tee(&mut app, 0);
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    // a build that never ends, of picks taken out since
+    let endless: Slot<Built> = Arc::new(Mutex::new(None));
+    state.jobs.build = Some(("before".into(), endless.clone()));
+    state.type_chosen = true;
+    d.op_auto.ok_waiting = Some(false);
+    follow_picks(&mut app, &mut d);
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(Arc::strong_count(&endless), 1, "let go");
+    assert!(!state.preview.0.lock().unwrap().beads.is_empty(), "{:?}", state.why);
+}
+
 /// W17: "Reset symbol position" puts the edited weld's dragged 3D symbol back in its default
 /// place, one undo step.
 #[test]
@@ -1024,17 +1149,18 @@ fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_t
     let preview = |corners| solidcraft_engine::weld_beads::WeldPreview { corners, ..Default::default() };
     let mut dialog = WeldDialog::default();
     dialog.panel.pick_type(WeldType::Fillet);
-    show_preview(&mut dialog, Ok(preview(vec![(a, "wrapped", true), (b, "wrapped", false)])));
-    assert_eq!(dialog.panel.preview_corners, vec![(a, "wrapped", true), (b, "wrapped", false)]);
-    dialog.panel.turn_corner(a, "wrapped");
+    show_preview(&mut dialog, Ok(preview(vec![(a, "wrapped", true, false), (b, "wrapped", false, false)])));
+    assert_eq!(dialog.panel.preview_corners, vec![(a, "wrapped", true, false), (b, "wrapped", false, false)]);
+    assert!(!dialog.panel.no_corners, "nothing built, or corners told: Corners stays (W116)");
+    dialog.panel.turn_corner(a, "wrapped", false);
     assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"mitred"}]));
     // built again it reads mitred: a click turns it back to wrapped, the Corners choice
-    show_preview(&mut dialog, Ok(preview(vec![(a, "mitred", true), (b, "wrapped", false)])));
-    dialog.panel.turn_corner(a, "mitred");
+    show_preview(&mut dialog, Ok(preview(vec![(a, "mitred", true, false), (b, "wrapped", false, false)])));
+    dialog.panel.turn_corner(a, "mitred", false);
     assert!(params(&dialog).unwrap().get("corners_at").is_none());
     // with Corners set to mitred, a corner clicked to wrapped is kept
     dialog.panel.fillet_corners = 1;
-    dialog.panel.turn_corner(a, "mitred");
+    dialog.panel.turn_corner(a, "mitred", false);
     assert_eq!(params(&dialog).unwrap()["corners_at"], json!([{"at":[0.0,0.0,0.0],"corners":"wrapped"}]));
     let mut app = app();
     saved_unplaced(&mut app.session, &params(&dialog).unwrap());
@@ -1047,12 +1173,14 @@ fn weld_corners_clicked_in_the_preview_are_saved_by_point_and_wrap_all_forgets_t
     assert!(dialog.panel.corners_at.is_empty() && dialog.panel.fillet_corners == 0);
     assert!(params(&dialog).unwrap().get("corners_at").is_none());
     // no clicked corners for a weld type whose corners do not turn
-    dialog.panel.turn_corner(b, "wrapped");
+    dialog.panel.turn_corner(b, "wrapped", false);
     dialog.panel.pick_type(WeldType::Butt);
     assert!(params(&dialog).unwrap().get("corners_at").is_none());
     // an edge weld's corner goes on through mitred, rounded and wrapped
     dialog.panel.pick_type(WeldType::Edge);
-    assert_eq!(["mitred", "rounded", "wrapped"].map(|c| dialog.panel.corner_next(c)), ["rounded", "wrapped", "mitred"]);
+    assert_eq!(["mitred", "rounded", "wrapped"].map(|c| dialog.panel.corner_next(c, true)), ["rounded", "wrapped", "mitred"]);
+    // over a fold of the parts rounded is the wrapped shape: never offered there (W128)
+    assert_eq!(["mitred", "wrapped"].map(|c| dialog.panel.corner_next(c, false)), ["wrapped", "mitred"]);
 }
 
 #[test]
@@ -1314,6 +1442,39 @@ fn a_weld_with_a_face_on_each_half_is_edited_as_saved() {
     assert_eq!((state.panel.face, state.panel.face2), (Face::Convex, Face::Concave));
     let p = params(state).unwrap();
     assert_eq!((&p["face2"], &p["size"]["h"], &p["size"]["h2"]), (&json!("concave"), &json!("0.7"), &json!("0.9")));
+}
+
+/// A fillet made by command with only a leg keeps it when it is opened and OK is pressed with
+/// nothing changed, without `size_by_leg` too (#37345): it came back as the 3 mm throat the panel
+/// opens with. One with only a throat keeps that, and one with both the one its flag names.
+#[test]
+fn a_fillet_saved_with_only_a_leg_or_a_throat_keeps_its_size() {
+    for (size, by_leg, key, other) in [
+        (json!({"z": 4}), false, "z", "a"),
+        (json!({"z": 4}), true, "z", "a"),
+        (json!({"a": 2.5}), true, "a", "z"),
+        (json!({"a": 2.5}), false, "a", "z"),
+        (json!({"a": 2.5, "z": 4}), false, "a", "z"),
+        (json!({"a": 2.5, "z": 4}), true, "z", "a"),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        let mut d = Dialog::for_command(&h.app, "weld.create").unwrap();
+        d.inputs[0].items = tee(&mut h.app, 0);
+        let mut weld = request(&d).unwrap();
+        weld["size"] = size.clone();
+        weld["size_by_leg"] = json!(by_leg);
+        let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
+        let saved = h.app.session.doc.welds[0].settings.size.clone();
+        edit(&mut h.app, id);
+        h.app.dialog.as_mut().expect("the Weld panel is open").confirm = true;
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{size} {by_leg}: OK closes the panel");
+        assert_eq!(h.app.session.doc.welds.len(), 1);
+        let kept = &h.app.session.doc.welds[0].settings;
+        assert_eq!(kept.size.get(key), saved.get(key), "{size} {by_leg}: {:?}", kept.size);
+        assert_eq!(kept.size.get(other), None, "{size} {by_leg}: {:?}", kept.size);
+        assert_eq!(kept.size_by_leg, key == "z", "{size} {by_leg}");
+    }
 }
 
 /// A flat half's leftover height does not block Apply (#29353): a 0 typed in a half's height, then

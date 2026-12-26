@@ -10,24 +10,31 @@
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
+use oxc_parser::{Kind, Parser, Token, config::TokensParserConfig};
 use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::operator::{AssignmentOperator, BinaryOperator};
 use oxc_syntax::scope::ScopeFlags;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cut {
+    Type,
+    Statement,
+    ArrowReturn,
+}
+
 struct Blanker<'s> {
     src: &'s str,
-    /// Byte ranges to blank; `true` puts a `;` first (a removed statement or class member).
-    cuts: Vec<(u32, u32, bool)>,
+    tokens: &'s [Token],
+    cuts: Vec<(u32, u32, Cut)>,
     refused: Option<(u32, String)>,
 }
 
 impl<'s> Blanker<'s> {
     fn cut(&mut self, s: Span) {
-        self.cuts.push((s.start, s.end, false));
+        self.cuts.push((s.start, s.end, Cut::Type));
     }
     fn cut_stmt(&mut self, s: Span) {
-        self.cuts.push((s.start, s.end, true));
+        self.cuts.push((s.start, s.end, Cut::Statement));
     }
     fn refuse(&mut self, at: u32, what: &str) {
         if self.refused.is_none() {
@@ -72,37 +79,32 @@ impl<'s> Blanker<'s> {
             }
         }
     }
-    /// A `?` or `!` right before a type annotation (`x?: T`, `x!: T`).
-    fn cut_mark_before(&mut self, at: u32) {
-        let before = self.src[..at as usize].trim_end();
-        if before.ends_with('?') || before.ends_with('!') {
-            let p = before.len() as u32 - 1;
-            self.cut(Span::new(p, p + 1));
+    /// Neighbouring tokens skip comments, including ones containing the punctuation we want.
+    fn before(&self, at: u32) -> Option<Token> {
+        let i = self.tokens.partition_point(|t| t.end() <= at);
+        self.tokens.get(i.checked_sub(1)?).copied()
+    }
+    fn tokens_from(&self, at: u32) -> &'s [Token] {
+        self.tokens.split_at(self.tokens.partition_point(|t| t.start() < at)).1
+    }
+    fn cut_optional(&mut self, end: u32) {
+        // A computed key's span covers the expression inside the brackets.
+        let next = self.tokens_from(end).iter().find(|t| t.kind() != Kind::RBrack);
+        if let Some(mark) = next.filter(|t| t.kind() == Kind::Question) {
+            self.cut(mark.span());
         }
     }
-    /// The text between two offsets, searched for `word`; its span.
-    fn find(&self, from: u32, to: u32, word: &str) -> Option<Span> {
-        let t = self.src.get(from as usize..to as usize)?;
-        t.find(word).map(|i| Span::new(from + i as u32, from + (i + word.len()) as u32))
-    }
-    /// `export { type A, b }`: blank `type A` and its comma.
-    fn cut_type_specifiers(&mut self, specifiers: &[ExportSpecifier<'_>]) {
-        for x in specifiers {
-            if x.export_kind.is_type() {
-                let end = self.src[x.span.end as usize..].find(|c: char| !c.is_whitespace()).map(|i| x.span.end as usize + i);
-                let end = match end {
-                    Some(e) if self.src.as_bytes()[e] == b',' => e as u32 + 1,
-                    _ => x.span.end,
-                };
-                self.cut(Span::new(x.span.start, end));
-            }
-        }
+    fn cut_with_comma(&mut self, span: Span) {
+        let comma = self.tokens_from(span.end).first().filter(|t| t.kind() == Kind::Comma);
+        self.cut(Span::new(span.start, comma.map_or(span.end, |t| t.end())));
     }
 }
 
 impl<'a, 's> Visit<'a> for Blanker<'s> {
     fn visit_ts_type_annotation(&mut self, it: &TSTypeAnnotation<'a>) {
-        self.cut_mark_before(it.span.start);
+        if let Some(mark) = self.before(it.span.start).filter(|t| matches!(t.kind(), Kind::Question | Kind::Bang)) {
+            self.cut(mark.span());
+        }
         self.cut(it.span);
     }
     fn visit_ts_type_parameter_declaration(&mut self, it: &TSTypeParameterDeclaration<'a>) {
@@ -204,21 +206,6 @@ impl<'a, 's> Visit<'a> for Blanker<'s> {
         }
         // `import { type A } from "a"` imports nothing at run time: the whole statement goes.
         self.cut_stmt(it.span);
-        // `import { type A, b }`: blank `type A` and its comma.
-        if let Some(list) = &it.specifiers {
-            for s in list {
-                if let ImportDeclarationSpecifier::ImportSpecifier(x) = s
-                    && x.import_kind.is_type()
-                {
-                    let end = self.src[x.span.end as usize..].find(|c: char| !c.is_whitespace()).map(|i| x.span.end as usize + i);
-                    let end = match end {
-                        Some(e) if self.src.as_bytes()[e] == b',' => e as u32 + 1,
-                        _ => x.span.end,
-                    };
-                    self.cut(Span::new(x.span.start, end));
-                }
-            }
-        }
     }
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
         // `export { a } from "x"` loads "x" (a type-only one is removed before this).
@@ -243,18 +230,16 @@ impl<'a, 's> Visit<'a> for Blanker<'s> {
         self.refuse_modules(it.span.start);
     }
     fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
-        self.cut_type_specifiers(&it.specifiers);
+        for specifier in &it.specifiers {
+            if specifier.export_kind.is_type() {
+                self.cut_with_comma(specifier.span);
+            }
+        }
         walk::walk_export_named_declaration(self, it);
     }
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         if let Some(t) = &it.this_param {
-            // `this: T,` goes with its comma.
-            let end = self.src[t.span.end as usize..].find(|c: char| !c.is_whitespace()).map(|i| t.span.end as usize + i);
-            let end = match end {
-                Some(e) if self.src.as_bytes()[e] == b',' => e as u32 + 1,
-                _ => t.span.end,
-            };
-            self.cut(Span::new(t.span.start, end));
+            self.cut_with_comma(t.span);
         }
         walk::walk_function(self, it, flags);
     }
@@ -264,25 +249,33 @@ impl<'a, 's> Visit<'a> for Blanker<'s> {
             self.refuse(it.span.start, "a parameter property (`constructor(private x)`)");
         }
         if it.optional && it.type_annotation.is_none() {
-            let end = it.pattern.span().end;
-            if self.src.as_bytes().get(end as usize) == Some(&b'?') {
-                self.cut(Span::new(end, end + 1));
-            }
+            self.cut_optional(it.pattern.span().end);
         }
         walk::walk_formal_parameter(self, it);
     }
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        // JS forbids a line break before `=>`. Close the parameter list on the arrow's
+        // line instead, keeping the breaks, the arrow and the body at their original offsets.
+        if let Some(ty) = &it.return_type
+            && let Some(close) = self.before(ty.span.start).filter(|t| t.kind() == Kind::RParen)
+            && let Some(arrow) = self.tokens_from(ty.span.end).first().filter(|t| t.kind() == Kind::Arrow)
+            && let Some(text) = self.src.get(close.end() as usize..arrow.start() as usize)
+            && text.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+        {
+            self.cuts.push((close.start(), arrow.start(), Cut::ArrowReturn));
+        }
+        walk::walk_arrow_function_expression(self, it);
+    }
     fn visit_class(&mut self, it: &Class<'a>) {
         if it.r#abstract
-            && let Some(s) = self.find(it.span.start, it.span.end, "abstract")
+            && let Some(s) = self.tokens_from(it.span.start).iter().take_while(|t| t.start() < it.span.end).find(|t| t.kind() == Kind::Abstract)
         {
-            self.cut(s);
+            self.cut(s.span());
         }
-        if let (Some(first), Some(last)) = (it.implements.first(), it.implements.last()) {
-            let from = it.heritage.as_ref().map_or(it.id.as_ref().map_or(it.span.start, |i| i.span.end), |h| h.span().end);
-            let from = it.type_parameters.as_ref().map_or(from, |t| t.span.end.max(from));
-            if let Some(k) = self.find(from, first.span.start, "implements") {
-                self.cut(Span::new(k.start, last.span.end));
-            }
+        if let (Some(first), Some(last)) = (it.implements.first(), it.implements.last())
+            && let Some(keyword) = self.before(first.span.start).filter(|t| t.kind() == Kind::Implements)
+        {
+            self.cut(Span::new(keyword.start(), last.span.end));
         }
         walk::walk_class(self, it);
     }
@@ -298,20 +291,14 @@ impl<'a, 's> Visit<'a> for Blanker<'s> {
             ClassElement::PropertyDefinition(p) => {
                 self.cut_modifiers(p.span.start, p.key.span().start);
                 if p.optional && p.type_annotation.is_none() {
-                    let end = p.key.span().end;
-                    if self.src.as_bytes().get(end as usize) == Some(&b'?') {
-                        self.cut(Span::new(end, end + 1));
-                    }
+                    self.cut_optional(p.key.span().end);
                 }
                 walk::walk_class_element(self, it);
             }
             ClassElement::MethodDefinition(m) => {
                 self.cut_modifiers(m.span.start, m.key.span().start);
                 if m.optional {
-                    let end = m.key.span().end;
-                    if self.src.as_bytes().get(end as usize) == Some(&b'?') {
-                        self.cut(Span::new(end, end + 1));
-                    }
+                    self.cut_optional(m.key.span().end);
                 }
                 walk::walk_class_element(self, it);
             }
@@ -336,13 +323,13 @@ pub struct StripError {
 pub fn strip(source: &str) -> Result<String, StripError> {
     nesting(source)?;
     let alloc = Allocator::default();
-    let ret = Parser::new(&alloc, source, SourceType::ts()).parse();
+    let ret = Parser::new(&alloc, source, SourceType::ts()).with_config(TokensParserConfig).parse();
     if let Some(e) = ret.diagnostics.errors().next() {
         let at = e.labels.first().map_or(0, |l| l.offset() as usize);
         let (line, column) = line_col(source, at);
         return Err(StripError { line, column, message: e.message.to_string() });
     }
-    let mut b = Blanker { src: source, cuts: Vec::new(), refused: None };
+    let mut b = Blanker { src: source, tokens: &ret.tokens, cuts: Vec::new(), refused: None };
     b.visit_program(&ret.program);
     if let Some((at, m)) = b.refused {
         let (line, column) = line_col(source, at as usize);
@@ -352,7 +339,7 @@ pub fn strip(source: &str) -> Result<String, StripError> {
     let mut cuts = b.cuts;
     cuts.sort_unstable();
     let mut done = 0usize;
-    for (s, e, stmt) in cuts {
+    for (s, e, kind) in cuts {
         let (s, e) = (s as usize, (e as usize).min(out.len()));
         if e <= done {
             continue; // inside a cut already made
@@ -361,12 +348,41 @@ pub fn strip(source: &str) -> Result<String, StripError> {
         blank(&mut out, source, s, e);
         // A removed statement keeps its `;`, on a byte that was ASCII (a multibyte character's
         // blank is more than one byte, and one of them alone is not UTF-8).
-        if stmt && let Some(at) = (s..e).find(|&i| source.as_bytes().get(i).is_some_and(|b| b.is_ascii() && *b != b'\n' && *b != b'\r')) {
+        if kind == Cut::Statement
+            && let Some(at) = (s..e).find(|&i| source.as_bytes().get(i).is_some_and(|b| b.is_ascii() && *b != b'\n' && *b != b'\r'))
+        {
             out[at] = b';';
+        }
+        if kind == Cut::ArrowReturn {
+            close_arrow_params(&mut out, source, s, e);
         }
         done = done.max(e);
     }
     String::from_utf8(out).map_err(|_| StripError { line: 1, column: 1, message: "the stripped text is not UTF-8".to_owned() })
+}
+
+/// Keep the arrow's byte offset and QuickJS column even when only a wide type name
+/// precedes it on this line. Keep its UTF-16 offset too whenever possible: each
+/// remaining code unit can hold up to three bytes of whitespace. For `数=>`, for
+/// example, the only code unit is needed for `)`, so padding needs one extra unit.
+fn close_arrow_params(out: &mut [u8], src: &str, s: usize, e: usize) {
+    let Some(text) = src.get(s..e) else { return };
+    let line = text.rsplit(['\r', '\n', '\u{2028}', '\u{2029}']).next().unwrap_or_default();
+    let Some((close, mut padding)) = out.get_mut(e - line.len()..e).and_then(<[_]>::split_last_mut) else { return };
+    *close = b')';
+    let mut units = line.encode_utf16().count().saturating_sub(1);
+    while !padding.is_empty() {
+        // Reserve at least one byte for each unit that follows.
+        units = units.saturating_sub(1);
+        let fill: &[u8] = match padding.len().saturating_sub(units) {
+            1 => b" ",
+            2 => "\u{a0}".as_bytes(),
+            _ => "\u{2002}".as_bytes(),
+        };
+        let Some((next, rest)) = padding.split_at_mut_checked(fill.len()) else { return };
+        next.copy_from_slice(fill);
+        padding = rest;
+    }
 }
 
 /// The deepest brackets a source may nest. The parser recurses once per level, on the caller's
