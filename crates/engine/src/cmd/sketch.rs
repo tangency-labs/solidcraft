@@ -7258,7 +7258,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         // Linked geometry (from the model, or a text's outlines), by its entity count before the
         // delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
-let linked: Vec<(String, usize)> = sk.links.iter().map(|l| (l.id.clone(), size(sk, &l.id))).collect();
+        let linked: Vec<(String, usize)> = sk.links.iter().map(|l| (l.id.clone(), size(sk, &l.id))).collect();
         // A 3D constraint held to a 2D curve or point goes with it: left behind, it would name
         // nothing and the sketch would not evaluate.
         let flat = |sk: &Sketch| {
