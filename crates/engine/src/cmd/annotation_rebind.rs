@@ -516,17 +516,19 @@ impl<'a> End<'a> {
         }
     }
 
-    /// Refused on another part, or on another placement of the same one.
+    /// Refused on another part, or on another placement of the same one. With the step that made the body
+    /// gone the part isn't known any more, but the placement the end was saved with is.
     fn same_part(&self, target: &Target) -> std::result::Result<(), String> {
         let state = self.s.model.state();
         let component = state.body(&target.reference.body).map(|b| self.s.doc.model_body_component(b));
-        let (Some(owner), Some(component)) = (self.owner, component) else { return Ok(()) };
-        if owner != component {
+        if let (Some(owner), Some(component)) = (self.owner, component)
+            && owner != component
+        {
             return Err(format!("it is on a part of component {component}, and the end is on one of component {owner}"));
         }
         // What was saved without a placement is where the plane's component has the part.
         let here = match self.was.path.is_empty() {
-            true => self.s.doc.is_saved_at(Some(owner), self.plane.component, &target.place),
+            true => self.s.doc.is_saved_at(self.owner, self.plane.component, &target.place),
             false => self.was.path == target.reference.path || self.was.path == target.place,
         };
         if here { Ok(()) } else { Err("it is on another placement of the part. Give the `path` of the one the end is on".to_owned()) }

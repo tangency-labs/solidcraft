@@ -1580,37 +1580,61 @@ fn a_rebind_moves_a_distance_to_the_new_holes_centre() {
     assert_eq!(json!([listed[0]["reason"], listed[0]["nominal"], listed.as_array().unwrap().len()]), json!(["same_kind", 50.0, 1]), "{shown}");
 }
 
-/// #36556: on a part placed twice the end stays on the placement it was on.
+/// #36556: on a part placed twice the end stays on the placement it was on, the copy's or, saved without
+/// one, the first. So it does when the block was made anew under another name, and which part the end was
+/// on can't be told any more.
 #[test]
 fn a_rebind_keeps_to_the_placement_the_dimension_is_on() {
-    let mut s = Session::default();
-    let part = run(&mut s, "component.create", json!({"name": "Block"}));
-    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 60, "body_name": "Box"}));
-    bore(&mut s, 10.0, 40, "Bore");
-    run(&mut s, "component.activate", json!({"component": 0}));
-    let first = part["occurrence"].clone();
-    let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [200, 0, 0]}))["occurrence"].clone();
-    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
-    let rim = json!([{"edge": [250, 0, 30], "body": "Box", "path": [second]}]);
-    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [190, 6]}));
-    let size = format!("dimension/{plane}/k1");
-    let was = on(&mut s, &size)[0].clone();
-    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
-    run(&mut s, "component.activate", json!({"component": part["component"]}));
-    bore(&mut s, 17.5, 40, "Wider");
-    run(&mut s, "component.activate", json!({"component": 0}));
+    for (on_the_copy, anew) in [(true, false), (true, true), (false, false), (false, true)] {
+        let row = format!("on the copy: {on_the_copy}, block made anew: {anew}");
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 60, "body_name": "Box", "name": "Raw"}));
+        bore(&mut s, 10.0, 40, "Bore");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let first = part["occurrence"].clone();
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [200, 0, 0]}))["occurrence"].clone();
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let rim = match on_the_copy {
+            true => json!([{"edge": [250, 0, 30], "body": "Box", "path": [second]}]),
+            false => json!([{"edge": [50, 0, 30], "body": "Box"}]),
+        };
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": rim, "type": "diameter", "text_at": [190, 6]}));
+        let size = format!("dimension/{plane}/k1");
+        let was = on(&mut s, &size)[0].clone();
+        run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+        run(&mut s, "component.activate", json!({"component": part["component"]}));
+        let mut body = "Box";
+        if anew {
+            body = "Other";
+            run(&mut s, "timeline.delete", json!({"feature": "Raw"}));
+            run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 60, "body_name": body}));
+        }
+        let wider = json!({"radius": 17.5, "height": 42, "base": [40, -1, 30], "axis": "Y", "operation": "cut", "targets": [body], "name": "Wider"});
+        run(&mut s, "solid.cylinder", wider);
+        run(&mut s, "component.activate", json!({"component": 0}));
 
-    let on_place = |x: f64, place: &Value| json!({"id": size, "was": was, "to": {"face": {"point": [x, 20, 30], "path": [place]}}, "dry_run": true});
-    let no = refused(&mut s, "annotation.rebind", on_place(57.5, &first));
-    assert!(no.contains("another placement"), "{no}");
-    let shown = run(&mut s, "annotation.rebind", on_place(257.5, &second));
-    assert_eq!(
-        (&shown["after"]["nominal"], &shown["after"]["status"], &shown["to"]["path"]),
-        (&json!(35.0), &json!("ok"), &json!([second])),
-        "{shown}"
-    );
-    let listed = &shown["candidates"];
-    assert_eq!(json!([listed[0]["reason"], listed[0]["path"], listed.as_array().unwrap().len()]), json!(["same_place", [second], 1]), "{shown}");
+        let on_first = json!({"face": [57.5, 20, 30]});
+        let on_second = json!({"face": {"point": [257.5, 20, 30], "path": [second]}});
+        let (same, other) = if on_the_copy { (on_second, on_first) } else { (on_first, on_second) };
+        let asked = |to: &Value| json!({"id": size, "was": was, "to": to, "dry_run": true});
+        let no = refused(&mut s, "annotation.rebind", asked(&other));
+        assert!(no.contains("another placement"), "{row}: {no}");
+        let shown = run(&mut s, "annotation.rebind", asked(&same));
+        let place = if on_the_copy { json!([second]) } else { json!([]) };
+        let path = |of: &Value| of.get("path").cloned().unwrap_or(json!([]));
+        assert_eq!(
+            (&shown["after"]["nominal"], &shown["after"]["status"], path(&shown["to"])),
+            (&json!(35.0), &json!("ok"), place.clone()),
+            "{row}: {shown}"
+        );
+        let untold = shown.get("notes").is_some_and(|notes| notes.to_string().contains("can't be told"));
+        assert_eq!(untold, anew, "{row}: {shown}");
+        // The faces listed are those of the part the end was on.
+        let listed: Vec<_> = shown["candidates"].as_array().unwrap().iter().map(|c| (c["reason"].clone(), path(c))).collect();
+        let wanted = if anew { vec![] } else { vec![(json!("same_place"), place)] };
+        assert_eq!(listed, wanted, "{row}: {shown}");
+    }
 }
 
 /// #36556: what a drawing has on the same rim is named, as it keeps its own reference.
