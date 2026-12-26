@@ -164,14 +164,17 @@ fn a_side_that_would_leave_its_corner_behind_is_refused() {
 
 /// #41009: a side that leans, its corners of 84.9 and 62.7 degrees narrower than a right angle. A
 /// second try left them where they were: 20364.689 for 20315.565 in the first, 8831.388 for
-/// 8820.409 in the second. Refused, the part as it was.
+/// 8820.409 in the second. In the third (#41187) the corner at the foot, of 84.1 degrees, was taken for
+/// a lug's narrow tip: 14582.113 for 14524.303. Refused, the part as it was.
 #[test]
 fn a_leaning_side_that_would_leave_its_corner_behind_is_refused() {
     let chamfer = Boss { b: 2.108, h: 10.863, f: 0.699, x: 39.383, y: 3.985, chamfer: true };
     let round = Boss { b: 2.907, h: 6.217, f: 0.303, x: 26.244, y: 6.927, chamfer: false };
+    let narrow = Boss { b: 2.079, h: 9.463, f: 1.199, x: 23.856, y: 2.678, chamfer: false };
     for (from, to, t, c, o, side, d) in [
         ([44.29, 0.0], [40.447, 43.015], 11.409, 7.77, chamfer, [42.306_727_441_739_89, 22.198_925_082_893_28], -0.671),
         ([35.188, 0.0], [17.625, 34.009], 10.278, 8.826, round, [24.315_095_104_466_55, 21.054_297_249_456_077], -0.078),
+        ([31.436, 0.0], [25.893, 53.299], 9.944, 7.236, narrow, [28.6645, 26.6495], -1.073),
     ] {
         let mut s = Session::default();
         let corners = [[0.0, 0.0], from, to, [0.0, to[1]]];
@@ -227,6 +230,28 @@ fn a_side_between_a_foot_round_and_a_chamfered_bore_is_refused() {
     let moved = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": -0.8436}));
     assert!(moved.is_err(), "{moved:?}: {}", volume(&mut s));
     assert!(rel(volume(&mut s), before) < 1e-9);
+}
+
+/// #41187: a foot round at one corner, and a bore whose chamfered edge lies 0.007 mm inside the other
+/// corner's round before the move and runs 0.088 mm over it after. Both corners came along, but the plate's top has
+/// one outline fewer then, and a second try left them behind: 10826.113. 10819.671 is the plate less
+/// the bore, the boss, `f (1 - cos a)` over the part on the plate of each circle of radius
+/// `b + f (1 - sin a)` about the boss, less `f (1 - u)` over that of radius `r + f u` about the bore,
+/// summed over `a`, `u` and the angle.
+#[test]
+fn a_side_moves_where_a_bores_chamfer_opens_over_its_corner() {
+    let (l, w, t) = (51.081, 31.859, 6.924);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 10.052, "edges": [[l, 0, t / 2.0]]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 6.447, "edges": [[l, w, t / 2.0]]}));
+    Boss { b: 2.561, h: 7.731, f: 0.829, x: 46.849, y: 6.4446, chamfer: false }.on_plate(&mut s, t);
+    let (x, y, r) = (46.3526, 26.1231, 4.142);
+    run(&mut s, "solid.cylinder", json!({"base": [x, y, -1], "radius": r, "height": t + 2.0, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.chamfer", json!({"body": "P", "distance": 0.438, "edges": [[x - r, y, t]]}));
+    run(&mut s, "solid.offset_face", json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": -0.1022}));
+    let got = volume(&mut s);
+    assert!((got - 10_819.671).abs() < 1e-3, "{got}");
 }
 
 /// The issue's first plate made at its moved size: the foot round runs over the corner by 0.09 and
