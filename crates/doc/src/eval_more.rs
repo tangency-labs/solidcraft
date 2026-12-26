@@ -195,7 +195,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 && let Some(base) = doc.feature_index(f.id).and_then(|i| doc.features.get(i + 1))
                 && let Some(sk) = st.surface_sheets.get_mut(i)
             {
-                sk.parts.clear();
                 sk.altered_by = Some(base.name.clone());
                 sk.kept_as_saved.clone_from(&sk.altered_by);
             }

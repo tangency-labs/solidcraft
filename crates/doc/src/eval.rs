@@ -16294,9 +16294,13 @@ fn settle_saved_sheet(after: &mut ModelState, f: &Feature) {
     for i in 0..after.surface_sheets.len() {
         let Some(sk) = after.surface_sheets.get(i).filter(|sk| sk.kept_as_saved.as_ref() == Some(&f.name)) else { continue };
         let same = after.body(&sk.body).is_some_and(|saved| sk.clone().build().is_ok_and(|built| measures_alike(&saved.body, &built)));
-        if same && let Some(sk) = after.surface_sheets.get_mut(i) {
+        let Some(sk) = after.surface_sheets.get_mut(i) else { continue };
+        if same {
             sk.altered_by = None;
             sk.kept_as_saved = None;
+        } else {
+            // What it says of its own body's faces is not the saved one's.
+            sk.parts.clear();
         }
     }
 }
@@ -16339,6 +16343,10 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     for i in 0..after.surface_sheets.len() {
         let Some(sk) = after.surface_sheets.get(i) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
+        // A feature that left this sheet's body alone built another sheet (#41034).
+        if before.body(&sk.body).zip(after.body(&sk.body)).is_some_and(|(was, now)| was.body.same_shape(&now.body)) {
+            continue;
+        }
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
             && sk.altered_by.is_some()
