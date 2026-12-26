@@ -261,6 +261,36 @@ pub struct Sphere {
     pub(crate) poles_in: bool,
 }
 
+/// A turn of a whole ball about its centre ([`Sphere::turn_about_centre`]), not upstream
+/// (solidcraft#32271). Its axes are given in thirtieths along the ball's own, so a part turned
+/// with its tools is turned alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BallTurn {
+    /// The poles go to (-2, -1, 2) / 3 and its opposite.
+    First,
+    /// The poles go to (11, 2, 10) / 15 and its opposite.
+    Second,
+}
+
+impl BallTurn {
+    /// The turns, in the order to try them.
+    pub const ALL: [Self; 2] = [Self::First, Self::Second];
+
+    /// The turned x and y axes, each with its parts along the ball's own x, y and z axes.
+    const fn axes(self) -> [[f64; 3]; 2] {
+        match self {
+            Self::First => [
+                [-10.0 / 30.0, 28.0 / 30.0, 4.0 / 30.0],
+                [-20.0 / 30.0, -4.0 / 30.0, -22.0 / 30.0],
+            ],
+            Self::Second => [
+                [4.0 / 30.0, 28.0 / 30.0, -10.0 / 30.0],
+                [-20.0 / 30.0, 10.0 / 30.0, 20.0 / 30.0],
+            ],
+        }
+    }
+}
+
 /// The derived form, with `latitude_from_axis` and `poles_in` only where they are set: they say
 /// how an operation reads the sphere, not which sphere it is.
 impl std::fmt::Debug for Sphere {
@@ -643,6 +673,18 @@ impl Sphere {
     /// result.
     pub const fn set_poles_in(&mut self, on: bool) {
         self.poles_in = on;
+    }
+
+    /// Not upstream (solidcraft#32271): the rigid motion that turns the sphere about its centre by
+    /// `turn`. It maps the sphere onto itself, with its poles and its seam elsewhere.
+    #[must_use]
+    pub fn turn_about_centre(&self, turn: BallTurn) -> Axis2Placement {
+        let frame = self.base.position;
+        let (centre, x, y) = frame.canonical();
+        let z = x.cross(y);
+        let along = |[a, b, c]: [f64; 3]| x * a + y * b + z * c;
+        let [nx, ny] = turn.axes().map(along);
+        Axis2Placement::from_to(&frame, &Axis2Placement::new(centre, nx, ny))
     }
 
     /// The `SmSurfOfRevolution` base object.
@@ -3790,6 +3832,27 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Each turn keeps the centre and every length, so the ball stays where it is, and takes the
+    /// pole of a ball in the axes of the world to the point its description names.
+    #[test]
+    fn a_turn_about_the_centre_moves_only_the_poles() {
+        let k = Kernel::default();
+        let s = canonical(&k, 2.0);
+        let c = frame().origin();
+        for (turn, pole) in BallTurn::ALL.into_iter().zip([
+            Vec3::new(-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0),
+            Vec3::new(11.0 / 15.0, 2.0 / 15.0, 10.0 / 15.0),
+        ]) {
+            let m = s.turn_about_centre(turn);
+            assert!((m.transform_point(c) - c).length() < 1e-15);
+            let to = |v: Vec3| (m.transform_point(c + v * 2.0) - c) / 2.0;
+            assert!((to(Vec3::Z) - pole).length() < 1e-15, "{:?}", to(Vec3::Z));
+            let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(to);
+            assert!((x.cross(y) - z).length() < 1e-15 && x.dot(y).abs() < 1e-15);
+            assert!((x.length() - 1.0).abs() < 1e-15 && (y.length() - 1.0).abs() < 1e-15);
+        }
     }
 
     #[test]

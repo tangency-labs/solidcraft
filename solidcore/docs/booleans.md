@@ -482,6 +482,16 @@ is not held apart from them and the run is removed. The same goes for a run the 
 at that vertex: it has no neighbour past the vertex to be joined to by mistake. A run within the intersection tolerance is a
 speck, which collapses onto its vertex.
 
+**A whole ball's poles and seam.** They are where the sphere's parameters begin and end, no feature
+of the ball, yet a cut whose corner line passes 2e-5 beside both poles of a ball of radius 10 was
+refused: the arcs' ends were taken for the poles, and an arc within the tolerance of the seam for
+the seam. Where an operand is one whole ball and the operation does not stand as the ball lies, it
+runs again with the ball turned about its centre, to two fixed positions in the ball's own axes, and
+the first result that stands is taken (`session::settling_turned_balls`, `solidcore-ops`). The
+caller turns a copy of the ball (`boolean::turned_ball`) and hands it to the same boolean, which
+knows nothing of the turn; the copy keeps its face, edges and attributes in their order. A ball
+that has been cut already is not turned: its seam ends on edges that stay.
+
 **A face on the surface of the other body's face.** A tool face T that lies on the surface of
 a face B of the other body (a hole recut coaxially at the bore's own radius) meets B in a
 coincident pair, which copies B's edges onto T, and meets each neighbour F of B across an edge E

@@ -521,6 +521,14 @@ impl Brep {
         r
     }
 
+    /// A copy of this body turned about its centre by `turn`, where it is one whole ball: the same
+    /// body in the same place, its poles and its seam elsewhere (#32271). `None` for any other body.
+    pub fn turned_ball(&self, turn: solidcore_ops::session::BallTurn) -> Result<Option<Brep>> {
+        let r = core::transform::turned_ball(self.core(), turn).map(|b| b.map(Brep::made_core));
+        trace::maybe("turned_ball", &[self], &r, || serde_json::json!({"turn": format!("{turn:?}")}));
+        r
+    }
+
     /// The enclosed volume (mm³) at `relative_accuracy` (SMLib clamps it to [1e-8, 1e-1]).
     pub fn volume(&self, relative_accuracy: f64) -> Result<f64> {
         core::volume(self.core(), relative_accuracy)

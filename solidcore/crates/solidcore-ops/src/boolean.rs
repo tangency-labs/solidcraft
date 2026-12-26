@@ -35,12 +35,15 @@ use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
-use solidcore::surface::surface::SurfaceKind;
+use solidcore::surface::sphere::BallTurn;
+use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::api_files::rebuild_native;
+use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
+use solidcore::topology::brep::p5::transform;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
@@ -188,6 +191,36 @@ fn read_balls(b: &mut Brep, reading: BallReading) -> KernelResult<()> {
         }
     }
     Ok(())
+}
+
+/// A copy of `ball` turned about its centre by `turn`, for [`crate::session::settling_turned_balls`]:
+/// the same body in the same place, its faces and edges in the same order with the attributes they
+/// carry, only its poles and its seam elsewhere. `None` where `ball` is not one whole ball, a solid
+/// whose only face is spherical.
+///
+/// # Errors
+/// Those of [`Body::copy`]; the kernel's status.
+pub fn turned_ball(ball: &Body, turn: BallTurn) -> Result<Option<Body>> {
+    // (a body of more faces is not copied to find that out)
+    if ball.lock().face_list().len() != 1 {
+        return Ok(None);
+    }
+    let copy = ball.copy()?;
+    let turned = crate::session::with_body("turned_ball", &copy, |k, b| {
+        let &[face] = b.face_list() else {
+            return Ok(false);
+        };
+        let placement = match b.face(face)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Sphere(ball)) => ball.turn_about_centre(turn),
+            _ => return Ok(false),
+        };
+        if !is_manifold_solid(b)? {
+            return Ok(false);
+        }
+        transform(k, b, &placement, None, false)?;
+        Ok(true)
+    })?;
+    Ok(turned.then_some(copy))
 }
 
 /// `done` with its body's spheres read as every other body's are.
