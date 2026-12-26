@@ -87,7 +87,6 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fillet_tangent_rollover::rolled_chord_radius;
-use solidcore::blend::fit_search::candidate_under;
 use solidcore::blend::pinched_wall::{
     plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
 };
