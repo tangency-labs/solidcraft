@@ -42,7 +42,6 @@
 //! the face's edge order, as the fork's strict `<` does. There is no recursion.
 
 use super::edge_ride::{edge_ride, ride_beyond};
-use super::end_sections_fit::side_run;
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{CornerLookup, FilletBrep, FilletGeomType};
@@ -64,7 +63,7 @@ use crate::math::Point3;
 use crate::math::BIG_DOUBLE;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::face::p4 as face_p4;
-use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId};
 
 /// What [`FilletSolver::rails_fit_their_faces_judged_with_ops`] finds of a solver's rails
 /// (the fork's `RailsFitTheirFaces(rbFit, rbRollsOver, rbIntoMaterial)`).
@@ -620,11 +619,6 @@ fn run_on_edges(
 /// `at`, across it or through one of its vertices: none where `at` is on no side edge, both
 /// where the side edge joins them (a loop of two edges).
 ///
-/// A side edge can be split where the face across it has its seam (a rib's top against a round
-/// boss, the boss's seam in that arc, solidcraft#36240). The edges it runs on into between the
-/// same two faces ([`side_run`]) are the one side: across any of them the rail leaves past the
-/// end as it does across the first.
-///
 /// Where the End at an end found the rail's end past its side edge, on the edge across which the
 /// end face runs on (`run_on`, [`run_on_edges`]), that edge is the end's as its side edge is: the
 /// End trims the rail there. It can dip below the end's cross section, so that the rail leaves
@@ -663,25 +657,15 @@ fn side_edge_ends(
                 continue;
             }
             let (first, second) = edge::start_end_vertices(target, side)?;
-            // the side starts at the filleted edge's end it shares
-            let Some(from) = [fil_start, fil_end]
-                .into_iter()
-                .flatten()
-                .find(|v| first == Some(*v) || second == Some(*v))
-            else {
-                continue;
-            };
-            let run = side_run(target, side, from)?;
-            let on_side = |v: VertexId| v == from || run.iter().any(|&(_, far)| far == v);
-            let crosses = leave_edge.is_some_and(|e| run.iter().any(|&(r, _)| r == e))
-                || leave_vertex.is_some_and(on_side);
+            let crosses = leave_edge == Some(side)
+                || leave_vertex.is_some_and(|v| first == Some(v) || second == Some(v));
             if !crosses {
                 continue;
             }
             return Ok([fil_start, fil_end]
                 .into_iter()
                 .enumerate()
-                .filter(|(_, v)| v.is_some_and(on_side))
+                .filter(|(_, v)| v.is_some() && (*v == first || *v == second))
                 .map(|(end, _)| end)
                 .collect());
         }

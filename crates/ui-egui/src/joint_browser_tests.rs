@@ -1088,6 +1088,85 @@ mod delete {
         assert_eq!(features(&h), before);
     }
 
+    /// #38098: Shift-click picks the joints from the one clicked last to this one, either way
+    /// round, as it does for features; Ctrl+Shift adds them. The range starts from a joint in a
+    /// placement's folder too, where a joint listed twice is picked once, and Delete takes it all.
+    #[test]
+    fn shift_click_picks_a_range_of_joints() {
+        let mut h = assembly();
+        for (name, x) in [("D", 90), ("E", 120)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let b = json!({"occurrence": format!("{name}:1"), "face": [x + 10, 10, 0]});
+            let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+            h.app.run("joint.create", json!({"type": "rigid", "name": format!("Fix {name}"), "a": a, "b": b})).unwrap();
+        }
+        h.frames(3);
+        let [hinge, glue, d, e] = ["Hinge", "Glue", "Fix D", "Fix E"].map(|n| joint(&h, n));
+        let shift = |h: &mut Harness, row: &str, ctrl: bool| {
+            h.step(&json!({"click": {"handle": row}, "shift": true, "ctrl": ctrl})).unwrap();
+            h.frames(3);
+        };
+
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d], "from the first to the third");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "the range starts from the same joint again");
+        click(&mut h, "row:Fix E");
+        shift(&mut h, "row:Fix D", false);
+        assert_eq!(h.app.tree.picked_joints, [d, e], "upwards, and only the new range");
+        h.step(&json!({"click": {"handle": "row:Hinge"}, "ctrl": true})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Glue", true);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "Ctrl+Shift adds the range from the joint Ctrl picked");
+
+        // Shift with an arrow key takes the joints on the way, as on any row.
+        click(&mut h, "row:Glue");
+        h.step(&json!({"key": "ArrowDown", "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [glue, d]);
+
+        // The range replaces a selection made since the first click, and hides and deletes as one.
+        click(&mut h, "row:Hinge");
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+        h.frames(3);
+        shift(&mut h, "row:Fix D", false);
+        assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue, d]);
+        h.step(&json!({"key": "V"})).unwrap();
+        h.frames(3);
+        assert_eq!([hinge, glue, d, e].map(|j| h.app.session.joint_visible(j)), [false, false, false, true]);
+
+        // From the design's folder down into A's own, which lists all four again: each once.
+        let a = h.app.session.doc.occurrences.iter().find(|o| o.name == "A:1").unwrap().id;
+        h.app.tree.expanded.insert(format!("o:{a}"));
+        h.app.tree.expanded.insert(format!("o:{a}/joints"));
+        h.frames(3);
+        let rows =
+            |name: &str| -> Vec<egui::Pos2> { crate::browser::drawn_rows().into_iter().filter(|r| r.0 == name).map(|r| r.1.center()).collect() };
+        // The range starts and ends at Fix D: its two rows are both in it.
+        let (from, to) = (rows("Fix D"), rows("Fix D"));
+        assert_eq!((from.len(), to.len()), (2, 2), "each joint has a row in both folders");
+        h.step(&json!({"click": [from[0].x, from[0].y]})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": [to[1].x, to[1].y], "shift": true})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.tree.picked_joints, [d, e, hinge, glue], "across the two folders");
+        click(&mut h, "row:Hinge");
+        shift(&mut h, "row:Glue", false);
+        assert_eq!(h.app.tree.picked_joints, [hinge, glue], "a range inside a placement's folder");
+
+        let before = features(&h);
+        h.step(&json!({"key": "Delete"})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>(), [d, e]);
+        assert_eq!(features(&h), before);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 4, "one undo step brings them back");
+    }
+
     #[test]
     fn picking_a_feature_after_a_joint_replaces_the_joint_selection() {
         for left in [false, true] {
@@ -1256,6 +1335,152 @@ fn edit_joint_limits_opens_the_limits_and_has_its_own_id() {
     }
 }
 
+fn limits_form(h: &mut Harness) -> &mut crate::dialogs_assembly::JointForm {
+    let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &mut h.app.dialog.as_mut().unwrap().kind else {
+        panic!("expected Edit Joint");
+    };
+    form
+}
+
+#[test]
+fn joint_limits_reopens_without_a_frame_gap_and_reach_preserves_the_edit() {
+    let mut h = harness();
+    h.app.start("joint.limits");
+    h.frames(4);
+    let first = limits_form(&mut h).limits_first_frame.unwrap();
+    h.app.start("joint.limits");
+    h.frames(2);
+    assert!(limits_form(&mut h).limits_first_frame.unwrap() > first);
+    h.app.start("joint.reach");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.reach_finish_edit"));
+    let form = limits_form(&mut h);
+    let original = form.kind;
+    form.kind = crate::dialogs_assembly::TYPES.iter().position(|t| *t == "rigid").unwrap();
+    h.frames(2);
+    assert_eq!(limits_form(&mut h).limits_first_frame, None);
+    limits_form(&mut h).kind = original;
+    h.frames(2);
+    assert_eq!(limits_form(&mut h).limits_first_frame, None);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn joint_limits_chooser_keeps_the_tool_in_the_detached_window() {
+    let mut h = harness();
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    let main = h.app.docs.views.active().id;
+    let view = crate::documents::view_duplicate(&mut h.app, main).unwrap();
+    h.app.run("tab.view.move_to_window", json!({"view": view})).unwrap();
+    let window = h.app.docs.views.window_of(view).unwrap();
+    crate::view_windows::with_strip(&mut h.app, Some(window), |app| {
+        let rows = context_menu::items(app, &Target::JointLimits);
+        context_menu::run_item(app, &rows[1], pos2(0.0, 0.0));
+        assert_eq!(app.view_windows.child_tool_owner(app.docs.current_tab()), Some(window));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn suppressed_joints_are_still_editable_but_not_offered_for_motion() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
+    assert!(crate::dialogs_assembly::limit_choices(&h.app).is_empty());
+    assert!(crate::dialogs_assembly::edit_joint_limits(&h.app, hinge).is_some());
+    for command in ["joint.limits", "joint.reach"] {
+        h.app.start(command);
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
+    }
+
+    // Picking it gives Reach Point nothing to drag.
+    h.app.tree.picked_joints = vec![hinge];
+    h.app.status = None;
+    h.app.start("joint.reach");
+    assert_eq!(h.app.status.as_ref().unwrap().0, tr!("ui.joints_none_move"));
+
+    // Joint Limits opens it while it is picked, also beside a joint that moves.
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    let glue = id(&h, "Glue");
+    for (picked, opens) in [(vec![], glue), (vec![hinge], hinge)] {
+        h.app.tree.picked_joints = picked;
+        h.app.start("joint.limits");
+        h.frames(3);
+        assert_eq!(limits_form(&mut h).editing, Some(opens));
+        crate::dialogs::cancel(&mut h.app);
+    }
+}
+
+/// #39151: Joint Limits started from the ribbon has no joint to work on. It opens the limits of the
+/// picked joint, or of the only one that moves, and otherwise lists those that move. Reach Point
+/// says to drag the part. Neither ends in the engine's "must be an id or a name".
+#[test]
+fn joint_limits_and_reach_point_work_from_the_ribbon() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let no_error = |h: &Harness| assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.start("joint.limits");
+    // The scroll is animated.
+    h.frames(30);
+    assert!(h.widget("Angle limits").is_some(), "the hinge is the only joint that moves");
+    let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+    let (form, limits) = (rect("dialog:body:viewport"), rect("dialog:control:Angle limits"));
+    assert!(form.contains_rect(limits), "the form opens scrolled to them: {limits:?} in {form:?}");
+    no_error(&h);
+    crate::dialogs::cancel(&mut h.app);
+
+    // The rigid joint has no limits: picked, it is not swapped for the hinge without asking.
+    h.app.tree.picked_joints = vec![id(&h, "Glue")];
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.menu.target, Target::JointLimits);
+
+    h.app.run("joint.edit", json!({"joint": "Glue", "type": "slider"})).unwrap();
+    h.app.tree.picked_joints.clear();
+    h.frames(2);
+    let rows = context_menu::items(&h.app, &Target::JointLimits);
+    assert_eq!(rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Hinge (Revolute)", "Glue (Slider)"]);
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "with two that move, the list asks which");
+    let menu = h.call("ui.menu", json!({}));
+    let items = &menu["result"]["items"];
+    assert_ne!(items[0]["id"], items[1]["id"]);
+    assert_eq!(h.call("ui.menuPick", json!({"item": items[1]["id"]}))["ok"], true);
+    let glue = id(&h, "Glue");
+    assert_eq!(limits_form(&mut h).editing, Some(glue));
+    crate::dialogs::cancel(&mut h.app);
+
+    h.app.tree.picked_joints = vec![hinge];
+    h.app.start("joint.limits");
+    h.frames(3);
+    assert!(h.widget("Angle limits").is_some(), "the picked joint opens without the list");
+    crate::dialogs::cancel(&mut h.app);
+
+    let hint = |h: &mut Harness, id: &str| {
+        h.app.status = None;
+        h.app.start(id);
+        h.frames(2);
+        no_error(h);
+        assert!(h.app.dialog.is_none(), "{id}");
+        h.app.status.clone().map(|(text, ..)| text).unwrap_or_default()
+    };
+    assert_eq!(hint(&mut h, "joint.reach"), tr!("ui.reach_by_dragging"));
+    h.app.run("assembly.drag_scope", json!({"scope": "none"})).unwrap();
+    assert_eq!(hint(&mut h, "joint.reach"), tr!("ui.reach_enable_drag"));
+    assert!(!crate::drag_scope::moves_parts(&h.app));
+    for joint in ["Hinge", "Glue"] {
+        h.app.run("joint.delete", json!({"joint": joint})).unwrap();
+    }
+    for id in ["joint.limits", "joint.reach"] {
+        assert_eq!(hint(&mut h, id), tr!("ui.joints_none_move"), "{id}");
+    }
+}
+
 /// #15331: a joint in the History renames in its row on a slower second click, as its browser
 /// row does, and from its menu's Rename (the joint menu the History shares with the timeline).
 #[test]
@@ -1373,11 +1598,142 @@ fn with_mate() -> Harness {
     h
 }
 
+/// A name may have one or more copy numbers. The rule (including Center) takes priority over
+/// the type of joint it is stored as. A similar name, or a name from another type, stays as typed.
+#[test]
+fn browser_names_follow_the_actual_joint_and_rule() {
+    use crate::dialogs_assembly::{TYPES, browser_joint_name, joint_look, kind_label};
+    use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
+    let _ja = solidcraft_ui_text::scope("ja");
+    let doc = solidcraft_engine::doc::Document::default();
+    for ty in TYPES {
+        let kind = JointKind::parse(ty).unwrap();
+        let name = solidcraft_engine::cmd::automatic_joint_name(&doc, kind);
+        let label = solidcraft_ui_text::locale().label(kind_label(kind));
+        assert_ne!(label, kind_label(kind));
+        assert_eq!(browser_joint_name(&name, kind, None), Some(format!("{label}ジョイント1")));
+        assert_eq!(joint_look(kind, None).1, format!("{label}ジョイント"));
+    }
+    for (rule, name) in [
+        (Constraint::Mate, "Mate"),
+        (Constraint::Flush, "Flush"),
+        (Constraint::Distance, "Distance"),
+        (Constraint::Concentric, "Concentric"),
+        (Constraint::Insert, "Insert"),
+        (Constraint::Parallel, "Parallel"),
+        (Constraint::Perpendicular, "Perpendicular"),
+        (Constraint::Angle, "Angle"),
+        (Constraint::Tangent, "Tangent"),
+        (Constraint::PointOnAxis, "Point on axis"),
+        (Constraint::Center, "Center"),
+    ] {
+        let shown = browser_joint_name(&format!("{name}12 (2)(3)"), JointKind::Planar, Some(rule));
+        assert_eq!(shown, Some(format!("{}12 (2)(3)", crate::dialogs_constrain::label(rule))));
+    }
+    for name in ["Mate", "Mate0", "Mate01", "Mate１", "Mate 2", "Mate1(2)", "Mate1 (0)", "Mate1 (2) extra", "My Mate1", "Flush1"] {
+        assert_eq!(browser_joint_name(name, JointKind::Planar, Some(Constraint::Mate)), None, "{name}");
+    }
+    assert_eq!(browser_joint_name("Hinge", JointKind::Revolute, None), None);
+    assert_eq!(browser_joint_name("Rigid Joint1", JointKind::Revolute, None), None);
+    let _en = solidcraft_ui_text::scope("en");
+    assert_eq!(browser_joint_name("Mate1", JointKind::Planar, Some(Constraint::Mate)), None);
+}
+
+/// Changing the language changes what is painted, without renaming the joint or its automation handle.
+#[test]
+fn japanese_browser_shows_the_rule_and_joint_names_without_renaming_them() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30), ("C", 60)], |id, p| h.app.run(id, p).unwrap());
+    h.app
+        .run(
+            "joint.create",
+            json!({"type": "revolute", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "B:1", "face": [40, 10, 0]}}),
+        )
+        .unwrap();
+    h.app
+        .run(
+            "assembly.constraint.create",
+            json!({"type": "mate", "a": {"occurrence": "A:1", "face": [10, 10, 10]}, "b": {"occurrence": "C:1", "face": [70, 10, 0]}}),
+        )
+        .unwrap();
+    let mate = id(&h, "Mate1");
+    let hinge = id(&h, "Revolute Joint1");
+    let painted = |h: &Harness, label: &str| {
+        let mut found = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                found |= matches!(shape, egui::Shape::Text(t) if t.galley.text() == label);
+            });
+        }
+        found
+    };
+    h.app.preferences.language = "ja".into();
+    let evidence = std::env::var_os("SOLIDCRAFT_BROWSER_JOINT_NAMES_EVIDENCE");
+    if evidence.is_some() {
+        // The offscreen harness normally installs bundled fonts only. Include the desktop CJK fallback.
+        crate::fonts::setup_fonts_for(&h.ctx, "ja", "");
+    }
+    h.app.preferences.browser_width = 350.0;
+    for (width, height) in [(1280, 720), (900, 600)] {
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.frames(3);
+        h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        h.step(&json!({"move":{"handle":"row:Mate1"}})).unwrap();
+        h.frames(6);
+        if let Some(dir) = &evidence {
+            h.picture().save(std::path::Path::new(dir).join(format!("browser-{width}.png"))).unwrap();
+        }
+        assert!(painted(&h, "合致1"), "missing the Mate label at {width}");
+        assert!(painted(&h, "回転ジョイント1"), "missing the Revolute label at {width}");
+        assert!(crate::scenario::handle_at("row:Mate1").is_some());
+    }
+    assert_eq!(id(&h, "Mate1"), mate);
+    assert_eq!(id(&h, "Revolute Joint1"), hinge);
+    h.app.preferences.language = "en".into();
+    h.frames(3);
+    assert!(painted(&h, "Mate1") && painted(&h, "Revolute Joint1"));
+}
+
+/// The Browser highlights the matching text in the name it paints. A number matches both
+/// spellings, so it can stay highlighted in Japanese. Wildcards have no highlighted span.
+#[test]
+fn a_joint_search_shows_the_stored_match_only_when_the_translation_lacks_it() {
+    use egui::epaint::text::ByteRangeExt;
+
+    let mut h = with_mate();
+    let mate = id(&h, "Mate1");
+    h.app.preferences.language = "ja".into();
+    for (query, label, expected) in
+        [("mAtE", "Mate1", Some("Mate")), ("1", "合致1", Some("1")), ("ing", "Hinge", Some("ing")), ("Mate*", "合致1", None), ("", "合致1", None)]
+    {
+        h.app.tree.search.show();
+        h.app.tree.search.text = query.to_owned();
+        h.frames(3);
+        let mut painted = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(t) = shape
+                    && t.galley.text() == label
+                {
+                    let strong = t.galley.job.sections.iter().find(|s| s.format.font_id == crate::ui_kit::type_face::semibold(s.format.font_id.size));
+                    painted |= strong.map(|s| s.byte_range.slice(label)) == expected;
+                }
+            });
+        }
+        assert!(painted, "{query:?} should show {label} with {expected:?} emphasized");
+        assert_eq!(id(&h, "Mate1"), mate);
+    }
+}
+
 /// Every rule has its own icon (two of them aliases of the sketch constraints' masters) and its own
 /// tooltip; a plain joint keeps the joint icon and names its kind.
 #[test]
 fn a_constraint_row_shows_its_rule() {
     use solidcraft_engine::doc::joints::{Constraint, JointKind};
+    crate::i18n::install();
     let (icon, tip) = crate::dialogs_assembly::joint_look(JointKind::Planar, Some(Constraint::Mate));
     assert_eq!(icon, "constraint_mate");
     assert_eq!(tip, tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(Constraint::Mate)));
