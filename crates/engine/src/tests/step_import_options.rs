@@ -1271,3 +1271,52 @@ fn a_design_with_both_states_of_a_part_keeps_them() {
     assert!(one.0 == 1 && (one.1 - 1000.0).abs() < 1e-6, "{one:?}: {updated}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// #36644: a design whose part came in as its mesh, because its exact shape could not be read then,
+/// keeps the mesh once the exact shape reads: later steps work on its faces. A design that holds
+/// the exact shape and gets the mesh in its place for a time has one body all along, with the name
+/// it had, and its exact shape again after it.
+#[test]
+fn a_design_keeps_the_shape_it_holds_of_a_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-kept-shape-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let exact = step_export_bodies(&[ExportBody { name: "Cube".into(), body: &cube, color: None }], &StepHeader::default()).unwrap();
+    let readable = with_cube_mesh(&exact, true);
+    // The same file for a reader that cannot make a body of its exact shape.
+    let brep = readable.lines().find(|l| l.contains("=MANIFOLD_SOLID_BREP(")).unwrap();
+    let (head, shell) = brep.rsplit_once('#').unwrap();
+    let unread =
+        readable.replace(brep, &format!("{head}#9010{}\n#9010=CLOSED_SHELL('',());", shell.trim_start_matches(|c: char| c.is_ascii_digit())));
+    let path = dir.join("cube.step");
+    let design = dir.join("cube.sc").to_string_lossy().to_string();
+    // The design saved holding `text` for its file, as another version's reader sees it, and opened.
+    let reopened = |s: &mut Session, text: &str| -> (Session, Vec<String>, bool) {
+        let feature = s.doc.features[0].id;
+        let Some(solidcraft_doc::FeatureKind::Import { step, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) else {
+            panic!("an import")
+        };
+        *step = text.into();
+        run(s, "file.save_as", json!({"path": design, "cache": false}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": design}));
+        opened.settle_recheck(true);
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+        let (count, volume, _) = weighed(&mut opened);
+        assert!(count == 1 && (volume - 1000.0).abs() < 1e-6, "{count} bodies, {volume} mm3");
+        let (names, mesh) = (body_names(&opened), opened.model.bodies[0].body.is_mesh());
+        (opened, names, mesh)
+    };
+    for (first, second, mesh) in [(&unread, &readable, [true; 3]), (&readable, &unread, [false, true, false])] {
+        std::fs::write(&path, first).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let names = body_names(&s);
+        assert_eq!((names.len(), s.model.bodies[0].body.is_mesh()), (1, mesh[0]));
+        std::fs::remove_file(&path).unwrap();
+        let (mut once, once_names, once_mesh) = reopened(&mut s, second);
+        let (_, twice_names, twice_mesh) = reopened(&mut once, first);
+        assert_eq!((once_names, once_mesh, twice_names, twice_mesh), (names.clone(), mesh[1], names, mesh[2]));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

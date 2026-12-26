@@ -4551,9 +4551,105 @@ fn a_part_with_alternative_shapes_is_placed_once_at_each_place() {
     assert_eq!(read, [101, 101, 770, 770]);
 }
 
+const NO_SOLID: &str = "#102=MANIFOLD_SOLID_BREP('',#103);\n#103=CLOSED_SHELL('',());\n";
+
+/// The names of the import's root products, each with the STEP items of its bodies.
+fn root_items(imp: &StepImport) -> Vec<(&str, &[u64])> {
+    imp.tree.iter().map(|n| (n.name.as_str(), n.items.as_slice())).collect()
+}
+
+/// A mesh is an alternative of one part only: another part whose own shape it is keeps it, and a
+/// part whose exact shape gives no body gets it, whatever came in of the first part. Files saved
+/// from either are read again as they were.
+#[test]
+fn a_mesh_two_parts_share_is_left_out_of_each_for_itself() {
+    let shared = format!("{}#961=SHAPE_DEFINITION_REPRESENTATION(#904,#760);\n", product(900, "Cover"));
+    let named = "#962=NAME_ATTRIBUTE('alternative shape representation',#961);\n";
+    let broken = format!(
+        "{shared}{named}{NO_SOLID}#970=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#102),#20);\n#971=SHAPE_DEFINITION_REPRESENTATION(#904,#970);\n"
+    );
+    for (cover, warned) in [(&shared, 0), (&broken, 1)] {
+        let text = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE, cover]);
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Block", &[101][..]), ("Cover", &[770])], "{:?}", imp.warnings);
+            assert!(imp.bodies.iter().all(|b| rel(measure(&b.body).unwrap().volume, 1000.0) < 1e-9));
+            assert_eq!(imp.warnings.len(), warned, "{:?}", imp.warnings);
+            let used: Vec<_> = imp.representations.iter().filter(|s| s.used).map(|s| (s.part.as_str(), s.tessellated)).collect();
+            assert_eq!(used[0], ("Block", false));
+            assert!(used[1..].iter().all(|s| *s == ("Cover", true)) && used.len() == warned + 1, "{used:?}");
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// A part 'Block' with a mesh as its alternative, whose exact shape a second part 'Holder' maps
+/// 5 cm along X (and `more` of the block, if anything): the block is no part of its own.
+fn mapped_block(shapes: &[&str], more: &str) -> String {
+    let more_items = if more.is_empty() { "" } else { ",#980" };
+    let holder = format!(
+        "{}#960=SHAPE_REPRESENTATION('',(#963{more_items}),#20);\n#961=SHAPE_DEFINITION_REPRESENTATION(#904,#960);\n#963=MAPPED_ITEM('',#964,#966);\n\
+         #964=REPRESENTATION_MAP(#965,#60);\n#965=AXIS2_PLACEMENT_3D('',#967,$,$);\n#966=AXIS2_PLACEMENT_3D('',#968,$,$);\n\
+         #967=CARTESIAN_POINT('',(0.,0.,0.));\n#968=CARTESIAN_POINT('',(5.,0.,0.));\n{more}",
+        product(900, "Holder")
+    );
+    shaped_block(CENTIMETRES, &[shapes, &[LOD_1, &holder]].concat())
+}
+
+/// A part that is only the mapped shape of another one comes in there, once: the mesh in its place
+/// where the exact shape gives no body, and both where the file maps both.
+#[test]
+fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
+    let no_solid = [&EXACT.replace("#101", "#102"), NO_SOLID, LOD_1_IS_ALTERNATIVE];
+    let both = "#980=MAPPED_ITEM('',#981,#966);\n#981=REPRESENTATION_MAP(#965,#760);\n";
+    for (text, items) in [
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], ""), &[101][..]),
+        (mapped_block(&no_solid, ""), &[770]),
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], both), &[101, 770]),
+        (mapped_block(&[EXACT, LOD_1_IS_ALTERNATIVE], both).replace("(#963,#980)", "(#980,#963)"), &[770, 101]),
+    ] {
+        for workers in [1, 8] {
+            let imp = step_import_with_workers(&text, workers).unwrap();
+            assert_eq!(root_items(&imp), [("Holder", items)], "{:?}", imp.warnings);
+            for b in &imp.bodies {
+                let m = measure(&b.body).unwrap();
+                assert!(rel(m.volume, 1000.0) < 1e-9 && m.bbox.min.dist(Vec3::new(50.0, 0.0, 0.0)) < 1e-6, "{:?}", m.bbox);
+            }
+            assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+        }
+    }
+}
+
+/// The number that chooses one body counts the bodies of every shape and of every part, as it did
+/// before the reader knew alternatives, so the number a design or a script holds means the same
+/// body. A design made then keeps its parts too.
+#[test]
+fn alternative_shapes_do_not_renumber_the_bodies() {
+    let two_parts = |named: &str| mapped_block(&[EXACT, named], "");
+    let one_part = |named: &str| shaped_block(CENTIMETRES, &[EXACT, LOD_1, named]);
+    for (then, now, count) in [(two_parts(""), two_parts(LOD_1_IS_ALTERNATIVE), 3), (one_part(""), one_part(LOD_1_IS_ALTERNATIVE), 2)] {
+        let before = step_import(&then).unwrap();
+        assert_eq!(before.bodies.len(), count);
+        assert_eq!(step_import(&now).unwrap().bodies.len(), 1);
+        for (index, body) in before.bodies.iter().enumerate() {
+            for saved in [&[][..], &before.tree] {
+                let one = step_import_of_design(&now, None, Some(index), true, saved).unwrap();
+                assert_eq!((one.bodies.len(), one.bodies[0].source_item, &one.bodies[0].path), (1, body.source_item, &body.path), "{index}");
+                assert_eq!(one.tree, step_import_selection_shared(&then, Some(index)).unwrap().tree);
+                assert_eq!(one.representations.iter().filter(|s| s.used).count(), 1);
+            }
+        }
+        let past = step_import_selection_shared(&now, Some(count)).unwrap_err().to_string();
+        assert!(past.contains(&format!("the file has {count} body slots")), "{past}");
+        assert_eq!(step_import_of_design(&now, None, None, true, &before.tree).unwrap().tree, before.tree);
+    }
+}
+
 /// A design keeps what it was made with: one saved when each shape of a part was a body of its
-/// own is read again with all of them, known by the items its product tree lists, or, before it
-/// listed them, by the number of bodies. A design made now reads as a new import does.
+/// own is read again with all of them, known by the items its product tree lists; one from before
+/// it listed them is as old. A design that holds only the mesh of a part, because no reader of its
+/// time could read the exact shape, keeps the mesh its later steps work on. A design made now reads
+/// as a new import does.
 #[test]
 fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
     let text = shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_1_IS_ALTERNATIVE]);
@@ -4569,14 +4665,13 @@ fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
         assert_eq!(kept.tree, then.tree);
         assert!(kept.bodies.iter().zip(&then.bodies).all(|(a, b)| a.source_item == b.source_item && a.body.is_mesh() == b.body.is_mesh()));
     }
-    let mut unnamed = now.tree.clone();
-    unnamed[0].items.clear();
-    // A design whose mesh stood in for an exact shape no reader of its time could read.
+    assert_eq!(read(&now.tree, None).tree, now.tree);
     let mut only_mesh = now.tree.clone();
     only_mesh[0].items = vec![770];
-    for saved in [&now.tree, &unnamed, &only_mesh] {
-        assert_eq!(read(saved, None).tree, now.tree);
-    }
+    let kept = read(&only_mesh, None);
+    assert_eq!(kinds_and_volumes(&kept).iter().map(|(mesh, _)| *mesh).collect::<Vec<_>>(), [true]);
+    assert_eq!((kept.tree[0].items.as_slice(), listed(&kept)), (&[770][..], vec![("", false, false), ("LOD_1", true, true)]));
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
     assert_eq!(read(&then.tree, Some(0)).bodies.len(), 1);
     // Kept between runs, the read of one shape comes back with the shapes it lists, and is not
     // taken for the read of every shape. (One a caller still holds is not read again.)
@@ -4736,8 +4831,8 @@ fn another_state_stands_in_for_one_that_cannot_be_read() {
     assert_eq!(read, [101, 102, 770]);
 }
 
-/// A design made when each state came in as a part of its own is read again with both, and one made
-/// now with one.
+/// A design made when each state came in as a part of its own is read again with both, one made now
+/// with one, and one that holds another state than the main one with that state.
 #[test]
 fn a_design_saved_with_every_state_as_a_part_keeps_them() {
     let mesh = "#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n#91=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#40);\n\
@@ -4758,8 +4853,13 @@ fn a_design_saved_with_every_state_as_a_part_keeps_them() {
     for new in [&now.tree, &without_items(&now.tree)] {
         assert_eq!(read(new), now.tree);
     }
-    // The casting came in alone, since no reader of its time could read the machined part.
-    assert_eq!(read(&every_state.tree[1..]), every_state.tree);
+    // The casting came in alone, since no reader of its time could read the machined part, and stays.
+    let kept = step_import_of_design(&text, None, None, true, &every_state.tree[1..]).unwrap();
+    let place = |n: &StepNode| (n.name.clone(), n.items.clone(), n.bodies.clone());
+    assert_eq!(kept.tree.iter().map(place).collect::<Vec<_>>(), [("Block".to_string(), vec![102], vec![0])]);
+    assert_eq!(listed_states(&kept), [("machined", Some(2), false), ("cast", Some(1), true), ("cast", Some(1), false)]);
+    assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+    assert_eq!(read(&kept.tree), kept.tree);
 }
 
 #[test]

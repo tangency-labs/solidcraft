@@ -53,8 +53,8 @@ pub struct Part {
     pub definition: u64,
     /// Its shapes that hold bodies, the best one to read first.
     pub shapes: Vec<Shape>,
-    /// The items (entity ids) that only show the part once more: of the shapes not used, but for
-    /// those that a used shape or another part holds too.
+    /// The items (entity ids) that only show this part once more: of the shapes not used, but for
+    /// those that a used shape holds too. Another part may hold them as its own.
     pub left_out: Vec<u64>,
 }
 
@@ -92,7 +92,7 @@ pub fn read(ex: &Exchange) -> Vec<Part> {
     }
     let given = given(ex, &named);
     let walk = Walk::new(ex, &given);
-    let (mut parts, mut others) = (Vec::new(), Vec::new());
+    let mut parts = Vec::new();
     for (definition, given) in given {
         let mut shapes = Vec::new();
         if (2..=MAX_SHAPES).contains(&given.len()) && given.values().any(|alternative| *alternative) {
@@ -100,21 +100,14 @@ pub fn read(ex: &Exchange) -> Vec<Part> {
         }
         if shapes.len() > 1 && shapes.iter().any(|s| s.alternative) {
             choose(&mut shapes);
-            parts.push(Part { definition, shapes, left_out: Vec::new() });
-        } else {
-            others.extend(given.into_keys());
+            let mut seen: HashSet<u64> = shapes.iter().filter(|s| s.used).flat_map(|s| s.items.iter().copied()).collect();
+            let extra = shapes.iter().filter(|s| !s.used).flat_map(|s| s.items.iter().copied());
+            let left_out = extra.filter(|item| seen.insert(*item)).collect();
+            parts.push(Part { definition, shapes, left_out });
         }
     }
-    // What the design holds all the same: the used shapes, and every shape of the other parts.
-    let mut kept: HashSet<u64> = parts.iter().flat_map(|p| &p.shapes).filter(|s| s.used).flat_map(|s| s.items.iter().copied()).collect();
-    kept.extend(walk.items(walk.linked(&others, usize::MAX), usize::MAX));
     if !walk.goes_on(0) {
         return Vec::new();
-    }
-    for part in &mut parts {
-        let mut seen = HashSet::new();
-        let extra = part.shapes.iter().filter(|s| !s.used).flat_map(|s| s.items.iter().copied());
-        part.left_out = extra.filter(|item| !kept.contains(item) && seen.insert(*item)).collect();
     }
     parts
 }

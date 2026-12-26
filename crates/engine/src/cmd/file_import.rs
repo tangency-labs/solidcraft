@@ -418,7 +418,8 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         return false;
     }
     let count = imp.bodies.len();
-    let Some(matched) = matched_bodies(components, imp, &f.body_names) else { return false };
+    let Some(mut matched) = matched_bodies(components, imp, &f.body_names) else { return false };
+    let stand_ins = stand_ins(&mut matched, imp);
     let stored_count = {
         let mut all = Vec::new();
         for n in components {
@@ -447,6 +448,11 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         .collect();
     // The tree as read, with a slot after the read's bodies for each stored body it lacks.
     let mut tree = imp.tree.clone();
+    for (path, at, item) in &stand_ins {
+        if let Some(stored) = node_at(&mut tree, path).and_then(|n| n.items.get_mut(*at)) {
+            *stored = *item;
+        }
+    }
     let mut slots = matched.by_new.clone();
     for (path, old, item) in &matched.kept {
         let Some(n) = node_at(&mut tree, path) else { continue };
@@ -479,6 +485,37 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
         *stored = skip;
     }
     true
+}
+
+/// A stored body whose STEP item gives none now, where another shape or state of its part came in at
+/// the same place: that body takes its number and with it its name, and is no body beside it. Returns each
+/// such body's node, its place there and the stored item, which the tree goes on naming, so that
+/// the design gets its own shape back once a reader reads it.
+fn stand_ins(matched: &mut Matched, imp: &StepImport) -> Vec<(Vec<usize>, usize, u64)> {
+    let mut out = Vec::new();
+    if imp.representations.is_empty() {
+        return out;
+    }
+    let by_new = &mut matched.by_new;
+    matched.kept.retain(|(path, old, item)| {
+        let part = imp.representations.iter().find(|s| !s.used && s.items.contains(item)).map(|s| s.part_id());
+        let shapes: Vec<_> = imp.representations.iter().filter(|s| s.used && Some(s.part_id()) == part).collect();
+        let mut node = path.split_first().and_then(|(first, rest)| Some((imp.tree.get(*first)?, rest)));
+        while let Some((n, [next, rest @ ..])) = node {
+            node = n.children.get(*next).map(|n| (n, rest));
+        }
+        let Some((node, _)) = node else { return true };
+        let free = node
+            .bodies
+            .iter()
+            .zip(&node.items)
+            .position(|(body, item)| by_new.get(*body).is_some_and(Option::is_none) && shapes.iter().any(|s| s.items.contains(item)));
+        let Some((at, slot)) = free.and_then(|at| Some((at, by_new.get_mut(*node.bodies.get(at)?)?))) else { return true };
+        *slot = Some(*old);
+        out.push((path.clone(), at, *item));
+        false
+    });
+    out
 }
 
 /// The node at `path` (child indices from the roots).

@@ -139,13 +139,14 @@ fn a_part_of_too_many_shapes_names_no_alternatives() {
     assert_eq!(part(&(more(63) + MESH_IS_ALTERNATIVE)), []);
 }
 
-/// A mesh another part holds too stays that part's.
+/// A mesh that is another part's own shape is still only an alternative of this one: what is left
+/// out is said for each part, not for the file.
 #[test]
-fn an_item_another_part_uses_is_not_left_out() {
+fn an_item_another_part_uses_is_left_out_of_this_one() {
     let parts = part(&format!(
         "{MESH_IS_ALTERNATIVE}#52=PRODUCT_DEFINITION('design','',#11,$);\n#53=PRODUCT_DEFINITION_SHAPE('','',#52);\n\
          #60=TESSELLATED_SHAPE_REPRESENTATION('',(#25),#5);\n#61=SHAPE_DEFINITION_REPRESENTATION(#53,#60);\n"
     ));
-    assert_eq!((parts.len(), parts[0].left_out.len()), (1, 0));
+    assert_eq!((parts.len(), parts[0].left_out.as_slice()), (1, &[25][..]));
     assert_eq!(shapes(&parts[0]), [("", false, true), ("LOD_1", true, false)]);
 }

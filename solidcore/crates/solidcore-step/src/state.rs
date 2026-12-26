@@ -29,6 +29,8 @@ const MAX_STATES: usize = 64;
 pub struct State {
     /// Its `PRODUCT_DEFINITION` (entity id).
     pub definition: u64,
+    /// The part's `PRODUCT_DEFINITION_FORMATION` (entity id), the same for each of its states.
+    pub formation: u64,
     /// What the file calls the state; empty when no name of it tells it from the others.
     pub name: String,
     /// Its place among the steps of making the part, from 1; `None` when the file gives it none.
@@ -73,7 +75,7 @@ pub fn read(ex: &Exchange, parts: &BTreeMap<u64, bool>) -> Vec<States> {
             let alternative = shapes.iter().all(|s| s.alternative);
             alternative::choose(&mut shapes);
             let placed = parts.get(id).copied().unwrap_or_default();
-            let state = State { definition: *id, name: String::new(), order: None, alternative, placed, used: false, shapes };
+            let state = State { definition: *id, formation, name: String::new(), order: None, alternative, placed, used: false, shapes };
             (!state.shapes.is_empty()).then_some(state)
         };
         let mut states: States = ids.iter().filter_map(state).collect();
