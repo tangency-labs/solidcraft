@@ -1672,6 +1672,33 @@ fn dip_at(x: f64, tolerances: f64) -> Dip {
     }
 }
 
+/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
+/// taken as on it there from the start, and is not first tried as off it again.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let refused = settling_latitudes(
+        || {
+            settling_poles(
+                || {
+                    let poles = CONTACTS.with(|c| c.borrow().poles().reading());
+                    tried.borrow_mut().push((ball_reading(), poles));
+                    // (so that every reading runs)
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
+                    false
+                },
+                |&built| built,
+            )
+        },
+        |&built| built,
+    );
+    assert!(!refused);
+    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let first = (BallReading::USUAL, PoleReading::ByDistance);
+    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    assert!(!TRYING_AGAIN.with(Cell::get));
+}
+
 /// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
 /// reach a pole only by a latitude with which some face was kept short of one: by the other it
 /// would do the same again. An answer that stands ends it, and one inside another tells it.
