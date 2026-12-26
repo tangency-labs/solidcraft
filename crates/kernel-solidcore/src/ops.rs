@@ -638,7 +638,7 @@ fn moved_fitted(placed: &Body, body: &Body, m: &[[f64; 4]; 4]) -> Vec<(usize, f6
     if carried.is_empty() {
         return fitted;
     }
-    let stretch = crate::placement::most_stretch(m);
+    let stretch = cad_geom::affine::most_stretch(m);
     let again: Vec<usize> = fitted.iter().map(|&(f, _)| f).collect();
     fitted.extend(carried.into_iter().filter(|(f, _)| !again.contains(f)).map(|(f, tol)| (f, tol * stretch)));
     fitted
