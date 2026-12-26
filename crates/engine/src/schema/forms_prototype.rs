@@ -471,6 +471,32 @@ pub struct Smooth {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Interpolate {
+    /// The points the surface is to pass through, where they are now; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+}
+/// What an Interpolate did: `interpolate` in the reply of `form.prototype.interpolate` and of its
+/// preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct InterpolateReply {
+    /// How many points the surface now passes through: the given ones and their symmetry
+    /// partners, without the frozen ones.
+    pub points: usize,
+    /// How many of the given points and their partners are frozen: they stay where they were, and
+    /// the surface is not solved for them.
+    pub held: usize,
+    /// How many control points moved.
+    pub moved: usize,
+    /// The farthest a control point went (mm).
+    pub largest_move: f64,
+    /// How far the surface was from the worst of the points before (mm).
+    pub before: f64,
+    /// The largest distance left between the surface and one of the points (mm), at most 1e-6.
+    pub deviation: f64,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Symmetry {
     pub axis: Option<usize>,
 }
@@ -537,6 +563,7 @@ pub struct MakeCircular {
     /// on a body.
     pub line: Option<super::types::AxisLine>,
     /// Number of equal sectors around the axis, 2..64.
+    #[schemars(range(min = 2, max = 64))]
     pub sectors: usize,
     #[serde(default)]
     pub keep: CircularKeep,
@@ -673,6 +700,7 @@ pub struct ToolPreview {
     pub project: Option<Project>,
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
+    pub interpolate: Option<Interpolate>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
@@ -862,6 +890,10 @@ pub struct Reply {
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<PullReply>,
+    /// What Interpolate did, in its own reply and in its preview's: how many points the surface
+    /// now passes through, how far they moved and what is left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interpolate: Option<InterpolateReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

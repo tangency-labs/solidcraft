@@ -305,6 +305,9 @@ impl FaceMeasures {
     }
 }
 
+/// How closely [`Body::rough_volume`] measures, as a share of the volume.
+pub(crate) const ROUGH: f64 = 1e-4;
+
 /// A solid body (one or more closed shells), or a mesh body (triangles only, like an imported
 /// 3MF or STL: it renders, measures and exports, but B-rep features cannot use it). Cheap to
 /// clone; never mutated in place.
@@ -330,8 +333,9 @@ pub struct Body {
     /// Bounding-box diagonal of the vertices, measured when the body was made; 0 means "not
     /// measured, walk the geometry". Every kernel tolerance is a fraction of it.
     pub(crate) size: f64,
-    /// The last volume measured for this record and the tolerance it was measured at, shared by
-    /// clones because they share the record.
+    /// The volume measured for this record, shared by clones because they share the record, and
+    /// how closely: 0 in full ([`Body::measured_volume`]), else [`ROUGH`]'s bits
+    /// ([`Body::rough_volume`]), which a full one replaces.
     pub(crate) volume: Option<std::sync::Arc<std::sync::Mutex<Option<(u64, f64)>>>>,
     /// SMLib mass properties measured on first use and shared by clones because they share the
     /// record; reset on rigid moves because the centroid moves and a turn turns the tensor
@@ -2013,6 +2017,9 @@ impl Body {
             return own.smlib();
         }
         self.require_brep("an SMLib operation")?;
+        // (also where the form is kept, made on another thread or for an earlier operation: what
+        // this thread makes of it has the same unproved faces, and would be refused unmarked)
+        crate::rigor::carries(&self.placing.fast);
         let refused = |r: &Refusal| {
             if r.internal { KernelError::Internal(format!("SMLib: {}", r.why)) } else { KernelError::Failed(format!("SMLib: {}", r.why)) }
         };
@@ -2852,6 +2859,12 @@ impl Body {
         let mut found = vec![false; points.len()];
         if points.is_empty() {
             return Ok(found);
+        }
+        // A body another kernel holds answers a point at a time, without a record made of it, and
+        // its error is the answer, as `face_within`'s is. Solidcore's own form of a body the
+        // loopback kernel holds is asked below, all points together.
+        if self.own().is_none() && matches!(self.record, RecordCell::Held(_)) {
+            return points.iter().map(|p| Ok(self.face_within(*p, reach)?.is_some())).collect();
         }
         let Some(form) = self.ops_body() else { return Ok(found) };
         let (ops, order) = &*form;
@@ -3804,8 +3817,9 @@ impl Body {
             slot.values.get_or_insert((volume, area, centroid));
             if let Some(cell) = &self.volume
                 && let Ok(mut vslot) = cell.lock()
+                && !matches!(*vslot, Some((0, _)))
             {
-                vslot.get_or_insert((0, volume));
+                *vslot = Some((0, volume));
             }
         }
     }
@@ -3919,7 +3933,7 @@ impl Body {
     pub(crate) fn measured_volume(&self) -> Result<f64> {
         if let Some(cell) = &self.volume
             && let Ok(cached) = cell.lock()
-            && let Some((_, volume)) = *cached
+            && let Some((0, volume)) = *cached
         {
             return Ok(volume);
         }
@@ -3930,6 +3944,20 @@ impl Body {
             *slot = Some((0, volume));
         }
         Ok(volume)
+    }
+
+    /// The body's volume to about [`ROUGH`] of it, for a check that needs no more: the one
+    /// measured already, else integrated that coarsely, once per record. `None` for a mesh, or
+    /// where the kernel cannot measure it.
+    pub(crate) fn rough_volume(&self) -> Option<f64> {
+        let cell = self.volume.as_ref()?;
+        if let Some((_, volume)) = *cell.lock().ok()? {
+            return Some(volume);
+        }
+        let volume = self.smlib().ok()?.volume(ROUGH).ok()?;
+        // (measured in full meanwhile, that one stays)
+        cell.lock().ok()?.get_or_insert((ROUGH.to_bits(), volume));
+        Some(volume)
     }
 
     /// The volume a check of this body compares: a faceted solid's exactly
@@ -4814,9 +4842,16 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        let edges = self.edge_polylines(tol)?;
+        Ok(Body::nearest_edge_on_lines(&self.edge_polylines(tol)?, p))
+    }
+
+    /// The edge of `lines` (each edge's polyline, as [`Body::edge_polylines`] gives them) closest
+    /// to `p`, and its distance: what [`Body::nearest_edge`] answers from its polylines, for a
+    /// caller that samples them once for many points. Edges in order, a segment replacing the best
+    /// only when strictly nearer, so the first of equally near edges; `None` with no segment.
+    pub fn nearest_edge_on_lines(lines: &[Vec<Vec3>], p: Vec3) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
-        for (index, points) in edges.iter().enumerate() {
+        for (index, points) in lines.iter().enumerate() {
             for w in points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     let d = p.dist_to_segment(*a, *b);
@@ -4826,7 +4861,7 @@ impl Body {
                 }
             }
         }
-        Ok(best)
+        best
     }
 
     /// Whether an edge of the body may lie within `reach` of `p`, as [`Body::nearest_edge`]
@@ -6747,6 +6782,27 @@ impl EdgeCurve {
             EdgeCurveForm::Record { curve, .. } => curve.jet(t).map(|j| j.tangent),
             EdgeCurveForm::Held(c) => Self::held("edge tangent", || c.tangent(t)),
         }
+    }
+
+    /// Points of the edge that its exact box touches, and its least and greatest reach along `way`:
+    /// its two ends, and where it turns back along x, y, z or `way`
+    /// ([`solidcore_ops::eval_curve::ExactCurve::turns_along`]). `None` where they are not known.
+    pub(crate) fn extremes(&self, way: Vec3) -> Option<Vec<Vec3>> {
+        let interval = self.interval();
+        let [a, b] = [interval[0].min(interval[1]), interval[0].max(interval[1])];
+        let read;
+        let curve = match &self.0 {
+            EdgeCurveForm::Record { curve, .. } => curve,
+            EdgeCurveForm::Held(_) => {
+                read = solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(self.exact()?).parameters()).ok()?;
+                &read
+            }
+        };
+        let mut at = vec![a, b];
+        for d in [Vec3::X, Vec3::Y, Vec3::Z, way] {
+            at.extend(curve.turns_along([a, b], d)?);
+        }
+        at.into_iter().map(|t| curve.point(t).filter(|p| p.is_finite())).collect()
     }
 
     /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or

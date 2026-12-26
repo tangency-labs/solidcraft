@@ -153,8 +153,9 @@ pub enum Error {
     /// trim running past the surface's continuation or across its outline), and the longest
     /// distance that works, when the kernel names one. A shorter extension may build.
     ExtendTooFar { largest: Option<f64>, why: solidcore_ops::extend::ExtendRefusal },
-    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`.
-    Corner { why: sweeps::CornerRefusal, at: [f64; 3] },
+    /// A drafted extrusion could not close the corner (or wall) at `at` on its profile, for `why`;
+    /// for a wall that closes before the far end, where it does, when that is known.
+    Corner { why: sweeps::CornerRefusal, at: [f64; 3], closing: Option<sweeps::WallClosing> },
     /// solidcore found its own state inconsistent part way through a call (a hole it rebuilt did
     /// not close).
     Exception,
@@ -195,13 +196,19 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::ThickWall;
+pub use solidcore_ops::offset::{ShellRules, ThickWall};
 
 impl Error {
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
     /// union can be retried in reverse order or on rebuilt native operands.
     pub(crate) fn is_radial_sector_failure(&self) -> bool {
         matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
+    }
+
+    /// Whether a union left one of its solids open to the outside
+    /// (`BooleanFailure::SolidLeaks`), for which it is tried once more in reverse order.
+    pub(crate) fn is_solid_leak(&self) -> bool {
+        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p4::manifold_boolean") && msg.contains("merged into the outside"))
     }
 
     /// Whether `holds` is true of the solidcore-ops error this one stands for: the refusal it
@@ -357,15 +364,16 @@ impl std::fmt::Display for Error {
                     None => Ok(()),
                 }
             }
-            Error::Corner { why, at } => {
+            Error::Corner { why, at, closing } => {
                 let at = format!("({:.4}, {:.4}, {:.4})", at[0], at[1], at[2]);
                 match why {
                     sweeps::CornerRefusal::Apart => write!(f, "the draft's continued curves do not meet at the corner at {at}"),
-                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes the wall at {at} before the far end"),
+                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes a wall at {at}, before or at the far end"),
                     sweeps::CornerRefusal::NotExact => {
                         write!(f, "the draft cannot continue the walls exactly: the curve from {at} is neither a line nor an arc")
                     }
-                }
+                }?;
+                closing.iter().try_for_each(|c| write!(f, "{c}"))
             }
             Error::BlendsNotFollowed { exact: true, why } => write!(f, "SMLib cannot build this exactly in the input's geometry: {why}"),
             Error::BlendsNotFollowed { exact: false, why } => write!(f, "SMLib cannot do this yet: {why}"),

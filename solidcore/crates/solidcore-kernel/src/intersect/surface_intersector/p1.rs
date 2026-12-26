@@ -1586,7 +1586,7 @@ impl<'s> SurfaceIntersector<'s> {
     /// # Errors
     ///
     /// Those of the angle and the surface evaluations.
-    pub(super) fn span_keeps_accuracy(
+    pub(crate) fn span_keeps_accuracy(
         &self,
         k: &Kernel,
         a: &TsectPnt,
@@ -2796,7 +2796,7 @@ fn evaluate_normal_section(eval: &[[Vec3; 3]; 3], direction: Vec3) -> Result<f64
 
 /// `crSurface.LocalPointSolve(domain, SM_SO_MINIMIZE, point, guess, ..)`: found flag
 /// and the solution's start parameters.
-pub(super) fn surface_local_point_solve(
+pub(crate) fn surface_local_point_solve(
     k: &Kernel,
     surface: &Surface,
     domain: &Extent2d,
