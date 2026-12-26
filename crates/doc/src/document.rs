@@ -9237,6 +9237,7 @@ impl Document {
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
+            .chain(self.saved_sections.iter().map(|s| s.id))
             .max()
             .unwrap_or(0);
         let floor = largest.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
@@ -9271,6 +9272,7 @@ impl Document {
             .chain(a.rigid_groups.iter().map(|g| g.id))
             .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
+            .chain(self.saved_sections.iter().map(|s| s.id))
     }
 
     /// Reserve an identity in the saved counter. Removing an item never rewinds this counter.
@@ -9462,6 +9464,13 @@ impl Document {
             set.extend(moved);
         }
 
+        for plane in self.saved_sections.iter_mut().flat_map(|section| &mut section.planes) {
+            if let Some(key) = plane.attachment.as_mut().and_then(|a| a.support.output.as_mut())
+                && let Some((_, name)) = pairs.iter().find(|(old, _)| *old == key.as_str())
+            {
+                *key = (*name).to_owned();
+            }
+        }
         for drawing in &mut self.drawings {
             // An untouched drawing keeps its `Arc`: history tells changes by it.
             if let Some(renamed) = crate::drawing::with_bodies_renamed(drawing, pairs) {

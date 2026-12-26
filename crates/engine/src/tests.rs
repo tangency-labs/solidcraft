@@ -6413,11 +6413,314 @@ fn saved_sections_far_from_the_origin_are_told_apart() {
     assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "B");
 }
 
+#[test]
+fn attached_section_retains_direction_owner_and_position_across_views() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"station","expression":"10 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Datum","base":"XY","offset":"station"}));
+    let datum = s.doc.find_feature("Datum").unwrap().id;
+    run(&mut s, "inspect.section", json!({"follow":{"feature":datum,"path":[]},"x_direction":[0,1,0],"save":"Original"}));
+    let section = &s.doc.saved_sections[0];
+    let id = section.id;
+    let a = section.planes[0].attachment.as_ref().unwrap();
+    assert_eq!(a.placed(&a.last_support).unwrap().0.x, cad_values::Vec3::Y);
+    let record = serde_json::to_value(section).unwrap();
+    assert!(record.get("id").is_none(), "older writers must match a saved section by name");
+    assert_eq!(record["section_id"], id);
+    run(&mut s, "inspect.section.save", json!({"name":"Copy"}));
+    assert_eq!(s.section_sources[&1], (id, 1));
+    run(&mut s, "inspect.section.delete", json!({"section":"Copy"}));
+    assert_eq!(s.section[0].origin.z, 10.);
+    let view = s.inspect();
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"20 mm"}));
+    s.set_inspect(view);
+    assert_eq!(s.section[0].origin.z, 20.);
+    run(&mut s, "inspect.section", json!({"plane":"Datum"}));
+    run(&mut s, "inspect.section.show", json!({"section":"Original","add":true}));
+    run(&mut s, "inspect.section.show", json!({"section":"Original","add":true}));
+    assert_eq!(s.section.len(), 2);
+}
+
+#[test]
+fn attached_section_picks_one_of_two_outputs_of_the_same_pattern() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":5,"width":6,"height":7,"body_name":"Block"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[1,0,0],"count1":3,"spacing1":20}));
+    let name = s.model.state().bodies[2].name.clone();
+    run(&mut s, "inspect.section", json!({"save":"End","follow":{"body":name,"face":0}}));
+    let a = s.doc.saved_sections[0].planes[0].attachment.as_ref().unwrap();
+    assert_eq!(a.support.output.as_ref(), Some(&name));
+    assert!(!a.stale);
+}
+
+#[test]
+fn saved_section_follows_the_station_survives_reopen_and_marks_a_lost_support() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"station","expression":"10 mm"}));
+    run(&mut s, "solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"base":[-1,18,"station"],"axis":"X","radius":5,"height":62,"operation":"cut","targets":["Block"]}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Bore","base":"XY","offset":"station"}));
+    run(&mut s, "inspect.section", json!({"plane":"Bore","save":"Fixed"}));
+    run(&mut s, "inspect.section", json!({"plane":"Bore","save":"Inside","follow":true}));
+    let id = s.doc.saved_sections[1].id;
+    assert_ne!(id, s.doc.saved_sections[0].id);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Inside");
+    run(&mut s, "inspect.section.rename", json!({"section":"Inside","name":"Following"}));
+    run(&mut s, "timeline.rename", json!({"feature":"Bore","name":"Datum"}));
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"20 mm"}));
+    assert_eq!(s.section[0].origin.z, 20.);
+    assert_eq!(s.doc.saved_sections[0].planes[0].origin.z, 10.);
+    run(&mut s, "timeline.suppress", json!({"feature":"Datum","suppressed":true}));
+    let p = s.saved_section_plane(id, 1).unwrap();
+    assert_eq!(p.origin.z, 20.);
+    assert!(p.resolved_cut().is_none());
+    let list = run(&mut s, "inspect.section.list", json!({}));
+    assert_eq!(list["sections"][1]["planes"][0]["stale"], true);
+    assert_eq!(list["sections"][1]["planes"][0]["reference"], "Datum");
+    let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap());
+    run(&mut s, "inspect.section.show", json!({"section":"Following"}));
+    assert!(s.saved_section_plane(id, 1).unwrap().resolved_cut().is_none());
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"12 mm"}));
+    assert_eq!(s.section[0].origin.z, 20.);
+    run(&mut s, "timeline.suppress", json!({"feature":"Datum","suppressed":false}));
+    assert_eq!(s.saved_section_plane(id, 1).unwrap().resolved_cut().unwrap().0.z, 12.);
+    assert_eq!(s.section[0].origin.z, 12.);
+    run(
+        &mut s,
+        "inspect.section",
+        json!({"plane":"Datum","offset":"station / 2","flip":true,"slice":"3 mm","pivot":[2,4,12],"follow":true,"save":"Following"}),
+    );
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"18 mm"}));
+    let cut = s.section[0];
+    assert_eq!(cut.origin.z, 9.);
+    assert_eq!(cut.normal, -cad_values::Vec3::Z);
+    assert_eq!(s.section_slices[&1], 3.);
+    let a = s.saved_section_plane(id, 1).unwrap().attachment.as_ref().unwrap();
+    assert_eq!(a.placed(&a.last_support).unwrap().1.unwrap().z, 18.);
+    run(&mut s, "inspect.section", json!({"plane":{"origin":cut.origin,"normal":cut.normal},"slice":"3 mm","save":"Following"}));
+    assert!(s.saved_section_plane(id, 1).unwrap().attachment.is_none());
+    assert_eq!(s.section[0], cut);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.section_sources[&1], (id, 1));
+    run(&mut s, "parameters.rename", json!({"name":"station","new_name":"height"}));
+    assert!(s.doc.param_users("height").iter().any(|u| matches!(u,solidcraft_doc::ParamUser::Section{section,..} if *section == id)));
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"10 mm"}));
+    assert_eq!(s.section[0].origin.z, 5.);
+}
+
+#[test]
+fn attached_section_tracks_only_the_selected_occurrence_and_hidden_slot() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Housing","grounded":false}));
+    let first = part["occurrence"].as_u64().unwrap();
+    run(&mut s, "construct.plane.offset", json!({"name":"Bore","base":"XY","offset":"10 mm"}));
+    let feature = s.doc.find_feature("Bore").unwrap().id;
+    run(&mut s, "component.activate", json!({"component":0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[40,0,0]}))["occurrence"].as_u64().unwrap();
+    assert!(s.execute("inspect.section", &json!({"plane":"Bore","save":"Ambiguous","follow":true})).is_err());
+    let follow = json!({"feature":feature,"path":[second]});
+    let placements = s.doc.occurrences.clone();
+    run(&mut s, "inspect.section", json!({"follow":follow,"save":"Inside","pivot":[42,3,10]}));
+    assert_eq!(s.doc.occurrences, placements);
+    assert_eq!(s.section[0].origin.x, 40.);
+    run(&mut s, "inspect.section", json!({"plane":"YZ"}));
+    run(&mut s, "inspect.section.show", json!({"section":"Inside","add":true}));
+    run(&mut s, "inspect.section", json!({"hide":2}));
+    run(&mut s, "occurrence.move", json!({"occurrence":first,"translate":[0,0,25]}));
+    assert_eq!(s.section_hidden[0].origin.z, 10.);
+    run(&mut s, "occurrence.move", json!({"occurrence":second,"translate":[0,0,10],"capture":false}));
+    assert_eq!(s.section_hidden[0].origin.z, 20.);
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence":second,"origin":[0,0,0],"axis":[0,1,0],"angle":"90 deg"}));
+    run(&mut s, "component.rename", json!({"component":part["component"],"name":"Carrier"}));
+    assert!(s.section_hidden[0].normal.dist(cad_values::Vec3::X) < 1e-8);
+    let at = s.section_hidden[0].origin;
+    let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(&s.doc).unwrap()).unwrap());
+    run(&mut s, "inspect.section.show", json!({"section":"Inside"}));
+    assert!(s.section[0].origin.dist(at) < 1e-8);
+    let mut missing = (*s.doc).clone();
+    missing.occurrences.retain(|o| o.id != second);
+    let mut s = Session::new(missing);
+    run(&mut s, "inspect.section.show", json!({"section":"Inside"}));
+    assert!(s.section[0].origin.dist(at) < 1e-8);
+    assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_none());
+}
+
+/// A housing, a cut kept as "Inside" on its plane at z 10, and the exploded view "Apart" that
+/// shows the housing 50 mm higher. Returns the housing's occurrence.
+fn followed_housing() -> (Session, u64) {
+    let mut s = Session::default();
+    let housing = run(&mut s, "component.create", json!({"name":"Housing","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Block"}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Bore","base":"XY","offset":"10 mm"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.create", json!({"name":"Cover","grounded":false}));
+    run(&mut s, "solid.box", json!({"corner":[30,0,0],"length":20,"width":20,"height":20,"body_name":"Lid"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "inspect.section", json!({"plane":"Bore","follow":true,"save":"Inside"}));
+    run(&mut s, "explode.create", json!({"name":"Apart","moves":[{"occurrence":housing,"translate":[0,0,50]}]}));
+    (s, housing)
+}
+
+/// Checks the height the design keeps the first saved section at, and the height the cut is shown at.
+#[track_caller]
+fn assert_section_heights(s: &Session, kept: f64, shown: f64) {
+    let at = (s.doc.saved_sections[0].planes[0].origin.z, s.section[0].origin.z);
+    assert!((at.0 - kept).abs() < 1e-9 && (at.1 - shown).abs() < 1e-9, "kept and shown at {at:?}, not {:?}", (kept, shown));
+}
+
+/// An exploded view only shows parts elsewhere. The cut on show goes with the part it follows;
+/// the saved section stays where the assembled design has it, so the design stays saved and a
+/// file written meanwhile holds the assembled place.
+#[test]
+fn an_exploded_view_moves_the_cut_on_show_and_not_the_saved_section() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-exploded-section-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (assembled, exploded) = (dir.join("assembled.sc"), dir.join("exploded.sc"));
+    let (mut s, _) = followed_housing();
+    run(&mut s, "file.save_as", json!({"path": assembled.to_string_lossy()}));
+    assert_eq!(run(&mut s, "doc.info", json!({}))["unsaved"], false);
+    let (design, saved, steps) = (s.doc.clone(), s.doc.saved_sections.clone(), s.undo.len());
+    let assembled_view = s.inspect();
+
+    run(&mut s, "explode.show", json!({"view":"Apart"}));
+    assert_section_heights(&s, 10., 60.);
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design), "showing the view leaves the design alone");
+    assert_eq!(run(&mut s, "doc.info", json!({}))["unsaved"], false);
+    assert_eq!(s.undo.len(), steps);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Inside");
+    // Another view of the design, last shown assembled, takes its cut along as well.
+    s.set_inspect(assembled_view);
+    assert_section_heights(&s, 10., 60.);
+    // A saved section brought on show meanwhile cuts the part where it is shown.
+    run(&mut s, "inspect.section", json!({"clear":true}));
+    run(&mut s, "inspect.section.show", json!({"section":"Inside"}));
+    assert_section_heights(&s, 10., 60.);
+
+    run(&mut s, "file.save_as", json!({"path": exploded.to_string_lossy()}));
+    // The file itself: opening it in a session would place the section again.
+    let file = solidcraft_io::read_design(&std::fs::read(&exploded).unwrap()).unwrap();
+    assert_eq!(file.saved_sections, saved);
+    let mut reopened = Session::new(file);
+    run(&mut reopened, "inspect.section.show", json!({"section":"Inside"}));
+    assert_section_heights(&reopened, 10., 10.);
+
+    run(&mut s, "explode.show", json!({}));
+    assert_section_heights(&s, 10., 10.);
+    assert_eq!(s.doc.saved_sections, saved);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A section kept while an exploded view is shown is placed on the part as shown, and the design
+/// keeps it by its own placements.
+#[test]
+fn a_section_saved_in_an_exploded_view_is_kept_where_the_design_places_it() {
+    let (mut s, _) = followed_housing();
+    run(&mut s, "explode.show", json!({"view":"Apart"}));
+    run(&mut s, "inspect.section", json!({"plane":"Bore","follow":true,"offset":"2 mm","save":"Inside"}));
+    assert_section_heights(&s, 8., 58.);
+    assert_eq!(run(&mut s, "inspect.section.list", json!({}))["shown"], "Inside");
+    run(&mut s, "inspect.section.save", json!({"name":"Copy"}));
+    let [inside, copy] = &s.doc.saved_sections[..] else { panic!("{:?}", s.doc.saved_sections) };
+    assert_eq!(inside.planes, copy.planes);
+    run(&mut s, "explode.show", json!({}));
+    assert_section_heights(&s, 8., 8.);
+}
+
+/// A move not captured yet is shown only, as an exploded view is. Captured, or made in the design
+/// at once, it takes the saved section with it.
+#[test]
+fn a_saved_section_follows_a_move_once_the_design_has_it() {
+    let (mut s, housing) = followed_housing();
+    let steps = s.undo.len();
+    let lift = |s: &mut Session, by: f64, capture: bool| {
+        run(s, "occurrence.move", json!({"occurrence":housing,"translate":[0,0,by],"capture":capture}));
+    };
+    lift(&mut s, 7., false);
+    assert_section_heights(&s, 10., 17.);
+    assert_eq!(s.undo.len(), steps, "the cut that follows is no undo step of its own");
+    run(&mut s, "component.revert_position", json!({}));
+    assert_section_heights(&s, 10., 10.);
+    lift(&mut s, 7., false);
+    run(&mut s, "component.capture_position", json!({}));
+    assert_section_heights(&s, 17., 17.);
+    lift(&mut s, 5., true);
+    assert_section_heights(&s, 22., 22.);
+    run(&mut s, "edit.undo", json!({}));
+    assert_section_heights(&s, 17., 17.);
+    run(&mut s, "explode.show", json!({"view":"Apart"}));
+    assert_section_heights(&s, 17., 67.);
+}
+
+#[test]
+fn attached_section_resolves_named_faces_bore_axes_and_edges_without_nearest_fallback() {
+    use solidcraft_doc::naming;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"station","expression":"10 mm"}));
+    run(&mut s, "solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"}));
+    run(&mut s, "inspect.section", json!({"save":"Face","follow":{"body":"Block","face":0}}));
+    run(&mut s, "inspect.section", json!({"save":"Edge","follow":{"body":"Block","edge":0}}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base":[-1,18,"station"],"axis":"X","radius":5,"height":62,"operation":"cut","targets":["Block"],"name":"Drill"}),
+    );
+    let st = s.model.state();
+    let b = st.body("Block").unwrap();
+    let names = naming::face_names(b);
+    let bore = (0..names.len())
+        .find(|&i| matches!(solidcraft_kernel::face_surface(&b.body, i), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+        .unwrap();
+    run(&mut s, "inspect.section", json!({"plane":{"origin":[30,18,10],"normal":[0,0,1]},"save":"Bore","follow":{"body":"Block","face":bore}}));
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"20 mm"}));
+    assert_eq!(s.section[0].origin.z, 20.);
+    run(&mut s, "timeline.suppress", json!({"feature":"Drill","suppressed":true}));
+    assert!(s.doc.saved_sections[2].planes[0].resolved_cut().is_none());
+    assert_eq!(s.section[0].origin.z, 20.);
+}
+
+#[test]
+fn section_on_a_split_face_keeps_the_last_cut_until_undo() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"}));
+    let st = s.model.state();
+    let b = &st.bodies[0].body;
+    let top = (0..b.face_count()).find(|&i| b.face_plane(i).is_some_and(|p| p.origin.z == 30. && p.normal().z.abs() == 1.)).unwrap();
+    run(&mut s, "inspect.section", json!({"save":"Top","follow":{"body":"Block","face":top}}));
+    let original = s.section[0];
+    run(&mut s, "solid.box", json!({"corner":[25,-1,20],"length":10,"width":38,"height":11,"operation":"cut","targets":["Block"]}));
+    assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_none());
+    assert_eq!(s.section[0], original);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.saved_sections[0].planes[0].resolved_cut().is_some());
+}
+
+#[test]
+fn legacy_saved_section_stays_fixed_and_an_invalid_attachment_is_atomic() {
+    let mut doc = solidcraft_doc::Document::new("Legacy");
+    doc.saved_sections.push(serde_json::from_value(json!({"name":"Wall","planes":[{"id":1,"origin":[0,0,10],"normal":[0,0,1]}]})).unwrap());
+    let mut s = Session::new(doc);
+    run(&mut s, "inspect.section.show", json!({"section":"Wall"}));
+    let before = s.section_state();
+    let sections = s.doc.saved_sections.clone();
+    for follow in [json!({"feature":999,"path":[1]}), json!({"body":"Block","face":0}), json!({"saved":0,"plane":1})] {
+        assert!(s.execute("inspect.section", &json!({"save":"Wall","follow":follow})).is_err());
+        assert_eq!(s.section_state(), before);
+        assert_eq!(s.doc.saved_sections, sections);
+    }
+    run(&mut s, "inspect.section.save", json!({"name":"Wall"}));
+    let stored = &s.doc.saved_sections[0];
+    assert_ne!(stored.id, 0);
+    assert!(stored.planes[0].attachment.is_none());
+    assert_eq!(stored.planes[0].origin.z, 10.);
+}
+
 /// A saved section from a damaged file is refused rather than shown.
 #[test]
 fn saved_section_with_a_bad_plane_is_not_shown() {
     let mut doc = solidcraft_doc::Document::new("Damaged");
     let plane = |id: u64, normal: cad_values::Vec3| solidcraft_doc::SavedSectionPlane {
+        attachment: None,
         id,
         origin: cad_values::Vec3::ZERO,
         normal,
@@ -6430,7 +6733,7 @@ fn saved_section_with_a_bad_plane_is_not_shown() {
         ("same id twice", vec![plane(1, cad_values::Vec3::X), plane(1, cad_values::Vec3::Y)]),
         ("too many", (1..=9).map(|i| plane(i, cad_values::Vec3::X)).collect()),
     ] {
-        doc.saved_sections.push(solidcraft_doc::SavedSection { name: name.into(), planes, hatch: true });
+        doc.saved_sections.push(solidcraft_doc::SavedSection { id: 0, name: name.into(), planes, hatch: true });
     }
     let mut s = Session::new(doc);
     for name in ["zero normal", "id zero", "same id twice", "too many"] {
