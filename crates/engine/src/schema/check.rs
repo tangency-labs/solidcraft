@@ -356,7 +356,13 @@ fn typo_distance(a: &str, b: &str) -> usize {
 /// The command `cmd`'s parameters `p` as its contract type `P`, refused in the words the contract
 /// check uses, so the handler and the check say the same thing about the same mistake.
 pub fn read<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
-    serde_path_to_error::deserialize(p).map_err(|e| bad(cmd, parse_issue(&e).message))
+    read_message(p).map_err(|message| bad(cmd, message))
+}
+
+/// [`read`]'s refusal as its bare words, for a contract that passes on whole what its handler's
+/// reader says.
+pub(crate) fn read_message<P: DeserializeOwned>(p: &Value) -> std::result::Result<P, String> {
+    serde_path_to_error::deserialize(p).map_err(|e| parse_issue(&e).message)
 }
 
 /// A deserialization failure as an issue, in the engine's style.

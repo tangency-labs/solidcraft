@@ -22,6 +22,8 @@ mod coat_bindings;
 mod effects;
 mod environment;
 mod jobs;
+#[cfg(test)]
+pub(crate) use jobs::serde_request_refusal;
 pub(crate) use jobs::{
     Prepared as PreparedCapture, cancel_params as render_cancel_params, form_refusal as render_form_refusal,
     prepare_with_metadata as prepare_capture_with_metadata, read_request as read_render_request, saved_job_refusal as render_saved_job_refusal,

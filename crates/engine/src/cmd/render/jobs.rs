@@ -690,7 +690,7 @@ pub(crate) fn prepare_with_metadata(
     if let Some(message) = form_refusal(params, false) {
         return Err(bad(command, message));
     }
-    let mut input: Start = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let mut input: Start = crate::schema::read(command, params)?;
     let explicit_settings_camera = has_explicit_settings_camera(params);
     let coats = input.settings.as_mut().map_or_else(Default::default, |settings| std::mem::take(&mut settings.coats));
     // A checked file HDR uses the runtime request lane, but its optical targets
@@ -1174,7 +1174,7 @@ fn prepare_progressive(
     if let Some(message) = form_refusal(params, true) {
         return Err(bad(command, message));
     }
-    let mut input: ProgressiveStart = serde_json::from_value(params.clone()).map_err(|e| bad(command, e.to_string()))?;
+    let mut input: ProgressiveStart = crate::schema::read(command, params)?;
     let explicit_settings_camera = has_explicit_settings_camera(params);
     let explicit_v2 = matches!(input.experimental_executor, Some(ExperimentalExecutor::WavefrontV2));
     let require_gpu_path = require_gpu_path && !explicit_v2;
@@ -1842,10 +1842,20 @@ fn validate_studio_weights(weights: Option<[f64; 3]>, command: &str) -> Result<O
 }
 
 /// Read `params` as `prepare` reads a request: as a `ProgressiveStart` when `progressive`, else as
-/// a `Start`, with serde's message. The contract of `render.start` and `render.preflight`
-/// (`schema::render_start`) calls it, so it accepts what these readers accept.
-pub(crate) fn read_request(params: Value, progressive: bool) -> serde_json::Result<()> {
-    if progressive { serde_json::from_value::<ProgressiveStart>(params).map(drop) } else { serde_json::from_value::<Start>(params).map(drop) }
+/// a `Start`, with the words [`crate::schema::check::read`] gives. The contract of `render.start`
+/// and `render.preflight` (`schema::render_start`) calls it, so it accepts what these readers
+/// accept and refuses in the same words.
+pub(crate) fn read_request(params: Value, progressive: bool) -> std::result::Result<(), String> {
+    use crate::schema::check::read_message;
+    if progressive { read_message::<ProgressiveStart>(&params).map(drop) } else { read_message::<Start>(&params).map(drop) }
+}
+
+/// Serde's own full refusal of `params` as either reader, for the test that lists their fields
+/// (the words of [`read_request`] cut a long list short).
+#[cfg(test)]
+pub(crate) fn serde_request_refusal(params: Value, progressive: bool) -> String {
+    let error = if progressive { serde_json::from_value::<ProgressiveStart>(params).err() } else { serde_json::from_value::<Start>(params).err() };
+    error.map(|e| e.to_string()).unwrap_or_default()
 }
 
 #[cfg(test)]
