@@ -55,7 +55,8 @@ use solidcore::sweep::api_brep::{
 };
 use solidcore::sweep::api_surfaces::{
     create_loft_primitive, create_skin_primitive, create_skin_primitive_with_ends,
-    create_skin_primitive_with_sources, create_skin_primitive_with_sources_and_ends, SkinSources,
+    create_skin_primitive_with_sources, create_skin_primitive_with_sources_and_ends,
+    refuse_folded_wall, SkinSources,
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
@@ -1086,7 +1087,7 @@ fn one_bspline(path: &[KCurve]) -> solidcore::Result<Option<BSplineCurve>> {
     if parts.len() == 1 {
         return Ok(parts.pop());
     }
-    BSplineCurve::create_by_joining(&mut parts, None).map(Some)
+    BSplineCurve::create_path_by_joining(&mut parts).map(Some)
 }
 
 /// [`one_bspline`], a curve with no B-spline form [`Error::Argument`] and the join's error its
@@ -2596,6 +2597,7 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
+        SweepFailure::LoftWallsFold { .. } => "the loft's walls fold",
         _ => return None,
     };
     Some(Error::Refused {
@@ -3042,10 +3044,11 @@ fn skinned_sheet(
                 }
             }
             let counts = vec![n; sections.len()];
+            let refs = made.refs();
             let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
                 k,
                 &counts,
-                &made.refs(),
+                &refs,
                 degree as usize,
                 false,
                 ends,
@@ -3054,6 +3057,9 @@ fn skinned_sheet(
                 Ok(r) => r,
                 Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
             };
+            if let Err(e) = refuse_folded_wall(k, &skin, &refs) {
+                return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e))));
+            }
             let traced = match sources {
                 SkinSources::Traced(faces) => Some(faces),
                 SkinSources::NotTraced { .. } => None,
@@ -5317,6 +5323,40 @@ mod tests {
         }
     }
 
+    /// The same step with one height at every section, so that its turning wall is flat, and between
+    /// two sections, where that wall is ruled: neither is refused for that wall folding (#33629).
+    /// The width and the height are linear or quadratic between the sections, 60 mm apart in all,
+    /// and the volume is 60 times the mean of 10 h + w (10 - h).
+    #[test]
+    fn a_loft_of_a_step_whose_turning_wall_is_flat_or_ruled_builds() {
+        for (what, w, h, volume) in [
+            ("flat, ruled", vec![8.0, 12.0], vec![5.0, 5.0], 6000.0),
+            ("slanted, ruled", vec![8.0, 12.0], vec![5.0, 6.0], 5980.0),
+            ("flat", vec![8.0, 12.0, 8.0], vec![5.0; 3], 6200.0),
+        ] {
+            let spans = w.len() - 1;
+            let sections: Vec<Vec<Curve>> = w
+                .into_iter()
+                .zip(h)
+                .enumerate()
+                .map(|(i, (w, h))| {
+                    let step = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    outline(60.0 * i as f64 / spans as f64, &step)
+                })
+                .collect();
+            let body = loft(&sections, spans as u32, true).expect(what);
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - volume).abs() < 0.01, "{what}: {got} for {volume}");
+        }
+    }
+
     /// The bottom of a slot turns round between the last two sections (its width 8, 0.2, and 0.2 is
     /// a quadratic that dips below zero), and the slot's walls both stand on the same side of it, so
     /// they pass through each other. One of them is flat, a plane by the time the loft is made.
@@ -5519,6 +5559,25 @@ mod tests {
                     "{degrees} {decimals}: {message}"
                 );
             }
+        }
+    }
+
+    /// With its floor 10, f and f wide, the groove's floor is 9 (10 - f) / 8 under 10 at its least:
+    /// f - (10 - f) / 8. At f = 1.107 that is -0.0046, so the sides, at 45 degrees, cross 0.0023
+    /// over the floor: a piece nobody sees, and the loft builds. At f = 1.05 it is -0.0688, the
+    /// piece 0.034 thick, and it is refused. The volume is 60 (1575 - 7.5 w) with w the floor's mean
+    /// (10 + 5 f) / 6 = 2.589: 93 334.9, within the rounding and the middle section's place.
+    #[test]
+    fn a_loft_of_a_groove_whose_sides_cross_by_a_hair_builds() {
+        for degrees in [17.0, 33.0] {
+            let body = loft(&typed_groove([10.0, 1.107, 1.107], degrees, 4), 2, true)
+                .expect("the sides cross by a hair only");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - 93_334.9).abs() < 5.0, "{degrees}: {got}");
+            let message = loft(&typed_groove([10.0, 1.05, 1.05], degrees, 4), 2, true)
+                .expect_err("the sides cross")
+                .to_string();
+            assert!(message.contains("walls cross"), "{degrees}: {message}");
         }
     }
 
