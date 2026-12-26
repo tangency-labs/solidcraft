@@ -567,6 +567,7 @@ pub(crate) mod view_angles;
 pub use solidcraft_ui_kit::view_compass;
 mod view_confirm;
 pub mod view_gizmo;
+pub mod view_loading;
 mod view_memory;
 pub mod view_pick;
 mod view_setups;

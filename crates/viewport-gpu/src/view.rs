@@ -4410,6 +4410,9 @@ pub fn gpu_view_proj_turned(vp: [[f32; 4]; 4], turned: Option<[f32; 4]>, reverse
 }
 
 impl Renderer {
+    /// The jobs a renderer's pipelines are built in, for a [`crate::concurrent::Progress`].
+    pub const JOBS: u32 = 21;
+
     /// The pipelines for target `t` on `device`; `tess` evaluates planned bodies on the GPU. The
     /// frame is drawn into `t` and shown in a pass of the same kind (one target).
     pub fn new(device: &wgpu::Device, t: GpuTarget, tess: Option<crate::TessGpu>) -> Self {

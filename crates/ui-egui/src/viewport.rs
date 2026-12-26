@@ -406,6 +406,8 @@ pub struct ViewportState {
     /// The view's pipelines are still being compiled beside the window (the start page shows
     /// without waiting for them): the view says so, quietly, where the model will be (#1210).
     pub gpu_preparing: bool,
+    /// What the view draws meanwhile ([`crate::view_loading`]).
+    pub loading: crate::view_loading::Loading,
     /// The GPU plan evaluation still compiling: `gpu.tess` once it is ready (#4860).
     pub(crate) tess_ready: Option<solidcraft_viewport_egui::TessReady>,
     /// What the GPU drew last frame, shared with the renderer (the frame-rate details, #2548).
@@ -5512,55 +5514,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     if (sketch_plane.is_some() || app.ui.show_grid) && !active_view(app).hide_grid {
         let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
         let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
-        let major = grid_ctx.grid_step(app.cam.half_height()).1;
-        // An open sketch has its grid on its own plane, and so does the plane Create Sketch
-        // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
-        // camera's Z-up frame), or the upright origin plane facing the view when the ground is
-        // seen edge-on.
-        let (c, u, v, slant, ext, far_reach, w3): (Vec3, Vec3, Vec3, f64, f64, f64, Box<dyn Fn(Vec3) -> [f32; 3]>) = if let Some(pl) = &sketch_plane {
-            let (c, u, v) = solidcraft_engine::view::sketch_grid_frame(pl, app.cam.target, major);
-            // How steeply the sketch's plane is seen: the grid reaches as far on it as the view
-            // is wide, so the fade with the distance does too (#4214). The sketch's plane is in
-            // the world, as the camera's direction is.
-            let n = u.cross(v);
-            let slant = app.cam.back().dot(n);
-            let ext = grid_ext(app.cam.half_height(), major, slant);
-            let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), c, n);
-            (c, u, v, slant, ext, far_reach, Box::new(|p| p.to_f32()))
-        } else {
-            let tf = app.cam.to_frame(app.cam.target);
-            // On the ground (XY) unless the Grid follows the view preference is on (#1470); then on
-            // the plane the last frame drew, so the choice is hysteretic near the thresholds (#1993).
-            let (u, v) = if app.preferences.grid_follows_view {
-                app.viewport.grid_plane.lock().map_or((Vec3::X, Vec3::Y), |mut last| {
-                    *last = grid_plane(app.cam.to_frame(app.cam.back()), *last);
-                    last.axes()
-                })
-            } else {
-                (Vec3::X, Vec3::Y)
-            };
-            // Centred where the view's axis meets the ground, the part of the ground in the middle
-            // of the view (#3087): the camera's target may lie off the ground (above a part, or
-            // below the ground after an orbit), and zoomed in, a grid round the point under the
-            // target was off screen. Seen at a slant the ground stretches across the view, so the
-            // grid reaches further.
-            let back = app.cam.to_frame(app.cam.back());
-            let n = u.cross(v);
-            let slant = back.dot(n);
-            let ext = grid_ext(app.cam.half_height(), major, slant);
-            let centre = grid_centre(tf, back, n, ext);
-            let snap = |a: Vec3| a * ((centre.dot(a) / major).round() * major);
-            let c = snap(u) + snap(v);
-            // The far plane cuts the ground, and the grid's plane is the camera's frame's.
-            let far_reach =
-                solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
-            (c, u, v, slant, ext, far_reach, Box::new(|p| app.cam.from_frame(p).to_f32()))
-        };
-        // The grid fades out with the distance from the middle of the view (#4214): it used to
-        // stop at a fixed distance, so its edge showed as a cut across the picture. Each line is
-        // now drawn in pieces, each as faint as the fade makes it there, and the grid is gone
-        // before its own edge, which is therefore never seen.
-        let fade = GridFade::new(app.cam.half_height(), slant, ext, far_reach);
+        let shown = shown_grid(app, proj, sketch_plane.as_ref(), grid_ctx);
+        let (c, u, v, fade) = (shown.centre, shown.u, shown.v, &shown.fade);
+        let w3 = |p| shown.world(app, p).to_f32();
         let (grid, grid_major) = (c4(tk.grid), c4(tk.grid_major));
         // Near a switch of the spacing the outgoing and incoming levels cross-fade (#9570), each
         // line on its own place on the plane: the grid's centre on each axis, from the plane's
@@ -13888,9 +13844,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.viewport.lowered_noted = true;
             app.set_status(tr!(app, "ui.gpu_memory_lowered"), false);
         }
-    } else if let Some(node) = crate::modules::viewport_overlay::gpu_note(app) {
+    } else if !app.viewport.gpu_preparing
+        && let Some(node) = crate::modules::viewport_overlay::gpu_note(app)
+    {
         crate::ui_kit::present::viewport_overlay::note(&painter, rect, &node);
     }
+    crate::view_loading::paint(app, ui.ctx(), &painter, &proj);
     app.viewport.backdrop = app.viewport.tile.map(|_| backdrop_from..ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0));
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
     let card = app.viewport.card;
@@ -16913,6 +16872,103 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
         && let Some(p) = proj.to_screen(*point)
     {
         painter.circle(p, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
+    }
+}
+
+/// Where the frame's grid lies: on `sketch_plane` (world axes), else on the ground (the camera's
+/// Z-up frame).
+struct ShownGrid {
+    centre: Vec3,
+    u: Vec3,
+    v: Vec3,
+    fade: GridFade,
+    on_sketch: bool,
+}
+
+impl ShownGrid {
+    /// The world's place of the grid's point `p`.
+    fn world(&self, app: &SolveApp, p: Vec3) -> Vec3 {
+        if self.on_sketch { p } else { app.cam.from_frame(p) }
+    }
+}
+
+fn shown_grid(
+    app: &SolveApp,
+    proj: &Proj,
+    sketch_plane: Option<&cad_values::Plane>,
+    grid_ctx: solidcraft_engine::view::GridDrawContext,
+) -> ShownGrid {
+    let major = grid_ctx.grid_step(app.cam.half_height()).1;
+    // An open sketch has its grid on its own plane, and so does the plane Create Sketch
+    // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
+    // camera's Z-up frame), or the upright origin plane facing the view when the ground is
+    // seen edge-on.
+    let (centre, u, v, slant, ext, far_reach) = if let Some(pl) = sketch_plane {
+        let (c, u, v) = solidcraft_engine::view::sketch_grid_frame(pl, app.cam.target, major);
+        // How steeply the sketch's plane is seen: the grid reaches as far on it as the view
+        // is wide, so the fade with the distance does too (#4214). The sketch's plane is in
+        // the world, as the camera's direction is.
+        let n = u.cross(v);
+        let slant = app.cam.back().dot(n);
+        let ext = grid_ext(app.cam.half_height(), major, slant);
+        let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), c, n);
+        (c, u, v, slant, ext, far_reach)
+    } else {
+        let tf = app.cam.to_frame(app.cam.target);
+        // On the ground (XY) unless the Grid follows the view preference is on (#1470); then on
+        // the plane the last frame drew, so the choice is hysteretic near the thresholds (#1993).
+        let (u, v) = if app.preferences.grid_follows_view {
+            app.viewport.grid_plane.lock().map_or((Vec3::X, Vec3::Y), |mut last| {
+                *last = grid_plane(app.cam.to_frame(app.cam.back()), *last);
+                last.axes()
+            })
+        } else {
+            (Vec3::X, Vec3::Y)
+        };
+        // Centred where the view's axis meets the ground, the part of the ground in the middle
+        // of the view (#3087): the camera's target may lie off the ground (above a part, or
+        // below the ground after an orbit), and zoomed in, a grid round the point under the
+        // target was off screen. Seen at a slant the ground stretches across the view, so the
+        // grid reaches further.
+        let back = app.cam.to_frame(app.cam.back());
+        let n = u.cross(v);
+        let slant = back.dot(n);
+        let ext = grid_ext(app.cam.half_height(), major, slant);
+        let centre = grid_centre(tf, back, n, ext);
+        let snap = |a: Vec3| a * ((centre.dot(a) / major).round() * major);
+        let c = snap(u) + snap(v);
+        // The far plane cuts the ground, and the grid's plane is the camera's frame's.
+        let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
+        (c, u, v, slant, ext, far_reach)
+    };
+    // The grid fades out with the distance from the middle of the view (#4214): it used to
+    // stop at a fixed distance, so its edge showed as a cut across the picture. Each line is
+    // now drawn in pieces, each as faint as the fade makes it there, and the grid is gone
+    // before its own edge, which is therefore never seen.
+    let fade = GridFade::new(app.cam.half_height(), slant, ext, far_reach);
+    ShownGrid { centre, u, v, fade, on_sketch: sketch_plane.is_some() }
+}
+
+/// The pieces of the grid the view is about to draw, on screen: each piece's ends, how much of a
+/// major line it is and how opaque ([`crate::view_loading`] draws them while the pipelines compile).
+pub(crate) fn grid_on_screen(app: &SolveApp, proj: &Proj, mut piece: impl FnMut([Pos2; 2], f32, f32)) {
+    let sketch = crate::sketch_view::active_sketch(app).and_then(|id| crate::open_meshing::shown_world(app).sketch(id).map(|s| s.plane));
+    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
+    let grid = shown_grid(app, proj, sketch.as_ref(), grid_ctx);
+    let from = grid.centre - sketch.as_ref().map_or(Vec3::ZERO, |plane| plane.origin);
+    let place = |p| proj.to_screen(grid.world(app, p));
+    for (along, across) in [(grid.v, grid.u), (grid.u, grid.v)] {
+        for line in grid_lines_with(app.cam.half_height(), from.dot(across), grid.fade.end, 300, grid_ctx) {
+            let base = grid.centre + across * line.offset;
+            grid.fade.for_each_piece(line.offset, |s0, s1, alpha| {
+                if let (Some(a), Some(b)) = (place(base + along * s0), place(base + along * s1))
+                    && proj.rect.intersects(egui::Rect::from_two_pos(a, b))
+                {
+                    piece([a, b], line.major, alpha * line.weight);
+                }
+            });
+        }
     }
 }
 

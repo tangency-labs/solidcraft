@@ -2954,12 +2954,18 @@ fn compile_pipelines_off_thread(backend: eframe::wgpu::Backend) -> bool {
 /// [`Worker`]: solidcraft_ui_egui::starting::Worker
 fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
     use solidcraft_ui_egui::starting::{Poll, Worker};
+    use solidcraft_viewport_gpu::{concurrent::Progress, view::Renderer};
     let gpu_meshing = !a.solve.cpu_meshing;
     let (scene_samples, depth_bits) = (gpu.scene_samples, gpu.depth_bits);
+    // Two renderers: the view's and the pictures'.
+    let progress = Progress::of(2 * Renderer::JOBS);
+    let counted = progress.clone();
     let build = move |rs: &eframe::egui_wgpu::RenderState| {
-        let built = SolveApp::build_wgpu_split(rs, depth_bits, STENCIL_BITS, scene_samples, gpu_meshing);
-        solidcraft_ui_egui::gpu::install_picture_renderer(rs);
-        built
+        counted.watch(|| {
+            let built = SolveApp::build_wgpu_split(rs, depth_bits, STENCIL_BITS, scene_samples, gpu_meshing);
+            solidcraft_ui_egui::gpu::install_picture_renderer(rs);
+            built
+        })
     };
     let Some(job) = &a.gpu_job else {
         let info = gpu.rs.adapter.get_info();
@@ -2977,6 +2983,8 @@ fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
         // Home's pictures, drawn off the window thread, wait for the renderer the compile installs.
         solidcraft_engine::capture::coming(true);
         a.solve.viewport.gpu_preparing = true;
+        a.solve.viewport.loading.progress = Some(progress);
+        a.solve.viewport.loading.software = info.device_type == eframe::wgpu::DeviceType::Cpu;
         if !compile_pipelines_off_thread(info.backend) {
             log::info!("viewport pipelines: {:?} uses one context; compiling on the window's thread", info.backend);
             gpu_ready(a, gpu, build(&gpu.rs));
@@ -2984,7 +2992,8 @@ fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
             return true;
         }
         let rs = gpu.rs.clone();
-        match Worker::spawn("viewport pipelines", ctx.clone(), move || build(&rs)) {
+        let on_thread = build.clone();
+        match Worker::spawn("viewport pipelines", ctx.clone(), move || on_thread(&rs)) {
             Ok(job) => a.gpu_job = Some(job),
             Err(e) => {
                 log::warn!("viewport pipelines: no thread for them ({e}); compiling on the window's thread");

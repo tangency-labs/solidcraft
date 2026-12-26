@@ -556,23 +556,101 @@ mod tests {
     }
 
     /// A design opened while the view's pipelines still compile (the start page no longer waits
-    /// for them) says, quietly, where the model will be that the view is being prepared; the
-    /// pipelines in use, or failed, it stops (#1210).
+    /// for them) shows, where the model will be, the grid pulsing and how far the pipelines are;
+    /// the pipelines failed, it says so instead, and nothing keeps drawing (#1210).
     #[test]
-    fn a_view_whose_pipelines_still_compile_says_so() {
+    fn a_view_whose_pipelines_still_compile_pulses_its_grid() {
+        use solidcraft_viewport_gpu::concurrent::Progress;
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let message = h.app.tr_by_id("starting.view").to_owned();
-        let painted = |h: &crate::scenario::Harness| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == message));
+        let failed = h.app.tr_by_id("starting.view_unavailable").to_owned();
+        let says =
+            |h: &crate::scenario::Harness, what: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == what));
+        let lines = |h: &crate::scenario::Harness| -> Vec<egui::Color32> {
+            let line =
+                |s: &egui::epaint::ClippedShape| if let egui::Shape::LineSegment { stroke, .. } = &s.shape { Some(stroke.color) } else { None };
+            h.shapes.iter().filter_map(line).collect()
+        };
+        // The bar's track and its filled part, by their height; other parts of the window have such
+        // strips too, so what was there before is left out.
+        let strips = |h: &crate::scenario::Harness| -> Vec<f32> {
+            let of = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Rect(r) if (r.rect.height() - 3.0).abs() < 0.01 => Some(r.rect.width()),
+                _ => None,
+            };
+            h.shapes.iter().filter_map(of).collect()
+        };
         h.frames(2);
-        assert!(!painted(&h), "a view with no device and nothing compiling (the harness) says nothing");
+        let (before, others) = (lines(&h).len(), strips(&h));
+        let bar = |h: &crate::scenario::Harness| -> Vec<f32> {
+            let mut all = strips(h);
+            for other in &others {
+                if let Some(at) = all.iter().position(|w| w == other) {
+                    all.remove(at);
+                }
+            }
+            all
+        };
+
         h.app.viewport.gpu_preparing = true;
         h.frames(2);
-        assert!(painted(&h), "the view says it is being prepared");
+        let first = lines(&h);
+        assert!(first.len() > before + 20, "the grid is drawn: {} lines", first.len());
+        assert!(bar(&h).is_empty(), "no bar without a true number");
+        assert!(!says(&h, &message), "the grid says it, not words");
+        for _ in 0..12 {
+            h.frame();
+        }
+        assert_ne!(lines(&h), first, "it pulses");
+
+        let progress = Progress::of(4);
+        h.app.viewport.loading.progress = Some(progress.clone());
+        h.frame();
+        assert_eq!(bar(&h).iter().filter(|w| **w > 0.0).count(), 1, "an empty track: {:?}", bar(&h));
+        progress.finish_one();
+        h.frame();
+        let widths = bar(&h);
+        assert!((widths[1] / widths[0] - 0.25).abs() < 1e-3, "one of four done: {widths:?}");
+
+        for _ in 0..1000 {
+            h.frame();
+        }
+        assert!(says(&h, &message), "a long wait is explained in words too");
+
         h.app.gpu_unavailable();
         h.frames(2);
-        assert!(!painted(&h), "a compile that failed says that instead");
+        assert!(says(&h, &failed) && !says(&h, &message), "a compile that failed says that instead");
+        assert!(bar(&h).is_empty() && lines(&h).len() <= before, "and the loading view is gone");
         assert!(!h.app.viewport.gpu_preparing);
+    }
+
+    /// Once the pipelines are in use the loading view fades, then draws nothing and asks for no
+    /// more frames.
+    #[test]
+    fn the_loading_view_fades_and_then_costs_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.viewport.gpu_preparing = true;
+        h.app.viewport.loading.progress = Some(solidcraft_viewport_gpu::concurrent::Progress::of(4));
+        h.frames(3);
+        assert!(h.app.viewport.loading.shown());
+        h.app.viewport.gpu_preparing = false;
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.frame();
+        assert!(h.app.viewport.loading.shown(), "it fades rather than going at once");
+        for _ in 0..60 {
+            h.frame();
+        }
+        assert!(!h.app.viewport.loading.shown());
+        assert!(h.app.viewport.loading.progress.is_none());
     }
 
     /// A view whose pipelines could not be built says so where the model would be, instead of
