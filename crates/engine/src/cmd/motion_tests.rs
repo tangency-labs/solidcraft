@@ -6727,6 +6727,129 @@ fn a_route_off_the_guide_plane_reads_by_its_shadow() {
     assert!((deep["deficit_mm"].as_f64().unwrap() - deficit).abs() < 1e-5, "{sharp}");
 }
 
+/// A route that keeps the rounded guide it was installed against: `route.edit` stores it,
+/// `route.list` reads it back, and a check with no `guide` argument leans the cable on it
+/// exactly as the guide parameter did — with a `guide` or `wall` argument alongside refused.
+#[test]
+fn a_route_keeps_the_rounded_guide_its_cable_was_installed_against() {
+    let mut s = fixed_cut_hinge(12.0);
+    run(
+        &mut s,
+        "route.edit",
+        json!({"route": "Fixed cut", "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}}),
+    );
+    let listed = run(&mut s, "route.list", json!({}));
+    let support = &listed["routes"][0]["support"];
+    assert_eq!(support["state"], "at", "{listed}");
+    assert_eq!(support["occurrence"], "A:1", "{listed}");
+    assert_eq!(support["radius"], json!(8.0), "{listed}");
+    // The same check the guide parameter ran, now from the route's own support: free where
+    // the corner does not bind, contact around it.
+    let checked = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "joint": "Turn", "from": 15, "to": -30, "samples": 3}));
+    let wall = checked["shape"]["wall"].as_array().unwrap();
+    assert_eq!(wall[0]["result"], "free", "{checked}");
+    assert!(wall[1..].iter().all(|w| w["result"] == "contact"), "{checked}");
+    // The guide argument alongside the route's own support is the same support asked twice;
+    // so is a wall.
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"route": "Fixed cut", "od": 4, "current_pose": true, "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("carries its own rounded guide"), "{e}");
+    let e = s
+        .execute(
+            "route.check",
+            &json!({"route": "Fixed cut", "od": 4, "current_pose": true, "wall": {"occurrence": "A:1", "point": [0, 0, 12], "normal": [0, 1, 0]}}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("carries its own rounded guide"), "{e}");
+}
+
+/// The accepted installation and the Cable body are solved against the route's own guide:
+/// the acceptance wraps the corner, the body rebuild keeps the cable around it as the arm
+/// turns, and a guide lifted far off the cable's chord never pulls the cable up to it — a
+/// support pushes, never pulls.
+#[test]
+fn the_installed_cable_follows_its_saved_guide() {
+    let mut s = fixed_cut_hinge(12.0);
+    run(
+        &mut s,
+        "route.edit",
+        json!({"route": "Fixed cut", "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}}),
+    );
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -30}));
+    let accepted = run(&mut s, "route.accept", json!({"route": "Fixed cut"}));
+    assert_eq!(accepted["spans"].as_u64(), Some(1), "{accepted}");
+    run(&mut s, "route.body", json!({"route": "Fixed cut", "body_name": "Wire"}));
+    // The rebuild runs as the arm turns: the solve with the support settles at each pose.
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -45}));
+    let checked = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
+    assert_eq!(checked["shape"]["samples"][0]["result"], "solved", "{checked}");
+    assert_eq!(checked["shape"]["wall"][0]["result"], "contact", "{checked}");
+    // The arm swung the far eye to the other side of the edge: the cable stands above the
+    // support's face, free — the support never pulled the cable back onto the corner.
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 30}));
+    let lifted = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
+    assert_eq!(lifted["shape"]["samples"][0]["result"], "solved", "{lifted}");
+    assert_eq!(lifted["shape"]["wall"][0]["result"], "free", "{lifted}");
+    // And back around the corner: the support pushes again.
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -30}));
+    let back = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
+    assert_eq!(back["shape"]["samples"][0]["result"], "solved", "{back}");
+    assert_eq!(back["shape"]["wall"][0]["result"], "contact", "{back}");
+}
+
+/// A part deleted under a route's saved guide breaks the support, named: `route.list`
+/// reports it broken, `route.accept` refuses to solve against it, and undo repairs it.
+#[test]
+fn a_deleted_part_breaks_the_routes_support_until_undo() {
+    let mut s = fixed_cut_hinge(12.0);
+    // The anchors stand on the root, so deleting the support's own part breaks the support
+    // alone, named.
+    run(&mut s, "component.create", json!({"name": "Rail", "activate": true, "grounded": true}));
+    run(&mut s, "solid.box", json!({"corner": [-10, 10, 8], "length": 20, "width": 6, "height": 4, "body_name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "route.edit",
+        json!({"route": "Fixed cut", "guide": {"occurrence": "Rail:1", "point": [0, 13, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}}),
+    );
+    run(&mut s, "component.delete", json!({"component": "Rail"}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["support"]["state"], "broken", "{listed}");
+    assert_eq!(listed["routes"][0]["support"]["reason"], "path", "{listed}");
+    let e = s.execute("route.accept", &json!({"route": "Fixed cut"})).unwrap_err().to_string();
+    assert!(e.contains("rounded guide"), "{e}");
+    run(&mut s, "edit.undo", json!({}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["support"]["state"], "at", "{listed}");
+}
+
+/// `route.create`'s own `guide` holds the solved shape: the route needs its diameter and its
+/// lengths, and a ribbon — whose shape is not solved — takes none.
+#[test]
+fn a_created_guide_needs_what_the_solve_needs() {
+    let mut s = fixed_cut_hinge(12.0);
+    let guide = json!({"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8});
+    let anchors = json!([{"occurrence": "A:1", "point": [-48, 2, 12]}, {"occurrence": "B:1", "point": [55, 0, 12]}]);
+    for params in [
+        json!({"name": "No od", "anchors": anchors, "lengths": [104], "guide": guide}),
+        json!({"name": "No lengths", "anchors": anchors, "od": 4, "guide": guide}),
+    ] {
+        let e = s.execute("route.create", &params).unwrap_err().to_string();
+        assert!(e.contains("`guide`"), "{e}");
+    }
+    // And the same refusal through `route.edit`: with the diameter cleared, the support
+    // holds nothing.
+    let params = json!({"route": "Fixed cut", "od": null, "guide": guide});
+    let e = s.execute("route.edit", &params).unwrap_err().to_string();
+    assert!(e.contains("`guide`"), "{e}");
+}
+
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
 /// pose reports the joint's held value, not the one it asked for, and the poses past the stop
 /// are absent, never guessed.
