@@ -1518,12 +1518,12 @@ mod tests {
         pieces
     }
 
-    /// #39522 (review): the rectangle of a patch ends at its knots, to the last digit. From 0.1 to 0.7
-    /// the sum `0.1 + (0.7 - 0.1)` is the double before 0.7, so the patch beyond did not start where
+    /// #39522 (review): the rectangle of a patch ends at its knots, to the last digit. From 0.2 to 0.9
+    /// the sum `0.2 + (0.9 - 0.2)` is the double before 0.9, so the patch beyond did not start where
     /// this one ends.
     #[test]
     fn neighbouring_pieces_share_their_knot_to_the_last_digit() {
-        let (a, b, c) = (0.1, 0.7, 1.3);
+        let (a, b, c) = (0.2, 0.9, 1.6);
         assert!(a + (b - a) != b, "a sum that misses the knot");
         let rows = [0.0, 1.0, 2.0].map(|x| [[x, 0.0, 0.0], [x, 1.0, 0.0]]);
         let pieces = pieces_of(&rows, 1, vec![a, a, b, c, c]);
