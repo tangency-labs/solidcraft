@@ -23,6 +23,7 @@ use std::sync::Arc;
 use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
@@ -2534,9 +2535,9 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
     let decimals = if authored_four { decimals.max(4) } else { decimals };
     // A length says its unit, as the value inputs and the pointer's coordinates do (#1155).
     let num = if k.is_angle() {
-        format!("{:.*}°", usize::from(angle_decimals.min(6)), v.to_degrees())
+        format!("{:.*}°", usize::from(angle_decimals.min(6)), Signed(v.to_degrees()))
     } else {
-        format!("{} {units}", crate::prefs::length_number(v, units, decimals))
+        format!("{} {units}", crate::prefs::shown_length_number(v, units, decimals))
     };
     let num = match k {
         ConstraintKind::Radius { .. } if radius_mark => format!("R{num}"),
@@ -3015,13 +3016,10 @@ pub fn edit_param(app: &SolveApp, param: &str) {
 }
 
 /// A lone value such as `10`, `-3`, `12.5`, `2,5`, `10 mm` or `45 deg`: a number, optionally
-/// followed by a unit, with no operator or name.
+/// followed by a unit, with no operator or name. A number times a parameter (`2 gap`) is an
+/// expression.
 fn is_plain_value(text: &str) -> bool {
-    let t = text.trim();
-    let t = t.strip_prefix(['-', '+']).unwrap_or(t);
-    let digits = t.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ',')).unwrap_or(t.len());
-    let (number, unit) = t.split_at(digits);
-    number.chars().any(|c| c.is_ascii_digit()) && unit.trim().chars().all(|c| c.is_alphabetic() || matches!(c, '°' | '"' | '\''))
+    solidcraft_engine::doc::expr::is_literal(text)
 }
 
 /// Insert a reference into the expression, using character offsets (not bytes). The rule:
@@ -3455,11 +3453,14 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                             ui.spacing_mut().item_spacing.x = Tokens::get().space_4;
                             let mark = crate::ui_kit::text(ui, prefix, crate::ui_kit::Text::Inline);
                             crate::scenario::publish_target("dim:radial_prefix", mark.rect);
-                            crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)
+                            crate::ui_kit::value_cell_editor(ui, id, &mut e.expr, "", false)
                         })
                         .inner
-                    } else {
+                    } else if e.sheet.is_some() {
+                        // A sheet's text is words, which stay as typed.
                         crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)
+                    } else {
+                        crate::ui_kit::value_cell_editor(ui, id, &mut e.expr, "", false)
                     };
                     if held {
                         r.request_focus();
@@ -4591,10 +4592,10 @@ mod tests {
 
     #[test]
     fn plain_values_are_numbers_with_an_optional_unit() {
-        for t in ["10", " 10 mm ", "12.5", "2,5", "-3", "+4", "45 deg", "45°", "1in"] {
+        for t in ["10", " 10 mm ", "12.5", "2,5", "-3", "−3 mm", "–3", "+4", "45 deg", "45°", "1in"] {
             assert!(is_plain_value(t), "{t:?}");
         }
-        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "(10)", "mm", "-"] {
+        for t in ["", "10 + ", "2 * (", "Width - ", "width", "d1", "10 mm + d2", "10–20 mm", "(10)", "mm", "-", "2 gap", "-2 gap", "−2 gap"] {
             assert!(!is_plain_value(t), "{t:?}");
         }
     }
@@ -5315,6 +5316,11 @@ mod tests {
         let sixty = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_3, flip: false };
         assert_eq!(label(&sixty, None, false, "mm", 2, 0), "60°");
         assert_eq!(label(&sixty, None, false, "mm", 2, 3), "60.000°");
+        // A negative value has a real minus sign, and none when it rounds to zero (#40332).
+        let length = |value: f64| label(&ConstraintKind::Length { l: 0, value }, None, false, "mm", 2, 1);
+        assert_eq!((length(-5.0), length(-0.001)), ("−5.00 mm".into(), "0.00 mm".into()));
+        let angle = |deg: f64| label(&ConstraintKind::Angle { a: 0, b: 1, value: deg.to_radians(), flip: false }, None, false, "mm", 2, 1);
+        assert_eq!((angle(-30.0), angle(-0.001)), ("−30.0°".into(), "0.0°".into()));
     }
 
     #[test]

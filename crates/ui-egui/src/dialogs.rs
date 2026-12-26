@@ -3,6 +3,7 @@
 //! changes the design itself. Things selected before the command starts become its input.
 
 use cad_geom::det::DetMath;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::geom::prelude::*;
 use std::hash::{Hash, Hasher};
 
@@ -6261,7 +6262,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
                 // A point on the sketch's plane: where it is in the sketch.
                 Some(sk) if (sk.plane.to_world(sk.plane.to_local(*point)) - *point).len() < 1e-6 => {
                     let p = sk.plane.to_local(*point);
-                    format!("({:.2}, {:.2}) mm", p.x, p.y)
+                    format!("({:.2}, {:.2}) mm", Signed(p.x), Signed(p.y))
                 }
                 // A snap point (a centre, a middle) off the sketch's plane or outside a sketch:
                 // where it is in the model.
@@ -6520,15 +6521,12 @@ fn pick_text(
 /// direction, or a kept edge or face of the model (one no longer found) by where it was.
 fn custom_axis_help(s: &Session, axis: &Value) -> String {
     let coordinates = |v: Option<&Value>, length: bool| -> String {
+        let mm = |mm: f64| solidcraft_display_units::shown(&crate::length_input::shown(&s.doc, mm)).into_owned();
         let shown = |c: &Value| match (c.as_f64(), c.as_str()) {
-            (Some(n), _) if length => crate::length_input::shown(&s.doc, n),
-            (Some(n), _) => {
-                let text = format!("{n:.6}");
-                let text = text.trim_end_matches('0').trim_end_matches('.');
-                if text == "-0" { "0".to_owned() } else { text.to_owned() }
-            }
+            (Some(n), _) if length => mm(n),
+            (Some(n), _) => format!("{:.6}", Signed(n)).trim_end_matches('0').trim_end_matches('.').to_owned(),
             // A coordinate saved as an expression, shown as its value when it has one.
-            (None, Some(expr)) => s.doc.eval(expr, ValueKind::Length).map_or_else(|_| expr.to_owned(), |mm| crate::length_input::shown(&s.doc, mm)),
+            (None, Some(expr)) => s.doc.eval(expr, ValueKind::Length).map_or_else(|_| expr.to_owned(), mm),
             (None, None) => c.to_string(),
         };
         let text = v
@@ -7234,7 +7232,7 @@ fn missing_refusal(d: &Dialog) -> Option<&'static str> {
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
 fn missing_edge_label(s: &Session, p: Vec3) -> String {
     let at = [p.x, p.y, p.z].map(|v| crate::length_input::shown(&s.doc, v)).join(", ");
-    tr!("ui.fillet_missing_edge", point = &at)
+    tr!("ui.fillet_missing_edge", point = &solidcraft_display_units::shown(&at))
 }
 
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
@@ -7616,7 +7614,7 @@ fn refused_feature_list(names: &[String]) -> String {
 
 /// `degrees` as the list says an angle: "20°", "2.5°", to three places at most.
 fn refused_angle(degrees: f64) -> String {
-    let d = format!("{degrees:.3}");
+    let d = format!("{:.3}", Signed(degrees));
     format!("{}°", d.trim_end_matches('0').trim_end_matches('.'))
 }
 

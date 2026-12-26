@@ -1,4 +1,5 @@
 //! Declarative plugin content. The shared host owns placement, chrome and widgets.
+use solidcraft_display_units::{Signed, shown};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -570,6 +571,18 @@ fn value_text(value: Option<&model::UiValue>, unit: Option<&str>, units: &str) -
     }
 }
 
+/// [`value_text`] for people to read: a number has a real minus sign, and none on a rounded zero.
+/// A text stays as the plugin wrote it. Row ids and the text of a field are [`value_text`].
+fn readout_text(value: Option<&model::UiValue>, unit: Option<&str>, units: &str) -> String {
+    match (value, unit) {
+        (Some(model::UiValue::Number(number)), Some("length" | "mm")) => crate::prefs::shown_length(*number, units, 3),
+        (Some(model::UiValue::Number(number)), Some("angle" | "deg")) => format!("{}°", Signed(*number)),
+        (Some(model::UiValue::Number(number)), _) => Signed(*number).to_string(),
+        (Some(model::UiValue::Integer(_)), _) => shown(&value_text(value, unit, units)).into_owned(),
+        _ => value_text(value, unit, units),
+    }
+}
+
 #[cfg(test)]
 pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions: &mut Actions, units: &str, depth: usize) {
     draw_with_images(ui, panel, None, index, actions, units, depth);
@@ -666,7 +679,8 @@ fn draw_above(
                 egui::ScrollArea::vertical().id_salt("plugin-list").show_rows(ui, crate::ui_kit::row_height(), rows.len(), |ui, range| {
                     for index in range {
                         if let Some((id, fields)) = rows.get(index) {
-                            let text = value_text(fields.get("label").or_else(|| fields.get("name")).or_else(|| fields.values().next()), None, "mm");
+                            let text =
+                                readout_text(fields.get("label").or_else(|| fields.get("name")).or_else(|| fields.values().next()), None, "mm");
                             let response = crate::ui_kit::list_picker(ui, id, &text, selected.as_ref() == Some(id));
                             if response.clicked()
                                 && let Some(entry) = &spec.on_select
@@ -855,7 +869,7 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
                                     }
                                     // Keep cell text non-selectable so clicks and double-clicks over
                                     // cell labels reach `table.row`'s row interaction (#23396).
-                                    ui.add(egui::Label::new(value_text(fields.get(&column.key), column.unit.as_deref(), units)).selectable(false));
+                                    ui.add(egui::Label::new(readout_text(fields.get(&column.key), column.unit.as_deref(), units)).selectable(false));
                                 });
                             }
                         });
@@ -950,7 +964,7 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                 draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
             }
             model::FieldKind::Selection => {
-                let text = value_text(current, None, units);
+                let text = readout_text(current, None, units);
                 let response = crate::ui_kit::row(ui, &field.label, |ui| {
                     crate::ui_kit::selection_field(ui, &text, crate::ui_kit::Selection { active: false, filled: !text.is_empty() })
                 });

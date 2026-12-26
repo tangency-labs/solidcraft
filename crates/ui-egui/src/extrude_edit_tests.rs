@@ -1392,7 +1392,7 @@ fn with_extent_all_the_value_box_names_the_extent_until_a_distance_is_typed() {
 #[test]
 fn with_extent_all_a_negative_kept_distance_keeps_its_side() {
     let mut h = open_cut(json!({"distance":"-10 mm"}));
-    assert_eq!(value_box_texts(&h), ["Distance", "-10 mm"]);
+    assert_eq!(value_box_texts(&h), ["Distance", "−10 mm"]);
     set_all(&mut h, true);
     assert_eq!(value_box_texts(&h), ["Distance", "All"]);
     h.step(&json!({"widget":"OK"})).unwrap();
@@ -1901,6 +1901,62 @@ fn taper_angle_steps_by_one_degree() {
     assert_eq!(taper(&h), "");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
     assert_eq!(taper(&h), "1°");
+}
+
+/// #40331: `−5 mm` pasted into Extrude's Distance is `-5 mm` at once, so the arrow keys, the
+/// wheel, the step arrows and a drag of the label move it, and it is saved as a typed one is.
+#[test]
+fn a_real_minus_pasted_into_the_distance_steps_drags_and_is_saved_as_a_typed_one() {
+    let distance = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        crate::dialogs::Kind::Extrude { distance, .. } => distance.clone(),
+        other => panic!("extrude: {other:?}"),
+    };
+    let paste = |h: &mut Harness, row: &str, text: &str| {
+        h.step(&json!({"click":{"handle":format!("dialog:{row}")}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.frame_with(vec![egui::Event::Paste(text.into())]);
+        h.frames_after_preview(2);
+    };
+    let edited = || {
+        let mut h = make(json!({}));
+        h.app.preferences.step_values = true;
+        h.app.preferences.value_boxes_in_view = false;
+        open(&mut h);
+        h
+    };
+    let mut h = edited();
+    paste(&mut h, "Distance", "−5 mm");
+    assert_eq!(distance(&h), "-5 mm");
+    h.step(&json!({"key":"ArrowUp"})).unwrap();
+    h.frames_after_preview(2);
+    assert_eq!(distance(&h), "-4 mm", "the arrow keys");
+    let at = h.at(&json!({"handle":"dialog:Distance"})).unwrap();
+    h.call("ui.scroll", json!({"x":at[0],"y":at[1],"delta":-40.0}));
+    h.frames_after_preview(2);
+    assert_eq!(distance(&h), "-5 mm", "the wheel");
+    h.frames_at_rest(0.5, 0.016);
+    h.step(&json!({"move":{"handle":"dialog:Distance"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Distance up"}})).unwrap();
+    h.frames_after_preview(2);
+    assert_eq!(distance(&h), "-4 mm", "the step arrows");
+    paste(&mut h, "Distance", "−5 mm");
+    h.frames_at_rest(0.5, 0.016);
+    let label = crate::scenario::rect_of("dialog:label:Distance").unwrap().center();
+    h.step(&json!({"drag":[[label.x, label.y], [label.x + 20.0, label.y]]})).unwrap();
+    let dragged = dialog_distance(&h);
+    assert!(dragged > -5.0 && dragged < 0.0, "a drag to the right moves it up: {}", distance(&h));
+
+    // Saved: the text a typed one gives, with no other sign in the design.
+    let saved = |text: &str| {
+        let mut h = edited();
+        paste(&mut h, "Distance", text);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        assert!(!h.app.session.doc.to_json().contains('−'));
+        (extent(&h), h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().min.z)
+    };
+    assert_eq!(saved("−5 mm"), saved("-5 mm"));
+    assert_eq!(saved("−5 mm").1, -5.0);
 }
 
 /// Taper Angle 2 (#22419) shows with Two Sides only. Empty, it shows the first side's taper
@@ -3311,7 +3367,7 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     let dragged = taper(&h).unwrap();
     assert_ne!(dragged, "0 deg", "the drag tilts the walls");
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged.replace('-', "−")), "the box shows the taper: {texts:?}");
     // Typed into the box, the angle goes to the window's Taper Angle.
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard");
     h.step(&json!({"key": "A", "cmd": true})).unwrap();

@@ -14,6 +14,7 @@
 
 use cad_geom::det::DetMath;
 use egui::{Color32, Mesh, Pos2, Rect, Sense, Stroke, Ui, vec2};
+use solidcraft_display_units::Signed;
 
 use crate::ui_kit;
 
@@ -492,7 +493,7 @@ pub(super) fn range_track(ui: &mut Ui, track: &Track) -> Outcome {
         }
         let x = x_of(view, v);
         painter.line_segment([Pos2::new(x, ruler.bottom() - 5.0), Pos2::new(x, ruler.bottom())], Stroke::new(1.0, t.border));
-        painter.text(Pos2::new(x + 2.0, ruler.top()), egui::Align2::LEFT_TOP, format!("{v:.decimals$}"), font.clone(), t.text_dim);
+        painter.text(Pos2::new(x + 2.0, ruler.top()), egui::Align2::LEFT_TOP, format!("{:.decimals$}", Signed(v)), font.clone(), t.text_dim);
         v += step;
     }
     for c in lone_changes(track.changes, view, reach, 512) {

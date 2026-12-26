@@ -65,6 +65,7 @@ solidcore-attempts = ["solidcraft-engine/solidcore-attempts"]
 cad-geom = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-design-preview = { workspace = true }
+solidcraft-display-units = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # plugins: local sessions (`--plugins-dir`, plugin.install, importers) and headless MCP run plugins (the workspace

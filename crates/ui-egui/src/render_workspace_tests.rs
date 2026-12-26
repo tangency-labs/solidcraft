@@ -17193,3 +17193,16 @@ fn the_frame_size_chip_stays_below_the_step_bar() {
         }
     }
 }
+
+/// The scene tree's environment reads its rotation with a real minus sign, and none when it rounds
+/// to zero (#40332).
+#[test]
+fn a_negative_environment_rotation_shows_a_minus_sign() {
+    let mut app = SolveApp::new(Session::default(), Default::default());
+    app.render_workspace.view.method = ImageMethod::Raster;
+    for (degrees, shown) in [(-30.0f64, "−30°"), (-0.001, "0°"), (30.0, "30°")] {
+        app.render_workspace.view.draft.environment_rotation = degrees.to_radians();
+        let (_, values) = scene::environment(&app);
+        assert!(values.starts_with(shown), "{values}");
+    }
+}

@@ -3,6 +3,7 @@
 use crate::ui_kit::{Status, StatusTip};
 use egui::{Rect, pos2};
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::doc::{
     FeatureKind, FeatureResult, PlaneRef, SketchId,
     construct::{AxisDef, PointDef},
@@ -1078,7 +1079,7 @@ pub(crate) fn feature_tooltip(
     lines.extend(transfer);
     lines.extend(sketch_state.map(|state| state.text()));
     if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
-        let distance = format!("{distance:.6}");
+        let distance = format!("{:.6}", Signed(distance));
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
     }
     // No time for a feature taken from a design file that keeps none (#33202).

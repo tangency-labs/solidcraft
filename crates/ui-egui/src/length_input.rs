@@ -2,6 +2,7 @@
 //! parameter expressions keep their meaning. The engine and saved geometry remain in mm.
 
 use cad_geom::det::DetMath;
+use solidcraft_display_units::typed;
 use solidcraft_engine::doc::{
     Document,
     expr::{Kind, unit_info},
@@ -209,7 +210,7 @@ pub(crate) fn diameter_of(radius: &str) -> Option<&str> {
 /// stays: a number keeps its unit (`20 mm` and `10 mm`), a size switched before goes back to its
 /// text, and any other expression is wrapped (`(d) / 2`, `2 * (r)`).
 pub(crate) fn scaled(text: &str, twice: bool) -> String {
-    let text = text.trim();
+    let text = &*typed(text.trim());
     let back = if twice { diameter_of(text) } else { inside(text, "2 * (", ")") };
     if let Some(back) = back {
         return back.to_string();
@@ -516,6 +517,17 @@ mod tests {
             let mm = eval(&doc, text, Kind::Length).unwrap();
             assert!((mm - inches * 25.4).abs() < 1e-9, "{text}: {mm}");
         }
+    }
+
+    /// A size stored with a real minus switches between radius and diameter as a number (#40331).
+    #[test]
+    fn a_real_minus_is_halved_and_doubled_like_a_typed_one() {
+        for (typed, pasted) in [("-20 mm", "−20 mm"), ("w - 2 mm", "w − 2 mm")] {
+            for twice in [true, false] {
+                assert_eq!(scaled(pasted, twice), scaled(typed, twice), "{pasted}");
+            }
+        }
+        assert_eq!(scaled("−20 mm", false), "-10 mm");
     }
 
     #[test]

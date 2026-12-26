@@ -1,6 +1,7 @@
 //! Read-only CAD fit and check feedback in the Form editor.
 use super::*;
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::schema::forms_prototype::{
     CheckResult, CheckStage, CheckStatus, CheckedShape, FitBasis, SeamContinuity, SeamKind, ValidationReply,
 };
@@ -371,7 +372,7 @@ fn unavailable(app: &SolveApp) -> Option<&'static str> {
     None
 }
 fn number(value: f64) -> String {
-    if value != 0.0 && value.abs() < 0.001 { format!("{value:.3e}") } else { format!("{value:.4}") }
+    if value != 0.0 && value.abs() < 0.001 { format!("{:.3e}", Signed(value)) } else { format!("{:.4}", Signed(value)) }
 }
 fn fit_line(app: &SolveApp) -> String {
     if let (Some(report), Some(tolerance)) = (live_cad::report(app), controls::tolerance(app)) {

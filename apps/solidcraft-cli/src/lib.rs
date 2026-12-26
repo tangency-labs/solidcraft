@@ -2173,7 +2173,11 @@ fn cmd_export_snapshot(args: &[String]) -> Result<(), String> {
         let (name, value) = (name.trim(), value.trim());
         // A bare number is in the unit the design shows the parameter in.
         let unit = params.iter().find(|q| q.name == *name).map(|q| q.display_unit.as_str()).unwrap_or_default();
-        let expression = if value.parse::<f64>().is_ok() && !unit.is_empty() { format!("{value} {unit}") } else { value.to_string() };
+        let expression = if solidcraft_display_units::typed(value).parse::<f64>().is_ok() && !unit.is_empty() {
+            format!("{value} {unit}")
+        } else {
+            value.to_string()
+        };
         options = options.with_override(name, Override::Expression(expression));
     }
     let number = |flag_name: &str| -> Result<Option<f64>, String> {

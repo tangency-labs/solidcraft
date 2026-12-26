@@ -6,6 +6,7 @@ use crate::SolveApp;
 use crate::dialogs::Dialog;
 use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::Value;
+use solidcraft_display_units::{Signed, shown};
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::joints::JointKind;
 use solidcraft_theme::Tokens;
@@ -83,7 +84,11 @@ pub fn build_visual_joints(doc: &Document, component_ids: &[u64], component_name
             }
 
             let fmt = |i: usize, v: f64| {
-                if joint.kind.is_angle(i) { format!("{:.1} deg", v.to_degrees()) } else { crate::length_input::model(doc, v) }
+                if joint.kind.is_angle(i) {
+                    format!("{:.1} deg", Signed(v.to_degrees()))
+                } else {
+                    shown(&crate::length_input::model(doc, v)).into_owned()
+                }
             };
             let parts: Vec<String> =
                 joint.limits.iter().enumerate().filter_map(|(i, lim)| lim.map(|(min, max)| format!("[{}, {}]", fmt(i, min), fmt(i, max)))).collect();

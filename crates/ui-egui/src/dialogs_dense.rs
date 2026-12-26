@@ -5,6 +5,7 @@ use crate::tool_form::Field;
 #[cfg(test)]
 use crate::ui_kit;
 use crate::ui_kit::parse_number;
+use solidcraft_display_units::{Signed, typed};
 use solidcraft_engine::kernel::Continuity;
 
 /// The command whose icon and label head a dialog of `kind`, when it has one.
@@ -2058,7 +2059,7 @@ pub(crate) fn angle_step(text: &str, delta: i64, step_deg: f64, max_deg: Option<
 /// The angle that stepped text writes, in degrees: a number with an optional unit, as the
 /// stepping keeps it ("360 deg", "0,5 deg", "6.2 rad"); None for anything else.
 fn degrees(text: &str) -> Option<f64> {
-    let text = text.trim();
+    let text = &*typed(text.trim());
     let split = text.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | ' '))).unwrap_or(text.len());
     let (number, unit) = text.split_at(split);
     let value = parse_number(number)?;
@@ -2649,7 +2650,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 enter |= crate::primitive_placement::rows(host, &app.session, cmd, &mut d.extra, &mut d.other_primitive_position);
             }
             if let Some((p, _)) = *at {
-                let coords = format!("{:.2}, {:.2}, {:.2}", p.x, p.y, p.z);
+                let coords = format!("{:.2}, {:.2}, {:.2}", Signed(p.x), Signed(p.y), Signed(p.z));
                 // A cylinder's or cone's place is cleared through its Face pick.
                 if crate::hole_refs::stands(cmd) {
                     render(host, [Field::value("position", "Position", &coords)]);
@@ -3114,7 +3115,9 @@ fn measure_rows(
     }
     let primary_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_mm(app, value, 1)).unwrap_or_default();
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
-    let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
+    // What Copy puts on the clipboard has `-` for the shown `−`: a spreadsheet reads `−5` as text.
+    let copied = |value: f64| typed(&crate::prefs::show_measure(app, value, 1, *dual)).into_owned();
+    let copy_mm = |value: &Value| value.as_f64().map(copied).unwrap_or_default();
     let mut rows = Vec::new();
     let mut measurements = Vec::new();
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
@@ -3155,7 +3158,7 @@ fn measure_rows(
                 solidcraft_ui_text::tr_label("Distance").to_owned(),
                 crate::prefs::show_mm(app, distance, 1),
                 (*dual).then(|| crate::prefs::show_measure_secondary(app, distance, 1)),
-                crate::prefs::show_measure(app, distance, 1, *dual),
+                copied(distance),
                 None,
                 true,
             ));
@@ -3166,7 +3169,7 @@ fn measure_rows(
                 label.to_owned(),
                 crate::prefs::show_mm(app, value, 1),
                 (*dual).then(|| crate::prefs::show_measure_secondary(app, value, 1)),
-                crate::prefs::show_measure(app, value, 1, *dual),
+                copied(value),
                 None,
                 true,
             ));
@@ -3260,6 +3263,13 @@ mod tests {
     use super::*;
     use crate::scenario::{self, Harness};
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn an_angle_with_a_real_minus_steps_like_a_typed_one() {
+        assert_eq!(angle_step("−350 deg", 1, 10.0, Some(360.0)).as_deref(), Some("-340 deg"));
+        assert_eq!(degrees("−350 deg"), degrees("-350 deg"));
+        assert!(degrees("−350 deg").is_some());
+    }
 
     #[test]
     fn switching_pattern_method_restores_its_angles_and_options() {
@@ -3815,7 +3825,7 @@ mod tests {
         assert_eq!(d.missing_edges, vec![Vec3::new(-50.0, -10.0, 5.0), Vec3::new(-70.0, 0.0, 10.0)]);
         assert_eq!(d.listed, Some(0), "the list opens to show them");
         assert_eq!(d.inputs[0].items.len(), 3);
-        assert_eq!(missing_edge_label(&h.app.session, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (-70 mm, 0 mm, 10 mm)");
+        assert_eq!(missing_edge_label(&h.app.session, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (−70 mm, 0 mm, 10 mm)");
         // Two red rows, then the three edges.
         assert!(scenario::rect_of("dialog:list:Edges:4").is_some() && scenario::rect_of("dialog:list:Edges:5").is_none());
         let sent = redefined(&h)["edges"].as_array().cloned().unwrap();

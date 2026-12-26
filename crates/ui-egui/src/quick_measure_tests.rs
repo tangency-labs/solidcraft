@@ -380,3 +380,28 @@ fn the_measurement_computes_off_the_window_thread() {
     crate::quick_measure::poll(&mut h.app, &h.ctx);
     assert!(!readout(&mut h).is_empty(), "then in");
 }
+
+/// A point on the negative side reads with real minus signs, and none on a coordinate that rounds
+/// to zero; the click copies the same rows with hyphens, which a spreadsheet reads (#40332).
+#[test]
+fn negative_coordinates_show_a_minus_sign_and_copy_a_hyphen() {
+    let mut h = harness();
+    h.app.preferences.length_decimals = 2;
+    h.app.run("solid.box", json!({"corner": [-60, -40, -0.001], "length": 40, "width": 30, "height": 10})).unwrap();
+    h.frames(2);
+    h.app.session.selection = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(-60.0, -40.0, -0.001) }];
+    assert_eq!(readout(&mut h), vec![row("At", "−60.00 mm, −40.00 mm, 0.00 mm".into())]);
+    h.frames(3);
+    let at = crate::scenario::rect_of("measure:quick").expect("the readout is drawn").center();
+    let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": at.x, "y": at.y}));
+    crate::control::handle(&mut h.app, &h.ctx, &request);
+    let mut copied = Vec::new();
+    for _ in 0..4 {
+        h.frame();
+        copied.extend(h.output.commands.iter().filter_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        }));
+    }
+    assert_eq!(copied, ["At -60.00 mm, -40.00 mm, 0.00 mm"]);
+}

@@ -11,6 +11,7 @@ use cad_geom::sketch::{corner_at_width, width_across};
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
+use solidcraft_display_units::{Signed, typed};
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::geom::prelude::*;
@@ -637,9 +638,10 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
     }
 }
 
+/// The text of a value box: with the typed `-`, and no sign on a rounded zero.
 fn fmt(app: &SolveApp, label: &str, kind: ValueKind, v: f64) -> String {
     match kind {
-        ValueKind::Angle => format!("{:.1} deg", v.to_degrees()),
+        ValueKind::Angle => typed(&format!("{:.1} deg", Signed(v.to_degrees()))).into_owned(),
         // A count rounds to a whole number; a ratio keeps its decimals (0.5, not 1).
         ValueKind::Unitless if label == "Rho" => {
             let text = format!("{v:.3}");
@@ -647,7 +649,7 @@ fn fmt(app: &SolveApp, label: &str, kind: ValueKind, v: f64) -> String {
             if text.is_empty() { "0".to_string() } else { text.to_string() }
         }
         ValueKind::Unitless => format!("{}", v.round()),
-        ValueKind::Length => crate::prefs::show_mm_bare(app, v),
+        ValueKind::Length => typed(&crate::prefs::show_mm_bare(app, v)).into_owned(),
         // Sketch tools size lengths, angles and counts; anything else shows as the number it is.
         ValueKind::Mass | ValueKind::Volume | ValueKind::Area => format!("{v}"),
     }
@@ -860,7 +862,7 @@ pub fn validate(app: &SolveApp, t: &Tool) -> Result<(), String> {
                 return Err("Arc slot Sweep must be greater than zero and less than 360 degrees".into());
             }
             "Sweep" if value.abs() > 1e-9 && value.abs() < std::f64::consts::TAU - 1e-9 => {}
-            "Sweep" => return Err("Sweep must lie strictly between -360 and 360 degrees, and cannot be zero".into()),
+            "Sweep" => return Err("Sweep must lie strictly between −360 and 360 degrees, and cannot be zero".into()),
             "Sides" if (3.0..=200.0).contains(&value) && value.fract() == 0.0 => {}
             "Sides" => return Err("Sides must be an integer from 3 to 200".into()),
             "Rho" if value > 1e-6 && value < 1.0 - 1e-6 => {}

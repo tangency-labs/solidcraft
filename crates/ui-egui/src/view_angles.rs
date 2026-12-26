@@ -14,6 +14,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 use cad_geom::det::DetMath;
 use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
 use serde_json::json;
+use solidcraft_display_units::Signed;
 use solidcraft_viewport::{Camera, ViewAngles};
 
 use crate::SolveApp;
@@ -48,8 +49,8 @@ fn set_readout_rect(ui: &egui::Ui, viewport: Rect, rect: Option<Rect>) {
 pub(crate) fn degrees(value: f64, decimals: u8) -> String {
     let decimals = usize::from(decimals.min(6));
     let k = 10f64.det_powi(i32::try_from(decimals).unwrap_or(6));
-    let rounded = if value.is_finite() { (value * k).round() / k + 0.0 } else { 0.0 };
-    format!("{rounded:.decimals$}°")
+    let rounded = if value.is_finite() { (value * k).round() / k } else { 0.0 };
+    format!("{:.decimals$}°", Signed(rounded))
 }
 
 /// The readout's two lines: the angles, then the projection the view is drawn with.

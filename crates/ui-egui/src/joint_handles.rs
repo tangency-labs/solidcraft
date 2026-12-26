@@ -2,6 +2,7 @@
 //! and angles are relative to the current drag, and each drag is one cancellable undo step.
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::geom::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -914,9 +915,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
                 Container::show_backing(ui, frame, |ui| {
                     let value = if d.axis.angular {
                         format!(
-                            "{}{:.precision$}°",
-                            if d.actual >= 0.0 { "+" } else { "" },
-                            d.actual.to_degrees(),
+                            "{:+.precision$}°",
+                            Signed(d.actual.to_degrees()),
                             precision = usize::from(app.preferences.angle_decimals)
                                 .max(
                                     (if d.fine { app.preferences.joint_rotation_fine } else { app.preferences.joint_rotation_coarse })
@@ -927,7 +927,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
                                 .clamp(1, 6)
                         )
                     } else {
-                        format!("{}{}", if d.actual >= 0.0 { "+" } else { "" }, crate::prefs::show_mm(app, d.actual, 1))
+                        let units = &app.session.doc.units;
+                        let (scale, unit) = crate::prefs::unit_scale(units);
+                        let value = d.actual * scale;
+                        format!("{:+.*} {unit}", crate::prefs::length_precision(value, units, app.preferences.length_decimals), Signed(value))
                     };
                     ui.set_min_width(200.0);
                     ui.set_max_width(240.0);
@@ -1250,6 +1253,12 @@ mod tests {
         let undo = h.app.session.undo.len();
         let camera = h.app.cam;
         pointer(&mut h, from, true);
+        // Dragged back to the lower limit, the distance reads with a real minus sign (#40332).
+        move_to(&mut h, from - (to - from));
+        assert!((drag_data(&h).actual + 5.).abs() < 1e-5, "{:?}", drag_data(&h));
+        h.frames(1);
+        let shows = |text: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == text));
+        assert!(shows("−5.00 mm") && !shows("-5.00 mm"));
         for k in 1..=12 {
             move_to(&mut h, from + (to - from) * (k as f32 / 12.));
         }

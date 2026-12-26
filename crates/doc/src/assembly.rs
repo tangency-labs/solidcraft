@@ -11,6 +11,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_display_units::typed;
 use solidcraft_geom::prelude::*;
 
 use crate::expr::without_formula_marker;
@@ -952,7 +953,7 @@ impl FeatureKind {
                         if c.abs() < 1e-12 {
                             continue;
                         }
-                        let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                        let num = |e: &crate::Expr| typed(e.trim().trim_end_matches("mm").trim()).parse::<f64>().ok().filter(|v| v.is_finite());
                         *e = match (num(e), num(length)) {
                             (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
                             _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
@@ -977,7 +978,7 @@ impl FeatureKind {
             if linear_determinant(m) > 0.0 {
                 *turn = if is_identity(&turned) { None } else { Some(turned) };
             } else {
-                let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                let num = |e: &crate::Expr| typed(e.trim().trim_end_matches("mm").trim()).parse::<f64>().ok().filter(|v| v.is_finite());
                 let along = turned[0];
                 for (axis, e) in corner.iter_mut().enumerate() {
                     let c = along[axis];

@@ -1,5 +1,6 @@
 //! Candidate and saved-card review through the shared physical-material validator.
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::doc::physical_material::{Family, MaterialCard, Property, PropertyData, admit_card, schema_id};
 
 use crate::dialogs::tool_body::{ToolBody, desktop_fields};
@@ -127,7 +128,7 @@ fn value(rows: &mut Vec<Report>, field: &str, value: Option<String>, unit: &str)
 }
 
 fn numbers(rows: &mut Vec<Report>, field: &str, values: &[f64], unit: &str) {
-    value(rows, field, Some(values.iter().map(|v| format!("{v:e}")).collect::<Vec<_>>().join(", ")), unit);
+    value(rows, field, Some(values.iter().map(|v| format!("{:e}", Signed(*v))).collect::<Vec<_>>().join(", ")), unit);
 }
 
 /// Review a saved card inside the existing physical-material assignment panel.
@@ -197,7 +198,7 @@ fn card_report(card: &MaterialCard, report: &Value) -> Vec<Report> {
     if let Some(moduli) = report.get("validation").and_then(|v| v.get("isotropic_moduli")).filter(|v| v.is_object()) {
         rows.push(Report::line("derived", tr!("ui.material_review.derived")));
         for field in ["shear_pa", "bulk_pa"] {
-            value(&mut rows, field, moduli.get(field).and_then(Value::as_f64).map(|v| format!("{v:e}")), "Pa");
+            value(&mut rows, field, moduli.get(field).and_then(Value::as_f64).map(|v| format!("{:e}", Signed(v))), "Pa");
         }
     }
     rows.push(Report::Note("claims".into(), tr!("ui.material_review.claims").into()));
@@ -312,7 +313,7 @@ fn data_rows(rows: &mut Vec<Report>, data: &PropertyData) {
         PropertyData::Hardness { scale, value: number } => value(rows, &schema_id(scale), Some(number.to_string()), ""),
         PropertyData::HeatDeflection { k, load_pa } => {
             numbers(rows, "T", &[*k], "K");
-            value(rows, "load_pa", load_pa.map(|load| format!("{load:e}")), "Pa");
+            value(rows, "load_pa", load_pa.map(|load| format!("{:e}", Signed(load))), "Pa");
         }
     }
 }
@@ -431,6 +432,10 @@ mod tests {
                 "expected {unit} for {card}"
             );
             assert!(h.widget("Original illustrative <b>source</b>").is_some(), "source is displayed as literal text");
+            if card["properties"][0]["data"]["kind"] == "thermal_expansion" {
+                // The number's sign and its exponent's are minus signs, and zero has none (#40332).
+                assert!(h.widget("α1, α2, α3: −1e−6, 0e0, 2e−6 K⁻¹").is_some());
+            }
         }
     }
 

@@ -10,6 +10,7 @@
 //! screen points.
 
 use egui::{Color32, Pos2, Stroke, Vec2, vec2};
+use solidcraft_display_units::Signed;
 
 use crate::motion::Transition;
 use solidcraft_theme::Tokens;
@@ -370,7 +371,7 @@ pub(super) fn angle_label(painter: &egui::Painter, at: Pos2, centre: Pos2, angle
     // The point's name in its axis colour, so the eye finds the axis before it reads the letter.
     let font = egui::FontId::proportional(t.font_body);
     let mut job = egui::text::LayoutJob::default();
-    job.append(&format!("{:.0}°", angle.to_degrees()), 0.0, egui::TextFormat::simple(font.clone(), t.text));
+    job.append(&format!("{:.0}°", Signed(angle.to_degrees())), 0.0, egui::TextFormat::simple(font.clone(), t.text));
     if let Some((name, col)) = on {
         job.append(" · ", 0.0, egui::TextFormat::simple(font.clone(), t.text));
         job.append(name, 0.0, egui::TextFormat::simple(font, col));

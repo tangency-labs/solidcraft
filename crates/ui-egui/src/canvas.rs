@@ -10,6 +10,7 @@ use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use egui::{Color32, Pos2, Stroke, vec2};
+use solidcraft_display_units::{Signed, shown};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
@@ -984,7 +985,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             (g.change, g.done, &d.kind, ui.input(|i| i.pointer.hover_pos()))
         {
             let tk = solidcraft_theme::Tokens::get();
-            let text = if axis == 0 { rx } else { ry }.replace(" deg", "°");
+            let text = shown(if axis == 0 { rx } else { ry }).replace(" deg", "°");
             let galley = painter.layout_no_wrap(text, egui::FontId::monospace(tk.font_small), tk.text);
             let rect = egui::Rect::from_min_size(p + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
             painter.rect_filled(rect, 4.0, tk.panel);
@@ -4682,7 +4683,7 @@ fn draw_revolve(
                 let text = if extent.curved_to {
                     "To surface".into()
                 } else if extent.sweep.is_finite() {
-                    format!("Sweep {:.1}°", extent.sweep.to_degrees())
+                    format!("Sweep {:.1}°", Signed(extent.sweep.to_degrees()))
                 } else {
                     "Choose target".into()
                 };

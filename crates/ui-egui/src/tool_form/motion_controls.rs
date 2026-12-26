@@ -1,11 +1,12 @@
 //! Shared rendering for time series, keyframes and playback controls.
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Align2, FontId, Rect, Sense, Stroke, pos2, vec2};
+use solidcraft_display_units::Signed;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::form::Transport;
 
 fn short(v: f64) -> String {
-    let a = v.abs();
+    let (a, v) = (v.abs(), Signed(v));
     if a >= 1000.0 {
         format!("{v:.0}")
     } else if a >= 10.0 {

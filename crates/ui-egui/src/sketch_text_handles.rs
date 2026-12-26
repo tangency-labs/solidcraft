@@ -5,6 +5,7 @@
 //! shares [`crate::viewport::Viewport::text_drag`] with moving a text, so it ends and cancels
 //! the same way). A drag from anywhere else inside the frame moves the text ([`grab_inside`]).
 use cad_geom::det::DetMath;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
@@ -329,7 +330,7 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj
                 let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
                 format!("{:.2} {unit}", f.height * scale)
             }
-            Grab::Rotate => format!("{:.1}°", f.angle.to_degrees()),
+            Grab::Rotate => format!("{:.1}°", Signed(f.angle.to_degrees())),
         };
         let galley = painter.layout_no_wrap(label, FontId::proportional(solidcraft_theme::Tokens::get().font_body), tk.accent);
         let value = Align2::LEFT_BOTTOM.anchor_size(p + vec2(14.0, -14.0), galley.size());

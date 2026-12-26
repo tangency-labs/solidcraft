@@ -15,6 +15,7 @@ use crate::ui_kit::BackingTooltipExt as _;
 use cad_values::Vec3;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
+use solidcraft_display_units::{Signed, shown, typed};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::cmd::{automatic_joint_name, joint_name_for_kind};
@@ -2071,7 +2072,7 @@ fn offset_swap(m: &[[f64; 2]; 2]) -> Option<[(usize, f64); 2]> {
 
 /// `text` with the sign `s`: as typed, or negated (`-(…)`, undoing one already there).
 fn signed_text(text: &str, s: f64) -> String {
-    let t = text.trim();
+    let t = &*typed(text.trim());
     if t.is_empty() {
         return "0".into();
     }
@@ -2091,12 +2092,12 @@ fn plain_zero(text: &str) -> bool {
 }
 
 /// The value of a plain number with an optional unit word (`10`, `2.5 mm`, `-1 in`); `None` for
-/// an expression.
+/// an expression, a number times a parameter (`-2 gap`) included.
 fn plain_number(text: &str) -> Option<f64> {
-    let t = text.trim();
+    let t = &*typed(text.trim());
     let (number, unit) = t.split_at(t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(t.len()));
     let unit_only = unit.trim().chars().all(|c| c.is_ascii_alphabetic() || c == '"' || c == '\'');
-    if unit_only { number.parse::<f64>().ok() } else { None }
+    if unit_only && solidcraft_engine::doc::expr::is_literal(t) { number.parse::<f64>().ok() } else { None }
 }
 
 /// The joint's own `offset_x` and `offset_y` for Offset X and Y shown as `texts` (worth
@@ -2114,9 +2115,13 @@ fn frame_offsets(m: &[[f64; 2]; 2], texts: [&str; 2], values: [f64; 2]) -> [Valu
     std::array::from_fn(|r| {
         let terms: Vec<String> = (0..2)
             .filter(|&i| m[r][i].abs() > 1e-12 && !plain_zero(texts[i]))
-            .map(
-                |i| if (m[r][i].abs() - 1.0).abs() < 1e-12 { signed_text(texts[i], m[r][i]) } else { format!("{} * ({})", m[r][i], texts[i].trim()) },
-            )
+            .map(|i| {
+                if (m[r][i].abs() - 1.0).abs() < 1e-12 {
+                    signed_text(texts[i], m[r][i])
+                } else {
+                    format!("{} * ({})", m[r][i], typed(texts[i].trim()))
+                }
+            })
             .collect();
         if terms.is_empty() { json!(0.0) } else { json!(terms.join(" + ")) }
     })
@@ -2493,7 +2498,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         return crate::prefs::show_mm(app, x, 1);
                     }
                     let (x, unit) = (x.to_degrees(), "°");
-                    if x.fract().abs() < 1e-6 { format!("{x:.0}{unit}") } else { format!("{x:.1}{unit}") }
+                    if x.fract().abs() < 1e-6 { format!("{:.0}{unit}", Signed(x)) } else { format!("{:.1}{unit}", Signed(x)) }
                 };
                 let range_text = format!("{} … {}{}", fmt(lo), fmt(hi), if limited { "  (limits)" } else { "  (no limits)" });
                 host.show([Field::hint(&format!("{key}_range"), &range_text)]);
@@ -2899,7 +2904,9 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
         let hi = max.map(|x| Some((x / step + 1e-6).floor() * step).filter(|r| now.is_none_or(|c| *r >= c)).unwrap_or(x));
         let (lo, hi) = if lo.zip(hi).is_some_and(|(lo, hi)| lo > hi) { (min, max) } else { (lo, hi) };
         let shown = |x: f64| {
-            if angle { (num(x, "deg"), format!("{}°", crate::dialogs_coupling::trim(x))) } else { (num(x / scale, &unit), num(x / scale, &unit)) }
+            let text = if angle { num(x, "deg") } else { num(x / scale, &unit) };
+            let read = if angle { format!("{}°", crate::dialogs_coupling::shown_trim(x)) } else { shown(&text).into_owned() };
+            (text, read)
         };
         let (min, max) = (lo.map(shown), hi.map(shown));
         let mut lines = Vec::new();
@@ -4564,6 +4571,7 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
         .flatten()
         .filter_map(|v| Some((v.get("value")?.as_f64()?, v.get("unit")?.as_str()?)))
         .map(|(v, unit)| if unit == "deg" { num((v * 10.0).round() / 10.0, "deg") } else { num((v * 100.0).round() / 100.0, "mm") })
+        .map(|text| shown(&text).into_owned())
         .collect();
     let at = at.join(", ");
     let name = |v: &Value| v.as_str().unwrap_or_default().to_string();
@@ -5674,10 +5682,10 @@ fn link_tip(s: &Session, l: &solidcraft_engine::doc::joints::MotionLink) -> Opti
     Some(format!(
         "{} {}…{} {unit} ({} {})",
         tr!("browser.link.lift"),
-        crate::dialogs_coupling::trim(min),
-        crate::dialogs_coupling::trim(max),
+        crate::dialogs_coupling::shown_trim(min),
+        crate::dialogs_coupling::shown_trim(max),
         tr!("browser.link.rise"),
-        crate::dialogs_coupling::trim(max - min)
+        crate::dialogs_coupling::shown_trim(max - min)
     ))
 }
 

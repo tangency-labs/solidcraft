@@ -6319,7 +6319,9 @@ fn navigation_cancels_a_view_move_before_release() {
             h.frames(2);
             assert!(h.ctx.input(|input| input.pointer.primary_down()));
             let offset = at.paper(preview) - at.paper(from);
-            let label = tr!("ui.drawing_view_selection.offset", x = &format!("{:+.1}", offset.x), y = &format!("{:+.1}", offset.y));
+            // On paper Y goes up, so a move down the screen reads with a minus sign (#40332).
+            assert!(offset.x > 0.0 && offset.y < 0.0, "{offset:?}");
+            let label = tr!("ui.drawing_view_selection.offset", x = &format!("+{:.1}", offset.x), y = &format!("−{:.1}", -offset.y));
             assert!(texts(&h.shapes).contains(&label), "a view-move preview is painted");
             assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (doc.clone(), undo));
             h.app.run("view.tool", json!({"tool": tool})).unwrap();

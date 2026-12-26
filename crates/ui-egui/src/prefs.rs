@@ -3,6 +3,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use cad_geom::det::DetMath;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -3124,7 +3125,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
         _ => "",
     };
     let value = v * k.det_powi(power);
-    format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
+    format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), Signed(value))
 }
 
 /// The unit symbol paired with the design's primary unit when Dual units is on:
@@ -3147,7 +3148,7 @@ pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> Stri
         4 => "⁴",
         _ => "",
     };
-    format!("{value:.precision$} {suffix}{sup}")
+    format!("{:.precision$} {suffix}{sup}", Signed(value))
 }
 
 /// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
@@ -3162,7 +3163,19 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
 
 /// Numbers in millimetres, in the design's units without the unit name.
 pub fn show_mm_bare(app: &SolveApp, v: f64) -> String {
-    length_number(v, &app.session.doc.units, app.preferences.length_decimals)
+    shown_length_number(v, &app.session.doc.units, app.preferences.length_decimals)
+}
+
+/// [`length_number`] for people to read: a real minus sign, and none on a rounded zero. The text
+/// of a field and anything stored, copied or exported takes `length_number`, which writes `-`.
+pub(crate) fn shown_length_number(mm: f64, units: &str, decimals: u8) -> String {
+    let value = mm * unit_scale(units).0;
+    format!("{:.*}", length_precision(value, units, decimals), Signed(value))
+}
+
+/// [`format_length`] for people to read, as [`shown_length_number`] is.
+pub(crate) fn shown_length(mm: f64, units: &str, decimals: u8) -> String {
+    format!("{} {}", shown_length_number(mm, units, decimals), unit_scale(units).1)
 }
 
 /// Graphics API choices offered by the native build; unavailable platform APIs are omitted.
@@ -15704,6 +15717,23 @@ mod tests {
         other.load_prefs(&app.prefs());
         assert_eq!(other.preferences, app.preferences);
         assert_eq!(format_length(25.4, "in", 3), "1.000 in");
+    }
+
+    /// Lengths to read have a real minus sign, and none when they round to zero (#40332). The
+    /// texts of a field, a file or a reply keep the hyphen.
+    #[test]
+    fn shown_lengths_have_a_minus_sign_and_stored_ones_a_hyphen() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.length_decimals = 2;
+        assert_eq!(show_mm(&app, -60.0, 1), "−60.00 mm");
+        assert_eq!(show_mm(&app, -0.001, 1), "0.00 mm");
+        assert_eq!(show_mm(&app, -8.0, 3), "−8.00 mm³");
+        assert_eq!(show_mm_bare(&app, -60.0), "−60.00");
+        assert_eq!(show_mm_bare(&app, -0.001), "0.00");
+        assert_eq!(show_measure(&app, -25.4, 1, true), "−25.40 mm [−1.000 in]");
+        assert_eq!(show_measure(&app, -0.001, 1, true), "0.00 mm [0.000 in]");
+        assert_eq!((shown_length(-5.0, "mm", 2), format_length(-5.0, "mm", 2)), ("−5.00 mm".into(), "-5.00 mm".into()));
+        assert_eq!((shown_length_number(-5.0, "mm", 2), length_number(-5.0, "mm", 2)), ("−5.00".into(), "-5.00".into()));
     }
 
     /// Projection of new drawings: third angle unless chosen, refused when it is neither when set,

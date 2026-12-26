@@ -1734,6 +1734,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("cell_editor", |ui, s| {
         cell_editor(ui, ui.scope_id().with("cell"), &mut s.value, "Expression", true);
     }),
+    element!("value_cell_editor", |ui, s| {
+        value_cell_editor(ui, ui.scope_id().with("value cell"), &mut s.value, "Expression", true);
+    }),
     element!("expandable_cell_preview", "gallery:comment-preview", Some("gallery:comment-preview:expand"), |ui, s| {
         expandable_cell_preview(ui, ui.scope_id().with("comment-preview"), &s.value, "gallery:comment-preview");
     }),
@@ -1755,7 +1758,7 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("buffered_field", |ui, _| {
         let mut draft = String::from("width / 2");
-        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true);
+        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true, false);
     }),
     element!("slider_with_clamping", |ui, _| {
         crate::fields::slider_with_clamping(ui, &mut 0.6, 0.0..=1.0, Default::default(), false);

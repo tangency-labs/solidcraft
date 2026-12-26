@@ -1,5 +1,6 @@
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_display_units::typed;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::Continuity;
 pub use solidcraft_kernel::SharedRecords;
@@ -6584,7 +6585,7 @@ pub fn dir_expr(d: Vec3) -> DirExpr {
 /// The direction `d` holds when each component is a plain number, normalized; `None` when one
 /// is an expression or it is zero.
 pub fn literal_dir(d: &DirExpr) -> Option<Vec3> {
-    let num = |e: &Expr| e.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    let num = |e: &Expr| typed(e.trim()).parse::<f64>().ok().filter(|v| v.is_finite());
     let [x, y, z] = d;
     unit_direction(Vec3::new(num(x)?, num(y)?, num(z)?))
 }

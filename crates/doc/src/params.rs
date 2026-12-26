@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 mod import_order;
 
 use serde::{Deserialize, Deserializer, Serialize};
+use solidcraft_display_units::typed;
 
 use crate::expr::{self, Expr, Kind, ParamDef, Value};
 use crate::sheet::rule_references;
@@ -1176,7 +1177,7 @@ impl Document {
                         None => None,
                     };
                     // A spreadsheet may write the number back with a decimal comma.
-                    let value = get(vi).and_then(|v| v.replace(',', ".").parse().ok());
+                    let value = get(vi).and_then(|v| typed(&v).replace(',', ".").parse().ok());
                     Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite, value))
                 })
                 .collect::<Result<_>>()?

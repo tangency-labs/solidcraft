@@ -5,6 +5,7 @@ use crate::{
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
 };
 use cad_geom::det::DetMath;
+use solidcraft_display_units::Signed;
 use solidcraft_engine::status_items::{StatusId, StatusItem as Effect, StatusSetting};
 
 /// An Isolate is in effect and no navigation bar shows an Isolate slot for it (the bar has none,
@@ -77,9 +78,8 @@ pub(crate) fn section_setting(app: &SolveApp, origin: [f64; 3], normal: [f64; 3]
 
 /// An angle to a tenth of a degree, without a trailing ".0".
 pub(crate) fn short_angle(deg: f64) -> String {
-    let s = format!("{deg:.1}");
-    let s = s.strip_suffix(".0").unwrap_or(&s);
-    if s == "-0" { "0".into() } else { s.into() }
+    let s = format!("{:.1}", Signed(deg));
+    s.strip_suffix(".0").unwrap_or(&s).into()
 }
 
 /// The origin plane a normal is nearest ("YZ" for X, "XZ" for Y, "XY" for Z) and the X and Y
@@ -132,7 +132,7 @@ pub(crate) fn direction(value: [f64; 3]) -> String {
             return format!("−{axis}");
         }
     }
-    let [x, y, z] = value;
+    let [x, y, z] = value.map(Signed);
     format!("({x:.2}, {y:.2}, {z:.2})")
 }
 
@@ -150,7 +150,7 @@ fn description(app: &SolveApp, effect: &Effect) -> Option<(Node, StatusControls)
     let setting = match effect.setting {
         StatusSetting::Zebra { stripes } => formatted("ui.viewport_status_stripes", "count", stripes.to_string()),
         StatusSetting::Draft { pull, angle_deg } | StatusSetting::Overhang { direction: pull, angle_deg, .. } => {
-            Text::User(format!("{} · {angle_deg}°", direction(pull)))
+            Text::User(format!("{} · {}°", direction(pull), Signed(angle_deg)))
         }
         StatusSetting::Environment => Text::User(String::new()),
         StatusSetting::Accessibility { direction: from } => formatted("ui.viewport_status_from", "direction", direction(from)),

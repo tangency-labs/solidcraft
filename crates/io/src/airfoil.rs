@@ -15,6 +15,7 @@
 //! The points come back in Selig order, so the sketch gets one loop whatever the file's layout.
 
 use cad_values::Vec2;
+use solidcraft_display_units::typed;
 use solidcraft_geom::prelude::*;
 
 use crate::{IoError, Result};
@@ -236,9 +237,10 @@ fn normalized_points(pairs: &[(usize, Vec2)]) -> Result<Vec<Vec2>> {
 /// A strictly written number: digits with an optional sign, point and exponent, nothing else, so
 /// a placeholder such as `......` or `(0.5)` is never read as a value.
 fn number(token: &str, line: usize) -> Result<f64> {
-    let digits = token.chars().filter(char::is_ascii_digit).count();
-    let shape = token.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E'));
-    let value = if digits > 0 && shape { token.parse::<f64>().ok().filter(|v| v.is_finite()) } else { None };
+    let read = typed(token);
+    let digits = read.chars().filter(char::is_ascii_digit).count();
+    let shape = read.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E'));
+    let value = if digits > 0 && shape { read.parse::<f64>().ok().filter(|v| v.is_finite()) } else { None };
     value.ok_or_else(|| IoError::Invalid(format!("line {line}: not a number: `{token}`")))
 }
 
@@ -378,6 +380,9 @@ mod tests {
         assert_eq!(a.points.len(), pts.len());
         // Both axes scale by the trailing-edge x, 1.00001.
         assert_eq!(a.points[0].y, 0.00105 / 1.00001);
+        // A table copied from a page has real minus signs (#40331).
+        let pasted = read_airfoil(&good.replace('-', "−"), None).unwrap();
+        assert_eq!(pasted.points, read_airfoil(&good, None).unwrap().points);
         // No name line: the coordinates start at once.
         let bare = good.replacen("Quirky\n", "", 1);
         let a = read_airfoil(&bare, None).unwrap();

@@ -1,5 +1,6 @@
 //! Complete headless image-job workflow through the same engine commands as the UI/MCP.
 use serde_json::{Value, json};
+use solidcraft_display_units::typed;
 use solidcraft_engine::{
     Session,
     doc::render_settings::{RenderJob, RenderSetup},
@@ -96,7 +97,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     "--samples" => runtime.samples = Some(value.parse::<u32>().map_err(|_| "invalid samples")?),
                     "--max-depth" => runtime.max_depth = Some(value.parse::<u32>().map_err(|_| "invalid depth")?),
                     "--seed" => runtime.seed = Some(value.parse::<u32>().map_err(|_| "invalid seed")?),
-                    "--exposure" => exposure = Some(value.parse::<f64>().map_err(|_| "invalid exposure")?),
+                    "--exposure" => exposure = Some(typed(value).parse::<f64>().map_err(|_| "invalid exposure")?),
                     // Defer file reads until a saved job has rejected conflicting controls.
                     "--environment" => runtime.environment = Some(value.clone()),
                     "--lighting" => runtime.lighting = Some(value.clone()),

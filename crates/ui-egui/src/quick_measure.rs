@@ -12,6 +12,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use serde_json::{Value, json};
+use solidcraft_display_units::typed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_ui_text::tr_by_id;
@@ -416,7 +417,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: egui::Rect, taken: &
             .quick_measure
             .lines(app)
             .iter()
-            .map(|(label, value)| if label.is_empty() { value.clone() } else { format!("{label} {value}") })
+            // `-` for the shown `−`: a spreadsheet reads `−5` as text.
+            .map(|(label, value)| if label.is_empty() { typed(value).into_owned() } else { format!("{label} {}", typed(value)) })
             .collect::<Vec<_>>()
             .join("\n");
         ui.ctx().copy_text(text);

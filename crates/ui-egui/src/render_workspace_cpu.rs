@@ -1,5 +1,6 @@
 //! Transient CPU image controls; engine commands own file capture and admission.
 use serde_json::{Value, json};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::doc::render_settings::CpuJob;
 use solidcraft_engine::render::job::{CpuBudget, RaytraceEnvironmentOptions, RaytraceOptions, ReflectionBody, ReflectionMode};
 
@@ -829,7 +830,7 @@ fn metadata(app: &SolveApp, ui: &mut egui::Ui, info: &Value) {
     ui.label(format!("{width} × {height} px"));
     ui.label(format!("{}: {}", tr!(app, "render.cpu_environment_samples"), info["samples"].as_u64().unwrap_or(0)));
     ui.label(format!("{}: {:.2}", tr!(app, "render.studio_intensity"), info["intensity"].as_f64().unwrap_or(0.0)));
-    ui.label(format!("{}: {:.1}°", tr!(app, "render.studio_rotation"), info["rotation_radians"].as_f64().unwrap_or(0.0).to_degrees()));
+    ui.label(format!("{}: {:.1}°", tr!(app, "render.studio_rotation"), Signed(info["rotation_radians"].as_f64().unwrap_or(0.0).to_degrees())));
     ui.label(format!("SHA-256: {digest}"));
 }
 

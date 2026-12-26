@@ -10929,6 +10929,47 @@ fn a_flat_round_face_gives_its_circles_centre() {
     }
 }
 
+/// A design saved with a real minus in its formulas and coordinates reads as the same design with
+/// typed ones, and keeps its text (#40331).
+#[test]
+fn a_design_with_a_real_minus_reads_as_with_a_typed_one() {
+    let mut doc =
+        turned_box_doc(Vec3::new(-5.0, 1.0, 0.0), [2.0, 3.0, 4.0], Some(rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, std::f64::consts::FRAC_PI_2)));
+    doc.set_param("gap", "20 mm - 5 mm", None, None).unwrap();
+    // A plain coordinate is saved as a number; as text it is read too.
+    let pasted = doc.to_json().replace("[-5.0, 1.0, 0.0]", "[\"−5\", 1.0, 0.0]").replace("20 mm - 5 mm", "20 mm − 5 mm");
+    assert_eq!(pasted.matches('−').count(), 2, "one coordinate and one formula: {pasted}");
+    let old = Document::from_json(&pasted).unwrap();
+    assert_eq!(old.param_values().0["gap"], expr::Value::length(15.0));
+    assert_eq!(old.param_values().0, doc.param_values().0);
+    assert_eq!(old.param("gap").unwrap().expr.to_string(), "20 mm − 5 mm");
+    assert_same_points(&box_vertices(&old), &box_vertices(&doc), "the box");
+    // A mirror reads the coordinates as numbers, not as formulas to wrap.
+    let mirror = mirror_x(3.0);
+    assert_eq!(mapped_by(&old, &mirror).to_json(), mapped_by(&Document::from_json(&pasted.replace("\"−5\"", "\"-5\"")).unwrap(), &mirror).to_json());
+}
+
+/// The stored directions and an imported table read a real minus as a sign (#40331).
+#[test]
+fn directions_and_imported_values_read_a_real_minus() {
+    let dir = |x: &str| crate::literal_dir(&[x.into(), "0".into(), "0".into()]);
+    assert_eq!(dir("−1"), Some(-Vec3::X));
+    assert_eq!(dir("−1"), dir("-1"));
+    assert_eq!(dir("−w"), None);
+    // `-2 500 mm` is only taken for the product it was built as when the value column says so.
+    let table = |minus: &str, value: &str| {
+        let mut doc = Document::default();
+        doc.import_params(&format!("name,unit,expression,value,comment\nlow,mm,{minus}2 500 mm,{value},2{minus}3\n"))?;
+        Ok::<_, crate::DocError>(doc)
+    };
+    let typed = table("-", "-1000.0").unwrap();
+    assert_eq!(typed.param_values().0["low"], expr::Value::length(-1000.0));
+    let pasted = table("−", "−1000.0").unwrap();
+    assert_eq!(pasted.param_values().0, typed.param_values().0);
+    assert_eq!(pasted.param("low").unwrap().comment, "2−3", "a comment keeps its characters");
+    assert!(table("−", "−2500").is_err());
+}
+
 /// A spreadsheet's "CSV (Macintosh)" ends each line in a carriage return alone: the whole file
 /// read as one header line, so the import reported success and added nothing.
 #[test]

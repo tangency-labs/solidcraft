@@ -11,6 +11,7 @@
 
 use cad_values::Vec3;
 use egui::{Painter, Pos2, Stroke};
+use solidcraft_display_units::Signed;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::snap::{SnapKind, SnapPoint};
@@ -467,7 +468,7 @@ pub fn inspect(app: &SolveApp) -> serde_json::Value {
 
 /// A world point's label in an input ("(x, y, z) mm").
 pub fn label(p: Vec3) -> String {
-    format!("({:.2}, {:.2}, {:.2}) mm", p.x, p.y, p.z)
+    format!("({:.2}, {:.2}, {:.2}) mm", Signed(p.x), Signed(p.y), Signed(p.z))
 }
 
 /// The woken point at `at`, if `at` is one (a vertex hit made by [`hits`]).

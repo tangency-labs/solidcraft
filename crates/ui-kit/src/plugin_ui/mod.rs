@@ -380,8 +380,8 @@ impl Call<'_, '_> {
     }
 
     /// A text arg. A literal must be printable text. Bound data shows as UI version 2 showed it:
-    /// a number as written, and data that is missing, not text or not printable as nothing, so a
-    /// panel keeps drawing while the plugin's data arrives.
+    /// a number as written (a negative one with a real minus sign), and data that is missing, not
+    /// text or not printable as nothing, so a panel keeps drawing while the plugin's data arrives.
     pub fn text(&self, key: &str) -> Result<String, Refusal> {
         let Some(raw) = self.object.get(key) else { return Ok(String::new()) };
         let Some(path) = bind_path(raw) else {
@@ -392,7 +392,7 @@ impl Call<'_, '_> {
         };
         Ok(match (self.out.host.data)(path) {
             Some(Value::String(text)) if printable(&text) => text,
-            Some(Value::Number(number)) => number.to_string(),
+            Some(Value::Number(number)) => solidcraft_display_units::shown(&crate::number_text(&number.to_string())).into_owned(),
             _ => String::new(),
         })
     }

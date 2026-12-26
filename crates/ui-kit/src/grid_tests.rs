@@ -11,6 +11,8 @@ struct Sheet {
     grows: bool,
     /// Value refuses to be empty.
     value_required: bool,
+    /// The Value column's kind.
+    value_kind: CellKind,
     /// Cells built this frame.
     drawn: usize,
     /// The Name column's room for its controls: wider than the screen makes the grid overflow.
@@ -24,6 +26,7 @@ impl Sheet {
             cells: (0..rows).map(|r| [format!("name{r}"), format!("{r} mm"), format!("note{r}")]).collect(),
             grows: false,
             value_required: false,
+            value_kind: CellKind::Text,
             drawn: 0,
             min_width: 0.0,
         }
@@ -57,7 +60,7 @@ impl GridSource for Sheet {
     fn columns(&self) -> Vec<GridColumn> {
         vec![
             GridColumn::new("name", "Name", 1.0, CellKind::Text).flex().min_content_width(self.min_width),
-            GridColumn::new("value", "Value", 1.0, CellKind::Text).flex(),
+            GridColumn::new("value", "Value", 1.0, self.value_kind.clone()).flex(),
             GridColumn::new("note", "Note", 1.0, CellKind::ReadOnly).flex(),
         ]
     }
@@ -295,6 +298,48 @@ fn one_value_pasted_over_a_range_fills_it() {
     sheet.apply(&out.edits);
     assert_eq!(out.edits.len(), 3);
     assert!((0..3).all(|r| sheet.cell(r, 1) == "9 mm"));
+}
+
+/// #40331: a minus sign typed or pasted into a value cell is written as `-`; a cell of words keeps it.
+#[test]
+fn a_minus_in_a_value_cell_is_written_as_typed_and_words_keep_theirs() {
+    for (kind, pasted) in [(CellKind::Expression, "-5 mm"), (CellKind::Text, "−5 mm")] {
+        let (ctx, mut sheet) = focused(3);
+        sheet.value_kind = kind;
+        frame(&ctx, &mut sheet, vec![]);
+        // A block over a name and a value.
+        let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste("A−B\t−5 mm".into())], Modifiers::NONE);
+        sheet.apply(&out.edits);
+        assert_eq!((sheet.cell(0, 0), sheet.cell(0, 1)), ("A−B", pasted));
+        // Typed in the cell.
+        click(&ctx, &mut sheet, centre("r1", "value"), Modifiers::NONE);
+        for key in ["−", "5", " mm"] {
+            frame(&ctx, &mut sheet, vec![Event::Text(key.into())]);
+        }
+        press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
+        assert_eq!(sheet.cell(1, 1), pasted);
+        // The text that opens the cell, with Enter right after it: over one cell, then over two.
+        let opened = if pasted.starts_with('-') { "-7" } else { "−7" };
+        for (modifiers, rows) in [(Modifiers::NONE, 0..1), (COMMAND, 0..2)] {
+            for row in 0..2 {
+                sheet.cells[row][1] = "1".into();
+            }
+            click(&ctx, &mut sheet, centre("r0", "value"), Modifiers::NONE);
+            if modifiers == COMMAND {
+                press(&ctx, &mut sheet, Key::ArrowDown, Modifiers::SHIFT);
+            }
+            frame(&ctx, &mut sheet, vec![Event::Text("−7".into())]);
+            press(&ctx, &mut sheet, Key::Enter, modifiers);
+            assert!((0..2).all(|row| sheet.cell(row, 1) == if rows.contains(&row) { opened } else { "1" }), "{:?}", sheet.cells);
+        }
+        // Pasted past the last row, into a row the paste adds: as pasted, for the source to read.
+        sheet.grows = true;
+        frame(&ctx, &mut sheet, vec![]);
+        click(&ctx, &mut sheet, centre("r2", "name"), Modifiers::NONE);
+        let (out, _) = run(&ctx, &mut sheet, vec![Event::Paste("a\t1\nA−B\t−5 mm".into())], Modifiers::NONE);
+        let added: Vec<_> = out.edits.iter().filter(|e| matches!(e.row(), RowRef::New(0))).map(|e| (e.col(), e.text())).collect();
+        assert_eq!(added, [(0, "A−B"), (1, "−5 mm")]);
+    }
 }
 
 #[test]
@@ -733,4 +778,33 @@ fn embedded_grid_inherits_compact_density_from_its_outer_table() {
     assert_eq!(r0.height(), crate::compact_table_row_height());
     assert_eq!(r1.height(), crate::compact_table_row_height());
     assert_eq!(r0.bottom(), r1.top());
+}
+
+/// A cell that holds a value paints a real minus sign, at rest and while it is edited; what it edits
+/// and copies keeps the `-`. A cell of words paints its text as it is.
+#[test]
+fn a_value_cell_paints_a_minus_sign_and_copies_a_hyphen() {
+    for (kind, minus) in [(CellKind::Number { unit: "mm".into() }, true), (CellKind::Expression, true), (CellKind::Text, false)] {
+        for text in ["-5 mm", "-0.001 mm"] {
+            let painted = if minus { text.replace('-', "−") } else { text.to_owned() };
+            let (ctx, mut sheet) = focused(2);
+            sheet.value_kind = kind.clone();
+            sheet.cells[0][1] = text.into();
+            sheet.cells[0][0] = "-5 name".into();
+            let texts = |full: &egui::FullOutput| crate::test_support::text_shapes(full).map(|t| t.galley.text().to_owned()).collect::<Vec<_>>();
+            click(&ctx, &mut sheet, centre("r0", "value"), Modifiers::NONE);
+            let at_rest = texts(&run(&ctx, &mut sheet, vec![], Modifiers::NONE).1);
+            assert!(at_rest.contains(&painted), "{kind:?} at rest: {at_rest:?}");
+            assert!(at_rest.contains(&"-5 name".to_owned()), "{kind:?}: a name is painted as it is: {at_rest:?}");
+            let (_, full) = run(&ctx, &mut sheet, key_with(Key::C, COMMAND), COMMAND);
+            assert_eq!(copied(&full).as_deref(), Some(text), "{kind:?}: what the cell copies");
+            press(&ctx, &mut sheet, Key::F2, Modifiers::NONE);
+            let in_edit = texts(&run(&ctx, &mut sheet, vec![], Modifiers::NONE).1);
+            assert!(in_edit.contains(&painted), "{kind:?} in edit: {in_edit:?}");
+            assert_eq!(Grid::editing(&ctx, Grid::state_of("g")).map(|edit| edit.2).as_deref(), Some(text), "{kind:?}: the text being edited");
+            let out = press(&ctx, &mut sheet, Key::Enter, Modifiers::NONE);
+            assert!(out.edits.is_empty(), "{kind:?}: looking at a cell writes nothing: {:?}", out.edits);
+            assert_eq!(sheet.cell(0, 1), text);
+        }
+    }
 }
