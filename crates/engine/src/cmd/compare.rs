@@ -39,8 +39,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      one with the largest share; an undo step); measure_regions?: (default true) false skips the exact cuts a − b and b − a, so the regions' \
      volumes and centres are not measured, for bodies whose cuts would be long (each cut is stopped after 30 s or at its work budget); \
      align?: {points_a, points_b}, three points [x, y, z] (mm, world) on each body, not on one line: compares a copy of b with points_b moved onto points_a (the first onto the \
-     first, the second onto the line through the first two, the third into their plane), for the same part somewhere else; no body moves, there is no undo step, a \
-     mirror image is never made to fit, and not together with map (default: as placed) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
+     first, the second onto the line through the first two, the third into their plane), for the same part somewhere else; no body moves, there is no undo step, the \
+     copy is never mirrored, and not together with map (default: as placed) → a, b: volume_mm3, area_mm2, center_of_mass, bbox; difference: b − a; \
      tolerance_mm: the tolerance used; deviation: a_to_b, b_to_a (max_mm, mean_mm, at, area_beyond_mm2, area_mm2 sampled, points: how many samples), max_mm: \
      the larger maximum; regions, largest first: index (from 1), side (only_in_a | only_in_b), material_of (the body that has the material), volume_mm3, \
      center and bbox (measured_by: \"boolean\": exact, the pieces of a − b or \

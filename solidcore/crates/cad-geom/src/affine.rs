@@ -884,11 +884,18 @@ pub fn points_onto(from: [[f64; 3]; 3], onto: [[f64; 3]; 3]) -> Result<PointsOnt
     let motion = match_frames(&source, &target, true, 0.0, [true; 6])
         .map_err(|_| PointsRefused::Onto(NoTriangle::NotFinite))?;
     let ([p, q, r], [p_onto, q_onto, r_onto]) = (from, onto);
-    let left = |p, onto| vector::length(vector::sub(apply_point(&motion, p), onto));
+    // The scaled length: squaring what is left of points as far out as 1e200 would overflow.
+    let left = |p, onto| match vector::sub(apply_point(&motion, p), onto) {
+        [0.0, 0.0, 0.0] => Ok(0.0),
+        rest => vector::length_and_unit(rest)
+            .map(|(length, _)| length)
+            .filter(|length| length.is_finite())
+            .ok_or(PointsRefused::Onto(NoTriangle::NotFinite)),
+    };
     Ok(PointsOnto {
         motion,
         shift: vector::sub(p_onto, p),
-        error: left(q, q_onto).max(left(r, r_onto)),
+        error: left(q, q_onto)?.max(left(r, r_onto)?),
     })
 }
 
@@ -1185,6 +1192,11 @@ mod points_onto_tests {
         let got = points_onto(from, TRIANGLE).unwrap();
         assert_eq!(got.motion, IDENTITY);
         assert!((got.error - 4.0).abs() < 1e-12, "{}", got.error);
+        // The same with coordinates whose squares overflow.
+        let far = |points: [[f64; 3]; 3]| points.map(|p| vector::scaled(p, 1e200));
+        let got = points_onto(far(from), far(TRIANGLE)).unwrap();
+        assert!((got.error / 1e200 - 4.0).abs() < 1e-12, "{}", got.error);
+        assert_eq!(points_onto(far(from), far(from)).unwrap().error, 0.0);
     }
 
     /// Points that span no triangle say which three they are and why, whichever two of them are

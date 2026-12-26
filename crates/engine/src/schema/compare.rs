@@ -182,7 +182,7 @@ impl JsonSchema for CompareAlign {
         };
         let (points_a, points_b) = (points("`a`"), points("`b`"));
         json_schema!({
-            "description": "Compare a copy of `b` lined up with `a`: the same part somewhere else, turned or not. The three points `points_b` go onto `points_a` in their order: the first onto the first, the second onto the line through the first two, the third into their plane. Neither body moves and there is no undo step. A mirror image is never made to fit. Everything the reply says of `b` is then of the lined-up copy, and `alignment` says how it was moved. Not together with `map`. Default: the bodies as they are placed.",
+            "description": "Compare a copy of `b` lined up with `a`: the same part somewhere else, turned or not. The three points `points_b` go onto `points_a` in their order: the first onto the first, the second onto the line through the first two, the third into their plane. Neither body moves and there is no undo step. The copy is only turned and moved, never mirrored. Everything the reply says of `b` is then of the lined-up copy, and `alignment` says how it was moved. Not together with `map`. Default: the bodies as they are placed.",
             "type": "object",
             "properties": {"points_a": points_a, "points_b": points_b},
             "required": ["points_a", "points_b"],
