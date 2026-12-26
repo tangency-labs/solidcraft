@@ -123,6 +123,8 @@ of another part that it faces and overlaps lands flush on it: both faces light u
 on until the two lie in one plane. The **Snap** rows in the mode's options panel turn Centers,
 Middles, Corners, Axes and Faces on or off.
 
+To choose between Move/Copy, Align and a joint, see [Move/Copy, Align or a joint?](features.md#movecopy-align-or-a-joint).
+
 **Align on the Assemble Mode tab.** **Align** opens the Align dialog for components, ready for
 From: pick a flat face on the part to move, then a flat face on another part, and the part holding
 the first face is the one that moves. It turns and moves so the first face lies flush on the

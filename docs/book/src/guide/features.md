@@ -67,6 +67,35 @@ and click **Apply**. The window stays open with the selection cleared, ready for
 To move the same part again, select it again. **Done** applies the last move and closes the
 window. **Cancel** discards the current preview and keeps moves and copies already applied.
 
+### Move/Copy, Align or a joint?
+
+All three can place a part. They differ in what they remember.
+
+| I want to | Use |
+|---|---|
+| move a part by a distance or an angle, or to a typed position | **Move/Copy** |
+| place a part once against a face, an axis or a point | **Align** |
+| keep two parts connected so that they still move together | a **joint** (see [Components and joints](assemblies.md)) |
+
+Move/Copy places the part once and keeps nothing: if the other part moves later, this one stays
+where it was put. Align can keep a plane or frame it was set on and follows that reference when
+the design is rebuilt, but it does not keep two parts connected. A joint is kept in the design and is solved again whenever the parts
+change. For a joint, both parts must be components.
+
+Example: a 60 × 40 × 10 mm plate with its lower corner at (0, 0, 0), its length along X, width
+along Y and thickness along Z (Z 0 to 10 mm), with a ⌀8 mm through hole at (45, 20), and a ⌀8 × 6 mm
+peg with its base at (100, 20, 0).
+
+- **Move/Copy** by X -55 mm puts the peg in the hole, from Z 0 to 6 mm.
+- **Align** from the peg's top rim to the hole's top rim centres the peg without measuring. It
+  then stands on the plate, from Z 10 to 16 mm. With **Flip** it sits in the hole, flush with the
+  top face, from Z 4 to 10 mm.
+- A **rigid joint** between the peg and the hole keeps the peg in the hole when the plate moves.
+
+The Move/Copy and Align positions were measured in 0.71.0 by the reporter of the request for this
+section; the joint case has not been tried yet. Components can also be placed from the Assemble
+Mode tab: see **Align on the Assemble Mode tab** in [Components and joints](assemblies.md).
+
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
 right-click the feature that cut the pocket and give it a red colour. Setting a colour turns on
