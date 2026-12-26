@@ -98,8 +98,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         };
         ui.add(egui::Label::new(text).wrap());
     }
+    // Above the help, so that it shows without scrolling, as in Interpolate.
+    show_lines(ui, joins(app, state));
     let help = if inputs.keep == 2 { tr!(app, "forms.circular.help_all") } else { tr!(app, "forms.circular.help") };
     ui.add(egui::Label::new(help).wrap());
-    show_lines(ui, joins(app, state));
     state.circular = Some(inputs);
 }

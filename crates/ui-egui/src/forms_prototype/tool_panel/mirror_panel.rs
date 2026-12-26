@@ -90,9 +90,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     ];
     let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.symmetry.keep"), "forms_mirror_keep", &mut inputs.keep, &sides);
     crate::scenario::publish_handle("forms_mirror_keep", r.rect.center());
+    // Above the help, so that it shows without scrolling, as in Interpolate.
+    show_lines(ui, joins(app, state));
     let help = if inputs.keep == 3 { tr!(app, "forms.symmetry.help_all") } else { tr!(app, "forms.symmetry.help") };
     ui.add(egui::Label::new(help).wrap());
-    show_lines(ui, joins(app, state));
     state.mirror = Some(inputs);
 }
 /// Pick a planar face of a document body in the viewport, and outline the hovered and the
