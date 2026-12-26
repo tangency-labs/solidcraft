@@ -193,7 +193,7 @@ mod tests {
         let slanted = crate::half_space_part(&rod, &slant, false).unwrap().unwrap();
         let bodies = [
             ("block", block, Some(60_000.0 - 625.0 * PI)),
-            ("ball", crate::sphere(Vec3::new(3.0, 4.0, 5.0), 12.5).unwrap(), Some(4.0 / 3.0 * PI * 12.5_f64.powi(3))),
+            ("ball", crate::sphere(Vec3::new(3.0, 4.0, 5.0), 12.5).unwrap(), Some(4.0 / 3.0 * PI * 12.5_f64.det_powi(3))),
             ("cone", cone, Some(PI * 15.0 / 3.0 * (100.0 + 40.0 + 16.0))),
             ("slanted rod", slanted, Some(2000.0 * PI)),
             ("ring", crate::torus(Vec3::ZERO, 20.0, 5.0).unwrap(), Some(2.0 * PI * PI * 20.0 * 25.0)),
