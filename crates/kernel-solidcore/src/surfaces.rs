@@ -737,20 +737,21 @@ pub(crate) fn edges_picked(body: &Body, at: &[Vec3]) -> Vec<Option<usize>> {
 }
 
 /// The edge of `record` a pick at `p` takes instead of `taken`, the edge found nearest it: where
-/// `taken` is a face's own seam and `p` is at its end (within `on`), the first open edge (one face's,
-/// used once) that ends there too and is not a pole's edge of no length. `None` where the pick stays:
+/// `taken` is a face's own seam and `p` is at its end (within `on`), the first open edge of that face
+/// (used once) that ends there too and is not a pole's edge of no length. `None` where the pick stays:
 /// also where the seam ends on an edge between two faces, as a coil's does on its end section, since
 /// a path along the seam is picked by its end there.
 pub(crate) fn rim_at_seam_end(record: &Brep, on: f64, p: Vec3, taken: usize) -> Option<usize> {
     let is_seam = |e: &b::Edge| matches!(e.uses.as_slice(), [first, rest @ ..] if !rest.is_empty() && rest.iter().all(|u| u.face == first.face));
-    let is_open = |e: &b::Edge| matches!(e.uses.as_slice(), [_]);
     let is_here = |c: &ExactCurve, t: f64| c.point(t).is_some_and(|q| q.dist(p) <= on);
     // An edge that ends at `p`, and does not lie there whole.
     let ends_here = |e: &b::Edge| {
         let [t0, t1] = e.interval;
         ExactCurve::read(e.parameters()).is_ok_and(|c| (is_here(&c, t0) || is_here(&c, t1)) && !is_here(&c, 0.5 * (t0 + t1)))
     };
-    record.edges.get(taken).filter(|e| is_seam(e) && ends_here(e))?;
+    let face = record.edges.get(taken).filter(|e| is_seam(e) && ends_here(e))?.uses.first()?.face;
+    // (another sheet of the body can have an edge that ends there too)
+    let is_open = |e: &b::Edge| matches!(e.uses.as_slice(), [one] if one.face == face);
     record.edges.iter().position(|e| is_open(e) && ends_here(e))
 }
 
@@ -8750,6 +8751,26 @@ mod tests {
             }
             crate::tolerance_heal::GapRepairOutcome::Unchanged { refused } => panic!("expected Healed, got Unchanged({refused:?})"),
         }
+    }
+
+    /// #38869, review: where a tube's seam meets its rim, (5, 0, 10), the tube's own rim is taken, not an
+    /// open edge of another sheet that ends there too, whichever comes first.
+    #[test]
+    fn a_seams_end_takes_the_rim_of_its_own_face() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let (at, on) = (Vec3::new(5.0, 0.0, 10.0), 1e-8);
+        let mut record = tube.record().clone();
+        let seam = record.edges.iter().position(|e| e.uses.len() == 2).unwrap();
+        let rim = rim_at_seam_end(&record, on, at, seam).unwrap();
+        let mut other = record.edges[rim].clone();
+        other.uses[0].face += 1;
+        record.edges.insert(0, other);
+        assert_eq!(rim_at_seam_end(&record, on, at, seam + 1), Some(rim + 1));
+        // without a rim of its own there, the pick stays on the seam
+        record.edges.remove(rim + 1);
+        let seam = record.edges.iter().position(|e| e.uses.len() == 2).unwrap();
+        assert_eq!(rim_at_seam_end(&record, on, at, seam), None);
     }
 
     /// Without the stitch's history no seam can be traced to the moved faces it joins, so none is
