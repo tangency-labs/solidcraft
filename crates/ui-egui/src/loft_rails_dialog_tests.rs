@@ -772,7 +772,7 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
         let labels = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
         assert_eq!(labels(&h).last(), Some(&"Target Bodies"), "{:?}", labels(&h));
         let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
-        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Rail Type"), "Target Bodies under Operation");
+        assert!(y("Operation") < y("Target bodies") && y("Target bodies") < y("Rail Type"), "Target Bodies under Operation");
         if !picked.is_empty() {
             crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
             h.frames(2);

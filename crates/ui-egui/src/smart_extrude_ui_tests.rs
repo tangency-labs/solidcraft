@@ -118,7 +118,7 @@ fn reversing_past_the_start_joins_again() {
 #[test]
 fn an_explicit_reverse_keeps_the_operation() {
     let mut h = box_with_top_extrude(true);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     assert_eq!(state(&h), (1, JOIN, false), "reversed into the box, the operation stays as it was");
     drag_to(&mut h, 2.0);
@@ -147,8 +147,8 @@ fn choosing_cut_points_the_extrude_into_the_body() {
 
     // A direction chosen first is kept.
     let mut h = box_with_top_extrude(false);
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
-    h.step(&json!({"widget":"Reverse Direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
+    h.step(&json!({"widget":"Reverse direction"})).unwrap();
     h.frames(2);
     assert_eq!(state(&h).0, 0);
     choose_cut(&mut h);
@@ -412,7 +412,7 @@ fn the_extrude_options_show_their_labels_whole() {
     let mut h = box_with_top_extrude(false);
     h.call("ui.resize", json!({"width": 1280, "height": 720}));
     h.frames(3);
-    for label in ["Thin Extrude", "Reverse Direction"] {
+    for label in ["Thin extrude", "Reverse direction"] {
         let mut painted = Vec::new();
         for shape in &h.shapes {
             let clip = shape.clip_rect;

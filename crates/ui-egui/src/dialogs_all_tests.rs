@@ -5505,7 +5505,7 @@ fn coil_reverse_direction_winds_the_coil_down_its_axis() {
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     h.app.dialog = Some(d.clone());
     h.frames(2);
-    h.step(&json!({"expect":{"shown": "Reverse Direction"}})).unwrap();
+    h.step(&json!({"expect":{"shown": "Reverse direction"}})).unwrap();
     let (id, p) = apply_commands(&h.app, &d).unwrap().remove(0);
     h.app.run(&id, p.clone()).unwrap_or_else(|e| panic!("{e}: {p}"));
     let reversed = h.app.session.doc.features.iter().rev().find_map(|f| match &f.kind {
