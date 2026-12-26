@@ -1285,16 +1285,22 @@ mod imp {
     /// A profile that, carried to the start, would lie along the path there is looked at again
     /// where it is drawn: a closed path is begun at a joint of the drawn profile's plane instead
     /// ([`from_where_it_leaves_the_plane`]), so which curve the path is given from does not matter.
+    /// A closed path given from its one corner is begun at a smooth joint, whichever way round it
+    /// is given, so that the corner is mitred ([`begun_beside_its_corner`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
         let carried = at_path_start(plane, segs_of(pieces), path, translate)?;
-        let along = cad_geom::path::starts_square_to(path, carried.normal(), 1e-6);
-        if !translate
-            && along
-            && let Some(path) = from_where_it_leaves_the_plane(plane, pieces, path)?
-            && let Some((plane, path)) = begun_beside_its_corner(plane, path)?
-            && mitre_cuts_only_the_ends(&plane, pieces, &path)?
-        {
-            return sweep_naming_folds(&plane, pieces, &path, false);
+        if !translate {
+            let begun = if cad_geom::path::starts_square_to(path, carried.normal(), 1e-6) {
+                from_where_it_leaves_the_plane(plane, pieces, path)?.map(|path| (*plane, path))
+            } else {
+                smooth_to_its_one_corner(&carried, pieces, path)?.then(|| (carried, path.to_vec()))
+            };
+            if let Some((plane, path)) = begun
+                && let Some((plane, path)) = begun_beside_its_corner(&plane, path)?
+                && mitre_cuts_only_the_ends(&plane, pieces, &path)?
+            {
+                return sweep_naming_folds(&plane, pieces, &path, false);
+            }
         }
         sweep_naming_folds(&carried, pieces, path, translate)
     }
@@ -1369,6 +1375,24 @@ mod imp {
             )));
         }
         Ok(Some(path))
+    }
+
+    /// Whether the closed `path` is one smooth run from a corner round to it again, its only one,
+    /// and the profile on `plane`, where the path starts, folds in none of its bends. The two ends
+    /// of such a run meet at the corner with no mitre between them, whichever way round it goes
+    /// ([`begun_beside_its_corner`]).
+    fn smooth_to_its_one_corner(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Result<bool> {
+        let (Some(first), Some(last)) = (path.first(), path.last()) else { return Ok(false) };
+        let (Some((leaving, _)), Some((_, arriving))) = (first.tangents(), last.tangents()) else { return Ok(false) };
+        if last.end().dist(first.start()) > 1e-6 || arriving.dot(leaving) >= (1e-3f64).det_cos() || smooth_runs(path)?.len() > 1 {
+            return Ok(false);
+        }
+        // (a cusp, where the path turns back on itself, has no mitre)
+        if mitre_of(first.start(), arriving, leaving).is_err() {
+            return Ok(false);
+        }
+        let segs: Vec<Seg2> = segs_of(pieces).copied().collect();
+        Ok(!cad_geom::path::reaches_past_an_arc(path, plane, &segs) && cad_geom::path::folding_bend(path, plane, &segs).is_none())
     }
 
     /// The closed `path` begun at a corner, where the profile on `plane` stands, and the profile

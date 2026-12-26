@@ -1396,3 +1396,48 @@ fn a_profile_at_a_corner_narrower_than_the_paths_rounds_sweeps() {
         assert!((got - want).abs() < want * 1e-6, "{plane}: {got} vs {want}");
     }
 }
+
+/// #41084: the same closed path, with one sharp corner and a profile drawn outside it, sweeps into
+/// the same body whichever curve is picked first and whichever way round. Given towards the
+/// corner along the profile's own plane it was refused. `d` outside an outline of length `P` the
+/// band is `P d + d^2 (3 pi / 4 + 1)` in area.
+#[test]
+fn a_profile_outside_a_paths_one_corner_sweeps_alike_from_every_curve_both_ways_round() {
+    let long = 2.0 * (45.57 + 78.22) - (2.0 - 0.5 * PI) * (10.36 + 13.3 + 8.5);
+    let want = 4.53 * (long * 3.93 + 3.93 * 3.93 * (0.75 * PI + 1.0));
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let q = 1.0 - FRAC_1_SQRT_2;
+    let line = |a: [f64; 2], b: [f64; 2], id: &str| ("sketch.line", json!({"points": [a, b], "ids": [id], "infer": false}));
+    let arc = |a: [f64; 2], through: [f64; 2], b: [f64; 2], id: &str| {
+        ("sketch.arc.three_point", json!({"start": a, "through": through, "end": b, "id": id}))
+    };
+    for (command, params) in [
+        line([0.0, 0.0], [35.21, 0.0], "p0"),
+        arc([35.21, 0.0], [45.57 - q * 10.36, q * 10.36], [45.57, 10.36], "p1"),
+        line([45.57, 10.36], [45.57, 64.92], "p2"),
+        arc([45.57, 64.92], [45.57 - q * 13.3, 78.22 - q * 13.3], [32.27, 78.22], "p3"),
+        line([32.27, 78.22], [8.5, 78.22], "p4"),
+        arc([8.5, 78.22], [q * 8.5, 78.22 - q * 8.5], [0.0, 69.72], "p5"),
+        line([0.0, 69.72], [0.0, 0.0], "p6"),
+    ] {
+        run(&mut s, command, params);
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Prof"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -4.53], [-3.93, -4.53], [-3.93, 0], [0, 0]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    for back in [false, true] {
+        for first in 0..7 {
+            let mut path = ["p0", "p1", "p2", "p3", "p4", "p5", "p6"];
+            path.rotate_left(first);
+            if back {
+                path.reverse();
+            }
+            let body = format!("S{first}{back}");
+            run(&mut s, "solid.sweep", json!({"sketch": "Prof", "path_sketch": "Path", "path": path, "operation": "new", "body_name": body}));
+            let got = measure(&s, &body).volume;
+            assert!((got - want).abs() < want * 1e-6, "{path:?}: {got} vs {want}");
+        }
+    }
+}
