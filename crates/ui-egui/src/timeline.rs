@@ -689,7 +689,7 @@ fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
         PlaneRef::AxisPoint { .. } => "plane_axis_point",
-        PlaneRef::ThreePoints { .. } => "plane_three_points",
+        PlaneRef::ThreePoints { .. } | PlaneRef::BestFit { .. } => "plane_three_points",
         PlaneRef::Tangent { .. } => "plane_tangent",
         PlaneRef::AlongPath { .. } => "plane_along_path",
         PlaneRef::Perpendicular { .. } => "plane_perpendicular",

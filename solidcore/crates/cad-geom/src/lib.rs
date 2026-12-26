@@ -80,6 +80,7 @@ pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
 pub mod narrow_bump;
+pub mod near_points;
 pub mod normal_tail;
 pub mod numbered;
 pub mod offset_ends;

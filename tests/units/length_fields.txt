@@ -174,6 +174,16 @@ construct.plane.axis_point .point<GeoRef>.plane<Plane>.origin<PointExpr3>.z Leng
 construct.plane.axis_point .point<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.plane.axis_point .point<GeoRef>.point Point3
 construct.plane.axis_point .point<GeoRef>.vertex Point3
+construct.plane.best_fit .points[]<FitPoint>.point Point3
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.edge Point3
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.face Point3
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.plane<Plane>.origin PointExpr3
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.plane<Plane>.origin<PointExpr3>.x LengthExpr
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.plane<Plane>.origin<PointExpr3>.y LengthExpr
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.point Point3
+construct.plane.best_fit .points[]<FitPoint><GeoRef>.vertex Point3
 construct.plane.midplane .a<GeoRef>.edge Point3
 construct.plane.midplane .a<GeoRef>.face Point3
 construct.plane.midplane .a<GeoRef>.plane<Plane>.origin PointExpr3

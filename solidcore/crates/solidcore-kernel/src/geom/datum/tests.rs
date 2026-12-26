@@ -222,6 +222,61 @@ fn three_box_corners_give_their_plane() {
     assert!(p.normal.dot(v(0.0, 30.0, 0.0) - p.origin).abs() < 1e-12);
 }
 
+/// Four corners of a 10 mm square, each 0.1 mm off its plane by turns: the plane is the square's,
+/// every distance is 0.1.
+#[test]
+fn points_off_a_square_by_turns_give_the_squares_plane() {
+    let tol = tol();
+    let points = [
+        v(0.0, 0.0, 5.1),
+        v(10.0, 0.0, 4.9),
+        v(10.0, 10.0, 5.1),
+        v(0.0, 10.0, 4.9),
+    ];
+    let fit = plane_nearest_points(&points, &tol).expect("four corners");
+    assert_close(fit.plane.origin, v(5.0, 5.0, 5.0), 1e-12);
+    assert_close(fit.plane.normal, Z, 1e-12);
+    assert_close(fit.plane.x, X, 1e-12);
+    assert!((fit.rms - 0.1).abs() < 1e-12, "rms {}", fit.rms);
+    assert!((fit.largest - 0.1).abs() < 1e-12, "largest {}", fit.largest);
+}
+
+/// The frame does not depend on the order of the points, and a plane square to x has its x along
+/// the world y.
+#[test]
+fn a_fitted_planes_frame_is_the_same_for_any_order_of_the_points() {
+    let tol = tol();
+    let mut points = vec![
+        v(3.0, 0.0, 0.0),
+        v(3.0, 8.0, 0.0),
+        v(3.0, 8.0, 6.0),
+        v(3.0, 0.0, 6.0),
+    ];
+    for _ in 0..2 {
+        let fit = plane_nearest_points(&points, &tol).expect("a wall");
+        assert_close(fit.plane.origin, v(3.0, 4.0, 3.0), 1e-12);
+        assert_close(fit.plane.normal, X, 1e-12);
+        assert_close(fit.plane.x, Y, 1e-12);
+        assert!(fit.largest < 1e-12);
+        points.reverse();
+    }
+}
+
+#[test]
+fn a_fitted_plane_refuses_a_line_a_spot_and_two_points() {
+    let tol = tol();
+    let line = [v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0), v(5.0, 5.0, 5.0)];
+    assert_refuses(
+        plane_nearest_points(&line, &tol),
+        DatumFailure::CollinearPoints,
+    );
+    assert_refuses(
+        plane_nearest_points(&[X, X, X], &tol),
+        DatumFailure::CollinearPoints,
+    );
+    assert!(plane_nearest_points(&[X, Y], &tol).is_err());
+}
+
 #[test]
 fn collinear_points_refuse() {
     let tol = tol();

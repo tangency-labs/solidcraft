@@ -495,7 +495,9 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
                     next_cloud.transform = composed;
                     next_cloud.check()?;
                     if let Some(slot) = s.doc_mut().point_clouds.get_mut(idx) {
+                        let id = next_cloud.id;
                         *slot = next_cloud;
+                        s.doc_mut().settle_scan_points(id);
                     }
                 }
             }

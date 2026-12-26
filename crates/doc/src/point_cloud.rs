@@ -328,6 +328,39 @@ impl PointCloud {
         let local = self.origin + Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
         Some(crate::apply_point(&self.transform, local))
     }
+    /// Where the `i`th point is in the cloud's file, in its own units and up axis. Changing the
+    /// cloud's units, up axis or placement leaves it alone.
+    pub fn file_place(&self, i: usize) -> Option<Vec3> {
+        let [x, y, z] = self.points.get(i)?.map(f64::from);
+        let p = (self.origin + Vec3::new(x, y, z)) * (1.0 / unit_scale(&self.units).unwrap_or(1.0));
+        let [x, y, z] = self.up.lay([p.x, p.y, p.z]);
+        Some(Vec3::new(x, y, z))
+    }
+    /// The points at `places` of the cloud's file ([`Self::file_place`]), by index: `None` where
+    /// the cloud has no point there now. The points are single precision, so one read again from
+    /// another first point can differ in its last digits, which is allowed for.
+    pub fn points_at(&self, places: &[Vec3]) -> Vec<Option<usize>> {
+        let scale = unit_scale(&self.units).unwrap_or(1.0);
+        let wanted: Vec<[f64; 3]> = places
+            .iter()
+            .map(|p| {
+                let [x, y, z] = self.up.stand([p.x * scale, p.y * scale, p.z * scale]);
+                [x - self.origin.x, y - self.origin.y, z - self.origin.z]
+            })
+            .collect();
+        let (lo, hi) = self.points.bounds().unwrap_or_default();
+        let reach = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(f64::from(v.abs())));
+        let far = self.origin.x.abs().max(self.origin.y.abs()).max(self.origin.z.abs());
+        let tolerance = 4.0 * (f64::from(f32::EPSILON) * reach + f64::EPSILON * far);
+        cad_geom::near_points::points_at(self.points.iter().map(|p| p.map(f64::from)), &wanted, tolerance)
+    }
+    /// The shown point nearest each of `at` (design positions), by index; `None` when none is
+    /// shown.
+    pub fn nearest_shown(&self, at: &[Vec3]) -> Vec<Option<usize>> {
+        let filter = self.point_filter();
+        let shown = (0..self.len()).map(|i| self.world_point(i).filter(|p| filter.is_empty() || filter.keeps(i, *p)).map(|p| [p.x, p.y, p.z]));
+        cad_geom::near_points::nearest_points(shown, &at.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>())
+    }
     /// Transform a world-space ray `(o, d)` into the raw `points` frame (before `origin` and
     /// `transform`). Because `transform` is rigid, distances along and perpendicular to the ray
     /// are preserved exactly.
@@ -547,11 +580,12 @@ type Corners = Option<([f32; 3], [f32; 3])>;
 pub struct Points {
     values: Arc<[f32]>,
     bounds: Arc<std::sync::OnceLock<Corners>>,
+    digest: Arc<std::sync::OnceLock<u64>>,
 }
 
 impl Points {
     pub fn new(values: Arc<[f32]>) -> Points {
-        Points { values, bounds: Default::default() }
+        Points { values, bounds: Default::default(), digest: Default::default() }
     }
     /// x, y, z per point.
     pub fn values(&self) -> &Arc<[f32]> {
@@ -582,6 +616,17 @@ impl Points {
                 }
                 (lo, hi)
             }))
+        })
+    }
+    /// A hash of the points, worked out once: what is built on them is built again when it changes.
+    pub fn digest(&self) -> u64 {
+        *self.digest.get_or_init(|| {
+            use std::hash::Hasher;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for v in self.values.iter() {
+                h.write_u32(v.to_bits());
+            }
+            h.finish()
         })
     }
     /// The points as stored: little-endian f32, x, y, z per point.

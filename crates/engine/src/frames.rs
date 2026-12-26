@@ -122,8 +122,13 @@ const BOX_EDIT: &str = "solid.box (edit)";
 
 /// The construction planes made of picks alone (`cmd::picked_plane`): their references are
 /// parsed and mapped as a whole, saved forms included, rather than key by key (#12022).
-const PICKED_PLANES: [&str; 4] =
-    ["construct.plane.axis_point", "construct.plane.two_edges", "construct.plane.three_points", "construct.plane.perpendicular"];
+const PICKED_PLANES: [&str; 5] = [
+    "construct.plane.axis_point",
+    "construct.plane.two_edges",
+    "construct.plane.three_points",
+    "construct.plane.best_fit",
+    "construct.plane.perpendicular",
+];
 
 /// The construction axes (`cmd::picked_axis`), every one of them made of picks alone: an Edit
 /// Feature of an axis maps its references as a whole, as the picked planes do (#28024).
@@ -2306,6 +2311,11 @@ fn map_local_with_input(
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
         let mut out = params.clone();
+        // The one parameter that is a list.
+        if let solidcraft_doc::PlaneRef::BestFit { points } = plane {
+            out["points"] = serde_json::to_value(points).ok()?;
+            return Some(out);
+        }
         for (key, reference) in crate::cmd::picked_plane_refs(plane)?.1 {
             out[key] = serde_json::to_value(reference).ok()?;
         }

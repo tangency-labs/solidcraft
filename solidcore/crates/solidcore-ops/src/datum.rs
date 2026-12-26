@@ -210,6 +210,7 @@ impl Answer for Plane {}
 impl Answer for Circle {}
 impl Answer for Analytic {}
 impl Answer for Along {}
+impl Answer for (Plane, f64, f64) {}
 impl Answer for (Point, f64) {}
 impl Answer for (Point, [f64; 3]) {}
 
@@ -517,6 +518,26 @@ pub fn plane_through_points(a: Point, b: Point, c: Point) -> Result<Plane> {
     run("datum::plane_through_points", |k| {
         let tol = kd::Tolerances::of_model(k);
         Ok(oplane(kd::plane_through_points(v(a), v(b), v(c), &tol)?))
+    })
+}
+
+/// The plane nearest three or more points (least squares), with the root mean square and the
+/// largest of their distances from it: origin their centroid, the normal's largest component
+/// positive, x along the world x axis laid into the plane (y for a plane nearly square to x).
+///
+/// # Errors
+/// [`Error::Argument`] for fewer than three points, or a number not finite;
+/// [`DatumRefusal::CollinearPoints`] for points on one line or in one place.
+pub fn plane_nearest_points(points: &[Point]) -> Result<(Plane, f64, f64)> {
+    if points.len() < 3 {
+        return Err(Error::Argument);
+    }
+    finite(points)?;
+    run("datum::plane_nearest_points", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        let pts: Vec<solidcore::Vec3> = points.iter().map(|p| v(*p)).collect();
+        let fit = kd::plane_nearest_points(&pts, &tol)?;
+        Ok((oplane(fit.plane), fit.rms, fit.largest))
     })
 }
 

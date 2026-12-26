@@ -366,6 +366,8 @@ fn remap_geo(
         }
         GeoRef::Plane { plane } => remap_plane(plane, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?,
         GeoRef::Datum { datum } => placements.remap(&mut datum.path, true)?,
+        // The scan is not copied: a copy keeps the point where it is in the copied component.
+        GeoRef::CloudPoint { seen, .. } if matches!(placements, PlacementRemap::Clone(_)) => *g = GeoRef::Point { p: *seen },
         GeoRef::Snap { of, .. } => remap_geo(of, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?,
         _ => {}
     }
@@ -1174,6 +1176,7 @@ fn checked_plane(p: &PlaneRef, depth: usize) -> crate::Result<()> {
             checked_plane(base, depth + 1)?;
             checked_geo(point, depth + 1)?;
         }
+        PlaneRef::BestFit { points } => points.iter().try_for_each(|g| checked_geo(g, depth + 1))?,
         PlaneRef::ThreePoints { a, b, c } => {
             checked_geo(a, depth + 1)?;
             checked_geo(b, depth + 1)?;

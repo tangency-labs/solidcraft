@@ -3696,3 +3696,131 @@ fn reverse_must_be_true_or_false() {
         assert_eq!(*s.doc, before);
     }
 }
+
+/// A scan of a bumpy 10 mm square 5 mm up (its corners 0.1 mm off by turns), in an XYZ file, with
+/// `extra` lines before them, and a stray point far off.
+fn square_scan(dir: &std::path::Path, extra: &str) -> String {
+    let path = dir.join("Scan.xyz");
+    std::fs::write(&path, format!("{extra}0 0 5.1\n10 0 4.9\n10 10 5.1\n0 10 4.9\n40 40 40\n")).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+/// The best-fit plane `Fit` through the four corners, each picked a little beside its point.
+fn fit_square(s: &mut Session) -> Value {
+    let picks = [[0.0, 0.0, 5.0], [10.0, 0.1, 5.0], [10.0, 10.0, 5.0], [0.0, 10.0, 5.2]];
+    let points: Vec<Value> = picks.iter().map(|p| json!({"cloud": "Scan", "point": p})).collect();
+    run(s, "construct.plane.best_fit", json!({"points": points, "name": "Fit"}))
+}
+
+fn warning(s: &Session, name: &str) -> Option<String> {
+    let id = s.doc.find_feature(name).unwrap().id;
+    s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone())
+}
+
+/// #32190: a plane through picked scan points, with how well it fits, follows the scan as it is
+/// moved, read again or told another unit, and through undo and reopening.
+#[test]
+fn a_best_fit_plane_through_scan_points_follows_the_cloud() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = square_scan(dir.path(), "");
+    let mut s = crate::session();
+    run(&mut s, "pointcloud.insert", json!({"path": path}));
+    let out = fit_square(&mut s);
+    assert_eq!(out["points"], 4);
+    for key in ["rms", "largest"] {
+        assert!((out[key].as_f64().unwrap() - 0.1).abs() < 1e-6, "{key}: {out}");
+    }
+    let at = |s: &Session, origin: Vec3, normal: Vec3| {
+        let p = plane(s, "Fit");
+        assert!(p.origin.dist(origin) < 1e-5 && p.normal().dist(normal) < 1e-6, "{p:?}");
+        assert_eq!(warning(s, "Fit"), None);
+    };
+    at(&s, Vec3::new(5.0, 5.0, 5.0), Vec3::Z);
+
+    // The same points in another order, with others before them: the same plane.
+    square_scan(dir.path(), "3 3 3\n7 1 2\n");
+    run(&mut s, "pointcloud.reload", json!({"cloud": "Scan"}));
+    at(&s, Vec3::new(5.0, 5.0, 5.0), Vec3::Z);
+
+    // A quarter turn about X and a move: (x, y, z) to (x, -z, y + 100).
+    let turned = json!([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 100, 1]]);
+    run(&mut s, "pointcloud.edit", json!({"cloud": "Scan", "matrix": turned}));
+    at(&s, Vec3::new(5.0, -5.0, 105.0), -Vec3::Y);
+    run(&mut s, "edit.undo", json!({}));
+    at(&s, Vec3::new(5.0, 5.0, 5.0), Vec3::Z);
+
+    // The file was in centimetres.
+    run(&mut s, "pointcloud.edit", json!({"cloud": "Scan", "units": "cm"}));
+    at(&s, Vec3::new(50.0, 50.0, 50.0), Vec3::Z);
+
+    let design = dir.path().join("fit.solidcraft").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": design}));
+    at(&s, Vec3::new(50.0, 50.0, 50.0), Vec3::Z);
+}
+
+/// #32190: once the scan has lost one of its points, or is deleted, the plane stays where it last
+/// was, says so, and no longer follows the cloud.
+#[test]
+fn a_best_fit_plane_stays_where_it_was_when_the_scan_loses_a_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = square_scan(dir.path(), "");
+    let up = |z: f64| json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, z, 1]]);
+    let stays = |s: &Session, lost: &str| {
+        let p = plane(s, "Fit");
+        assert!(p.origin.dist(Vec3::new(5.0, 5.0, 25.0)) < 1e-5 && p.normal().dist(Vec3::Z) < 1e-6, "{p:?}");
+        let said = warning(s, "Fit").unwrap_or_default();
+        assert!(said.starts_with(lost) && said.contains("stays where it was"), "{said}");
+    };
+    let mut s = crate::session();
+    run(&mut s, "pointcloud.insert", json!({"path": path}));
+    fit_square(&mut s);
+    run(&mut s, "pointcloud.edit", json!({"cloud": "Scan", "matrix": up(20.0)}));
+    // Another scan of the part: one corner was measured elsewhere.
+    std::fs::write(&path, "0 0 5.1\n10 0 4.9\n10 10 5.13\n0 10 4.9\n").unwrap();
+    run(&mut s, "pointcloud.reload", json!({"cloud": "Scan"}));
+    stays(&s, "1 of the 4");
+    run(&mut s, "pointcloud.edit", json!({"cloud": "Scan", "matrix": up(70.0)}));
+    stays(&s, "1 of the 4");
+    run(&mut s, "pointcloud.delete", json!({"cloud": "Scan"}));
+    stays(&s, "4 of the 4");
+}
+
+/// #32190: in a moved component the plane is where the scan points are in the design.
+#[test]
+fn a_best_fit_plane_in_a_moved_component_lies_on_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = crate::session();
+    run(&mut s, "pointcloud.insert", json!({"path": square_scan(dir.path(), "")}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    fit_square(&mut s);
+    let p = plane(&s, "Fit");
+    assert!(p.origin.dist(Vec3::new(5.0, 5.0, 5.0)) < 1e-5, "{p:?}");
+}
+
+/// #32190: what no plane can be fitted to is refused, and the design stays as it was; the other
+/// construction commands take no scan point.
+#[test]
+fn a_best_fit_plane_refuses_a_line_too_few_points_and_an_unknown_cloud() {
+    let mut s = part();
+    let before = s.doc.features.len();
+    let p = |x: f64, y: f64| json!({"point": [x, y, 0.0]});
+    for (points, why) in [
+        (json!([p(0.0, 0.0), p(1.0, 1.0), p(2.0, 2.0)]), "on one line"),
+        (json!([p(0.0, 0.0), p(1.0, 0.0)]), "three or more"),
+        (json!([p(0.0, 0.0), p(1.0, 0.0), {"cloud": "Scan", "point": [0, 0, 0]}]), "no point cloud"),
+        (json!([p(0.0, 0.0), p(1.0, 0.0), {"cloud": "Scan"}]), "a scan point is"),
+    ] {
+        let e = s.execute("construct.plane.best_fit", &json!({"points": points})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+    let saved = json!({"type": "cloud_point", "cloud": 1, "at": [0, 0, 0], "seen": [0, 0, 0]});
+    assert!(s.execute("construct.point.vertex", &json!({"point": saved})).is_err());
+    assert_eq!(s.doc.features.len(), before);
+    // Vertices and fixed points do as well.
+    let out = run(&mut s, "construct.plane.best_fit", json!({"points": [p(0.0, 0.0), p(4.0, 0.0), p(0.0, 4.0)], "reverse": true, "name": "Under"}));
+    assert_eq!(out["points"], 3);
+    assert!(plane(&s, "Under").normal().dist(-Vec3::Z) < 1e-9);
+}

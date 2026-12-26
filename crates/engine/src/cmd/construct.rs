@@ -16,9 +16,9 @@ use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
 use crate::schema::construct::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    PlaneAlongPathParams, PlaneAxisPointParams, PlaneBestFitParams, PlaneBestFitResult, PlanePerpendicularParams, PlaneSquareToLineParams,
+    PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams,
+    PointEdgePlaneParams, PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -42,6 +42,7 @@ const POINT_AVERAGE_CONTRACT: TypedContract<PointAverageParams> = TypedContract:
 const PLANE_MIDPLANE_CONTRACT: TypedContract<MidplaneParams> = TypedContract::new();
 const PLANE_TWO_EDGES_CONTRACT: TypedContract<PlaneTwoEdgesParams> = TypedContract::new();
 const PLANE_AXIS_POINT_CONTRACT: TypedContract<PlaneAxisPointParams> = TypedContract::new();
+const PLANE_BEST_FIT_CONTRACT: TypedContract<PlaneBestFitParams> = TypedContract::new();
 const PLANE_THREE_POINTS_CONTRACT: TypedContract<PlaneThreePointsParams> = TypedContract::new();
 const PLANE_TANGENT_CONTRACT: TypedContract<PlaneTangentParams> = TypedContract::new();
 const PLANE_ALONG_PATH_CONTRACT: TypedContract<PlaneAlongPathParams> = TypedContract::new();
@@ -145,6 +146,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_THREE_POINTS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("a, b, c: point refs; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
+    CommandSpec::new("construct.plane.best_fit", "Best-Fit Plane", crate::checked!("construct.plane.best_fit", plane_best_fit)).begins_edit()
+        .icon("plane_three_points")
+        .contract(&PLANE_BEST_FIT_CONTRACT)
+        .output(output_schema_for::<PlaneBestFitResult>)
+        .params("points: three or more scan points {cloud: id or name, point: [x,y,z]} (the shown point nearest there) or point refs, not all on one line; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? → also points, rms, largest: how many points, and the root mean square and the largest of their distances from the plane in mm"),
     CommandSpec::new("construct.plane.tangent", "Tangent Plane", crate::checked!("construct.plane.tangent", plane_tangent)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_tangent")
@@ -316,6 +322,9 @@ pub(crate) fn geo_form(v: &Value) -> std::result::Result<GeoForm<'_>, GeoFormErr
     let p3 = |k: &str| v.get(k).and_then(vec3);
     Ok(if v.get("type").is_some() {
         let saved = serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| GeoFormError::Saved(e.to_string()))?;
+        if matches!(saved, GeoRef::CloudPoint { .. }) {
+            return Err(GeoFormError::Saved("only construct.plane.best_fit takes a scan point".into()));
+        }
         refuse_point_beyond_the_file(&saved).map_err(GeoFormError::Saved)?;
         GeoForm::Saved(saved)
     } else if let Some(at) = p3("face") {
@@ -668,6 +677,88 @@ fn plane_points(s: &mut Session, p: &Value) -> Result<Value> {
     plane_of_picks(s, p, "construct.plane.three_points")
 }
 
+/// The most points a best-fit plane takes; the same number as the `max` of
+/// `PlaneBestFitParams::points` in `crate::schema::construct`.
+const MAX_FIT_POINTS: usize = 1000;
+
+/// A point of a point cloud, as `construct.plane.best_fit` takes one.
+pub(crate) enum ScanPointForm<'a> {
+    /// As saved.
+    Saved(GeoRef),
+    /// The shown point of `cloud` nearest `near`, in the design.
+    Near { cloud: &'a Value, near: Vec3 },
+}
+
+/// `v` read as a point of a point cloud, before anything is looked up in the design; `None` when
+/// it is another kind of reference.
+pub(crate) fn scan_point_form(v: &Value) -> Option<std::result::Result<ScanPointForm<'_>, String>> {
+    if let Some(kind) = v.get("type") {
+        return (kind == "cloud_point").then(|| {
+            let saved = serde_json::from_value::<GeoRef>(v.clone()).map_err(|e| e.to_string())?;
+            refuse_point_beyond_the_file(&saved)?;
+            Ok(ScanPointForm::Saved(saved))
+        });
+    }
+    let cloud = v.get("cloud")?;
+    Some(match v.get("point").and_then(vec3) {
+        Some(near) if cloud.is_u64() || cloud.is_string() => Ok(ScanPointForm::Near { cloud, near }),
+        _ => Err("a scan point is {\"cloud\": id or name, \"point\": [x, y, z]}".into()),
+    })
+}
+
+/// The points of `construct.plane.best_fit`, read and checked, with their picks named in `st`.
+fn fit_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Vec<GeoRef>> {
+    let Some(list) = p.get("points").and_then(Value::as_array) else {
+        return Err(bad(cmd, format!("`points` is required: a list of three or more scan points {{cloud, point: [x,y,z]}} or {REF}")));
+    };
+    if list.len() < 3 {
+        return Err(bad(cmd, "`points` needs three or more points"));
+    }
+    if list.len() > MAX_FIT_POINTS {
+        return Err(bad(cmd, format!("`points` takes at most {MAX_FIT_POINTS} points")));
+    }
+    // The scan points are looked up a cloud at a time: a cloud can hold millions of points.
+    let mut near: std::collections::BTreeMap<usize, Vec<(usize, Vec3)>> = std::collections::BTreeMap::new();
+    let mut out: Vec<Option<GeoRef>> = Vec::with_capacity(list.len());
+    for (slot, v) in list.iter().enumerate() {
+        out.push(match scan_point_form(v) {
+            Some(Ok(ScanPointForm::Saved(saved))) => Some(saved),
+            Some(Ok(ScanPointForm::Near { cloud, near: at })) => {
+                let index = super::point_cloud::index_of(s, cloud, cmd)?.ok_or_else(|| bad(cmd, format!("no point cloud `{cloud}`")))?;
+                near.entry(index).or_default().push((slot, at));
+                None
+            }
+            Some(Err(why)) => return Err(bad(cmd, format!("`points`: {why}"))),
+            None => Some(geo_in(s, Some(v), cmd, "points", st)?),
+        });
+    }
+    for (index, picks) in near {
+        let cloud = s.doc.point_clouds.get(index).ok_or_else(|| bad(cmd, "point cloud"))?;
+        let at: Vec<Vec3> = picks.iter().map(|(_, at)| *at).collect();
+        for ((slot, _), found) in picks.iter().zip(cloud.nearest_shown(&at)) {
+            let place = found.and_then(|i| Some((cloud.file_place(i)?, cloud.world_point(i)?)));
+            let (at, seen) = place.ok_or_else(|| bad(cmd, format!("point cloud `{}` shows no points", cloud.name)))?;
+            if let Some(out) = out.get_mut(*slot) {
+                *out = Some(GeoRef::CloudPoint { cloud: cloud.id, at, seen });
+            }
+        }
+    }
+    Ok(out.into_iter().flatten().collect())
+}
+
+fn plane_best_fit(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut out = plane_of_picks(s, p, "construct.plane.best_fit")?;
+    if let Some(feature) = out.get("feature").and_then(Value::as_u64)
+        && let Some(fit) = s.doc.plane_fit(&s.model.state(), feature)?
+        && let Some(out) = out.as_object_mut()
+    {
+        out.insert("points".into(), fit.points.into());
+        out.insert("rms".into(), fit.rms.into());
+        out.insert("largest".into(), fit.largest.into());
+    }
+    Ok(out)
+}
+
 fn plane_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let made = picked_plane(s, cmd, p)?.ok_or_else(|| bad(cmd, "not a plane made of picks"))?;
     plane(s, p, made)
@@ -687,6 +778,7 @@ pub(crate) fn picked_plane_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.plane.two_edges" => PlaneRef::TwoEdges { a: pick("a")?, b: pick("b")? },
         "construct.plane.axis_point" => PlaneRef::AxisPoint { axis: pick("axis")?, point: pick("point")? },
         "construct.plane.three_points" => PlaneRef::ThreePoints { a: pick("a")?, b: pick("b")?, c: pick("c")? },
+        "construct.plane.best_fit" => PlaneRef::BestFit { points: fit_points(s, cmd, p, st)? },
         "construct.plane.perpendicular" => PlaneRef::Perpendicular { plane: pick("plane")?, line: pick("line")? },
         "construct.plane.square_to_line" => PlaneRef::SquareToLine { line: pick("line")?, point: pick("point")? },
         _ => return Ok(None),

@@ -198,6 +198,8 @@ pub enum PlaneRef {
     AxisPoint { axis: Box<GeoRef>, point: Box<GeoRef> },
     /// Through three points.
     ThreePoints { a: Box<GeoRef>, b: Box<GeoRef>, c: Box<GeoRef> },
+    /// Nearest three or more points (least squares), points of a scan among them (#32190).
+    BestFit { points: Vec<GeoRef> },
     /// Tangent to a face (cylinder, cone, sphere, torus) where the point `at` lies over it. With
     /// a `reference` (a plane or planar face), it touches where the face turns towards the
     /// reference instead, turned by `angle` about the face's axis, on the side of `at` (#8822).
@@ -11678,6 +11680,7 @@ impl Document {
             | PlaneRef::TwoEdges { .. }
             | PlaneRef::AxisPoint { .. }
             | PlaneRef::ThreePoints { .. }
+            | PlaneRef::BestFit { .. }
             | PlaneRef::Tangent { .. }
             | PlaneRef::AlongPath { .. }
             | PlaneRef::Perpendicular { .. }

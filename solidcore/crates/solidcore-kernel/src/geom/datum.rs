@@ -209,7 +209,7 @@ pub fn tilt_within(sine: f64, extent: f64, tol: &Tolerances) -> bool {
 
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::geom_utility::p1;
+use crate::geom::geom_utility::{p1, p2};
 use crate::math::det;
 
 /// Refuses a coordinate that is not finite: a datum is built from finite numbers only.
@@ -492,6 +492,69 @@ pub fn plane_through_points(a: Point3, b: Point3, c: Point3, tol: &Tolerances) -
         origin: a,
         normal: unit_or_no_direction(ab.cross(c - a), OP)?,
         x: unit_or_no_direction(ab, OP)?,
+    })
+}
+
+/// A plane fitted to points, and how far they are from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FittedPlane {
+    /// The plane.
+    pub plane: Plane,
+    /// The root mean square of the points' distances from it.
+    pub rms: f64,
+    /// The largest of those distances.
+    pub largest: f64,
+}
+
+/// The plane nearest three or more points (least squares), in the world frame: origin the
+/// points' centroid. A fit has no side or direction of its own, so they are given: the normal's
+/// largest component is positive (z before y before x where they are equal), and x is the world x
+/// axis laid into the plane, or the world y axis for a plane nearly square to x.
+///
+/// # Errors
+/// `invalid_input` for fewer than three points or a coordinate not finite;
+/// [`DatumFailure::CollinearPoints`] for points within `tol.linear` of a point or a line.
+pub fn plane_nearest_points(points: &[Point3], tol: &Tolerances) -> Result<FittedPlane> {
+    const OP: &str = "geom::datum::plane_nearest_points";
+    // The cosine past which a normal counts as along x: any bound well off 1 keeps x defined.
+    const ALONG_X: f64 = 0.9;
+    if points.len() < 3 {
+        return Err(SolidError::invalid_input(OP, "fewer than three points"));
+    }
+    check_finite(points, OP)?;
+    let fit = p2::best_fit_plane_to_points(points, tol.linear)?;
+    if !matches!(
+        fit.set_type,
+        p1::PointSetType::Planar | p1::PointSetType::Scattered
+    ) {
+        return Err(SolidError::datum(OP, DatumFailure::CollinearPoints));
+    }
+    let n = fit.normal;
+    let main = [n.z, n.y, n.x]
+        .into_iter()
+        .fold(0.0_f64, |m, c| if c.abs() > m.abs() { c } else { m });
+    let normal = unit_or_no_direction(if main < 0.0 { n * -1.0 } else { n }, OP)?;
+    let along = if normal.x.abs() > ALONG_X {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(1.0, 0.0, 0.0)
+    };
+    let x = unit_or_no_direction(along - normal * normal.dot(along), OP)?;
+    let (mut sum, mut count, mut largest) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for p in points {
+        let d = normal.dot(*p - fit.point).abs();
+        sum += d * d;
+        count += 1.0;
+        largest = largest.max(d);
+    }
+    Ok(FittedPlane {
+        plane: Plane {
+            origin: fit.point,
+            normal,
+            x,
+        },
+        rms: (sum / count).sqrt(),
+        largest,
     })
 }
 

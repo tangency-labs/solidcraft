@@ -375,6 +375,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let id = c.id;
     let slot = s.doc_mut().point_clouds.get_mut(i).ok_or_else(|| bad(cmd, "point cloud"))?;
     *slot = c;
+    s.doc_mut().settle_scan_points(id);
     serde_json::to_value(PointCloudEditResult { cloud: id, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
 

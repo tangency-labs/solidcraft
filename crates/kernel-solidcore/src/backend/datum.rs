@@ -106,6 +106,13 @@ impl Datums for Solidcore {
         plane_of("plane_through_points", od::plane_through_points(arr(a), arr(b), arr(c)))
     }
 
+    fn plane_nearest_points(&self, points: &[Vec3]) -> Result<(Plane, f64, f64), DatumRefused> {
+        const WHAT: &str = "plane_nearest_points";
+        let pts: Vec<[f64; 3]> = points.iter().map(|p| arr(*p)).collect();
+        let (plane, rms, largest) = od::plane_nearest_points(&pts).map_err(|e| err(WHAT, e))?;
+        Ok((of_plane(WHAT, plane)?, rms, largest))
+    }
+
     fn plane_through_line_and_point(&self, l: Line, p: Vec3) -> Result<Plane, DatumRefused> {
         plane_of("plane_through_line_and_point", od::plane_through_line_and_point(&line(l), arr(p)))
     }

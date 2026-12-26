@@ -221,6 +221,31 @@ preview moves the point cloud, click the points where the preview shows them to 
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
+## A plane through scan points
+
+`construct.plane.best_fit` makes the construction plane nearest three or more picked points (least
+squares), to sketch on a scanned face. It is a command only for now, without a button.
+
+```json
+{"command": "construct.plane.best_fit", "params": {"name": "Top", "points": [
+  {"cloud": "Scan", "point": [0, 0, 5]}, {"cloud": "Scan", "point": [40, 0, 5]},
+  {"cloud": "Scan", "point": [40, 30, 5]}, {"cloud": "Scan", "point": [0, 30, 5]}]}}
+```
+
+- Each scan point is the shown point of the cloud nearest the place given. Vertices, construction
+  points, sketch points and fixed points do as well. Up to 1000 points.
+- The reply says how well the plane fits: `points`, how many; `rms`, the root mean square of their
+  distances from it; and `largest`, the largest of them (mm).
+- The plane's origin is the middle of the points. Its normal points up, or along Y or X for an
+  upright plane, unless `reverse` turns it round.
+- A scan point is known by its place in the cloud's file. The plane follows the cloud when it is
+  moved, aligned or given another unit or up axis, and a reload finds the points again whatever
+  their order and whichever others came or went.
+- When the cloud no longer has one of the points (another scan, a point thinned out, the cloud
+  deleted), the plane stays where it was, with a warning to pick its points again.
+- A plane copied with its component or into another design keeps its points where they are; the
+  copy does not follow the cloud.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of

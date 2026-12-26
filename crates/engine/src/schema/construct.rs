@@ -8,7 +8,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::features::FeatureResult;
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, FitPointParam, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -230,6 +231,33 @@ pub struct PlaneThreePointsParams {
     pub c: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: PlaneCommon,
+}
+
+/// Add a construction plane nearest three or more points (least squares), as those picked on a
+/// scanned face.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneBestFitParams {
+    /// The points: points of point clouds, vertices, construction points, sketch points or fixed
+    /// points, not all on one line. A plane on scan points moves with their cloud; once the cloud
+    /// has lost one of them, it stays where it was and says so.
+    #[schemars(length(min = 3, max = 1000))]
+    pub points: Vec<FitPointParam>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: PlaneCommon,
+}
+
+/// The new plane, and how well it fits.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlaneBestFitResult {
+    #[serde(flatten)]
+    pub feature: FeatureResult,
+    /// How many points the plane was fitted to.
+    pub points: usize,
+    /// The root mean square of the points' distances from the plane, in mm.
+    pub rms: f64,
+    /// The largest of those distances, in mm.
+    pub largest: f64,
 }
 
 /// Add a construction plane that touches a face at a point.

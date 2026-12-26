@@ -696,6 +696,7 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         | PlaneRef::TwoEdges { .. }
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
+        | PlaneRef::BestFit { .. }
         | PlaneRef::AlongPath { .. }
         | PlaneRef::Perpendicular { .. }
         | PlaneRef::SquareToLine { .. } => {

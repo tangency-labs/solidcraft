@@ -8188,7 +8188,8 @@ impl PlacementReads {
     ) {
         use crate::construct::GeoRef as G;
         match g {
-            G::Point { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
+            // A scan point is read by `scan_points::clouds_digest`.
+            G::Point { .. } | G::CloudPoint { .. } | G::Origin | G::World { .. } | G::Datum { .. } => {}
             G::Axis { feature } | G::ConstructPoint { feature } => match doc.feature(feature.0) {
                 Some(feat) => {
                     if feat.component != comp {
@@ -10420,6 +10421,7 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
             geo_datum_paths(a, out);
             geo_datum_paths(b, out);
         }
+        PlaneRef::BestFit { points } => points.iter().for_each(|g| geo_datum_paths(g, out)),
         PlaneRef::ThreePoints { a, b, c } => {
             geo_datum_paths(a, out);
             geo_datum_paths(b, out);
@@ -10475,6 +10477,7 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             geo_construction_owners(doc, comp, a, out);
             geo_construction_owners(doc, comp, b, out);
         }
+        PlaneRef::BestFit { points } => points.iter().for_each(|g| geo_construction_owners(doc, comp, g, out)),
         PlaneRef::ThreePoints { a, b, c } => {
             geo_construction_owners(doc, comp, a, out);
             geo_construction_owners(doc, comp, b, out);
@@ -10727,7 +10730,7 @@ fn hash_object_faces_pinned(
 /// in for a suppressed first one is not worked out here: while a row suppresses any, such a
 /// feature reads where every placement stands.
 fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
-    let digest = stored_placement_digest(doc, f, st, components);
+    let digest = stored_placement_digest(doc, f, st, components) ^ crate::scan_points::clouds_digest(doc, f);
     let suppressed = &doc.configs.suppressed_occurrences;
     if digest == 0 || suppressed.is_empty() {
         return digest;
@@ -40110,7 +40113,8 @@ fn eval_feature_kind(
                     let framed = construction_planes_in_frame(doc, st, f.component, plane)?;
                     let cst = construction_state(doc, st, f.component)?;
                     let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
-                    if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
+                    let notes = [crate::construct::whole_again_note(&cst, &framed), crate::scan_points::lost_note(doc, f.component, plane)];
+                    for note in notes.into_iter().flatten() {
                         append_warning(warning, note);
                     }
                     pl
@@ -42812,7 +42816,7 @@ fn unique_body_name(st: &ModelState, base: &str) -> String {
 /// it, other components' bodies where they are placed. In the root, every placement of a
 /// component (its pasted instances too) is there, where the design has it: the viewport shows
 /// the same, but for the copies a flexible occurrence of a linked subassembly has in a pose.
-fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
+pub(crate) fn construction_state<'a>(doc: &Document, st: &'a ModelState, comp: u64) -> Result<std::borrow::Cow<'a, ModelState>> {
     if comp == 0 && !doc.occurrences.is_empty() {
         // Where the design has each body: what is built on it must not depend on the pose a
         // flexible subassembly stands in (`Document::placements_as_designed`).
@@ -42984,6 +42988,7 @@ fn plane_reads_geometry(plane: &PlaneRef) -> bool {
         | PlaneRef::TwoEdges { .. }
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
+        | PlaneRef::BestFit { .. }
         | PlaneRef::Tangent { .. }
         | PlaneRef::AlongPath { .. }
         | PlaneRef::SquareToLine { .. }

@@ -617,6 +617,7 @@ impl PlaneRef {
                 a.walk_feature_refs(f, depth + 1);
                 b.walk_feature_refs(f, depth + 1);
             }
+            Self::BestFit { points } => points.iter().for_each(|g| g.walk_feature_refs(f, depth + 1)),
             Self::ThreePoints { a, b, c } => {
                 a.walk_feature_refs(f, depth + 1);
                 b.walk_feature_refs(f, depth + 1);
@@ -662,6 +663,7 @@ impl PlaneRef {
                 a.walk_feature_refs_mut(f, depth + 1);
                 b.walk_feature_refs_mut(f, depth + 1);
             }
+            Self::BestFit { points } => points.iter_mut().for_each(|g| g.walk_feature_refs_mut(f, depth + 1)),
             Self::ThreePoints { a, b, c } => {
                 a.walk_feature_refs_mut(f, depth + 1);
                 b.walk_feature_refs_mut(f, depth + 1);
@@ -692,6 +694,7 @@ impl GeoRef {
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
             Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::Vertex { .. }
@@ -714,6 +717,7 @@ impl GeoRef {
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
             Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::Vertex { .. }
@@ -749,6 +753,7 @@ impl PlaneRef {
             | Self::Perpendicular { plane: a, line: b }
             | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
+            Self::BestFit { points } => points.iter().any(geo),
             Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
             Self::AlongPath { path, .. } => geo(path),
             Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
@@ -776,6 +781,7 @@ impl GeoRef {
             Self::Plane { plane } => plane.picks_named(sketch, face, depth + 1),
             Self::Snap { of, .. } => of.picks_named(sketch, face, depth + 1),
             Self::Point { .. }
+            | Self::CloudPoint { .. }
             | Self::Datum { .. }
             | Self::Origin
             | Self::World { .. }

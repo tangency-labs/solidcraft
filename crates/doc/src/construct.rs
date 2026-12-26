@@ -28,6 +28,16 @@ use crate::{DocError, Document, PlaneRef, Result};
 pub enum GeoRef {
     /// A fixed point.
     Point { p: Vec3 },
+    /// A point of a point cloud, found again on each evaluation by its place in the cloud's file,
+    /// so it follows the cloud and does not depend on the other points (#32190).
+    CloudPoint {
+        cloud: crate::ids::ObjectId,
+        /// Where the point is in the file: its own units and up axis.
+        at: Vec3,
+        /// Where it was last found, in the feature's frame: it stays there once the cloud has no
+        /// such point.
+        seen: Vec3,
+    },
     /// An origin datum of an exact placement (its O point, an axis or a plane), found again on
     /// each evaluation, so it follows the component the way a named reference does.
     Datum { datum: DatumRef },
@@ -345,6 +355,7 @@ pub(crate) enum Asked {
     PlaneTwoEdges,
     AxisPoint,
     ThreePoints,
+    BestFit,
     Tangent,
     Perpendicular,
     LieAlong,
@@ -375,6 +386,7 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
             "the point is on the axis: pick a point off the axis to define a unique plane. For a plane square to the axis through this point, use Plane Through Point, Square To Line"
         }
         (Asked::ThreePoints, DatumRefusal::CollinearPoints | DatumRefusal::CoincidentPoints) => "the three points are on one line",
+        (Asked::BestFit, DatumRefusal::CollinearPoints | DatumRefusal::CoincidentPoints) => "the points are on one line: pick one off it",
         (Asked::Tangent, DatumRefusal::ReferenceAlongAxis) => {
             "the reference is square to the face's axis: every plane tangent to the face meets it at a right angle"
         }
@@ -885,6 +897,7 @@ pub fn sketch_line(st: &ModelState, sketch: u64, curve: &str) -> Result<(Vec3, V
 pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
         GeoRef::Point { p } => Ok(*p),
+        GeoRef::CloudPoint { seen, .. } => Ok(crate::scan_points::places(ctx.doc, ctx.component, &[g]).first().copied().flatten().unwrap_or(*seen)),
         GeoRef::Origin => Ok(Vec3::ZERO),
         GeoRef::Vertex { at, edges } => {
             if let Some(v) = edges.as_deref().and_then(|names| named_vertex(ctx.st, *at, names)) {
@@ -2318,6 +2331,26 @@ pub(crate) fn midway(a: (Vec3, Vec3), b: (Vec3, Vec3), at: Vec3) -> Option<Vec3>
 }
 
 /// Planes built from model geometry (the `PlaneRef` kinds that need the model).
+/// The plane nearest `points` (least squares), with the root mean square and the largest of their
+/// distances from it. Scan points are taken where their clouds have them, all of them or none: a
+/// plane that lost one stays where it was instead of turning about those that are left.
+pub(crate) fn nearest_plane(ctx: &Ctx, points: &[GeoRef]) -> Result<(Plane, f64, f64)> {
+    if points.len() < 3 {
+        return Err(bad("a best-fit plane needs three or more points"));
+    }
+    let found = crate::scan_points::places(ctx.doc, ctx.component, &points.iter().collect::<Vec<_>>());
+    let lost = points.iter().zip(&found).any(|(g, at)| matches!(g, GeoRef::CloudPoint { .. }) && at.is_none());
+    let places = points
+        .iter()
+        .zip(found)
+        .map(|(g, found)| match g {
+            GeoRef::CloudPoint { seen, .. } => Ok(found.filter(|_| !lost).unwrap_or(*seen)),
+            g => point(ctx, g),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    kernel::datum::plane_nearest_points(&places).map_err(|e| worded(Asked::BestFit, e))
+}
+
 pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
     let degenerate = || bad("degenerate plane");
     match p {
@@ -2367,6 +2400,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             let (pa, pb, pc) = (point(ctx, a)?, point(ctx, b)?, point(ctx, c)?);
             through_points(pa, pb, pc)
         }
+        PlaneRef::BestFit { points } => nearest_plane(ctx, points).map(|(plane, ..)| plane),
         PlaneRef::Tangent { reference: Some(_), point: Some(_), .. } => {
             Err(bad("a point places the plane where it touches, and a reference turns it: give one or the other"))
         }
@@ -2495,7 +2529,7 @@ impl GeoRef {
     /// Map the reference's world points (component frames).
     pub fn map_points(&mut self, pt: &mut dyn FnMut(&mut Vec3), plane: &mut dyn FnMut(&mut PlaneRef)) {
         match self {
-            GeoRef::Point { p } => pt(p),
+            GeoRef::Point { p } | GeoRef::CloudPoint { seen: p, .. } => pt(p),
             GeoRef::Vertex { at, .. } | GeoRef::Edge { at, .. } | GeoRef::Face { at, .. } => pt(at),
             GeoRef::Plane { plane: p } => plane(p),
             GeoRef::Snap { of, at, .. } => {
@@ -2721,6 +2755,7 @@ impl PlaneRef {
             | PlaneRef::SquareToLine { line: a, point: b } => vec![a.as_mut(), b.as_mut()],
             PlaneRef::Perpendicular { plane, line } => vec![plane.as_mut(), line.as_mut()],
             PlaneRef::ThreePoints { a, b, c } => vec![a.as_mut(), b.as_mut(), c.as_mut()],
+            PlaneRef::BestFit { points } => points.iter_mut().collect(),
             PlaneRef::Tangent { face, reference, point, .. } => {
                 let mut v = vec![face.as_mut()];
                 v.extend(reference.as_deref_mut());
