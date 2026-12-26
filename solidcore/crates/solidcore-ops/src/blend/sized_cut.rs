@@ -181,14 +181,28 @@ fn elsewhere(made: &Body, cut: &SizedChamferCut) -> Result<bool> {
     Ok(true)
 }
 
-/// [`cut_from`]'s result on the body `planned` was planned on; `None` where the cut is not made.
+/// [`cut_from`]'s result on the body `planned` was planned on, and the face its middle lies on, by
+/// index in the result's face list; `None` where the cut is not made.
 ///
 /// # Errors
 /// A cancel and a spent budget.
 fn cut_to_size(planned: Planned, contract: Contract) -> Result<Option<(Body, Vec<usize>)>> {
     let (noted, code) = (note(), code_now());
     let made = solidcore::attempts::run_opt("ops.chamfer_sides.cut_to_size", || {
-        cut_from(planned.snapshot, &planned.cut, planned.expect, contract)
+        let Planned {
+            snapshot,
+            cut,
+            expect,
+            ..
+        } = planned;
+        let Some(out) = cut_from(snapshot, &cut, expect, contract)? else {
+            return Ok(None);
+        };
+        let at = cut.run.face_point;
+        // (a face that is not found is not reported: the cut is right all the same)
+        let picked = crate::pick::faces(&out, &[[at.x, at.y, at.z]], cut.run.tolerance);
+        let faces = or_none(picked.map(std::result::Result::ok))?.unwrap_or_default();
+        Ok(Some((out, faces)))
     });
     let out = or_none(made)?;
     if out.is_none() {
@@ -213,7 +227,6 @@ fn install(body: &Body, made: &Body, seen: u64) -> Result<()> {
 /// `part` less the piece of it `cut`'s section holds beside the edge. `None` where that piece is
 /// not the chamfer's alone: another face bounds it (a hole's, a pin's, a step's), or it has more
 /// than one part; and where an end of the chamfer is not on the part (a wall too short for it).
-/// With it the chamfer's faces, by index in its face list.
 ///
 /// # Errors
 /// The kernel's errors from the prism, the booleans and the pieces; the contract's refusals.
@@ -222,7 +235,7 @@ fn cut_from(
     cut: &SizedChamferCut,
     expect: Expect,
     contract: Contract,
-) -> Result<Option<(Body, Vec<usize>)>> {
+) -> Result<Option<Body>> {
     let solids = part.solid_count()?;
     let run = &cut.run;
     for p in run.backs {
@@ -259,19 +272,14 @@ fn cut_from(
     if out.solid_count()? != solids {
         return Ok(None);
     }
-    let made = with_body("chamfer_at_size", &out, |k, b| {
+    with_body("chamfer_at_size", &out, |k, b| {
         if let Err(e) = done(k, b, expect, contract)? {
             return Ok(Err(e));
         }
-        let faces = b.face_list().iter().enumerate();
-        let made: Vec<usize> = faces
-            .filter(|&(_, &f)| run_out_mark(b, f).is_some())
-            .map(|(i, _)| i)
-            .collect();
         without_run_out_marks(b)?;
-        Ok(Ok(made))
+        Ok(Ok(()))
     })??;
-    Ok(Some((out, made)))
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -343,7 +351,7 @@ mod tests {
         assert_eq!((made.dropped, made.holes.len()), (vec![false], 0));
         // halfway from (1.953048 - 3, 0) on the flat to the point of the shaft 3 from the edge
         let to = crate::pick::faces(&part, &[[0.015_849_047_6, -1.434_871_914_0, 2.5]], 1e-6);
-        assert_eq!(Some(made.made), to.unwrap());
+        assert_eq!(made.made, to.unwrap().unwrap());
     }
 
     /// An angle outside 0 to 180 degrees is refused before anything is cut. 8.281822894658362
