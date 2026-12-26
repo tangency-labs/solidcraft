@@ -424,6 +424,56 @@ fn a_pick_on_a_merged_side_of_a_moved_copied_mirrored_or_patterned_plate_stays_o
     }
 }
 
+/// #35622: that plate joined to its mirror image or to a copy 30 further right, and that side then picked at x = 30, where
+/// its right piece and the copy's left piece lie on each other. A corner moves up by 3. When that takes the plate's right
+/// piece away from there, the pick stays on the copy's, with a note to check it: Offset Face by 1 then adds `6 * 90` to
+/// the mirrored plate's `6 * 90 * 68` = 36720. To the patterned one's `6 * 120 * 68 - 6 * 35 * 3 / 2` = 48645 it adds
+/// `6 * (85 + 85 - 35 / 3) / 2`, as the side ends at a sloped one at x = 40. A plane midway to y = 0 stays at y = -22.
+/// When the left corner moves up, the pick stays on the plate's right piece, 35 long, beside a notch of `6 * 60 / 11`
+/// that the two sloped sides leave. Nothing is to check then.
+#[test]
+fn a_pick_where_two_pieces_of_a_merged_side_lie_on_each_other_stays_on_the_one_that_is_left() {
+    let body = json!(["Body1"]);
+    let mirror = ("solid.mirror", json!({"bodies": body, "plane": "YZ", "combine": true}));
+    let pattern = ("solid.pattern.rectangular", json!({"bodies": body, "direction": "X", "count": 2, "spacing": 30, "operation": "join"}));
+    let offset = vec![("solid.offset_face", json!({"faces": [[30, -44, 3]], "distance": 1}))];
+    let middle = json!({"a": {"face": [30, -44, 3]}, "b": "XZ", "name": "Middle"});
+    let disc = vec![
+        ("construct.plane.midplane", middle),
+        ("sketch.create", json!({"plane": "Middle", "name": "T"})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 1})),
+        ("solid.extrude", json!({"sketch": "T", "profiles": "all", "distance": 2, "operation": "new"})),
+    ];
+    let (right, left) = (("l1.start", [45, -41]), ("l2.end", [-45, -41]));
+    let notched = 36720.0 - 6.0 * 60.0 / 11.0;
+    let sloped = 48645.0 + 6.0 * (85.0 + 85.0 - 35.0 / 3.0) / 2.0;
+    for (copy, steps, (corner, to), volume, disc_at, noted) in [
+        (&mirror, &offset, right, 37260.0, None, true),
+        (&mirror, &offset, left, notched + 6.0 * (35.0 + 50.0 / 3.0) / 2.0, None, false),
+        (&pattern, &offset, right, sloped, None, true),
+        (&mirror, &disc, right, 36720.0, Some(-21.0), true),
+        (&mirror, &disc, left, notched, Some(-21.0), false),
+    ] {
+        for saved in [false, true] {
+            let mut s = plate_with_a_merged_side(-44.0, &[&[copy.clone()][..], steps].concat());
+            if saved {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("plate.sc");
+                run(&mut s, "file.save", json!({"path": path}));
+                s = Session::default();
+                run(&mut s, "doc.open", json!({"path": path}));
+            }
+            run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
+            let (bodies, (_, warnings)) = (measured(&mut s), volume_and_warnings(&mut s));
+            let when = format!("{}, {corner} moved, saved {saved}: {bodies:?}, {warnings:?}", copy.0);
+            assert!((bodies[0][0] - volume).abs() < 1e-3, "{volume} wanted, {when}");
+            assert_eq!(bodies.get(1).map(|disc| (disc[3] * 1e6).round() / 1e6), disc_at, "{when}");
+            let check = "face `F2:side:l1` was found by geometry, not exact history; check it";
+            assert_eq!(warnings, if noted { vec![check.to_string()] } else { Vec::new() }, "{when}");
+        }
+    }
+}
+
 /// #35622: that side of the plate picked right of the joint for something other than a change to the body: a plane midway
 /// to the far side, the plate's outline projected into a sketch, a joint, and the length of its edge in a drawing. Once the
 /// corner moves up by 3, each is where it is in a plate drawn so from the start: on the sloped piece,
