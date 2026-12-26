@@ -472,8 +472,14 @@ fn over_holes<O: CarryOnOps>(
         Ok(closed)
     });
     let closed = closed.map_err(failed(what))?.ok_or_else(nothing(what))?;
-    let Ok(rounded) = blend(&closed) else {
-        return Ok(OverHoles::No);
+    let rounded = match blend(&closed) {
+        Ok(rounded) => rounded,
+        // over a hole that leans, past what covers it in part, the blend made with the hole open is
+        // open over all of the hole
+        Err(e) if faces.iter().any(|(_, r)| !r.aside_feet.is_empty()) => {
+            return Err(failed("blending the body with its holes closed")(e));
+        }
+        Err(_) => return Ok(OverHoles::No),
     };
     if faces.iter().any(|(_, r)| r.unopened) {
         return Ok(OverHoles::Refused);
