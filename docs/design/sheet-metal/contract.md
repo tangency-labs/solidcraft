@@ -6,7 +6,8 @@ This page tells what a sheet metal part is. It also tells how anyone can check t
 If this page disagrees with old code, an old test, a comment, a plan or an agent, this page is right.
 
 The eight rules in section 2 are the contract. Section 3 defines what the rules need. Section 8 shows what follows from
-them. If any other line disagrees with a rule, the rule is right.
+them. If any other line disagrees with a rule, the rule is right. The only exception is section 9: until a line there is
+covered, it comes before every other line.
 
 The sentences are short, with one point in each. Each word in this table has only one meaning.
 
@@ -409,7 +410,8 @@ The message names the reason each time.
    stored from its outside, the same cut is made. A cut that goes out through the end of the lap is made in both.
 7. **A corner relief that takes the full edge of a bend.** The part is refused.
 8. **A bend length from a shop's own bend chart.** For now, the curve in Rule 8 gives every length. An input for a bend
-   allowance or a bend deduction comes later. It does not change the solid (4.7).
+   allowance or a bend deduction comes later. It does not change the solid (4.7). If a saved design has a typed K-factor
+   or bend length, the design keeps it, and the flat gives a warning that it does not use it.
 
 ## 10. What no test can prove
 
