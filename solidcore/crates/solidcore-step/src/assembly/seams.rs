@@ -61,7 +61,7 @@ const SEATED: f64 = 1e-10;
 
 /// Whole circles that start nearer than this to one angle (mm) are started at it, however fine the file's tolerance is: a
 /// seam from one start would cut a piece this short off the other circle, too short to be an edge.
-const SHORT_PIECE: f64 = 1e-4;
+const SHORT_PIECE: f64 = 1e-3;
 
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
