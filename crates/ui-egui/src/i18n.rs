@@ -779,6 +779,11 @@ pub fn tr_engine_error(error: &str) -> String {
     {
         return message;
     }
+    for id in ["sketch.error.parallel_lines", "sketch.error.parallel_round"] {
+        if text == Locale::new(&ENGLISH).text(id) {
+            return locale.text(id).to_string();
+        }
+    }
     for (english, id) in [
         ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
         ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
@@ -1105,6 +1110,48 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(english), german);
         let prefix = "Turn: ";
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
+    }
+
+    /// #33826: Starting Parallel with a preselected pair shows the localized refusal.
+    #[test]
+    fn parallel_refuses_preselected_curves_in_the_ui_language() {
+        use serde_json::json as params;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "ja".into();
+        h.app.run("sketch.create", params!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", params!({"center": [0, 0], "radius": 5, "id": "c1"})).unwrap();
+        h.app.run("sketch.circle.center", params!({"center": [20, 0], "radius": 8, "id": "c2"})).unwrap();
+        h.app.run("sketch.line", params!({"points": [[10, 10], [20, 20]], "ids": ["l1"]})).unwrap();
+        for (second, expected) in
+            [("c2", "平行には2本の直線が必要です。「等しい」を使うと、円や円弧の半径を揃えられます。"), ("l1", "平行には2本の直線が必要です。")]
+        {
+            h.app.run("select.set", params!({"items": [{"type": "sketch_curve", "id": "c1"}, {"type": "sketch_curve", "id": second}]})).unwrap();
+            h.app.start("sketch.constraint.parallel");
+            let (text, _, error) = h.app.status.as_ref().expect("Parallel shows a status message");
+            assert!(*error);
+            assert_eq!(text, expected);
+        }
+    }
+
+    /// #33826: Both refusal variants show the command label once in Arabic and Hebrew.
+    #[test]
+    fn parallel_refusals_show_one_command_label_in_arabic_and_hebrew() {
+        install();
+        solidcraft_engine_app::install();
+        let cmd = "sketch.constraint.parallel";
+        for language in ["ar", "he"] {
+            let _scope = scope(language);
+            let locale = Locale::for_language(language);
+            let label = locale.command(cmd, "Parallel");
+            assert_ne!(label, "Parallel");
+            for id in ["sketch.error.parallel_lines", "sketch.error.parallel_round"] {
+                let english = Locale::new(&super::ENGLISH).text(id);
+                let status = crate::friendly_error(cmd, &format!("invalid parameters for `{cmd}`: {english}"));
+                assert_eq!(status, format!("{label}: {}", locale.text(id)), "{language} {id}");
+                assert_eq!(status.matches(label).count(), 1, "{language} {id}");
+            }
+        }
     }
 
     #[test]

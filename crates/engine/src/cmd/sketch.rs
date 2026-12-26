@@ -5278,14 +5278,21 @@ fn equal_curves(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, EqualResult { made: EqualMade::Curves { constraints: out, sketch: info }, param_warnings: Vec::new() })
 }
 fn c_parallel(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(made) = super::sketch_3d::relation_3d(s, p, "sketch.constraint.parallel")? {
-        return reply("sketch.constraint.parallel", ConstraintResult { made, param_warnings: Vec::new() });
+    let cmd = "sketch.constraint.parallel";
+    if let Some(made) = super::sketch_3d::relation_3d(s, p, cmd)? {
+        return reply(cmd, ConstraintResult { made, param_warnings: Vec::new() });
     }
-    let p = &super::sketch_project::project_operands(s, p, "sketch.constraint.parallel", &["a", "b"])?;
-    constrain_reply(s, p, "sketch.constraint.parallel", |sk| {
-        two_curves_or_axes(sk, p, "sketch.constraint.parallel")
-            .and_then(|ab| two_different("sketch.constraint.parallel", ab))
-            .map(|(a, b)| ConstraintKind::Parallel { a, b })
+    let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b"])?;
+    constrain_reply(s, p, cmd, |sk| {
+        let (a, b) = two_different(cmd, two_curves_or_axes(sk, p, cmd)?)?;
+        let is_line = |i: usize| matches!(sk.curves.get(i).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+        if is_line(a) && is_line(b) {
+            return Ok(ConstraintKind::Parallel { a, b });
+        }
+        if round_center(sk, a).is_some() && round_center(sk, b).is_some() {
+            return Err(bad(cmd, "Parallel needs two lines. Use Equal to give circles or arcs the same radius."));
+        }
+        Err(bad(cmd, "Parallel needs two lines."))
     })
 }
 fn c_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {

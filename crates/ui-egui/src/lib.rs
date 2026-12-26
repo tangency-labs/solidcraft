@@ -4666,7 +4666,12 @@ impl SolveApp {
                 t.line_type = 3;
             }
             // A selection the constraint takes whole runs it at once (`CommandSpec::for_selection`).
-            if let Some(params) = solidcraft_engine_app::find_command(id).and_then(|c| c.for_selection(&self.session)) {
+            // When Parallel is explicitly started, let the command explain a refused curve pair.
+            let preselection = solidcraft_engine_app::find_command(id).and_then(|c| c.for_selection(&self.session)).or_else(|| match id {
+                "sketch.constraint.parallel" => solidcraft_engine::sketch_selection::parallel_picks(&self.session),
+                _ => None,
+            });
+            if let Some(params) = preselection {
                 if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
                     // What the command had to say comes first, as in the tool (#30210).

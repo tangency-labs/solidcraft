@@ -380,6 +380,19 @@ fn from_session(command: &str, s: &Session) -> Option<Value> {
     params_for(command, s, &s.selection)
 }
 
+/// An explicitly started Parallel command can explain why a complete pair of planar picks
+/// is refused. Menus that suggest constraints still use the compatible kinds in [`params_for`].
+pub fn parallel_picks(s: &Session) -> Option<Value> {
+    let [a, b] = s.selection.as_slice() else { return None };
+    let active = super::sketch_store::active(s)?;
+    let state = s.world_state().ok()?;
+    let sketch = &state.sketch(active)?.sketch;
+    let (a, b) = (own_curve(a, Some(active))?, own_curve(b, Some(active))?);
+    sketch.curve_index(a)?;
+    sketch.curve_index(b)?;
+    (a != b).then(|| json!({"a": a, "b": b}))
+}
+
 /// [`from_session`] for `selection` instead of the session's: a menu passes only the sketch
 /// geometry of a selection that also boxed constraint icons, so those do not hide the
 /// constraints its lines and points take.
