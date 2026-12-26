@@ -5283,6 +5283,20 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         c.properties = free_properties(&metadata);
     }
     let source_names = sf.body_names.clone();
+    // A suppressed or rolled-back feature's body is not in the model, but the design still keeps
+    // the component and frame of its name: number the new bodies past such a name (#30982). The
+    // link keeps the file's own names (`source_names`), which Update Links matches bodies by.
+    // A link that keeps the design's components also writes such a record for each of its
+    // bodies, which would move an older body of the same name that has none.
+    let held = if structure { stored_body_names(&s.doc) } else { Default::default() };
+    super::file::import::avoid_stale_body_names(s, &sf.kind, Some(&sf.import), &[], &held, &mut sf.body_names);
+    // The names the solid bodies will have, which the mesh bodies' names must be numbered past.
+    let solid_names: Vec<String> = match &sf.kind {
+        FeatureKind::Import { skip, .. } if !meshes.is_empty() => {
+            solidcraft_doc::import_body_names(&s.model.state(), &sf.body_names, &sf.import, skip).into_iter().flatten().collect()
+        }
+        _ => Vec::new(),
+    };
     let id = s.doc_mut().add_feature(sf.kind, Some(&name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = comp;
@@ -5290,6 +5304,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         f.link_faces = faces;
     }
     let mesh_feature = add_link_meshes(s, comp, &name, &source.mesh_file(), meshes)?;
+    if let Some(mesh) = mesh_feature {
+        number_new_link_meshes(s, mesh, &solid_names, &held);
+    }
     if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| Some(o.id) == occ) {
         o.transform = transform;
         if let Some(expressed) = expressed {
@@ -7056,6 +7073,33 @@ fn add_link_meshes(s: &mut Session, comp: u64, name: &str, file: &str, meshes: V
     Ok(Some(id))
 }
 
+/// Every body name the design's features keep, of bodies the model has now or not: consumed,
+/// removed, suppressed and rolled-back ones too.
+fn stored_body_names(doc: &Document) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for f in &doc.features {
+        names.extend(f.body_names.iter().chain(&f.kept_names).filter(|n| !n.is_empty()).cloned());
+        if let FeatureKind::FrameMember { names: members, .. } = &f.kind {
+            names.extend(members.values().cloned());
+        }
+    }
+    names
+}
+
+/// Number the bodies of a link's new Mesh Import feature `mesh` past the names held by others
+/// ([`super::file::import::avoid_stale_body_names`], #30982).
+fn number_new_link_meshes(s: &mut Session, mesh: u64, also_taken: &[String], also_held: &std::collections::HashSet<String>) {
+    let mut names = Vec::new();
+    if let Some(f) = s.doc.feature(mesh) {
+        super::file::import::avoid_stale_body_names(s, &f.kind, None, also_taken, also_held, &mut names);
+    }
+    if !names.is_empty()
+        && let Some(f) = s.doc_mut().feature_mut(mesh)
+    {
+        f.body_names = names;
+    }
+}
+
 /// Give `link`'s Mesh Import feature in the linked component `comp` the name of the design
 /// `file` alone ([`mesh_file_name`]) when it keeps another, such as the whole path a design saved
 /// before kept. The document is touched only when the name changes (#35923).
@@ -7068,6 +7112,36 @@ fn name_link_meshes(s: &mut Session, comp: u64, link: &DesignLink, file: &Path) 
     if kept_other && let Some(FeatureKind::MeshImport { file: kept, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
         *kept = name;
     }
+}
+
+/// The names a link's Mesh Import feature stores for `new`, its design's mesh bodies now, given the
+/// names `stored` for `old`. A name goes with its mesh, which the design's own name tells (the first
+/// `Cube` stays the first `Cube`). A number given to a mesh that is gone goes with it, so a feature
+/// that uses that body does not take another mesh for it; a name the user gave stays in its place.
+fn names_of_updated_meshes(stored: &[String], old: &[MeshData], new: &[MeshData]) -> Vec<String> {
+    if stored.iter().all(String::is_empty) {
+        return stored.to_vec();
+    }
+    let mut places: std::collections::HashMap<&str, std::collections::VecDeque<usize>> = std::collections::HashMap::new();
+    for (k, mesh) in old.iter().enumerate() {
+        places.entry(mesh.name.as_str()).or_default().push_back(k);
+    }
+    let was: Vec<Option<usize>> = new.iter().map(|m| places.get_mut(m.name.as_str())?.pop_front()).collect();
+    let stays: std::collections::HashSet<usize> = was.iter().flatten().copied().collect();
+    let numbered = |name: &str, k: usize| {
+        let base = old.get(k).map_or("", |m| m.name.trim());
+        let number = name.strip_prefix(if base.is_empty() { "Body" } else { base }).and_then(|n| n.strip_prefix(" (")?.strip_suffix(')'));
+        number.is_some_and(|n| n.parse::<u64>().is_ok())
+    };
+    let name = |k: usize| stored.get(k).cloned().unwrap_or_default();
+    was.iter()
+        .enumerate()
+        .map(|(k, was)| match was {
+            Some(was) => name(*was),
+            None if stays.contains(&k) || numbered(&name(k), k) => String::new(),
+            None => name(k),
+        })
+        .collect()
 }
 
 /// Give the linked component `comp` its design's mesh bodies `meshes`: its Mesh Import feature
@@ -7092,11 +7166,22 @@ fn set_link_meshes(s: &mut Session, comp: u64, link: &DesignLink, name: &str, fi
         }
         Some((id, false)) => {
             if let Some(f) = s.doc_mut().feature_mut(id) {
+                if let FeatureKind::MeshImport { meshes: old, .. } = &f.kind {
+                    f.body_names = names_of_updated_meshes(&f.body_names, old, &meshes);
+                }
                 f.kind = FeatureKind::MeshImport { file: file.to_string(), meshes };
             }
             Ok(true)
         }
-        None => add_link_meshes(s, comp, name, file, meshes).map(|id| id.is_some()),
+        None => {
+            // The link's first mesh bodies: no body there now is renamed.
+            let held = if link.tree.is_some() { stored_body_names(&s.doc) } else { Default::default() };
+            let made = add_link_meshes(s, comp, name, file, meshes)?;
+            if let Some(mesh) = made {
+                number_new_link_meshes(s, mesh, &[], &held);
+            }
+            Ok(made.is_some())
+        }
     }
 }
 
