@@ -1057,6 +1057,93 @@ fn an_out_of_order_boundary_surface_saved_by_0_69_0_proves_its_far_end_when_rebu
     }
 }
 
+/// A tapered Surface Loft of two edges a side that meet at a corner, thickened (#38581): from
+/// (0,0)-(40,0)-(40,30) at z = 0 to (0,0)-(56,0)-(56,42) at z = 20, the walls y = 0 and
+/// x = 40 + 0.8 z, their corner leaning 16 in 20. A wall of 0.6 holds 0.6 times the two walls'
+/// areas half way through it: 960 and 36 L, L = sqrt(16² + 20²) = sqrt(656), each longer by 0.3 L
+/// half way out from the corner and shorter by it half way in. A negative thickness grows out.
+#[test]
+fn a_tapered_lofts_corner_thickens_into_a_closed_wall() {
+    let l = cad_geom::det::sqrt(656.0);
+    for (thickness, symmetric, volume) in
+        [(-0.6, false, 0.6 * (960.0 + 36.6 * l)), (0.6, false, 0.6 * (960.0 + 35.4 * l)), (0.6, true, 0.6 * (960.0 + 36.0 * l))]
+    {
+        let mut s = Session::default();
+        let mut sections = Vec::new();
+        for (name, x, y, z) in [("A", 40.0, 30.0, 0.0), ("B", 56.0, 42.0, 20.0)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            let along = line3d(&mut s, [0.0, 0.0, z], [x, 0.0, z]);
+            let up = line3d(&mut s, [x, 0.0, z], [x, y, z]);
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": [along, up]}));
+        }
+        let skin = first(&run(&mut s, "surface.loft", json!({"sections": sections}))["created_bodies"]);
+        run(&mut s, "surface.thicken", json!({"bodies": [skin], "thickness": thickness, "symmetric": symmetric, "body_name": "Wall"}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Wall"]}));
+        let got = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - volume).abs() < 1e-6 * volume, "{thickness} {symmetric}: {got} vs {volume}");
+        assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{m}");
+    }
+}
+
+/// The same loft from two flat sketches, as most are drawn: its sheet faces out of the corner,
+/// where the one through 3D sketches faces in, so here a positive thickness grows out. The volumes
+/// one way are those of the test above, the signs changed over.
+#[test]
+fn a_tapered_loft_of_flat_sketches_thickens_into_a_closed_wall() {
+    let l = cad_geom::det::sqrt(656.0);
+    for (thickness, volume) in [(0.6, 0.6 * (960.0 + 36.6 * l)), (-0.6, 0.6 * (960.0 + 35.4 * l))] {
+        let mut s = Session::default();
+        let mut sections = Vec::new();
+        for (name, x, y, z) in [("A", 40.0, 30.0, 0.0), ("B", 56.0, 42.0, 20.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            let along = line(&mut s, [0.0, 0.0], [x, 0.0]);
+            let up = line(&mut s, [x, 0.0], [x, y]);
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": [along, up]}));
+        }
+        let skin = first(&run(&mut s, "surface.loft", json!({"sections": sections}))["created_bodies"]);
+        run(&mut s, "surface.thicken", json!({"bodies": [skin], "thickness": thickness, "body_name": "Wall"}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Wall"]}));
+        let got = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - volume).abs() < 1e-6 * volume, "{thickness}: {got} vs {volume}");
+        assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{m}");
+    }
+}
+
+/// A tapered Surface Loft with an outside and an inside corner, thickened half each way (#38581):
+/// from (0,0)-(40,0)-(40,30)-(70,30) at z = 0 to (0,0)-(48,0)-(48,30)-(70,30) at z = 20.
+///
+/// Its walls are y = 0 (20 high, 40 long at the foot and 48 at the top: 880), x = 40 + 0.4 z
+/// (30 long, L = sqrt(8² + 20²) = sqrt(464) up its slope: 30 L) and y = 30 (30 long at the foot,
+/// 22 at the top: 520). Both corners are square and their creases are L long, so at an offset o
+/// each crease moves by o along both walls that meet there: 2 o L more at the outside corner, 2 o L
+/// less at the inside one. The area is 1400 + 30 L at every offset, and the volume the thickness
+/// times that: 1227.7319 at 0.6 and 6138.6593 at 3. The triangles that close the creases' ends lie
+/// in the planes the walls are mitred in, so they hold nothing.
+#[test]
+fn a_tapered_loft_with_an_outside_and_an_inside_corner_thickens_half_each_way() {
+    let area = 1400.0 + 30.0 * cad_geom::det::sqrt(464.0);
+    for thickness in [0.02, 0.6, 3.0] {
+        let mut s = Session::default();
+        let mut sections = Vec::new();
+        for (name, x, z) in [("A", 40.0, 0.0), ("B", 48.0, 20.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            let corners = [[0.0, 0.0], [x, 0.0], [x, 30.0], [70.0, 30.0]];
+            let curves: Vec<_> = corners.windows(2).map(|w| line(&mut s, w[0], w[1])).collect();
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": curves}));
+        }
+        let skin = first(&run(&mut s, "surface.loft", json!({"sections": sections}))["created_bodies"]);
+        run(&mut s, "surface.thicken", json!({"bodies": [skin], "thickness": thickness, "symmetric": true, "body_name": "Wall"}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Wall"]}));
+        let got = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        let volume = thickness * area;
+        assert!((got - volume).abs() < 1e-6 * volume, "{thickness}: {got} vs {volume}");
+        assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{m}");
+    }
+}
+
 /// Edit Feature gives the picks of a boundary surface or a surface loft where a moved or turned
 /// part shows them, as the new feature took them (#40102). The edit took them for points of the
 /// part: it was refused, or the surface went to another edge without an error.

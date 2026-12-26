@@ -13,6 +13,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::picks::EdgeBeside;
 
 use crate::body::Body;
 use crate::iso::IsoLine;
@@ -103,6 +104,37 @@ pub fn edge_distance(body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> 
     })
 }
 
+/// How edge `edge` of `body` (its index in the body's edge order) runs beside `at`, as solidcore-ops
+/// measures it ([`solidcore_ops::datum::edge_beside`]). `None` for an edge that is not there or has
+/// no direction where it is nearest `at`, and for a mesh body.
+pub fn edge_beside(body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
+    if !at.is_finite() {
+        return Err(KernelError::Invalid("the point must be finite".into()));
+    }
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    match solidcore_ops::datum::edge_beside(ops, order, body.record(), edge, at.into()) {
+        Ok(found) => found
+            .map(|b| {
+                let normals = edge_normals(body, edge, at)?.map(|n| n.map(|(_, normal)| normal));
+                Ok(EdgeBeside { direction: Vec3::from(b.direction), across: b.across, past: b.past, to_end: b.to_end, normals })
+            })
+            .transpose(),
+        Err(solidcore_ops::Error::Argument) => Ok(None),
+        Err(e) => Err(KernelError::Failed(format!("edge beside a point: {e}"))),
+    }
+}
+
+/// The two faces of edge `edge` of `body`, each with its outward normal at the edge's point nearest
+/// `at`. `None` for an edge that is not between two faces, or where a face has no normal.
+pub(crate) fn edge_normals(body: &Body, edge: usize, at: Vec3) -> Result<Option<[(usize, Vec3); 2]>> {
+    let Some(on) = edge_closest_point(body, edge, at)? else { return Ok(None) };
+    let faces = body.topology().edge_faces(edge);
+    let &[f, g] = faces.as_slice() else { return Ok(None) };
+    let normal = |face: usize| body.face_normal_at(face, on).ok().flatten();
+    Ok(normal(f).zip(normal(g)).filter(|_| f != g).map(|(a, b)| [(f, a), (g, b)]))
+}
+
 /// The point of edge `edge` of `body` (its index in the body's edge order) at the middle of its
 /// parameter interval, on the edge's own curve: on that edge alone, clear of the vertices it
 /// shares with the edges beside it. `None` for an edge that is not there or whose curve does not
@@ -113,6 +145,21 @@ pub fn edge_middle(body: &Body, edge: usize) -> Result<Option<Vec3>> {
             let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
             let [t0, t1] = curve.interval();
             Ok(curve.point(0.5 * (t0 + t1)).filter(|p| p.is_finite()))
+        })
+    })
+}
+
+/// The points of edge `edge` of `body` a quarter, a half and three quarters along its parameter
+/// interval: three points of its own, also on a closed edge. `None` for an edge that is not there or
+/// whose curve does not evaluate.
+pub(crate) fn edge_quarters(body: &Body, edge: usize) -> Result<Option<[Vec3; 3]>> {
+    body.brep_query("points along an edge", || {
+        crate::guard("points along an edge", || {
+            let Some(curve) = body.edge_curve(edge) else { return Ok(None) };
+            let [t0, t1] = curve.interval();
+            let at = |part: f64| curve.point(t0 + part * (t1 - t0)).filter(|p| p.is_finite());
+            let (Some(a), Some(b), Some(c)) = (at(0.25), at(0.5), at(0.75)) else { return Ok(None) };
+            Ok(Some([a, b, c]))
         })
     })
 }

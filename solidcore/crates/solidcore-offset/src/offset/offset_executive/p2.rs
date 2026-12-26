@@ -99,7 +99,7 @@ use crate::geom::object::{FaceKey, NotifyOperation, ObjectRef};
 use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch};
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
-use crate::heal::tolerance_defects::collapse_short_edge_onto;
+use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -583,12 +583,21 @@ fn join_merge_splits(kernel: &mut Kernel, result: &mut Brep, made: &[VertexId]) 
 /// exact one. Where two of those curves meet at a small angle `a` (the corner of two block
 /// sides and a ball, near the wall at which the sides first meet), their crossing is known
 /// along them only to that tolerance over `a`, and the offset finds it twice, with an edge
-/// between the two points that the body check refuses. Only an edge certified to lie within its
-/// tolerance of the vertex that stays, with the edges of the other certified ending there, goes
-/// ([`collapse_short_edge_onto`]); any other stays as it is, for the check to judge.
+/// between the two points that the body check refuses. The two points are one place where they
+/// lie within the edge's tolerance of each other, or where the tolerances of the two vertices
+/// reach each other: an edge with exact trims has a tolerance that says how well they fit, not
+/// how well its ends are known, and can be tighter than it is short. Only an edge certified to
+/// lie that near the vertex that stays, with the edges of the other certified ending there, goes
+/// ([`collapse_short_edge_onto_within`]); any other stays as it is, for the check to judge.
+///
+/// `own` are the ends of the part's own edges ([`ends_of_edges`]). Where an import states its
+/// points coarsely, the tolerances at a hairline step or chamfer can reach each other too, but the
+/// offset made none of its corners twice: an edge of the part goes only where it is shorter than
+/// its own tolerance.
 fn collapse_short_shell_edges(
     kernel: &mut Kernel,
     shell: &mut Brep,
+    own: &[[Vec3; 2]],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
     let editing = shell.editing_enabled();
@@ -613,12 +622,25 @@ fn collapse_short_shell_edges(
                 else {
                     continue;
                 };
-                let apart = shell.vertex(v)?.point.distance(shell.vertex(w)?.point);
-                if v == w || apart > crate::topology::edge::tolerance(shell, e)? {
+                let (from, to) = (shell.vertex(v)?.point, shell.vertex(w)?.point);
+                let apart = from.distance(to);
+                let mut reach = crate::topology::edge::tolerance(shell, e)?;
+                let both = vertices_reach(shell, v, w)?;
+                // (the cavity is a wall away from the part's own edges)
+                let is_own = |[a, b]: &[Vec3; 2]| {
+                    a.distance(from).max(b.distance(to)) <= both
+                        || a.distance(to).max(b.distance(from)) <= both
+                };
+                if apart > reach && apart <= both && !own.iter().any(is_own) {
+                    reach = both;
+                }
+                if v == w || apart > reach {
                     continue;
                 }
                 for survivor in [v, w] {
-                    if collapse_short_edge_onto(kernel, shell, &mut env, e, survivor)?.is_ok() {
+                    if collapse_short_edge_onto_within(kernel, shell, &mut env, e, survivor, reach)?
+                        .is_ok()
+                    {
                         break;
                     }
                 }
@@ -628,6 +650,22 @@ fn collapse_short_shell_edges(
     );
     shell.set_editing_enabled(editing);
     collapsed?
+}
+
+/// How far apart the tolerances of two vertices let them be one place.
+fn vertices_reach(b: &Brep, v: VertexId, w: VertexId) -> Result<f64> {
+    Ok(crate::topology::vertex::tolerance(b, v)? + crate::topology::vertex::tolerance(b, w)?)
+}
+
+/// The points of the two vertices of each of `b`'s edges.
+fn ends_of_edges(b: &Brep) -> Result<Vec<[Vec3; 2]>> {
+    let mut ends = Vec::new();
+    for e in bp1::edges(b, None)? {
+        if let (Some(v), Some(w)) = crate::topology::edge::start_end_vertices(b, e)? {
+            ends.push([b.vertex(v)?.point, b.vertex(w)?.point]);
+        }
+    }
+    Ok(ends)
 }
 
 /// Not upstream (#2350): refuses the offset surface `offset` of `face` with
@@ -2170,6 +2208,7 @@ impl OffsetExecutive {
             let tolerance = original.tolerance();
             let input_is_manifold = brep_is_manifold_solid(original)?;
             check_shell_radius(radius, tolerance)?;
+            let own_edges = ends_of_edges(original)?;
 
             // cpp:217–251: the helper's scope drops any separately retained
             // executive temporary before querying the result's manifold status.
@@ -2390,7 +2429,7 @@ impl OffsetExecutive {
             {
                 return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
             }
-            collapse_short_shell_edges(kernel, &mut shell, notifications)?;
+            collapse_short_shell_edges(kernel, &mut shell, &own_edges, notifications)?;
             make_shell_edges_exact(kernel, &mut shell, notifications)?;
             // (not upstream, solidcraft#35746) a shell whose difference leaves a face of no
             // area (its domain a point) or an edge with an empty interval is closed and
@@ -3400,6 +3439,13 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
+            // (solidcraft#38155) So is an inset with a face of several loops rebuilt beside its
+            // seam, one of whose loops can still cross itself: the one region the merge closed
+            // could then be a sliver outside the body, and the difference gave the body back
+            // unhollowed. Refused, the shell is tried again with the seam turned clear of the
+            // holes (`shell_trying_clearances`). `merge::leaves_doubled_edge` is not asked there:
+            // it reads the merge before `make_manifold` drops the loose pieces, and could refuse a
+            // sound cavity.
             // A closed inset can also lose its open main skin while small regions
             // between crossing walls close. A nonempty result alone cannot tell.
             //
@@ -3412,6 +3458,7 @@ impl OffsetExecutive {
                 || self.outer_loop_cut
                 || self.inset()
                     && (lost_faces
+                        || self.rebuilt_beside_seam
                         || !self.round_ends.faces.is_empty()
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok
@@ -3436,7 +3483,9 @@ impl OffsetExecutive {
                 for tried in [Some(behind), Some(under), None] {
                     let look = tried
                         .as_ref()
-                        .map_or(along_walls, |points| !points.is_empty());
+                        // (the pieces dropped can all lie beside a corner, where they show
+                        // nothing, so the walls' own points are tried as well)
+                        .is_none_or(|points| !points.is_empty());
                     lost = lost
                         || look
                             && super::cavity::solid_where_hollow(
@@ -6217,6 +6266,14 @@ fn shell_trying_splits(
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     kernel.work_counters.add_shell();
+    if faces.is_empty() && options.create_offset_solid && options.offset.merge_results {
+        if let Some(shell) = super::patch_solid::build(kernel, original, options.offset.distance)? {
+            return Ok(SimpleShell {
+                shell,
+                seams: SeamReport::default(),
+            });
+        }
+    }
     let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,

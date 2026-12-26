@@ -2879,6 +2879,81 @@ mod tests {
         }
     }
 
+    /// A sum in a row keeps its length on a switch as a plain number does: `100/2` stayed as it was
+    /// and read as 50 inches. A text that names its unit, or takes it from a parameter, is not
+    /// touched.
+    #[test]
+    fn configuration_sums_keep_physical_units_on_switch() {
+        for units in ["in", "cm"] {
+            for (typed, kept) in
+                [("100/2", "(100/2) * 1 mm"), ("=45+5", "(45+5) * 1 mm"), ("w + 30", "w + 30 mm"), ("100 mm/2", "100 mm/2"), ("w * 2.5", "w * 2.5")]
+            {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+                run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+                let length = s.doc.features[0].param_names[0].clone();
+                run(&mut s, "config.configure", json!({"params":[length]}));
+                run(&mut s, "config.row", json!({"name":"Long","values":{length.clone(): typed}}));
+                run(&mut s, "config.activate", json!({"row":"Default"}));
+                run(&mut s, "document.units", json!({"units":units}));
+                assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Long").map(|row| row.cells[0].as_str()), Some(kept));
+                run(&mut s, "config.activate", json!({"row":"Long"}));
+                assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{typed} in {units}: still 50 mm long");
+            }
+        }
+        // A cell is judged by its own row's `n` of 1 or 2, not by the 0 of the row in use: with 0 a
+        // unit after the plain numbers would seem right, or the cell would not read at all. In a row
+        // where `n` is 0 the text still stays, as `n` can be 1 later. `k` is a length: the 1 added
+        // to it can't be left without a unit inside brackets that get one.
+        for units in ["in", "cm"] {
+            for (typed, n, kept, long) in [
+                ("w * (n + 1) / (n + 2)", "1", "w * (n + 1) / (n + 2)", 40.0 / 3.0),
+                ("w * (n + 1) / (n + 2)", "0", "w * (n + 1) / (n + 2)", 10.0),
+                ("w / n + 5", "2", "w / n + 5 mm", 15.0),
+                ("w / (k + 1)", "1", "w / (k + 1)", 20.0),
+            ] {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+                run(&mut s, "parameters.add", json!({"name":"n","expression":"0","unit":"none"}));
+                run(&mut s, "parameters.add", json!({"name":"k","expression":"0 mm"}));
+                run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+                let length = s.doc.features[0].param_names[0].clone();
+                run(&mut s, "config.configure", json!({"params":[length, "n"]}));
+                run(&mut s, "config.row", json!({"name":"Big","values":{length.clone(): typed, "n": n}}));
+                run(&mut s, "config.activate", json!({"row":"Default"}));
+                run(&mut s, "document.units", json!({"units":units}));
+                assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Big").map(|row| row.cells[0].as_str()), Some(kept));
+                run(&mut s, "config.activate", json!({"row":"Big"}));
+                assert!((volume(&mut s) - long * 100.0).abs() < 1e-6, "{typed} in {units}: still {long} mm long");
+            }
+        }
+        // From inches: `max(h, 1)` is the 1 there and in cm, and `h` in mm, so the text stays.
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"w","expression":"20 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"h","expression":"5 mm"}));
+        run(&mut s, "solid.box", json!({"length":"10 mm","width":"10 mm","height":"10 mm"}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        run(&mut s, "config.row", json!({"name":"Ratio","values":{length: "w / max(h, 1)"}}));
+        run(&mut s, "config.activate", json!({"row":"Default"}));
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        assert_eq!(s.doc.configs.rows.iter().find(|row| row.name == "Ratio").map(|row| row.cells[0].as_str()), Some("w / max(h, 1)"));
+        run(&mut s, "config.activate", json!({"row":"Ratio"}));
+        assert!((volume(&mut s) - 2000.0).abs() < 1e-6, "still 20 mm long");
+        // The row in use when the unit changes keeps its size and stays the row in use.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+        let length = s.doc.features[0].param_names[0].clone();
+        run(&mut s, "config.configure", json!({"params":[length]}));
+        run(&mut s, "config.row", json!({"name":"Long","values":{length: "100/2"}}));
+        run(&mut s, "config.activate", json!({"row":"Long"}));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        assert!((volume(&mut s) - 5000.0).abs() < 1e-6);
+        assert!(s.doc.configuration_matches());
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Long"));
+    }
+
     #[test]
     fn configuration_mixed_rule_expressions_keep_authoring_units_without_rewriting_source() {
         let mut s = Session::default();

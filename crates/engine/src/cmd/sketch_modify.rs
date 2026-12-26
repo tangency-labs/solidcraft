@@ -23,10 +23,10 @@ use crate::params::{
 };
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
-    ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
-    MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams,
-    ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
-    UsedUpLine,
+    ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS, MAX_OFFSET_CURVES, MAX_PATH_POINTS,
+    MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult,
+    RectangularPatternParams, ScaleParams, ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams,
+    TrimPathResult, TrimResult, UsedUpLine,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -779,6 +779,20 @@ fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
     Ok(TrimCuts { cuts, full })
 }
 
+/// Break's refusal of a pick (`at`) on a curve with no place to split it at, saying what it needs
+/// (#38073). The window shows both sentences in its language, without the part for commands.
+pub(super) fn no_break_place(cmd: &str, closed: bool) -> crate::EngineError {
+    let why = if closed { BREAK_NEEDS_TWO_PLACES } else { BREAK_NEEDS_A_PLACE };
+    bad(cmd, format!("{why}{BREAK_OR_POINTS}"))
+}
+/// An open curve that nothing crosses and no point is on.
+pub const BREAK_NEEDS_A_PLACE: &str = "nothing crosses this curve and no point is on it. Draw a curve across it or put a point on it, then break it";
+/// A closed curve with fewer than two such places.
+pub const BREAK_NEEDS_TWO_PLACES: &str =
+    "a closed curve breaks between two places where another curve crosses it or a point is on it. Add what is missing, then break it";
+/// The other way, for commands only.
+pub const BREAK_OR_POINTS: &str = " (or give `points` to split it anywhere)";
+
 /// Near-coincident ends are already split and must not leave a zero-length piece.
 fn drop_end_cuts(sh: &Shape, cuts: &mut Vec<Boundary>) {
     if sh.is_full() {
@@ -903,6 +917,33 @@ fn pick_to_plane(s: &Session, p: &Value, cmd: &str, pick: solidcraft_sketch::Wir
 fn connector_watch(sk: &Sketch, doc: &solidcraft_doc::Document, sketch: Option<u64>) -> Option<(u64, Sketch)> {
     let sketch = sketch.filter(|&id| doc.has_loft_connectors_on(id))?;
     Some((sketch, sk.clone()))
+}
+
+/// The ids of the sketch's curves that are not construction: what a corner can use up.
+fn drawn_ids(sk: &Sketch) -> Vec<String> {
+    sk.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect()
+}
+
+/// A Fillet or Chamfer drew `joins` across corners: the features that list both sides of a corner
+/// list its curve too ([`solidcraft_doc::Document::follow_joined_curve`]), so a path, a wall or a
+/// sheet along the corner keeps its whole run. `drawn` is [`drawn_ids`] from before the edit.
+fn follow_corners(doc: &mut solidcraft_doc::Document, sketch: Option<u64>, drawn: &[String], sk: &Sketch, joins: &[String]) {
+    let Some(sketch) = sketch else { return };
+    let gone: Vec<String> =
+        drawn.iter().filter(|id| sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_none_or(|c| c.construction)).cloned().collect();
+    let ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends()).and_then(|(a, b)| Some([sk.point(a)?, sk.point(b)?]));
+    for new in joins {
+        let Some(ci) = sk.curve_index(new) else { continue };
+        let Some(at) = ends(ci) else { continue };
+        let sides = at.map(|p| {
+            (0..sk.curves.len())
+                .filter(|&i| i != ci && ends(i).is_some_and(|e| e.iter().any(|q| q.dist(p) <= ENDPOINT_JOIN)))
+                .filter_map(|i| sk.curves.get(i).filter(|c| !c.construction).map(|c| c.id.clone()))
+                .collect::<Vec<_>>()
+        });
+        let [a, b] = &sides;
+        doc.follow_joined_curve(sketch, [a, b], &gone, new);
+    }
 }
 
 fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, after: &Sketch) {
@@ -2016,7 +2057,10 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             kept.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
-            let (cuts, _) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
+            let (cuts, full) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
+            if cuts.is_empty() {
+                return Err(no_break_place(cmd, full));
+            }
             (cuts.iter().map(|c| c.parameter).collect(), cuts.into_iter().map(Some).collect())
         };
         let (t0, t1) = sh.range();
@@ -4297,12 +4341,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
         }
+        let drawn = drawn_ids(sk);
         // Two parallel lines are joined by a half circle, whose radius their spacing fixes (#16238).
         if let [q] = &corners[..]
             && let Some((la, lb)) = parallel_pair(sk, q, cmd)?
         {
             let (arc, cons) = fillet_semicircle(sk, la, lb, far_end, cmd)?;
             let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
+            follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
             return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default()));
         }
         // A corner symmetric to another is rounded with it (#18075).
@@ -4324,6 +4370,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => far_end,
             };
             check_corner_curves(sk, q, cmd)?;
+            // What this corner uses up, apart from what the other corners do.
+            let drawn = drawn_ids(sk);
             let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
@@ -4332,7 +4380,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(first) => c.push(add_c(sk, ConstraintKind::Equal { a: first, b: arc })?),
             }
             cons.extend(c);
-            arcs.push(sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default());
+            let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
+            follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
+            arcs.push(arc_id);
         }
         release_holds_that_block(doc, live_driven.as_ref(), &stored, sk, &mut kept);
         // A later corner that uses up a line takes the tangency an earlier one put on it.
@@ -5055,6 +5105,8 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         let mut params: Option<[String; 2]> = None;
         let (mut lines, mut kept) = (Vec::new(), Vec::new());
         for q in &corners {
+            // What this corner uses up, apart from what the other corners do.
+            let drawn = drawn_ids(sk);
             // A corner with an arc, a conic or a spline as a side: both sides cut back exactly
             // and joined by a line. The corner goes, so no dimension measures from it.
             if corner(sk, q, cmd).is_err() && super::sketch_corner_freeform::curved_corner(sk, q) {
@@ -5066,6 +5118,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
                     }
                 };
                 if let Some(line) = super::sketch_corner_freeform::chamfer_freeform_corner(sk, q, distance, db, cmd)? {
+                    follow_corners(doc, design_sketch, &drawn, sk, &ids_of(sk, &[line]));
                     lines.push(line);
                     kept.push(CornerKept::default());
                     continue;
@@ -5084,6 +5137,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
                 }
             };
             let (l, k) = chamfer_corner(sk, q, cmd, distance, second, &params)?;
+            follow_corners(doc, design_sketch, &drawn, sk, &ids_of(sk, &[l]));
             lines.push(l);
             kept.push(k);
         }
@@ -6145,6 +6199,16 @@ fn tangent_matched_distance(
     if negate == Some(true) { -d0 } else { d0 }
 }
 
+/// Why a circle or an arc has no offset toward its centre, and the way out (#37046): with one side
+/// the other direction always has room.
+fn too_small_inward(one_side: bool) -> &'static str {
+    if one_side {
+        ": its radius is no larger than the distance. Change Flip (or `side`) to offset it outward, or use a smaller distance"
+    } else {
+        ": its radius is no larger than the distance inward. Use a smaller distance, or offset it outward only"
+    }
+}
+
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
@@ -6213,9 +6277,10 @@ fn offset_group(
             _ if grow => vec![r + d0.abs()],
             _ => vec![r - d0.abs()],
         };
+        let one_side = radii.len() == 1;
         for nr in radii {
             if nr <= 1e-9 {
-                return Err(bad(cmd, "the offset circle would have no size"));
+                return Err(bad(cmd, format!("the offset circle would have no size{}", too_small_inward(one_side))));
             }
             let ci = sk.add_circle(cc, nr, Some(c), None)?;
             let outputs = ids_of(sk, &[ci]);
@@ -6311,6 +6376,12 @@ fn offset_group(
         })
         .collect::<Result<Vec<_>>>()?;
     let convex = closed && sk.convex_offset_supported(&sources)?;
+    if let ([(arc, forward)], [d]) = (order.as_slice(), runs.as_slice())
+        && sk.curves.get(*arc).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
+        && offset_piece(sk, *arc, *forward, *d).is_none()
+    {
+        return Err(bad(cmd, format!("the offset collapses an arc{}", too_small_inward(true))));
+    }
     for dd in runs {
         sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
     }
@@ -6488,8 +6559,8 @@ fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> c
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.offset";
     let ids = string_list(cmd, p, "curves")?;
-    if ids.is_empty() || ids.len() > 500 {
-        return Err(bad(cmd, "`curves` must list 1…500 curves"));
+    if ids.is_empty() || ids.len() > MAX_OFFSET_CURVES {
+        return Err(bad(cmd, format!("`curves` must list 1…{MAX_OFFSET_CURVES} curves")));
     }
     let (value, expression) = offset_length(s, p, "distance", false)?;
     let expression = if value > 0.0 { expression } else { format!("-({})", solidcraft_doc::expr::without_formula_marker(&expression)) };
@@ -6562,7 +6633,12 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
         let mut pending = ids.clone();
         let mut sides = Vec::new();
+        let mut chains = 0;
         while !pending.is_empty() {
+            if chains == MAX_OFFSET_CHAINS {
+                return Err(bad(cmd, format!("`curves` form more than {MAX_OFFSET_CHAINS} separate chains; offset them in smaller groups")));
+            }
+            chains += 1;
             let options = OffsetOptions { side, side_of_chain: true, chain: use_chain, distance: d0, symmetric, distance2 };
             let (group, sources) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
             let before = pending.len();

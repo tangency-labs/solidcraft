@@ -508,6 +508,31 @@ fn a_wall_with_close_breaks_before_its_end_imports() {
     assert!((solid - 8800.0).abs() < 1e-6, "block: {solid}");
 }
 
+/// #38068: `shell-hairline-chamfer.step` is a 12 × 17.4 × 44.1 block with a 0.006 chamfer on one
+/// upright corner. Its points are stated up to 0.006 mm off the places where the edges meet, so
+/// the two at each end of the chamfer reach each other, 0.0085 mm apart. A closed shell of 0.82
+/// keeps the chamfer all the same: a shell doesn't touch the outside of the part.
+///
+/// The block has 15 edges. The sides beside the chamfer, moved in by 0.82, meet 1.155 mm from its
+/// face, farther than the wall, so the cavity is a box of 12 edges, 10.36 × 15.76 × 42.46. That
+/// leaves 12 × 17.4 × 44.1 − 0.006² / 2 × 44.1 − 10.36 × 15.76 × 42.46 = 2275.48215 mm³.
+#[test]
+fn a_shell_keeps_a_hairline_chamfer_of_the_part() {
+    let step = include_str!("../src/tests/fixtures/shell-hairline-chamfer.step");
+    let imported = solidcraft_io::step_import_feature(step.as_bytes(), "block.step").expect("the STEP reads");
+    let mut doc = solidcraft_doc::Document::new("Hairline chamfer");
+    let feature = doc.add_feature(imported.kind, None).expect("the import is added");
+    doc.feature_mut(feature).expect("the import").body_names = imported.body_names;
+    let mut s = crate::session_new(doc);
+    let edges = |s: &Session| s.model.state().bodies.first().expect("the block").body.edge_count();
+    assert_eq!(edges(&s), 15, "the block's edges");
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.82}));
+    assert_eq!(edges(&s), 27, "the shell's edges");
+    let want = 12.0 * 17.4 * 44.1 - 0.006 * 0.006 / 2.0 * 44.1 - 10.36 * 15.76 * 42.46;
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-5, "shell volume {got}, not {want}");
+}
+
 /// `shell-close-knot-quadratic-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
 /// the block of `shell-close-knot-quadratic-wall.step`, imported. 0.69.0 refused a shell of it.
 /// Opened now it is the same 8800 mm³, and it shells 1.5 mm with the top open.
