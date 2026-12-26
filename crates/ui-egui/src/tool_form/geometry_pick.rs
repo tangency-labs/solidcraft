@@ -94,18 +94,23 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 };
                 let background = ui.painter().add(egui::Shape::Noop);
                 // A row with a turn of its own (a Frame Member's path line) shows it, and how to turn it.
-                let row = match list.turn.and_then(|turn| turn(index)) {
-                    Some(degrees) => {
-                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
-                        if let Some(degrees) = turned {
-                            out.turned = Some((index, degrees));
-                        }
-                        row
+                let row = if let Some(degrees) = list.turn.and_then(|turn| turn(index)) {
+                    let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
+                    if let Some(degrees) = turned {
+                        out.turned = Some((index, degrees));
                     }
-                    None => match list.detail.and_then(|detail| detail(index)) {
-                        Some(detail) => kit::list_row_with_detail(ui, &key, &(list.label)(index), &detail, ink),
-                        None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
-                    },
+                    row
+                } else if let Some(flipped) = list.flip.and_then(|flip| flip(index)) {
+                    let tip = tr!("ui.chamfer_flip_edge_tip");
+                    let (row, clicked) = kit::list_row_flipped(ui, &key, &(list.label)(index), ink, flipped, tip);
+                    if clicked {
+                        out.flipped = Some(index);
+                    }
+                    row
+                } else if let Some(detail) = list.detail.and_then(|detail| detail(index)) {
+                    kit::list_row_with_detail(ui, &key, &(list.label)(index), &detail, ink)
+                } else {
+                    kit::list_row_inked(ui, &key, &(list.label)(index), ink)
                 };
                 strip(ui, row.rect);
                 if list.lit == Some(index) {

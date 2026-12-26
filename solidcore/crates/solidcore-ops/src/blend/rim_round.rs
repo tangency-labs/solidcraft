@@ -144,7 +144,7 @@ pub(super) fn chamfer_round_the_rim(
                 distance,
                 second: ChamferSecond::Distance(second),
             } => {
-                let Some(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
+                let Ok(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
                     return Ok(Ok(None));
                 };
                 let mut sides = Vec::with_capacity(faces.len());

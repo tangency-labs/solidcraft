@@ -889,6 +889,20 @@ fn a_theme_name_cut_on_its_card_shows_whole_on_hover() {
 }
 
 #[test]
+fn flipped_pick_rows_keep_the_plain_row_spacing() {
+    let ctx = context();
+    frame(&ctx, vec![], |ui| {
+        let ink = Tokens::get().form_ink;
+        let plain = list_row_inked(ui, "Edges:0", "Edge 1", ink);
+        let (off, _) = list_row_flipped(ui, "Edges:1", "Edge 2", ink, false, "Flip");
+        let (on, _) = list_row_flipped(ui, "Edges:2", "Edge 3", ink, true, "Flip");
+        let step = row_height() + 2.0 * ui.spacing().item_spacing.y;
+        assert_eq!(off.rect.top() - plain.rect.top(), step);
+        assert_eq!(on.rect.top() - off.rect.top(), step);
+    });
+}
+
+#[test]
 fn list_row_with_detail_wraps_narrow_and_stays_single_line_when_wide() {
     let ctx = crate::test_support::context();
     let t = Tokens::get();

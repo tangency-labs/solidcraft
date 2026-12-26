@@ -144,7 +144,7 @@ fn planned(asked: Asked<'_>) -> Result<Option<Planned>> {
         let Some(&e) = list.get(edge) else {
             return Ok(Ok(None));
         };
-        let Some(faces) = first_faces(k, b, order.as_ref(), &[e], asked.along)? else {
+        let Ok(faces) = first_faces(k, b, order.as_ref(), &[e], asked.along)? else {
             return Ok(Ok(None));
         };
         let &[first] = faces.as_slice() else {

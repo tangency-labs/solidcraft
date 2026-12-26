@@ -68,7 +68,7 @@ pub(super) fn chamfer_through_bore(
         let Some(picked) = picked(b, &edge_order, edges) else {
             return Ok(Ok(None));
         };
-        let Some(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
+        let Ok(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
             return Ok(Ok(None));
         };
         // one face for every edge's first distance (a mix is not this construction's)
