@@ -133,7 +133,7 @@ fn deposited(s: &Session, w: &WeldRecord, world: &Arc<ModelState>, converted: &B
     if w.suppressed || converted.contains(&w.id) {
         return [None; 2];
     }
-    let told = s.weld_built_on(w.id, world).map(|told| told.notices).or_else(|| crate::weld_beads::told_on(&w.settings, world));
+    let told = s.weld_built_on(w.id, world).map(|built| built.notices.into()).or_else(|| crate::weld_beads::told_on(&w.settings, world));
     let Some(told) = told else { return [None; 2] };
     let [arrow, other] = match w.settings.sides_apart() {
         // Each side is a weld of its own, and the notices don't say which one a row is on: each is

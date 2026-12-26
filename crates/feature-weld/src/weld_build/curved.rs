@@ -370,7 +370,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     // the two members of each root that carries a bead (a part the bead is cut off at is not joined)
     let mut joins: Vec<WeldJoin> = Vec::new();
     let mut join = |r: &Root| {
-        let joined = WeldJoin::of(parts, [r.rest, r.below], &[(r.rest, r.wall), (r.below, r.support_face)]);
+        let joined = WeldJoin::of(parts, [r.rest, r.below]);
         if !joins.contains(&joined) {
             joins.push(joined);
         }

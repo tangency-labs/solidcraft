@@ -483,7 +483,7 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Each weld of `doc` (the session's design, or a copy holding some of its welds) followed onto
 /// `state`, with its settings as followed, in `doc`'s order. A weld whose beads this session holds,
-/// built from its settings on this world, is read from them, with no bodies; only the others are
+/// built from its settings on this world, is read from them; only the others are
 /// followed and built, and kept (item 20: 156 welds, 44 s every status).
 fn follow_held(
     s: &Session,
@@ -492,7 +492,7 @@ fn follow_held(
     cmd: &str,
 ) -> Result<Vec<(solidcraft_doc::weld_follow::DocumentWeld, solidcraft_doc::weld::WeldSettings)>> {
     use solidcraft_doc::weld_follow::{DocumentWeld, WeldStatus, follow_document};
-    let held: Vec<Option<crate::weld_beads::WeldTold>> = doc.welds.iter().map(|w| s.weld_built_on(w.id, state)).collect();
+    let held: Vec<Option<solidcraft_doc::weld_build::BuiltWeld>> = doc.welds.iter().map(|w| s.weld_built_on(w.id, state)).collect();
     let saved: Vec<(u64, solidcraft_doc::weld::WeldSettings)> =
         doc.welds.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(w, _)| (w.id, w.settings.clone())).collect();
     let mut rest = doc.clone();
@@ -502,10 +502,7 @@ fn follow_held(
     let mut all = Vec::with_capacity(doc.welds.len());
     for (w, held) in doc.welds.iter().zip(held) {
         all.push(match held {
-            Some(told) => {
-                let built = solidcraft_doc::weld_build::BuiltWeld { bodies: Vec::new(), notices: told.notices.to_vec(), joins: told.joins.to_vec() };
-                (DocumentWeld { id: w.id, status: WeldStatus::Built, built: Some(built), saved: false }, w.settings.clone())
-            }
+            Some(built) => (DocumentWeld { id: w.id, status: WeldStatus::Built, built: Some(built), saved: false }, w.settings.clone()),
             None => followed.next().ok_or_else(|| bad(cmd, "a weld was not followed"))?,
         });
     }

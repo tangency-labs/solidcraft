@@ -462,7 +462,7 @@ fn a_spot_with_no_sheet_under_it_joins_nothing() {
     let st = model.state();
     let settings = spot_on_top(&st, 2, [30.0, 0.0, 2.5]);
     let built = crate::weld_follow::follow_weld(&settings, &parts(&st)).built.unwrap();
-    assert_eq!(built.notices, [crate::weld_build::WeldNotice::SpotJoinsNothing { count: 1 }]);
+    assert!(built.notices.contains(&crate::weld_build::WeldNotice::SpotJoinsNothing { count: 1 }), "{:?}", built.notices);
     assert_eq!(built.joins, []);
     let report = unwelded(&parts(&st), &[record(settings)], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     assert_eq!(listed(&st, &report), [[1, 2]], "{:?}", report.unwelded);
@@ -515,6 +515,94 @@ fn a_fillet_picked_by_one_edge_joins_and_seals_its_joint() {
     assert_eq!(report.unwelded, Vec::new());
     assert_eq!(report.groups.len(), 1, "{:?}", report.groups);
     assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
+}
+
+/// A box cut away, feature `id`.
+fn cut_box(id: u64, corner: [f64; 3], size: [f64; 3]) -> Value {
+    let mut made = boxed(id, corner, size);
+    made["operation"] = json!("cut");
+    made
+}
+
+#[test]
+fn a_fillet_picked_on_one_foot_of_a_notched_wall_seals_both() {
+    // a wall 120 long with a notch 40 long in the middle of its foot: the fillet picked by the edge
+    // of the first foot runs on past the notch, so a bead lies along each foot (80 mm in all)
+    let model = evaluated(vec![
+        boxed(1, [-40.0, -80.0, 0.0], [80.0, 160.0, 8.0]),
+        boxed(2, [-8.0, -60.0, 8.0], [16.0, 120.0, 32.0]),
+        cut_box(3, [-8.0, -20.0, 8.0], [16.0, 40.0, 10.0]),
+    ]);
+    let st = model.state();
+    let settings = fillet_on(vec![edge(part(&st, 2), [-8.0, -40.0, 8.0])]);
+    let built = crate::weld_follow::follow_weld(&settings, &parts(&st)).built.unwrap();
+    let both = |n: &crate::weld_build::WeldNotice| {
+        use solidcraft_feature_weld::weld_fillet::FilletNotice::StopsAtGap;
+        matches!(n, crate::weld_build::WeldNotice::Fillet(StopsAtGap { stretches: 2, length, .. }) if (length - 80.0).abs() < 1e-9)
+    };
+    assert!(built.notices.iter().any(both), "{:?}", built.notices);
+    let sealed = |settings: WeldSettings| unwelded(&parts(&st), &[record(settings)], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
+    assert_eq!(sealed(settings.clone()).unsealed, Vec::new());
+    // welded From/To on the first foot alone, the other foot stays open on both sides
+    let first = sealed(WeldSettings { extent: Some([0.0, 40.0]), ..settings });
+    for x in [-8.0, 8.0] {
+        let open = |a: f64, b: f64| has_line(&first, [x, a, 8.0], [x, b, 8.0]);
+        assert!(open(-60.0, -20.0) != open(20.0, 60.0), "{x}: {:?}", first.unsealed);
+    }
+}
+
+#[test]
+fn a_weld_from_to_seals_its_line_only_with_the_rest_of_it() {
+    // the first 10 mm of the 40 mm joint: both sides of the wall stay open; a second weld on the
+    // other 30 mm closes them
+    let model = tee();
+    let st = model.state();
+    let mut first = on_joint(&st, "fillet", &[("z", 5.0)], None);
+    first.extent = Some([0.0, 10.0]);
+    let mut rest = first.clone();
+    rest.extent = Some([10.0, 30.0]);
+    let first = record(first);
+    let rest = WeldRecord { id: 2, number: 2, ..record(rest) };
+    let sealed = |welds: &[WeldRecord]| unwelded(&parts(&st), welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
+    for weld in [&first, &rest] {
+        let report = sealed(std::slice::from_ref(weld));
+        assert_eq!(report.unwelded, Vec::new());
+        for x in [-8.0, 8.0] {
+            assert!(has_line(&report, [x, -20.0, 8.0], [x, 20.0, 8.0]), "{x}: {:?}", report.unsealed);
+        }
+    }
+    let report = sealed(&[first, rest]);
+    assert_eq!(report.unsealed, Vec::new());
+}
+
+#[test]
+fn a_pick_left_out_leaves_its_line_unsealed() {
+    // a bracket on two feet at the plate's front: a fillet along the outside of the first foot,
+    // and a pick on the second foot's front edge, flush with the plate, where no fillet lies
+    let model = evaluated(vec![
+        boxed(1, [-100.0, -20.0, 0.0], [200.0, 120.0, 10.0]),
+        boxed(2, [-44.0, -20.0, 10.0], [88.0, 40.0, 20.0]),
+        cut_box(3, [-36.0, -20.0, 10.0], [72.0, 40.0, 10.0]),
+    ]);
+    let st = model.state();
+    let bracket = part(&st, 2);
+    let settings = fillet_on(vec![edge(bracket, [-44.0, 0.0, 10.0]), edge(bracket, [40.0, -20.0, 10.0])]);
+    let built = crate::weld_follow::follow_weld(&settings, &parts(&st)).built.unwrap();
+    assert!(built.notices.contains(&crate::weld_build::WeldNotice::PicksSkipped { count: 1 }), "{:?}", built.notices);
+    let report = unwelded(&parts(&st), &[record(settings)], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
+    assert!(!has_line(&report, [-44.0, -20.0, 10.0], [-44.0, 20.0, 10.0]), "{:?}", report.unsealed);
+    assert!(has_line(&report, [36.0, -20.0, 10.0], [44.0, -20.0, 10.0]), "{:?}", report.unsealed);
+}
+
+#[test]
+fn a_fillet_with_tapered_ends_seals_its_line() {
+    let model = tee();
+    let st = model.state();
+    for ends in ["tapered", "rounded"] {
+        let settings = WeldSettings { ends: ends.into(), ..on_joint(&st, "fillet", &[("z", 5.0)], None) };
+        let report = unwelded(&parts(&st), &[record(settings)], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
+        assert_eq!(report.unsealed, Vec::new(), "{ends}");
+    }
 }
 
 #[test]

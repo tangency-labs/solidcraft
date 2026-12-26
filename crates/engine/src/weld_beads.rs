@@ -1007,8 +1007,8 @@ impl Session {
     /// What weld `id`'s builder told of it, where this session holds beads that built from its
     /// settings as they are, on `world` or one [`untouched`] since: `weld.status` reads the weld
     /// from them instead of building it again (item 20: a second status took as long as the
-    /// first). `None` otherwise, and where those beads did not build.
-    pub(crate) fn weld_built_on(&self, id: u64, world: &Arc<ModelState>) -> Option<WeldTold> {
+    /// first). With those beads. `None` otherwise, and where they did not build.
+    pub(crate) fn weld_built_on(&self, id: u64, world: &Arc<ModelState>) -> Option<BuiltWeld> {
         let weld = self.doc.welds.iter().find(|w| w.id == id)?;
         let held = self.weld_beads.lock().ok()?;
         if held.early.contains(&id) {
@@ -1016,7 +1016,9 @@ impl Session {
         }
         // (the last good beads of a weld that does not build now are no bead of it)
         let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.failed.is_none() && b.settings == weld.settings)?;
-        untouched(built, world).then(|| built.told.clone())
+        let beads = built.beads.as_ref().ok().filter(|_| untouched(built, world))?;
+        let bodies = beads.iter().map(|b| b.body.clone()).collect();
+        Some(BuiltWeld { bodies, notices: built.told.notices.to_vec(), joins: built.told.joins.to_vec() })
     }
 
     /// Keep `beads`, built off the window thread as the preview of `settings` on `world`, with

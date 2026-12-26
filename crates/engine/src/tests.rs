@@ -644,7 +644,7 @@ mod weld_tests {
             assert_eq!(joined, ["A", "B"], "{what}: {:?}", held.joins);
             let settings = s.doc.welds[0].settings.clone();
             let shown = s.standing_weld_preview(s.doc.welds[0].id, &settings, &state).unwrap_or_else(|| panic!("{what}: does not stand"));
-            assert_eq!(shown.told.joins, held.joins, "{what}");
+            assert_eq!(shown.told.joins[..], held.joins[..], "{what}");
             let r = s.execute("weld.unwelded", &json!({})).unwrap();
             assert_eq!(r["groups"].as_array().map(Vec::len), Some(1), "{what}: {r}");
             if weld["weld_type"] == "tack" {
