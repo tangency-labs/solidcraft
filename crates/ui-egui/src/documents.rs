@@ -3048,6 +3048,11 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
+    // The design an Assistant's turn leaves for the new one, which its conversation names (#32828).
+    let left = tool_turn
+        .clone()
+        .filter(|_| id == "file.new")
+        .and_then(|turn| tab_index_and_name(app, crate::agent_chat::turn_target_tab(app, &turn)?).map(|(_, name)| (turn, name)));
     if from_assistant && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
@@ -3075,6 +3080,9 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 } else {
                     crate::agent_chat::rebind_turn_to_background_tab(app, tab_id);
                 }
+                if let Some((turn, previous)) = &left {
+                    crate::agent_chat::say_new_design(app, turn, tab_id, previous);
+                }
                 Ok(reply)
             }
             Err(e) => {
@@ -3093,6 +3101,10 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 && let Some(reply) = reply.as_object_mut()
             {
                 reply.insert("document_id".into(), json!(app.session.document_id));
+            }
+            if let Some((turn, previous)) = &left {
+                let shown = app.docs.current_tab();
+                crate::agent_chat::say_new_design(app, turn, shown, previous);
             }
             Ok(reply)
         }

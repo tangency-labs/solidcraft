@@ -13869,6 +13869,54 @@ fn assistant_follow_opened_tabs_off_background_chat_opens_without_stealing_activ
     assert_eq!(app.session.document_id, doc_b, "user's active design remains shown and undisturbed");
 }
 
+/// An agent that starts a new design in a tab of its own says so in its conversation, by the names
+/// of the new design and the one it leaves, whether or not the window follows it there and whoever
+/// owns the shown tab (#32828). A new design that the person starts says nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_agents_new_design_in_a_new_tab_is_told_in_its_conversation() {
+    let notices = |chat: &AgentChat| -> Vec<String> {
+        chat.items.iter().filter_map(|i| if let Item::Notice { text, error: false } = i { Some(text.clone()) } else { None }).collect()
+    };
+    let expected = "The Assistant opened a new design, \"Rebuilt\", in a new tab and now works there. \
+                    The design it worked in before, \"Bracket\", is still open in its own tab.";
+    for (shared, follow) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut app, _script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        app.preferences.agent_follow_opened_tabs = follow;
+        Arc::make_mut(&mut app.session.doc).name = "Bracket".into();
+        send(&mut app, &ctx, "correct this part".into());
+        assert_eq!(notices(&app.agent_chat), Vec::<String>::new());
+
+        let made = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {"name": "Rebuilt", "new_tab": true}}));
+        assert_eq!(made["ok"], true, "{made}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, usize::from(follow)), "shared {shared}, follow {follow}");
+        assert_eq!(notices(&app.agent_chat), [expected], "shared {shared}, follow {follow}");
+    }
+
+    // The person looks at another design while the agent works behind it: its own conversation is told.
+    let (mut app, _script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_follow_opened_tabs = false;
+    Arc::make_mut(&mut app.session.doc).name = "Bracket".into();
+    send(&mut app, &ctx, "correct this part".into());
+    app.run("file.new", json!({"name": "Mine", "new_tab": true})).unwrap();
+    assert_eq!(app.docs.active, 1);
+    let made = ask(&tx, "engine.execute", json!({"command": "file.new", "params": {"name": "Rebuilt", "new_tab": true}}));
+    let reply = (0..10).find_map(|_| {
+        frame(&mut app);
+        made.try_recv().ok()
+    });
+    assert_eq!(reply.expect("background file.new replied")["ok"], true);
+    assert_eq!(notices(&app.agent_chat), Vec::<String>::new(), "the shown tab's own conversation stays as it was");
+    assert_eq!(notices(&app.docs.slot(0).unwrap().agent_chat), [expected]);
+}
+
 /// `doc.open {new_tab: true}` that opens the design behind the shown one (Follow tabs opened by
 /// the Assistant off) says so: a plain ok let the agent take the new design for the shown one, and
 /// read a later `document.close` refusal as the save before it having changed the tab.

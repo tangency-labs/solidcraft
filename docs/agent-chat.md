@@ -250,6 +250,9 @@ select that tab yourself to continue there. Your own New or Open in a new tab le
 previous tab's running turn going in the background; replacing the active design stops its
 current turn. Stop also cancels a file the agent is still opening.
 
+When the agent starts a new design in a new tab, a notice in the conversation names the new design,
+where it now works, and the one it worked in before, which is still open in its own tab.
+
 With **Follow tabs opened by the Assistant** off (Preferences → Assistant, or the eye button in
 the panel's header), a file the agent opens goes in a tab behind the one you are on, and the turn
 goes on with it there. The open's reply tells the agent so (`background: true` and a `note`):

@@ -2466,6 +2466,27 @@ pub(crate) fn turn_target_tab(app: &SolveApp, turn: &Arc<std::sync::atomic::Atom
     })
 }
 
+/// Say in the conversation of `turn` that it now works in the new design of tab `tab`, and that
+/// the design `previous` it worked in before is still open (#32828). Nothing when the turn did not
+/// move to that tab.
+pub(crate) fn say_new_design(app: &mut SolveApp, turn: &Arc<std::sync::atomic::AtomicBool>, tab: u64, previous: &str) {
+    if turn_target_tab(app, turn) != Some(tab) {
+        return;
+    }
+    let Some((_, name)) = crate::documents::tab_index_and_name(app, tab) else { return };
+    let text = tr!("ui.agent_chat_new_design_tab", tab = &name, previous = previous);
+    let owns = |chat: &AgentChat| chat.active_turn().is_some_and(|active| Arc::ptr_eq(&active, turn));
+    if owns(&app.agent_chat) {
+        app.agent_chat.notice(text, false);
+        return;
+    }
+    // A turn that goes on in a tab behind the one shown.
+    let owner = (0..app.docs.count()).find(|&index| app.docs.slot(index).is_some_and(|slot| owns(&slot.agent_chat)));
+    if let Some(slot) = owner.and_then(|index| app.docs.slot_mut(index)) {
+        slot.agent_chat.notice(text, false);
+    }
+}
+
 /// Mark the origin only for this synchronous dispatch. Deferred work carries the same trusted
 /// turn flag and enters here when it applies; JSON parameters cannot opt into continuation.
 pub(crate) fn with_tool_request<T>(
