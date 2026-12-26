@@ -16082,6 +16082,82 @@ fn issue_38770_shelled_ring_start_wall_edges_that_touch_the_side() {
     }
 }
 
+/// Issue #41032: a curvature round of the inside edge along the start wall of a shelled ring
+/// builds as the one along the end wall does. Shell leaves the ring's cylinders 7e-8 short of
+/// the start wall, and a curvature round runs up to the wall along that side, so its edge was cut
+/// off up to 0.02 before its end. Each ring is its own mirror image, so the matching edge along
+/// the end wall gives the volume.
+#[test]
+fn issue_41032_curvature_rounds_along_a_shelled_rings_start_wall() {
+    use solidcore_ops::sweep::revolve;
+    all_fixes();
+
+    // the section's inner and outer radius and height, the wall, the round and the angle
+    for (section, wall, radius, degrees) in [
+        // the issue's ring
+        (
+            [6.81604841352149, 47.21400182477403, 7.998680740160689],
+            0.621,
+            1.554,
+            90.0_f64,
+        ),
+        ([10.4, 19.4, 16.0], 1.06, 1.9, 120.0),
+        ([25.0, 35.0, 18.0], 0.9, 1.9, 90.0),
+        ([33.7, 65.5, 10.4], 1.82, 1.5, 270.0),
+        // the edge runs furthest past the side
+        ([38.0, 74.0, 13.0], 1.4, 2.1, 120.0),
+    ] {
+        let [inner, outer, height] = section;
+        let angle = degrees.to_radians();
+        let mid = 0.5 * (inner + outer);
+        let (sin, cos) = (det::sin(angle), det::cos(angle));
+        let start_pick = [mid, wall, -wall];
+        let end_pick = [mid * cos + wall * sin, mid * sin - wall * cos, -wall];
+        let [start, end] = [start_pick, end_pick].map(|pick| {
+            let corners = [
+                [inner, 0.0, 0.0],
+                [outer, 0.0, 0.0],
+                [outer, 0.0, -height],
+                [inner, 0.0, -height],
+            ];
+            let profile: Vec<Curve> = (0..4)
+                .map(|i| Curve::Line {
+                    start: corners[i],
+                    end: corners[(i + 1) % 4],
+                })
+                .collect();
+            let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+            let (rec, _) = body.to_record().unwrap();
+            let (body, order) = Body::from_record(&rec, true).unwrap();
+            let half = 0.5 * angle;
+            let bottom = [mid * det::cos(half), mid * det::sin(half), -height];
+            let bottom = body.face_at(&order, bottom, 1e-6).unwrap().unwrap();
+            solidcore_ops::shell(&body, &order, &[bottom], -wall).unwrap();
+            let (rec, _) = body.to_record().unwrap();
+            let body = Body::from_record(&rec, true).unwrap().0;
+            let sharp = volume(&body);
+            let edge = edge_at(&body, pick);
+            blend(
+                &body,
+                Blend::Curvature,
+                &[edge],
+                &[radius],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{section:?} at {pick:?}: {e:?}"));
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(body.solid_count().unwrap(), 1);
+            assert!(volume(&body) > sharp, "{section:?}: the round adds");
+            volume(&body)
+        });
+        assert!(
+            (start - end).abs() < 1e-7 * end,
+            "{section:?}: {start} {end}"
+        );
+    }
+}
+
 /// A round of radius `r` in the corner `c` of a meridian section (x, rho), between the
 /// rays from `c` along the unit directions `d1` and `d2` (the side of the angle less than pi
 /// between them): its area and the rho of its centroid. The region is the kite of `c`, the
