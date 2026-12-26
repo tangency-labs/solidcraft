@@ -3150,7 +3150,9 @@ fn onto_panels(
             };
             let Some(zone) = dev.zones.get(z) else { continue };
             let side = |k: usize| rides.is_none_or(|p| zone.panels.get(k) == Some(&p));
-            if (side(0) && held(&dev, zone, region, pieces, &gone_from, 0, tol)?) || (side(1) && held(&dev, zone, region, pieces, &gone_from, 1, tol)?) {
+            if (side(0) && held(&dev, zone, region, pieces, &gone_from, 0, tol)?)
+                || (side(1) && held(&dev, zone, region, pieces, &gone_from, 1, tol)?)
+            {
                 continue;
             }
             // One point answers for the whole stretch, exactly: no wall of the cut reaches it, so
