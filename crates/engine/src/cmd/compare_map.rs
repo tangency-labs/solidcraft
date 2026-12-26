@@ -23,7 +23,7 @@ mod shown;
 
 pub use curves::{CurvePick, CurveShade, ShownCurves};
 pub(crate) use shown::DistanceAsk;
-pub use shown::{Asked, DistanceJob, DistanceView, ShownDistances};
+pub use shown::{Asked, DistanceEnd, DistanceJob, DistanceView, ShownDistances};
 
 pub(super) const COMMAND: &str = "inspect.compare";
 
@@ -74,7 +74,7 @@ fn clears(p: &Value) -> Result<bool> {
 /// alone, and two curves have none. `None` for every other call.
 pub(super) fn alone(s: &mut Session, p: &Value) -> Result<Option<Value>> {
     let reply = if clears(p)? {
-        turn_off(s);
+        turn_off(s, Session::next_analysis_choice());
         serde_json::to_value(MapReply { map: None, param_warnings: Vec::new() })
     } else {
         let map = settings(p)?;
@@ -159,12 +159,25 @@ fn ask(s: &Session, p: &Value, map: MapSettings, a: &str, b: &str) -> Result<Dis
     let asked = asked(p, map.within_mm, a.to_string(), b.to_string())?;
     let st = s.world_state()?;
     for name in [a, b] {
-        let body = st.body(name).ok_or_else(|| bad(COMMAND, format!("no body `{name}`")))?;
-        if body.body.is_mesh() {
-            return Err(bad(COMMAND, no_exact_faces(name)));
-        }
+        exact(st.body(name).ok_or_else(|| bad(COMMAND, format!("no body `{name}`")))?, name)?;
     }
     Ok(s.ask_distances(Asked::Bodies(asked.into())))
+}
+
+/// Refuse body `name` where a map is asked for and it has no exact faces to measure between.
+fn exact(body: &solidcraft_doc::ModelBody, name: &str) -> Result<()> {
+    if body.body.is_mesh() { Err(bad(COMMAND, no_exact_faces(name))) } else { Ok(()) }
+}
+
+/// Refuse what the map the parameters `p` ask for of `bodies` can't be measured of, before anything
+/// is worked out for the rest of the reply.
+pub(super) fn check(p: &Value, bodies: [(&str, &solidcraft_doc::ModelBody); 2]) -> Result<()> {
+    if settings(p)?.is_some() {
+        for (name, body) in bodies {
+            exact(body, name)?;
+        }
+    }
+    Ok(())
 }
 
 /// Why a mesh body `name` has no map.
@@ -182,13 +195,17 @@ fn turn_on(s: &mut Session, ask: DistanceAsk, range: Option<[f64; 2]>) {
     s.refresh_display();
 }
 
-/// Turn the colours off, if they are on: another analysis stays as it is.
-fn turn_off(s: &mut Session) {
+/// Turn the colours off, if they are on: another analysis stays as it is. `choice` is when that was
+/// chosen ([`Session::next_analysis_choice`]), which counts though none was on: an answer to a
+/// call before it turns none on.
+fn turn_off(s: &mut Session, choice: u64) {
     if matches!(s.analysis, Some(SurfaceAnalysis::Distance { .. })) {
         s.analysis = None;
         s.status_analysis_changed(None);
         s.refresh_display();
     }
+    s.analysis_choice = choice;
+    s.distances.turned_off(choice);
 }
 
 impl Session {
@@ -198,7 +215,7 @@ impl Session {
     /// [`Session::show_compared`] takes a later one.
     pub fn show_compare_map(&mut self, params: &Value) {
         if clears(params).is_ok_and(|clear| clear) {
-            return turn_off(self);
+            return turn_off(self, Session::next_analysis_choice());
         }
         let Ok(Some(map)) = settings(params) else { return };
         let Ok(st) = self.world_state() else { return };
@@ -221,17 +238,27 @@ impl Session {
             return;
         }
         if clears(params).is_ok_and(|clear| clear) {
-            turn_off(self);
-        } else if settings(params).is_ok_and(|map| map.is_some())
+            return turn_off(self, choice);
+        }
+        if settings(params).is_ok_and(|map| map.is_some())
             && let Some(SurfaceAnalysis::Distance { range }) = copy.analysis
             && let Some(ask) = copy.distances.clone()
         {
             let ask = self.distances_since(ask, &copy.source);
             turn_on(self, ask, range);
-        } else {
-            return;
+            self.analysis_choice = choice;
         }
-        self.analysis_choice = choice;
+    }
+
+    /// When a call on this copy of `live` turned the map off, where nothing was chosen in `live`
+    /// since. The copy starts without the map shown there, so only its call says so.
+    pub(crate) fn map_cleared_for(&self, live: &Session) -> Option<u64> {
+        Some(self.distances.off()).filter(|choice| *choice > live.analysis_choice.max(live.distances.off()))
+    }
+
+    /// Turn the map off, as a call on a copy of this session did at `choice`.
+    pub(crate) fn clear_map(&mut self, choice: u64) {
+        turn_off(self, choice);
     }
 
     /// The distances the colours run between (mm): those asked for, else as far as the largest

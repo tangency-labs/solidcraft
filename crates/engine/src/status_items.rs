@@ -324,12 +324,16 @@ impl Session {
         items
     }
 
-    /// The setting of a Compare Bodies map in `range`.
+    /// The setting of a Compare Bodies map in `range`: an edge at the point where it is now, one that
+    /// is gone where it was picked.
     fn distance_setting(&self, range: Option<[f64; 2]>) -> StatusSetting {
         let nothing = || Compared::Body(String::new());
         let (body, to, [tolerance_mm, spacing_mm], within_mm) = match self.compare_map_asked() {
             Some(crate::CompareMapAsked::Bodies(m)) => (Compared::Body(m.a.clone()), Compared::Body(m.b.clone()), [m.tolerance, m.spacing], m.within),
-            Some(crate::CompareMapAsked::Curves(m)) => (m.a.named(), m.b.named(), [m.tolerance, m.spacing], m.within),
+            Some(crate::CompareMapAsked::Curves(m)) => {
+                let [a, b] = self.curves_compared().unwrap_or_else(|| [m.a.named(), m.b.named()]);
+                (a, b, [m.tolerance, m.spacing], m.within)
+            }
             None => (nothing(), nothing(), [0.0; 2], None),
         };
         StatusSetting::Distance { body, to, range_mm: self.distance_range(), fitted: range.is_none(), within_mm, tolerance_mm, spacing_mm }

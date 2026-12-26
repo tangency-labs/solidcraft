@@ -565,6 +565,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let (na, nb) = pair(s, &st, p, cmd)?;
     let (Some(ba), Some(bb)) = (st.body(&na), st.body(&nb)) else { return Err(bad(cmd, "no such body")) };
+    super::compare_map::check(p, [(&na, ba), (&nb, bb)])?;
     // Meshed within a quarter of the tolerance (the kernel goes no finer than a millionth of a
     // body's size), so two meshes of one surface agree well within it.
     if caller_cancelled() {

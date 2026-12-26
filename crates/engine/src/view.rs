@@ -1057,8 +1057,7 @@ fn sketch_lines_in(
         }
     }
     // 3D curves are in world coordinates already.
-    let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && wire_visible(sk, w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
@@ -1084,6 +1083,21 @@ fn sketch_lines_in(
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
     curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// Whether 3D curve `w` of a sketch is drawn: one projected into it follows Projected Geometries,
+/// and a hidden link is left out.
+fn wire_visible(sk: &Sketch, w: &solidcraft_sketch::Wire) -> bool {
+    (!w.fit.is_empty() || !sk.view.hide_projected) && !w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden)
+}
+
+/// [`sketch_curve_visible`] of the curve with the id `id`, or whether the 3D curve of that id is
+/// drawn; `false` for neither.
+pub(crate) fn sketch_item_visible(sk: &Sketch, id: &str) -> bool {
+    match sk.curves.iter().position(|c| c.id == id) {
+        Some(i) => sketch_curve_visible(sk, i),
+        None => sk.wires.iter().find(|w| w.id == id).is_some_and(|w| wire_visible(sk, w)),
+    }
 }
 
 /// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
@@ -1644,8 +1658,9 @@ fn build_scene(
             out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
-        // body is drawn solid but for its display opacity, so the selection colour reads.
-        let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
+        // body is drawn solid but for its display opacity, so the selection colour reads, and so
+        // is one in the colours of its distances.
+        let opacity = if selected || distances.is_some() { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.

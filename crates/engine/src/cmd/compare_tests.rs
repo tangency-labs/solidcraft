@@ -320,6 +320,10 @@ fn edges_of_bodies_are_compared_as_curves() {
     let now = s.curves_compared().expect("both edges are there");
     let now = serde_json::to_value(now).unwrap();
     assert!((f(&now[0]["edge"][2]) - 15.3).abs() < 1e-9 && now[0]["body"] == "High", "{now}");
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let status = run(s, "view.status_items", json!({}))["items"][0]["setting"].clone();
+    assert_eq!((&status["body"], &status["to"]), (&now[0], &now[1]), "where the edges are now: {status}");
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo, "only read");
     assert_apart(&curves(s, &now[0], &now[1], json!(true)), [5.3, 5.3, 40.0, 0.0]);
     let shown = s.curves_kept().expect("measured");
     assert_eq!(shown.measured.largest.as_ref().map(|l| l.at[2]), Some(15.3));
@@ -329,6 +333,9 @@ fn edges_of_bodies_are_compared_as_curves() {
     let m = curves(s, &json!({"edge": [110.1, 0, 30], "body": "Cap"}), &json!({"edge": [110, 0, 30], "body": "Rod"}), json!(true));
     assert_apart(&m, [0.1, 0.1, std::f64::consts::TAU * 10.1, 0.0]);
     assert_eq!(m["measured"]["not_compared_length_mm"], 0.0, "no rounding left over, which the key would show as not compared: {m}");
+    // Stopped by hand once it is measured, as a late Esc does, it keeps its colours.
+    s.stop_distances();
+    assert!(s.curves_kept().is_some() && !s.distances_stopped());
 }
 
 /// The colours run along the curve from the range's low end to its high one, as the shader blends
@@ -366,6 +373,19 @@ fn a_curve_is_drawn_in_its_colours() {
     assert!(s.compared_curve(&colors).is_empty());
     run(s, "browser.visibility", json!({"items": ["Tilted"], "visible": true}));
     assert!(!s.compared_curve(&colors).is_empty());
+    // Hidden on its own, by what its sketch leaves out of the view.
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+    let axis = run(s, "sketch.line", json!({"points": [[0, 5], [20, 5]], "construction": true}))["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    curves(s, &json!({"sketch": "Flat", "curve": axis}), &tilted, json!(true));
+    assert!(!s.compared_curve(&colors).is_empty());
+    for (shown, drawn) in [(false, false), (true, true)] {
+        run(s, "sketch.edit", json!({"sketch": "Flat"}));
+        run(s, "sketch.options", json!({"show_construction": shown}));
+        run(s, "sketch.finish", json!({}));
+        assert_eq!((s.compared_curve_visible(), !s.compared_curve(&colors).is_empty()), (drawn, drawn), "construction geometry shown: {shown}");
+        assert!(s.curves_kept().is_some(), "only what is drawn changes");
+    }
 }
 
 /// Two edges or sketch curves selected are what a map is of when it names nothing, two bodies go
@@ -565,6 +585,23 @@ fn the_second_body_is_left_out_only_while_the_first_is_drawn() {
     assert_eq!(drawn(&s), ["A (2)"]);
 }
 
+/// A picture draws a compared body solid, as the window does, however see-through its appearance
+/// is: only its display opacity lets what is behind it show through its colours.
+#[test]
+fn a_picture_draws_the_colours_solid() {
+    let mut s = two_boxes();
+    run(&mut s, "appearance.assign", json!({"bodies": ["A"], "color": "#123456", "opacity": 0.4}));
+    let drawn = |s: &Session| {
+        let scene = crate::view::scene(s, &solidcraft_viewport::Camera::default()).unwrap();
+        scene.meshes.iter().map(|m| (m.opacity, m.shown, m.values.is_some())).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&s)[0], (0.4, 1.0, false));
+    map(&mut s, "A", "A (2)", json!({}));
+    assert_eq!(drawn(&s), [(1.0, 1.0, true)]);
+    run(&mut s, "browser.opacity", json!({"percent": 50, "bodies": ["A"]}));
+    assert_eq!(drawn(&s)[0], (1.0, 0.5, true));
+}
+
 /// The first picture of a map nothing has measured yet has the range fitted to what it measures.
 #[test]
 fn the_first_picture_has_the_fitted_range() {
@@ -600,6 +637,53 @@ fn a_refused_or_stopped_map_leaves_the_view_as_it_was() {
     map(&mut s, "A", "A (2)", json!({}));
     fails(&mut s);
     assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+    // The same two bodies in another range, whose map is measured already: it is on when the
+    // regions are stopped, and goes back to the range, or the analysis, there was.
+    let stopped = |s: &mut Session| {
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let again = json!({"a": "A", "b": "A (2)", "map": {"range_mm": [-2, 2]}});
+        let stopped = solidcraft_doc::progress::watch(progress, || s.execute("inspect.compare", &again));
+        assert!(stopped.is_err(), "{stopped:?}");
+    };
+    map(&mut s, "A", "A (2)", json!({"range_mm": [-1, 1]}));
+    stopped(&mut s);
+    assert_eq!(s.distance_range(), Some([-1.0, 1.0]));
+    run(&mut s, "inspect.zebra", json!({}));
+    let zebra = s.analysis;
+    stopped(&mut s);
+    assert_eq!(s.analysis, zebra);
+    // So do the isocurves and the continuity of seams, which a map turns off as well.
+    run(&mut s, "inspect.isocurve", json!({"faces": [[20, 15, 10]], "count": 3}));
+    let isocurves = s.isocurves.clone();
+    stopped(&mut s);
+    assert!(!isocurves.is_empty() && s.isocurves == isocurves && s.distances_asked().is_none());
+    run(&mut s, "inspect.continuity", json!({"body": "A", "edges": [[20, 0, 10]]}));
+    let continuity = s.continuity.clone();
+    stopped(&mut s);
+    assert!(!continuity.is_empty() && s.continuity == continuity && s.distances_asked().is_none());
+}
+
+/// A mesh body has no exact faces to measure between: `map` with one is refused before anything is
+/// worked out or coloured: here with the work stopped from the start, which any of it would say.
+#[test]
+fn a_map_of_a_mesh_body_is_refused_at_once() {
+    let path = std::env::temp_dir().join(format!("solidcraft-compare-mesh-{}.stl", std::process::id()));
+    let mut s = two_boxes();
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("a mesh body");
+    let undo = s.undo.len();
+    for (a, b) in [("A", mesh.as_str()), (mesh.as_str(), "A")] {
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let asked = json!({"a": a, "b": b, "map": true, "color": true});
+        let refused = solidcraft_doc::progress::watch(progress, || super::compare_bodies(&mut s, &asked)).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{mesh}` is a mesh body")), "{refused}");
+    }
+    assert!(s.undo.len() == undo && s.analysis.is_none());
+    assert_eq!(run(&mut s, "inspect.compare", json!({"a": "A", "b": mesh}))["b"]["name"], mesh.as_str(), "its regions are found");
 }
 
 /// What a copy of the session answered shows in it afterwards, on the same bodies though they were
@@ -628,6 +712,21 @@ fn an_answer_shows_unless_another_analysis_was_chosen_since() {
     let zebra = s.analysis;
     s.show_compared(&late.0, &late.1, late.2);
     assert_eq!(s.analysis, zebra, "chosen since");
+    // To clear the map is a choice though none is on: it leaves the other analysis on, and an
+    // answer still under way turns none on.
+    let late = answered(&s, "Old", "A (2)");
+    run(&mut s, "inspect.compare", json!({"clear": true}));
+    assert_eq!(s.analysis, zebra, "another analysis stays on");
+    s.show_compared(&late.0, &late.1, late.2);
+    assert_eq!(s.analysis, zebra, "cleared since");
+    run(&mut s, "inspect.zebra", json!({"clear": true}));
+    let late = answered(&s, "Old", "A (2)");
+    run(&mut s, "inspect.compare", json!({"clear": true}));
+    s.show_compared(&late.0, &late.1, late.2);
+    assert!(s.analysis.is_none(), "cleared since, with nothing on");
+    let after = answered(&s, "Old", "A (2)");
+    s.show_compared(&after.0, &after.1, after.2);
+    assert_eq!(coloured(&s), Some(["Old", "A (2)"]), "asked for after it");
 }
 
 #[test]

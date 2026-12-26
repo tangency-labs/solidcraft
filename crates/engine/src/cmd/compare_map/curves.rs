@@ -348,12 +348,15 @@ impl Session {
     }
 
     /// Whether the curve the map on colours is drawn: its body, unless that is at 0 %, or its sketch
-    /// is shown.
+    /// is shown, and the sketch's view leaves the curve itself in.
     #[must_use]
     pub fn compared_curve_visible(&self) -> bool {
         self.curves_asked().is_some_and(|m| match &m.a {
             CurvePick::Edge { body, .. } => self.body_visible(body) && self.display_opacity(body) > 0.0,
-            CurvePick::SketchCurve { sketch, .. } => crate::view::sketch_shown(self, *sketch),
+            CurvePick::SketchCurve { sketch, curve } => {
+                let of = |s: &Session| s.world_state().ok()?.sketch(*sketch).map(|shown| crate::view::sketch_item_visible(&shown.sketch, curve));
+                crate::view::sketch_shown(self, *sketch) && of(self).unwrap_or(false)
+            }
         })
     }
 }

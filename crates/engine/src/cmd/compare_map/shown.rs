@@ -6,9 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
-use solidcraft_doc::progress::Progress;
+use solidcraft_doc::progress::{self, Progress};
 use solidcraft_doc::{Document, ModelBody, ModelState};
 use solidcraft_geom::Mesh;
 use solidcraft_kernel::api::record::brep::Curve;
@@ -223,6 +223,8 @@ impl PartialEq for DistanceAsk {
 #[derive(Clone, Default)]
 pub struct DistanceView {
     ask: Option<DistanceAsk>,
+    /// When a call last turned the map off ([`Session::next_analysis_choice`]); 0 before any did.
+    off: u64,
     kept: Arc<Mutex<Vec<(Key, State)>>>,
     /// How many times a measurement was kept.
     generation: Arc<AtomicU64>,
@@ -232,6 +234,16 @@ impl DistanceView {
     /// Show `ask`, or no map.
     pub(crate) fn show(&mut self, ask: Option<DistanceAsk>) {
         self.ask = ask;
+    }
+
+    /// A call chose `choice` to show no map.
+    pub(super) fn turned_off(&mut self, choice: u64) {
+        self.off = choice;
+    }
+
+    /// When a call last turned the map off.
+    pub(super) fn off(&self) -> u64 {
+        self.off
     }
 
     /// The map shown, or shown last.
@@ -256,18 +268,25 @@ impl DistanceView {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Put `state` in place of what is kept for `key`; `None` forgets it.
-    fn put(&self, key: &Key, state: Option<State>) {
+    /// Put `state` in place of what is kept for `key`, unless `stays` says that this stays: looked
+    /// at and changed under one lock, as another thread may be on the same measurement.
+    fn put_unless(&self, key: &Key, state: State, stays: impl Fn(&State) -> bool) -> bool {
         let mut kept = self.lock();
-        kept.retain(|(k, _)| !k.same(key) && k.stands.iter().all(Stands::lives));
-        if let Some(state) = state {
-            if kept.len() >= KEPT {
-                kept.remove(0);
-            }
-            kept.push((key.clone(), state));
+        if kept.iter().any(|(k, now)| k.same(key) && stays(now)) {
+            return false;
         }
+        kept.retain(|(k, _)| !k.same(key) && k.stands.iter().all(Stands::lives));
+        if kept.len() >= KEPT {
+            kept.remove(0);
+        }
+        kept.push((key.clone(), state));
         drop(kept);
         self.generation.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    fn put(&self, key: &Key, state: State) {
+        self.put_unless(key, state, |_| false);
     }
 
     /// How the measurement of `key` stands, if there is one.
@@ -285,23 +304,28 @@ impl DistanceView {
 
     /// Take the measuring of `key` on: `false` when it is measured, being measured or refused.
     fn take_on(&self, key: &Key) -> bool {
-        if self.state(key).is_some() {
-            return false;
-        }
-        self.put(key, Some(State::Measuring));
-        true
+        self.put_unless(key, State::Measuring, |_| true)
     }
 
-    /// Measure `key`, taken on before, in the model `st` it was taken from, and keep it. A stop is
-    /// forgotten, so that whoever still shows it measures it.
+    /// Forget that someone is on `key`. What another thread kept of it meanwhile stays.
+    fn let_go(&self, key: &Key) {
+        self.lock().retain(|(k, state)| !(k.same(key) && matches!(state, State::Measuring)));
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Measure `key`, taken on before, in the model `st` it was taken from, and keep it.
     fn measure(&self, key: &Key, st: &ModelState) -> Result<Measured> {
-        let made = solidcraft_kernel::guard(COMMAND, || Ok(key.measure(st))).map_err(EngineError::from).flatten();
+        self.keep(key, solidcraft_kernel::guard(COMMAND, || Ok(key.measure(st))).map_err(EngineError::from).flatten())
+    }
+
+    /// Keep what came of measuring `key`. A stop is forgotten, so that whoever still shows it
+    /// measures it, also one that came after the kernel's last check.
+    fn keep(&self, key: &Key, made: Result<Measured>) -> Result<Measured> {
+        let made = made.and_then(|shown| if progress::cancelled() { Err(EngineError::Cancelled(COMMAND.into())) } else { Ok(shown) });
         match &made {
-            Ok(shown) => self.put(key, Some(State::Done(shown.clone()))),
-            // Another thread may have measured it meanwhile: that stays.
-            Err(EngineError::Cancelled(_)) if self.done(key).is_some() => {}
-            Err(EngineError::Cancelled(_)) => self.put(key, None),
-            Err(e) => self.put(key, Some(State::Failed(e.to_string()))),
+            Ok(shown) => self.put(key, State::Done(shown.clone())),
+            Err(EngineError::Cancelled(_)) => self.let_go(key),
+            Err(e) => self.put(key, State::Failed(e.to_string())),
         }
         made
     }
@@ -432,7 +456,7 @@ impl Session {
             if ask.stopped() {
                 return Err(EngineError::Cancelled(COMMAND.into()));
             }
-            self.distances.put(&key, Some(State::Measuring));
+            self.distances.put_unless(&key, State::Measuring, |now| matches!(now, State::Done(_)));
             self.distances.measure(&key, st)
         })
         .unwrap_or_else(|| Err(gone()))
@@ -512,7 +536,7 @@ impl Session {
     /// ([`Session::stop_distances`]).
     #[must_use]
     pub fn distances_stopped(&self) -> bool {
-        self.distances_ask().is_some_and(DistanceAsk::stopped) && self.distances_kept().is_none()
+        self.distances_ask().is_some_and(DistanceAsk::stopped) && self.map_kept().is_none()
     }
 
     /// Stop the map on now by hand: nothing measures it until it is asked for again.
@@ -543,26 +567,39 @@ pub struct DistanceJob {
     pub asked: Asked,
     /// Watches the work: its cancel stops it at the next check.
     pub progress: Arc<Progress>,
-    finished: Arc<AtomicBool>,
+    ended: Arc<OnceLock<DistanceEnd>>,
+}
+
+/// How a map's measuring on a worker ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DistanceEnd {
+    /// It is kept, and shows wherever the map is on.
+    Measured,
+    /// Stopped before it was kept.
+    Stopped,
+    /// The kernel refused it, with this message.
+    Refused(String),
 }
 
 impl DistanceJob {
     fn start(s: &Session, key: Key) -> Option<DistanceJob> {
         let view = s.distances.clone();
         let st = s.world_state().ok()?;
-        let job = DistanceJob { asked: key.asked.clone(), progress: Arc::new(Progress::default()), finished: Arc::new(AtomicBool::new(false)) };
-        let (progress, finished) = (job.progress.clone(), job.finished.clone());
+        let job = DistanceJob { asked: key.asked.clone(), progress: Arc::new(Progress::default()), ended: Arc::default() };
+        let (progress, ended) = (job.progress.clone(), job.ended.clone());
         let (store, taken) = (view.clone(), key.clone());
         let spawned = std::thread::Builder::new().name("compare map".into()).spawn(move || {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                solidcraft_doc::progress::watch_nested(Some(progress), || {
-                    let _ = view.measure(&key, &st);
-                });
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                progress::watch_nested(Some(progress), || match view.measure(&key, &st) {
+                    Ok(_) => DistanceEnd::Measured,
+                    Err(EngineError::Cancelled(_)) => DistanceEnd::Stopped,
+                    Err(e) => DistanceEnd::Refused(e.to_string()),
+                })
             }));
-            finished.store(true, Ordering::Release);
+            let _ = ended.set(made.unwrap_or(DistanceEnd::Stopped));
         });
         if spawned.is_err() {
-            store.put(&taken, None);
+            store.let_go(&taken);
         }
         spawned.ok().map(|_| job)
     }
@@ -570,12 +607,82 @@ impl DistanceJob {
     /// Whether the worker is done: measured, stopped or refused.
     #[must_use]
     pub fn finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
+        self.ended().is_some()
+    }
+
+    /// How it ended; `None` while the worker is on it.
+    #[must_use]
+    pub fn ended(&self) -> Option<&DistanceEnd> {
+        self.ended.get()
     }
 
     /// Stop at the kernel's next check. Whoever still shows the map measures it again, unless it
     /// was stopped by hand ([`Session::stop_distances`]).
     pub fn cancel(&self) {
         self.progress.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// The map of a block on another 0.3 mm lower, and what measuring it gives.
+    fn measured() -> (Key, Measured) {
+        let mut s = Session::default();
+        for (name, height) in [("New", 10.3), ("Old", 10.0)] {
+            let p = json!({"length": 40, "width": 30, "height": height, "operation": "new", "body_name": name});
+            s.execute("solid.box", &p).unwrap();
+        }
+        let asked = MapAsked { a: "New".into(), b: "Old".into(), within: None, tolerance: 0.01, spacing: 5.0 };
+        let st = s.world_state().unwrap();
+        let key = Key::of(Asked::Bodies(asked.into()), &st).unwrap();
+        let made = key.measure(&st).unwrap();
+        (key, made)
+    }
+
+    /// Esc after the kernel's last check stops the measuring like any other: nothing is kept, and
+    /// it can be measured again.
+    #[test]
+    fn a_stop_after_the_last_check_is_a_stop() {
+        let (key, made) = measured();
+        let view = DistanceView::default();
+        assert!(view.take_on(&key));
+        let stop = Arc::new(Progress::default());
+        stop.cancel();
+        let kept = progress::watch(stop, || view.keep(&key, Ok(made.clone())));
+        assert!(matches!(kept, Err(EngineError::Cancelled(_))) && view.state(&key).is_none());
+        assert!(view.take_on(&key) && view.keep(&key, Ok(made)).is_ok() && view.done(&key).is_some());
+    }
+
+    /// Of several threads on one measurement one takes it on, and one that is stopped leaves what
+    /// another keeps of it at that moment.
+    #[test]
+    fn threads_on_one_measurement_leave_each_others_result() {
+        let (key, made) = measured();
+        for round in 0..2000 {
+            let view = DistanceView::default();
+            let start = Barrier::new(3);
+            let take = || {
+                start.wait();
+                usize::from(view.take_on(&key))
+            };
+            let took: usize = std::thread::scope(|scope| [(); 3].map(|()| scope.spawn(take)).into_iter().map(|t| t.join().unwrap()).sum());
+            assert_eq!(took, 1, "round {round}");
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    view.keep(&key, Ok(made.clone())).unwrap();
+                });
+                start.wait();
+                assert!(view.keep(&key, Err(EngineError::Cancelled(COMMAND.into()))).is_err());
+            });
+            assert!(view.done(&key).is_some(), "round {round}");
+        }
     }
 }
