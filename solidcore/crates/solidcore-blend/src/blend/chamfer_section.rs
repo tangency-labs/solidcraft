@@ -49,6 +49,10 @@ fn invalid(why: &'static str) -> SolidError {
 pub(crate) enum Section {
     /// The offsets `r_1`, `r_2` of the chamfer, the first along support 1.
     Fits([f64; 2]),
+    /// The same for a chamfer so wide that its offsets, which meet twice, meet at its own feet
+    /// past the line through the faces' centres of curvature (across a thin lens): a build usually
+    /// takes the meeting nearer the edge ([`foot_of_offsets`]), a chamfer of another size.
+    Beyond([f64; 2]),
     /// No chamfer of these sizes on the section, and why.
     NoChamfer(&'static str),
 }
@@ -223,7 +227,24 @@ fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -
             "the chamfer's offsets put a setback on the straight section behind the edge",
         );
     }
-    Section::Fits([ra, rb])
+    // The point stands off both faces, and so does its mirror image in the line through the
+    // faces' centres of curvature, `p . slope = 1 / 2`; the edge, at 0, is before that line.
+    let p = add(a.point(fa), scale(a.inward(fa), ra));
+    let slope = standing(a, b, 0.5 * a.kappa, 0.5 * b.kappa);
+    if dot(p, slope) > 0.5 {
+        Section::Beyond([ra, rb])
+    } else {
+        Section::Fits([ra, rb])
+    }
+}
+
+/// The point `p` whose `p . m` are `x` for `a` and `y` for `b`.
+fn standing(a: &Support, b: &Support, x: f64, y: f64) -> V {
+    let across = cross(a.m, b.m);
+    [
+        (x * b.m[1] - y * a.m[1]) / across,
+        (y * a.m[0] - x * b.m[0]) / across,
+    ]
 }
 
 /// The arc length along `b` where the ray from `from` along the unit `dir` meets it first.
@@ -533,21 +554,13 @@ pub(crate) fn blocked_by(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Opti
 
 /// The arc length along the support `on` to the foot of a chamfer of the offsets `r`: its point
 /// `p` stands off each face's curve by its offset, `kappa |p|^2 - 2 p . m = kappa r^2 - 2 r`
-/// (a straight face's `p . m = r`), so both `p . m` are linear in `|p|^2`. `None` where no point
-/// stands off both.
+/// (a straight face's `p . m = r`), so both `p . m` are linear in `|p|^2`. Of two such points
+/// the one nearer the edge, as a build usually takes it. `None` where no point stands off both.
 pub(crate) fn foot_of_offsets(wedge: f64, kappa: [f64; 2], r: [f64; 2], on: usize) -> Option<f64> {
     let [a, b] = &supports(wedge, kappa);
-    let across = cross(a.m, b.m);
-    // the point whose `p . m` are `x` and `y`
-    let at = |x: f64, y: f64| {
-        [
-            (x * b.m[1] - y * a.m[1]) / across,
-            (y * a.m[0] - x * b.m[0]) / across,
-        ]
-    };
     let held = |f: &Support, r: f64| r - 0.5 * f.kappa * r * r;
-    let fixed = at(held(a, r[0]), held(b, r[1]));
-    let slope = at(0.5 * a.kappa, 0.5 * b.kappa);
+    let fixed = standing(a, b, held(a, r[0]), held(b, r[1]));
+    let slope = standing(a, b, 0.5 * a.kappa, 0.5 * b.kappa);
     // |fixed + slope u|^2 = u, the root that is |fixed|^2 on straight faces
     let half = 0.5 - dot(fixed, slope);
     let root = (half * half - dot(fixed, fixed) * dot(slope, slope)).sqrt();
@@ -569,7 +582,7 @@ mod tests {
     fn fits(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> [f64; 2] {
         match offsets(wedge, kappa, size).unwrap() {
             Section::Fits(r) => r,
-            Section::NoChamfer(why) => panic!("no chamfer: {why}"),
+            other => panic!("no such chamfer: {other:?}"),
         }
     }
 
@@ -677,6 +690,49 @@ mod tests {
         let foot = |on| foot_of_offsets(0.5 * crate::math::PI, [0.0, -1.0 / 3.0], [5.0; 2], on);
         assert!(close(foot(0).unwrap(), 39.0_f64.sqrt() - 3.0));
         assert!(close(foot(1).unwrap(), 3.0 * det::asin(0.625)));
+    }
+
+    /// The lens where circles of radius 3 and 2 whose centres are 4.2 apart overlap: its corner
+    /// is acos(4.64 / 12) wide, and its tips are 2 x 1.317 apart. Offsets meet twice, one meeting
+    /// the other's mirror image in the line through the centres. For 0.7 and 1.31 on each face
+    /// they meet at the asked feet on the edge's side of that line; for 1.5 and 1.844 on its far
+    /// side, and nearer the edge at shorter feet. The angle that reaches the same feet is the same
+    /// chamfer. Between two circles of radius 3, 4.8 apart, the line is `sqrt(3.6) = 1.897` along
+    /// each face: 1.7 and 1.8 fit, 2.5 and 2.4 are past it.
+    #[test]
+    fn a_chamfer_past_the_middle_of_a_lens_is_told_apart() {
+        let unlike = (det::acos(4.64 / 12.0), [1.0 / 3.0, 0.5]);
+        let alike = (det::acos(0.28), [1.0 / 3.0; 2]);
+        for ((wedge, kappa), [d, e], past) in [
+            (unlike, [0.7; 2], false),
+            (unlike, [1.31; 2], false),
+            (unlike, [1.5; 2], true),
+            (unlike, [1.844; 2], true),
+            (alike, [1.7, 1.8], false),
+            (alike, [2.5, 2.4], true),
+        ] {
+            let [a, b] = supports(wedge, kappa);
+            let (fa, fb) = (a.arc_at(d).unwrap(), b.arc_at(e).unwrap());
+            let line = sub(b.point(fb), a.point(fa));
+            let angle = det::acos(-dot(line, a.tangent(fa)) / dot(line, line).sqrt());
+            for size in [
+                ChamferSize::Distances([d, e]),
+                ChamferSize::DistanceAngle { distance: d, angle },
+            ] {
+                let got = offsets(wedge, kappa, size).unwrap();
+                let r = match got {
+                    Section::Fits(r) if !past => r,
+                    Section::Beyond(r) if past => r,
+                    other => panic!("{size:?}: {other:?}"),
+                };
+                let foot = foot_of_offsets(wedge, kappa, r, 0).unwrap();
+                if past {
+                    assert!(foot < fa - 0.1, "{size:?}: {foot} against {fa}");
+                } else {
+                    assert!((foot - fa).abs() < 1e-9, "{size:?}: {foot} against {fa}");
+                }
+            }
+        }
     }
 
     /// The half-round groove's knife edge: a wall (straight) and the groove of radius 5 that

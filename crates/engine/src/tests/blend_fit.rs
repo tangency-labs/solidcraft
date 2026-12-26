@@ -94,6 +94,30 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #38856: a chamfer reaching past the middle of a thin lens (two rings that overlap a little,
+/// 2 x 1.317 mm from tip to tip) came out as a smaller one. The kernel refuses it without a size;
+/// the message still names the largest distance, found by building, and that one builds.
+#[test]
+fn a_chamfer_past_the_middle_of_a_thin_lens_is_refused_naming_the_largest_that_fits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major": 20, "minor": 3, "center": [0, 0, 0], "operation": "new", "body_name": "Lens"}));
+    run(&mut s, "solid.torus", json!({"major": 24.2, "minor": 2, "center": [0, 0, 0], "operation": "intersect"}));
+    let whole = volume(&mut s);
+    // the tubes cross 4.2 / 2 + 5 / 8.4 out from the first one's centre
+    let along: f64 = 2.1 + 5.0 / 8.4;
+    let edge = json!([[20.0 + along, 0, (9.0 - along * along).sqrt()]]);
+    let e = s.execute("solid.chamfer", &json!({"edges": edge, "distance": 1.5})).unwrap_err().to_string();
+    assert!(e.contains("the chamfer is larger than the faces beside its edges allow"), "{e}");
+    let named: f64 = e
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {e}"));
+    assert!((1.31..1.36).contains(&named), "{named}: {e}");
+    assert!((volume(&mut s) - whole).abs() < 1e-9, "the part stays as it was");
+    run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": named}));
+}
+
 /// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
 /// sealed cavity chamfered 0.2 mm, with Certify geometry off. The fast run fails inside the blend
 /// (status 1001), and refusing that as too large (#12906) named 0.167 mm and ended the feature
