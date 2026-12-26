@@ -1354,6 +1354,29 @@ fn a_thin_rim_needs_measured_points_all_the_way_round() {
     );
 }
 
+/// A 90 by 90 plate cut open in the middle, with a peg 3 by 3 left in one corner of its middle part,
+/// 30 to 60 each way. That part's own middle is nearer to the edge of the part above it, at y 60.
+#[test]
+fn a_face_that_only_pokes_into_a_part_needs_a_measured_point_there() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 90, "width": 90, "height": 10, "body_name": "Plate"}));
+    for (corner, length, width) in [([25, 25, -1], 40, 32), ([25, 56, -1], 32, 4)] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 12, "operation": "cut"}));
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [10, 10, 10]}), "flatness", 0.05, &[]);
+    let opened = |c: f64| (25.0..60.0).contains(&c);
+    let mut points: Vec<[f64; 3]> = grid(6, |s, t| [90.0 * s, 90.0 * t, 10.0]).into_iter().filter(|p| !(opened(p[0]) && opened(p[1]))).collect();
+    let checked = check_points(&mut s, id, &points);
+    assert_width(&checked, "undecided", 0.0);
+    assert_eq!((&checked["points"], &checked["reason"]), (&json!(32), &json!("missing_sector")));
+    assert_eq!((&checked["coverage"]["parts"], &checked["coverage"]["measured"]), (&json!(9), &json!(8)));
+    let place: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+    assert!(place[..2].iter().all(|c| (57.0..60.0).contains(c)), "on the peg: {checked}");
+    points.push(place);
+    assert_width(&check_points(&mut s, id, &points), "fits", 0.0);
+}
+
 #[test]
 fn measured_points_that_decide_nothing_say_why() {
     let mut s = model_fixture();
