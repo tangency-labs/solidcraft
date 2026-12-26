@@ -124,7 +124,8 @@ struct End {
 enum Past {
     /// A plane, by its direction out of the solid.
     Plane(Vec3),
-    /// A round of this radius that the face runs into smoothly and that turns down from it.
+    /// A round that the face runs into smoothly and that turns down from it: a point of its axis
+    /// and its radius.
     Round(Point3, f64),
 }
 
@@ -491,6 +492,31 @@ impl Reading<'_> {
         }
         // the round's own axis, so that the strip lies in its very surface
         let center = Point2::new((axis - at).dot(out), (axis - at).dot(self.up));
+        let arc = |radius: f64, start: f64, sweep: f64| Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        };
+        let quarter = TAU / 4.0;
+        let inner = radius - thick;
+        let spoke = |r: f64, turn: f64| {
+            let (sin, cos) = (crate::math::det::sin(turn), crate::math::det::cos(turn));
+            center + Point2::new(r * sin, r * cos)
+        };
+        let line = |a: Point2, b: Point2| Seg2::Line { a, b };
+        let mut segs = vec![
+            arc(radius, quarter - from, from - turn),
+            line(spoke(radius, turn), spoke(inner, turn)),
+            arc(inner, quarter - turn, turn - from),
+        ];
+        let (rim, under) = (spoke(radius, from), spoke(inner, from));
+        if across {
+            let (top, foot) = (Point2::new(low, 0.0), Point2::new(low, -thick));
+            segs.extend([line(under, foot), line(foot, top), line(top, rim)]);
+        } else {
+            segs.push(line(under, rim));
+        }
         // `out` × `up` is `dir` or against it
         let ahead = out.cross(self.up).dot(dir) > 0.0;
         Ok(Some(vec![Prism {
@@ -861,8 +887,8 @@ pub fn covered_holes(
 /// The holes of the flat face `c` beside the straight concave edge `picked` where a hole cuts the
 /// straight end of that face, and the face ends there before a round of `radius` touches it
 /// ([module documentation](self)). `None` where that is not so: a face that holds the round, one
-/// whose end no hole cuts (nor the round it runs into there), one with something standing on it, one whose end is neither one plane nor
-/// one such round, or an edge whose other face is not flat.
+/// whose end no hole cuts (nor the round it runs into there), one with something standing on it, one
+/// whose end is neither one plane nor one such round, or an edge whose other face is not flat.
 ///
 /// # Errors
 /// Those of the topology queries and the evaluators.
