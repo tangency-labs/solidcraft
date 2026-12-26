@@ -233,6 +233,50 @@ pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
     vector::direction_cosine(a, b, 1e-9)
 }
 
+/// The unit meridian generator of a cone with `axis` and `half_angle` on the side `way` (when
+/// `way` is square to `axis` within `square_tol`), together with the unit normal to the plane of
+/// that meridian and the axis (`meridian × axis`). `None` when the cone angle is outside
+/// `(1e-9, π/2 - 1e-9)`, either vector is zero/non-finite, or `way` is not square to `axis`.
+#[must_use]
+pub fn cone_meridian(
+    axis: [f64; 3],
+    half_angle: f64,
+    way: [f64; 3],
+    square_tol: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    if !(half_angle.is_finite()
+        && half_angle > 1e-9
+        && half_angle < std::f64::consts::FRAC_PI_2 - 1e-9
+        && square_tol.is_finite()
+        && square_tol >= 0.0)
+    {
+        return None;
+    }
+    let axis = directed_unit(axis)?;
+    let way = directed_unit(way)?;
+    if vector::dot(axis, way).abs() > square_tol {
+        return None;
+    }
+    let (sin, cos) = crate::det::sin_cos(half_angle);
+    let meridian = vector::add(vector::scaled(axis, cos), vector::scaled(way, sin));
+    let normal = directed_unit(vector::cross(meridian, axis))?;
+    Some((meridian, normal))
+}
+
+/// An upper bound on the distance from `origin` to every point in the axis-aligned box `[min, max]`:
+/// distance from `origin` to the box centre plus half the box diagonal. `None` if non-finite or
+/// non-positive.
+#[must_use]
+pub fn bounds_reach(origin: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<f64> {
+    if !(finite3(origin) && finite3(min) && finite3(max)) {
+        return None;
+    }
+    let size = vector::sub(max, min);
+    let center = vector::add(min, vector::scaled(size, 0.5));
+    let reach = vector::length(vector::sub(origin, center)) + vector::length(size) * 0.5;
+    (reach.is_finite() && reach > 0.0).then_some(reach)
+}
+
 /// Lines within this angle (radians) of each other, either way along, are one direction: a
 /// hundredth of a degree. An app comparing edges that run parallel passes it to
 /// [`directions_parallel`].
@@ -1031,5 +1075,39 @@ mod turned_about_axis_tests {
             turned_about_axis(&place, &turned, on, dir, 20.0, 1e-9),
             "{turned:?}"
         );
+    }
+
+    #[test]
+    fn cone_meridian_and_bounds_reach() {
+        let (meridian, normal) = cone_meridian(
+            [0.0, 0.0, -1.0],
+            std::f64::consts::FRAC_PI_4,
+            [1.0, 0.0, 0.0],
+            1e-9,
+        )
+        .unwrap();
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (meridian[0] - s).abs() < 1e-12
+                && meridian[1].abs() < 1e-12
+                && (meridian[2] + s).abs() < 1e-12
+        );
+        assert!(
+            normal[0].abs() < 1e-12
+                && (normal[1].abs() - 1.0).abs() < 1e-12
+                && normal[2].abs() < 1e-12
+        );
+        assert!(
+            cone_meridian(
+                [0.0, 0.0, 1.0],
+                std::f64::consts::FRAC_PI_4,
+                [0.0, 0.0, 1.0],
+                1e-9
+            )
+            .is_none()
+        );
+        assert!(cone_meridian([0.0, 0.0, 1.0], 0.0, [1.0, 0.0, 0.0], 1e-9).is_none());
+        let reach = bounds_reach([0.0; 3], [0.0; 3], [3.0, 4.0, 0.0]).unwrap();
+        assert!((reach - 5.0).abs() < 1e-12);
     }
 }
