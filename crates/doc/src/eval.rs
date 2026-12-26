@@ -20823,6 +20823,109 @@ impl ModelBody {
         };
         boundary(a).intersection(&boundary(b)).copied().collect()
     }
+
+    /// The one straight chamfer made on the edge between these two planes. Other
+    /// common neighbours (including both end faces of a box) are never candidates.
+    pub fn chamfer_between(&self, doc: &Document, a: usize, b: usize) -> Option<usize> {
+        use crate::naming::{blend_sides, face_name_exact, face_names};
+        use crate::persistent_name::{is_blend, made_by};
+        if a == b || self.body.is_surface() || self.body.is_mesh() || !face_name_exact(self, a) || !face_name_exact(self, b) {
+            return None;
+        }
+        self.body.planar_face(a)?;
+        self.body.planar_face(b)?;
+        let names = face_names(self);
+        let (left, right) = (names.get(a)?.as_str(), names.get(b)?.as_str());
+        let mut candidates = names.iter().enumerate().filter_map(|(i, name)| {
+            let sides = blend_sides(name)?;
+            if sides != (left, right) && sides != (right, left) {
+                return None;
+            }
+            let maker = doc.feature(made_by(name)?)?;
+            (matches!(maker.kind, FeatureKind::Chamfer { .. }) && !maker.suppressed && is_blend(name) && face_name_exact(self, i)).then_some(i)
+        });
+        let strip = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        self.body.planar_face(strip)?;
+        let topology = self.body.topology();
+        let loops = topology.face_edge_loops(strip)?;
+        let [ring] = loops.as_slice() else { return None };
+        if ring.len() != 4 {
+            return None;
+        }
+        let mut neighbours = Vec::new();
+        for &(edge, _) in ring {
+            let adjacent = topology.edge_faces(edge as usize);
+            self.body.edge_line(edge as usize)?;
+            let other = adjacent.iter().copied().find(|f| *f != strip)?;
+            if adjacent.len() != 2 || neighbours.contains(&other) {
+                return None;
+            }
+            neighbours.push(other);
+        }
+        let [w, x, y, z] = neighbours.as_slice() else { return None };
+        let opposite = |u, v| (u == a && v == b) || (u == b && v == a);
+        (opposite(*w, *y) || opposite(*x, *z)).then_some(strip)
+    }
+
+    /// Heal exactly the stored bevel. Every other face must survive once, and the
+    /// named supports must meet on exactly one straight edge before rounding.
+    fn round_across_chamfer(&self, doc: &Document, saved: &[String], radius: f64, turn: kernel::FilletTurn) -> Result<Traced> {
+        use kernel::history::FaceOrigin;
+        let lost = || DocError::Invalid("the two faces no longer bound the saved straight chamfer".into());
+        let [left, right, bevel] = saved else { return Err(lost()) };
+        let names = crate::naming::face_names(self);
+        let find = |name: &str| {
+            let mut hits = names.iter().enumerate().filter(|(_, n)| n.as_str() == name);
+            let (i, _) = hits.next().ok_or_else(lost)?;
+            if hits.next().is_some() {
+                return Err(lost());
+            }
+            Ok(i)
+        };
+        let (a, b, strip) = (find(left)?, find(right)?, find(bevel)?);
+        if !self.shared_edges(a, b).is_empty() || self.chamfer_between(doc, a, b) != Some(strip) {
+            return Err(lost());
+        }
+        let healed = kernel::delete_faces(&self.body, &[strip])?;
+        let failed = || DocError::Invalid("healing the chamfer must preserve every other face and restore a single straight edge".into());
+        let mut kept = BTreeMap::new();
+        for (i, source) in healed.history().ok_or_else(failed)?.faces.iter().enumerate() {
+            let [FaceOrigin::Face { operand: 0, face }] = source.origins.as_slice() else { return Err(failed()) };
+            if *face >= self.body.face_count() || *face == strip || kept.insert(*face, i).is_some() {
+                return Err(failed());
+            }
+        }
+        if kept.len() + 1 != self.body.face_count() {
+            return Err(failed());
+        }
+        let stage = self.remade(Traced::step(healed, &[&self.traced()]));
+        let edges = stage.shared_edges(*kept.get(&a).ok_or_else(failed)?, *kept.get(&b).ok_or_else(failed)?);
+        let &[edge] = edges.as_slice() else { return Err(failed()) };
+        stage.body.edge_line(edge).ok_or_else(failed)?;
+        let mid = kernel::edge_middle(&stage.body, edge)?.ok_or_else(failed)?;
+        // A single exact round, without extending another face to accommodate an
+        // overflow. Even a successful round can consume a support at its limit.
+        let rounded = kernel::fillet_each(&stage.body, &[mid], &[radius], turn)?.with_preserved_planar_sources(&stage.body)?;
+        let overflow = || DocError::Invalid("the radius must fit between the two faces without consuming another face".into());
+        let mut expected = (0..stage.body.face_count()).map(|face| FaceOrigin::Face { operand: 0, face }).collect::<std::collections::BTreeSet<_>>();
+        expected.insert(FaceOrigin::Edge { operand: 0, edge });
+        for face in &rounded.history().ok_or_else(overflow)?.faces {
+            let [origin] = face.origins.as_slice() else { return Err(overflow()) };
+            if !expected.remove(origin) {
+                return Err(overflow());
+            }
+        }
+        if !expected.is_empty() {
+            return Err(overflow());
+        }
+        // The restored edge was made by the heal. Keep the intermediate stage
+        // so its two supporting face names also name the new round.
+        let _names = crate::lineage::CopiedBlendNames::on(true);
+        Ok(stage.traced().then(rounded))
+    }
 }
 
 /// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
@@ -34789,6 +34892,10 @@ fn replay_planned(
             continue;
         }
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
+        // A chamfer replacement needs the original three named faces, not a copied edge.
+        if matches!(&src.kind, FeatureKind::Fillet { style: crate::FilletStyle::AcrossChamfer, .. }) {
+            return Err(DocError::Invalid("cannot pattern or mirror a fillet that replaces a chamfer".into()));
+        }
         // A fillet or chamfer repeats at the copied edges.
         if let FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } = &src.kind {
             if let Some(batch) = pending.take() {
@@ -40521,6 +40628,41 @@ fn eval_feature_kind(
             if let Some(e) = prep_err {
                 return Err(e);
             }
+            Ok(())
+        }
+        FeatureKind::Fillet {
+            style: crate::FilletStyle::AcrossChamfer,
+            body,
+            radius,
+            faces,
+            edges,
+            edge_radii,
+            fit,
+            corner,
+            setbacks,
+            tangent_chain,
+            turn,
+            overflow,
+            ..
+        } => {
+            if faces.len() != 3
+                || !edges.is_empty()
+                || !edge_radii.is_empty()
+                || !fit.is_exact()
+                || !corner.is_rolling()
+                || !setbacks.is_empty()
+                || *tangent_chain
+            {
+                return Err(DocError::Invalid("a fillet across a chamfer needs two support faces, the bevel and one exact radius".into()));
+            }
+            let _scope = kernel::fillet_overflow_scope(overflow.kernel());
+            let mb = st
+                .bodies
+                .iter_mut()
+                .find(|b| Some(b.name.as_str()) == body.as_deref())
+                .ok_or_else(|| DocError::Invalid("missing body of the chamfer".into()))?;
+            let round = mb.round_across_chamfer(doc, &f.face_names, val(vals, radius, Kind::Length)?, turn.kernel())?;
+            *mb = mb.remade(round);
             Ok(())
         }
         FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. } => full_round::apply(st, f),
