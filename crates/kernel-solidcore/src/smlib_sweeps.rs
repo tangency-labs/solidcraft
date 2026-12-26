@@ -3157,7 +3157,8 @@ mod imp {
         homogeneous_spacing: bool,
     ) -> Result<Body> {
         let build = |homogeneous| loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, homogeneous);
-        if homogeneous_spacing || !curves_spacing_matters(curves) {
+        // (a closed loft has one spacing, whatever is asked for)
+        if homogeneous_spacing || ends == [solidcore_ops::sweep::LoftEnd::Closed; 2] || !curves_spacing_matters(curves) {
             return build(homogeneous_spacing);
         }
         // The check does not see a solid that is inside out. Of every loft that is asked by a

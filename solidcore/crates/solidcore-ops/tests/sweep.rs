@@ -9451,3 +9451,305 @@ fn a_loft_s_flat_ends_are_trimmed_at_their_edges_parameters() {
     }
     assert!((uneven - 0.2 * 4.0 / 9.0).abs() < 1e-4, "{uneven}");
 }
+
+/// Where a ring of the tests below lies: round Z at the origin, or its axis leant 33 degrees from
+/// Z and its middle moved, so that no wall lies along an axis. The place of a point `p`, or of a
+/// direction (`moved` false).
+fn ring_place(leant: bool, moved: bool, [x, y, z]: [f64; 3]) -> [f64; 3] {
+    if !leant {
+        return [x, y, z];
+    }
+    let (c, s) = (det::cos(33f64.to_radians()), det::sin(33f64.to_radians()));
+    let by = if moved {
+        [312.7, -204.1, 100.3]
+    } else {
+        [0.0; 3]
+    };
+    [x + by[0], c * y - s * z + by[1], s * y + c * z + by[2]]
+}
+
+/// The section of a ring at `degrees` round its axis: the outline through `corners`, each its
+/// distance from the axis and its height, placed by [`ring_place`].
+fn ring_outline(leant: bool, degrees: f64, corners: &[[f64; 2]]) -> Vec<Curve> {
+    let (c, s) = (
+        det::cos(degrees.to_radians()),
+        det::sin(degrees.to_radians()),
+    );
+    let points: Vec<[f64; 3]> = corners
+        .iter()
+        .map(|[out, up]| ring_place(leant, true, [out * c, out * s, *up]))
+        .collect();
+    polygon(&points)
+}
+
+/// The closed ring solid through `sections`, checked ([`checked_ring`]), whose walls are those of
+/// the closed sheet through them, which is not asked whether they cross: the check on the
+/// walls refuses or keeps a ring, and changes nothing in it.
+fn ring_with_its_sheets_walls(sections: &[Vec<Curve>], what: &str) -> Body {
+    let ring = checked_ring(sections, what);
+    let (sheet, _) = loft_sheet_with_ends(sections, [LoftEnd::Closed; 2], false)
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+    let (a, of_sheet) = (ring.area(1e-10).unwrap(), sheet.area(1e-10).unwrap());
+    assert!(
+        rel(a, of_sheet) < 1e-8,
+        "{what}: area {a}, sheet {of_sheet}"
+    );
+    ring
+}
+
+/// #34056: a closed loft whose walls pass through each other is refused as the open loft through
+/// the same sections is, with the same words. A block 30 by 30 with a groove 15 deep, at 0, 90, 180
+/// and 270 degrees round an axis 100 from its middle, the groove open away from the axis or
+/// towards it, its floor `w` wide and its mouth 10 wider.
+///
+/// The steps between the sections are all but equal, so the floor's width goes along the periodic
+/// cubic spline on uniform knots. Through `w + d, w, w, w` its second derivatives at the four are
+/// `d (−9/2, 3, −3/2, 3)` (from `m₋ + 4 m + m₊ = 6 (y₋ − 2 y + y₊)` at each), so a span `t` past the
+/// second it is `w + d (((1 − t)³ − (1 − t)) / 2 − (t³ − t) / 4)`, least at `t = 1/3`: `w − d/9`.
+/// For 10, 0.5, 0.5, 0.5 that is −0.556: the floor's ends pass each other and the groove's sides
+/// cross. For 10, 1.2, 1.2, 1.2 it is 0.222 and the groove stays open.
+#[test]
+fn a_closed_loft_whose_walls_cross_is_refused_as_the_open_one_is() {
+    let sections = |widths: [f64; 4], first: usize, scale: f64, out: bool, leant: bool| {
+        (0..4)
+            .map(|i| (first + i) % 4)
+            .map(|k| {
+                let w = widths[k] / 2.0;
+                let corners = [
+                    [-15.0, -15.0],
+                    [15.0, -15.0],
+                    [15.0, -w - 5.0],
+                    [0.0, -w],
+                    [0.0, w],
+                    [15.0, w + 5.0],
+                    [15.0, 15.0],
+                    [-15.0, 15.0],
+                ]
+                .map(|[x, up]| {
+                    let x = if out { x } else { -x };
+                    [scale * (100.0 + x), scale * up]
+                });
+                ring_outline(leant, 90.0 * k as f64, &corners)
+            })
+            .collect::<Vec<_>>()
+    };
+    for out in [true, false] {
+        for (scale, leant) in [(1.0, false), (1.0, true), (0.05, false), (30.0, false)] {
+            for first in 0..4 {
+                let what = format!("outward {out}, x{scale}, leant {leant}, from {first}");
+                let crossing = sections([10.0, 0.5, 0.5, 0.5], first, scale, out, leant);
+                let closed = loft_with_ends(&crossing, true, [LoftEnd::Closed; 2], false)
+                    .map(|_| ())
+                    .expect_err(&what)
+                    .to_string();
+                assert!(closed.contains("loft walls cross"), "{what}: {closed}");
+                if first == 0 {
+                    let open = loft(&crossing, 3, true).map(|_| ()).expect_err(&what);
+                    assert_eq!(closed, open.to_string(), "{what}");
+                }
+                let narrow = sections([10.0, 1.2, 1.2, 1.2], first, scale, out, leant);
+                ring_with_its_sheets_walls(&narrow, &format!("{what}, 1.2 wide"));
+            }
+        }
+    }
+}
+
+/// #34056: a groove that narrows and widens again round a closed loft, 10 and 0.5 wide in turn at
+/// its floor, stays open and builds. The block of the last test with the groove outward: its width
+/// is `5.25 + 4.75 f(u)` with `f` the periodic cubic spline through `1, −1, 1, −1` on uniform
+/// knots (every step is as long as the next by symmetry), which turns only at the sections, so the
+/// width stays between 0.5 and 10. Over the section `(x, z)` the volume is `(R + x)` times
+/// `∮ (a b' − a' b) du = 2 A`, `A = 61/20` for four sections, and `f` drops out of the groove's
+/// share, since that integrand is the same on every span and `f` changes sign from each to the
+/// next: `2 A (30 · 30 R − 5.25 (15 R + 15² / 2) − (2/3) (15² R / 2 + 15³ / 3))`.
+#[test]
+fn a_closed_loft_through_a_groove_that_narrows_and_widens_builds() {
+    let big_r = 100.0;
+    let groove = 5.25 * (15.0 * big_r + 112.5) + 2.0 / 3.0 * (112.5 * big_r + 1125.0);
+    let volume = 61.0 / 10.0 * (900.0 * big_r - groove);
+    for leant in [false, true] {
+        let sections: Vec<Vec<Curve>> = [5.0, 0.25, 5.0, 0.25]
+            .into_iter()
+            .enumerate()
+            .map(|(k, w)| {
+                let corners = [
+                    [85.0, -15.0],
+                    [115.0, -15.0],
+                    [115.0, -w - 5.0],
+                    [100.0, -w],
+                    [100.0, w],
+                    [115.0, w + 5.0],
+                    [115.0, 15.0],
+                    [85.0, 15.0],
+                ];
+                ring_outline(leant, 90.0 * k as f64, &corners)
+            })
+            .collect();
+        let what = format!("leant {leant}");
+        let v = ring_with_its_sheets_walls(&sections, &what)
+            .volume(1e-10)
+            .unwrap();
+        assert!(rel(v, volume) < 1e-6, "{what}: volume {v} ({volume})");
+    }
+}
+
+/// #34056: ordinary rings close, few sections or many: level squares and strips, whose tops and
+/// bottoms are flat rings, sharp corners, corners that point in, a line beside an arc. Each section
+/// is the first turned about the axis, so the volume is `2 A ∫∫ ρ dρ dz` over it, `A` the area of
+/// the periodic cubic spline through the unit circle's points there ([`closed_spline_area`]):
+/// `2 A (R S + M)`, `S` the section's area and `M` its moment about its own middle line. Every wall
+/// of such a ring turns right round with it, and no two of them cross.
+#[test]
+fn ordinary_rings_close_with_their_volume() {
+    let big_r = 50.0;
+    let star: Vec<[f64; 2]> = (0..10)
+        .map(|i| {
+            let a = TAU * f64::from(i) / 10.0;
+            let r = if i % 2 == 0 { 8.0 } else { 2.0 };
+            [r * det::cos(a), r * det::sin(a)]
+        })
+        .collect();
+    let level = |x: f64, z: f64| vec![[-x, -z], [x, -z], [x, z], [-x, z]];
+    let outlines: [(&str, Vec<[f64; 2]>); 8] = [
+        ("square", level(5.0, 5.0)),
+        ("flat strip", level(10.0, 0.5)),
+        ("upright strip", level(0.5, 10.0)),
+        ("triangle", vec![[-5.0, -5.0], [5.0, -5.0], [0.0, 8.0]]),
+        ("sliver", vec![[-10.0, 0.0], [10.0, -0.5], [10.0, 0.5]]),
+        ("star", star),
+        (
+            "corner in",
+            vec![
+                [-8.0, -8.0],
+                [8.0, -8.0],
+                [8.0, -4.0],
+                [-4.0, -4.0],
+                [-4.0, 8.0],
+                [-8.0, 8.0],
+            ],
+        ),
+        (
+            "slot open upwards",
+            vec![
+                [-8.0, -8.0],
+                [8.0, -8.0],
+                [8.0, 8.0],
+                [1.0, 8.0],
+                [1.0, -4.0],
+                [-1.0, -4.0],
+                [-1.0, 8.0],
+                [-8.0, 8.0],
+            ],
+        ),
+    ];
+    for n in [3, 4, 5, 8] {
+        let degrees: Vec<f64> = (0..n)
+            .map(|k| 360.0 * f64::from(k) / f64::from(n))
+            .collect();
+        let unit: Vec<[f64; 2]> = degrees
+            .iter()
+            .map(|a| [det::cos(a.to_radians()), det::sin(a.to_radians())])
+            .collect();
+        let around = 2.0 * closed_spline_area(&unit);
+        for leant in [false, true] {
+            for (name, outline) in &outlines {
+                let what = format!("{name}, {n} sections, leant {leant}");
+                let (mut area, mut moment) = (0.0, 0.0);
+                for (i, p) in outline.iter().enumerate() {
+                    let q = outline[(i + 1) % outline.len()];
+                    let cross = p[0] * q[1] - q[0] * p[1];
+                    area += cross / 2.0;
+                    moment += (p[0] + q[0]) * cross / 6.0;
+                }
+                let corners: Vec<[f64; 2]> =
+                    outline.iter().map(|[x, up]| [big_r + x, *up]).collect();
+                let sections: Vec<Vec<Curve>> = degrees
+                    .iter()
+                    .map(|a| ring_outline(leant, *a, &corners))
+                    .collect();
+                let ring = ring_with_its_sheets_walls(&sections, &what);
+                let (v, volume) = (
+                    ring.volume(1e-10).unwrap(),
+                    around * (big_r * area + moment),
+                );
+                assert!(rel(v, volume) < 1e-6, "{what}: volume {v} ({volume})");
+                assert_eq!(faces(&ring), outline.len(), "{what}: a face a side");
+            }
+            // A half disc of radius 5 on a block 5 by 10, the block towards the axis: the area
+            // 50 + 12.5 π, the moment 2/3 · 5³ − 5² / 2 · 10.
+            let what = format!("half round, {n} sections, leant {leant}");
+            let sections: Vec<Vec<Curve>> = unit
+                .iter()
+                .map(|[c, s]| {
+                    let at = |x: f64, up: f64| {
+                        ring_place(leant, true, [(big_r + x) * c, (big_r + x) * s, up])
+                    };
+                    vec![
+                        line(at(-5.0, -5.0), at(0.0, -5.0)),
+                        Curve::Arc {
+                            center: at(0.0, 0.0),
+                            axis: ring_place(leant, false, [*s, -c, 0.0]),
+                            reference: ring_place(leant, false, [*c, *s, 0.0]),
+                            radius: 5.0,
+                            start: -FRAC_PI_2,
+                            end: FRAC_PI_2,
+                        },
+                        line(at(0.0, 5.0), at(-5.0, 5.0)),
+                        line(at(-5.0, 5.0), at(-5.0, -5.0)),
+                    ]
+                })
+                .collect();
+            let v = ring_with_its_sheets_walls(&sections, &what)
+                .volume(1e-10)
+                .unwrap();
+            let volume = around * (big_r * (50.0 + 12.5 * PI) + 250.0 / 3.0 - 125.0);
+            assert!(rel(v, volume) < 1e-6, "{what}: volume {v} ({volume})");
+        }
+    }
+}
+
+/// #34056: a ring that waves, in and out and up and down from each section to the next, closes: a
+/// level strip 8 by 4 at the radii 40 and 60 and the heights 6 and −6 in turn. By symmetry every
+/// step is as long as the next for each corner, so the knots are uniform, and a point `(x, ζ)` of
+/// the section goes along `P + x Q` at the height `Z + ζ`, `P` the spline through the sections'
+/// middles and `Q` that through the unit circle's points. So the volume is
+/// `∫∫∮ Q × (P' + x Q') du dx dζ = 32 ∮ Q × P' du` (the strip lies evenly about x = 0), and with
+/// `A` the area of a closed curve that is `32 (A(P + Q) − A(P − Q)) / 2`.
+#[test]
+fn a_waving_ring_closes_with_its_volume() {
+    for n in [4, 6] {
+        let radius = |k: usize| if k % 2 == 0 { 40.0 } else { 60.0 };
+        let round = |by: f64| -> f64 {
+            let points: Vec<[f64; 2]> = (0..n)
+                .map(|k| {
+                    let a = TAU * k as f64 / n as f64;
+                    [
+                        (radius(k) + by) * det::cos(a),
+                        (radius(k) + by) * det::sin(a),
+                    ]
+                })
+                .collect();
+            closed_spline_area(&points)
+        };
+        let volume = 32.0 * (round(1.0) - round(-1.0)) / 2.0;
+        for leant in [false, true] {
+            let sections: Vec<Vec<Curve>> = (0..n)
+                .map(|k| {
+                    let (r, up) = (radius(k), if k % 2 == 0 { 6.0 } else { -6.0 });
+                    let corners = [
+                        [r - 4.0, up - 2.0],
+                        [r + 4.0, up - 2.0],
+                        [r + 4.0, up + 2.0],
+                        [r - 4.0, up + 2.0],
+                    ];
+                    ring_outline(leant, 360.0 * k as f64 / n as f64, &corners)
+                })
+                .collect();
+            let what = format!("{n} sections, leant {leant}");
+            let v = ring_with_its_sheets_walls(&sections, &what)
+                .volume(1e-10)
+                .unwrap();
+            assert!(rel(v, volume) < 1e-6, "{what}: volume {v} ({volume})");
+        }
+    }
+}

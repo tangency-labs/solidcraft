@@ -13839,6 +13839,72 @@ fn a_closed_loft_ring_is_cut_and_saved_as_another_body() {
     assert!((again - cut).abs() < 1e-9 * cut, "{again} opened again, {cut} saved");
 }
 
+/// A sketch `name` on the upright plane at `degrees` round Z, `radius` from it: the outline through
+/// `corners`, each its distance out from there and its height.
+fn upright_outline(s: &mut Session, name: &str, radius: f64, degrees: f64, corners: &[[f64; 2]]) {
+    let (sin, cos) = cad_geom::det::sin_cos(degrees.to_radians());
+    let plane = json!({"origin": [radius * cos, radius * sin, 0], "x_dir": [cos, sin, 0], "y_dir": [0, 0, 1]});
+    run(s, "sketch.create", json!({"plane": plane, "name": name}));
+    run(s, "sketch.line", json!({"points": corners, "closed": true}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #34056: the plainest ring, level 10 mm squares at 0, 90, 180 and 270 degrees and 50 from the
+/// axis: its top and bottom are flat rings. The volume is the square's area times `2 A R`,
+/// `A = 61/20` as for the circles above: `100 · 305` = 30500 mm³. A cut of all above z = 2 leaves
+/// 7 of its 10 mm, and one of all beyond the plane x = 0 half of that, as the ring is alike on both
+/// sides of it: 10675 mm³.
+#[test]
+fn a_closed_loft_through_level_squares_is_a_ring_that_can_be_cut() {
+    let mut s = Session::default();
+    for k in 0..4 {
+        upright_outline(&mut s, &format!("Q{k}"), 50.0, 90.0 * f64::from(k), &[[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]]);
+    }
+    let sections = json!([{"sketch": "Q0"}, {"sketch": "Q1"}, {"sketch": "Q2"}, {"sketch": "Q3"}]);
+    run(&mut s, "solid.loft", json!({"sections": sections, "closed": true, "body_name": "Ring"}));
+    let sound = |s: &Session, what: &str, want: f64, faces: usize| {
+        let v = body_volume(s, "Ring");
+        assert!((v - want).abs() < 1e-6 * want, "{what}: {v} (want {want})");
+        let st = s.model.state();
+        let body = &st.body("Ring").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+        assert_eq!(solidcraft_kernel::measure(body).unwrap().faces, faces, "{what}");
+    };
+    sound(&s, "the ring", 30_500.0, 4);
+    run(&mut s, "solid.box", json!({"corner": [-100, -100, 2], "length": 200, "width": 200, "height": 20, "operation": "cut", "targets": ["Ring"]}));
+    sound(&s, "cut level", 21_350.0, 4);
+    run(&mut s, "solid.box", json!({"corner": [0, -100, -50], "length": 100, "width": 200, "height": 100, "operation": "cut", "targets": ["Ring"]}));
+    sound(&s, "cut upright", 10_675.0, 6);
+}
+
+/// #34056: a closed loft whose walls pass through each other is refused in the open loft's words,
+/// and nothing is added. A block 30 by 30, 100 from the axis, with a groove 15 deep, open outwards,
+/// its floor 10, 0.5, 0.5 and 0.5 mm wide at the four sections. The smooth curve through those
+/// widths falls to −0.556 on both sides of the third section (solidcore-ops' test of the same ring
+/// derives it). With 1.2 in place of 0.5 it stays above 0.222 and the ring is built.
+#[test]
+fn a_closed_loft_whose_walls_cross_is_refused_in_the_open_lofts_words() {
+    let mut s = Session::default();
+    for (set, narrow) in [("X", 0.5), ("O", 1.2)] {
+        for (k, floor) in [10.0, narrow, narrow, narrow].into_iter().enumerate() {
+            let w = floor / 2.0;
+            let corners = [[-15.0, -15.0], [15.0, -15.0], [15.0, -w - 5.0], [0.0, -w], [0.0, w], [15.0, w + 5.0], [15.0, 15.0], [-15.0, 15.0]];
+            upright_outline(&mut s, &format!("{set}{k}"), 100.0, 90.0 * k as f64, &corners);
+        }
+    }
+    let sections = |set: &str| (0..4).map(|k| json!({"sketch": format!("{set}{k}")})).collect::<Vec<_>>();
+    let features = s.doc.features.len();
+    for closed in [true, false] {
+        let e = s.execute("solid.loft", &json!({"sections": sections("X"), "closed": closed})).unwrap_err().to_string();
+        assert!(e.contains("loft walls cross between sections: widen the narrow section"), "closed {closed}: {e}");
+        assert_eq!(s.doc.features.len(), features, "closed {closed}: nothing added");
+    }
+    run(&mut s, "solid.loft", json!({"sections": sections("O"), "closed": true, "body_name": "Open"}));
+    let st = s.model.state();
+    let body = &st.body("Open").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
 /// #34056: what a closed loft refuses, each by name, and nothing is added: two sections (solidcore:
 /// they close only onto themselves), a point section, guide rails, ends above g0 (a closed loft
 /// has no ends) and the part between two sections.

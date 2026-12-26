@@ -3430,8 +3430,9 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
 /// [`Error::Refused`] for a closed loft ([`LoftEnd::Closed`]) of fewer than three sections, with a
-/// closed end beside another end, whose last section faces back from its first, or whose
-/// interpolated weights are not all above 0. A closed loft's sections are spaced by points on
+/// closed end beside another end, whose last section faces back from its first, whose
+/// interpolated weights are not all above 0, or whose walls cross or fold as [`loft`] refuses
+/// them. A closed loft's sections are spaced by points on
 /// them whatever `homogeneous_spacing` says: none was made before that spacing.
 pub fn loft_with_ends(
     sections: &[Vec<Curve>],
@@ -3466,7 +3467,8 @@ pub fn loft_with_ends(
 /// for an application that runs its sweeps on its own kernel.
 ///
 /// # Errors
-/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
+/// The kernel's, as it reports them (for a closed loft also those of [`loft`]'s checks on its
+/// walls); inside, [`Error::Argument`] for both ends free, a weight
 /// that is not a number above 0, an order outside 1 to [`LOFT_END_MOST_ORDER`] and a draft
 /// that is not a number within [`LOFT_END_MOST_DRAFT`].
 pub fn skin_with_ends(
@@ -3481,19 +3483,18 @@ pub fn skin_with_ends(
         Ok(e) => e,
         Err(e) => return Ok(Err(e)),
     };
-    create_skin_primitive_with_ends(
-        k,
-        counts,
-        curves,
-        3,
-        cap,
-        kernel_ends,
-        SkinStarts {
-            homogeneous_spacing,
-            ..SkinStarts::default()
-        },
-    )
-    .map(|r| Ok(r.brep))
+    let starts = SkinStarts {
+        homogeneous_spacing,
+        ..SkinStarts::default()
+    };
+    // Closing a loft loses none of the open loft's checks on its walls. The other ends don't ask
+    // for them: lofts whose walls cross were built and saved with those.
+    let skin = if ends == [LoftEnd::Closed; 2] {
+        create_loft_primitive(k, counts, curves, 3, cap, kernel_ends, starts)
+    } else {
+        create_skin_primitive_with_ends(k, counts, curves, 3, cap, kernel_ends, starts)
+    };
+    skin.map(|r| Ok(r.brep))
 }
 
 /// How near its section's plane (mm) an apex lies in it, for [`apex_above`]: a distance, the
