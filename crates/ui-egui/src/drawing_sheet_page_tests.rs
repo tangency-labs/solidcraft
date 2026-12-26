@@ -11151,9 +11151,38 @@ fn a_selected_notes_leader_bends_by_its_grips() {
     let one = h.app.session.doc.to_json();
     let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     drag_in_frames(&mut h, bend, egui::vec2(30.0, 40.0), 6);
-    h.frame_with(vec![esc]);
+    h.frame_with(vec![esc.clone()]);
     release(&mut h, bend + egui::vec2(30.0, 40.0));
     assert_eq!((h.app.session.doc.to_json(), view_tools::selected(&h.app, drawing)), (one.clone(), vec![note]), "Esc leaves it as it was");
+    // With the note's editor opened by hand Esc ends the drag too, at once, and the editor stays open for
+    // the next Esc.
+    crate::drawing_workspace::close_panel(&mut h.app);
+    crate::drawing_workspace::edit_object(&mut h.app, "note", note);
+    settle(&mut h);
+    let editor = || crate::scenario::rect_of("drawing:note:text").is_some();
+    let bend = grip("note_bend_0_0").unwrap();
+    drag_in_frames(&mut h, bend, egui::vec2(30.0, 40.0), 6);
+    assert_eq!(view_tools::bending(&h.app), Some(note));
+    h.frame_with(vec![esc.clone()]);
+    assert_eq!(view_tools::bending(&h.app), None, "Esc ends the drag before the button is let go");
+    release(&mut h, bend + egui::vec2(30.0, 40.0));
+    settle(&mut h);
+    assert_eq!((h.app.session.doc.to_json(), view_tools::selected(&h.app, drawing)), (one.clone(), vec![note]), "Esc leaves it as it was");
+    assert!(editor(), "the editor stays open");
+    // And with the keyboard in the editor's text, which a drag on the sheet leaves there.
+    let text = crate::scenario::rect_of("drawing:note:text").unwrap().center();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    drag_in_frames(&mut h, bend, egui::vec2(30.0, 40.0), 6);
+    assert!(h.ctx.egui_wants_keyboard_input(), "the text still has the keyboard");
+    h.frame_with(vec![esc.clone()]);
+    assert_eq!(view_tools::bending(&h.app), None, "Esc ends the drag with the keyboard in the text");
+    release(&mut h, bend + egui::vec2(30.0, 40.0));
+    settle(&mut h);
+    assert_eq!(h.app.session.doc.to_json(), one, "Esc leaves it as it was");
+    assert!(editor(), "the editor stays open");
+    h.frame_with(vec![esc]);
+    settle(&mut h);
+    assert!(!editor() && view_tools::selected(&h.app, drawing) == [note], "the next Esc closes it");
     // Moved into the bar, where the view is under it.
     let into = on_screen(200.0, 146.0);
     h.step(&json!({"drag": [{"handle": "note_bend_0_0"}, into], "steps": 6})).unwrap();

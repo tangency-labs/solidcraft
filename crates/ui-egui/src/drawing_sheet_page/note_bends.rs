@@ -198,7 +198,8 @@ fn bends_edit(note: u64, leader: usize, bends: &[[f64; 2]]) -> serde_json::Value
 /// ends it with the leader as it was.
 pub(super) fn drag(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Response, at: OnScreen, mut drag: Drag) -> Option<Drag> {
     let still_selected = matches!(app.session.selection.as_slice(), [Sel::Drawing { object, .. }] if *object == drag.note);
-    if drag.revision != app.session.revision || !still_selected {
+    // A drag leaves the keyboard in the note's text when it has it, and Esc comes here alone then.
+    if drag.revision != app.session.revision || !still_selected || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
         return None;
     }
     let Some(pointer) = super::view_tools::drag_point(ui, response) else {

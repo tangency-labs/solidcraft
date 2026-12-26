@@ -418,8 +418,13 @@ pub(super) fn clear(app: &mut SolveApp) -> bool {
     let tools = &mut app.drawing_workspace.page.view_tools;
     tools.snap = None;
     let region = tools.region.take().is_some();
-    let bend = tools.bend.take().is_some();
-    tools.drag.take().is_some() || region || bend
+    let bend = cancel_bend(app);
+    app.drawing_workspace.page.view_tools.drag.take().is_some() || region || bend
+}
+
+/// Drops the bend being dragged, its leader as it was. Whether one was.
+pub(super) fn cancel_bend(app: &mut SolveApp) -> bool {
+    app.drawing_workspace.page.view_tools.bend.take().is_some()
 }
 
 /// The note whose leader is being bent: its sheet's leader isn't lit then, only the one that follows

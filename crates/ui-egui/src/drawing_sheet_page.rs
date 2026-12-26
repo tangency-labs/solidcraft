@@ -552,6 +552,12 @@ pub(crate) fn clear_view_selection(app: &mut SolveApp) -> bool {
     view_tools::clear(app) || auto_marks::clear(app)
 }
 
+/// Esc while a note's leader is bent: the drag ends with the leader as it was, and the selection and an
+/// open panel stay for the next Esc. Whether one was.
+pub(crate) fn cancel_bend(app: &mut SolveApp) -> bool {
+    view_tools::cancel_bend(app)
+}
+
 /// The automatic centre mark or line under screen point `at` on the sheet the last frame drew,
 /// inside its view: `None` where something placed on the view is under the pointer (#34859).
 pub(crate) fn auto_mark_under(app: &SolveApp, at: Pos2) -> Option<drawing_scene::AutoMarkState> {
