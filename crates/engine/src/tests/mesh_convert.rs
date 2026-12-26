@@ -3515,3 +3515,22 @@ fn reconstruct_keeps_a_plate_under_a_shaft_with_its_end_cut_from_one_corner() {
     let (least, most) = (136_890.0 + frusta(&outline), 136_890.0 + PI * 45.0 * 45.0 * 55.0 + quarter_round(37.0, 8.0));
     assert!(got > least - 0.5 && got < most + 0.5, "shaft on a plate: {got}, not from {least} to {most}");
 }
+
+/// #39761: two cones on one ring through their three circles come back as that ring, and the conversion says that they may
+/// be cones. The first two turn as far on the ring as the steps round do, 16 round, which kept it quiet; the ring is 5.6 %
+/// under the cones. A cone beside the next two bends less than 2° from the ring, which kept it quiet too, 1 % under.
+/// A round of 7 mm in two rows with a shaft in line beside it is the round, and nothing is said.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_says_that_a_ring_may_be_two_cones() {
+    let (half_up, half_in) = (7.0 * std::f64::consts::FRAC_1_SQRT_2, 13.0 + 7.0 * std::f64::consts::FRAC_1_SQRT_2);
+    let as_the_steps = [(0.0, 8.7492), (7.7707, 12.3077), (13.6932, 18.7433)];
+    let nearly_in_line = [(0.0, 13.6268), (2.8967, 11.9453), (7.2598, 9.8106), (11.8897, 8.4445)];
+    let shaft = [(0.0, 20.0), (10.0, 20.0), (10.0 + half_up, half_in), (17.0, 13.0)];
+    for (rings, n, says) in [(&as_the_steps[..], 16, true), (&nearly_in_line[..], 36, true), (&shaft[..], 64, false)] {
+        for (_, faces, notes) in converted_and_told(rings, n, Some("0.05 mm"), false) {
+            let told = notes.iter().any(|n| n.contains("could also be two bands of cylinders or cones"));
+            assert_eq!((told, notes.len()), (says, usize::from(says)), "{rings:?}: {faces:?}, {notes:?}");
+        }
+    }
+}
