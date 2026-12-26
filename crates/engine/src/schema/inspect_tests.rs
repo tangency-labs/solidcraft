@@ -2177,6 +2177,35 @@ fn check_body_never_calls_a_body_sound_that_the_kernel_cannot_check() {
     assert_eq!(check_body(&mut s, json!({"bodies": ["Good"]}))["verdict"], "sound");
 }
 
+/// A body another kernel holds and cannot give has nothing here to measure. It is not checked, with
+/// that kernel's reason: neither sound nor at fault, and nothing is said of its edges.
+#[test]
+fn check_body_never_calls_a_body_sound_that_its_kernel_cannot_give() {
+    use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody};
+    #[derive(Debug)]
+    struct Unexported;
+    impl HeldBody for Unexported {
+        fn backend(&self) -> BackendId {
+            BackendId("unexported")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Err(BackendError::Exchange("no record here".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"}));
+    put(&mut s, "Elsewhere", solidcraft_kernel::Body::held(std::sync::Arc::new(Unexported)));
+    let r = check_body(&mut s, json!({}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&Value::Null, &json!(false)), "{r}");
+    assert_eq!(r["bodies"], json!([{"body": "Good", "closed": true, "errors": 0, "notes": 0, "findings": []}]));
+    let missing = r["not_checked"].as_array().unwrap();
+    assert_eq!((missing.len(), &missing[0]["body"]), (1, &json!("Elsewhere")), "{r}");
+    assert!(missing[0]["why"].as_str().unwrap().contains("no record here"), "{r}");
+}
+
 /// A mesh body is named as not checked, and a design that holds one has no verdict, though the box
 /// beside it has nothing wrong with it.
 #[test]
@@ -2262,34 +2291,99 @@ fn check_body_cancelled_anywhere_is_not_complete() {
     assert!(cancelled > 12, "cancelled at each edge at least: {cancelled}");
 }
 
+/// A watch that cancels `progress`, as a window's Cancel does, at the `n`th question.
+struct CancelsAt {
+    n: usize,
+    asked: std::sync::atomic::AtomicUsize,
+    progress: std::sync::Arc<solidcraft_doc::progress::Progress>,
+}
+
+impl solidcraft_kernel::watch::Watch for CancelsAt {
+    fn cancelled(&self) -> bool {
+        if self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == self.n {
+            self.progress.cancel();
+        }
+        self.progress.is_cancelled()
+    }
+    fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+}
+
+/// Cancelled at any point, the check answers with what it found until then and says that it was
+/// cancelled. A pad a hundredth thick on a block gives four edges 0.01 mm long and four faces that
+/// wide. The edges come first, then one face after the other.
+#[test]
+fn check_body_cancelled_keeps_what_it_found() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 0.01, "height": 5, "corner": [10, -0.01, 10], "operation": "join", "targets": ["Block"]}));
+    let whole = check_body(&mut s, json!({}));
+    let all = whole["bodies"][0]["findings"].as_array().unwrap().clone();
+    assert_eq!(all.len(), 8, "{whole}");
+    let (mut counts, mut n) = (Vec::new(), 0);
+    loop {
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        let watch = std::sync::Arc::new(CancelsAt { n, asked: Default::default(), progress: progress.clone() });
+        let answer = || solidcraft_kernel::watch::watching(watch, || s.execute("inspect.check_body", &json!({})));
+        let r = solidcraft_doc::progress::watch(progress.clone(), answer).unwrap_or_else(|e| panic!("from question {n}: {e}"));
+        if !progress.is_cancelled() {
+            assert_eq!(r, whole);
+            break;
+        }
+        assert_eq!((&r["verdict"], &r["complete"]), (&Value::Null, &json!(false)), "from question {n}: {r}");
+        assert_eq!(r["not_checked"], json!([{"body": "Block", "why": "the check was cancelled"}]), "from question {n}");
+        let found = r["bodies"][0]["findings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(found, all[..found.len()], "from question {n}");
+        counts.push(found.len());
+        // Every question at first, then further and further apart.
+        n += 1 + n / 50;
+    }
+    assert!(counts.is_sorted(), "{counts:?}");
+    counts.dedup();
+    assert_eq!(counts, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
 /// Measuring the faces and the edges of a body, stopped by the kernel's own token at any of its
-/// checks, says that it was stopped: never that a face or an edge could not be measured, and never
-/// a part of the answer as if it were the whole.
+/// checks, says that it was stopped, with the first of those it finds: never that a face or an edge
+/// could not be measured, and never a part of the answer as if it were the whole.
 #[test]
 fn measuring_a_body_stopped_anywhere_is_not_a_failed_measurement() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 5, "width": 0.01, "height": 5, "body_name": "Sheet"}));
     let state = s.model.state();
     let body = &state.bodies[0].body;
-    let faces = || solidcraft_kernel::narrow_faces(body, 0.05).map(|m| format!("{m:?}"));
-    let edges = || solidcraft_kernel::loose_edges(body, 0.01).map(|m| format!("{m:?}"));
-    let measures: [(&str, &dyn Fn() -> Result<String, String>); 2] = [("measuring the faces", &faces), ("measuring the edges", &edges)];
-    for (what, measure) in measures {
-        let whole = measure();
-        assert!(whole.as_ref().is_ok_and(|m| m.contains("failed: []")), "{whole:?}");
-        let (mut stopped, mut n) = (0, 1);
+    // How many are found, whether it was stopped, and all of the answer.
+    type Answer = (usize, bool, String);
+    fn read<T: std::fmt::Debug>(answer: Result<solidcraft_kernel::Measured<T>, String>) -> Result<Answer, String> {
+        answer.map(|m| {
+            assert!(m.failed.is_empty(), "{m:?}");
+            (m.found.len(), m.stopped, m.found.iter().map(|f| format!("{f:?};")).collect())
+        })
+    }
+    // The four sides of the sheet are 0.01 mm wide, and no edge lies off its faces.
+    let faces = || read(solidcraft_kernel::narrow_faces(body, 0.05));
+    let edges = || read(solidcraft_kernel::loose_edges(body, 0.01));
+    let measures: [(&str, usize, &dyn Fn() -> Result<Answer, String>); 2] = [("the faces", 4, &faces), ("the edges", 0, &edges)];
+    for (what, count, measure) in measures {
+        let whole = measure().unwrap();
+        assert_eq!((whole.0, whole.1), (count, false), "{whole:?}");
+        let (mut stopped, mut n) = (Vec::new(), 1);
         loop {
             let (answer, spent) = solidcraft_kernel::within_polls(n, measure);
+            let answer = answer.unwrap();
             if !spent {
                 assert_eq!(answer, whole);
                 break;
             }
-            assert_eq!(answer, Err(format!("the operation failed: {what} cancelled")), "at check {n}");
-            stopped += 1;
+            assert!(answer.1 && whole.2.starts_with(&answer.2), "{what}, at check {n}: {answer:?}");
+            stopped.push(answer.0);
             // Every check at first, then further and further apart.
             n += 1 + n / 20;
         }
-        assert!(stopped > 20, "{what}: stopped at {stopped} checks only");
+        assert!(stopped.len() > 20 && stopped.is_sorted(), "{what}: {stopped:?}");
+        // One more after the other. All of them only where a face without a finding comes last: the one
+        // it is stopped at is not among them.
+        stopped.dedup();
+        assert!(stopped.len() >= count.max(1) && stopped.iter().copied().eq(0..stopped.len()), "{what}: {stopped:?}");
     }
 }
 

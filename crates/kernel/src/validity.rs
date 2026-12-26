@@ -63,7 +63,7 @@ pub fn crossing(body: &Body) -> Result<Option<Crossing>, String> {
 /// ([`BodyChecks::narrow_faces`]). The build without solidcore measures nothing and says so.
 ///
 /// # Errors
-/// The record cannot be made, or the work was cancelled.
+/// The record cannot be made.
 pub fn narrow_faces(body: &Body, limit: f64) -> Result<Measured<NarrowFace>, String> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
@@ -78,7 +78,7 @@ pub fn narrow_faces(body: &Body, limit: f64) -> Result<Measured<NarrowFace>, Str
 /// so.
 ///
 /// # Errors
-/// The record cannot be made, or the work was cancelled.
+/// The record cannot be made or brought into the kernel, or that was cancelled.
 pub fn loose_edges(body: &Body, limit: f64) -> Result<Measured<LooseEdge>, String> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
