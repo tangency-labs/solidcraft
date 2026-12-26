@@ -84,6 +84,12 @@
 //!   on the other, and only a touch on both ends in 3D stays `Both`. When a point or the
 //!   scaled zero cannot be computed, upstream's type stands (no new error; unported,
 //!   cancelled and uncertified still propagate).
+//! - **The tip between two edges that leave one way (solidcore-native, #41230).**
+//!   `GetLoopCrossings` reads the turn from a sector's first to its second direction off those
+//!   two directions. Where the edges leave the vertex tangent to each other that turn is
+//!   nothing or everything by the last digits, and a curve arriving opposite the tip of a
+//!   crescent was read as inside its face. Such a sector is read from where its edges have
+//!   parted instead (`cusp_is_sliver`); where they do not say, upstream's reading stands.
 //! - **Recursion.** None.
 
 use super::p1::{missing_defect, EVAL_1ST};
@@ -625,6 +631,83 @@ fn vertexuse_compute_uv_sector<O: ClassObject, G: ClassGeometry<O>>(
         end_edge_uv_tan: io.end_edge_uv_tan,
         vertex_on_pole: io.vertex_on_pole,
     })
+}
+
+/// The greatest angle in radians between a sector's bounding directions at which its two edges
+/// are looked at past the vertex ([`cusp_is_sliver`]).
+const CUSP_ANG_RAD: f64 = 1e-3;
+
+/// solidcore-native (#41230): whether the sector whose two edges leave the vertex along one
+/// direction is the sliver between them (`Some(true)`) or all the turn but that sliver
+/// (`Some(false)`). The bounding directions agree there to rounding, so the turn from the first
+/// to the second is nothing or everything by their last digits. The edges are compared where
+/// they have parted instead, at equal distances from the vertex: the face lies between them
+/// when each edge is on the other's face side, and round the outside when neither is.
+///
+/// `None` (the caller keeps the turn the directions give) for a sector that is no cusp, for
+/// one edge used both ways, and where the edges do not part, or the two sides disagree, within
+/// the part looked at.
+fn cusp_is_sliver<O: ClassObject, G: ClassGeometry<O>>(
+    k: &Kernel,
+    geometry: &G,
+    sector: &UvSectorIo<O>,
+) -> Result<Option<bool>> {
+    let (Some(beg), Some(end)) = (sector.beg_edgeuse, sector.end_edgeuse) else {
+        return Ok(None);
+    };
+    let (beg_dir, end_dir) = (sector.beg_edge_uv_tan, sector.end_edge_uv_tan);
+    let across = beg_dir.x * end_dir.y - beg_dir.y * end_dir.x;
+    // written so that a direction that was never set (NaN) is no cusp
+    let cusp = beg_dir.dot(end_dir) > 0.0 && across.abs() < CUSP_ANG_RAD;
+    if sector.vertex_on_pole || !cusp {
+        return Ok(None);
+    }
+    let (beg_edge, end_edge) = (edgeuse_edge(geometry, beg)?, edgeuse_edge(geometry, end)?);
+    if beg_edge == end_edge {
+        return Ok(None);
+    }
+
+    // an edge's speed at the vertex, with its sign away from the vertex, and its length by it
+    let arm = |edge: O, param: f64| -> Result<(f64, f64)> {
+        let ivl = edge_interval(geometry, edge)?;
+        let speed = eval_pn(k, edge_curve(geometry, edge)?, param)?[1].length();
+        let away = if param < ivl.mid() { speed } else { -speed };
+        Ok((away, speed * ivl.length()))
+    };
+    let (beg_speed, beg_len) = arm(beg_edge, sector.beg_edge_param)?;
+    let (end_speed, end_len) = arm(end_edge, sector.end_edge_param)?;
+    let reach = beg_len.min(end_len);
+    if !(reach > 0.0 && reach.is_finite()) {
+        return Ok(None);
+    }
+
+    for fraction in [0.01, 0.02, 0.04, 0.08, 0.16] {
+        let step = fraction * reach;
+        let mut at = [(Vec3::ZERO, Vec3::ZERO); 2];
+        for ((edgeuse, param), (point, binormal)) in [
+            (beg, sector.beg_edge_param + step / beg_speed),
+            (end, sector.end_edge_param + step / end_speed),
+        ]
+        .into_iter()
+        .zip(&mut at)
+        {
+            edgeuse_evaluate_binormal(k, geometry, edgeuse, param, point, binormal)?;
+        }
+        let [(beg_point, beg_in), (end_point, end_in)] = at;
+        let gap = end_point - beg_point;
+        let (beg_side, end_side) = (beg_in.dot(gap), -end_in.dot(gap));
+        // parted sideways, not only shifted along each other
+        let parted = |side: f64| side.abs() > 0.5 * gap.length();
+        if is_degenerate_vec3(k, gap, None) || !parted(beg_side) || !parted(end_side) {
+            continue;
+        }
+        return Ok(match (beg_side > 0.0, end_side > 0.0) {
+            (true, true) => Some(true),
+            (false, false) => Some(false),
+            _ => None,
+        });
+    }
+    Ok(None)
 }
 
 // ---- seam sides (v1.0.1) -------------------------------------------------------------------
@@ -2089,18 +2172,25 @@ impl<O: ClassObject> CurveClassification<O> {
             // for every Vertex->Vertexuse - Compute UVSector Props
             let mut sectors = Vec::new();
             let mut sector_ivl_rad = Vec::new();
+            let mut slivers = Vec::new();
             for &vu in &vertexuses {
                 let sector = vertexuse_compute_uv_sector(c.k, c.geometry, vu)?;
                 let beg_rad = ccw_angle(sector.beg_edge_uv_tan)?;
                 let end_rad = ccw_angle(sector.end_edge_uv_tan)?;
                 let mut ivl = PeriodicExtent1d::full(TWO_PI);
                 ignore_status(ivl.set_min_max(beg_rad, end_rad, Some(TWO_PI), false))?;
+                slivers.push(cusp_is_sliver(c.k, c.geometry, &sector)?);
                 sectors.push(sector);
                 sector_ivl_rad.push(ivl);
             }
 
             // for every VertexSector - check arrival/departure SectorIvl-AngRad containment
-            for (sector, ivl_rad) in sectors.iter().zip(&sector_ivl_rad) {
+            for ((sector, ivl_rad), sliver) in sectors.iter().zip(&sector_ivl_rad).zip(&slivers) {
+                // a direction the tangency test below does not catch is outside a sliver
+                let holds = |ang_rad: f64| match sliver {
+                    Some(sliver) => !sliver,
+                    None => ivl_rad.contains_value(ang_rad),
+                };
                 let vertex_uv = sector.beg_edge_uv_point;
                 let beg_pn = Self::directional_pn(k, c, vertex_uv, sector.beg_edge_uv_tan)?;
                 let end_pn = Self::directional_pn(k, c, vertex_uv, sector.end_edge_uv_tan)?;
@@ -2168,7 +2258,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 let mut sector_depart = if depart_tangent {
                     CrvDirOnFaceType::On
                 } else if pole_contains_depart == CrvDirOnFaceType::In
-                    || (!sector.vertex_on_pole && ivl_rad.contains_value(depart_uv_ang_rad))
+                    || (!sector.vertex_on_pole && holds(depart_uv_ang_rad))
                 {
                     CrvDirOnFaceType::In
                 } else {
@@ -2177,7 +2267,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 let mut sector_arrive = if arrive_tangent {
                     CrvDirOnFaceType::On
                 } else if pole_contains_arrive == CrvDirOnFaceType::In
-                    || (!sector.vertex_on_pole && ivl_rad.contains_value(arrive_uv_ang_rad))
+                    || (!sector.vertex_on_pole && holds(arrive_uv_ang_rad))
                 {
                     CrvDirOnFaceType::In
                 } else {
