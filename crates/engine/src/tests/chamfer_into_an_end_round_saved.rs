@@ -66,6 +66,7 @@ fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
         asked["edges"] = json!([[-100, -8, 8]]);
         let why = s.execute("solid.chamfer", &asked).unwrap_err().to_string();
         assert!(!why.contains("that fits"), "{size}: {why}");
+        assert!(why.contains("SolidCraft can't build a chamfer of this size here") || why.contains("allow, at the edge"), "{size}: {why}");
         assert!(rel(volume(&mut s), before) < 1e-12, "{size}: the bar is as it was");
     }
     let why = s.execute("solid.chamfer", &json!({"edges": [[-100, -8, 0]], "distance": 40})).unwrap_err().to_string();
@@ -73,13 +74,13 @@ fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
 }
 
 /// #40078: beside a round of 2.18 on an end that leans 27 degrees the kernel fails on the chamfer
-/// without calling it too large. The refusal says what to do, not the kernel's status.
+/// without calling it too large. The refusal says so in plain words, not with the kernel's status.
 #[test]
-fn a_chamfer_that_fails_beside_its_end_round_says_what_to_do() {
+fn a_chamfer_that_fails_beside_its_end_round_says_so_plainly() {
     let mut s = bar_with_a_round_end(15.252_801_458_285_406, [1.853_151_823_842_267_3, -3.644_875, 8.0], 2.18);
     let asked = json!({"edges": [[-100, -8, 8]], "distance": 1.183, "angle": "63.6 deg"});
     let why = s.execute("solid.chamfer", &asked).unwrap_err().to_string();
-    assert!(why.contains("beside the round its edge runs on into; a smaller one may fit"), "{why}");
+    assert!(why.contains("can't build a chamfer of this size here, beside the round its edge runs on into"), "{why}");
     assert!(!why.contains("status"), "{why}");
 }
 

@@ -37110,10 +37110,23 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
-/// The refusal of a chamfer the kernel could not build beside a round its edge runs on into, where
-/// no smaller size was tried (#40078): what a person can do, in place of the kernel's own words.
-fn not_beside_its_round() -> kernel::KernelError {
-    kernel::KernelError::TooLarge("the chamfer can't be built at this size beside the round its edge runs on into; a smaller one may fit".into())
+/// The refusal `e` of a chamfer beside a round its edge runs on into, where no smaller size was
+/// tried (#40078). It says "larger than the faces beside its edges allow" only with the cause the
+/// kernel found after it, and names no size, as no build confirmed one. The kernel's bare "no room"
+/// and its own failures have no cause to give: SolidCraft can't build the size here, no more. The
+/// failure's code stays.
+fn refused_beside_its_round(e: kernel::KernelError) -> kernel::KernelError {
+    let code = kernel::failure::code_for(&e);
+    let refused = match e {
+        kernel::KernelError::TooLarge(why) => {
+            let why = kernel::without_fit_note(&why);
+            let found = why.split_once("larger than the faces beside its edges allow").is_none_or(|(_, cause)| cause.contains(": "));
+            found.then_some(kernel::KernelError::TooLarge(why))
+        }
+        _ => None,
+    };
+    let unknown = || kernel::KernelError::Failed("SolidCraft can't build a chamfer of this size here, beside the round its edge runs on into".into());
+    kernel::failure::with_code(refused.unwrap_or_else(unknown), code)
 }
 
 /// A chamfer, equal or by its second distance or angle, its first distance along the face `first`
@@ -37149,7 +37162,7 @@ fn chamfer_with(
                     return Err(e.into());
                 }
                 if unsearched() {
-                    return Err(not_beside_its_round().into());
+                    return Err(refused_beside_its_round(e).into());
                 }
                 match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
@@ -37165,11 +37178,10 @@ fn chamfer_with(
                     _ => return Err(e.into()),
                 }
             }
+            Err(e @ kernel::KernelError::TooLarge(_)) if unsearched() => return Err(refused_beside_its_round(e).into()),
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why))
-                if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off && !unsearched() =>
-            {
+            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
@@ -37196,10 +37208,7 @@ fn chamfer_with(
             other => other?,
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
-            // an estimate no build confirmed is not named
-            Err(kernel::KernelError::TooLarge(why)) if unsearched() => {
-                return Err(kernel::KernelError::TooLarge(kernel::without_fit_note(&why)).into());
-            }
+            Err(e @ kernel::KernelError::TooLarge(_)) if unsearched() => return Err(refused_beside_its_round(e).into()),
             Err(kernel::KernelError::TooLarge(why)) => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || kernel::chamfer_max_why(b, edges, d, hint)).into());
@@ -37213,7 +37222,7 @@ fn chamfer_with(
                     return Err(e.into());
                 }
                 if unsearched() {
-                    return Err(not_beside_its_round().into());
+                    return Err(refused_beside_its_round(e).into());
                 }
                 match kernel::chamfer_max_why(b, edges, d, None) {
                     Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
@@ -37228,6 +37237,26 @@ fn chamfer_with(
             other => other?,
         },
     })
+}
+
+#[cfg(test)]
+mod beside_a_round_tests {
+    use super::*;
+
+    /// #40078: "larger than the faces … allow" stays only with a cause after it, and no size is named.
+    #[test]
+    fn a_chamfer_is_called_too_large_only_where_the_kernel_found_why() {
+        let said = |why: &str| refused_beside_its_round(kernel::KernelError::TooLarge(why.into())).to_string();
+        let bare = "the chamfer is larger than the faces beside its edges allow";
+        let here = "SolidCraft can't build a chamfer of this size here";
+        assert!(said(bare).contains(here) && !said(bare).contains("larger"));
+        assert!(said(&format!("{bare}, at the edge at (1.000, 2.000, 3.000)")).contains(here));
+        assert!(said(&format!("{bare}; the largest distance that fits is 1.6 mm")).contains(here));
+        let why = format!("{bare}, at the edge at (1.000, 2.000, 3.000): a face curves tighter than the offset along it");
+        assert!(said(&why).contains(&why));
+        assert!(said(&format!("{why}; the largest distance that fits is 1.6 mm")).ends_with(&why));
+        assert!(refused_beside_its_round(kernel::KernelError::Failed("status 1001".into())).to_string().contains(here));
+    }
 }
 
 #[cfg(test)]
