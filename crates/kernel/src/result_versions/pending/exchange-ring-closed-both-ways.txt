@@ -1,0 +1,1 @@
+exchange: a STEP ring or tube on a spline surface whose ends meet within the file's uncertainty comes in as one closed solid with its volume, instead of open or with a wrong volume (#38635)
