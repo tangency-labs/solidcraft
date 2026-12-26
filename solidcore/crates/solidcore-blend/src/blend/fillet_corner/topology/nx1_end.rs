@@ -1788,7 +1788,9 @@ fn notch_split(
     // A concave round's End keeps its cap on one face, extended, unless N continued advances
     // into the filleted edge's run: under an overhang it does not (#3330)
     let into = if concave {
-        let Some(into) = tangent_leaving(k, target, ef, vertex)? else {
+        // (of length 1: the crossing's station is measured along it below)
+        let Some(into) = tangent_leaving(k, target, ef, vertex)?.and_then(|t| t.unitize().ok())
+        else {
             return Ok(None);
         };
         if out.dot(into) <= 0.0 {
