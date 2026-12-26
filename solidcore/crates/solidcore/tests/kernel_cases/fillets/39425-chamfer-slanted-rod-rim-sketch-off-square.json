@@ -1,0 +1,188 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b32": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b31"
+      ],
+      "params": {
+        "angle": 6.283185307179586,
+        "cap": true,
+        "direction": [
+          -0.6,
+          -0.0,
+          -0.8
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "profile": [
+          {
+            "line": {
+              "end": [
+                54.000000045,
+                -24.99999973,
+                72.00000006
+              ],
+              "start": [
+                4.5e-08,
+                -25.0,
+                6e-08
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                54.0,
+                0.0,
+                72.0
+              ],
+              "start": [
+                54.000000045,
+                -24.99999973,
+                72.00000006
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "start": [
+                54.0,
+                0.0,
+                72.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                4.5e-08,
+                -25.0,
+                6e-08
+              ],
+              "start": [
+                0.0,
+                0.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b32"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b34"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b34"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b37"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 1
+            }
+          ]
+        },
+        "kind": "chamfer",
+        "sizes": [
+          1.0
+        ],
+        "turn": "mitre"
+      }
+    }
+  ],
+  "case": "39425-chamfer-slanted-rod-rim-sketch-off-square",
+  "expected": {
+    "body_count": 1,
+    "faces": 4,
+    "method": "A square rod, pi 25^2 90, less the rim. The chamfer of 1 takes the triangle of the rim's corner and the two points 1 mm from it, turned round the axis (Pappus: 2 pi times its first moment). The sketch's lean of 3e-09 moves no point by more than that times its distance from the axis' foot, sqrt(25^2 + 90^2) = 93.4 mm, so over the rod's 17971 mm^2 the volume by less than 0.0051 mm^3, the tolerance.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "https://github.com/tangency-labs/solidcraft/issues/39425"
+    ],
+    "tolerance": {
+      "abs_mm": 0.0051
+    },
+    "volume_mm3": [
+      176637.089046,
+      176637.099246
+    ],
+    "what": "a 1 mm chamfer of the rim of a rod 25 mm in radius and 90 long revolved about the axis (0.6, 0, 0.8), its sketch plane off square to the axis by 3e-09: a cone with its apex about 8e9 mm away, whose rim was refused"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 5,
+      "faces": 4,
+      "vertices": 3
+    }
+  },
+  "records": "39425-chamfer-slanted-rod-rim-sketch-off-square.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b37"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 17970.84124286441,
+      "body_count": 1,
+      "edges": 5,
+      "faces": 4,
+      "vertices": 3,
+      "volume_mm3": 176637.09239561943
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "https://github.com/tangency-labs/solidcraft/issues/39425"
+  ],
+  "traced_ops": [
+    "revolve",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "a 1 mm chamfer of the rim of a rod 25 mm in radius and 90 long revolved about the axis (0.6, 0, 0.8), its sketch plane off square to the axis by 3e-09: a cone with its apex about 8e9 mm away, whose rim was refused",
+  "why_not": []
+}
