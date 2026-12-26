@@ -7105,6 +7105,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-ink"
+version = "0.71.0"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "solidcraft-math",
+]
+
+[[package]]
 name = "solidcraft-feature-mesh-fit"
 version = "0.73.0"
 dependencies = [
@@ -7606,6 +7615,7 @@ dependencies = [
  "solidcraft-feature-drawing",
  "solidcraft-feature-forms",
  "solidcraft-feature-frames",
+ "solidcraft-feature-ink",
  "solidcraft-feature-weld",
  "solidcraft-gpu",
  "solidcraft-io",
