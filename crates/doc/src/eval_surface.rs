@@ -931,7 +931,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         FeatureKind::SurfaceMatch { body, faces, target, edges, order } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
+            let own = st.body(target).cloned().ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
             if edges.is_empty() {
                 return Err(DocError::Invalid("a match needs a chain of the target's edges".into()));
             }
@@ -942,7 +942,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 crate::plain(faces)
             };
-            let made = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
+            // Read the target where it is shown from `body`, taking its saved edge picks with it
+            // (#36313).
+            let placed = shown_from(doc, &mb, &own, false)?;
+            let (tb, edge_points) = match &placed {
+                Some(m) => (st.body_in_frame(&own, m)?.body, edges.iter().map(|p| crate::apply_point(m, p.0)).collect::<Vec<_>>()),
+                None => (own.body.clone(), crate::plain(edges)),
+            };
+            let made = kernel::match_surface(&mb.body, &picked, &tb, &edge_points, *order)?;
             // The result is the rebuilt face alone: a body of several faces loses the others.
             let lost = mb.body.face_count().saturating_sub(made.face_count());
             if lost > 0 {

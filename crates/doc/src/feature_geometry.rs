@@ -138,6 +138,7 @@ impl FeatureKind {
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceMatch { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
             | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),

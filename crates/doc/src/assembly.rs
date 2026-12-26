@@ -828,43 +828,56 @@ impl FeatureKind {
 
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
-    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
-    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// #32918, or a Surface Match since #36313): each of those moves only with its body, by
+    /// `moved(body)` for a body that moves to the new component (re-expressed there), and stays as
+    /// it is kept for one that does not.
     /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
     /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
     /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too.
     pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
-        if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
-        {
-            for face in [a, b] {
-                if let Some(d) = moved(&face.body) {
-                    face.point.0 = apply_point(&d, face.point.0);
+        match self {
+            FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } => {
+                for face in [a, b] {
+                    if let Some(d) = moved(&face.body) {
+                        face.point.0 = apply_point(&d, face.point.0);
+                    }
                 }
             }
-            return;
-        }
-        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
-            return self.transform_geometry(m);
-        };
-        let sheet = moved(body);
-        if let Some(d) = sheet {
-            for e in edges.iter_mut() {
-                e.0 = apply_point(&d, e.0);
-            }
-        }
-        match up_to {
-            Some(crate::ExtendTo::Face(t)) => {
-                if let Some(d) = moved(&t.body) {
-                    t.point.0 = apply_point(&d, t.point.0);
-                }
-            }
-            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
-            Some(crate::ExtendTo::Plane(p)) => {
+            FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } => {
+                let sheet = moved(body);
                 if let Some(d) = sheet {
-                    map_plane_ref(&d, p);
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+                match up_to {
+                    Some(crate::ExtendTo::Face(t)) => {
+                        if let Some(d) = moved(&t.body) {
+                            t.point.0 = apply_point(&d, t.point.0);
+                        }
+                    }
+                    Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+                    Some(crate::ExtendTo::Plane(p)) => {
+                        if let Some(d) = sheet {
+                            map_plane_ref(&d, p);
+                        }
+                    }
+                    Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
                 }
             }
-            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+            FeatureKind::SurfaceMatch { body, faces, target, edges, .. } => {
+                if let Some(d) = moved(body) {
+                    for p in faces.iter_mut() {
+                        p.0 = apply_point(&d, p.0);
+                    }
+                }
+                if let Some(d) = moved(target) {
+                    for e in edges.iter_mut() {
+                        e.0 = apply_point(&d, e.0);
+                    }
+                }
+            }
+            _ => self.transform_geometry(m),
         }
     }
 
