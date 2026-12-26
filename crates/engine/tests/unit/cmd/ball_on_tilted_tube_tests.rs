@@ -219,3 +219,17 @@ fn a_ball_cut_to_two_slivers_by_a_tilted_tube_keeps_both_or_stays_whole() {
         }
     });
 }
+
+/// The ball stands out beside the tube in two slivers, 0.0006 mm at the thickest, and past its end.
+/// The exact circles left one sliver out, 0.00047 mm³. The volume is the sum of `Part::volumes`,
+/// split where the ball leaves the tube's end.
+#[test]
+fn a_ball_joined_near_the_end_of_a_tilted_tube_keeps_both_slivers() {
+    as_the_app(|| {
+        let part = Part { radius: 5.042, degrees: 0.9208, length: 28.441, ball: 28.391_570_239_116_586, turned: 0.120_057_545_874_944 };
+        let mut s = part.bodies();
+        run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Ball"], "operation": "join"}));
+        let got = volume(&mut s, "Tube");
+        assert!((got - 2_535.648_076_6).abs() < 0.000_05, "{got}");
+    });
+}
