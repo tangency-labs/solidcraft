@@ -225,7 +225,7 @@ fn lay_side_by_side(state: &mut ModelState, bodies: &[String], parts: &[(String,
     let mut measured: Vec<(Vec<usize>, Vec<Aabb3>)> = Vec::new();
     let mut whole = Vec::new();
     for (_, unit) in units {
-        let boxes: std::result::Result<Vec<Aabb3>, _> = unit.iter().filter_map(|i| state.bodies.get(*i)).map(|b| written_bounds(&b.body)).collect();
+        let boxes: std::result::Result<Vec<Aabb3>, _> = unit.iter().filter_map(|i| state.bodies.get(*i)).map(|b| b.body.written_bounds()).collect();
         match boxes {
             Ok(boxes) => {
                 whole.push(boxes.iter().fold(Aabb3::EMPTY, |all, one| all.union(one)));
@@ -255,16 +255,6 @@ fn lay_side_by_side(state: &mut ModelState, bodies: &[String], parts: &[(String,
         }
     }
     Some(rows)
-}
-
-/// The box of what a file holds of `body`. A mesh body's own box counts the vertices of the file it came
-/// from that no triangle uses too, and one of those below its triangles would lift them off the bed.
-fn written_bounds(body: &solidcraft_kernel::Body) -> std::result::Result<Aabb3, solidcraft_kernel::KernelError> {
-    let Some((points, triangles)) = body.triangle_mesh() else { return body.exact_bounds() };
-    Ok(triangles.iter().flatten().filter_map(|i| points.get(*i as usize)).fold(Aabb3::EMPTY, |mut all, p| {
-        all.add(*p);
-        all
-    }))
 }
 
 /// Move the bodies at `together` by `m`: all of them, or none when one can't be, as one part left
@@ -1190,18 +1180,36 @@ mod tests {
     /// as the triangles are.
     #[test]
     fn a_vertex_no_triangle_uses_does_not_move_the_part_it_came_with() {
+        assert_laid_out_as_written("loose", "400 0 -10\n", "", (5, 4));
+    }
+
+    /// Nor does a pair of triangles on the same corners that face apart, which the writers leave out (#36380 review):
+    /// here it hangs 10 mm under the part. Before, the part was written 10 mm above the bed, and the reply counted the
+    /// 400 mm the pair reaches.
+    #[test]
+    fn two_triangles_that_cancel_do_not_move_the_part_they_came_with() {
+        assert_laid_out_as_written("fold", "400 0 -10\n410 0 -10\n400 10 -10\n", "3 4 5 6\n3 4 6 5\n", (7, 6));
+    }
+
+    /// Imports a tetrahedron with `vertices` and `faces` of its file besides, which must keep `kept` (points, triangles),
+    /// and lays it out beside a box: both must stand on the bed in the file, [`SIDE_GAP`] apart, and the reply must give the
+    /// size of what the file holds.
+    fn assert_laid_out_as_written(tag: &str, vertices: &str, faces: &str, kept: (usize, usize)) {
         let mut s = Session::default();
-        let path = temp_path("loose-in", "Tetra.ply");
-        let head = "ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\nproperty float z\nelement face 4\nproperty list uchar int vertex_indices\nend_header\n";
-        let body = "0 0 0\n30 0 0\n0 30 0\n0 0 30\n400 0 -10\n3 0 2 1\n3 0 1 3\n3 1 2 3\n3 0 3 2\n";
+        let path = temp_path(&format!("{tag}-in"), "Tetra.ply");
+        let head = format!(
+            "ply\nformat ascii 1.0\nelement vertex {}\nproperty float x\nproperty float y\nproperty float z\nelement face {}\nproperty list uchar int vertex_indices\nend_header\n",
+            kept.0, kept.1
+        );
+        let body = format!("0 0 0\n30 0 0\n0 30 0\n0 0 30\n{vertices}3 0 2 1\n3 0 1 3\n3 1 2 3\n3 0 3 2\n{faces}");
         std::fs::write(&path, format!("{head}{body}")).unwrap();
         run(&mut s, "file.insert_mesh", json!({"path": path}));
         let state = s.world_state().unwrap();
-        let (points, _) = state.bodies[0].body.triangle_mesh().expect("a mesh body");
-        assert_eq!(points.len(), 5, "the loose vertex is kept with the body");
+        let (points, triangles) = state.bodies[0].body.triangle_mesh().expect("a mesh body");
+        assert_eq!((points.len(), triangles.len()), kept, "the body keeps what its file held");
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [60, 0, 0], "operation": "new", "body_name": "Tile"}));
-        for (id, file) in [("file.export_stl", "loose.stl"), ("file.export_3mf", "loose.3mf")] {
-            let path = temp_path("loose", file);
+        for (id, file) in [("file.export_stl", "laid.stl"), ("file.export_3mf", "laid.3mf")] {
+            let path = temp_path(tag, file);
             let r = run(&mut s, id, json!({"path": path, "side_by_side": true}));
             let parts = shells(&path);
             let [(a, _), (b, _)] = parts.as_slice() else { panic!("{id}: {parts:?}") };

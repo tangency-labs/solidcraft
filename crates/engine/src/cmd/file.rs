@@ -5631,8 +5631,8 @@ thread_local! {
 }
 
 /// The bodies that `warnings` tell as left out of the file: each such warning is the body's name,
-/// `: skipped: ` and why. A name may hold those words too, so it is looked up among the design's: the
-/// longest one the warning begins with.
+/// `: skipped: ` and why. A name may hold those words too, so the body a warning is about is looked up first, among the
+/// design's: the longest name it begins with. Only what is said of that body tells whether it was left out.
 fn skipped_from_warnings(s: &Session, warnings: &[String]) -> Result<Vec<String>> {
     const SKIPPED: &str = ": skipped: ";
     if !warnings.iter().any(|w| w.contains(SKIPPED)) {
@@ -5640,10 +5640,12 @@ fn skipped_from_warnings(s: &Session, warnings: &[String]) -> Result<Vec<String>
     }
     let state = s.world_state()?;
     let told = |w: &String| {
-        let (first, _) = w.split_once(SKIPPED)?;
-        let begins = |name: &&str| w.strip_prefix(*name).is_some_and(|rest| rest.starts_with(SKIPPED));
-        let name = state.bodies.iter().map(|b| b.name.as_str()).filter(begins).max_by_key(|name| name.len());
-        Some(name.unwrap_or(first).to_string())
+        let about = |name: &&str| w.strip_prefix(*name).is_some_and(|rest| rest.starts_with(": "));
+        match state.bodies.iter().map(|b| b.name.as_str()).filter(about).max_by_key(|name| name.len()) {
+            Some(name) => w.get(name.len()..)?.starts_with(SKIPPED).then(|| name.to_string()),
+            // (of no body by that name: a body written under another one)
+            None => w.split_once(SKIPPED).map(|(first, _)| first.to_string()),
+        }
     };
     Ok(warnings.iter().filter_map(told).collect())
 }
@@ -9542,6 +9544,23 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(r["format"], "Urdf");
         assert!(std::fs::read_to_string(at("robot.urdf")).unwrap().contains("<robot"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A body's name may hold the words that tell of a body left out (#36380 review). An ordinary warning about it is not
+    /// one of those: before, the body named by its beginning, or none, was given as skipped and taken off the layout.
+    #[test]
+    fn a_warning_about_a_body_named_like_one_left_out_skips_nobody() {
+        let mut s = Session::default();
+        for name in ["Tip", "Tip: skipped: twice"] {
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+            let made = s.world_state().unwrap().bodies.last().unwrap().name.clone();
+            s.execute("body.rename", &json!({"body": made, "name": name})).unwrap();
+        }
+        let told = |warning: &str| skipped_from_warnings(&s, &[warning.to_string()]).unwrap();
+        assert!(told("Tip: skipped: twice: 2 open edges").is_empty(), "it is in the file, with open edges");
+        assert_eq!(told("Tip: skipped: twice: skipped: meshing failed"), ["Tip: skipped: twice"]);
+        assert_eq!(told("Tip: skipped: meshing failed"), ["Tip"]);
+        assert!(told("Tip: 2 open edges").is_empty());
     }
 
     /// A URDF or MJCF export cancelled while its files are made writes none of them, neither the

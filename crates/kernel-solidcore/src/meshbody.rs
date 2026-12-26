@@ -323,6 +323,34 @@ impl Body {
     pub fn triangle_mesh(&self) -> Option<(&[Vec3], &[[u32; 3]])> {
         self.mesh.as_ref().map(|m| (m.positions.as_slice(), m.triangles.as_slice()))
     }
+
+    /// The box of what a file of triangles holds of the body: [`Body::exact_bounds`], and for a mesh body the box of the
+    /// triangles alone. Its own box counts every vertex of the file it came from, also one that no triangle uses, or
+    /// that only two triangles facing apart on the same corners use: a fold of no area, which the STL and 3MF writers leave out.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`], and for a mesh body with no triangle left.
+    pub fn written_bounds(&self) -> Result<Aabb3> {
+        let Some((points, triangles)) = self.triangle_mesh() else { return self.exact_bounds() };
+        // On each three corners, the triangles that run one way round less those that run the other.
+        let mut left: HashMap<[u32; 3], i64> = HashMap::with_capacity(triangles.len());
+        for &[a, b, c] in triangles {
+            let mut corners = [a, b, c];
+            corners.sort_unstable();
+            let [low, middle, _] = corners;
+            let forward = [(a, b), (b, c), (c, a)].contains(&(low, middle));
+            *left.entry(corners).or_default() += if forward { 1 } else { -1 };
+        }
+        let mut whole = Aabb3::EMPTY;
+        for p in left.iter().filter(|(_, n)| **n != 0).flat_map(|(corners, _)| corners).filter_map(|i| points.get(*i as usize)) {
+            whole.add(*p);
+        }
+        if whole.is_empty() {
+            return Err(KernelError::Invalid("the mesh has no triangle to write".into()));
+        }
+        Ok(whole)
+    }
+
     /// Shading metadata independent of the mesh body's certified geometric triangles.
     pub fn triangle_corner_normals(&self) -> Option<&[[Vec3; 3]]> {
         self.mesh.as_ref().map(|m| m.corner_normals.as_slice())

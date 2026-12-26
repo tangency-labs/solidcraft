@@ -329,6 +329,14 @@ impl Body {
         }
     }
 
+    /// The box of what a file of triangles holds of the body: its exact box, as the stub build makes no mesh body.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn written_bounds(&self) -> Result<cad_geom::Aabb3> {
+        self.exact_bounds()
+    }
+
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
     ///
     /// # Errors
