@@ -7,6 +7,7 @@
 //! constants; they still bound profiles and take constraints and dimensions like any curve.
 
 use cad_geom::det::DetMath;
+use cad_geom::edge_ends::same_place;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
@@ -20,10 +21,15 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_kept.rs"]
+mod kept;
 #[path = "link_loops.rs"]
 mod loops;
 #[path = "link_rebuild.rs"]
 mod rebuild;
+
+pub use kept::NameNow;
+
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
@@ -186,7 +192,9 @@ pub enum LinkSource {
     /// goes on along the face's surface continued until the curve ends (#34823); without, it
     /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
     /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
-    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it. `fitted_turns`: where the curve
+    /// turns behind the face is told on the fitted projection alone, which can lose a part of it
+    /// (a design saved by 0.70.0, whose curves stay as they were made).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -198,6 +206,8 @@ pub enum LinkSource {
         past_edge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fitted_turns: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
@@ -245,19 +255,15 @@ pub enum LinkSource {
         /// Bold or italic, alignment, spacing and the curve the text follows.
         #[serde(default, skip_serializing_if = "crate::text::TextStyle::is_plain")]
         style: crate::text::TextStyle,
-        /// The expressions behind the numbers above that were typed as expressions (boxed: most
-        /// texts have none, and the other links stay small).
+        /// The expressions behind the values above (boxed so other links stay small).
         #[serde(default, skip_serializing_if = "TextExprs::is_empty")]
         exprs: Box<TextExprs>,
     },
 }
 
-/// The expressions behind a text's numbers that were typed as expressions: its place (`x`, `y`),
-/// its height, its angle and its spacing (`letter_spacing` in mm, `line_spacing` a factor); and behind its words (`text`), an expression of the design's text
-/// parameters. A number or text without an expression is the one typed. The numbers and words
-/// of `LinkSource::Text` are what the expressions gave last: the document evaluates them against
-/// its parameters before the text's outlines are rebuilt (`Document::apply_text_values`), and
-/// the sketch crate, which knows no parameters, only keeps them.
+/// Expressions behind a text's position, height, angle, spacing, words and font family.
+/// `LinkSource::Text` keeps the last values. The document evaluates the expressions against
+/// its parameters before rebuilding the outlines (`Document::apply_text_values`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextExprs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +281,9 @@ pub struct TextExprs {
     /// The words: text parameters and quoted texts joined by `+` (`Label + '-L'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Name of the text parameter that supplies the font family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 impl TextExprs {
@@ -282,8 +291,13 @@ impl TextExprs {
         *self == TextExprs::default()
     }
 
-    /// The expressions of numbers set, each with what it sets (the words' expression is of
-    /// texts, not numbers: [`TextExprs::text`]).
+    /// Whether only the font family follows a parameter (position, size, angle, spacing and words
+    /// are all stored literally).
+    pub fn has_only_font(&self) -> bool {
+        matches!(self, Self { x: None, y: None, height: None, angle: None, letter_spacing: None, line_spacing: None, text: None, font: Some(_) })
+    }
+
+    /// The numeric expressions and the values they control.
     pub fn list(&self) -> Vec<(&'static str, &String)> {
         [
             ("Text X", &self.x),
@@ -991,7 +1005,7 @@ fn same_shape(a: &LCurve, b: &LCurve) -> bool {
 
 /// Whether two readings of a linked point are the same point: within [`same_geometry`]'s tolerance.
 fn near_point(p: Vec2, q: Vec2) -> bool {
-    p.dist(q) <= SAME_TOL * (1.0 + p.len().max(q.len()))
+    same_place(p, q, SAME_TOL)
 }
 
 /// How far (relative) a re-read link may move and still be the same geometry.
@@ -1592,14 +1606,15 @@ impl Sketch {
             .collect()
     }
 
-    /// The expressions of the words of the sketch's texts (of text parameters).
+    /// Text expressions for the words and font families of the sketch's texts.
     pub fn text_word_exprs(&self) -> Vec<&String> {
         self.links
             .iter()
             .filter_map(|l| match &l.source {
-                LinkSource::Text { exprs, .. } => exprs.text.as_ref(),
+                LinkSource::Text { exprs, .. } => Some(exprs),
                 _ => None,
             })
+            .flat_map(|e| e.text.iter().chain(&e.font))
             .collect()
     }
 
@@ -1608,9 +1623,10 @@ impl Sketch {
         self.links
             .iter_mut()
             .filter_map(|l| match &mut l.source {
-                LinkSource::Text { exprs, .. } => exprs.text.as_mut(),
+                LinkSource::Text { exprs, .. } => Some(exprs),
                 _ => None,
             })
+            .flat_map(|e| e.text.iter_mut().chain(&mut e.font))
             .collect()
     }
 
@@ -1798,12 +1814,14 @@ impl Sketch {
     }
 
     /// The index of the first linked curve lying on `c` of `lay`: lines with either end first,
-    /// circles by centre and radius, arcs by centre and ends; other curves never match.
+    /// circles by centre and radius, arcs by centre and ends; other curves never match. What is only
+    /// kept for a dimension ([`Link::kept_from`]) shows nothing.
     fn linked_curve_on(&self, lay: &Layout, c: &LCurve) -> Option<usize> {
         let at = |i: usize| self.points.get(i).map(|p| p.pos);
         let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
+        let kept: Vec<&str> = self.links.iter().filter(|l| l.kept_from().is_some()).map(|l| l.id.as_str()).collect();
         self.curves.iter().position(|k| {
-            k.link.is_some()
+            k.link.as_deref().is_some_and(|link| !kept.contains(&link))
                 && match (c, &k.kind) {
                     (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => {
                         (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p)))

@@ -232,6 +232,27 @@ pub(super) fn cancel_press(app: &mut SolveApp) {
     app.forms_prototype.selection.pending = None;
     app.forms_prototype.selection.blocked_drag = None;
 }
+/// How the picked points of an open Edit Face grow on the face's net.
+#[derive(Clone, Copy)]
+pub(super) enum NetGrowth {
+    Rows,
+    Columns,
+    Region,
+}
+/// The picked points of an open Edit Face, grown on the face's net.
+pub(super) fn grow_on_net(app: &mut SolveApp, growth: NetGrowth) {
+    use solidcraft_engine::forms_prototype::NetLine;
+    let Some(source) = app.session.forms_prototype.as_ref().and_then(|form| form.edit_face.as_ref()) else { return };
+    let picked: BTreeSet<usize> = app.forms_prototype.selected.iter().copied().collect();
+    let grown = match growth {
+        NetGrowth::Rows => source.whole_lines(&picked, NetLine::Row),
+        NetGrowth::Columns => source.whole_lines(&picked, NetLine::Column),
+        NetGrowth::Region => source.region(&picked),
+    };
+    app.forms_prototype.elements = grown.into_iter().map(Element::Vertex).collect();
+    app.forms_prototype.pivot = None;
+    sync(app);
+}
 pub(super) fn expand(app: &mut SolveApp, connected: bool) {
     let Some(form) = &app.session.forms_prototype else { return };
     let mut selected = app.forms_prototype.elements.clone();

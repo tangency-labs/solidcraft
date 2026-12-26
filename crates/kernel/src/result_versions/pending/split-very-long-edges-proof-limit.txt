@@ -1,0 +1,1 @@
+split: an edge of more than 4,096 knots can get another tolerance: the proof of how far a new trim lies from it stops at a number of pieces, and the measured distance is taken where they run out (#37409)
