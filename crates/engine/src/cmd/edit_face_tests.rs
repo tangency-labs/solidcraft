@@ -233,6 +233,53 @@ fn round_cornered_strips_round_a_rim_with_an_inside_corner_are_as_wide_as_asked(
     assert_eq!(st.body.face_count(), 7, "four strips and three cones");
 }
 
+/// `ruled-rim-with-an-inside-corner-0.72.0.sc`: the strip above, saved by the 0.72.0 release CLI,
+/// 397.355 mm². Opened, it is kept as saved and said to have come out differently; Undo shows it as
+/// wide as asked.
+#[test]
+fn a_rim_strip_saved_by_0_72_0_opens_as_saved_and_undo_shows_it_as_wide_as_asked() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-rim-with-an-inside-corner-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("St came out differently"), "{said}");
+    let area = |s: &Session| s.world_state().unwrap().body("St").unwrap().measure().unwrap().area;
+    assert!((area(&s) - 397.355).abs() < 1e-2, "kept as saved: {}", area(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((area(&s) - 30.2341).abs() < 0.01, "rebuilt: {}", area(&s));
+}
+
+/// `ruled-strip-used-up-between-corners-0.72.0.sc`, saved by the 0.72.0 release CLI: three strips
+/// (`Lip1`, body `Lip`) 15 wide at 50 degrees along three curves, the middle one short and between
+/// two inside corners. It is used up at 8.944 wide, so this version refuses the strips by the corner;
+/// 0.72.0 made 876.933 mm² of them. The design opens with the strip it was saved with, says that the
+/// step no longer builds and why, and keeps the strip when it is saved and opened again. If it is
+/// computed again, the strip stays or its step is counted as failed: it never goes without a word.
+#[test]
+fn a_strip_whose_corner_is_now_refused_opens_as_saved_and_says_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-strip-used-up-between-corners-0.72.0.sc");
+    let lip = |s: &Session| s.world_state().unwrap().body("Lip").map(|b| b.measure().unwrap().area);
+    let kept = |s: &Session| lip(s).is_some_and(|a| (a - 876.9333).abs() < 1e-3);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(kept(&s), "shown as saved: {:?}", lip(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Lip1 built when this design was saved and no longer builds"), "{said}");
+    assert!(said.contains("overlap at the corner at") && said.contains("can't be cut back there"), "{said}");
+    assert!(kept(&s), "kept as saved: {:?}, {said}", lip(&s));
+
+    let again = std::env::temp_dir().join(format!("ruled-strip-used-up-{}.sc", std::process::id()));
+    run(&mut s, "file.save", json!({"path": again}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": again}));
+    let said = opened.settle_recheck(true).join(" ");
+    let _ = std::fs::remove_file(&again);
+    assert!(kept(&opened), "saved and opened again: {:?}, {said}", lip(&opened));
+
+    let r = run(&mut opened, "timeline.compute_all", json!({}));
+    assert!(kept(&opened) || r["errors"].as_u64().is_some_and(|n| n > 0), "{:?} after {r}", lip(&opened));
+}
+
 /// An inner point moved: the edited net is the old one with that point displaced and every other
 /// point (each side's row with it) where it was, one face as before, and undo takes it back.
 #[test]
