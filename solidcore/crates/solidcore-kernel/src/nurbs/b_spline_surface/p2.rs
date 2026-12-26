@@ -728,6 +728,14 @@ impl BSplineSurface {
     /// centre (WR-103); here an arc whose centre is farther than `tol_3d` from the first arc's is refused with
     /// `SM_ERR` after the radius test.
     ///
+    /// Not upstream: the axis runs through the generator's own centre, so the sphere is the
+    /// generator's circle revolved, a sphere to the rounding of its points. About another
+    /// arc's centre, as upstream builds it, it is off every sphere by as far as that centre
+    /// is from the generator's, and the arcs' centres are apart by the rounding of how they
+    /// were made: a rounded offset's edge round ended 3.1e-12 off the corner of a block
+    /// grown by 0.005 mm, and the sphere read off its ball then disagreed with the ball
+    /// beyond the surface check's tolerance.
+    ///
     /// # Errors
     ///
     /// `SM_ERR` unless there are exactly three arcs of a common center and radius
@@ -767,12 +775,14 @@ impl BSplineSurface {
         let first_centre = first.frame.origin();
         let mut ref_frame = first.frame;
         let mut gen_curve_index = 0usize;
+        // the generator's own centre and radius (not upstream: the sphere's, below)
+        let mut gen_circle = (first_centre, rad);
 
         // extract Sphere Params from Arc shapes
         let mut angle_span = first.end_deg - first.start_deg;
         // (upstream's `rOrigin` is a reference into `sRefFrame`, which every later `IsArc`
-        // overwrites: the centre is read from the current frame at each use, WR-103. The
-        // copy above is read by the common-centre check.)
+        // overwrites, WR-103. The copy above is read by the common-centre check, and the
+        // sphere is built about the generator's own centre.)
 
         // for all other input arcs - check for Compatible centers and radii
         for i in 1..total_curves {
@@ -811,6 +821,7 @@ impl BSplineSurface {
             if angle_span1 > angle_span {
                 gen_curve_index = i; // Will choose the largest arc as generator curve
                 angle_span = angle_span1;
+                gen_circle = (a.frame.origin(), a.radius);
             }
         }
         let (mut start_ang, mut end_ang) = (0.0, 0.0);
@@ -916,8 +927,10 @@ impl BSplineSurface {
             ));
         }
 
-        // Define ZAxis in same general direction as sRefZAxis
-        let mut z_axis = ref_frame.origin() - non_common_pnt;
+        // Define ZAxis in same general direction as sRefZAxis (not upstream: through the
+        // generator's centre, not the last examined arc's)
+        let (centre, gen_radius) = gen_circle;
+        let mut z_axis = centre - non_common_pnt;
         if z_axis.dot(ref_z_axis) < 0.0 {
             z_axis = -z_axis;
         }
@@ -941,7 +954,7 @@ impl BSplineSurface {
         let other_end = if from_pole { end1 } else { st1 };
         let reach = far_side_reach(
             k,
-            ref_frame.origin(),
+            centre,
             non_common_pnt,
             other_end,
             arc(second_largest),
@@ -951,8 +964,8 @@ impl BSplineSurface {
         let gen_nurb = match reach {
             Some(reach) => {
                 longer = run_on_generator(
-                    ref_frame.origin(),
-                    rad,
+                    centre,
+                    gen_radius,
                     non_common_pnt,
                     other_end,
                     from_pole,
@@ -962,15 +975,8 @@ impl BSplineSurface {
             }
             None => gen_nurb,
         };
-        let sphere = Self::create_surf_of_revolution(
-            k,
-            gen_nurb,
-            ref_frame.origin(),
-            z_axis,
-            angle_span,
-            false,
-            None,
-        )?;
+        let sphere =
+            Self::create_surf_of_revolution(k, gen_nurb, centre, z_axis, angle_span, false, None)?;
         Ok(SphereFromArcs {
             ccw_arcs,
             orients,
@@ -2367,6 +2373,93 @@ mod tests {
                 assert!(
                     (d - 5.0).abs() <= 1e-9 * d.abs().max(5.0),
                     "{uv:?}: {d} from {first_centre:?}"
+                );
+            }
+        }
+    }
+
+    /// A corner ball's three arcs whose centres are a hair apart, as a rounded offset's are:
+    /// there the end arc of an edge's round sat 3.1e-12 off the corner (#38842). The arcs
+    /// below are of radius `r` about `centre`: the generator, 120 degrees in the plane of the
+    /// centre, and two quarter turns from its ends up to the pole, the second moved `delta`
+    /// along z. The sphere is the generator revolved about an axis through the generator's
+    /// own centre, so it lies on the sphere of that circle, `r` about `centre`, to the
+    /// rounding of its points: a few hundred ulps of their coordinates, under `256 EPSILON
+    /// (|centre| + r)`. Revolved about the moved arc's centre, it was `delta` off any sphere,
+    /// and the sphere read off it disagreed with it past the surface check's tolerance
+    /// (`SmSurfOfRevolution` test 3 or 8). The generator is given first, second and third;
+    /// second or third, the moved arc comes first, so a sphere about the first arc's centre,
+    /// not the generator's, is `delta` off too.
+    #[test]
+    fn a_sphere_from_arcs_a_hair_apart_is_its_generators_sphere() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        let k = Kernel::default();
+        for (centre, r, delta) in [
+            (Vec3::new(1.0, 2.0, 3.0), 0.5, 1e-9),
+            (
+                Vec3::new(-0.287_544_659_710_284_15, 2.824, 3.593),
+                0.005,
+                3.1e-12,
+            ),
+        ] {
+            let at = |a: f64| {
+                [
+                    centre.x + r * det::cos(a),
+                    centre.y + r * det::sin(a),
+                    centre.z,
+                ]
+            };
+            let (end, half) = (120.0_f64.to_radians(), 60.0_f64.to_radians());
+            let far = r / det::cos(half);
+            let corner = [
+                centre.x + far * det::cos(half),
+                centre.y + far * det::sin(half),
+                centre.z,
+            ];
+            let generator = arc3(at(0.0), corner, det::cos(half), at(end));
+            // a quarter turn from the point at angle `a` to the pole, moved `dz` along z
+            let up = |a: f64, dz: f64| {
+                let p = at(a);
+                let pole = [centre.x, centre.y, centre.z + r + dz];
+                let c = [p[0], p[1], centre.z + r + dz];
+                arc3(
+                    [p[0], p[1], p[2] + dz],
+                    c,
+                    std::f64::consts::FRAC_1_SQRT_2,
+                    pole,
+                )
+            };
+            let (first, moved) = (up(0.0, 0.0), up(end, delta));
+            let orders = [
+                [generator.clone(), first.clone(), moved.clone()],
+                [moved.clone(), generator.clone(), first.clone()],
+                [moved, first, generator],
+            ];
+            for (order, arcs) in orders.iter().enumerate() {
+                let made = BSplineSurface::create_sphere_from_arcs(&k, arcs, 1e-6).unwrap();
+                let rounding = 256.0 * f64::EPSILON * (centre.length() + r);
+                let domain = made.sphere.natural_uv_domain();
+                for i in 0..=6 {
+                    for j in 0..=6 {
+                        let uv = domain.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
+                        let off = made.sphere.evaluate_point(uv).unwrap().distance(centre) - r;
+                        assert!(
+                            off.abs() <= rounding,
+                            "r {r}, order {order} at {uv:?}: {off:e} off its sphere"
+                        );
+                    }
+                }
+                let found =
+                    crate::surface::sphere::Sphere::is_nurb_surface_sphere(&k, &made.sphere, 1.0)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("r {r}, order {order}: no sphere read off it"));
+                let mut reports = AssertArray::new();
+                let surface = crate::surface::surface::Surface::from(found);
+                let valid = surface.assert_valid(&k, Some(&mut reports), 2, ObjectKey(1));
+                assert!(
+                    valid.unwrap(),
+                    "r {r}, order {order}: {:?}",
+                    reports.reports()
                 );
             }
         }

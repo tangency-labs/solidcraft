@@ -2795,6 +2795,7 @@ mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
+mod hair_offset_cut_saved;
 mod hole_across_two_breaks_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;

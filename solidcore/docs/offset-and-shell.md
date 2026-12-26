@@ -751,7 +751,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `a_shell_beside_a_slight_turn_builds_at_every_wall`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
-with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
+with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`). A vertex bounded
+by three arcs gets the largest of them revolved about that arc's own centre
+(`BSplineSurface::create_sphere_from_arcs`), so its form is a sphere to its rounding even where the
+arcs' centres are apart by theirs (an edge's round on a slanted side can end a few 1e-12 off the
+corner), and the sphere read off the form agrees with it.
 
 ## 6. Local operations: moved faces and drafts
 

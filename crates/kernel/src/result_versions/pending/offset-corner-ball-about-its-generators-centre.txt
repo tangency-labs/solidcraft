@@ -1,0 +1,1 @@
+offset: a rounded offset's corner ball is its largest arc revolved about that arc's own centre, a sphere that agrees with the sphere read off it (#38842)

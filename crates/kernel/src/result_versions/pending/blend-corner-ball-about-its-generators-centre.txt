@@ -1,0 +1,1 @@
+blend: a fillet corner made as a sphere through its three arcs is the largest arc revolved about that arc's own centre (#38842)

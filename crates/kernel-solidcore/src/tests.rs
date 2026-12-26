@@ -1242,6 +1242,35 @@ fn a_regular_tetrahedron_grown_keeps_tight_edges_at_its_corner_balls() {
     assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
 }
 
+/// #38842: triangular blocks grown by a hair with rounded edges, as Combine grows a cut's tool
+/// (`offset_tool`, every face, the distance as the radius). The first is the issue's, 0.005; the
+/// second a block of the issue's run grown by 0.0001. A corner ball was its largest arc turned
+/// about the centre of another, the end arc of an edge's round a few 1e-12 off the corner, so it
+/// was off every sphere and the check refused it (`SmSurfOfRevolution` test 3, 6.0e-12 against
+/// 4.6e-12, and test 8, 7.2e-11 against 3.1e-11). The grown block is the prism's parallel body; Steiner's formula with
+/// the triangle's area `A` and perimeter `P`, the height `h` and the distance `d` gives
+/// `V = A h + (2 A + P h) d + (pi h + P pi / 2) d^2 + 4 pi d^3 / 3`: the side edges turn by
+/// `pi` less the triangle's angles (`2 pi` in all) and the six cap edges by `pi / 2` each.
+#[test]
+fn a_triangular_block_grown_by_a_hair_passes_the_check_at_its_corner_balls() {
+    let side = |a: Vec2, b: Vec2| ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt();
+    for (b, c, h, d) in [
+        (Vec2::new(6.781, 0.0), Vec2::new(-0.287_544_659_710_284_15, 2.824), 3.593, 0.005),
+        (Vec2::new(6.028, 0.0), Vec2::new(0.927_506_481_283_082_4, 4.093), 2.066, 0.0001),
+    ] {
+        let region = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, b, c]), holes: vec![] };
+        let block = extrude(&Plane::XY, &[region], 0.0, h).unwrap().pop().unwrap();
+        let grown = offset_tool(&block, None, d, Some(d)).unwrap_or_else(|e| panic!("{d}: {e}"));
+        if let crate::validation::DecodedCheck::Refused(why) = crate::validation::check_decoded("SMLib offset", grown.record()).unwrap() {
+            panic!("{d}: {why}");
+        }
+        let (area, perimeter) = ((b.x * c.y - b.y * c.x) / 2.0, side(Vec2::ZERO, b) + side(b, c) + side(c, Vec2::ZERO));
+        let want = area * h + (2.0 * area + perimeter * h) * d + (PI * h + perimeter * PI / 2.0) * d * d + 4.0 * PI * d * d * d / 3.0;
+        let m = measure(&grown).unwrap();
+        assert!(rel(m.volume, want) < 1e-9, "{d}: V {} vs {want}", m.volume);
+    }
+}
+
 /// The regular tetrahedron of the test above filleted r = 1 on all six edges, the fillet's
 /// rolling-ball corners at its four corners (the corner balls the change above builds, here
 /// through the blend). Its inradius is sqrt 3, so every point of it more than 1 inside lies in
