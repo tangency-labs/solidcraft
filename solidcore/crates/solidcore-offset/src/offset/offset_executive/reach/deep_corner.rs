@@ -18,8 +18,8 @@
 //! is farther than the wall from c, and what lies past W' farther still.
 //!
 //! Only planes are read, and only faces that are inset. The case is decided from the input's
-//! planes. Where the corner's inset stays short of W', or the strip is wide enough already,
-//! nothing changes.
+//! planes. Nothing is changed where the corner's inset stays short of W', where the strip is wide
+//! enough already, or where an edge of the floor turns round in the inset ([`turns_round`]).
 //!
 //! Bounds: no recursion; each floor's corners against its walls.
 
@@ -40,6 +40,8 @@ struct Side {
     at: Vec3,
     /// The direction in the floor out of it, across the edge.
     outward: Vec3,
+    /// Whether the face is open: it stays where it is.
+    open: bool,
 }
 
 /// `p` moved into the material by `d`.
@@ -51,8 +53,8 @@ fn moved(p: Plane, d: f64) -> Tangent {
     }
 }
 
-/// The side of the floor `q` across `edgeuse`; `None` where the face there is not a plane or
-/// is open, or the edge has more than two faces.
+/// The side of the floor `q` across `edgeuse`; `None` where the face there is not a plane, or
+/// the edge has more than two faces.
 fn side(
     k: &Kernel,
     b: &mut Brep,
@@ -63,9 +65,6 @@ fn side(
     let Some((e, face)) = neighbour(b, q, edgeuse)? else {
         return Ok(None);
     };
-    if open.contains(&face) {
-        return Ok(None);
-    }
     let Some(plane) = plane(b, face)? else {
         return Ok(None);
     };
@@ -78,6 +77,7 @@ fn side(
         plane,
         at: own.point,
         outward: -own.binormal,
+        open: open.contains(&face),
     }))
 }
 
@@ -144,9 +144,16 @@ pub(in crate::offset) fn walls_past_deep_corners(
     };
     let (mut walls, mut corners) = (Vec::new(), Vec::new());
     for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
-        let mut down: Vec<(EdgeuseId, Option<Side>)> = Vec::new();
+        let mut around: Vec<(EdgeuseId, Option<Side>)> = Vec::new();
         for edgeuse in loopuse::edgeuses(b, lu, None, None)? {
-            let found = side(k, b, q, edgeuse, open)?;
+            around.push((edgeuse, side(k, b, q, edgeuse, open)?));
+        }
+        if turns_round(b, &around, moved(floor, d), d, tangent_sine)? {
+            return Ok(Vec::new());
+        }
+        let mut down: Vec<(EdgeuseId, Option<Side>)> = Vec::new();
+        for (edgeuse, found) in around {
+            let found = found.filter(|s| !s.open);
             let steep = found
                 .as_ref()
                 .map_or(0.0, |s| s.plane.normal.dot(s.outward));
@@ -210,6 +217,41 @@ pub(in crate::offset) fn walls_past_deep_corners(
         }
     }
     Ok(past)
+}
+
+/// Whether an edge of the floor's loop `around` runs the other way in the inset by `d`, on the
+/// floor's inset `floor`: its two ends, each where the insets of the edge's own side and the next
+/// one meet, have passed each other. An edge with a side that is no plane is not asked.
+///
+/// The loop of the floor's inset is then not the floor's own outline any more, and the walls that
+/// are carried on beside it can cut off what is no corner of a deeper pocket: a cavity closed
+/// there can leave a wall that is too thin.
+fn turns_round(
+    b: &Brep,
+    around: &[(EdgeuseId, Option<Side>)],
+    floor: Tangent,
+    d: f64,
+    tangent_sine: f64,
+) -> Result<bool> {
+    let inset = |s: &Side| moved(s.plane, if s.open { 0.0 } else { d });
+    // each corner between an edge and the next: where it is, and where it is in the inset
+    let mut corners = Vec::new();
+    for ((ua, a), (ub, c)) in around.iter().zip(around.iter().cycle().skip(1)) {
+        let (Some(a), Some(c)) = (a, c) else {
+            corners.push(None);
+            continue;
+        };
+        let new = corner_of(inset(a), inset(c), floor, tangent_sine);
+        corners.push(match (shared_vertex(b, *ua, *ub)?, new) {
+            (Some(at), Some(new)) => Some((b.vertex(at)?.point, new)),
+            _ => None,
+        });
+    }
+    // the corner before an edge is the one after the edge before it
+    let before = corners.iter().cycle().skip(corners.len().saturating_sub(1));
+    Ok(before.zip(&corners).any(|(from, to)| {
+        matches!((from, to), (Some((p, x)), Some((q, y))) if (*q - *p).dot(*y - *x) < 0.0)
+    }))
 }
 
 /// The vertex that the consecutive edge uses `a` and `c` of a loop share.

@@ -382,3 +382,39 @@ fn a_deeper_pockets_corner_that_passes_the_wall_beside_it_is_cut_off_to_its_floo
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Two pockets whose outlines cross twice near a corner of the higher one: in the inset one side
+/// of its floor turns round there, and a corner of the deeper pocket passes the wall at the other
+/// end. Were the wall carried on to the deeper floor alone, the shell would come out 13.8 too
+/// small, 0.63 of the wall thick beside the higher pocket's corner. So the shell is refused, or
+/// what is left is the body less its hollow (but for the deeper pocket's corner, cut off with the
+/// wall whole, 0.5).
+#[test]
+fn two_pockets_whose_corners_pass_each_other_get_no_thin_wall() {
+    let wall = 1.9;
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let block = [[0.0, 0.0], [140.0, 0.0], [140.0, 90.0], [0.0, 90.0]];
+    let higher = [
+        [56.664, 53.479],
+        [89.323, 54.207],
+        [89.077, 65.263],
+        [56.417, 64.535],
+    ];
+    let deeper = [
+        [76.368, 25.757],
+        [88.327, 53.658],
+        [63.632, 64.243],
+        [51.673, 36.342],
+    ];
+    let mut body = prism(&block, 0.0, 24.0);
+    let mut hollow = prism(&moved_in(&block, wall), 0.0, 24.0 - wall);
+    for (pocket, floor) in [(higher, 18.2), (deeper, 11.3)] {
+        body = less(body, prism(&pocket, floor, 24.0 - floor));
+        let grown = moved_in(&pocket, -wall);
+        hollow = less(hollow, prism(&grown, floor - wall, 24.0 - floor + wall));
+    }
+    let want = body.volume(1e-10).unwrap() - hollow.volume(1e-10).unwrap();
+    if let Ok(got) = shelled(&body, [2.0, 2.0, 0.0], wall) {
+        assert!((got - want).abs() < 1.0, "{got}, not {want}");
+    }
+}
