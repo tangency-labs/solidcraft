@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Drawing",
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature|weld_annotation, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame, datum feature or weld annotation that can't be drawn, a flat pattern view that leaves its perforations' holes out, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it, or a note whose text, or a parts list whose outline, has a view's lines or fills in it, the note's own view included: a note's leader, a view's blank paper and a view shaded without its edges don't count; why lists the views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame, datum feature or weld annotation's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
+    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature|weld_annotation, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame, datum feature or weld annotation that can't be drawn, a flat pattern view that leaves its perforations' holes out, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it, or a note or placed symbol whose text, or a parts list whose outline, has a view's lines or fills in it, the note's or symbol's own view included: a note's leader, a symbol's lines, a view's blank paper and a view shaded without its edges don't count; why lists the views' ids in numeric order; edge and corner contact is allowed), overlapping_tables (a balloon with its circle or leader inside a parts list's outline, or a note or placed symbol whose text lies on a line or a text of a parts list, or whose lines or fills run through a text of one: a note or symbol on the blank paper of a cell doesn't count; why lists the parts lists' ids in numeric order), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame, datum feature or weld annotation's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
@@ -182,6 +182,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
         }
     }
     out.extend(over_views(sheet, &shown.scene));
+    out.extend(over_lists(sheet, &shown.scene));
     // A dimension drawn over another view than its own, by its lines and its texts' ink: what an
     // ordinate set that finds no place clear of the other views is left doing.
     for group in shown.scene.groups.iter().filter(|group| group.kind == ObjectKind::Dimension) {
@@ -208,10 +209,11 @@ fn drawn_over(item: &Item, fonts: &[Font], area: &Aabb2) -> bool {
     }
 }
 
-/// The notes and parts lists on `scene` that lie over what a view draws ([`draws_in`]), each once,
-/// naming the views in numeric id order (#34905). A note counts by the ink of each of its texts, so
-/// its leader may cross its view; a parts list by its outline. Unlike a dimension, a note is held
-/// to its own view too, and only to its lines: a view's box holds blank paper that a note may use.
+/// The notes, placed symbols and parts lists on `scene` that lie over what a view draws ([`draws_in`]),
+/// each once, naming the views in numeric id order (#34905). A note or a symbol counts by the ink of
+/// each of its texts, so a note's leader may cross its view and a symbol's lines may lie on the line
+/// they mark; a parts list by its outline. Unlike a dimension, a note or a symbol is held to its own
+/// view too, and only to its lines: a view's box holds blank paper that a note may use.
 fn over_views(sheet: u64, scene: &Scene) -> Vec<Finding> {
     let bounds = |group: &Group| crate::drawing_scene::group_bounds(group, &scene.fonts);
     let mut views: Vec<_> = scene.groups.iter().filter(|group| group.kind == ObjectKind::View).map(|view| (view, bounds(view))).collect();
@@ -219,10 +221,8 @@ fn over_views(sheet: u64, scene: &Scene) -> Vec<Finding> {
     let mut out = Vec::new();
     for group in &scene.groups {
         let (kind, areas): (_, Vec<Aabb2>) = match group.kind {
-            ObjectKind::Note => {
-                let texts = group.items.iter().filter(|item| matches!(item, Item::Text(_)));
-                (CheckedKind::Note, texts.map(|text| crate::drawing_scene::item_bounds(text, &scene.fonts)).collect())
-            }
+            ObjectKind::Note => (CheckedKind::Note, text_areas(group, &scene.fonts)),
+            ObjectKind::PlacedSymbol => (CheckedKind::Symbol, text_areas(group, &scene.fonts)),
             ObjectKind::PartsList => (CheckedKind::Table, vec![bounds(group)]),
             _ => continue,
         };
@@ -239,10 +239,68 @@ fn over_views(sheet: u64, scene: &Scene) -> Vec<Finding> {
     out
 }
 
-/// Whether `view` draws a line or a fill inside `area`, not only along its edge: what is left of them
+/// The balloons, notes and placed symbols on `scene` drawn over a parts list, each once, naming the
+/// lists in numeric id order (#34905). A balloon belongs beside a list, so its circle or its leader
+/// anywhere inside the list's outline counts. A note or a symbol may be put in a list on purpose, as a
+/// remark in a cell: it counts only where one makes the other hard to read, a text of its own on a line
+/// or a text of the list, or its lines or fills through a text of the list.
+fn over_lists(sheet: u64, scene: &Scene) -> Vec<Finding> {
+    let bounds = |group: &Group| crate::drawing_scene::group_bounds(group, &scene.fonts);
+    let lists = scene.groups.iter().filter(|group| group.kind == ObjectKind::PartsList);
+    let mut lists: Vec<_> = lists.map(|list| (list, bounds(list), text_areas(list, &scene.fonts))).collect();
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    lists.sort_unstable_by_key(|(list, ..)| list.object);
+    let mut out = Vec::new();
+    for group in &scene.groups {
+        let kind = match group.kind {
+            ObjectKind::Balloon => CheckedKind::Balloon,
+            ObjectKind::Note => CheckedKind::Note,
+            ObjectKind::PlacedSymbol => CheckedKind::Symbol,
+            _ => continue,
+        };
+        let (reach, texts) = (bounds(group), text_areas(group, &scene.fonts));
+        let over: Vec<_> = lists
+            .iter()
+            .filter(|(_, outline, _)| outline.meets(&reach))
+            .filter(|(list, outline, words)| {
+                if kind == CheckedKind::Balloon {
+                    return draws_in(group, outline);
+                }
+                texts.iter().any(|text| draws_in(list, text) || words.iter().any(|word| shares_area(word, text)))
+                    || words.iter().any(|word| word.meets(&reach) && draws_in(group, word))
+            })
+            .map(|(list, ..)| ids::encode(list.object))
+            .collect();
+        if !over.is_empty() {
+            let why = format!("it is drawn over parts lists: {}", over.join(", "));
+            out.push(finding(FindingKind::OverlappingTables, sheet, object(kind, group.object), why));
+        }
+    }
+    out
+}
+
+/// The paper the texts of `group` take: the box round each one's ink, or the box round each of its
+/// glyphs when it is set at a slant, whose one box would hold the blank paper on both sides of it.
+fn text_areas(group: &Group, fonts: &[Font]) -> Vec<Aabb2> {
+    use solidcraft_geom::{paper::text::font_in, prelude::*};
+    let mut areas = Vec::new();
+    for item in &group.items {
+        let Item::Text(run) = item else { continue };
+        let quarters = run.angle / std::f64::consts::FRAC_PI_2;
+        match font_in(fonts, &run.font).filter(|_| (quarters - quarters.round()).abs() > EPS) {
+            Some(font) => areas.extend(run.outlines(font).map(|ring| ring.segs.iter().fold(Aabb2::EMPTY, |ink, seg| ink.union(&seg.bounds())))),
+            None => areas.push(crate::drawing_scene::item_bounds(item, fonts)),
+        }
+    }
+    areas
+}
+
+/// Whether `group` draws a line or a fill inside `area`, not only along its edge: what is left of them
 /// cut to it, so an arc counts where it runs and not by the box round it. A picture doesn't count:
 /// its rectangle holds the blank paper round the part too.
-fn draws_in(view: &Group, area: &Aabb2) -> bool {
+fn draws_in(group: &Group, area: &Aabb2) -> bool {
     use solidcraft_geom::paper::{Clip, clip::clipped};
     // The cut keeps what lies along its edge within EPS.
     let inside = area.inflated(-2.0 * EPS);
@@ -253,12 +311,12 @@ fn draws_in(view: &Group, area: &Aabb2) -> bool {
         Item::Stroke { .. } | Item::Fill { .. } => crate::drawing_scene::item_bounds(item, &[]).meets(&inside),
         Item::Text(_) | Item::Picture(_) => false,
     };
-    let items: Vec<Item> = view.items.iter().filter(near).cloned().collect();
+    let items: Vec<Item> = group.items.iter().filter(near).cloned().collect();
     if items.is_empty() {
         return false;
     }
     // Refused is a fill that crosses the area's edge or lies round it, or a curve too close along it.
-    let near = Group { object: view.object, kind: view.kind, items };
+    let near = Group { object: group.object, kind: group.kind, items };
     !clipped(&near, &Clip::Rect { min: inside.min, max: inside.max }).is_ok_and(|cut| cut.items.is_empty())
 }
 
