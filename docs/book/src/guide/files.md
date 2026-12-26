@@ -129,6 +129,10 @@ receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File â€
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
 
+A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
+holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
+printing, export the body as 3MF.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with
