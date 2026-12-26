@@ -5415,10 +5415,10 @@ mod tests {
         let write_0_72_0 = |dir: &std::path::Path, name: &str, doc: &solidcraft_doc::Document, saved: &mut solidcraft_doc::SavedModel| {
             if let Some(features) = saved.records["features"].as_array_mut() {
                 for feature in features {
-                    if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
-                        if let Some(v) = tag.get("make").and_then(Value::as_u64) {
-                            tag.insert("make".into(), json!(v.saturating_sub(1)));
-                        }
+                    if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut)
+                        && let Some(v) = tag.get("make").and_then(Value::as_u64)
+                    {
+                        tag.insert("make".into(), json!(v.saturating_sub(1)));
                     }
                 }
             }
