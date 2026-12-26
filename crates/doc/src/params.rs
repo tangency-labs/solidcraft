@@ -1126,8 +1126,10 @@ impl Document {
     /// favorite?}]`): existing ones are updated, new ones added, all checked before anything
     /// changes. A `favorite` column or field, which export writes, sets or clears the favourite mark.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
-        let rows: Vec<ImportRow> = if text.trim_start().starts_with('[') {
-            let v: serde_json::Value = serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
+        // An editor may put a byte order mark in front of a JSON list; it is not part of the JSON.
+        let json = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let rows: Vec<ImportRow> = if json.trim_start().starts_with('[') {
+            let v: serde_json::Value = serde_json::from_str(json).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
             v.as_array()
                 .ok_or_else(|| DocError::Invalid("parameters JSON must be a list".into()))?
                 .iter()
