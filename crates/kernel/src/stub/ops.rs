@@ -1179,6 +1179,15 @@ pub fn overlapping_piece_pairs(_pieces: &[Body]) -> Vec<[usize; 2]> {
     unanswered("overlapping_piece_pairs", Vec::new())
 }
 
+/// Whether the pieces of each of `pairs` touch: not known of any, no exact face being available
+/// without a kernel.
+///
+/// # Errors
+/// Never, in the stub build.
+pub fn pieces_touch(_pieces: &[Body], pairs: &[[usize; 2]]) -> Result<Vec<Option<bool>>> {
+    unanswered("pieces_touch", Ok(vec![None; pairs.len()]))
+}
+
 /// `transform_matrix` for showing a body where an assembly places it (world placement).
 ///
 /// # Errors

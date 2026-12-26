@@ -38,9 +38,6 @@ use solidcore::query::face_normal_angle::{
     normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
 };
 use solidcore::topology::brep::mirror::transform_matrix;
-use solidcore::topology::brep::p3::{
-    brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
-};
 use solidcore::topology::brep::{
     outward_solid_failure, solid_allowing_kinks_failure, validity_allowing_kinks, KinkedValidity,
 };
@@ -48,7 +45,6 @@ use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::face::p4 as face_p4;
 use solidcore::topology::loopuse::loop_edges;
-use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::{edge, face, vertex};
 use solidcore::topology::{Brep, BrepId, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 use solidcore::{Kernel, Point3, Vec3};
@@ -61,7 +57,6 @@ use crate::session::{
     answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body,
     with_body_rays, Answer, Note,
 };
-use crate::split::copies_of;
 use crate::{Error, Result};
 
 impl Answer for Vec<q::EdgeFaceGapSample> {}
@@ -1133,6 +1128,82 @@ pub fn line_meets_box(
     q::line_meets_box(min, max, origin, dir, share).map_err(status)
 }
 
+/// A body whose faces are measured against those of others, one pair after another. The kernel
+/// measures on a copy of the body, made at the first measurement and kept for the rest with the
+/// trims and search trees the solves make on it: bodies measured in any number of pairs are
+/// copied once each. The body itself is left unchanged.
+#[derive(Debug)]
+pub struct MeasuredFaces<'b> {
+    body: &'b Body,
+    order: &'b Order,
+    /// The copy; `None` before the first measurement and after one that failed part way.
+    copy: Option<q::FaceMeasure>,
+}
+
+impl<'b> MeasuredFaces<'b> {
+    /// `body`, with its record order, to measure; nothing is copied yet.
+    #[must_use]
+    pub const fn new(body: &'b Body, order: &'b Order) -> Self {
+        Self {
+            body,
+            order,
+            copy: None,
+        }
+    }
+
+    /// The kernel's ids of the faces `faces`.
+    fn ids(&self, faces: &[usize]) -> Result<Vec<FaceId>> {
+        if faces.is_empty() {
+            return Err(Error::Argument);
+        }
+        faces.iter().map(|f| order::face(self.order, *f)).collect()
+    }
+
+    /// The kept copy, or a new one of the body as it is now.
+    fn take_copy(&mut self, k: &Kernel) -> solidcore::Result<q::FaceMeasure> {
+        match self.copy.take() {
+            Some(copy) => Ok(copy),
+            None => q::FaceMeasure::of(k, &self.body.lock()),
+        }
+    }
+
+    /// The closest points between the faces `faces` of this body and `other_faces` of `other`,
+    /// which may be the same body. The kernel solves both faces' interiors, edges and vertices
+    /// on their exact geometry.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an empty selection or an index past the faces; the kernel's
+    /// error when copying, solving or evaluating either witness fails.
+    pub fn closest(
+        &mut self,
+        faces: &[usize],
+        other: &mut MeasuredFaces<'_>,
+        other_faces: &[usize],
+    ) -> Result<MembersClosest> {
+        let (first, second) = (self.ids(faces)?, other.ids(other_faces)?);
+        if self.body.is_poisoned() || other.body.is_poisoned() {
+            return Err(Error::Internal(
+                "closest_faces: a body was left unfinished by an earlier panic".into(),
+            ));
+        }
+        run_on(
+            "closest_faces",
+            &[("first", self.body), ("second", other.body)],
+            |k| {
+                // (one body is locked at a time, so the two may be one)
+                let (mut a, mut b) = (self.take_copy(k)?, other.take_copy(k)?);
+                let c = q::closest_between_faces(k, (&mut a, &first), (&mut b, &second))?;
+                (self.copy, other.copy) = (Some(a), Some(b));
+                Ok(MembersClosest {
+                    distance: c.distance,
+                    from: array(c.on_probe),
+                    to: array(c.on_members),
+                })
+            },
+        )
+    }
+}
+
 impl Body {
     /// Mass properties at `relative_accuracy` (the kernel's rule: finite and positive, clamped
     /// to [1e-8, 1e-1]): the sum over the body's material regions, so several lumps, or lumps
@@ -1938,11 +2009,11 @@ impl Body {
 
     /// The closest points between selected trimmed faces of two bodies. The kernel solves
     /// both faces' interiors, edges and vertices on their exact geometry. The bodies may be
-    /// the same body; their geometry and record orders are left unchanged.
+    /// the same body; their geometry and record orders are left unchanged. A caller with several
+    /// pairs to measure keeps a [`MeasuredFaces`] of each body instead, which this makes for one.
     ///
     /// # Errors
-    /// [`Error::Argument`] for an empty selection or an index past the faces; the kernel's
-    /// error when copying, solving or evaluating either witness fails.
+    /// As [`MeasuredFaces::closest`].
     pub fn closest_faces(
         &self,
         order: &Order,
@@ -1951,81 +2022,10 @@ impl Body {
         other_order: &Order,
         other_faces: &[usize],
     ) -> Result<MembersClosest> {
-        if faces.is_empty() || other_faces.is_empty() {
-            return Err(Error::Argument);
-        }
-        let first = faces
-            .iter()
-            .map(|f| order::face(order, *f))
-            .collect::<Result<Vec<_>>>()?;
-        let second = other_faces
-            .iter()
-            .map(|f| order::face(other_order, *f))
-            .collect::<Result<Vec<_>>>()?;
-        if self.is_poisoned() || other.is_poisoned() {
-            return Err(Error::Internal(
-                "closest_faces: a body was left unfinished by an earlier panic".into(),
-            ));
-        }
-        run_on(
-            "closest_faces",
-            &[("first", self), ("second", other)],
-            |k| {
-                // A single measurement-only B-rep lets the existing live face services handle
-                // both selections, even when the original bodies overlap. Each copy has its own
-                // topology identities; compose the maps rather than assuming matching indices.
-                let (mut combined, first_map) = {
-                    let b = self.lock();
-                    brep_copy_mapped(k, &b)?
-                };
-                let (mut second_body, second_map) = {
-                    let b = other.lock();
-                    brep_copy_mapped(k, &b)?
-                };
-                let mapped = |map: &CopyBrepMap<EntityRef>, faces: &[FaceId]| {
-                    copies_of(map, faces, EntityRef::Face, |e| match e {
-                        EntityRef::Face(f) => Some(f),
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        solidcore::SolidError::invalid_input(
-                            "closest_faces",
-                            "a selected face has no copy",
-                        )
-                    })
-                };
-                let first = mapped(&first_map, &first)?;
-                let second = mapped(&second_map, &second)?;
-                let serial = notify_serial(&mut k.context, &mut second_body)?;
-                let source_key = move |e| topology_ref(serial, e);
-                let mut merged_map = CopyBrepMap::default();
-                with_kernel_callbacks(k, &mut combined, |k, b, env| {
-                    merge_brep(
-                        k,
-                        env,
-                        b,
-                        &second_body,
-                        &source_key,
-                        None,
-                        Some(&mut merged_map),
-                        false,
-                    )
-                })?;
-                let second = mapped(&merged_map, &second)?;
-                combined.refresh_cached_topology();
-                let c = q::closest_between_faces(
-                    k,
-                    &mut combined,
-                    BrepId::from_index(0),
-                    &first,
-                    &second,
-                )?;
-                Ok(MembersClosest {
-                    distance: c.distance,
-                    from: array(c.on_probe),
-                    to: array(c.on_members),
-                })
-            },
+        MeasuredFaces::new(self, order).closest(
+            faces,
+            &mut MeasuredFaces::new(other, other_order),
+            other_faces,
         )
     }
 
@@ -4984,6 +4984,54 @@ pub(crate) mod tests {
         assert_eq!(c.to, [3.0, 4.0, 4.0]);
         let c = a.closest_faces(&ao, &af, &a, &ao, &af).unwrap();
         assert!(c.distance <= 1e-9, "{c:?}");
+    }
+
+    /// Balls of radius 1 in a row, 3 apart, over a plate whose top is 1 below them (centres at
+    /// z = 2, top at z = 0) measured pair by pair: neighbours are 3 - 2 = 1 apart, each ball
+    /// 2 - 1 = 1 from the plate. Every body is copied once however many pairs name it, and
+    /// each pair answers as it does measured alone.
+    #[test]
+    fn bodies_measured_in_many_pairs_are_copied_once_each() {
+        all_fixes();
+        let mut bodies = vec![make_box([-5.0, -5.0, -1.0], [30.0, 10.0, 1.0]).unwrap()];
+        for i in 0..6 {
+            bodies.push(crate::make_sphere([3.0 * f64::from(i), 0.0, 2.0], 1.0).unwrap());
+        }
+        let orders: Vec<Order> = bodies.iter().map(kernel_order).collect();
+        let all: Vec<Vec<usize>> = orders
+            .iter()
+            .map(|o| (0..o.faces.len()).collect())
+            .collect();
+        let mut pairs: Vec<[usize; 2]> = (1..7).map(|i| [0, i]).collect();
+        pairs.extend((1..6).map(|i| [i, i + 1]));
+        let mut measured: Vec<MeasuredFaces<'_>> = bodies
+            .iter()
+            .zip(&orders)
+            .map(|(b, o)| MeasuredFaces::new(b, o))
+            .collect();
+        let (found, copies) = session::counted(
+            solidcore::kernel::WorkCounters::measure_copies,
+            || -> Vec<MembersClosest> {
+                pairs
+                    .iter()
+                    .map(|&[a, b]| {
+                        let [first, second] = measured.get_disjoint_mut([a, b]).unwrap();
+                        first.closest(&all[a], second, &all[b]).unwrap()
+                    })
+                    .collect()
+            },
+        );
+        assert_eq!(copies, 7, "7 bodies in {} pairs", pairs.len());
+        for (&[a, b], c) in pairs.iter().zip(&found) {
+            assert!((c.distance - 1.0).abs() <= 1e-9, "{a} {b}: {c:?}");
+            let alone = bodies[a]
+                .closest_faces(&orders[a], &all[a], &bodies[b], &orders[b], &all[b])
+                .unwrap();
+            assert_eq!(*c, alone, "{a} {b}");
+        }
+        for (b, o) in bodies.iter().zip(&orders) {
+            assert_eq!(kernel_order(b).faces, o.faces);
+        }
     }
 
     /// The order of a body made in the kernel with no record between: the kernel's own lists.

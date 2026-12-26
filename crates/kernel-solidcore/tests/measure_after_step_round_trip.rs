@@ -11,7 +11,7 @@ extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve, Surface};
-use solidcraft_kernel::{Body, BoolOp, boolean, cylinder, faces_closest, measure_mass, step_export, step_import};
+use solidcraft_kernel::{Body, BoolOp, boolean, cylinder, faces_closest, measure_mass, pieces_touch, step_export, step_import};
 
 #[test]
 fn a_tube_measures_the_same_after_a_step_round_trip() {
@@ -68,6 +68,22 @@ fn touches_within_finds_a_shared_box_face_and_rejects_a_one_mm_gap() {
     let tol = a.tolerance().max(touching.tolerance());
     assert_eq!(a.touches_within(&touching, tol).unwrap(), Some(true));
     assert_eq!(a.touches_within(&apart, tol).unwrap(), Some(false));
+}
+
+#[test]
+fn pieces_touch_answers_each_pair_as_touches_within() {
+    let cube = |x: f64| solidcraft_kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap();
+    let pieces = [cube(0.0), cube(10.0), cube(11.0)];
+    let pairs = [[0, 1], [0, 2], [2, 1]];
+    let answers = pieces_touch(&pieces, &pairs).unwrap();
+    // The first two share a face, the third stands 1 mm off the first and runs through the second.
+    assert_eq!(answers, vec![Some(true), Some(false), Some(true)]);
+    for ([a, b], answer) in pairs.into_iter().zip(answers) {
+        let tol = pieces[a].tolerance().max(pieces[b].tolerance());
+        assert_eq!(pieces[a].touches_within(&pieces[b], tol).unwrap(), answer);
+    }
+    assert_eq!(pieces_touch(&pieces, &[[0, 3]]).unwrap(), vec![None], "there is no fourth piece");
+    assert_eq!(pieces_touch(&pieces, &[[0, 0], [3, 3]]).unwrap(), vec![Some(true), None], "a piece touches itself");
 }
 
 /// The wall alone of a cylinder of `radius` and length 4 on the z axis, as a sheet's record.

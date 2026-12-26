@@ -19,6 +19,7 @@
 //! open mid-edit.
 
 mod live;
+pub(crate) use live::EvaluationCopies;
 pub use live::{
     solve_mutable_brep_point, solve_mutable_brep_point_kept, solve_mutable_ray, KeptFaceCaches,
 };
@@ -26,6 +27,8 @@ pub use live::{
     BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, LiveBrepObjects, SideObject,
     SidedFaceServices,
 };
+mod sided;
+pub use sided::SidedBrepObjects;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};

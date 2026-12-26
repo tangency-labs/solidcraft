@@ -20,9 +20,11 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use cad_geom::cylinder::RadiusBand;
 use cad_geom::facing::{Core, same_way_round};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::measure::MeasuredFaces;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
@@ -733,49 +735,97 @@ impl Body {
     /// # Errors
     /// Returns an error when the exact closest-face solve fails.
     pub fn touches_within(&self, other: &Body, tol: f64) -> Result<Option<bool>> {
-        if !tol.is_finite() || tol < 0.0 {
-            return Ok(None);
+        Ok(pairs_within(&[self, other], &[([0, 1], tol)])?.pop().flatten())
+    }
+}
+
+/// Whether the pieces of each of `pairs` (positions in `pieces`) touch, as
+/// [`Body::touches_within`] the larger of the two pieces' tolerances answers. However many pairs
+/// name a piece, the kernel copies it once, for the first that needs a solve ([`MeasuredFaces`]);
+/// only a piece paired with itself is copied again. `None` also for a pair that names no piece.
+///
+/// # Errors
+/// Returns an error when an exact closest-face solve fails.
+pub fn pieces_touch(pieces: &[Body], pairs: &[[usize; 2]]) -> Result<Vec<Option<bool>>> {
+    let tolerance = |i: usize| pieces.get(i).map_or(0.0, Body::tolerance);
+    let pairs: Vec<_> = pairs.iter().map(|&[a, b]| ([a, b], tolerance(a).max(tolerance(b)))).collect();
+    pairs_within(&pieces.iter().collect::<Vec<_>>(), &pairs)
+}
+
+/// What [`pairs_within`] keeps of a body from pair to pair.
+struct Near<'a> {
+    boxes: Vec<Aabb3>,
+    form: &'a (solidcore_ops::Body, solidcore_ops::Order),
+    measured: MeasuredFaces<'a>,
+    /// The cylinder band of each face that has one, and the tolerance they are widened by.
+    bands: Option<(f64, Vec<Option<RadiusBand>>)>,
+}
+
+impl Near<'_> {
+    /// Make the cylinder bands for `tol`, unless the last pair's are.
+    fn widen(&mut self, tol: f64) {
+        if self.bands.as_ref().is_none_or(|(at, _)| at.to_bits() != tol.to_bits()) {
+            let (ops, order) = self.form;
+            self.bands = Some((tol, (0..self.boxes.len()).map(|i| ops.face_cylinder_band(order, i, tol).ok()?).collect()));
         }
-        let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
-        let cylinders = |body: &Body, count: usize| {
-            (0..count)
-                .map(|i| {
-                    let form = body.ops_body()?;
-                    let (ops, order) = &*form;
-                    ops.face_cylinder_band(order, i, tol).ok()?
-                })
-                .collect::<Vec<_>>()
+    }
+
+    /// Whether face `i`'s cylinder band rules out a partner in `bounds`.
+    fn rejects(&self, i: usize, bounds: &Aabb3) -> bool {
+        let band = self.bands.as_ref().and_then(|(_, bands)| bands.get(i)?.as_ref());
+        band.is_some_and(|band| band.excludes_box(bounds.min.into(), bounds.max.into()))
+    }
+}
+
+/// [`Body::touches_within`] for each of `pairs`: positions in `bodies`, and the pair's tolerance.
+fn pairs_within(bodies: &[&Body], pairs: &[([usize; 2], f64)]) -> Result<Vec<Option<bool>>> {
+    let named = |i: usize| pairs.iter().any(|(pair, _)| pair.contains(&i));
+    let forms: Vec<_> = bodies.iter().enumerate().map(|(i, b)| if named(i) && !b.is_mesh() { b.ops_body() } else { None }).collect();
+    let mut near: Vec<Option<Near<'_>>> = Vec::with_capacity(bodies.len());
+    for (body, form) in bodies.iter().zip(&forms) {
+        near.push(
+            form.as_deref()
+                .and_then(|form| Some(Near { boxes: body.face_boxes()?, form, measured: MeasuredFaces::new(&form.0, &form.1), bands: None })),
+        );
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &(pair, tol) in pairs {
+        // A body measured against itself needs a second copy, as its two operands are both changed.
+        if let Some(body) = bodies.get(pair[0]).filter(|_| pair[0] == pair[1]) {
+            out.push(pairs_within(&[body, body], &[([0, 1], tol)])?.pop().flatten());
+            continue;
+        }
+        let (true, Ok([Some(a), Some(b)])) = (tol.is_finite() && tol >= 0.0, near.get_disjoint_mut(pair)) else {
+            out.push(None);
+            continue;
         };
-        let (cylinders_a, cylinders_b) = (cylinders(self, boxes_a.len()), cylinders(other, boxes_b.len()));
-        let rejects = |cylinder: Option<&Option<cad_geom::cylinder::RadiusBand>>, bounds: &Aabb3| {
-            cylinder.and_then(Option::as_ref).is_some_and(|band| band.excludes_box(bounds.min.into(), bounds.max.into()))
-        };
-        // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
-        // is a lower bound on the exact face gap. Those faces go to one exact solve, which
-        // copies both bodies once and searches the selections together.
-        let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
-        for (a, ba) in boxes_a.iter().enumerate() {
-            for (b, bb) in boxes_b.iter().enumerate() {
-                if ba.distance_to_box(bb) <= tol && !rejects(cylinders_a.get(a), bb) && !rejects(cylinders_b.get(b), ba) {
-                    if let Some(x) = near_a.get_mut(a) {
-                        *x = true;
-                    }
-                    if let Some(x) = near_b.get_mut(b) {
-                        *x = true;
-                    }
-                }
+        let (faces_a, faces_b) = faces_within(a, b, tol);
+        if faces_a.is_empty() || faces_b.is_empty() {
+            out.push(Some(false));
+            continue;
+        }
+        let closest = a.measured.closest(&faces_a, &mut b.measured, &faces_b).map_err(|e| failed(&e))?;
+        out.push(Some(closest.distance <= tol));
+    }
+    Ok(out)
+}
+
+/// The faces of each of two bodies with a partner in the other whose box comes within `tol` of
+/// theirs, no cylinder band ruling the pair out. Only they can touch: the Euclidean box gap is a
+/// lower bound on the exact face gap.
+fn faces_within(a: &mut Near<'_>, b: &mut Near<'_>, tol: f64) -> (Vec<usize>, Vec<usize>) {
+    a.widen(tol);
+    b.widen(tol);
+    let (mut near_a, mut near_b) = (vec![false; a.boxes.len()], vec![false; b.boxes.len()]);
+    for (i, (ba, x)) in a.boxes.iter().zip(&mut near_a).enumerate() {
+        for (j, (bb, y)) in b.boxes.iter().zip(&mut near_b).enumerate() {
+            if ba.distance_to_box(bb) <= tol && !a.rejects(i, bb) && !b.rejects(j, ba) {
+                (*x, *y) = (true, true);
             }
         }
-        let faces_a: Vec<usize> = near_a.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
-        let faces_b: Vec<usize> = near_b.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
-        if faces_a.is_empty() || faces_b.is_empty() {
-            return Ok(Some(false));
-        }
-        let (Some(form_a), Some(form_b)) = (exact_body(self)?, exact_body(other)?) else { return Ok(None) };
-        let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
-        let closest = ops_a.closest_faces(order_a, &faces_a, ops_b, order_b, &faces_b).map_err(|e| failed(&e))?;
-        Ok(Some(closest.distance <= tol))
     }
+    let listed = |near: Vec<bool>| near.into_iter().enumerate().filter_map(|(i, n)| n.then_some(i)).collect();
+    (listed(near_a), listed(near_b))
 }
 
 /// The closest points of `p` and the faces or edges `to` of `b`, as [`edges_closest`] measures

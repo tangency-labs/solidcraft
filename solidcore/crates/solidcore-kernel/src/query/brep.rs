@@ -100,11 +100,11 @@ pub use ray::solve_mutable_brep_point;
 pub(crate) use ray::solve_mutable_brep_point_kept;
 pub use ray::PreparationRequest;
 pub use ray::RayPreparation;
-pub(crate) use ray::RaySurfaceContext;
 pub use ray::{
     BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, KeptFaceCaches,
-    LiveBrepObjects, SideObject, SidedFaceServices,
+    LiveBrepObjects, SideObject, SidedBrepObjects, SidedFaceServices,
 };
+pub(crate) use ray::{EvaluationCopies, RaySurfaceContext};
 
 use core::cell::OnceCell;
 

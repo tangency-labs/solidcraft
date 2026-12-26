@@ -21,7 +21,7 @@
 //! | [`edge_crossing_on_face`] | not upstream: where a curve meets an edge, solved on one of the edge's faces |
 //! | [`vertex_on_edge`] | not upstream: whether a vertex lies on an edge within the two's tolerances |
 //! | [`closest_to_members`], [`closest_to_points`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or points against faces and edges |
-//! | [`closest_between_faces`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
+//! | [`closest_between_faces`], [`FaceMeasure`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
@@ -1682,9 +1682,37 @@ pub fn face_point_clear_of_edges(
     narrow(k, brep, start, clear, 0.0).map(Some)
 }
 
-/// The minimum distance between two sets of trimmed faces of one B-rep, including their
-/// boundary edges and vertices. Both witnesses are evaluated on the exact geometry named by
-/// the topology solver's solution; no tessellation supplies a point or limits the search.
+/// A B-rep's own copy to measure its faces on, solve after solve: the UV trims and face caches
+/// one solve makes are there for the next, and the B-rep it was made of is never written. Its
+/// faces, edges and vertices have the ids they have there.
+#[derive(Debug)]
+pub struct FaceMeasure {
+    brep: Brep,
+    caches: qbrep::FaceCaches,
+    /// The emptied slots of the last solve's evaluation copies, for the next one to fill.
+    copies: qbrep::EvaluationCopies,
+}
+
+impl FaceMeasure {
+    /// A copy of `brep` to measure on, with no cache made yet.
+    ///
+    /// # Errors
+    /// Those of [`Brep::clone_standing_for_self_keeping_definitions`].
+    pub fn of(k: &Kernel, brep: &Brep) -> Result<Self> {
+        k.work_counters.add_measure_copy();
+        Ok(Self {
+            brep: brep.clone_standing_for_self_keeping_definitions()?,
+            caches: qbrep::FaceCaches::new(),
+            copies: qbrep::EvaluationCopies::new(),
+        })
+    }
+}
+
+/// The minimum distance between two sets of trimmed faces, each of a B-rep of its own,
+/// including their boundary edges and vertices. Both witnesses are evaluated on the exact
+/// geometry named by the topology solver's solution; no tessellation supplies a point or limits
+/// the search. Neither B-rep is merged into the other: the solve reads each where it is
+/// ([`qbrep::SidedBrepObjects`]).
 ///
 /// # Errors
 /// Those of shape construction and the topology solver; [`QueryFailure::NoClosestPoint`] when
@@ -1692,31 +1720,68 @@ pub fn face_point_clear_of_edges(
 /// evaluate to a finite point.
 pub fn closest_between_faces(
     k: &mut Kernel,
-    brep: &mut Brep,
-    id: BrepId,
-    first: &[FaceId],
-    second: &[FaceId],
+    first: (&mut FaceMeasure, &[FaceId]),
+    second: (&mut FaceMeasure, &[FaceId]),
 ) -> Result<MembersClosest> {
-    let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
-    let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
-    let first = Shape::new(k, &(id, &*brep), &[], &first, &[], &[])?;
-    let second = Shape::new(k, &(id, &*brep), &[], &second, &[], &[])?;
-    let query = qbrep::BrepQuery::of_brep(brep);
-    let identity = query.effective_identity();
-    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let shape = |k: &mut Kernel, index: u32, brep: &Brep, faces: &[FaceId]| {
+        let id = BrepId::from_index(index);
+        let faces: Vec<FaceKey> = faces.iter().map(|f| (id, *f)).collect();
+        Shape::new(k, &(id, brep), &[], &faces, &[], &[])
+    };
+    let (first, first_faces) = first;
+    let (second, second_faces) = second;
+    let first_shape = shape(k, 0, &first.brep, first_faces)?;
+    let second_shape = shape(k, 1, &second.brep, second_faces)?;
+    let queries = [&first.brep, &second.brep].map(qbrep::BrepQuery::of_brep);
+    let [first_identity, second_identity] = queries.each_ref().map(|q| q.effective_identity());
+    let objects = qbrep::SidedBrepObjects::new(vec![
+        qbrep::LiveBrepObjects::with_face_caches(
+            (&mut first.brep).into(),
+            &first_identity,
+            None,
+            std::mem::take(&mut first.caches),
+            std::mem::take(&mut first.copies),
+        ),
+        qbrep::LiveBrepObjects::with_face_caches(
+            (&mut second.brep).into(),
+            &second_identity,
+            None,
+            std::mem::take(&mut second.caches),
+            std::mem::take(&mut second.copies),
+        ),
+    ]);
+    let closest = closest_of_shapes(k, &objects, &first_shape, &second_shape)?;
+    let made = objects.into_sides().into_iter();
+    let kept = [
+        (&mut first.caches, &mut first.copies),
+        (&mut second.caches, &mut second.copies),
+    ];
+    for (side, (caches, copies)) in made.zip(kept) {
+        (*caches, *copies) = side.into_face_caches();
+    }
+    Ok(closest)
+}
+
+/// The closest points of two shapes of `objects`, each on its own exact geometry.
+fn closest_of_shapes<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    first: &Shape,
+    second: &Shape,
+) -> Result<MembersClosest> {
     let solutions = TopologySolver::shape_shape_solve(
         k,
-        &objects,
-        &first,
-        &second,
+        objects,
+        first,
+        second,
         solve_options(k, SolutionRequested::Single),
     )?;
     let solution = solutions
         .as_slice()
         .first()
         .ok_or_else(|| SolidError::query(OP, QueryFailure::NoClosestPoint))?;
-    let on_probe = solution_point(k, &objects, solution, 0)?;
-    let on_members = solution_point(k, &objects, solution, 1)?;
+    let on_probe = solution_point(k, objects, solution, 0)?;
+    let on_members = solution_point(k, objects, solution, 1)?;
     let distance = solution.start.solution_value;
     let evaluated =
         |p: Point3| !p.is_undef() && p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
@@ -3625,7 +3690,10 @@ mod tests {
         let id = BrepId::from_index(0);
         for (first, second, distance) in [(bottom, top, 3.0), (top, bottom, 3.0), (top, side, 0.0)]
         {
-            let c = closest_between_faces(&mut k, &mut b, id, &[first], &[second]).unwrap();
+            let mut sides = [&b, &b].map(|b| FaceMeasure::of(&k, b).unwrap());
+            let [on_first, on_second] = &mut sides;
+            let c = closest_between_faces(&mut k, (on_first, &[first]), (on_second, &[second]))
+                .unwrap();
             assert!((c.distance - distance).abs() <= 1e-9, "{c:?}");
             assert!(
                 (c.on_probe.distance(c.on_members) - distance).abs() <= 1e-9,
