@@ -119,6 +119,7 @@ mod overflow_first;
 mod piecewise;
 mod planar_bands;
 mod planned_end;
+mod square_ends;
 pub(crate) mod support_plan;
 mod surface;
 mod tangent_rollover;
@@ -3509,6 +3510,31 @@ impl<'target> FilletSession<'target> {
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
+                // (tangency-labs/solidcraft#40916) an End on a face that leans away from the edge
+                // and that carried on takes the round's whole edge: square to the edge instead
+                if let &[edgeuse] = edgeuses.as_slice() {
+                    let object =
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse));
+                    let solver = match executive.fillet_solver_of_edgeuse(object) {
+                        Some(FilletObject::Solver(id)) => {
+                            solvers.get_mut(id.0 as usize).and_then(Option::as_mut)
+                        }
+                        _ => None,
+                    };
+                    if let Some(solver) = solver {
+                        let blended = |eu| {
+                            let object =
+                                FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(eu));
+                            executive.fillet_solver_of_edgeuse(object).is_some()
+                        };
+                        if square_ends::ends_past_edge(k, target, &corner, solver, &blended)? {
+                            corner.kind = FilletCornerKind::NByTwo;
+                            if let Some(blend) = corner.blend.as_mut() {
+                                blend.end = crate::blend::blend_corner::BlendEnd::Capped;
+                            }
+                        }
+                    }
+                }
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two

@@ -1896,7 +1896,12 @@ pub fn fit_of_end_into_the_part(
 ///
 /// # Errors
 /// Those of the vertex lookup.
-fn leaving_vertex(k: &Kernel, target: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+pub(crate) fn leaving_vertex(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    v: VertexId,
+) -> Result<Option<Vec3>> {
     let at_start = edge::start_vertex(target, e)? == Some(v);
     let Ok(tangent) = edge::end_tangent(k, target, e, at_start) else {
         return Ok(None);
