@@ -114,6 +114,21 @@ pub fn in_sector_middle(start: Vec2, sweep: f64, spot: Vec2) -> bool {
     spot.len() > 1e-12 && spot.is_finite() && off >= 0.1 * sweep && off <= 0.9 * sweep
 }
 
+/// The two places for the middle of a label `size` wide and high beside the point `at` of a line
+/// running `along`, its nearest corner `gap` off the line: the one on the side of the direction
+/// `toward` first. `None` where the line has no direction.
+#[must_use]
+pub fn beside_line(at: Vec2, along: Vec2, size: Vec2, gap: f64, toward: Vec2) -> Option<[Vec2; 2]> {
+    let across = along.normalized()?.perp();
+    let across = if across.dot(toward) < 0.0 {
+        across * -1.0
+    } else {
+        across
+    };
+    let off = across * (0.5 * (across.x.abs() * size.x + across.y.abs() * size.y) + gap);
+    Some([at + off, at - off])
+}
+
 /// The two sides of an arrowhead whose tip is `tip` and whose shaft runs back to `back`: each
 /// from the tip to a point `length` back along the shaft and `half_width` to one side, so a value
 /// placed later keeps clear of the head too. Both collapse onto the tip when `back` is the tip.
@@ -246,6 +261,28 @@ mod tests {
             arrowhead_sides(v(1.0, 2.0), v(1.0, 2.0), 9.0, 3.0),
             [[v(1.0, 2.0); 2]; 2]
         );
+    }
+
+    /// A label 8 wide and 2 high, 3 off a line through (10, 20): above and below a level line at
+    /// 1 + 3, right and left of an upright one at 4 + 3, and off a 3-4-5 line at
+    /// (0.8 * 8 + 0.6 * 2) / 2 + 3 = 6.8.
+    #[test]
+    fn a_label_beside_a_line_keeps_its_gap_on_the_side_asked_for() {
+        let (at, size) = (v(10.0, 20.0), v(8.0, 2.0));
+        let beside = |along, toward| beside_line(at, along, size, 3.0, toward).unwrap();
+        let level = [v(10.0, 24.0), v(10.0, 16.0)];
+        assert_eq!(beside(v(5.0, 0.0), v(1.0, 2.0)), level);
+        assert_eq!(beside(v(-5.0, 0.0), v(1.0, 2.0)), level, "either way round");
+        assert_eq!(beside(v(5.0, 0.0), v(1.0, -2.0)), [level[1], level[0]]);
+        assert_eq!(
+            beside(v(0.0, 7.0), v(1.0, 2.0)),
+            [v(17.0, 20.0), v(3.0, 20.0)]
+        );
+        let [first, second] = beside(v(3.0, 4.0), v(1.0, -2.0));
+        for (middle, want) in [(first, v(15.44, 15.92)), (second, v(4.56, 24.08))] {
+            assert!((middle - want).length() < 1e-12, "{middle:?}");
+        }
+        assert_eq!(beside_line(at, v(0.0, 0.0), size, 3.0, v(1.0, 2.0)), None);
     }
 
     /// Crossing segments meet; parallel and apart ones do not; an end on the other segment and a

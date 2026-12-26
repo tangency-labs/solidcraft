@@ -636,6 +636,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
+                /// Arrowheads instead of dots at the ends of the measured line in the view (#37701).
+                arrows: bool,
                 /// Where the labels in the view were dragged to (#8510).
                 labels: crate::canvas::MeasureLabels,
             },
@@ -1950,7 +1952,16 @@ impl Dialog {
                 vec![section::input()],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: false,
+                    spacing: false,
+                    result: None,
+                    of: Vec::new(),
+                    at: None,
+                    show: None,
+                    arrows: false,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES
@@ -8255,7 +8266,8 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-/// Which distance of a pair the Measure panel shows (and the canvas draws).
+/// Which distance of a pair, or which size of a single circle, the Measure panel shows (and the
+/// canvas draws).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shown {
     /// Centre to centre, or from a round item's axis.
@@ -8264,6 +8276,10 @@ pub enum Shown {
     Min,
     /// Farthest points.
     Max,
+    /// A single circle's diameter, across it through its centre.
+    Diameter,
+    /// A single circle's radius, from its centre to the rim.
+    Radius,
 }
 
 /// A finite `[x, y, z]` of plain numbers.
@@ -8281,11 +8297,38 @@ pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f
             Shown::Centre => ("center_distance", "center_from", "center_to"),
             Shown::Min => ("distance_mm", "from", "to"),
             Shown::Max => ("max", "max_from", "max_to"),
+            Shown::Diameter | Shown::Radius => return None,
         };
         Some((which, r.get(d)?.as_f64()?, vec3_of(r.get(from)?)?, vec3_of(r.get(to)?)?))
     };
     let default = if r.get("measure").and_then(Value::as_str) == Some("center") { Shown::Centre } else { Shown::Min };
     show.and_then(get).or_else(|| get(default)).or_else(|| get(Shown::Min))
+}
+
+/// The plane, centred on it, and the radius of the one whole circle a measurement is of (a round
+/// edge, a sketch circle), as `inspect.measure` gives them from the exact curve. None for a pair,
+/// an arc or a round face.
+pub(crate) fn measured_circle(r: &Value) -> Option<(cad_values::Plane, f64)> {
+    let [item] = r.get("items")?.as_array()?.as_slice() else { return None };
+    if item.get("round").and_then(Value::as_str) != Some("circle") {
+        return None;
+    }
+    let plane = cad_values::Plane::from_normal(vec3_of(item.get("center")?)?, vec3_of(item.get("axis")?)?)?;
+    let radius = item.get("radius")?.as_f64()?;
+    (radius.is_finite() && radius > 0.0).then_some((plane, radius))
+}
+
+/// The size chosen of a single measured circle, as [`shown_distance`] gives a pair's distance:
+/// which one, its value and its two ends, the last on the rim. None until one is chosen.
+pub(crate) fn shown_circle(r: &Value, show: Option<Shown>) -> Option<(Shown, f64, Vec3, Vec3)> {
+    let which = show.filter(|which| matches!(which, Shown::Diameter | Shown::Radius))?;
+    let (plane, radius) = measured_circle(r)?;
+    // Halfway between the plane's axes: none of the standard views looks along it.
+    let rim = |radius: f64| plane.to_world(cad_values::Vec2::new(radius, radius) * std::f64::consts::FRAC_1_SQRT_2);
+    Some(match which {
+        Shown::Diameter => (which, 2.0 * radius, rim(-radius), rim(radius)),
+        _ => (which, radius, plane.origin, rim(radius)),
+    })
 }
 
 /// A new To Object target of a new extrude sets the distance to how far it is, so the length
