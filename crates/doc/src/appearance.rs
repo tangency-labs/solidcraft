@@ -644,6 +644,7 @@ impl Document {
         let mut lookup: Option<crate::name_lookup::FaceNameLookup<'_>> = None;
         let seam_adj_cell: std::cell::OnceCell<HashMap<usize, Vec<usize>>> = std::cell::OnceCell::new();
         let mut slots: Option<FaceColorSlots> = None;
+        let mut nearest = NearestFaces::default();
 
         for f in &overrides {
             let (p, look) = (crate::apply_point(&b.source_transform, f.point), f.look.clone());
@@ -711,7 +712,7 @@ impl Document {
                 }
             }
             if !f.strict_name
-                && let Some(i) = face_index_at(b, p)
+                && let Some(i) = nearest.face_at(b, p)
             {
                 slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out))).set(i, look);
             }
@@ -924,6 +925,57 @@ fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<us
     group
 }
 
+/// How many points of one body are looked up one scan each before an index pays for itself.
+const SCANNED_LOOKUPS: usize = 8;
+
+/// [`face_index_at`] for the many points of one body's face appearances: after the first few,
+/// an index of the triangles answers instead of measuring every one for each point (#39557).
+#[derive(Default)]
+struct NearestFaces {
+    lookups: usize,
+    index: Option<(solidcraft_geom::Bvh, Vec<solidcraft_geom::Aabb3>)>,
+}
+
+impl NearestFaces {
+    fn face_at(&mut self, b: &crate::ModelBody, p: Vec3) -> Option<usize> {
+        self.lookups += 1;
+        if self.lookups <= SCANNED_LOOKUPS {
+            return face_index_at(b, p);
+        }
+        let m = b.mesh();
+        let (bvh, boxes) = self.index.get_or_insert_with(|| {
+            let boxes: Vec<_> = m
+                .triangles
+                .iter()
+                .map(|t| {
+                    let mut around = solidcraft_geom::Aabb3::EMPTY;
+                    for corner in m.tri(t).into_iter().flatten() {
+                        around.add(corner);
+                    }
+                    around
+                })
+                .collect();
+            (solidcraft_geom::Bvh::new(&boxes), boxes)
+        });
+        let mut target = solidcraft_geom::Aabb3::EMPTY;
+        target.add(p);
+        let mut walk = bvh.nearest_boxes(boxes, target);
+        // The nearest triangle, the first in the mesh of those equally near, as `nearest_face`
+        // gives. A box may round to a little farther than its triangle, hence the slack.
+        let mut best: Option<(f64, u32)> = None;
+        while let Some((_, i)) = walk.next_within(best.map_or(f64::INFINITY, |(d, _)| d * (1.0 + 1e-9) + 1e-9)) {
+            let Some([a, bb, c]) = m.triangles.get(i as usize).and_then(|t| m.tri(t)) else { continue };
+            let d = closest_on_triangle(p, a, bb, c).dist(p);
+            if best.is_none_or(|(x, first)| d < x || (d == x && i < first)) {
+                best = Some((d, i));
+            }
+        }
+        let (d, i) = best?;
+        let face = *m.tri_face.get(i as usize)? as usize;
+        (d <= pick_tolerance(b)).then_some(face)
+    }
+}
+
 /// The B-rep face of a body nearest a point (within 5% of the body's size).
 pub fn face_index_at(b: &crate::ModelBody, p: Vec3) -> Option<usize> {
     let (d, f) = nearest_face(b, p)?;
@@ -1005,6 +1057,27 @@ pub fn pick_tolerance(b: &crate::ModelBody) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    /// #39557: the index gives the face the full scan gives, on corners and edges too, where
+    /// several faces are equally near, and nothing where the scan gives nothing.
+    #[test]
+    fn the_indexed_face_lookup_matches_the_full_scan() {
+        let b = imported_box();
+        let corners = b.mesh().positions.clone();
+        let mut index = super::NearestFaces::default();
+        let mut found = 0;
+        for a in &corners {
+            for c in &corners {
+                for t in [0.0, 0.3, 0.5, 1.02, 3.0] {
+                    let p = a.lerp(*c, t);
+                    let face = index.face_at(&b, p);
+                    assert_eq!(face, super::face_index_at(&b, p), "{p:?}");
+                    found += usize::from(face.is_some());
+                }
+            }
+        }
+        assert!(index.index.is_some() && found > 0);
+    }
+
     use super::*;
     use cad_geom::det::DetMath;
 
