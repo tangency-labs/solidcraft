@@ -306,8 +306,9 @@ fn read_within(ex: &Exchange, limits: Limits) -> Values {
         }
         properties.insert(id, Property { name: cut(name), family, subject, answered: false });
     }
-    // The items of each representation and its context; `None` for one that lists no item.
-    let mut representations: BTreeMap<u64, Option<(Vec<u64>, Option<u64>)>> = BTreeMap::new();
+    // The items of each representation, its context, and how many entries of its list are no item;
+    // `None` for one that lists nothing.
+    let mut representations: BTreeMap<u64, Option<(Vec<u64>, Option<u64>, usize)>> = BTreeMap::new();
     let mut lengths: BTreeMap<u64, Option<f64>> = BTreeMap::new();
     // A `centre point` is another value in an assembly property than in a geometric one, so what was
     // read of a subject is kept apart by family.
@@ -317,17 +318,24 @@ fn read_within(ex: &Exchange, limits: Limits) -> Values {
     let mut looked_at = 0usize;
     for (id, rep) in links {
         let Some(property) = properties.get_mut(&id) else { continue };
-        let found =
-            representations.entry(rep).or_insert_with(|| ex.get(rep).and_then(topology::representation).filter(|(items, _)| !items.is_empty()));
-        let Some((items, context)) = found else { continue };
+        let found = representations.entry(rep).or_insert_with(|| {
+            let e = ex.get(rep)?;
+            let (items, context) = topology::representation(e)?;
+            let unread = topology::unread_entries(e);
+            (unread > 0 || !items.is_empty()).then_some((items, context, unread))
+        });
+        let Some((items, context, unread)) = found else { continue };
         property.answered = true;
         if property.family == Family::Other {
-            others.add(Subject::Unknown, Kind::Other(property.name.clone()), Reason::Kind, items.len());
+            others.add(Subject::Unknown, Kind::Other(property.name.clone()), Reason::Kind, items.len().saturating_add(*unread));
             continue;
         }
         let (subject, assembly) = (property.subject, property.family == Family::Assembly);
         if !lists.insert((subject, assembly, rep)) {
             continue;
+        }
+        if *unread > 0 {
+            others.add(subject, Kind::Other(String::new()), Reason::Value, *unread);
         }
         let length = context.and_then(|c| *lengths.entry(c).or_insert_with(|| units::context_length_mm(ex, c)));
         for (k, item) in items.iter().enumerate() {

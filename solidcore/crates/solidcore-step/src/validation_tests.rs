@@ -151,10 +151,24 @@ fn a_value_that_cannot_be_read_is_a_row_with_the_reason() {
         "#199=PROPERTY_DEFINITION_REPRESENTATION(#100,#101);\n",
         "#101=REPRESENTATION('',(),#5);\n#199=PROPERTY_DEFINITION_REPRESENTATION(#100,#101);\n",
     ] {
-        assert_eq!(read(&part(MM, &format!("{bare}{link}"))).unchecked, [empty.clone()], "{link}");
+        assert_eq!(read(&part(MM, &format!("{bare}{link}"))).unchecked, std::slice::from_ref(&empty), "{link}");
     }
     let missing = read(&part(MM, &property(13, &[999], "")));
     assert_eq!(missing.unchecked, [unchecked(part_12, Kind::Other(String::new()), Reason::Value, 1)]);
+    // An entry of the list that is no item is a value that was not read, with items beside it or
+    // alone. One that is left out is none.
+    let volume_5 = format!("#102={};\n{units}", volume("VOLUME_MEASURE(5.)", "#103"));
+    let listing = |family: &str, items: &str| {
+        let property = property(13, &[102], &volume_5).replace("(#102)", &format!("({items})")).replace("'geometric", &format!("'{family}"));
+        let values = read(&part(MM, &property));
+        (values.stated.len(), values.unchecked)
+    };
+    let entries = |count: usize| vec![unchecked(part_12, Kind::Other(String::new()), Reason::Value, count)];
+    assert_eq!(listing("geometric", "7.,#102,'volume',(#102),$,*"), (1, entries(3)));
+    assert_eq!(listing("geometric", "7."), (0, entries(1)));
+    assert_eq!(listing("geometric", "#102,$,*"), (1, Vec::new()));
+    let pmi = |count: usize| vec![unchecked(Subject::Unknown, Kind::Other("pmi validation property".into()), Reason::Kind, count)];
+    assert_eq!(listing("pmi", "7.,#102"), (0, pmi(2)));
     // Units whose size the file does not state: geometry in them still reads, a figure does not.
     for length in ["( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILI.,.METRE.) )", "( CONTEXT_DEPENDENT_UNIT('u') LENGTH_UNIT() NAMED_UNIT(*) )"] {
         let both = format!("#102={};\n{units}#105=CARTESIAN_POINT('centre point',(1.,2.,3.));\n", volume("VOLUME_MEASURE(5.)", "#103"));
