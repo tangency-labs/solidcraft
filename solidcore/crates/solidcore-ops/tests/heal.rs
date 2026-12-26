@@ -647,6 +647,80 @@ fn a_hair_step_heals_where_the_tolerance_covers_a_real_gap() {
     assert!(after.edges.iter().all(|e| e.tolerance < TOLS.edge));
 }
 
+/// A 10 mm box whose top has `steps` hair steps ([`hair_step_box`]), up and down in turn, and
+/// whose bottom is a zigzag of `teeth` ridges: the body grows with `teeth` while the faces
+/// around each step, the tops and risers beside it and the two sides, stay the same.
+fn hair_steps_on_ridges(step: f64, steps: usize, teeth: usize, tols: Tols) -> Record {
+    // the top's outline from front to back
+    let mut top = vec![[0.0, 10.0]];
+    for i in 0..steps {
+        let y = 10.0 * (i + 1) as f64 / (steps + 1) as f64;
+        let (from, to) = if i % 2 == 0 { (0.0, step) } else { (step, 0.0) };
+        top.extend([[y, 10.0 + from], [y, 10.0 + to]]);
+    }
+    let end = if steps.is_multiple_of(2) { 0.0 } else { step };
+    top.push([10.0, 10.0 + end]);
+    let mut corners: Vec<[f64; 3]> = [0.0, 10.0]
+        .iter()
+        .flat_map(|&x| top.iter().map(move |&[y, z]| [x, y, z]))
+        .collect();
+    // the folds of the bottom, along the front and then the back
+    let (n, folds) = (top.len(), 2 * teeth + 1);
+    let (front, back) = (corners.len(), corners.len() + folds);
+    for y in [0.0, 10.0] {
+        for i in 0..folds {
+            let x = 10.0 * i as f64 / (folds - 1) as f64;
+            corners.push([x, y, if i % 2 == 0 { 0.0 } else { 1.0 }]);
+        }
+    }
+    let mut cycles: Vec<Vec<usize>> = (0..n - 1)
+        .map(|j| vec![j, n + j, n + j + 1, j + 1])
+        .collect();
+    // (each starts between two square sides, so its plane is read from a square corner)
+    let right = [back - 1, back + folds - 1].into_iter();
+    cycles.push(right.chain((n..2 * n).rev()).collect());
+    cycles.push([front].into_iter().chain(0..n).chain([back]).collect());
+    cycles.push([0].into_iter().chain(front..back).chain([n]).collect());
+    let behind = [2 * n - 1].into_iter().chain((back..back + folds).rev());
+    cycles.push(behind.chain([n - 1]).collect());
+    cycles.extend((0..folds - 1).map(|i| vec![front + i, back + i, back + i + 1, front + i + 1]));
+    let cycles: Vec<&[usize]> = cycles.iter().map(Vec::as_slice).collect();
+    polyhedron(&corners, &cycles, tols)
+}
+
+/// The heal of three hair steps copies, to be able to put a refused edit back, the records its
+/// nine edits write and not the body for each of them (#36256). A body with 112 faces more
+/// adds only the two uses of each of these faces, copied once for the whole heal: the first
+/// face a shell loses gives every face use of the shell its links
+/// (`topology::shell::faceuse_sibling_links`). The steps heal the same way on both bodies:
+/// their six end edges squeezed, the three risers collapsed.
+#[test]
+fn the_records_a_heal_copies_to_undo_its_edits_do_not_grow_with_edits_times_body() {
+    use solidcore::heal::tolerance_defects::heal_short_edges_and_slivers;
+    use solidcore::topology::brep::p3::edit_brep;
+    let heal = |teeth: usize| {
+        let rec = hair_steps_on_ridges(3e-4, 3, teeth, TOLS);
+        let mut k = solidcore::Kernel::default();
+        let (mut b, _) = solidcore_convert::brep::to_kernel(&mut k, &rec, true).unwrap();
+        let faces = b.faces().len();
+        k.work_counters.reset();
+        let healed = edit_brep(&mut k, &mut b, |k, b, scope| {
+            heal_short_edges_and_slivers(k, b, scope.env)
+        })
+        .unwrap();
+        assert_eq!((healed.squeezed.len(), healed.collapsed.len()), (6, 3));
+        assert_eq!(b.faces().len(), faces - 3);
+        (faces as u64, k.work_counters.heal_undo_records())
+    };
+    let (small, copied) = heal(8);
+    let (large, copied_large) = heal(64);
+    assert_eq!((small, large), (27, 139));
+    assert!(copied > 0);
+    assert_eq!(copied_large - copied, 2 * (large - small));
+    // and the whole heal: three faces fewer, the check passes
+    heals(&hair_steps_on_ridges(3e-4, 3, 8, TOLS), [24, 66, 44]);
+}
+
 /// The hair step ending in a 45° cap at the right face: four short edges squeezed (the cap's
 /// sides and the riser's ends), and two slivers collapsed (the cap, then the riser).
 #[test]
