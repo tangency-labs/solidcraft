@@ -22,7 +22,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
 use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
-use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
+use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec, PlainFill};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
 
@@ -287,7 +287,7 @@ fn general_fill(
         crown,
         corner_turn: CORNER_TURN_DEG.to_radians(),
         points,
-        plain: false,
+        refused: None,
     };
     let mut filled = |spec: &IsoSpec| {
         solidcraft_geom::fill_iso::iso_fill(&edges, &mut across, spec)
@@ -301,14 +301,19 @@ fn general_fill(
     let mut made = sheet(&fill);
     // A fill weighed another way that does not sew to the body is no better, where the plain one
     // does: the shared edges are then off one of the faces they join.
-    if fill.weighed {
+    if let Some(plain) = fill.plain.take() {
         let sews = |made: &Body| crate::validation::validating(crate::Validation::EachStep, || crate::surfaces::stitch(&[body, made], 0.0)).0.is_ok();
-        if !made.as_ref().is_ok_and(sews)
-            && let Ok(plain) = filled(&IsoSpec { plain: true, ..spec })
-            && let Ok(other) = sheet(&plain)
-            && (made.is_err() || sews(&other))
-        {
-            (fill, made) = (plain, Ok(other));
+        if !made.as_ref().is_ok_and(sews) {
+            let plain = match plain {
+                PlainFill::Made(plain) => Some(*plain),
+                PlainFill::Refused { folds_only } => filled(&IsoSpec { refused: Some(folds_only), ..spec }).ok(),
+            };
+            if let Some(plain) = plain
+                && let Ok(other) = sheet(&plain)
+                && (made.is_err() || sews(&other))
+            {
+                (fill, made) = (plain, Ok(other));
+            }
         }
         if crate::watch::stopped() {
             return Err(crate::watch::cancelled_error("patch"));
