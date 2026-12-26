@@ -928,6 +928,9 @@ fn read_input(
         s.set_answers_import_checks(false);
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         let warned = print_file_warnings(path, &opened);
+        if let Some(kinds) = not_used(&opened) {
+            solidcraft_engine::note!("{path}: note: not used from the file: {kinds}");
+        }
         if warned && fail_on_import_warnings {
             return Err(import_warnings_stop(path));
         }
@@ -1000,6 +1003,14 @@ fn print_file_warnings(path: &str, reply: &Value) -> bool {
         warned = true;
     }
     warned
+}
+
+/// What else a STEP file holds that the import did not use, by kind with how many there are, from
+/// `doc.open`'s reply; `None` when there is nothing. No warning: `--fail-on-import-warnings` goes on.
+fn not_used(reply: &Value) -> Option<String> {
+    let kind = |n: &Value| Some(format!("{} ({})", n["name"].as_str()?, n["count"].as_u64()?));
+    let kinds: Vec<String> = reply.get("not_used")?.as_array()?.iter().filter_map(kind).collect();
+    (!kinds.is_empty()).then(|| kinds.join(", "))
 }
 
 /// What the imports' checks found once they ended, on stderr as the reader's own warnings are
