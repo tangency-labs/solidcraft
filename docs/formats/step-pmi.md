@@ -54,8 +54,21 @@ What comes in:
 
 | STEP records | Model annotation |
 |---|---|
-| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`) |
-| `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's first face |
-| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
+| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the face or edge of the datum feature |
+| `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's face |
+| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the toleranced face or edge, with its zone value, a ⌀ zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
 
-Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane), spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies.
+A feature's faces are the ones it names itself, one at a time (`GEOMETRIC_ITEM_SPECIFIC_USAGE`) or as a set (`ITEM_IDENTIFIED_REPRESENTATION_USAGE`), and those of its members (`SHAPE_ASPECT_RELATIONSHIP`) when it is a group (`COMPOSITE_SHAPE_ASPECT`, `COMPOSITE_GROUP_SHAPE_ASPECT`, `ALL_AROUND_SHAPE_ASPECT`) or a `DATUM_FEATURE`, through groups inside groups. A member or face named twice counts once. A datum or tolerance comes in when that is one face or edge. On several, such as the two halves of a bore or a pattern of holes, it is left out, and its line in `not_read` gives their number: on the first alone it would ask for less. A datum or tolerance all around its feature is left out the same way, also when only a member of its group is all around. A group with no members, one that is a member of itself, one with a member that names no face, and one of more than 4096 features or 16 levels are listed too.
+
+A tolerance comes in as the file has it or not at all: without one of its conditions it would ask for something else. When a frame holds a condition SolidCraft can't keep yet, the frame is left out, and its line in `not_read` gives its name and the condition:
+
+- a modifier other than Ⓜ and Ⓛ, on the tolerance or on one of its datums (free state, tangent plane, common zone);
+- a value for each unit of length or area, a maximum value, an unequally divided zone;
+- a projected zone, a zone of changing width, with a direction or with boundaries of its own;
+- a zone form the frame has no sign for. `cylindrical or circular`, `within a cylinder` and `within a circle` read as ⌀, `spherical` and `within a sphere` as S⌀, and `between two …`, `unknown` or no name as the value alone;
+- the angle a runout is measured at;
+- a frame of several rows (each row is listed) or another link to a second tolerance.
+
+Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane) of every kind, datum targets by their letter and number, datum features and tolerances on several faces or edges, between two ends or on the whole part, spherical zones (S⌀), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies. Text notes get one line with their number, and so do callouts that are only drawn: a file whose PMI is only graphical gives that one line.
+
+A name from the file is cut to its first 60 characters in these lines. A datum with more letters than that is listed and not read, and so is a frame that names it.

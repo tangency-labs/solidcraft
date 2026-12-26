@@ -348,3 +348,618 @@ fn two_edges_between_the_same_two_faces_each_come_back_on_their_own_edge() {
     sides = ends(&to[0]).iter().map(|p| p[1]).collect();
     assert_eq!(sides, [-8000, -8000]);
 }
+
+/// The sample file (`docs/formats/samples/pmi-block.step`), a block with datums A and B, flatness
+/// F1, perpendicularity F2, position F3 and circular runout F4, with lines changed by hand.
+fn edited(changes: &[(&str, &str)]) -> ReadPmi {
+    let mut text = include_str!("../../../../docs/formats/samples/pmi-block.step").to_owned();
+    for (line, by) in changes {
+        assert_eq!(text.matches(line).count(), 1, "the sample has one line `{line}`");
+        text = text.replace(line, by);
+    }
+    step_read_pmi(&text, &crate::step_import(&text).unwrap().bodies).unwrap()
+}
+
+fn tolerance_names(read: &ReadPmi) -> Vec<&str> {
+    read.pmi.tolerances.iter().map(|t| t.name.as_str()).collect()
+}
+
+const FLATNESS: &str = "#225=FLATNESS_TOLERANCE('F1','',#224,#222);";
+const RUNOUT: &str = "#246=CIRCULAR_RUNOUT_TOLERANCE('F4','',#243,#241,(#245),$);";
+const ZONE_FORM: &str = "#239=TOLERANCE_ZONE_FORM('cylindrical or circular');";
+const END: &str = "ENDSEC;\nEND-ISO-10303-21;";
+
+/// #38934: a tolerance read without its condition is another requirement (a flatness for each
+/// 6 × 6 mm is not one for the whole face), so it is listed by its name with the condition.
+#[test]
+fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_without_it() {
+    let sample = edited(&[]);
+    assert_eq!((tolerance_names(&sample), &sample.not_read), (vec!["F1", "F2", "F3", "F4"], &vec![]));
+    let with = |records: &str| format!("#225=(FLATNESS_TOLERANCE()GEOMETRIC_TOLERANCE('F1','',#224,#222){records});");
+    let after = |records: &str| format!("{records}\n{END}");
+    let (one, two) = ("SolidCraft can't keep this condition yet: ", "SolidCraft can't keep these conditions yet: ");
+    let cases: [(&str, String, &str, &str); 20] = [
+        (FLATNESS, with("GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.FREE_STATE.))"), "F1", &format!("{one}free state")),
+        (FLATNESS, with("GEOMETRIC_TOLERANCE_WITH_MODIFIERS(.TANGENT_PLANE.)"), "F1", &format!("{one}tangent plane")),
+        (
+            FLATNESS,
+            with("GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.MAXIMUM_MATERIAL_REQUIREMENT.,.FREE_STATE.,.COMMON_ZONE.))"),
+            "F1",
+            &format!("{two}free state, common zone"),
+        ),
+        (FLATNESS, with("GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#228)"), "F1", &format!("{one}a value for each unit of length")),
+        (
+            FLATNESS,
+            with("GEOMETRIC_TOLERANCE_WITH_DEFINED_AREA_UNIT(.SQUARE.,$)GEOMETRIC_TOLERANCE_WITH_DEFINED_UNIT(#228)"),
+            "F1",
+            &format!("{one}a value for each unit of area"),
+        ),
+        (
+            FLATNESS,
+            with("GEOMETRIC_TOLERANCE_WITH_MAXIMUM_TOLERANCE(#228)GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.MAXIMUM_MATERIAL_REQUIREMENT.))"),
+            "F1",
+            &format!("{one}a maximum value"),
+        ),
+        (
+            FLATNESS,
+            "#225=(GEOMETRIC_TOLERANCE('F1','',#224,#222)SURFACE_PROFILE_TOLERANCE()UNEQUALLY_DISPOSED_GEOMETRIC_TOLERANCE(#228));".into(),
+            "F1",
+            &format!("{one}an unequally divided zone"),
+        ),
+        (FLATNESS, with("A_NEWER_KIND_OF_TOLERANCE(#228)"), "F1", &format!("{one}its A_NEWER_KIND_OF_TOLERANCE record")),
+        (FLATNESS, "#225=GEOMETRIC_TOLERANCE('F1','',#224,#222);".into(), "F1", "its characteristic is not one this reader knows"),
+        (RUNOUT, RUNOUT.replace('$', "#300"), "F4", &format!("{one}an angle it is measured at")),
+        (END, after("#300=PROJECTED_ZONE_DEFINITION(#240,(),#98,#228);"), "F3", &format!("{one}a projected zone")),
+        (END, after("#300=NON_UNIFORM_ZONE_DEFINITION(#240,());"), "F3", &format!("{one}a zone of changing width")),
+        (END, after("#300=TOLERANCE_ZONE_DEFINITION(#240,(#222));"), "F3", &format!("{one}a zone with its own boundaries")),
+        (END, after("#300=(RUNOUT_ZONE_DEFINITION(#301)TOLERANCE_ZONE_DEFINITION(#240,()));"), "F3", &format!("{one}a zone with a direction")),
+        (
+            "#240=TOLERANCE_ZONE('','',#17,.F.,(#238),#239);",
+            "#240=DIRECTED_TOLERANCE_ZONE('','',#17,.F.,(#238),#239,#216,.PARALLEL.);".into(),
+            "F3",
+            &format!("{one}a zone with a direction"),
+        ),
+        (ZONE_FORM, "#239=TOLERANCE_ZONE_FORM('within a cone');".into(), "F3", &format!("{one}the zone form `within a cone`")),
+        (ZONE_FORM, String::new(), "F3", &format!("{one}the zone form `missing`")),
+        (
+            "#229=DATUM_REFERENCE_COMPARTMENT('','',#17,.F.,#216,$);",
+            "#229=DATUM_REFERENCE_COMPARTMENT('','',#17,.F.,#216,(SIMPLE_DATUM_REFERENCE_MODIFIER(.FREE_STATE.),#300));".into(),
+            "F2",
+            &format!("{two}free state on datum A, a modifier with a value on datum A"),
+        ),
+        ("#230=DATUM_SYSTEM('','',#17,.F.,(#229));", "#230=DATUM_SYSTEM('','',#17,.F.,());".into(), "F2", "a datum system with no datums"),
+        ("(#230));", "(#230,#245));".into(), "F2", "it does not name one datum system"),
+    ];
+    for (line, by, name, why) in cases {
+        let read = edited(&[(line, &by)]);
+        let others: Vec<&str> = ["F1", "F2", "F3", "F4"].into_iter().filter(|n| *n != name).collect();
+        assert_eq!(tolerance_names(&read), others, "{by}");
+        let [listed] = read.not_read.as_slice() else { panic!("one line for `{by}`: {:?}", read.not_read) };
+        assert!(listed.starts_with(&format!("tolerance `{name}` (#")) && listed.ends_with(&format!("): {why}")), "{by}: {listed}");
+    }
+    // A zone's definition with no boundaries is no condition.
+    assert_eq!(edited(&[(END, &after("#300=TOLERANCE_ZONE_DEFINITION(#240,());"))]), sample);
+    // Both rows of a composite frame: either alone is another frame.
+    let rows = edited(&[(END, &after("#300=GEOMETRIC_TOLERANCE_RELATIONSHIP('composite','',#225,#231);"))]);
+    assert_eq!(tolerance_names(&rows), ["F3", "F4"]);
+    assert_eq!(rows.not_read, ["F1` (#225)", "F2` (#231)"].map(|t| format!("tolerance `{t}: {one}a frame of several rows")));
+}
+
+/// #38934: each name STEP has for a zone reads as the zone it stands for. `within a cylinder` is
+/// a ⌀ zone (CAx-IF PMI practice 4.1, table 13), not one between two planes.
+#[test]
+fn a_zone_reads_as_the_zone_its_form_stands_for() {
+    let zones = [
+        ("cylindrical or circular", PmiZone::Diameter),
+        ("within a cylinder", PmiZone::Diameter),
+        ("within a circle", PmiZone::Diameter),
+        ("spherical", PmiZone::SphericalDiameter),
+        ("within a sphere", PmiZone::SphericalDiameter),
+        ("between two equidistant surfaces", PmiZone::Width),
+        ("unknown", PmiZone::Width),
+    ];
+    for (form, zone) in zones {
+        let read = edited(&[(ZONE_FORM, &format!("#239=TOLERANCE_ZONE_FORM('{form}');"))]);
+        assert_eq!(read.not_read, Vec::<String>::new(), "{form}");
+        assert_eq!(read.pmi.tolerances[2].zone, zone, "{form}");
+    }
+    // A name longer than any STEP has is not looked through: many tolerances can share it (Codex on
+    // #38945). So what it says further on is not known, and it is listed by its start.
+    for end in ["", " non-equidistant"] {
+        let form = format!("between two {}{end}", "x".repeat(1_000));
+        let read = edited(&[(ZONE_FORM, &format!("#239=TOLERANCE_ZONE_FORM('{form}');"))]);
+        assert_eq!(tolerance_names(&read), ["F1", "F2", "F4"]);
+        let start: String = form.chars().take(60).collect();
+        let [listed] = read.not_read.as_slice() else { panic!("one line: {:?}", read.not_read) };
+        assert!(listed.ends_with(&format!("the zone form `{start}`")), "{listed}");
+    }
+}
+
+/// #38934: Ⓜ and Ⓛ still read, in a list or alone as the CAx-IF practice's examples have them.
+#[test]
+fn the_material_modifiers_read_with_and_without_their_list() {
+    let sample = edited(&[]);
+    let alone = edited(&[("((.MAXIMUM_MATERIAL_REQUIREMENT.))P", "(.MAXIMUM_MATERIAL_REQUIREMENT.)P")]);
+    assert_eq!(sample.pmi.tolerances[2].material, Some(PmiMaterial::Maximum));
+    assert_eq!(sample.pmi.tolerances[2].datums[1].material, Some(PmiMaterial::Maximum));
+    assert_eq!(alone, sample);
+}
+
+/// A list of modifiers longer than STEP has kinds of is not looked through, since many tolerances
+/// can share the datum it is on (Codex on #38945). The tolerance is listed instead.
+#[test]
+fn a_list_of_modifiers_without_end_is_listed_and_not_looked_through() {
+    let compartment = "#229=DATUM_REFERENCE_COMPARTMENT('','',#17,.F.,#216,$);";
+    let with = |n: usize| {
+        let modifiers = vec!["SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.)"; n].join(",");
+        edited(&[(compartment, &format!("#229=DATUM_REFERENCE_COMPARTMENT('','',#17,.F.,#216,({modifiers}));"))])
+    };
+    let most = with(MODIFIER_LIMIT);
+    assert_eq!(most.not_read, Vec::<String>::new());
+    assert_eq!(most.pmi.tolerances[1].datums[0].material, Some(PmiMaterial::Maximum));
+    let more = with(MODIFIER_LIMIT + 1);
+    assert_eq!(tolerance_names(&more), ["F1", "F3", "F4"]);
+    assert_eq!(more.not_read, ["tolerance `F2` (#231): SolidCraft can't keep this condition yet: more than 64 modifiers on datum A"]);
+}
+
+/// #38934: a datum feature written as one record with a group reads when it names its own face,
+/// and is listed by its letter when the group has more members, or none has a face.
+#[test]
+fn a_datum_feature_in_a_combined_record_is_read_or_listed_by_its_letter() {
+    let feature = "#214=DATUM_FEATURE('A','',#17,.T.);";
+    let combined = "#214=(COMPOSITE_SHAPE_ASPECT()DATUM_FEATURE()SHAPE_ASPECT('A','',#17,.T.));";
+    let read = edited(&[(feature, combined)]);
+    assert_eq!(read, edited(&[]), "the same datum A, on the same face");
+    assert_eq!(read.pmi.datums[0].label, "A");
+
+    let member = format!("#300=SHAPE_ASPECT_RELATIONSHIP('','',#214,#226);\n{END}");
+    let group = edited(&[(feature, combined), (END, &member)]);
+    assert_eq!(group.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(group.not_read, ["datum A: it is on 2 faces, and SolidCraft can't keep more than one yet"]);
+
+    let faceless = edited(&[(feature, combined), ("#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);", "")]);
+    assert_eq!(faceless.not_read, ["datum A: #214 is a group with no members"]);
+    // As one record with a size: the datum reads, and the size has a line of its own.
+    let sized = "#214=(DATUM_FEATURE()DIMENSIONAL_SIZE(#214,'diameter')DIMENSIONAL_SIZE_WITH_DATUM_FEATURE()SHAPE_ASPECT('A','',#17,.T.));";
+    let sized = edited(&[(feature, sized)]);
+    assert_eq!((sized.pmi.datums, sized.pmi.tolerances), (read.pmi.datums, read.pmi.tolerances));
+    assert_eq!(sized.not_read, ["dimension #214 (datum A): a dimension of this kind is not read yet"]);
+    let unnamed = edited(&[(feature, "#214=DATUM_FEATURE('','',#17,.T.);"), ("#217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#216);", "")]);
+    assert_eq!(unnamed.not_read, ["datum feature #214: it has no datum letters"]);
+}
+
+/// F1's feature, and what names its face (the block's bottom, `#208`, which datum A is on too).
+const FEATURE: &str = "#222=SHAPE_ASPECT('','',#17,.T.);";
+const USAGE: &str = "#223=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#222,#211,#208);";
+
+/// F1's feature as a group of `kind` with one member per item of `on` (`#208`, or a set of them),
+/// each a shape aspect of its own.
+fn group(kind: &str, on: &[&str]) -> (String, String) {
+    let members: Vec<String> = (300..)
+        .step_by(3)
+        .zip(on)
+        .map(|(id, item)| {
+            let usage = if item.starts_with('#') { "GEOMETRIC_ITEM_SPECIFIC_USAGE" } else { "ITEM_IDENTIFIED_REPRESENTATION_USAGE" };
+            format!(
+                "#{id}=SHAPE_ASPECT('','',#17,.T.);\n#{}={usage}('','',#{id},#211,{item});\n#{}=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{id});",
+                id + 1,
+                id + 2
+            )
+        })
+        .collect();
+    (format!("#222={kind}('','',#17,.T.);"), members.join("\n"))
+}
+
+/// #36561: a tolerance on a group with one feature is on that feature's face, through as many
+/// groups as the file has, and however the usage names it.
+#[test]
+fn a_tolerance_on_a_group_is_followed_to_its_members_face() {
+    let sample = edited(&[]);
+    let on = |kind: &str, item: &str| {
+        let (feature, members) = group(kind, &[item]);
+        edited(&[(FEATURE, &feature), (USAGE, &members)])
+    };
+    for kind in ["COMPOSITE_SHAPE_ASPECT", "COMPOSITE_GROUP_SHAPE_ASPECT", "CONTINUOUS_SHAPE_ASPECT"] {
+        assert_eq!(on(kind, "#208"), sample, "{kind}");
+    }
+    let (feature, member) = group("COMPOSITE_GROUP_SHAPE_ASPECT", &["#208"]);
+    let nested = member
+        .replace(
+            "#300=SHAPE_ASPECT(",
+            "#310=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#311=SHAPE_ASPECT_RELATIONSHIP('','',#310,#300);\n#300=SHAPE_ASPECT(",
+        )
+        .replace("#222,#300", "#222,#310");
+    assert_eq!(edited(&[(FEATURE, &feature), (USAGE, &nested)]), sample, "a group in a group");
+
+    for item in ["#208", "SET_REPRESENTATION_ITEM((#208))", "SET_REPRESENTATION_ITEM(#208)", "LIST_REPRESENTATION_ITEM((#208))"] {
+        let usage = format!("#223=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,{item});");
+        assert_eq!(edited(&[(USAGE, &usage)]), sample, "{item}");
+    }
+    // As one record of several, beside a callout's link to the same feature, which names no face.
+    let combined = "#223=(GEOMETRIC_ITEM_SPECIFIC_USAGE()ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,#208));\n#300=(DRAUGHTING_MODEL_ITEM_ASSOCIATION()ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#301,#302));";
+    assert_eq!(edited(&[(USAGE, combined)]), sample);
+}
+
+/// #36561: a tolerance or a datum on several faces is listed with their number, never put on the
+/// first of them, whichever way the file names them.
+#[test]
+fn a_tolerance_or_a_datum_on_several_faces_is_listed_with_their_number() {
+    let several = |n: usize, of: &str| format!("it is on {n} {of}, and SolidCraft can't keep more than one yet");
+    let around = |n: &str| format!("it is all around {n}, which SolidCraft can't keep yet");
+    let set = "SET_REPRESENTATION_ITEM((#201,#165))";
+    let cases = [
+        ("COMPOSITE_SHAPE_ASPECT", vec!["#208", "#201"], several(2, "faces")),
+        ("COMPOSITE_GROUP_SHAPE_ASPECT", vec!["#208", set, "#98"], several(4, "faces")),
+        ("ALL_AROUND_SHAPE_ASPECT", vec!["#201", "#165", "#187"], around("3 faces")),
+        ("ALL_AROUND_SHAPE_ASPECT", vec!["#98"], around("1 face")),
+        ("COMPOSITE_SHAPE_ASPECT", vec!["#137", "#94"], several(2, "edges")),
+        ("COMPOSITE_SHAPE_ASPECT", vec!["#208", "#137"], several(2, "items")),
+    ];
+    for (kind, on, why) in cases {
+        let (feature, members) = group(kind, &on);
+        let read = edited(&[(FEATURE, &feature), (USAGE, &members)]);
+        assert_eq!(tolerance_names(&read), ["F2", "F3", "F4"], "{kind} {on:?}");
+        assert_eq!(read.not_read, [format!("tolerance `F1` (#225): {why}")], "{kind} {on:?}");
+    }
+    // One feature of two faces, in one usage or in two.
+    let one = edited(&[(USAGE, "#223=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,SET_REPRESENTATION_ITEM((#208,#201)));")]);
+    let two = edited(&[(USAGE, &format!("{USAGE}\n#300=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#222,#211,#201);"))]);
+    for read in [one, two] {
+        assert_eq!(read.not_read, [format!("tolerance `F1` (#225): {}", several(2, "faces"))]);
+    }
+    let usage = "#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);";
+    let datum = edited(&[(usage, "#215=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#214,#211,SET_REPRESENTATION_ITEM((#208,#142)));")]);
+    assert_eq!(datum.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(datum.not_read, [format!("datum A: {}", several(2, "faces"))]);
+}
+
+/// All around a face means more than the face, however deep in a group the file says it: the
+/// tolerance or the datum is listed, not read without it (Codex and CodeRabbit on #39072).
+#[test]
+fn all_around_inside_a_group_is_not_lost() {
+    let why = "it is on 1 face with an all around condition, which SolidCraft can't keep yet";
+    let member = "#300=SHAPE_ASPECT('','',#17,.T.);\n#301=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#300,#211,#208);\n#302=ALL_AROUND_SHAPE_ASPECT('','',#17,.T.);\n#303=SHAPE_ASPECT_RELATIONSHIP('','',#302,#300);\n";
+    let (feature, _) = group("COMPOSITE_SHAPE_ASPECT", &["#208"]);
+    let tolerance = edited(&[(FEATURE, &feature), (USAGE, &format!("{member}#304=SHAPE_ASPECT_RELATIONSHIP('','',#222,#302);"))]);
+    assert_eq!(tolerance_names(&tolerance), ["F2", "F3", "F4"]);
+    assert_eq!(tolerance.not_read, [format!("tolerance `F1` (#225): {why}")]);
+
+    let usage = "#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);";
+    let datum = edited(&[(usage, &format!("{member}#304=SHAPE_ASPECT_RELATIONSHIP('','',#214,#302);"))]);
+    assert_eq!(datum.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(datum.not_read, [format!("datum A: {why}")]);
+}
+
+/// #36561: a datum feature's face can be its own, a member's or a group's (CAx-IF PMI practice
+/// 4.1, 6.5.2), and its letter comes from its datum whichever of the two names the other.
+#[test]
+fn a_datum_reads_through_its_members_and_from_both_ends_of_its_link() {
+    let sample = edited(&[]);
+    let usage = "#215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#214,#211,#208);";
+    let member = "#300=SHAPE_ASPECT('','',#17,.T.);\n#301=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#300,#211,#208);\n";
+    let direct = format!("{member}#302=SHAPE_ASPECT_RELATIONSHIP('','datum feature',#214,#300);");
+    let grouped = format!(
+        "{member}#302=COMPOSITE_GROUP_SHAPE_ASPECT('','multiple elements',#17,.T.);\n#303=SHAPE_ASPECT_RELATIONSHIP('','',#302,#300);\n#304=SHAPE_ASPECT_RELATIONSHIP('','',#214,#302);"
+    );
+    for records in [direct, grouped] {
+        assert_eq!(edited(&[(usage, &records)]), sample, "{records}");
+    }
+    // The feature's own name is another letter: only its datum gives the right one.
+    let (feature, renamed) = ("#214=DATUM_FEATURE('A','',#17,.T.);", "#214=DATUM_FEATURE('X','',#17,.T.);");
+    let (link, turned) = ("#217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#216);", "#217=SHAPE_ASPECT_RELATIONSHIP('','',#216,#214);");
+    assert_eq!(edited(&[(feature, renamed)]), sample);
+    assert_eq!(edited(&[(feature, renamed), (link, turned)]), sample);
+}
+
+/// #36561: a member named twice is one feature, as is a face two members share.
+#[test]
+fn a_member_or_a_face_named_twice_counts_once() {
+    let sample = edited(&[]);
+    let (feature, member) = group("COMPOSITE_GROUP_SHAPE_ASPECT", &["#208"]);
+    let twice = format!("{member}\n#310=SHAPE_ASPECT_RELATIONSHIP('','',#222,#300);");
+    assert_eq!(edited(&[(FEATURE, &feature), (USAGE, &twice)]), sample, "the member twice");
+    let (feature, members) = group("COMPOSITE_GROUP_SHAPE_ASPECT", &["#208", "SET_REPRESENTATION_ITEM((#208,#208))"]);
+    assert_eq!(edited(&[(FEATURE, &feature), (USAGE, &members)]), sample, "the face three times");
+}
+
+/// #36561: a group with no members, or a member with no face, is listed: the rest of the group
+/// alone would be less than the file asks for.
+#[test]
+fn an_empty_group_or_member_is_listed() {
+    let empty = edited(&[(FEATURE, "#222=COMPOSITE_GROUP_SHAPE_ASPECT('','multiple elements',#17,.T.);"), (USAGE, "")]);
+    assert_eq!(empty.not_read, ["tolerance `F1` (#225): #222 is a group with no members"]);
+    let (feature, members) = group("COMPOSITE_SHAPE_ASPECT", &["#208"]);
+    let more =
+        |record: &str| edited(&[(FEATURE, &feature), (USAGE, &format!("{members}\n#311=SHAPE_ASPECT_RELATIONSHIP('','',#222,#310);\n{record}"))]);
+    assert_eq!(more("#310=SHAPE_ASPECT('','',#17,.T.);").not_read, ["tolerance `F1` (#225): #310 names no face, edge or vertex"]);
+    assert_eq!(more("").not_read, ["tolerance `F1` (#225): #310 names no face, edge or vertex"], "a member the file does not have");
+    let set = edited(&[(USAGE, "#223=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#222,#211,SET_REPRESENTATION_ITEM((#208,$)));")]);
+    assert_eq!(set.not_read, ["tolerance `F1` (#225): #0 is a missing entity (not a face, edge or vertex)"]);
+    let between = edited(&[(FEATURE, "#222=BETWEEN_SHAPE_ASPECT('','',#17,.T.);")]);
+    assert_eq!(between.not_read, ["tolerance `F1` (#225): #222 runs between two ends, which are not read yet"]);
+}
+
+/// #36561: a group that comes back to itself, and one too large or too deep to follow, end in a
+/// line.
+#[test]
+fn a_group_in_a_circle_or_too_large_is_listed() {
+    let group = |id: usize, member: usize| {
+        format!("#{id}=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#{}=SHAPE_ASPECT_RELATIONSHIP('','',#{id},#{member});\n", id + 1)
+    };
+    let feature = "#222=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);";
+    let link = |to: usize| format!("{USAGE}\n#299=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{to});\n");
+    let itself = edited(&[(FEATURE, feature), (USAGE, &link(222))]);
+    let circle = edited(&[(FEATURE, feature), (USAGE, &(link(300) + &group(300, 302) + &group(302, 222)))]);
+    for read in [itself, circle] {
+        assert_eq!(read.not_read, ["tolerance `F1` (#225): #222 is a group that is a member of itself"]);
+    }
+    let deep: String = (0..40).map(|i| group(300 + 2 * i, 302 + 2 * i)).collect();
+    let members: String = (1000..6000)
+        .map(|i| format!("#{i}=SHAPE_ASPECT('','',#17,.T.);\n#{}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{i},#211,#208);\n#{}=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{i});\n", i + 10_000, i + 20_000))
+        .collect();
+    for records in [link(300) + &deep, format!("{USAGE}\n{members}")] {
+        let read = edited(&[(FEATURE, feature), (USAGE, &records)]);
+        let [line] = read.not_read.as_slice() else { panic!("one line: {:?}", read.not_read) };
+        assert!(line.starts_with("tolerance `F1` (#225): #") && line.ends_with(" has too many members or levels to follow"), "{line}");
+    }
+}
+
+/// #36561: a large group is followed once however many tolerances are on it, and a file whose
+/// groups all share it is followed so far and no further: every tolerance is read or listed.
+#[test]
+fn many_tolerances_on_large_groups_are_each_read_or_listed() {
+    let member = |i: usize| {
+        let (usage, link) = (i + 10_000, i + 20_000);
+        format!(
+            "#{i}=SHAPE_ASPECT('','',#17,.T.);\n#{usage}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{i},#211,#208);\n#{link}=SHAPE_ASPECT_RELATIONSHIP('','',#222,#{i});\n"
+        )
+    };
+    let shared = |i: usize| format!("#{i}=FLATNESS_TOLERANCE('shared','',#224,#222);\n");
+    let own = |i: usize| {
+        let (link, tolerance) = (i + 10_000, i + 20_000);
+        format!(
+            "#{i}=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#{link}=SHAPE_ASPECT_RELATIONSHIP('','',#{i},#222);\n#{tolerance}=FLATNESS_TOLERANCE('own','',#224,#{i});\n"
+        )
+    };
+    let records: String = (1000..5000).map(member).chain((40_000..43_000).map(shared)).chain((50_000..50_600).map(own)).collect();
+    let read = edited(&[(FEATURE, "#222=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);"), (USAGE, &records)]);
+    let named = |name: &str| tolerance_names(&read).iter().filter(|n| **n == name).count();
+    assert_eq!(named("shared"), 3000);
+    let (own, listed) = (named("own"), read.not_read.iter().filter(|l| l.starts_with("tolerance `own` (#")).count());
+    assert!(own > 0 && listed > 0 && own + listed == 600, "{own} read, {listed} listed");
+}
+
+/// #36561: a size on a pattern keeps each feature with all its faces (a bore of two halves is
+/// one), and a size with a datum on several faces lists that datum.
+#[test]
+fn a_size_on_a_group_keeps_its_features_apart() {
+    let value = "#320=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#321,#322);\n#322=SHAPE_DIMENSION_REPRESENTATION('',(#323),#211);\n#323=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(6.),#5)REPRESENTATION_ITEM('nominal value'));";
+    let size = "#321=DIMENSIONAL_SIZE(#222,'diameter');";
+    let on = |kind: &str, items: &[&str], more: &str| {
+        let (feature, members) = group(kind, items);
+        edited(&[(FEATURE, &feature), (USAGE, &format!("{members}\n{value}\n{size}\n{more}"))])
+    };
+    let faces = |read: &ReadPmi| match &read.pmi.dimensions[0].measured {
+        PmiMeasured::PatternSize { features, .. } => features.iter().map(Vec::len).collect::<Vec<_>>(),
+        PmiMeasured::Size { items, .. } => vec![items.len()],
+        other => panic!("a size: {other:?}"),
+    };
+    let halves = ["SET_REPRESENTATION_ITEM((#208,#201))", "SET_REPRESENTATION_ITEM((#165,#187))"];
+    assert_eq!(faces(&on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "")), [2, 2]);
+    assert_eq!(faces(&on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "#330=SHAPE_ASPECT_RELATIONSHIP('','',#222,#300);")), [2, 2], "the first twice");
+    assert_eq!(faces(&on("COMPOSITE_SHAPE_ASPECT", &["#208", "#201"], "")), [2]);
+    let distance = on("COMPOSITE_GROUP_SHAPE_ASPECT", &halves, "#331=DIMENSIONAL_LOCATION('linear distance','',#222,#226);");
+    assert!(
+        distance.not_read.iter().any(|l| l == "dimension #331: a location of several features at once is not read yet"),
+        "{:?}",
+        distance.not_read
+    );
+
+    let records = format!(
+        "{}\n#330=ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#321,#211,SET_REPRESENTATION_ITEM((#98,#187)));\n#331=DATUM('','',#17,.F.,'C');\n#332=SHAPE_ASPECT_RELATIONSHIP('','',#321,#331);\n#321=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#321,'diameter');\n{END}",
+        value
+    );
+    let sized = edited(&[(END, &records)]);
+    assert_eq!((faces(&sized), &sized.pmi.dimensions[0].datum), (vec![2], &None));
+    assert_eq!(sized.not_read, ["datum C: it is on 2 faces, and SolidCraft can't keep more than one yet"]);
+}
+
+/// #38934: datum targets, the dimension kinds the reader does not read, text notes and callouts
+/// that are only drawn each have their line.
+#[test]
+fn what_the_reader_has_no_kind_for_is_listed() {
+    let records = [
+        "#300=PLACED_DATUM_TARGET_FEATURE('T','point',#17,.T.,'1');",
+        "#301=SHAPE_ASPECT_RELATIONSHIP('','',#300,#216);",
+        "#302=(DATUM_TARGET('2')SHAPE_ASPECT('','area',#17,.T.));",
+        "#303=ANGULAR_SIZE(#222,'angle',.SMALL.);",
+        "#304=DIRECTED_DIMENSIONAL_LOCATION('linear distance','',#222,#226);",
+        "#305=DIMENSIONAL_SIZE_WITH_PATH(#222,'curve length',#226);",
+        "#306=(DIMENSIONAL_LOCATION()DIMENSIONAL_LOCATION_WITH_PATH(#222)SHAPE_ASPECT_RELATIONSHIP('','',#222,#226));",
+        "#307=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#307,'thickness');",
+        "#308=SHAPE_ASPECT_RELATIONSHIP('','',#307,#220);",
+        // A note in a callout, one with no callout, and the frame of F1 with its own callout.
+        "#310=PROPERTY_DEFINITION('semantic text','',#222);",
+        "#311=PROPERTY_DEFINITION('','',#226);",
+        "#312=DRAUGHTING_CALLOUT('Note',(#313));",
+        "#313=TESSELLATED_ANNOTATION_OCCURRENCE('Note',(),$);",
+        "#314=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#311,#319,#312);",
+        "#315=DRAUGHTING_CALLOUT('F1',(#316));",
+        "#316=TESSELLATED_ANNOTATION_OCCURRENCE('F1',(),$);",
+        "#317=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#225,#319,#315);",
+        "#318=DRAUGHTING_CALLOUT('Roughness',());",
+        END,
+    ];
+    let records = records.join("\n");
+    let read = edited(&[(END, &records)]);
+    assert_eq!(read.pmi, edited(&[]).pmi);
+    // The same with each link on the annotation in the callout, with a link written as one record
+    // of several, and with the note on F1's callout.
+    let on_annotations = records.replace("#319,#312)", "#319,#313)").replace("#319,#315)", "#319,#316)");
+    let combined = records.replace(
+        "DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#225,#319,#315);",
+        "(DRAUGHTING_MODEL_ITEM_ASSOCIATION()ITEM_IDENTIFIED_REPRESENTATION_USAGE('','',#225,#319,#315));",
+    );
+    let shared = records
+        .replace("#312=DRAUGHTING_CALLOUT('Note',(#313));", "")
+        .replace("#313=TESSELLATED_ANNOTATION_OCCURRENCE('Note',(),$);", "")
+        .replace("#319,#312)", "#319,#315)");
+    // A callout can be written as the kind of callout it is, alone or beside its supertype.
+    let subtype = records.replace("#315=DRAUGHTING_CALLOUT(", "#315=GEOMETRICAL_TOLERANCE_CALLOUT(");
+    let dimension = records.replace("#315=DRAUGHTING_CALLOUT(", "#315=DIMENSION_CALLOUT(");
+    let subtypes = records.replace(
+        "#315=DRAUGHTING_CALLOUT('F1',(#316));",
+        "#315=(DRAUGHTING_CALLOUT((#316))GEOMETRICAL_TOLERANCE_CALLOUT()REPRESENTATION_ITEM('F1'));",
+    );
+    for records in [on_annotations, combined, shared, subtype, dimension, subtypes] {
+        assert_eq!(edited(&[(END, &records)]), read, "{records}");
+    }
+    assert_eq!(
+        read.not_read,
+        [
+            "datum target A1 (#300): datum targets are not brought in yet",
+            "datum target 2 (#302): datum targets are not brought in yet",
+            "dimension #303: the angle of one feature is not read yet",
+            "dimension #304: a distance measured from one side is not read yet",
+            "dimension #305: a dimension along a path is not read yet",
+            "dimension #306: a dimension of this kind is not read yet",
+            "dimension #307 (datum B): a size named `thickness` (diameter and radius are read)",
+            "2 text notes: notes are not brought in from STEP yet",
+            "1 callout: only drawn, with no datum, tolerance or dimension to read",
+        ]
+    );
+}
+
+/// A feature that thousands of tolerances share and thousands of relationships start from is looked
+/// through once, not once for each tolerance (Codex on #38945).
+#[test]
+fn many_tolerances_on_one_feature_with_many_links_each_read_on_its_face() {
+    let mut records = String::from("#1000=COMPOSITE_SHAPE_ASPECT('','',#17,.T.);\n#1001=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#1000,#211,#208);\n");
+    for i in 0..5_000 {
+        records += &format!("#{}=SHAPE_ASPECT_RELATIONSHIP('','',#1000,#216);\n", 2_000 + i);
+        records += &format!("#{}=FLATNESS_TOLERANCE('N{i}','',#224,#1000);\n", 10_000 + i);
+    }
+    let read = edited(&[(END, &format!("{records}{END}"))]);
+    assert_eq!(read.not_read, edited(&[]).not_read);
+    let names = tolerance_names(&read);
+    assert_eq!(names.iter().filter(|n| n.starts_with('N')).count(), 5_000);
+    let first = &read.pmi.datums[0].items;
+    assert!(read.pmi.tolerances.iter().filter(|t| t.name.starts_with('N')).all(|t| t.items == *first), "each on the face of datum A");
+}
+
+/// Many targets, features, sizes and tolerances can share one datum, so a line has the start of its
+/// letters only, and a datum with more letters than that is listed and not read: a small file could
+/// fill the memory otherwise (Codex on #38945).
+#[test]
+fn a_datum_with_letters_without_end_is_listed_by_their_start() {
+    let datum = "#216=DATUM('A','',#17,.F.,'A');";
+    let most = "L".repeat(NAME_LEN);
+    let read = edited(&[(datum, &format!("#216=DATUM('A','',#17,.F.,'{most}');"))]);
+    assert_eq!(read.not_read, Vec::<String>::new());
+    assert_eq!(read.pmi.datums[0].label, most, "read as the file has it");
+    assert_eq!(read.pmi.tolerances[1].datums[0].label, most);
+
+    let letters = "L".repeat(1_000);
+    let records = [
+        "#300=PLACED_DATUM_TARGET_FEATURE('T','point',#17,.T.,'1');",
+        "#301=SHAPE_ASPECT_RELATIONSHIP('','',#300,#216);",
+        "#302=PLACED_DATUM_TARGET_FEATURE('T','point',#17,.T.,'2');",
+        "#303=SHAPE_ASPECT_RELATIONSHIP('','',#302,#216);",
+        &format!("#304=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#304,'{letters}');"),
+        "#305=SHAPE_ASPECT_RELATIONSHIP('','',#304,#216);",
+        "#306=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#306,'diameter');",
+        "#307=SHAPE_ASPECT_RELATIONSHIP('','',#306,#216);",
+        "#308=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#306,#211,#208);",
+        "#309=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#306,#310);",
+        "#310=SHAPE_DIMENSION_REPRESENTATION('',(#311),#9);",
+        "#311=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(8.),#5)REPRESENTATION_ITEM('nominal value'));",
+        &format!("#312=FLATNESS_TOLERANCE('{letters}','',#224,#300);"),
+        END,
+    ];
+    let read = edited(&[(datum, &format!("#216=DATUM('A','',#17,.F.,'{letters}');")), (END, &records.join("\n"))]);
+    let start = &letters[..NAME_LEN];
+    assert_eq!(
+        read.not_read,
+        [
+            format!("datum {start} (#214): its letters are too long to read"),
+            format!("datum target {start}1 (#300): datum targets are not brought in yet"),
+            format!("datum target {start}2 (#302): datum targets are not brought in yet"),
+            format!("dimension #304 (datum {start}): a size named `{start}` (diameter and radius are read)"),
+            format!("datum {start} (#306): its letters are too long to read"),
+            format!("tolerance `F2` (#231): it names datum {start}: its letters are too long to read"),
+            format!("tolerance `F3` (#238): it names datum {start}: its letters are too long to read"),
+            format!("tolerance `F4` (#246): it names datum {start}: its letters are too long to read"),
+            format!("tolerance `{start}` (#312): #300 names no face, edge or vertex"),
+        ]
+    );
+    assert_eq!(read.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert_eq!(read.pmi.dimensions.iter().map(|d| (d.value, d.datum.as_deref())).collect::<Vec<_>>(), [(8.0, None)]);
+    assert_eq!(tolerance_names(&read), ["F1"]);
+}
+
+/// #38934: a file whose PMI is only drawn says how much there is, whether callouts hold the
+/// drawings or, as older files have it, the drawings stand alone.
+#[test]
+fn a_file_with_only_drawn_callouts_gives_one_line_with_their_number() {
+    let plain = export(&every_kind().0, &StepPmi::default()).text;
+    let read = |records: &str| {
+        let text = plain.replace("ENDSEC;\nEND-ISO", &format!("{records}\nENDSEC;\nEND-ISO"));
+        step_read_pmi(&text, &crate::step_import(&text).unwrap().bodies).unwrap()
+    };
+    let callouts = read(
+        "#90001=DRAUGHTING_CALLOUT('Flatness.1',(#90003,#90004));\n#90002=DRAUGHTING_CALLOUT('Note.1',(#90005));\n#90003=ANNOTATION_CURVE_OCCURRENCE('Flatness.1',(),$);\n#90004=ANNOTATION_FILL_AREA_OCCURRENCE('Flatness.1',(),$,$);\n#90005=ANNOTATION_CURVE_OCCURRENCE('Note.1',(),$);\n#90006=ANNOTATION_PLANE('',(),$,(#90001,#90002));",
+    );
+    let alone =
+        read("#90001=ANNOTATION_OCCURRENCE('Flatness.1',(),$);\n#90002=(ANNOTATION_CURVE_OCCURRENCE()ANNOTATION_OCCURRENCE()STYLED_ITEM('',(),$));");
+    for drawn in [callouts, alone] {
+        assert_eq!(drawn.pmi, StepPmi::default());
+        assert_eq!(drawn.not_read, ["2 callouts: only drawn, with no datum, tolerance or dimension to read"]);
+    }
+}
+
+/// #38934: whatever a damaged file holds in these records, reading it ends in a reply.
+#[test]
+fn damaged_pmi_records_never_panic() {
+    let sample = include_str!("../../../../docs/formats/samples/pmi-block.step");
+    let bodies = crate::step_import(sample).unwrap().bodies;
+    let kinds = [
+        "FLATNESS_TOLERANCE",
+        "GEOMETRIC_TOLERANCE",
+        "GEOMETRIC_TOLERANCE_WITH_MODIFIERS",
+        "GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE",
+        "GEOMETRIC_TOLERANCE_RELATIONSHIP",
+        "TOLERANCE_ZONE",
+        "TOLERANCE_ZONE_FORM",
+        "DIRECTED_TOLERANCE_ZONE",
+        "PROJECTED_ZONE_DEFINITION",
+        "DATUM",
+        "DATUM_FEATURE",
+        "DATUM_TARGET",
+        "DATUM_SYSTEM",
+        "DATUM_REFERENCE_COMPARTMENT",
+        "SHAPE_ASPECT_RELATIONSHIP",
+        "COMPOSITE_SHAPE_ASPECT",
+        "COMPOSITE_GROUP_SHAPE_ASPECT",
+        "ALL_AROUND_SHAPE_ASPECT",
+        "GEOMETRIC_ITEM_SPECIFIC_USAGE",
+        "ITEM_IDENTIFIED_REPRESENTATION_USAGE",
+        "ANGULAR_SIZE",
+        "DIMENSIONAL_SIZE",
+        "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE",
+        "DRAUGHTING_CALLOUT",
+        "DRAUGHTING_MODEL_ITEM_ASSOCIATION",
+        "ANNOTATION_OCCURRENCE",
+        "PROPERTY_DEFINITION",
+    ];
+    // Each kind, simple and combined, with values of the wrong type and ids that miss, name the
+    // record itself or another of the damaged ones.
+    let values =
+        ["", "$", "''", "(),()", "#300", "'',$,#300,#300", "'','',#17,.T.,(#300,#301,$),#302", "(.FREE_STATE.,$,1.E400,#301)", "*,*,*,*,*,*"];
+    for (i, value) in values.iter().enumerate() {
+        let records: String =
+            (300..).zip(kinds).map(|(id, k)| format!("#{id}={k}({value});\n#{}=({k}({value})SHAPE_ASPECT({value}));\n", id + 100)).collect();
+        let text = sample.replace(END, &format!("{records}{END}"));
+        let read = step_read_pmi(&text, &bodies).unwrap();
+        assert!(!read.not_read.is_empty(), "values {i}");
+    }
+}
