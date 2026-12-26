@@ -417,20 +417,24 @@ fn fitted_pieces(
             continue;
         };
         if let Some((start, end)) = prism_heights {
-            // Keep the original intersection whenever cutting the whole slab leaves
-            // exactly two parts, including when the intersection has several patches.
-            let whole_slab_fits = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Cut)
-                .map(|rest| rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2)));
-            if !matches!(whole_slab_fits, Ok(true)) {
-                // A face can cross the prism on both sides of a closed body. When the
-                // whole slab does not fit, the picked patch alone must separate the ends.
-                match nearest_projected_patch(body, face, at, piece.lumps()?)? {
-                    Some(patch) if patch_separates_ends(prism, &patch, plane, start, end)? => piece = patch,
-                    _ => {
-                        whole_slab_fits?;
-                        missed.push((i + 1).to_string());
-                        continue;
-                    }
+            // A face can cross the prism more than once: both sides of a tube or of a closed
+            // body. Where the crossing nearest the pick alone separates the prism's ends, it is
+            // the one raised; the others are the far side, which the profile only reaches through
+            // the body (#34357). `None` for an intersection in one patch.
+            let picked = match nearest_projected_patch(body, face, at, piece.lumps()?)? {
+                Some(patch) if patch_separates_ends(prism, &patch, plane, start, end)? => Some(patch),
+                _ => None,
+            };
+            if let Some(patch) = picked {
+                piece = patch;
+            } else {
+                // Otherwise keep the whole intersection where cutting the whole slab leaves
+                // exactly two parts, including when it has several patches.
+                let whole_slab_fits = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Cut)
+                    .map(|rest| rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2)))?;
+                if !whole_slab_fits {
+                    missed.push((i + 1).to_string());
+                    continue;
                 }
             }
         }

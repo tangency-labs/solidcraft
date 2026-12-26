@@ -1,0 +1,12 @@
+[
+ {"command": "sketch.create", "params": {"plane": "YZ", "name": "Q"}},
+ {"command": "sketch.line", "params": {"points": [[-28.041, 0], [28.041, 0]]}},
+ {"command": "sketch.finish", "params": {}},
+ {"command": "surface.extrude", "params": {"sketch": "Q", "curves": ["l1"], "distance": 75.788, "body_name": "B"}},
+ {"command": "sketch.create", "params": {"plane": "XY", "name": "K"}},
+ {"command": "sketch.spline.fit_point", "params": {"points": [[-7.5788, -0.1662], [0.689, -0.2635], [8.9568, -0.1242], [17.2245, 0.5484], [25.4923, 0.0041], [33.7601, -0.508], [42.0279, 0.0566], [50.2957, 0.6437], [58.5635, 0.196], [66.8312, -0.5795], [75.099, -0.2012], [83.3668, 0.3459]]}},
+ {"command": "sketch.finish", "params": {}},
+ {"command": "surface.trim", "params": {"body": "B", "curves": {"sketch": "K"}, "keep": [37.894, -26.638949999999998, 0]}},
+ {"command": "surface.thicken", "params": {"bodies": ["B"], "thickness": 4.088, "body_name": "P"}},
+ {"command": "solid.chamfer", "params": {"edges": [[37.90919473255766, -0.3218612809048453, 0.0]], "distance": 0.6, "body": "P"}}
+]

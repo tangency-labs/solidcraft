@@ -121,7 +121,18 @@ impl Walk for crate::frame::CornerType {}
 impl Walk for crate::frame::Side {}
 impl Walk for crate::frame::TrimEnd {}
 impl Walk for crate::frame_cope::End {}
-impl Walk for solidcraft_sketch::Sketch {}
+impl Walk for solidcraft_sketch::Sketch {
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        if let Some(delta) = &self.plane_translation {
+            f(Geo::Dir(delta));
+        }
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        if let Some(delta) = &mut self.plane_translation {
+            f(Geo::Dir(delta));
+        }
+    }
+}
 impl Walk for solidcraft_sketch::PatternAlignment {}
 impl Walk for solidcraft_kernel::StepNode {}
 // An import kept as records holds no expressions, references or names to walk.
@@ -182,6 +193,7 @@ impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
 impl Walk for crate::document::FilletTrim {}
+impl Walk for crate::document::ChamferReference {}
 impl Walk for crate::document::SurfaceFilletType {}
 impl Walk for crate::document::ExtrudeConvention {}
 impl Walk for crate::document::FoldSide {}
