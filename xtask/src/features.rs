@@ -1,9 +1,10 @@
 //! `cargo xtask features`: SolidCraft's own feature checklist, `docs/features.md`.
 //!
 //! The page lists every registered command by area (the first part of its dotted id), with its
-//! label, id and toolbar place. It comes only from SolidCraft's command registry
-//! (`solidcraft-cli commands`), so it can't drift from what the program does; it compares with
-//! nothing else. Planned commands (registered, not built yet) are listed as planned, with their
+//! label, id and default built-in ribbon placement (`ribbon`, falling back to `tab`/`panel` only
+//! when a record omits `ribbon`). It comes only from SolidCraft's command registry
+//! (`solidcraft-cli commands`), so it can't drift from the ribbon or what the program does. Planned
+//! commands (registered, not built yet) are listed as planned, with their
 //! issue. Counts are omitted so unrelated command additions do not edit shared headers.
 
 use std::path::Path;
@@ -65,6 +66,31 @@ pub fn run(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn toolbar_place(c: &Value) -> String {
+    if let Some(placements) = c.get("ribbon").and_then(Value::as_array) {
+        let mut places: Vec<String> = Vec::new();
+        for p in placements {
+            let tab = p.get("tab").and_then(Value::as_str).unwrap_or_default().trim().replace('|', "/");
+            let group = p.get("group").and_then(Value::as_str).unwrap_or_default().trim().replace('|', "/");
+            if tab.is_empty() {
+                continue;
+            }
+            let place = if group.is_empty() { tab } else { format!("{tab} › {group}") };
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+        return if places.is_empty() { "–".to_string() } else { places.join(", ") };
+    }
+    let tab = c.get("tab").and_then(Value::as_str).unwrap_or_default().trim().replace('|', "/");
+    let panel = c.get("panel").and_then(Value::as_str).unwrap_or_default().trim().replace('|', "/");
+    match (tab, panel) {
+        (t, _) if t.is_empty() => "–".to_string(),
+        (t, p) if p.is_empty() => t,
+        (t, p) => format!("{t} › {p}"),
+    }
+}
+
 fn area(id: &str) -> &str {
     id.split('.').next().unwrap_or_default()
 }
@@ -94,11 +120,7 @@ pub fn page(cmds: &[Value]) -> String {
         in_area.sort_by_key(|c| s(c, "id"));
         md += &format!("\n## {heading}\n\n| Command | Id | Toolbar |\n|---|---|---|\n");
         for c in in_area {
-            let place = match (s(c, "tab"), s(c, "panel")) {
-                (t, _) if t.is_empty() => "–".to_string(),
-                (t, p) if p.is_empty() => t,
-                (t, p) => format!("{t} › {p}"),
-            };
+            let place = toolbar_place(c);
             let key = c["shortcut"].as_str().map(|k| format!(" ({k})")).unwrap_or_default();
             let note = planned(c).map(|i| format!(" *(planned: [#{i}](https://github.com/bherbruck/solidcraft/issues/{i}))*")).unwrap_or_default();
             md += &format!("| {}{key}{note} | `{}` | {place} |\n", s(c, "label").replace('|', "/"), s(c, "id"));
@@ -138,5 +160,30 @@ mod tests {
         reordered.push(serde_json::json!({"id":"view.pan","label":"Pan"}));
         let after = page(&reordered);
         assert_eq!(before, after.lines().filter(|l| !l.contains("`view.pan`")).collect::<Vec<_>>().join("\n") + "\n");
+    }
+
+    #[test]
+    fn toolbar_uses_ribbon_placements_instead_of_category() {
+        let cmds: Value = serde_json::from_str(
+            r#"[
+                {"id":"sketch.intersect","label":"Intersect","tab":"SKETCH","panel":"CREATE",
+                 "ribbon":[{"tab":"Sketch","group":"Reference","label":"Intersect","in_menu":false}]},
+                {"id":"surface.extend","label":"Extend","tab":"SURFACE","panel":"MODIFY",
+                 "ribbon":[{"tab":"Surface","group":"Edit","label":"Extend","in_menu":true}]},
+                {"id":"sketch.solve","label":"Solve","tab":"SKETCH","panel":"CONSTRAINTS","ribbon":[]},
+                {"id":"canvas.insert","label":"Insert Canvas","tab":"SKETCH","panel":"INSERT",
+                 "ribbon":[
+                    {"tab":"Insert","group":"Images","label":"Canvas","in_menu":false},
+                    {"tab":"Insert","group":"Images","label":"Insert Canvas","in_menu":true},
+                    {"tab":"Sketch","group":"Reference","label":"Canvas","in_menu":true}
+                 ]}
+            ]"#,
+        )
+        .unwrap();
+        let md = page(cmds.as_array().unwrap());
+        assert!(md.contains("| Intersect | `sketch.intersect` | Sketch › Reference |"), "{md}");
+        assert!(md.contains("| Extend | `surface.extend` | Surface › Edit |"), "{md}");
+        assert!(md.contains("| Solve | `sketch.solve` | – |"), "{md}");
+        assert!(md.contains("| Insert Canvas | `canvas.insert` | Insert › Images, Sketch › Reference |"), "{md}");
     }
 }
