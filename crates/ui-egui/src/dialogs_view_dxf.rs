@@ -275,7 +275,7 @@ mod tests {
             let path = h.dir.join(name).to_string_lossy().into_owned();
             if name == "picker.dxf" {
                 h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(path.clone())))));
-                run(&mut h.app, false, 0.1, true).unwrap();
+                run(&mut h.app, false, 0.1, true, false).unwrap();
             } else {
                 // A control-channel export without explicit planes waits behind a file picker.
                 h.app.begin_file_task(std::future::ready(()), |_, ()| {});

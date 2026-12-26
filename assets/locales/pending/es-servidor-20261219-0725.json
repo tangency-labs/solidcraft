@@ -11,7 +11,7 @@
     "forms.pull.faces_picked": "{count} caras elegidas",
     "forms.pull.form_normal": "Normal del Form",
     "forms.pull.help": "Cada punto se mueve al punto más cercano del cuerpo de destino, o a lo largo de la dirección elegida (en ambos sentidos) hasta donde corta por primera vez el cuerpo. Un desfase positivo mantiene el Form a esa distancia fuera del material del cuerpo, y uno negativo dentro de él, también en aristas y esquinas; un punto sin lugar con ese desfase (un hueco demasiado estrecho) se queda donde está. Los puntos más lejos del alcance se quedan donde están.",
-    "forms.pull.invalid_offset": "El desfase debe ser una longitud de -1000 a 1000 mm.",
+    "forms.pull.invalid_offset": "El desfase debe ser una longitud de −1000 a 1000 mm.",
     "forms.pull.invalid_reach": "El alcance debe ser una longitud positiva, o estar vacío para no tener límite.",
     "forms.pull.nearest": "Punto más cercano",
     "forms.pull.not_measured_form": "No se midió el Form entre los puntos: solo se mide un Form sin refinado, Match ni Form Surface.",
