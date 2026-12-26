@@ -5895,13 +5895,29 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
     if !closed {
         joints.push((end_of(tail), end_of(tail), None));
     }
+    let infinite = sk.joined_infinite(sources.iter().map(|(id, _)| id.as_str()));
+    if infinite && sources.iter().any(|(id, _)| sk.runs_back(id)) {
+        return Err(bad(
+            cmd,
+            "a line of this offset runs back past its corners, so the next one would turn back: use a smaller distance or fewer instances",
+        ));
+    }
+    if infinite && !closed {
+        let along: Vec<Vec2> = pieces.iter().map(|p| end_of(p) - start_of(p)).collect();
+        let mut at: Vec<(Vec2, Vec2)> = joints.iter().map(|j| (j.0, j.1)).collect();
+        solidcraft_sketch::hold_open_ends(&along, &mut at);
+        for (joint, (e, s0)) in joints.iter_mut().zip(at) {
+            (joint.0, joint.1) = (e, s0);
+        }
+    }
     // A straight piece whose joints come out reversed (or meet) was overrun by its
-    // neighbours: the offset is larger than the shape allows there.
+    // neighbours: the offset is larger than the shape allows there. Infinite lines run on past
+    // any corner: only two corners in one place leave such a line undefined.
     for (k, pc) in pieces.iter().enumerate() {
         if let Piece::Line(a, b) = pc {
             let (ja, jb) = (joints.get(k).map(|j| j.1), joints.get(if closed { (k + 1) % n } else { k + 1 }).map(|j| j.0));
             if let (Some(ja), Some(jb)) = (ja, jb)
-                && (jb - ja).dot(*b - *a) <= TOL * a.dist(*b)
+                && if infinite { ja.dist(jb) <= TOL } else { (jb - ja).dot(*b - *a) <= TOL * a.dist(*b) }
             {
                 return Err(bad(cmd, "the offset is larger than the shape allows (the offset curves would cross)"));
             }

@@ -203,6 +203,7 @@ pub use model::TwoCircles;
 pub use nurbs::Nurbs;
 pub use offset::OffsetChain;
 pub use offset::OffsetEnd;
+pub use offset::hold_open_ends;
 pub use offset_copy::CopiedOffsets;
 pub use offset_topology::OffsetCreated;
 pub use offset_topology::OffsetRole;

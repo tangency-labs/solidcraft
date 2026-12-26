@@ -74,6 +74,9 @@ struct DrivenPiece {
     join: Join,
     /// Its end is its own, not the next piece's start.
     open_end: bool,
+    /// One of several joined infinite lines ([`Sketch::joined_infinite`]): an open end the corner at
+    /// its other end has reached moves on past it ([`hold_open_ends`]).
+    infinite: bool,
 }
 
 /// The solver measures the signed distance at the first start and holds all other ends
@@ -121,6 +124,9 @@ impl DrivenOffset {
             // unshared ends, which must stay on the source normals.
             if i != 0 || !self.free_ends {
                 out.push(match piece.join {
+                    Join::Open if piece.infinite && !piece.open_end && piece.normal(p(piece.end), false, p, round) <= END_ROOM => {
+                        piece.run(start, p(piece.end), p, round)
+                    }
                     Join::Open => piece.normal(start, false, p, round),
                     Join::Corner => before.signed(start, p, round) - d,
                     Join::Smooth => before.normal(start, true, p, round),
@@ -132,7 +138,8 @@ impl DrivenOffset {
             if piece.open_end {
                 let end = p(piece.end);
                 if i + 1 != n || !self.free_ends {
-                    out.push(piece.normal(end, true, p, round));
+                    let reached = piece.infinite && piece.join != Join::Open && -piece.normal(start, true, p, round) <= END_ROOM;
+                    out.push(if reached { piece.run(start, end, p, round) } else { piece.normal(end, true, p, round) });
                 }
                 out.push(piece.signed(end, p, round) - d);
             }
@@ -169,6 +176,11 @@ impl DrivenPiece {
         }
     }
 
+    /// How much longer than its source the piece from `start` to `end` runs, along the source.
+    fn run(&self, start: Vec2, end: Vec2, p: At, round: Round) -> f64 {
+        self.normal(end, true, p, round) - self.normal(start, false, p, round)
+    }
+
     /// The source's direction at its start or at its end, the way the chain runs.
     fn tangent(&self, end: bool, sk: &Sketch) -> Option<Vec2> {
         let (from, to) = (sk.point(self.from)?, sk.point(self.to)?);
@@ -186,6 +198,42 @@ impl DrivenPiece {
 }
 
 impl Sketch {
+    /// Whether `sources` are two or more infinite lines. Their offsets meet at new corners at any
+    /// distance, so the two points that define each are no ends to run out of (#36431).
+    pub fn joined_infinite<'a>(&self, sources: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut count = 0;
+        sources.into_iter().all(|id| {
+            count += 1;
+            self.curve_index(id).is_some_and(|i| self.is_infinite_line(i))
+        }) && count > 1
+    }
+
+    /// Whether line `id` was offset from joined infinite lines past where its two corners change
+    /// places, so it runs against the line it was made from: its left is that line's right, and an
+    /// offset of its chain would turn back towards the first lines (#36431).
+    pub fn runs_back(&self, id: &str) -> bool {
+        let along = |id: &str| match self.curves.get(self.curve_index(id)?)?.kind {
+            CurveKind::Line { a, b } => {
+                let run = self.point(b)? - self.point(a)?;
+                Some([run.x, run.y, 0.0])
+            }
+            _ => None,
+        };
+        self.offsets.iter().any(|offset| {
+            let Some((source, forward)) = offset.outputs.iter().position(|o| o == id).and_then(|i| offset.sources.get(i)) else { return false };
+            self.joined_infinite(offset.sources.iter().map(|(id, _)| id.as_str()))
+                && along(source)
+                    .zip(along(id))
+                    .and_then(|(s, o)| solidcraft_kernel::direction_cosine(s, o))
+                    .is_some_and(|cosine| if *forward { cosine < 0.0 } else { cosine > 0.0 })
+        })
+    }
+
+    /// Whether the curve at `index` is an infinite line.
+    fn is_infinite_line(&self, index: usize) -> bool {
+        self.curves.get(index).is_some_and(|c| c.infinite && matches!(c.kind, CurveKind::Line { .. }))
+    }
+
     /// The analytic offsets the solver reads, with their indices in `offsets`.
     /// A driven distance is unknown. Free ends and dimensions on the outputs keep
     /// the stored distance, even if its driving dimension has been deleted.
@@ -259,6 +307,8 @@ impl Sketch {
         // Each curve's first index, as `curve_index` finds it, from one pass for every piece.
         let curve_at = crate::pattern::first_index(self.curves.iter().map(|c| c.id.as_str()));
         let mut pieces = Vec::with_capacity(n);
+        // As `joined_infinite` tells it, from the same pass.
+        let infinite = n > 1 && offset.sources.iter().all(|(id, _)| curve_at.get(id.as_str()).is_some_and(|&i| self.is_infinite_line(i)));
         for ((id, forward), output) in offset.sources.iter().zip(&offset.outputs) {
             let source = *curve_at.get(id.as_str())?;
             let output = *curve_at.get(output.as_str())?;
@@ -269,7 +319,7 @@ impl Sketch {
                 (CurveKind::Circle { c, .. }, CurveKind::Circle { c: oc, .. }) if c == oc && n == 1 => (Along::Circle, (*c, *c), (*c, *c)),
                 _ => return None,
             };
-            pieces.push(DrivenPiece { along, source, output, forward: *forward, from, to, start, end, join: Join::Open, open_end: true });
+            pieces.push(DrivenPiece { along, source, output, forward: *forward, from, to, start, end, join: Join::Open, open_end: true, infinite });
         }
         if pieces.len() != n || pieces.iter().any(|p| p.along == Along::Circle) {
             return Some(DrivenOffset { pieces, free_ends: false, held: None });
@@ -1055,12 +1105,22 @@ impl Sketch {
                 let p = pieces.last().ok_or_else(bad)?.2;
                 joints.push((p, p));
             }
+            let infinite = n > 1 && offset.sources.iter().all(|(id, _)| find(id).is_some_and(|i| self.is_infinite_line(i)));
+            if infinite && offset.sources.iter().any(|(id, _)| self.runs_back(id)) {
+                return Err(SketchError::Invalid(
+                    "the offset it follows runs back past its corners: use a smaller distance or fewer instances".into(),
+                ));
+            }
+            if infinite && !offset.closed {
+                hold_open_ends(&pieces.iter().map(|p| p.2 - p.1).collect::<Vec<_>>(), &mut joints);
+            }
             let after = |i: usize| if offset.closed { (i + 1) % n } else { i + 1 };
             // A round turns about its centre the way the copies run past it: clockwise for a
             // copy to the left, anticlockwise for one to the right.
             let ccw = offset.distance < 0.0;
             let round_at: Vec<Option<Vec2>> = (0..n).map(|i| rounds.get(&i).map(|r| r.0)).collect();
             if offset.closed
+                && !infinite
                 && !crosses_itself(&outline, true)
                 && crosses_itself(&cut_to_joints(&pieces, &outline, &joints, &round_at, offset.distance), false)
             {
@@ -1100,9 +1160,13 @@ impl Sketch {
                     joints.get(after(i)).ok_or_else(bad)?.0
                 };
                 if let Shape::Line { a: p, b: q } = shape
-                    && (b - a).dot(*q - *p) <= 1e-9
+                    && if infinite { a.dist(b) <= 1e-9 } else { (b - a).dot(*q - *p) <= 1e-9 }
                 {
                     return Err(SketchError::Invalid("the offset curves would cross".into()));
+                }
+                // A corner of infinite lines can be far from both of them.
+                if infinite && !(crate::model::in_range(a) && crate::model::in_range(b)) {
+                    return Err(SketchError::Invalid("the offset puts a point outside the largest sketch".into()));
                 }
                 for (pi, pos) in [(pa, a), (pb, b)] {
                     if let Some(p) = self.points.get_mut(pi) {
@@ -1113,6 +1177,36 @@ impl Sketch {
             }
         }
         Ok(())
+    }
+}
+
+/// How far the open end of one of joined infinite lines stays from the corner at its other end
+/// before it moves, in mm: nearer, the two points would define no line.
+const END_ROOM: f64 = 1e-7;
+
+/// Places the two open ends of joined infinite lines (#36431). Each stays where it is, straight
+/// across from the end of its source, until the corner at the line's other end reaches it; from
+/// there on it is as far past the corner as its source's two points are apart (`along`: each source
+/// from its start to its end), so the line has two points at any distance. `joints` are where each
+/// piece starts, then the chain's end.
+pub fn hold_open_ends(along: &[Vec2], joints: &mut [(Vec2, Vec2)]) {
+    let (Some(first), Some(last)) = (along.first(), along.last()) else { return };
+    if along.len() < 2 || joints.len() != along.len() + 1 {
+        return;
+    }
+    let at = |p: Vec2| [p.x, p.y, 0.0];
+    let room = |from: Vec2, to: Vec2, along: Vec2| {
+        solidcraft_kernel::affine::directed_unit(at(along)).map_or(0.0, |u| solidcraft_kernel::affine::distance_along(at(from), u, at(to)))
+    };
+    if let [start, (corner, _), ..] = joints
+        && room(start.0, *corner, *first) <= END_ROOM
+    {
+        *start = (*corner - *first, *corner - *first);
+    }
+    if let [.., (_, corner), end] = joints
+        && room(*corner, end.0, *last) <= END_ROOM
+    {
+        *end = (*corner + *last, *corner + *last);
     }
 }
 
