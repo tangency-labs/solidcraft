@@ -3341,11 +3341,14 @@ impl OffsetExecutive {
             if stretch.loop_index == 0 {
                 continue;
             }
+            let e = stretch.edgeuse;
+            let walls = self.fillet_walls_across(original, b, f, e)?;
+            if walls.is_empty() {
+                continue;
+            }
             let middle = 0.5 * (stretch.lo + stretch.hi);
             let uv = at(uvs, stretch.uv)?.evaluate_point(kernel, middle)?;
             let place = (Point2::new(uv.x, uv.y), stretch.mid);
-            let e = stretch.edgeuse;
-            let walls = self.fillet_walls_across(original, b, f, e)?;
             let Some(into) = wall_tangent_at(kernel, b, f, &walls, place, tol_3d)? else {
                 continue;
             };

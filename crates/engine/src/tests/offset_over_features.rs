@@ -626,15 +626,18 @@ fn block_for_rib() -> Session {
 
 /// A rib 10 wide (y 16 to 26) joined to [`block_for_rib`]'s top, its profile drawn: the foot from
 /// x = `from` to `to`, there an arc of radius `r` up to its side at x = `side`, and the top at z = `top`.
+/// (The XZ plane's second axis runs down.) It stands on the block: one lump with it.
 fn drawn_rib(s: &mut Session, [from, to, side, r, top]: [f64; 5]) {
     let half = std::f64::consts::FRAC_1_SQRT_2;
-    let through = [to - r * half, 20.0 + r * (1.0 - half)];
+    let through = [to - r * half, -20.0 - r * (1.0 - half)];
     run(s, "sketch.create", json!({"plane": "XZ", "name": "Rib"}));
-    run(s, "sketch.line", json!({"points": [[from, 20], [to, 20]]}));
-    run(s, "sketch.arc.three_point", json!({"start": [to, 20], "through": through, "end": [side, 20.0 + r]}));
-    run(s, "sketch.line", json!({"points": [[side, 20.0 + r], [side, top], [from, top], [from, 20]]}));
+    run(s, "sketch.line", json!({"points": [[from, -20], [to, -20]]}));
+    run(s, "sketch.arc.three_point", json!({"start": [to, -20], "through": through, "end": [side, -20.0 - r]}));
+    run(s, "sketch.line", json!({"points": [[side, -20.0 - r], [side, -top], [from, -top], [from, -20]]}));
     run(s, "sketch.finish", json!({}));
-    run(s, "solid.extrude", json!({"sketch": "Rib", "distance": 10, "start_offset": -26, "operation": "join", "targets": ["P"]}));
+    run(s, "solid.extrude", json!({"sketch": "Rib", "distance": 10, "start_offset": 16, "operation": "join", "targets": ["P"]}));
+    let m = run(s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], json!(1), "the rib stands on the block: {m}");
 }
 
 /// [`block_for_rib`] with a boss 6 x 10 x 12 on it whose foot at x = 34.1 is filleted 4: the body
@@ -689,6 +692,28 @@ fn a_filleted_foot_past_the_moved_edge_is_told_by_the_history() {
     run(&mut s, "solid.offset_face", moved);
     let want = whole - 2960.0 - 180.0 * (1.0 - PI / 4.0);
     assert!((volume(&mut s) - want).abs() < 1e-5, "drawn beside a Fillet: {} against {want}", volume(&mut s));
+}
+
+/// #39445: rib A drawn flush beside a boss filleted alike: the two rounds are joined into one face,
+/// named after the Fillet, half of it drawn. The history can't tell the halves apart, so the part
+/// builds as before, whichever of the two came first.
+#[test]
+fn a_drawn_foot_joined_with_a_filleted_one_builds_past_the_moved_edge() {
+    for rib_first in [false, true] {
+        let mut s = block_for_rib();
+        let rib = |s: &mut Session| drawn_rib(s, [28.1, 38.1, 34.1, 4.0, 32.0]);
+        if rib_first {
+            rib(&mut s);
+        }
+        run(&mut s, "solid.box", json!({"corner": [28.1, 6, 20], "length": 6, "width": 10, "height": 12, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[34.1, 11, 20]], "radius": 4}));
+        if !rib_first {
+            rib(&mut s);
+        }
+        run(&mut s, "solid.offset_face", json!({"faces": [[40.3, 3, 3]], "distance": -4}));
+        let (got, want) = (volume(&mut s), 740.0 * 36.3 + 2.0 * (720.0 + 160.0 * (1.0 - PI / 4.0)));
+        assert!((got - want).abs() < 1e-5, "rib first {rib_first}: {got} against {want}");
+    }
 }
 
 /// #39445: a copy of the filleted boss is told as its Fillet is: a pattern of the boss and its

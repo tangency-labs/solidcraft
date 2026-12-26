@@ -495,10 +495,18 @@ pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
 /// copy of one too. Told from the face's name, `F<feature>:blend(<edge>)`, and only where the name
 /// follows exact history ([`face_name_exact`]). A chamfer's face, an arc drawn in a profile, an
 /// imported body's round and a shell's offset of a round are not among them, nor is a copy whose
-/// name does not say what it copies (a mirrored Fillet's, `F<mirror>:face:<k>`).
+/// name does not say what it copies (a mirrored Fillet's, `F<mirror>:face:<k>`), nor a round that a
+/// drawn or imported face on the same surface was joined with: it has the Fillet's name, the other
+/// face's is among its aliases, and the history can't say which part of it is whose. None are told of
+/// a body the feature being evaluated has already changed, which has no names yet (the second copy
+/// of an Offset Face in a pattern).
 pub(crate) fn fillet_faces(doc: &crate::Document, b: &ModelBody) -> Vec<usize> {
     // (without a Fillet in the design no name is worked out)
     if b.body.is_mesh() || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Fillet { .. })) {
+        return Vec::new();
+    }
+    // (such a body's faces would be numbered from a mesh made for that alone)
+    if b.names.cached_names().is_none() && !b.names.retains_ancestors() {
         return Vec::new();
     }
     let names = names(b);
@@ -507,7 +515,8 @@ pub(crate) fn fillet_faces(doc: &crate::Document, b: &ModelBody) -> Vec<usize> {
         crate::persistent_name::is_blend(name)
             && crate::persistent_name::made_by(name).is_some_and(|id| *fillets.entry(id).or_insert_with(|| blends_by_fillets(doc, id)))
     };
-    names.faces.iter().enumerate().filter(|(i, name)| made(name) && names.verified(*i)).map(|(i, _)| i).collect()
+    let faces = names.faces.iter().zip(&names.info).enumerate();
+    faces.filter(|(_, (name, info))| info.verified && made(name) && info.aliases.iter().all(|alias| made(alias))).map(|(i, _)| i).collect()
 }
 
 /// Whether every blend feature `id` makes is a Fillet's: it is one, or a pattern or mirror that
