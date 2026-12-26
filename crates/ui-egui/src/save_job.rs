@@ -241,9 +241,12 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
             return true;
         }
         // No worker could start: check before the synchronous save so it can still offer a copy.
-        if command == "file.save" && params.get("overwrite").and_then(Value::as_bool) != Some(true) && app.session.disk_changed() {
-            app.disk_prompt = true;
-            return false;
+        if command == "file.save" && params.get("overwrite").and_then(Value::as_bool) != Some(true) {
+            let changed = app.session.changed_files();
+            if !changed.is_empty() {
+                crate::open_elsewhere::ask_disk(app, changed);
+                return false;
+            }
         }
     }
     let r = {
@@ -390,6 +393,9 @@ fn take_up_control(
     let Some((copy, result)) = outcome else {
         return app.after_command(command, params, revision, selected, Err(format!("{command}: the save stopped")));
     };
+    if result.is_err() {
+        adopt_drawing_disks(app, &copy);
+    }
     if cancelled {
         // Not an error: the file is as it was, and the design still has its changes to save.
         let name = solidcraft_ui_text::tr_command(command, crate::command_label(command)).to_string();
@@ -424,6 +430,14 @@ fn take_up_control(
     };
     report_off_screen(app, command, &r, saved_path.as_deref());
     r
+}
+
+/// A save on `copy` that failed may have written drawing files before it did: they are this
+/// design's work, and its next Save does not ask about them.
+fn adopt_drawing_disks(app: &mut SolveApp, copy: &Session) {
+    if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, copy.uid, &copy.document_id) {
+        owner.adopt_drawing_disks(copy);
+    }
 }
 
 /// Take up a save of a design no longer on screen: in its tab, or, its tab closed, in the recent
@@ -637,16 +651,17 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
                 }
                 // Checking the bytes can take time on a synced drive. The worker asks here only for
                 // the interactive Save of the design still on screen. A close waits for the answer.
-                Some((copy, Err(solidcraft_engine::EngineError::FileChangedOnDisk(path))))
+                Some((copy, Err(solidcraft_engine::EngineError::FileChangedOnDisk(files))))
                     if command == "file.save"
                         && app.session.uid == copy.uid
                         && app.session.document_id == copy.document_id
-                        && app.session.path.as_deref() == Some(path.as_str()) =>
+                        && app.session.path == copy.path =>
                 {
-                    app.disk_prompt = true;
+                    crate::open_elsewhere::ask_disk(app, files);
                     return;
                 }
                 Some((copy, Err(e))) => {
+                    adopt_drawing_disks(app, &copy);
                     active_outcome = app.session.uid == copy.uid && app.session.document_id == copy.document_id;
                     (Err(e.to_string()), matches!(e, solidcraft_engine::EngineError::Cancelled(_)))
                 }
@@ -868,6 +883,9 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
     let mut errors = Vec::new();
     let mut cancelled_count = 0usize;
     for item in outcomes {
+        if item.result.is_err() {
+            adopt_drawing_disks(app, &item.copy);
+        }
         match item.result {
             Ok(reply) => {
                 // The save may rename the design (a default name takes the file's).
@@ -1715,6 +1733,42 @@ mod tests {
         assert!(h.app.session.path.is_none(), "the saved tab has closed");
         let saved = std::fs::read(path).unwrap();
         assert_eq!(solidcraft_engine::io::read_design(&saved).unwrap().features.len(), 1);
+    }
+
+    /// Save asks before it replaces a drawing file another program or computer changed, naming that
+    /// file (#39385). Overwrite saves, and the next Save has nothing to ask about.
+    #[test]
+    fn save_asks_about_a_changed_drawing_file() {
+        let mut h = crate::scenario::Harness::new();
+        let (part, drawing) = (h.dir.join("Plate.scprt"), h.dir.join("Plate.scdwg"));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("file.save_as", json!({"path": part})).unwrap();
+        h.app.run("drawing.create", json!({"name": "Mine"})).unwrap();
+        h.app.run("drawing.save_file", json!({"path": drawing})).unwrap();
+        h.app.run("file.save", json!({})).unwrap();
+        let mut other = solidcraft_engine::Session::default();
+        other.execute("doc.open", &json!({"path": drawing})).unwrap();
+        other.execute("drawing.set", &json!({"name": "Theirs"})).unwrap();
+        other.execute("drawing.save_file", &json!({"path": drawing})).unwrap();
+        let name = || solidcraft_engine::io::read_drawing_file(&drawing.to_string_lossy()).unwrap().name;
+
+        h.app.run("parameters.add", json!({"name": "wider", "expression": "1 mm"})).unwrap();
+        super::start(&mut h.app, "file.save", json!({}));
+        super::tick(&mut h.app, true);
+        let kept: Vec<String> = h.app.session.drawing_files.values().cloned().collect();
+        assert!(h.app.disk_prompt && h.app.session.is_dirty());
+        assert_eq!(h.app.disk_prompt_files, kept);
+        assert_eq!(name(), "Theirs");
+        crate::open_elsewhere::answer_disk(&mut h.app, crate::open_elsewhere::DiskAnswer::Overwrite);
+        super::tick(&mut h.app, true);
+        assert!(!h.app.disk_prompt && !h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(name(), "Mine");
+
+        h.app.run("drawing.set", json!({"name": "Mine again"})).unwrap();
+        super::start(&mut h.app, "file.save", json!({}));
+        super::tick(&mut h.app, true);
+        assert!(!h.app.disk_prompt && !h.app.session.is_dirty(), "{:?}", h.app.status);
+        assert_eq!(name(), "Mine again");
     }
 
     /// #3044: Save writes on a worker while the window keeps drawing; the design waits (commands

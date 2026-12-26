@@ -166,11 +166,13 @@ pub enum EngineError {
     Disabled(String, String),
     #[error("invalid parameters for `{cmd}`: {msg}")]
     BadParams { cmd: String, msg: String },
-    /// Saving this design would overwrite another program's changes.
+    /// Saving this design would overwrite another program's changes in these files: its own, or
+    /// the drawing files it keeps.
     #[error(
-        "{0}: the file was changed by another program or computer since it was opened or last saved; save to another file with file.save_as, or pass `overwrite: true` to replace it"
+        "{}: the file was changed by another program or computer since it was opened or last saved; save to another file with file.save_as, or pass `overwrite: true` to replace it",
+        .0.join(", ")
     )]
-    FileChangedOnDisk(String),
+    FileChangedOnDisk(Vec<String>),
     /// A component link would depend on itself, directly or through other files.
     #[error("component link cycle (a design can't be linked into itself): {}", .paths.join(" → "))]
     LinkCycle { paths: Vec<String> },
@@ -1808,6 +1810,9 @@ pub struct Session {
     /// file, whole: saving the design writes each there and leaves it out of the design's own file
     /// (`drawing.open_file`, `drawing.save_file`). Not part of the design: opening another forgets them.
     pub drawing_files: std::collections::BTreeMap<u64, String>,
+    /// Each of [`Session::drawing_files`] as it was opened or last saved, as [`Session::disk`] is
+    /// the design's file, for detecting another writer's changes.
+    pub(crate) drawing_disks: std::collections::BTreeMap<u64, solidcraft_io::design_lock::FileStamp>,
     /// The extension an unsaved design's first Save offers: `scprt` for New Part, `scasm` for New
     /// Assembly, none (`.sc`) otherwise. Only a label for the file: the design is the same.
     pub save_extension: Option<&'static str>,
@@ -3170,6 +3175,7 @@ impl Session {
             active_sheet_sketch: None,
             open_drawing: None,
             drawing_files: std::collections::BTreeMap::new(),
+            drawing_disks: std::collections::BTreeMap::new(),
             save_extension: None,
             model_focus: false,
             sketch_entry: None,
@@ -7473,6 +7479,7 @@ impl Session {
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
             drawing_files: self.drawing_files.clone(),
+            drawing_disks: self.drawing_disks.clone(),
             save_extension: self.save_extension,
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
@@ -7773,6 +7780,7 @@ impl Session {
             active_sheet_sketch: None,
             open_drawing: None,
             drawing_files: std::collections::BTreeMap::new(),
+            drawing_disks: std::collections::BTreeMap::new(),
             save_extension: None,
             model_focus: false,
             sketch_entry: None,

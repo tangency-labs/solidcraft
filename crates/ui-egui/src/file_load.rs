@@ -4445,6 +4445,33 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A drawing file opens the design it draws, so it asks when that design is open elsewhere,
+    /// naming the design (#39385); a read-only open does not ask, as for the design's own file.
+    #[test]
+    fn opening_a_drawing_file_asks_about_its_design_open_elsewhere() {
+        use solidcraft_engine::io::design_lock::{self, Lock};
+        let dir = std::env::temp_dir().join(format!("solidcraft-drawing-file-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (part, drawing) = (dir.join("plate.scprt"), dir.join("plate.scdwg"));
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        s.execute("file.save_as", &json!({"path": part})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.save_file", &json!({"path": drawing})).unwrap();
+        let path = drawing.to_string_lossy().into_owned();
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        crate::open_elsewhere::start(&mut app);
+        assert!(crate::open_elsewhere::check_open(&mut app, Request::new(&path, Kind::Open)).is_some(), "nobody has it open");
+        let now = design_lock::now_secs();
+        design_lock::write(&part, &Lock { host: "WORKSHOP-PC".into(), pid: std::process::id().wrapping_add(1), ..Lock::mine(now) }).unwrap();
+        assert!(crate::open_elsewhere::check_open(&mut app, Request::new(&path, Kind::Open)).is_none(), "a plain open asks");
+        assert_eq!(app.lock_prompts.len(), 1);
+        let mut read_only = Request::new(&path, Kind::Open);
+        read_only.options.insert("read_only".into(), json!(true));
+        assert!(crate::open_elsewhere::check_open(&mut app, read_only).is_some(), "a read-only open does not ask");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Measure the lock pass of a frame in which designs open (the same writes as the refresh
     /// every minute): how long the window thread spends in it, and how many lock files are already
     /// there when it returns. Every lock is then checked to be this app's, and closing removes them

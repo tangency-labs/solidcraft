@@ -1183,6 +1183,14 @@ fn save_drawing_file_as(app: &mut SolveApp, id: u64, file: &str) {
     let name = format!("{stem}.{}", solidcraft_engine::io::DRAWING_EXT);
     app.pick_save(&name, &[solidcraft_engine::io::DRAWING_EXT], move |app, path| {
         let Some(path) = path else { return };
+        // Its own file again, which something else changed since: Save's question.
+        if app.session.drawing_files.get(&id).is_some_and(|own| crate::documents::same_path(own, &path)) {
+            let changed = app.session.changed_files();
+            if changed.iter().any(|file| crate::documents::same_path(file, &path)) {
+                crate::open_elsewhere::ask_disk(app, changed);
+                return;
+            }
+        }
         let params = json!({"path": path, "drawing": solidcraft_engine::doc::ids::encode(id)});
         match app.run("drawing.save_file", params) {
             Ok(saved) => {

@@ -1350,6 +1350,9 @@ pub struct SolveApp {
     pub lock_prompts: Vec<open_elsewhere::LockPrompt>,
     /// A Save waiting for "the file changed on disk" to be answered.
     pub disk_prompt: bool,
+    /// The files that question names: the design's own, its drawing files or both. Empty: the
+    /// design's own.
+    pub(crate) disk_prompt_files: Vec<String>,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
@@ -1849,6 +1852,7 @@ impl SolveApp {
             locks: None,
             lock_prompts: Vec::new(),
             disk_prompt: false,
+            disk_prompt_files: Vec::new(),
             network_prompt: None,
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),

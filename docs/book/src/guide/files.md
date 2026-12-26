@@ -605,6 +605,11 @@ file holds the drawing itself. In Drawing, **Save As** writes the drawing to a n
 file leaves it out from its next save. In the web app a drawing opened from a `.scdwg` is saved with
 its design.
 
+A drawing file is guarded as the design's file is. Opening it asks when its design is open in another
+SolidCraft. **Save** asks before it replaces a `.scdwg` that another program or computer changed, and
+keeps the replaced version as `.scdwg.bak`; **Save a Copy** keeps both versions. A `.scdwg` whose
+drawing did not change is not written.
+
 ## Opening a file while SolidCraft runs
 
 Opening a design from your file manager, or with `solidcraft part.sc`, while SolidCraft is already

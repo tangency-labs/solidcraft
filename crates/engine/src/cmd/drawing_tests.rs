@@ -5995,6 +5995,267 @@ fn a_recovered_design_keeps_its_drawing_in_the_drawing_file() {
     );
 }
 
+/// A saved part `bracket.scprt` with its drawing "Mine" kept in `bracket.scdwg`, and the two paths.
+fn with_drawing_file(folder: &Folder) -> (Session, String, String) {
+    let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Mine"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    (s, part, file)
+}
+
+/// A colleague opens the drawing file, renames the drawing and saves that file alone.
+fn rename_drawing_elsewhere(file: &str) {
+    let mut other = Session::default();
+    run(&mut other, "doc.open", json!({"path": file}));
+    run(&mut other, "drawing.set", json!({"name": "Theirs"}));
+    run(&mut other, "drawing.save_file", json!({"path": file}));
+    assert_eq!(solidcraft_io::read_drawing_file(file).unwrap().name, "Theirs");
+}
+
+/// A drawing file another program or computer changed is guarded as the design's file is (#39385):
+/// saving the design is refused before anything is written, and the refusal names the drawing file.
+/// `overwrite` replaces it and keeps the replaced version as `.bak`.
+#[test]
+fn a_drawing_file_changed_on_disk_is_replaced_only_with_overwrite() {
+    let folder = Folder::new("drawing-file-changed");
+    let (mut s, part, file) = with_drawing_file(&folder);
+    rename_drawing_elsewhere(&file);
+    assert!(!s.disk_changed(), "the part's file is as it was");
+    run(&mut s, "parameters.add", json!({"name": "wider", "expression": "1 mm"}));
+    let before = std::fs::read(&part).unwrap();
+    // Save As to the design's own file, spelt another way, is a save of it too.
+    let own = std::path::Path::new(&part);
+    let spelt = own.parent().unwrap().join(".").join("bracket.scprt");
+    for (command, params) in [("file.save", json!({})), ("file.save_as", json!({"path": spelt})), ("drawing.save_file", json!({"path": file}))] {
+        let why = refused(&mut s, command, params);
+        assert!(why.contains("bracket.scdwg: the file was changed by another program") && !why.contains("bracket.scprt"), "{command}: {why}");
+    }
+    assert_eq!(crate::cmd::file::save_all_skip_reason(&s), Some("changed_on_disk"));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Theirs");
+    assert!(std::fs::read(&part).unwrap() == before && s.is_dirty(), "nothing was saved");
+
+    run(&mut s, "file.save", json!({"overwrite": true}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Mine");
+    assert_eq!(solidcraft_io::read_drawing_file(&folder.path("bracket.scdwg.bak")).unwrap().name, "Theirs", "the replaced version is kept");
+    // What this design wrote itself is no other program's change.
+    run(&mut s, "drawing.set", json!({"name": "Mine again"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Mine again");
+}
+
+/// Opened read-only, as the "open elsewhere" question offers, a drawing file is not replaced by
+/// `drawing.save_file` either, not even with `overwrite`; another file takes the drawing.
+#[test]
+fn a_drawing_file_opened_read_only_is_not_replaced() {
+    let folder = Folder::new("drawing-file-opened-read-only");
+    let (_, _, file) = with_drawing_file(&folder);
+    let before = std::fs::read(&file).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": file, "read_only": true}));
+    run(&mut s, "drawing.set", json!({"name": "Changed"}));
+    for overwrite in [false, true] {
+        let why = refused(&mut s, "drawing.save_file", json!({"path": file, "overwrite": overwrite}));
+        assert!(why.contains("read-only"), "{why}");
+    }
+    assert!(std::fs::read(&file).unwrap() == before);
+    let other = folder.path("sheet.scdwg");
+    run(&mut s, "drawing.save_file", json!({"path": other}));
+    assert_eq!(solidcraft_io::read_drawing_file(&other).unwrap().name, "Changed");
+}
+
+/// Saving a change of the part alone leaves the drawing file as it is, byte for byte: here plain
+/// JSON, which a rewrite would turn into a container. A changed drawing replaces it, kept as `.bak`.
+#[test]
+fn a_drawing_file_whose_drawing_did_not_change_is_not_written() {
+    let folder = Folder::new("drawing-file-unchanged");
+    let (_, _, file) = with_drawing_file(&folder);
+    let text = solidcraft_io::read_drawing_file(&file).unwrap().to_json().unwrap();
+    std::fs::write(&file, &text).unwrap();
+    let backup = folder.path("bracket.scdwg.bak");
+    let _ = std::fs::remove_file(&backup);
+
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": file}));
+    run(&mut s, "parameters.add", json!({"name": "wider", "expression": "1 mm"}));
+    run(&mut s, "file.save", json!({}));
+    assert!(std::fs::read(&file).unwrap() == text.as_bytes(), "the drawing file is as it was");
+    assert!(!std::path::Path::new(&backup).exists());
+    run(&mut s, "drawing.set", json!({"name": "Changed"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Changed");
+    assert!(std::fs::read(&backup).unwrap() == text.as_bytes());
+}
+
+/// "Save a Copy", the other answer to a changed drawing file, keeps both versions: the drawing file
+/// stays the colleague's, and the copy holds this design's drawing itself. Saved on a copy of the
+/// session and taken up, as the window saves.
+#[test]
+fn a_copy_saved_beside_a_changed_drawing_file_holds_its_drawing_itself() {
+    let folder = Folder::new("drawing-file-changed-copy");
+    let (mut s, _, file) = with_drawing_file(&folder);
+    rename_drawing_elsewhere(&file);
+    let theirs = std::fs::read(&file).unwrap();
+    let variant = folder.path("variant.scprt");
+    let mut copy = s.scratch();
+    copy.path.clone_from(&s.path);
+    run(&mut copy, "file.save_as", json!({"path": variant}));
+    s.adopt_save(&copy);
+    assert!(std::fs::read(&file).unwrap() == theirs, "the drawing file is as the colleague left it");
+    let names: Vec<String> = solidcraft_io::read_design(&std::fs::read(&variant).unwrap()).unwrap().drawings.iter().map(|d| d.name.clone()).collect();
+    assert_eq!(names, ["Mine"]);
+    assert!(s.drawing_files.is_empty() && s.drawing_disks.is_empty(), "the copy keeps it from now on");
+    // Neither the copy's later saves nor a crash after them reach the colleague's file.
+    run(&mut s, "drawing.set", json!({"name": "Mine again"}));
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "drawing.set", json!({"name": "Unsaved"}));
+    let recovery = folder.path("recovery");
+    let mut autosave = crate::recovery::Autosaver::new(std::path::Path::new(&recovery), std::time::Duration::ZERO).unwrap();
+    assert!(autosave.save(&s).unwrap());
+    let id = autosave.id.clone();
+    drop(autosave);
+    let mut recovered = Session::default();
+    run(&mut recovered, "doc.recover", json!({"dir": recovery, "id": id}));
+    run(&mut recovered, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&variant).unwrap()).unwrap().drawings[0].name, "Unsaved");
+    assert!(std::fs::read(&file).unwrap() == theirs);
+}
+
+/// A drawing file that is gone holds nobody's work: Save writes it again without a question. A copy
+/// saved to another file holds the drawing itself and leaves the missing file missing.
+#[test]
+fn a_drawing_file_that_is_gone_loses_no_drawing() {
+    let folder = Folder::new("drawing-file-gone");
+    let (mut s, part, file) = with_drawing_file(&folder);
+    std::fs::remove_file(&file).unwrap();
+    let variant = folder.path("variant.scprt");
+    let mut copy = s.scratch();
+    copy.path.clone_from(&s.path);
+    run(&mut copy, "file.save_as", json!({"path": variant}));
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&variant).unwrap()).unwrap().drawings[0].name, "Mine");
+    assert!(!std::path::Path::new(&file).exists());
+    run(&mut s, "parameters.add", json!({"name": "wider", "expression": "1 mm"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Mine");
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty());
+}
+
+/// The window saves on a copy of the session. A drawing file the copy wrote before the save failed
+/// is this design's work, so taking that up leaves nothing for the next Save to ask about.
+#[test]
+fn a_drawing_file_written_by_a_failed_save_is_not_another_programs() {
+    let folder = Folder::new("drawing-file-saved-by-a-copy");
+    let (mut s, _, file) = with_drawing_file(&folder);
+    let mut copy = s.scratch();
+    copy.path.clone_from(&s.path);
+    run(&mut copy, "drawing.set", json!({"name": "Written"}));
+    run(&mut copy, "drawing.save_file", json!({"path": file}));
+    assert_eq!(s.changed_files().len(), 1);
+    s.adopt_drawing_disks(&copy);
+    assert!(s.changed_files().is_empty());
+}
+
+/// A save that writes the drawing file and then can't write the design puts the drawing file back and
+/// leaves the design unsaved. The next one saves both without taking the drawing file for another
+/// program's, and its `.bak` is the version from before. One that another program did change, and
+/// that a save told to overwrite it put back, still counts as changed.
+#[test]
+fn a_save_that_fails_after_its_drawing_file_is_finished_by_the_next() {
+    let folder = Folder::new("drawing-file-half-saved");
+    let (mut s, part, file) = with_drawing_file(&folder);
+    let before = std::fs::read(&part).unwrap();
+    // The design's old version can't be kept where a folder is, so its file is not replaced.
+    let blocked = folder.path("bracket.scprt.bak");
+    let _ = std::fs::remove_file(&blocked);
+    std::fs::create_dir(&blocked).unwrap();
+    run(&mut s, "drawing.set", json!({"name": "Second"}));
+    refused(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Mine");
+    assert!(s.changed_files().is_empty(), "{:?}", s.changed_files());
+    assert!(std::fs::read(&part).unwrap() == before && s.is_dirty(), "the design is not saved");
+
+    std::fs::remove_dir(&blocked).unwrap();
+    run(&mut s, "file.save", json!({}));
+    assert!(!s.is_dirty());
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Second");
+    assert_eq!(solidcraft_io::read_drawing_file(&folder.path("bracket.scdwg.bak")).unwrap().name, "Mine");
+
+    rename_drawing_elsewhere(&file);
+    let _ = std::fs::remove_file(&blocked);
+    std::fs::create_dir(&blocked).unwrap();
+    run(&mut s, "drawing.set", json!({"name": "Third"}));
+    refused(&mut s, "file.save", json!({"overwrite": true}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Theirs");
+    assert_eq!(s.changed_files().len(), 1, "still changed by another program");
+}
+
+/// A recovered design knows its drawing file as the crashed app did, so a save asks before it
+/// replaces what was written there since.
+#[test]
+fn a_recovered_design_does_not_overwrite_a_drawing_file_written_since() {
+    let folder = Folder::new("drawing-file-recovery-changed");
+    let (mut s, _, file) = with_drawing_file(&folder);
+    let recovery = folder.path("recovery");
+    run(&mut s, "parameters.add", json!({"name": "unsaved", "expression": "1 mm"}));
+    let mut autosave = crate::recovery::Autosaver::new(std::path::Path::new(&recovery), std::time::Duration::ZERO).unwrap();
+    assert!(autosave.save(&s).unwrap());
+    let id = autosave.id.clone();
+    drop(autosave);
+    rename_drawing_elsewhere(&file);
+    let mut recovered = Session::default();
+    run(&mut recovered, "doc.recover", json!({"dir": recovery, "id": id}));
+    let why = refused(&mut recovered, "file.save", json!({}));
+    assert!(why.contains("bracket.scdwg: the file was changed by another program"), "{why}");
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Theirs");
+}
+
+/// A recovery copy an earlier version made does not say how the drawing file was: the first Save asks
+/// about it, and none after that.
+#[test]
+fn a_design_recovered_from_an_earlier_versions_copy_asks_about_its_drawing_file_once() {
+    let folder = Folder::new("drawing-file-recovery-earlier");
+    let (mut s, _, file) = with_drawing_file(&folder);
+    let recovery = folder.path("recovery");
+    run(&mut s, "drawing.set", json!({"name": "Unsaved"}));
+    let mut autosave = crate::recovery::Autosaver::new(std::path::Path::new(&recovery), std::time::Duration::ZERO).unwrap();
+    assert!(autosave.save(&s).unwrap());
+    let id = autosave.id.clone();
+    drop(autosave);
+    let entry = std::path::Path::new(&recovery).join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let earlier = text.replace("\"drawings\"", "\"not_written_then\"");
+    assert_ne!(earlier, text);
+    std::fs::write(&entry, earlier).unwrap();
+    let mut recovered = Session::default();
+    run(&mut recovered, "doc.recover", json!({"dir": recovery, "id": id}));
+    let why = refused(&mut recovered, "file.save", json!({}));
+    assert!(why.contains("bracket.scdwg: the file was changed by another program") && !why.contains("bracket.scprt"), "{why}");
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Mine");
+    run(&mut recovered, "file.save", json!({"overwrite": true}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Unsaved");
+    let drawing = recovered.doc.drawings[0].id;
+    run(&mut recovered, "drawing.open", json!({"drawing": solidcraft_doc::ids::encode(drawing)}));
+    run(&mut recovered, "drawing.set", json!({"name": "Later"}));
+    run(&mut recovered, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Later");
+}
+
+/// File > Package saves a copy: the design's drawing file stays as it is, so the design's next save
+/// does not take the package's for another program's change.
+#[test]
+fn a_package_leaves_the_drawing_file_to_the_design() {
+    let folder = Folder::new("drawing-file-package-stamp");
+    let (mut s, _, file) = with_drawing_file(&folder);
+    let before = std::fs::read(&file).unwrap();
+    run(&mut s, "file.package", json!({"path": folder.path("sent.sc")}));
+    assert!(std::fs::read(&file).unwrap() == before);
+    run(&mut s, "drawing.set", json!({"name": "After"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "After");
+}
+
 /// A drawing file opens only on the design it draws, and only a saved design keeps one.
 #[test]
 fn a_drawing_file_opens_only_on_the_design_it_draws() {

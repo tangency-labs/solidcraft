@@ -38,6 +38,10 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    /// The stamp of a file whose state is not known: any file there counts as changed
+    /// ([`changed_since`]).
+    pub const UNKNOWN: Self = Self { len: u64::MAX, modified_ns: None, sha256: None };
+
     fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
         let modified_ns = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
         meta.is_file().then_some(Self { len: meta.len(), modified_ns, sha256: None })
