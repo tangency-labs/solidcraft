@@ -962,6 +962,8 @@ pub enum ParameterUser {
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -978,6 +980,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
+            ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },
         }
     }
 }

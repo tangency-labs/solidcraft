@@ -146,8 +146,36 @@ pub struct Pipe {
     pub section_density: Option<usize>,
     pub path_samples: Option<usize>,
     pub overrides: Option<Vec<PipeOverride>>,
+    /// How the free ends where a path segment starts are finished (soft). Closed loops have no
+    /// ends, and an end at a junction joins the other segments.
+    pub start: Option<PipeEnd>,
+    /// How the free ends where a path segment ends are finished (soft).
+    pub end: Option<PipeEnd>,
     #[serde(default)]
     pub regenerate: bool,
+}
+/// How a free end of a Form Pipe is finished: `soft`, a flat grid whose rim the surface rounds
+/// off; `flat`, flat behind a sharp rim; `round`, a half sphere; `point`, a cone one radius long
+/// to a creased tip; `open`, no cap, so the Form finishes to a surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeEnd {
+    Soft,
+    Flat,
+    Round,
+    Point,
+    Open,
+}
+impl From<PipeEnd> for solidcraft_feature_forms::pipe_network::EndShape {
+    fn from(end: PipeEnd) -> Self {
+        match end {
+            PipeEnd::Soft => Self::Soft,
+            PipeEnd::Flat => Self::Flat,
+            PipeEnd::Round => Self::Round,
+            PipeEnd::Point => Self::Point,
+            PipeEnd::Open => Self::Open,
+        }
+    }
 }
 /// One closed, flat profile of sketch curves or CAD edges, extruded along the normal of its plane.
 /// At most 128 curves or edges, which do not cross or touch one another: curved parts that pass

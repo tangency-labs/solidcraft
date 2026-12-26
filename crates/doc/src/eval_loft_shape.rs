@@ -772,7 +772,18 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             };
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, centerline, connectors, leave, continuity, measured_spacing, .. } => {
+        FeatureKind::SurfaceLoft {
+            sections,
+            rails,
+            rail_fit,
+            centerline,
+            connectors,
+            leave,
+            continuity,
+            measured_spacing,
+            omit_construction,
+            ..
+        } => {
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a surface loft along a centerline".into()));
             }
@@ -800,7 +811,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                     ));
                 }
                 let raw = super::surface::loft_section_sketch(doc, st, sec)?;
-                let section = super::surface::planar_loft_section_in(doc, raw, component, sec);
+                let section = super::surface::planar_loft_section_in(doc, raw, component, sec, *omit_construction);
                 found.push(section.map_err(|e| super::surface::in_loft_section(e, i, raw))?);
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();

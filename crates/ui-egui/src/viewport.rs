@@ -8290,7 +8290,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                         let wants_c = bestc.wants((tier, dd));
                         let wants_s = wants_straight_line && straight && best_straight.wants((tier, dd));
                         if wants_c || wants_s {
-                            let point = ray_segment_closest(o, d, w[0].1, w[1].1);
+                            let mut point = ray_segment_closest(o, d, w[0].1, w[1].1);
+                            // On the circle or arc itself, not on the chord it is drawn with.
+                            if !straight && let Some(shape) = ss.sketch.shape(i) {
+                                point = ss.plane.to_world(shape.project(ss.plane.to_local(point)));
+                            }
                             let hit = Hit::SketchCurve { sketch: sid, id: c.id.clone(), straight, point, ink_frame: None };
                             if wants_c {
                                 bestc.offer((tier, dd), hit.clone());
