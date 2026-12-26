@@ -12984,6 +12984,169 @@ fn features_follow_pieces_of_reversed_free_form_closed_and_path_trimmed_curves()
     }
 }
 
+#[test]
+fn features_follow_the_curve_a_fillet_or_chamfer_draws_across_a_corner() {
+    // Two 30 mm legs, 10 high. A round of radius 5 replaces 10 mm of them with a quarter circle,
+    // a 5 mm chamfer with a 7.07 mm line.
+    let cases = [
+        ("surface.extrude", "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}), 50.0 + 2.5 * std::f64::consts::PI),
+        ("surface.extrude", "sketch.chamfer.equal_distance", json!({"a": "a", "b": "b", "distance": 5}), 50.0 + 5.0 * std::f64::consts::SQRT_2),
+        ("solid.extrude", "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}), 50.0 + 2.5 * std::f64::consts::PI),
+        ("solid.pipe", "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}), 50.0 + 2.5 * std::f64::consts::PI),
+    ];
+    for (feature, command, args, length) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 30]], "ids": ["b"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let params = match feature {
+            "solid.pipe" => json!({"path_sketch": "Path", "path": ["a", "b"], "diameter": 2, "operation": "new", "body_name": "B"}),
+            "solid.extrude" => {
+                json!({"sketch": "Path", "thin": true, "curves": ["a", "b"], "thickness": 1, "distance": 10, "operation": "new", "body_name": "B"})
+            }
+            _ => json!({"sketch": "Path", "curves": ["a", "b"], "distance": 10, "body_name": "B"}),
+        };
+        run(&mut s, feature, params);
+        // One body, and its size per mm of path.
+        let size = |s: &Session| -> f64 {
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), 1, "{feature} {command}");
+            let m = solidcraft_kernel::measure(&bodies[0].body).unwrap();
+            if m.volume.abs() > 1.0 { m.volume } else { m.area }
+        };
+        let whole = size(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, command, args);
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{feature} {command}: {report}");
+        let now = size(&s);
+        assert!((now - whole * length / 60.0).abs() < 0.01 * whole, "{feature} {command}: {now} of {whole}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!((size(&s) - whole).abs() < 1e-3 * whole, "{feature} {command}: undo");
+    }
+    // A radius that uses up the 5 mm wall between `a` and `c`: the list trades it for the round.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 5]], "ids": ["w"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 5], [60, 5]], "ids": ["c"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Path", "curves": ["a", "w", "c"], "distance": 10, "body_name": "B"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.fillet", json!({"a": "a", "b": "w", "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let report = run(&mut s, "document.inspect", json!({"measure": false}));
+    assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+    let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
+    assert!((area - 10.0 * (55.0 + 2.5 * std::f64::consts::PI)).abs() < 0.5, "{area}");
+    // Two corners in one command, each using up its own 5 mm leg, and a corner using up both of
+    // its legs: each list trades its own used-up lines for its own round.
+    let quarter = 2.5 * std::f64::consts::PI;
+    let runs: [(&[[[i32; 2]; 2]], Value, f64); 2] = [
+        (
+            &[[[0, 0], [30, 0]], [[30, 0], [30, 5]], [[0, 50], [30, 50]], [[30, 50], [30, 55]]],
+            json!({"points": [{"a": "c0", "b": "c1"}, {"a": "c2", "b": "c3"}], "radius": 5}),
+            20.0 * (25.0 + quarter),
+        ),
+        (&[[[0, 0], [5, 0]], [[5, 0], [5, 5]]], json!({"a": "c0", "b": "c1", "radius": 5}), 10.0 * quarter),
+    ];
+    for (lines, args, expected) in runs {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        let ids: Vec<String> = (0..lines.len()).map(|i| format!("c{i}")).collect();
+        for (points, id) in lines.iter().zip(&ids) {
+            run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Path", "curves": ids, "distance": 10, "body_name": "B"}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, "sketch.fillet", args);
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+        let area: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum();
+        assert!((area - expected).abs() < 0.5, "{area} of {expected}");
+    }
+    // A pipe along two drawn 3D lines follows the bend's arc.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Route"}));
+    let lines = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [30, 0, 0], [30, 0, 30]]}));
+    let (a, b) = (lines["curves"][0].clone(), lines["curves"][1].clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.pipe", json!({"path_sketch": "Route", "path": [a, b], "diameter": 2, "operation": "new", "body_name": "B"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Route"}));
+    run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let report = run(&mut s, "document.inspect", json!({"measure": false}));
+    assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+    let volume = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    assert!((volume - std::f64::consts::PI * (50.0 + 2.5 * std::f64::consts::PI)).abs() < 0.5, "{volume}");
+    // A list that names one side only is that one curve still.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 30]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Path", "curves": ["a"], "distance": 10, "body_name": "B"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.fillet", json!({"a": "a", "b": "b", "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
+    assert!((area - 250.0).abs() < 0.1, "{area}");
+}
+
+#[test]
+fn a_rounded_corner_where_a_closed_list_starts_keeps_the_way_it_runs() {
+    // A 38.98 x 26.96 rectangle, listed from its first corner, with a 2 mm box patterned along
+    // it. Rounding the corner between the last curve and the first keeps the copies going along
+    // the bottom first. With a 4 mm wall in place of the closing side, a radius that uses it up
+    // must not turn the list round either.
+    let closed: &[[f64; 2]] = &[[60.0, 0.0], [98.98, 0.0], [98.98, 26.96], [60.0, 26.96], [60.0, 0.0]];
+    let walled: &[[f64; 2]] = &[[64.0, 0.0], [98.98, 0.0], [98.98, 26.96], [60.0, 26.96], [60.0, 4.0], [64.0, 0.0]];
+    let cases =
+        [(closed, "c3", "c0", 4.52, [[59.0, -1.0], [75.1, -2.3], [91.6, -2.3], [96.7, 9.1], [95.7, 24.6]]), (walled, "c3", "c4", 6.0, [[0.0; 2]; 5])];
+    for (points, a, b, radius, expected) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        let mut ids = Vec::new();
+        for (i, ends) in points.windows(2).enumerate() {
+            let id = format!("c{i}");
+            run(&mut s, "sketch.line", json!({"points": ends, "ids": [id]}));
+            ids.push(id);
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let start = points[0];
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 2, "width": 2, "height": 2, "center": [start[0], start[1], 1], "operation": "new", "name": "Bead"}),
+        );
+        run(&mut s, "solid.pattern.path", json!({"bodies": ["Body1"], "path_sketch": "Path", "path": ids, "count": 5, "spacing": 16.49}));
+        let corners = |s: &Session| -> Vec<[f64; 2]> {
+            let bodies = &s.model.state().bodies;
+            bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min).map(|p| [p.x, p.y]).collect()
+        };
+        let before = corners(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+        let after = corners(&s);
+        assert_eq!(after.len(), 5, "{after:?}");
+        if expected[0][0] > 0.0 {
+            for (got, want) in after.iter().zip(expected) {
+                assert!((got[0] - want[0]).abs() < 0.1 && (got[1] - want[1]).abs() < 0.1, "{after:?}");
+            }
+        } else {
+            // The second copy is on the first side either way.
+            assert!((after[1][0] - before[1][0]).abs() < 4.0 && (after[1][1] - before[1][1]).abs() < 4.0, "{before:?} then {after:?}");
+        }
+    }
+}
+
 /// Every way a line break is written starts a new line, and the characters that print nothing and that the font has no
 /// glyph for are left out: none of them is set as the `?` of a missing glyph, as a text typed with `\n` and without
 /// them is not.
@@ -13569,6 +13732,50 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     let both = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": "2"})).unwrap_err().to_string();
     assert!(both.contains("unknown curve `l1`"), "{both}");
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
+}
+
+/// An outline of more than 500 curves is offset when all of them are picked, as it is from one
+/// of them with `chain`; 501 curves apart from each other are refused, and nothing changes.
+#[test]
+fn an_outline_of_more_than_500_picked_curves_is_offset() {
+    let sides = 600;
+    let radius = 300.0;
+    let half = std::f64::consts::PI / sides as f64;
+    let outline: Vec<_> = (0..sides).map(|i| (2.0 * half * i as f64).det_sin_cos()).map(|(y, x)| json!([radius * x, radius * y])).collect();
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    let picked: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(picked.len(), sides);
+    let made = run(&mut s, "sketch.offset", json!({"curves": picked, "distance": 1, "side": [400, 0]}));
+    let curves: Vec<String> = serde_json::from_value(made["curves"].clone()).unwrap();
+    assert_eq!(curves.len(), sides);
+    assert_eq!(made["sides"].as_array().map(Vec::len), Some(1), "one chain, one offset");
+    // The sides move out by the distance, so the corners by the distance over cos(half).
+    let corners_stand_out_by = |s: &Session, distance: f64| {
+        let sk = sketch(s);
+        assert_closed_offset(&sk, &curves);
+        for id in &curves {
+            let (a, b) = sk.curves[sk.curve_index(id).unwrap()].kind.ends().unwrap();
+            for p in [a, b] {
+                let out = sk.points[p].pos.len() - radius;
+                assert!(close(out, distance / half.det_cos()), "{id}: {out} for {distance}");
+            }
+        }
+    };
+    corners_stand_out_by(&s, 1.0);
+    run(&mut s, "parameters.change", json!({"name": made["param"], "expression": "2"}));
+    corners_stand_out_by(&s, 2.0);
+
+    let mut s = new_sketch();
+    for i in 0..501 {
+        let (x, y) = ((i % 25) as f64 * 10.0, (i / 25) as f64 * 10.0);
+        run(&mut s, "sketch.line", json!({"points": [[x, y], [x + 6.0, y + 1.0]]}));
+    }
+    let before = sketch(&s);
+    let apart: Vec<String> = before.curves.iter().map(|c| c.id.clone()).collect();
+    let error = s.execute("sketch.offset", &json!({"curves": apart, "distance": 1})).unwrap_err().to_string();
+    assert!(error.contains("more than 500 separate chains"), "{error}");
+    assert_eq!(sketch(&s), before);
 }
 
 /// #39672: deleting one copy of a sketch pattern turns the others into ordinary geometry; the reply

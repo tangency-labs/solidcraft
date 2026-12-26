@@ -3,7 +3,7 @@
 //! chosen by points, as [`crate::ops`] chooses them, and the face to untrim by its index.
 
 use serde_json::json;
-pub use solidcore_ops::extend::{ExtendNote, Measure};
+pub use solidcore_ops::extend::{ExtendNote, Measure, TurnRoom};
 /// What [`Brep::untrim_face`] does with the face's outer boundary (`true` and `false` convert:
 /// back on the surface's box, kept).
 pub use solidcore_ops::untrim::Outer;
@@ -206,6 +206,17 @@ impl Brep {
     /// [`crate::Error::Argument`].
     pub fn extend_distances_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
         core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)
+    }
+
+    /// How far the edges of `self` nearest `points` (within `tolerance`) may be extended together
+    /// naturally before the sheet meets itself again round the cylinder their faces lie on, read
+    /// off the sheet's own boundary (solidcore's `trim_extend::turn`): the point whose edge has
+    /// the least room, the limit, and the distance to name as building where every edge builds at
+    /// it. Each point picks the edge [`Brep::extend_sheet_measured`] extends there. `None`
+    /// where no edge's room is certain. Bad picks are [`crate::Error::NoMatch`] or
+    /// [`crate::Error::Argument`].
+    pub fn extend_room_to_a_turn(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Option<TurnRoom>> {
+        core::trim::extend_room_to_a_turn(self.core(), points, tolerance)
     }
 
     /// A point inside each face, in SMLib's face order: on the face's surface, inside its trims
