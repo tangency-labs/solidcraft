@@ -1670,11 +1670,10 @@ impl FilletSession<'_> {
                 .merge_fillet(k)
                 .and_then(|()| session.verify_picked_edges_replaced(k, &picked_edges));
             session.objects.target.set_editing_enabled(editing);
-            result?;
             if let Some(output) = error_out {
                 output.assign(&session.executive.error);
             }
-            Ok(())
+            result
         })
     }
 
