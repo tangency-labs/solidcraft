@@ -469,6 +469,60 @@ fn floors_on_both_sides_of_a_wall_face_one_way_in_every_order() {
     assert_eq!((apart, on_a), (8, 8));
 }
 
+/// [`floors_on_both_sides_of_a_wall_face_one_way_in_every_order`] with each sheet given facing
+/// either way, 16 ways. Where A and W2 are the two joined at the seam, B shares no edge with
+/// any sheet: where it faces the other way from A, one of the two sheets is turned over whole, and
+/// the seam stays as [`stitch`] sews it. The one with the first sheet picked keeps its side.
+/// Sewing A to B there would leave W2 beside them, and the corners between the walls and the
+/// floor without the edges they are filleted at. The 8 orders with B before A and W2 join A and
+/// W2; B faces the other way from A in 8 of the 16 ways, so 64 are turned.
+#[test]
+fn a_floor_beside_the_others_is_turned_over_and_keeps_their_joints() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    let mut turned = 0;
+    for code in 0..256_usize * 16 {
+        let (code, turn) = (code / 16, code % 16);
+        let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let given = order.map(|i| {
+            let sheet = gather(&[&sheets[i].1]).unwrap();
+            if turn >> i & 1 == 1 {
+                sheet.turn_over_listed(&[0]).unwrap();
+            }
+            sheet
+        });
+        let picked = given.each_ref();
+        let names = order.map(|i| sheets[i].0);
+        let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
+        let (made, _) = stitch_sheets(gather(&picked).unwrap(), 1e-6).unwrap();
+        let (was, now) = (sewing(&plain), sewing(&made));
+        assert_eq!(
+            now.up[0], now.up[1],
+            "{names:?} {turn}: {now:?}, was {was:?}"
+        );
+        if !was.joined.contains(&["A", "W2"]) {
+            continue;
+        }
+        assert_eq!(now.joined, was.joined, "{names:?} {turn}");
+        let kept = usize::from(names[0] == "B");
+        assert_eq!(now.up[0], was.up[kept], "{names:?} {turn}");
+        assert_eq!(made.counts().unwrap()[..2], [4, 13], "{names:?} {turn}");
+        assert_eq!(open_edges(&made).unwrap().len(), 10, "{names:?} {turn}");
+        if was.up[0] == was.up[1] {
+            let (was, now) = (plain.to_record().unwrap().0, made.to_record().unwrap().0);
+            assert_eq!(now, was, "{names:?} {turn}: unchanged");
+        } else {
+            turned += 1;
+            let check = made.check(solidcore_ops::check::CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{names:?} {turn}: {check}");
+        }
+    }
+    assert_eq!(turned, 64);
+}
+
 /// A, B and the wall on their seam alone: no second wall ties the wall's side to A's, so nothing
 /// turns B over, and the three are sewn as [`stitch`] sews them, record for record.
 #[test]

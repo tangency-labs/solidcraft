@@ -6759,6 +6759,111 @@ mod tests {
         assert_eq!(filleted, 8);
     }
 
+    /// A rectangular sheet: its name, corner, two sides' directions and their lengths.
+    type FlatSheet = (&'static str, [i32; 3], [i32; 3], [i32; 3], [i32; 2]);
+
+    /// Floors A and B on z = 0 either side of the seam x = 0, wall W1 on A's edge y = 0 and wall W2
+    /// on the seam.
+    const FLOORS_AND_WALLS: [FlatSheet; 4] = [
+        ("A", [-50, -50, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+        ("B", [0, -50, 0], [1, 0, 0], [0, 1, 0], [50, 50]),
+        ("W1", [-50, 0, 0], [1, 0, 0], [0, 0, 1], [50, 20]),
+        ("W2", [0, -50, 0], [0, 1, 0], [0, 0, 1], [50, 20]),
+    ];
+
+    /// A third floor after B, and a wall on the seam x = 50 between the two.
+    const THIRD_FLOOR: [FlatSheet; 2] = [("C", [50, -50, 0], [1, 0, 0], [0, 1, 0], [50, 50]), ("W3", [50, -50, 0], [0, 1, 0], [0, 0, 1], [50, 20])];
+
+    fn flat_sheets(s: &mut Session, sheets: &[FlatSheet]) {
+        for (name, origin, x_dir, y_dir, size) in sheets {
+            let sketch = format!("{name} sketch");
+            run(s, "sketch.create", json!({"name": sketch, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": size}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+        }
+    }
+
+    /// Sews `order`, whose first is floor A, with the three floors given facing each of the 8 ways,
+    /// and checks that all three then face one way: moved 1 mm out they lie in one plane, 7500 mm²
+    /// in all. Where A is a sheet of its own (`alone`) that is the way A was given. `counts` are
+    /// the sewn faces, edges and open edges.
+    fn three_floors_face_one_way(sheets: &[FlatSheet], order: &[&str], alone: bool, counts: (usize, usize, usize)) {
+        for turn in 0..8 {
+            let mut s = Session::default();
+            flat_sheets(&mut s, sheets);
+            for (i, floor) in ["A", "B", "C"].iter().enumerate() {
+                if turn >> i & 1 == 1 {
+                    run(&mut s, "surface.reverse_normal", json!({"body": floor}));
+                }
+            }
+            run(&mut s, "surface.offset", json!({"body": "A", "faces": [[-25, -25, 0]], "distance": 1, "body_name": "Of A"}));
+            let side = bbox(&s, "Of A").min.z;
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "surface.stitch", json!({"bodies": order, "allow_open": true}));
+            {
+                let state = s.world_state().unwrap();
+                let sewn = &state.body("A").unwrap().body;
+                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), counts, "{turn}");
+            }
+            run(
+                &mut s,
+                "surface.offset",
+                json!({"body": "A", "faces": [[-25, -25, 0], [25, -25, 0], [75, -25, 0]], "distance": 1, "body_name": "Up"}),
+            );
+            let bb = bbox(&s, "Up");
+            assert!((bb.max.z - bb.min.z).abs() < 1e-9 && (bb.min.z.abs() - 1.0).abs() < 1e-9, "{turn}: {bb:?}");
+            assert!(!alone || (bb.min.z - side).abs() < 1e-9, "{turn}: {bb:?}, not at {side}");
+            assert!((area(&s, "Up") - 7500.0).abs() < 1e-6, "{turn}: {}", area(&s, "Up"));
+        }
+    }
+
+    /// Picked before B and the walls, A and C are each left beside the wall on their seam, which B
+    /// is joined to: three sheets that share no edge, five of four edges with two joined. Whichever
+    /// face away from A are turned over, C too where it faces away only once B is turned.
+    #[test]
+    fn stitch_turns_two_of_three_separate_sheets_over() {
+        let sheets: Vec<FlatSheet> = FLOORS_AND_WALLS.into_iter().filter(|sheet| sheet.0 != "W1").chain(THIRD_FLOOR).collect();
+        three_floors_face_one_way(&sheets, &["A", "C", "B", "W2", "W3"], true, (5, 18, 16));
+    }
+
+    /// With W1, A and B are one sheet around the corner of the walls, and face opposite ways in
+    /// it: turning C over cannot mend that seam, and sewing A to B first does. Six sheets of four
+    /// edges, four joined.
+    #[test]
+    fn stitch_sews_again_where_turning_a_separate_sheet_over_is_not_enough() {
+        let sheets: Vec<FlatSheet> = FLOORS_AND_WALLS.into_iter().chain(THIRD_FLOOR).collect();
+        three_floors_face_one_way(&sheets, &["A", "C", "B", "W1", "W2", "W3"], false, (6, 20, 16));
+    }
+
+    /// The floors and walls of the test above with floor A turned over before they are sewn, in the
+    /// orders that join A and W2 at the seam and leave B beside them: B is turned over with no
+    /// joint changed, so the corners A makes with W1 and the walls make with each other still take
+    /// a 2 mm round. The sheets are 7000 mm² in all. A round along an edge of length L takes two
+    /// strips of 2 L and gives a quarter tube of pi L, and the sheet across its end loses the
+    /// 4 - pi between the square and the round.
+    #[test]
+    fn stitch_turns_a_separate_floor_over_and_its_corners_still_fillet() {
+        for order in [["B", "A", "W1", "W2"], ["B", "W1", "W2", "A"], ["B", "W2", "A", "W1"], ["W1", "B", "A", "W2"], ["W1", "B", "W2", "A"]] {
+            let mut s = Session::default();
+            flat_sheets(&mut s, &FLOORS_AND_WALLS);
+            run(&mut s, "surface.reverse_normal", json!({"body": "A"}));
+            run(&mut s, "surface.stitch", json!({"bodies": order, "allow_open": true}));
+            run(&mut s, "surface.offset", json!({"body": order[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"}));
+            let bb = bbox(&s, "Up");
+            assert!((bb.max.z - bb.min.z).abs() < 1e-9 && (bb.min.z.abs() - 1.0).abs() < 1e-9, "{order:?}: {bb:?}");
+            run(&mut s, "edit.undo", json!({}));
+            for (edge, length) in [([-25, 0, 0], 50.0), ([0, 0, 10], 20.0)] {
+                run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 2}));
+                let pi = std::f64::consts::PI;
+                let expected = 7000.0 - 4.0 * length + pi * length - (4.0 - pi);
+                let made = area(&s, order[0]);
+                assert!((made - expected).abs() < 1e-6, "{order:?} {edge:?}: {made}, not {expected}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
     /// #38412: `stitched-floors-one-over-0.71.0.sc`, the four sheets of the test above picked A, B,
     /// W1, W2, stitched and the two floors offset by 1, saved by SolidCraft 0.71.0: B faces down,
     /// so `Up` reaches from z = -1 to 1. A Stitch without the marker is sewn as it was, on opening

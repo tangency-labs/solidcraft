@@ -38,7 +38,8 @@
 //! bodies themselves and leave them unchanged. While a failure callback is installed, the body
 //! is written before the call, so a failure reports it as it came in.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::heal::stitch::parted::{
     face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
@@ -65,6 +66,7 @@ use solidcore::topology::brep::validation::{
 };
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::edgeuse::p3::has_very_long_edges;
+use solidcore::topology::face::p1::swap_uv_with_notifications;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::topology_traverser::Marks;
@@ -335,15 +337,17 @@ fn unless_stopped<T>(r: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
 
 /// `today`, the sheets `unsewn` sewn in their stored order (`copies`: each entity of the body
 /// `today` was sewn from to its copy in `unsewn`), or, where it leaves sheets that run on into
-/// each other facing opposite ways ([`parted_seams`]), the sheets sewn again with those joined
-/// first. Turning a face over afterwards cannot mend one: it would then disagree across the edge
+/// each other facing opposite ways ([`parted_seams`]), the same sheets with whole separate ones
+/// turned over ([`turned_one_way`]), which costs no edge, or sewn again with those joined first.
+/// Turning a face over cannot mend two that are connected: it would then disagree across the edge
 /// it does share (tangency-labs/solidcraft#38412).
 ///
 /// Joining two sheets can turn a third, so it goes step by step, at most [`MAX_SEWN_AGAIN`]
 /// sewings in all. Each step joins one more parted seam of the last sewing, the first that comes
 /// out right ([`right`]), and the steps end where none does or none is parted. The result is
-/// the sewing with the fewest parted seams, the earliest of those, that the check of a stitched
-/// body passes; `today` itself, untouched, unless one has fewer than it.
+/// the one with the fewest parted seams, the sheets turned over before any sewn again and the
+/// earliest of those, that the check of a stitched body passes; `today` itself, untouched, unless
+/// one has fewer than it.
 ///
 /// Only sheets are sewn again: a body with a closed space, whose faces are turned by its
 /// material, is `today`.
@@ -366,6 +370,16 @@ fn with_smooth_seams_joined(
     };
     let mut best: Option<Sheets> = None;
     let mut fewest = last.parted.len();
+    if fewest > 0 {
+        let turned = unless_stopped(turned_one_way(k, &today, unsewn, &last, &names, how))?;
+        if let Some((made, parted)) = turned.flatten() {
+            if parted == 0 {
+                return Ok(made);
+            }
+            fewest = parted;
+            best = Some(made);
+        }
+    }
     let mut join_first: Vec<JoinFirst> = Vec::new();
     let mut left = MAX_SEWN_AGAIN;
     'steps: while !last.parted.is_empty() {
@@ -402,6 +416,179 @@ fn with_smooth_seams_joined(
         break;
     }
     Ok(best.unwrap_or(today))
+}
+
+/// `today` with whole sheets turned over so that fewer run on into each other facing opposite ways,
+/// and the count of parted seams it has left; `None` where that takes turning over part of a
+/// sheet, or helps nothing. A sheet here is every face reached from one across edges, whatever else
+/// shares them: two of them share none, so turning one over costs no edge and no two faces come to
+/// disagree across one. Of the sheets that run on into each other, the one with the first face in
+/// the order of `unsewn` (the first body picked: [`gather`]) keeps its side.
+///
+/// A sheet turned over can come to face away from a third it faced the same way as, which is then
+/// turned too: each round adds what the last one's parted seams say of two sheets, and the rounds
+/// end where they say nothing new, at most [`MAX_SEWN_AGAIN`] of them.
+///
+/// `last` is `today`'s [`Seams`], its faces named through `names`. The result has the same shared
+/// edges, agreeing as they did, and passes the check of a stitched body.
+fn turned_one_way(
+    k: &mut Kernel,
+    today: &Sheets,
+    unsewn: &Brep,
+    last: &Seams,
+    names: &BTreeMap<FaceId, FaceId>,
+    how: How,
+) -> solidcore::Result<Option<(Sheets, usize)>> {
+    let place: BTreeMap<FaceId, usize> = bl::faces(unsewn, None)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| (f, i))
+        .collect();
+    let sheets = separate_sheets(&today.0, names, &place)?;
+    let sorted = |edges: &[SharedEdge]| {
+        let mut edges: Vec<_> = edges.iter().map(|e| (e.faces, e.agrees)).collect();
+        edges.sort_unstable();
+        edges
+    };
+    let mut over: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut apart: BTreeMap<[usize; 2], bool> = BTreeMap::new();
+    let mut parted = last.parted.clone();
+    let mut best: Option<(Sheets, usize)> = None;
+    for _ in 0..MAX_SEWN_AGAIN {
+        let known = apart.len();
+        for seam in &parted {
+            let [x, y] = seam.join.faces.map(|f| sheets.get(&f).copied());
+            let (Some(x), Some(y)) = (x, y) else {
+                return Ok(None);
+            };
+            if x != y {
+                let turned = |sheet| over.get(&sheet).copied().unwrap_or(false);
+                let differ = turned(x) == turned(y);
+                apart.entry([x.min(y), x.max(y)]).or_insert(differ);
+            }
+        }
+        if apart.len() == known {
+            break;
+        }
+        over = sides(&apart);
+        let turned = |name: &FaceId| sheets.get(name).and_then(|s| over.get(s)) == Some(&true);
+        let Some((made, now)) = with_faces_turned(k, today, names, how, turned)? else {
+            break;
+        };
+        if sorted(&now.shared) != sorted(&last.shared) {
+            break;
+        }
+        let fewest = best.as_ref().map_or(last.parted.len(), |(_, left)| *left);
+        if now.parted.len() < fewest && passes_check(k, &made.0)? {
+            best = Some((made, now.parted.len()));
+        }
+        parted = now.parted;
+    }
+    Ok(best)
+}
+
+/// Whether each sheet of `apart` is turned over: `apart` says of two whether one of them is to be
+/// and the other not. The first of those it ties together keeps its side; of three that cannot
+/// all be as it says, the nearer to the first goes before.
+fn sides(apart: &BTreeMap<[usize; 2], bool>) -> BTreeMap<usize, bool> {
+    let mut beside: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
+    for (&[x, y], &differ) in apart {
+        beside.entry(x).or_default().push((y, differ));
+        beside.entry(y).or_default().push((x, differ));
+    }
+    let mut over: BTreeMap<usize, bool> = BTreeMap::new();
+    for &first in beside.keys() {
+        if over.contains_key(&first) {
+            continue;
+        }
+        over.insert(first, false);
+        let mut reached = vec![(first, false)];
+        let mut next = 0;
+        while let Some(&(sheet, side)) = reached.get(next) {
+            next += 1;
+            for &(other, differ) in beside.get(&sheet).into_iter().flatten() {
+                if let Entry::Vacant(slot) = over.entry(other) {
+                    slot.insert(side != differ);
+                    reached.push((other, side != differ));
+                }
+            }
+        }
+    }
+    over
+}
+
+/// A copy of `today` with the faces whose names `turned` picks turned over, and its [`Seams`].
+fn with_faces_turned(
+    k: &mut Kernel,
+    today: &Sheets,
+    names: &BTreeMap<FaceId, FaceId>,
+    how: How,
+    turned: impl Fn(&FaceId) -> bool,
+) -> solidcore::Result<Option<(Sheets, Seams)>> {
+    k.check_cancelled("stitch::with_faces_turned")?;
+    let (mut b, copies) = brep_copy_mapped(k, &today.0)?;
+    let mut copy_names = BTreeMap::new();
+    let mut turn = Vec::new();
+    for (&f, &name) in names {
+        let Some(copy) = copy_of(&copies, f) else {
+            return Ok(None);
+        };
+        copy_names.insert(copy, name);
+        if turned(&name) {
+            turn.push(copy);
+        }
+    }
+    with_kernel_callbacks(k, &mut b, |k, b, env| {
+        for f in turn {
+            swap_uv_with_notifications(k, b, f, env)?;
+        }
+        Ok(())
+    })?;
+    b.refresh_cached_topology();
+    let made = (b, today.1);
+    let now = seams_of(k, &made, &copy_names, how)?;
+    Ok(now.map(|now| (made, now)))
+}
+
+/// The separate sheet each face of `b` is of, by the face's name: the smallest `place` of the faces
+/// reached from it across edges.
+fn separate_sheets(
+    b: &Brep,
+    names: &BTreeMap<FaceId, FaceId>,
+    place: &BTreeMap<FaceId, usize>,
+) -> solidcore::Result<BTreeMap<FaceId, usize>> {
+    let mut beside: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
+    for e in bl::edges(b, None)? {
+        let faces = edge::faces(b, e, None)?;
+        let Some((&first, others)) = faces.split_first() else {
+            continue;
+        };
+        for &other in others {
+            beside.entry(first).or_default().insert(other);
+            beside.entry(other).or_default().insert(first);
+        }
+    }
+    let mut sheet_of: BTreeMap<FaceId, usize> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for &start in names.keys() {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut sheet = vec![start];
+        let mut next = 0;
+        while let Some(f) = sheet.get(next) {
+            next += 1;
+            let more = beside.get(f).into_iter().flatten().copied();
+            let more: Vec<FaceId> = more.filter(|f| seen.insert(*f)).collect();
+            sheet.extend(more);
+        }
+        let named: Vec<FaceId> = sheet.iter().filter_map(|f| names.get(f).copied()).collect();
+        let first = named.iter().filter_map(|f| place.get(f).copied()).min();
+        if let Some(first) = first {
+            sheet_of.extend(named.into_iter().map(|f| (f, first)));
+        }
+    }
+    Ok(sheet_of)
 }
 
 /// The copy of face `f` by the map of a [`brep_copy_mapped`].
