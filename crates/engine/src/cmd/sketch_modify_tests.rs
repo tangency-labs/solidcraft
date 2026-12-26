@@ -5000,6 +5000,25 @@ fn revolve_centerline_boundary_closes_only_for_its_axis() {
     }
 }
 
+// Two open outlines: a stepped half section that the Revolve's axis closes, and a rectangle beside
+// it that another construction line closes. The Revolve turns the half section alone:
+// V = π (27.43² × 3.68 + 11.46² × 6.85).
+#[test]
+fn revolve_leaves_an_outline_that_another_construction_line_closes() {
+    let mut s = new_sketch();
+    let sketch_id = s.active_sketch.unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [27.43, 0], [27.43, 3.68], [11.46, 3.68], [11.46, 10.53], [0, 10.53]]}));
+    let axis = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 10.53], [0, 0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [48, 0], [48, 6], [40, 6]]}));
+    let helper = ids(&run(&mut s, "sketch.line", json!({"points": [[40, 6], [40, 0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.construction", json!({"curves": [axis, helper], "value": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": sketch_id, "axis": axis}));
+    let expected = std::f64::consts::PI * (27.43f64 * 27.43 * 3.68 + 11.46 * 11.46 * 6.85);
+    let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((measured - expected).abs() < expected * 1e-6, "{measured} != {expected}");
+}
+
 #[test]
 fn free_form_profiles_extrude_exactly() {
     let pi = std::f64::consts::PI;

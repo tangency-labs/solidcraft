@@ -246,6 +246,7 @@ pub use profiles::distinct_curves;
 pub use profiles::find_drawn_profiles;
 pub use profiles::find_profiles;
 pub use profiles::find_profiles_checked;
+pub use profiles::find_profiles_without_closing_lines;
 pub use profiles::profile_at_point;
 pub use profiles::profile_by_curves;
 pub use profiles::split_profile_by_curves;

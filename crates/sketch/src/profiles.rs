@@ -1804,6 +1804,12 @@ pub fn find_profiles(sk: &Sketch) -> Vec<Profile> {
     find_profiles_checked(sk).profiles
 }
 
+/// [`find_profiles`] with the drawn curves alone: no construction line or centerline is tried as a
+/// missing side.
+pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
+    search_without_closing_lines(sk, MAX_EDGES, true, true).profiles
+}
+
 /// The profiles of a sketch, and whether some were possibly left out.
 #[derive(Clone, Debug, Default)]
 pub struct ProfileSearch {
