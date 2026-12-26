@@ -2211,19 +2211,29 @@ const MAX_SPLIT_TEXT: usize = 1 << 16;
 /// The ways the stored edge name `wanted` (without its own number) splits into two face names: at every
 /// `|`, as a face name may hold `|` itself (a fillet face is named after its edge). Every split is read
 /// and compared with the faces of a body, so that takes a time that grows with the square of the name's
-/// length: a long name, as of a face engraved with text, splits between its two faces only, and one
-/// that isn't two faces nowhere.
+/// length: a long name, as of a face engraved with text, splits only where both halves read as a face,
+/// which one reading of it tells.
 fn face_splits(wanted: &str) -> Vec<(&str, &str)> {
     let bars = wanted.bytes().filter(|b| *b == b'|').count();
     if bars > 1 && wanted.len().saturating_mul(bars) > MAX_SPLIT_TEXT {
-        return naming::edge_sides(wanted).into_iter().collect();
+        return read_splits(wanted).collect();
     }
     every_split(wanted).collect()
 }
 
 /// `name` split at each `|` in turn.
 fn every_split(name: &str) -> impl Iterator<Item = (&str, &str)> {
-    name.match_indices('|').filter_map(|(i, _)| Some((name.get(..i)?, name.get(i + 1..)?)))
+    name.match_indices('|').filter_map(|(at, _)| split_around(name, at))
+}
+
+/// `name` split at each `|` that has the name of a face on both sides.
+fn read_splits(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    crate::persistent_name::EdgeName::splits(name).into_iter().filter_map(|at| split_around(name, at))
+}
+
+/// The text of `name` before the `|` at byte `at`, and the text after it.
+fn split_around(name: &str, at: usize) -> Option<(&str, &str)> {
+    Some((name.get(..at)?, name.get(at + 1..)?))
 }
 
 /// A stored edge name (without its own number) split into two face names ([`face_splits`]), each half

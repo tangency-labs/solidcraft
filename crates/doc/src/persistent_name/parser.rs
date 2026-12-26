@@ -47,6 +47,24 @@ impl EdgeName {
         p.end()?;
         Ok(EdgeName { tie, ..e })
     }
+
+    /// Each `|` of `s` that has the name of a face before it and one after it, by its byte. That is the
+    /// one between an edge's two faces. A blend in the older form doesn't say where its own edge ends:
+    /// `F5:blend:A|B` is the blend of the edge `A|B`, and an edge between `F5:blend:A` and `B` too, so
+    /// there it is each `|` that such a blend may end at. The name is read once.
+    pub(crate) fn splits(s: &str) -> Vec<usize> {
+        let Ok(mut p) = Parser::new(s) else { return Vec::new() };
+        if p.face(0).is_err() {
+            return Vec::new();
+        }
+        let between = p.peek(0).filter(|t| t.kind == Kind::Pipe).map(|t| t.start);
+        let Some(between) = between else {
+            // One face to the end: what it splits at is in its own edges, read from the innermost out.
+            return if p.end().is_ok() { p.last_pipes.into_iter().rev().collect() } else { Vec::new() };
+        };
+        p.at += 1;
+        if p.face(0).is_ok() && p.end().is_ok() { vec![between] } else { Vec::new() }
+    }
 }
 
 /// The byte of the `)` closing the `(` before `from`.
@@ -122,6 +140,8 @@ struct Parser<'a> {
     s: &'a str,
     toks: Vec<Tok>,
     at: usize,
+    /// The `|` before each face that an edge read at the end of the text ([`EdgeName::splits`]).
+    last_pipes: Vec<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -129,7 +149,7 @@ impl<'a> Parser<'a> {
         if s.len() > MAX_NAME_LEN {
             return Err(NameError::TooLong);
         }
-        Ok(Parser { s, toks: lex(s), at: 0 })
+        Ok(Parser { s, toks: lex(s), at: 0, last_pipes: Vec::new() })
     }
 
     fn peek(&self, ahead: usize) -> Option<Tok> {
@@ -160,9 +180,14 @@ impl<'a> Parser<'a> {
     /// An edge: its faces joined by `|`, at most `max` of them.
     fn edge(&mut self, depth: usize, max: usize) -> Result<EdgeName, NameError> {
         let mut faces = vec![self.face(depth + 1)?];
-        while faces.len() < max && self.peek(0).map(|t| t.kind) == Some(Kind::Pipe) {
+        while faces.len() < max
+            && let Some(pipe) = self.peek(0).filter(|t| t.kind == Kind::Pipe)
+        {
             self.at += 1;
             faces.push(self.face(depth + 1)?);
+            if self.peek(0).is_none() {
+                self.last_pipes.push(pipe.start);
+            }
         }
         let tie = match self.peek(0).map(|t| t.kind) {
             Some(Kind::Tie(k)) => {
