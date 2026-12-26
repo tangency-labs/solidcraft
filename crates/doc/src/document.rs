@@ -4002,6 +4002,10 @@ pub enum FeatureKind {
         bends: Vec<Position>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<String>,
+        /// When set, each bend modelled with its radius keeps it, in place of the rule's: a part
+        /// whose corners are bent at several radii unfolds each at its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_radii: bool,
     },
     /// Plastic boss: a round post on a face (draft, root fillet, hole, ribs).
     Boss {
@@ -6763,7 +6767,7 @@ impl FeatureKind {
         }
     }
 
-    /// Short type name (timeline tooltip, `inspect`).
+    /// Short type name, as scripts read it (`inspect`); tooltips show a label in words instead.
     pub fn type_name(&self) -> &'static str {
         match self {
             FeatureKind::NewerFileFeature { .. } => "NewerFileFeature",

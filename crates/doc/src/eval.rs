@@ -4534,6 +4534,16 @@ impl SolvedSketch {
         h.finish()
     }
 
+    /// The curves `ids` in order along the open chain they make, as [`Self::chain_order`], from the
+    /// chain's end on the curve the sketch has first (the one drawn first): the same chain, run the
+    /// same way, in whatever order the curves were picked.
+    pub fn chain_as_drawn(&self, ids: &[String]) -> Result<Vec<String>> {
+        let place: std::collections::HashMap<&str, usize> = self.sketch.curves.iter().enumerate().rev().map(|(i, c)| (c.id.as_str(), i)).collect();
+        let mut ids = ids.to_vec();
+        ids.sort_by_key(|id| place.get(id.as_str()).copied());
+        self.chain_order(&ids)
+    }
+
     /// The curves `ids` in order along the open chain they make, from one free end to the other,
     /// whatever order they were given in. Refused unless they join end to end into one open chain.
     pub fn chain_order(&self, ids: &[String]) -> Result<Vec<String>> {
@@ -5600,6 +5610,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.
         "hem-stops-at-bend-29606".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetContour { .. }) {
+        // Saved contour flanges predating a chain that runs the same way in whatever order its
+        // curves were picked rebuild once, so a design that comes out differently says so.
+        "sheet-contour-chain-as-drawn".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
@@ -8716,6 +8731,7 @@ fn numeric_tool(kind: &FeatureKind) -> bool {
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Coil { sketch: None, axis_ref: None, .. }
     )
@@ -8954,7 +8970,7 @@ impl Feature {
             }
         };
         match &self.kind {
-            // A cylinder placed by reference edges reads the faces they lie on.
+            // A cylinder or cone placed by reference edges reads the faces they lie on.
             k if numeric_tool(k) && hole_references(self).is_empty() => bodies(operated(self, feature_op(self))?),
             FeatureKind::Pattern { bodies: copied, pattern, join, .. } if !copied.is_empty() && fixed_pattern(pattern) => {
                 let mut read = named(&crate::plain::<String, _>(copied))?;
@@ -9529,6 +9545,18 @@ fn strip_change_body(b: &ModelBody, f: &Feature) -> Option<ModelBody> {
     Some(copy)
 }
 
+/// Whether body `after` is `before` as a feature left it: the same solid under the same key, and
+/// still owned as it was. A Body Transfer that turns nothing gives back the solid, and once
+/// stamped its key, so only the owner tells that it changed the body: taken as untouched in a
+/// saved model, the first edit after opening put the body back into the component it came from.
+fn passed_through(before: &ModelBody, after: &ModelBody) -> bool {
+    before.key == after.key
+        && before.body.same(&after.body)
+        && (before.component, before.transferred) == (after.component, after.transferred)
+        && before.source_transform == after.source_transform
+        && before.support_frame == after.support_frame
+}
+
 impl Relative {
     /// `after`'s bodies as a change of `before`'s by feature `f`, which read the bodies `read`:
     /// every body it did not read stands where it stood, each body it read is kept, changed under
@@ -9549,7 +9577,7 @@ impl Relative {
             if !names.insert(x.name.as_str()) {
                 return None;
             }
-            let same = |b: &ModelBody| b.key == x.key && b.body.same(&x.body);
+            let same = |b: &ModelBody| passed_through(x, b);
             if !read {
                 next.next().filter(|b| b.name == x.name && same(b))?;
                 continue;
@@ -9855,7 +9883,7 @@ impl ModelState {
         let mut bodies = Vec::with_capacity(self.bodies.len());
         for b in &self.bodies {
             let at = before.bodies.iter().enumerate().skip(from).find(|(_, x)| x.name == b.name).map(|(j, _)| j);
-            match at.filter(|&j| before.bodies.get(j).is_some_and(|x| x.key == b.key && x.body.same(&b.body))) {
+            match at.filter(|&j| before.bodies.get(j).is_some_and(|x| passed_through(x, b))) {
                 Some(j) => {
                     bodies.push(Changed::Kept(j));
                     if let Some(u) = untouched.get_mut(j) {
