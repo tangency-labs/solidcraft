@@ -113,6 +113,36 @@ pub fn read(ex: &Exchange, id: u64, len: f64) -> R<Tessellation> {
     Ok(reader.out)
 }
 
+/// The triangles of surface set `e` of a drawing (strips and fans too), as [`read`] has them.
+pub(crate) fn drawn_triangles(ex: &Exchange, e: &Entity, len: f64) -> R<Tessellation> {
+    let mut reader = Reader { ex, len, out: Tessellation::default(), points: Vec::new(), index: HashMap::new(), full: false };
+    match e.name() {
+        _ if e.is_complex() => return Err(unsupported(e)),
+        "TRIANGULATED_SURFACE_SET" => reader.facets(e, 4, false)?,
+        "COMPLEX_TRIANGULATED_SURFACE_SET" => reader.facets(e, 4, true)?,
+        _ => return Err(unsupported(e)),
+    }
+    Ok(reader.out)
+}
+
+/// The points the lines of a drawing's `TESSELLATED_CURVE_SET` run through, in millimetres, each of
+/// the file's once. `p` is its coordinates and its lines, each a list of indices.
+pub(crate) fn drawn_lines(ex: &Exchange, p: &[Param], len: f64) -> R<Vec<Vec3>> {
+    let mut reader = Reader { ex, len, out: Tessellation::default(), points: Vec::new(), index: HashMap::new(), full: false };
+    let (id, points) = reader.coordinates(p.first())?;
+    let corners = Corners { list: id, points, pnindex: &[], pnmax: points.len() };
+    for line in list(p.get(1))? {
+        let line = list(Some(line))?;
+        if line.len() < 2 {
+            return Err("tessellated line must have at least two indices".into());
+        }
+        for corner in line {
+            reader.vertex(&corners, corner)?;
+        }
+    }
+    Ok(reader.out.positions)
+}
+
 fn unsupported(e: &Entity) -> String {
     format!("tessellated geometry {} is not supported yet", e.name())
 }
@@ -203,13 +233,10 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// The triangles of `e`, whose `pnindex` is its parameter `at` and whose triangles (`runs`:
-    /// strips, then fans) come after it.
-    fn facets(&mut self, e: &'a Entity, at: usize, runs: bool) -> R<()> {
-        let ex = self.ex;
-        let p = e.params();
-        let id = p.get(1).and_then(Param::as_ref_id).ok_or("missing tessellated coordinates")?;
-        let coords = ex.get(id).ok_or("missing tessellated coordinates")?;
+    /// The `COORDINATES_LIST` `p` names and its points.
+    fn coordinates(&self, p: Option<&Param>) -> R<(u64, &'a [Param])> {
+        let id = p.and_then(Param::as_ref_id).ok_or("missing tessellated coordinates")?;
+        let coords = self.ex.get(id).ok_or("missing tessellated coordinates")?;
         if coords.is_complex() || coords.name() != "COORDINATES_LIST" {
             return Err("unsupported tessellated coordinates".into());
         }
@@ -218,6 +245,15 @@ impl<'a> Reader<'a> {
         if points.len() != npoints {
             return Err("tessellated coordinate count does not match npoints".into());
         }
+        Ok((id, points))
+    }
+
+    /// The triangles of `e`, whose `pnindex` is its parameter `at` and whose triangles (`runs`:
+    /// strips, then fans) come after it.
+    fn facets(&mut self, e: &'a Entity, at: usize, runs: bool) -> R<()> {
+        let p = e.params();
+        let (id, points) = self.coordinates(p.get(1))?;
+        let npoints = points.len();
         let pnmax = count(p.get(2), MAX_VERTICES)?;
         let normals = list(p.get(3))?;
         if !normals.is_empty() && normals.len() != 1 && normals.len() != pnmax {

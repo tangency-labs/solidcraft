@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.annotation.graphics.list": "List Drawn Annotations"
+  },
+  "ar": {
+    "cmd.annotation.graphics.list": "سرد التعليقات المرسومة"
+  },
+  "de": {
+    "cmd.annotation.graphics.list": "Gezeichnete Anmerkungen auflisten"
+  },
+  "he": {
+    "cmd.annotation.graphics.list": "רשימת הערות משורטטות"
+  },
+  "ja": {
+    "cmd.annotation.graphics.list": "作図された注記の一覧"
+  },
+  "ko": {
+    "cmd.annotation.graphics.list": "그려진 주석 목록"
+  },
+  "vi": {
+    "cmd.annotation.graphics.list": "Liệt kê chú thích được vẽ"
+  },
+  "zh": {
+    "cmd.annotation.graphics.list": "列出绘制的标注"
+  }
+}

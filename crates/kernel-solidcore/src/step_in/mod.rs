@@ -8,6 +8,7 @@
 //! warning rather than a failure wherever the rest of the file is still usable.
 
 mod checks;
+mod drawings;
 mod free_curves;
 pub mod p21;
 mod parallel;
@@ -19,13 +20,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::read::R;
-use solidcore_step::tessellated;
+use solidcore_step::{drawing, tessellated};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
+pub use drawings::step_read_drawings;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
@@ -1529,6 +1531,8 @@ impl Reader {
                         material,
                     });
                 }
+                // An annotation's drawing is no part of the model: [`Self::draws`] counts them.
+                Err(_) if drawing::is_tessellated(e) => {}
                 Err(parallel::Failure { read, msg }) => {
                     let label = self.failure_label(item, at);
                     let kind = if read { IssueKind::NotImported } else { IssueKind::Refused };
@@ -1546,7 +1550,7 @@ impl Reader {
     /// The warnings (worded as `warnings`, in their order) by kind and part, and how many of the
     /// file's parts came in as closed solids.
     fn report(&self, warnings: &[String], single_root: bool) -> ImportReport {
-        let parts = self.plan.iter().map(|p| p.item).filter(|i| !self.shown_exactly.contains_key(i)).collect::<HashSet<_>>().len();
+        let parts = self.plan.iter().map(|p| p.item).filter(|i| !self.shown_exactly.contains_key(i) && !self.draws(*i)).collect::<HashSet<_>>().len();
         let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
         // The products holding each part, at every place the file puts it (each once, in order).
         let mut paths: HashMap<u64, Vec<&[String]>> = HashMap::new();
@@ -1579,6 +1583,12 @@ impl Reader {
         ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, checks: ImportChecks::default() }
     }
 
+    /// Whether a planned item is an annotation's drawing. It keeps its place in the plan, so that
+    /// a body index a design saved still means the same body, and is no part of the model.
+    fn draws(&self, item: u64) -> bool {
+        self.ex.get(item).is_some_and(drawing::is_tessellated)
+    }
+
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices and the STEP
     /// item of each, and the planned solids that failed, at their place among `planned`.
     fn remap(&self, planned: &[usize]) -> (Vec<usize>, Vec<u64>, Vec<LeftOut>) {
@@ -1590,6 +1600,7 @@ impl Reader {
                     bodies.push(b);
                     items.push(self.bodies.get(b).map_or(p.item, |b| b.source_item));
                 }
+                None if self.draws(p.item) => {}
                 None => left_out.push(LeftOut { at, item: p.item }),
             }
         }
@@ -2838,6 +2849,9 @@ impl LiveReading {
         }
         if let Some(warning) = solidcore_record::step::protocol::declared(&ex.schemas).warning {
             rd.warn(warning);
+        }
+        if rd.plan.iter().any(|p| rd.draws(p.item)) {
+            rd.warn(drawings::summary(&ex));
         }
         // Curves on their own are left out: the import takes solids and surfaces only.
         let free = free_curves::find(&ex, rd.reps.values().map(|(items, _)| items.as_slice()));
