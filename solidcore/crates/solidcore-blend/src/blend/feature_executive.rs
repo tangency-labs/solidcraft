@@ -338,6 +338,38 @@ pub enum RoundSurface {
     },
 }
 
+impl RoundSurface {
+    /// Whether this surface is a cylinder matching the given revolution frame, radius and
+    /// semi-angle (`0` for a cylinder) within `tol`.
+    #[must_use]
+    pub fn same_cylinder(
+        &self,
+        origin: Point3,
+        x_axis: Vec3,
+        y_axis: Vec3,
+        radius: f64,
+        semi_angle_deg: f64,
+        tol: f64,
+    ) -> bool {
+        let Self::Cylinder {
+            origin: o,
+            x_axis: ux,
+            y_axis: uy,
+            radius: r,
+        } = *self
+        else {
+            return false;
+        };
+        if semi_angle_deg.abs() > 1e-9 || (radius - r).abs() > tol {
+            return false;
+        }
+        let (Ok(ax), Ok(rax)) = (ux.cross(uy).unitize(), x_axis.cross(y_axis).unitize()) else {
+            return false;
+        };
+        ax.cross(rax).length() <= tol && (origin - o).cross(ax).length() <= tol
+    }
+}
+
 /// Not upstream: one of a round's sections, a circle square to its run: its centre, the unit
 /// normal of its plane and its radius. A cylinder's sections are the circles of its radius about
 /// its axis, square to it; a torus's the circles of its minor radius about its spine, in the
@@ -358,6 +390,24 @@ impl RoundSection {
     pub fn same_plane(&self, other: &Self, tol: f64) -> bool {
         self.normal.cross(other.normal).length() <= tol
             && (other.centre - self.centre).dot(self.normal).abs() <= tol
+    }
+
+    /// Whether the two sections are the same circle (same plane and same radius) within `tol`.
+    #[must_use]
+    pub fn same_section(&self, other: &Self, tol: f64) -> bool {
+        self.same_plane(other, tol) && self.matches_radius(other.radius, tol)
+    }
+
+    /// Whether `radius` (its sign ignored) equals this section's radius within `tol`.
+    #[must_use]
+    pub fn matches_radius(&self, radius: f64, tol: f64) -> bool {
+        (radius.abs() - self.radius).abs() <= tol
+    }
+
+    /// Whether this section is a great circle of the sphere at `centre` of `radius` within `tol`.
+    #[must_use]
+    pub fn is_sphere_great_circle(&self, centre: Point3, radius: f64, tol: f64) -> bool {
+        (radius - self.radius).abs() <= tol && (centre - self.centre).length() <= tol
     }
 
     /// The cap across the round's end at this section, closing face `face`.

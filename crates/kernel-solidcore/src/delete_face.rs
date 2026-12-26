@@ -1289,7 +1289,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
             _ => Err(corner_patch_refusal(&rec, by, f)),
         };
         if let Some((f, by)) = patch {
-            return match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
+            return match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del))? {
                 Some(later_round::Through::Healed(healed)) => Ok(*healed),
                 // Not the extensions here: they can close over part of the round too (its top
                 // under another later round's corner, #38572).
@@ -7084,5 +7084,70 @@ mod tests {
             assert_eq!(upper_y.len(), 1, "{what}: {upper_y:?}");
             assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
+    }
+
+    /// #40026: an upright corner round of a pocket that meets two later rounds (floor and rim)
+    /// refuses cleanly rather than capping the corner patches into a flat step when the earlier
+    /// bodies are unknown, heals to the exact sharp-cornered part when the timeline bodies are
+    /// known, and still refuses cleanly (no flat step) when a later rim round is G2 and cannot be
+    /// rebuilt as a circular round.
+    #[test]
+    fn deleting_a_corner_round_under_two_later_rounds_or_non_rebuildable_later_round_leaves_no_flat_step() {
+        let outer = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(150.0, 130.0, 38.5)).unwrap();
+        let hole = box_solid(Vec3::new(0.0, 0.0, 10.0), Vec3::new(54.1, 57.0, 40.0)).unwrap();
+        let pocket = boolean(&outer, &hole, BoolOp::Cut).unwrap().unwrap();
+        let upright = fillet(&pocket, &[Vec3::new(0.0, 0.0, 24.25)], 7.79).unwrap();
+        let floor_edges = [Vec3::new(27.05, 0.0, 10.0), Vec3::new(27.05, 57.0, 10.0), Vec3::new(0.0, 28.5, 10.0), Vec3::new(54.1, 28.5, 10.0)];
+        let rim_edges = [Vec3::new(27.05, 0.0, 38.5), Vec3::new(27.05, 57.0, 38.5), Vec3::new(0.0, 28.5, 38.5), Vec3::new(54.1, 28.5, 38.5)];
+        let floor_chain = crate::tangent_chain(&upright, &floor_edges).unwrap();
+        let with_floor = fillet(&upright, &floor_chain, 4.83).unwrap();
+        let rim_chain = crate::tangent_chain(&with_floor, &rim_edges).unwrap();
+        let input = fillet(&with_floor, &rim_chain, 4.83).unwrap();
+        let round = input.nearest_face(Vec3::new(2.2816381745567944, 2.2816381745567944, 24.25)).unwrap().1;
+        let expected = fillet(&fillet(&pocket, &floor_edges, 4.83).unwrap(), &rim_edges, 4.83).unwrap();
+
+        // Without timeline history, `round_end_caps` must not cap the later rounds' corner patches
+        // into flat steps: Delete Face refuses cleanly instead.
+        let refused = delete_faces(&input, &[round]).unwrap_err().to_string();
+        assert!(refused.contains("the corner of a round made after it"), "{refused}");
+
+        // With timeline history (upright = 2, floor = 3, rim = 4), both later rounds peel off in
+        // reverse order and go back on round the sharp corner.
+        let h_rim = input.history().unwrap();
+        let h_floor = with_floor.history().unwrap();
+        let h_up = upright.history().unwrap();
+        let before: Vec<Option<(usize, crate::Body)>> = (0..input.face_count())
+            .map(|f| match h_rim.faces[f].origins.first() {
+                Some(crate::history::FaceOrigin::Face { operand: 0, face }) => match h_floor.faces[*face].origins.first() {
+                    Some(crate::history::FaceOrigin::Face { operand: 0, face: f2 }) => match h_up.faces[*f2].origins.first() {
+                        Some(crate::history::FaceOrigin::Face { .. }) => None,
+                        _ => Some((2, pocket.clone())),
+                    },
+                    _ => Some((3, upright.clone())),
+                },
+                _ => Some((4, with_floor.clone())),
+            })
+            .collect();
+        let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[round])).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
+        assert_eq!(healed.face_count(), expected.face_count());
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+
+        // A later G2 round along the rim cannot be rebuilt as a circular round; even with timeline
+        // history, `round_end_caps` must not cap its corner patch into a flat step.
+        let g2_chain = crate::tangent_chain(&upright, &rim_edges).unwrap();
+        let g2_rim = crate::fillet_g2(&upright, &g2_chain, 4.83).unwrap();
+        let g2_round = g2_rim.nearest_face(Vec3::new(2.2816381745567944, 2.2816381745567944, 24.25)).unwrap().1;
+        let h_g2 = g2_rim.history().unwrap();
+        let g2_before: Vec<Option<(usize, crate::Body)>> = (0..g2_rim.face_count())
+            .map(|f| match h_g2.faces[f].origins.first() {
+                _ if f == g2_round => Some((2, pocket.clone())),
+                Some(crate::history::FaceOrigin::Face { .. }) => None,
+                _ => Some((3, upright.clone())),
+            })
+            .collect();
+        let err = crate::knowing_earlier_bodies(g2_before, || delete_faces(&g2_rim, &[g2_round])).unwrap_err().to_string();
+        assert!(err.contains("Delete Face:"), "{err}");
     }
 }
