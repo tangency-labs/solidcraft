@@ -697,6 +697,7 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
         | PlaneRef::AlongPath { .. }
+        | PlaneRef::OnCurve { .. }
         | PlaneRef::Perpendicular { .. }
         | PlaneRef::SquareToLine { .. } => {
             for r in p.refs_mut() {

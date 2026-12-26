@@ -246,6 +246,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         ("construction_plane", json!({"type": "construction_plane", "plane": plane("cplane")})),
         (
+            "construction_plane_on_curve",
+            json!({"type": "construction_plane", "plane": {"type": "on_curve", "curve": {"type": "edge", "at": [1.0, 2.0, 3.0]}}}),
+        ),
+        (
             "construction_plane_square_to_line",
             json!({"type": "construction_plane", "plane": {"type": "square_to_line",
                 "line": {"type": "edge", "at": [1.0, 2.0, 3.0]}, "point": {"type": "point", "p": [4.0, 5.0, 6.0]}}}),

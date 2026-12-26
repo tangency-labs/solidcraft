@@ -331,6 +331,17 @@ pub struct PlaneSquareToLineParams {
     pub common: PlaneCommon,
 }
 
+/// Add a construction plane that holds the whole of a bent curve.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PlaneOnCurveParams {
+    /// The curve: an edge or a sketch curve that is not straight and lies in one plane. The
+    /// plane is found again on each change, and fails while the curve lies in no one plane.
+    pub curve: GeoRefParam,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: PlaneCommon,
+}
+
 /// Add a construction plane, axis or point (`construct.plane`, `construct.axis`,
 /// `construct.point`) with the first of the family's methods (`construct.plane.*`…, in the order
 /// the commands are listed) that takes the references in its reference parameters, with `with`.

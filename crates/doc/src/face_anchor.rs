@@ -471,7 +471,7 @@ impl Document {
                     geometry(c, depth + 1, targets);
                 }
                 PlaneRef::Tangent { face, .. } => geometry(face, depth + 1, targets),
-                PlaneRef::AlongPath { path, .. } => geometry(path, depth + 1, targets),
+                PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => geometry(path, depth + 1, targets),
                 PlaneRef::Perpendicular { plane, line } => {
                     geometry(plane, depth + 1, targets);
                     geometry(line, depth + 1, targets);
@@ -1667,7 +1667,7 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
                 collect_geo_anchors(reference, depth + 1, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => collect_geo_anchors(path, depth + 1, out),
+        PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => collect_geo_anchors(path, depth + 1, out),
         _ => {}
     }
 }
@@ -1725,7 +1725,7 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
                 collect_geo_anchors_mut(reference, depth + 1, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => collect_geo_anchors_mut(path, depth + 1, out),
+        PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => collect_geo_anchors_mut(path, depth + 1, out),
         _ => {}
     }
 }

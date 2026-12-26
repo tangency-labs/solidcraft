@@ -10377,7 +10377,7 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
                 geo_datum_paths(r, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => geo_datum_paths(path, out),
+        PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => geo_datum_paths(path, out),
         PlaneRef::Sketch { .. } => {}
     }
 }
@@ -10432,7 +10432,7 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
                 geo_construction_owners(doc, comp, r, out);
             }
         }
-        PlaneRef::AlongPath { path, .. } => geo_construction_owners(doc, comp, path, out),
+        PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => geo_construction_owners(doc, comp, path, out),
         PlaneRef::Sketch { .. } => {}
     }
 }
@@ -42514,6 +42514,7 @@ fn plane_reads_geometry(plane: &PlaneRef) -> bool {
         | PlaneRef::ThreePoints { .. }
         | PlaneRef::Tangent { .. }
         | PlaneRef::AlongPath { .. }
+        | PlaneRef::OnCurve { .. }
         | PlaneRef::SquareToLine { .. }
         | PlaneRef::Perpendicular { .. }
         | PlaneRef::Sketch { .. }

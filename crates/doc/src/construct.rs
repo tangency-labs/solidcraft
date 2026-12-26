@@ -2416,6 +2416,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             }
             Plane::from_normal(p, tangent).ok_or_else(degenerate)
         }
+        PlaneRef::OnCurve { curve } => plane_on_curve(ctx, curve),
         PlaneRef::ThroughPoint { base, point: at } => {
             let b = ctx.doc.resolve_plane_in(ctx.vals, base, ctx.depth + 1, ctx.component, Some(ctx.st))?;
             Ok(kernel::datum::plane_through_point(&b, point(ctx, at)?)?)
@@ -2423,6 +2424,100 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
         PlaneRef::Sketch { sketch } => sketch_centre_plane(ctx.st, sketch.0),
         _ => ctx.doc.resolve_plane_in(ctx.vals, p, ctx.depth + 1, ctx.component, Some(ctx.st)),
     }
+}
+
+/// The centre of the ellipse or circle that `curve`, a spline of rational quadratic spans in `plane`,
+/// runs on, read from each span's own conic; `None` for any other curve, or spans of several ellipses.
+fn ellipse_centre(curve: &Curve, plane: &Plane) -> Option<Vec3> {
+    let Curve::RationalSpline { knots, homogeneous } = curve else { return None };
+    if knots.len().checked_sub(homogeneous.len())? != 3 {
+        return None;
+    }
+    let mut work = 10_000;
+    let spans = kernel::form_maths::bezier_pieces(2, knots, homogeneous, &mut work).ok()?;
+    let mut arcs = spans.iter().map(|span| {
+        let [a, apex, b] = span.controls[..] else { return None };
+        if [a, apex, b].iter().any(|c| c[3] <= 0.0) {
+            return None;
+        }
+        let flat = |c: [f64; 4]| plane.to_local(Vec3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]));
+        kernel::curves::conic_ellipse_arc(flat(a), flat(apex), flat(b), apex[3] / (a[3] * b[3]).sqrt())
+    });
+    let first = arcs.next()??;
+    let same = arcs.all(|arc| arc.is_some_and(|arc| arc.center.dist(first.center) <= 1e-9 * first.major.len().max(1.0)));
+    same.then(|| plane.to_world(first.center))
+}
+
+/// The plane that holds the whole of a picked edge or sketch curve, proved on its exact curves
+/// ([`kernel::datum::plane_of_curves`]). Its origin is the centre of a circle, arc or ellipse; a
+/// curve drawn along its sketch's plane keeps that plane's directions, so it faces as the sketch does.
+fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
+    let curves: Vec<Curve> = match g {
+        GeoRef::Edge { at, name } => {
+            let (b, i, _) = edge_pick(ctx.st, *at, name)?;
+            let edge = b.body.edge_exact(i).ok_or_else(|| bad("the edge has no exact curve"))?;
+            vec![match (edge.curve, edge.form) {
+                (Curve::SurfaceIntersection { .. }, Some(form)) => form,
+                (curve, _) => curve,
+            }]
+        }
+        GeoRef::SketchCurve { sketch, curve } => {
+            let ss = ctx.st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+            let (pieces, why) = read_sketch_curve(ss, curve)?;
+            match why {
+                Some(NotExact::Points) => {
+                    return Err(bad("the curve is known only as points (projected onto a face, or an iso curve): pick an edge or a drawn curve"));
+                }
+                Some(NotExact::Brush) => return Err(bad("a brush stroke has no exact curve to find a plane from: pick a drawn curve")),
+                // A flat sketch's curve lies in its sketch's plane, whatever its degree. The others
+                // are refused below, or have no curve to read.
+                None | Some(NotExact::Degree | NotExact::Intersection | NotExact::Missing) => {}
+            }
+            pieces.into_iter().map(|(curve, _)| curve).collect()
+        }
+        _ => return Err(bad("pick a bent edge or sketch curve")),
+    };
+    if let [Curve::Line { .. }] = curves.as_slice() {
+        return Err(bad("a straight line lies in many planes: pick a bent curve, or use Plane Through Two Edges or Plane Through Axis And Point"));
+    }
+    if curves.iter().any(|c| matches!(c, Curve::SurfaceIntersection { .. })) {
+        return Err(bad("the edge was traced where two curved faces meet and has no exact curve to find a plane from"));
+    }
+    let found = kernel::datum::plane_of_curves(&curves)?
+        .ok_or_else(|| bad("the curve does not lie in one plane, or runs straight: pick a flat, bent curve"))?;
+    let drawn_on = match g {
+        GeoRef::SketchCurve { sketch, curve } => {
+            ctx.st.sketch(*sketch).filter(|ss| !ss.sketch.wires.iter().any(|wire| wire.id == *curve)).map(|ss| (ss, curve))
+        }
+        _ => None,
+    };
+    // A sketch ellipse is read as rational spans, which don't carry its centre: its sketch does.
+    let oval = drawn_on.and_then(|(ss, curve)| match ss.sketch.curves.get(ss.sketch.curve_index(curve)?)?.kind {
+        solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(ss.plane.to_world(ss.sketch.point(c)?)),
+        _ => None,
+    });
+    // A 3D sketch curve faces as its sketch does where it lies along the sketch's plane.
+    let along_sketch = match g {
+        GeoRef::SketchCurve { sketch, .. } => ctx
+            .st
+            .sketch(*sketch)
+            .map(|ss| ss.plane)
+            .filter(|plane| cad_geom::affine::directions_parallel(plane.normal().into(), found.normal().into(), 1e-6)),
+        _ => None,
+    };
+    let facing = drawn_on.map(|(ss, _)| ss.plane).or(along_sketch).unwrap_or(found);
+    let centre = |c: &Curve| match c {
+        Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => Some(frame.origin),
+        _ => None,
+    };
+    // A round sketch curve comes in pieces, which share their centre.
+    let shared = curves.first().and_then(centre).filter(|at| curves.iter().all(|c| centre(c) == Some(*at)));
+    // The rim of an extruded ellipse is an edge of rational spans: their conics give the centre.
+    let of_spans = match curves.as_slice() {
+        [curve] => ellipse_centre(curve, &found),
+        _ => None,
+    };
+    Plane::new(oval.or(shared.map(Vec3::from)).or(of_spans).unwrap_or(found.origin), facing.x, facing.y).ok_or_else(|| bad("degenerate plane"))
 }
 
 /// The plane sketch `id` lies on as `st` has it, with its origin moved to the middle of its
@@ -2727,7 +2822,7 @@ impl PlaneRef {
                 v.extend(point.as_deref_mut());
                 v
             }
-            PlaneRef::AlongPath { path, .. } => vec![path.as_mut()],
+            PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => vec![path.as_mut()],
             PlaneRef::ThroughPoint { base, point } => {
                 let mut refs = base.refs_mut();
                 refs.push(point.as_mut());

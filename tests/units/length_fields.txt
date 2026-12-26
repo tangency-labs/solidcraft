@@ -208,6 +208,15 @@ construct.plane.offset .through<GeoRef>.plane<Plane>.origin<PointExpr3>.z Length
 construct.plane.offset .through<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.plane.offset .through<GeoRef>.point Point3
 construct.plane.offset .through<GeoRef>.vertex Point3
+construct.plane.on_curve .curve<GeoRef>.edge Point3
+construct.plane.on_curve .curve<GeoRef>.face Point3
+construct.plane.on_curve .curve<GeoRef>.plane<Plane>.origin PointExpr3
+construct.plane.on_curve .curve<GeoRef>.plane<Plane>.origin<PointExpr3>.x LengthExpr
+construct.plane.on_curve .curve<GeoRef>.plane<Plane>.origin<PointExpr3>.y LengthExpr
+construct.plane.on_curve .curve<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthExpr
+construct.plane.on_curve .curve<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
+construct.plane.on_curve .curve<GeoRef>.point Point3
+construct.plane.on_curve .curve<GeoRef>.vertex Point3
 construct.plane.perpendicular .line<GeoRef>.edge Point3
 construct.plane.perpendicular .line<GeoRef>.face Point3
 construct.plane.perpendicular .line<GeoRef>.plane<Plane>.origin PointExpr3

@@ -677,7 +677,7 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
         PlaneRef::Sketch { sketch } => {
             prereqs.insert(sketch.0);
         }
-        PlaneRef::AlongPath { path, .. } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
+        PlaneRef::AlongPath { path, .. } | PlaneRef::OnCurve { curve: path } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
         _ => {}
     }
 }
@@ -691,11 +691,7 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
         GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
             prereqs.insert(feature.0);
         }
-        GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => {
-            if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {
-                prereqs.insert(creator);
-            }
-        }
+        GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => prereqs.extend(edge_creators(name)),
         GeoRef::Vertex { edges: Some(edges), .. } => {
             for edge in edges {
                 if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(edge) {
@@ -1032,6 +1028,15 @@ mod tests {
 
         assert!(graph.is_prerequisite(edge_point_id, box_id));
         assert!(graph.corridor_for(edge_point_id).expect("edge point corridor").min_slot > box_slot);
+    }
+
+    /// A plane through an edge needs the features of both faces the edge joins, not the first alone.
+    #[test]
+    fn a_plane_through_an_edge_depends_on_both_faces_makers() {
+        let curve = GeoRef::Edge { at: cad_values::Vec3::ZERO, name: Some("F13:side:c1|F14:top".into()) };
+        let mut prereqs = BTreeSet::new();
+        collect_plane_prereqs(&PlaneRef::OnCurve { curve: Box::new(curve) }, &mut prereqs, &HashMap::new(), &HashMap::new());
+        assert_eq!(prereqs, BTreeSet::from([13, 14]));
     }
 
     /// Features referencing upstream features via `tool_features`, `body_features`, or

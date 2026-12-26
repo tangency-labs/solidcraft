@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "Curve": "منحنى",
+    "cmd.construct.plane.on_curve": "مستوى عبر منحنى",
+    "help.construct.plane.on_curve": "ينشئ مستوى إنشاء يحوي كامل حافة منحنية أو منحنى رسم مختار، مثل حافة دائرية أو بيضوية أو منحنى حر مستوٍ، ويتبعه. يُرفض المنحنى المستقيم أو الذي لا يقع في مستوى واحد. استخدمه للرسم على حافة لا يجاورها وجه مستوٍ."
+  },
+  "de": {
+    "Curve": "Kurve",
+    "cmd.construct.plane.on_curve": "Ebene durch Kurve",
+    "help.construct.plane.on_curve": "Erstellt eine Konstruktionsebene, die eine gewählte gebogene Kante oder Skizzenkurve ganz enthält, etwa einen runden oder elliptischen Rand oder einen ebenen Spline, und ihr folgt. Eine gerade Kurve oder eine, die nicht in einer Ebene liegt, wird abgelehnt. Verwenden Sie sie, um auf einem Rand zu skizzieren, neben dem keine ebene Fläche liegt."
+  },
+  "en": {
+    "Curve": "Curve",
+    "cmd.construct.plane.on_curve": "Plane Through Curve",
+    "help.construct.plane.on_curve": "Creates a construction plane that holds the whole of a picked bent edge or sketch curve, such as a round or elliptical rim or a flat spline, and follows it. A straight curve, or one that does not lie in one plane, is refused. Use it to sketch on a rim that has no flat face beside it."
+  },
+  "he": {
+    "Curve": "עקומה",
+    "cmd.construct.plane.on_curve": "מישור דרך עקומה",
+    "help.construct.plane.on_curve": "יוצר מישור עזר המכיל את כל הקצה הכפוף או עקומת הסקיצה שנבחרו, כמו שפה עגולה או אליפטית או ספליין מישורי, ועוקב אחריהם. עקומה ישרה, או כזו שאינה נמצאת במישור אחד, נדחית. השתמשו בו כדי לשרטט על שפה שאין לידה פאה מישורית."
+  },
+  "ja": {
+    "Curve": "曲線",
+    "cmd.construct.plane.on_curve": "曲線を通る平面",
+    "help.construct.plane.on_curve": "選択した曲がったエッジまたはスケッチ曲線（円形や楕円形の縁、平面上のスプラインなど）全体を含み、それに追従する構築平面を作成します。直線や、1つの平面上にない曲線は使えません。隣に平らな面がない縁にスケッチするときに使います。"
+  },
+  "ko": {
+    "Curve": "곡선",
+    "cmd.construct.plane.on_curve": "곡선을 지나는 평면",
+    "help.construct.plane.on_curve": "선택한 굽은 모서리나 스케치 곡선(원형 또는 타원형 테두리, 평면 스플라인 등) 전체를 포함하고 그 곡선을 따라가는 구성 평면을 만듭니다. 직선이거나 한 평면에 놓이지 않는 곡선은 거부됩니다. 옆에 평평한 면이 없는 테두리에 스케치할 때 사용합니다."
+  },
+  "vi": {
+    "Curve": "Đường cong",
+    "cmd.construct.plane.on_curve": "Mặt phẳng qua đường cong",
+    "help.construct.plane.on_curve": "Tạo một mặt phẳng dựng chứa toàn bộ cạnh cong hoặc đường cong phác đã chọn, như vành tròn, vành elip hoặc spline phẳng, và đi theo nó. Đường thẳng, hoặc đường cong không nằm trong một mặt phẳng, bị từ chối. Dùng để phác trên một vành không có mặt phẳng nào bên cạnh."
+  },
+  "zh": {
+    "Curve": "曲线",
+    "cmd.construct.plane.on_curve": "过曲线的平面",
+    "help.construct.plane.on_curve": "创建包含所拾取的整条弯曲边或草图曲线（如圆形或椭圆形边缘、平面样条）并跟随它的构造平面。直线或不在同一平面内的曲线会被拒绝。用于在旁边没有平面的边缘上绘制草图。"
+  }
+}

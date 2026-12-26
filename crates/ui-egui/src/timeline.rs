@@ -693,6 +693,7 @@ fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
         PlaneRef::Tangent { .. } => "plane_tangent",
         PlaneRef::AlongPath { .. } => "plane_along_path",
         PlaneRef::Perpendicular { .. } => "plane_perpendicular",
+        PlaneRef::OnCurve { .. } => "plane_on_curve",
         _ => "plane",
     }
 }
@@ -2715,6 +2716,7 @@ mod tests {
             ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
             ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
+            ("on_curve", PlaneRef::OnCurve { curve: reference() }),
         ] {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));
         }

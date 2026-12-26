@@ -121,6 +121,7 @@ parting_draft
   remap_refs: plane.base.base.feature
 construction_plane
   remap_refs: plane.base.base.feature
+construction_plane_on_curve
 construction_plane_square_to_line
 split
   remap_refs: plane.base.base.feature, tool_body_features[0]

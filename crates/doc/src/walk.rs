@@ -628,7 +628,7 @@ impl PlaneRef {
                     r.walk_feature_refs(f, depth + 1);
                 }
             }
-            Self::AlongPath { path, .. } => path.walk_feature_refs(f, depth + 1),
+            Self::AlongPath { path, .. } | Self::OnCurve { curve: path } => path.walk_feature_refs(f, depth + 1),
             Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
@@ -673,7 +673,7 @@ impl PlaneRef {
                     r.walk_feature_refs_mut(f, depth + 1);
                 }
             }
-            Self::AlongPath { path, .. } => path.walk_feature_refs_mut(f, depth + 1),
+            Self::AlongPath { path, .. } | Self::OnCurve { curve: path } => path.walk_feature_refs_mut(f, depth + 1),
             Self::Sketch { sketch } => f(Ref::Sketch(sketch)),
             Self::Origin { .. } | Self::Custom { .. } | Self::Datum { .. } | Self::Placed { .. } | Self::Face { .. } => {}
         }
@@ -750,7 +750,7 @@ impl PlaneRef {
             | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
             Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
-            Self::AlongPath { path, .. } => geo(path),
+            Self::AlongPath { path, .. } | Self::OnCurve { curve: path } => geo(path),
             Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
             Self::Origin { .. }
             | Self::Custom { .. }
