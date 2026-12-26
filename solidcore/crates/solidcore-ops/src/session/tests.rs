@@ -1253,6 +1253,57 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
     ));
 }
 
+/// #38047, review: with a crossing added to where a wall and a plane meet, the answer without it is
+/// taken where it is not wrong at a dip deeper than 30 tolerances, and else the one with it. Where
+/// both are wrong the refusal is as before, and where nothing tells whether an answer is wrong the
+/// one with it is taken.
+#[test]
+fn an_answer_without_a_walls_added_crossing_comes_first() {
+    use solidcore::kernel::Dip;
+    let note = |ran: u8, tolerances: f64| {
+        CONTACTS.with(|c| {
+            let c = c.borrow();
+            if ran == 1 {
+                c.crossings().note_wall();
+                c.crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances,
+                }]);
+            }
+        });
+    };
+    let run = |tolerances: f64, wrong: &[u8], refused: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                note(ran, tolerances);
+                ran
+            },
+            |r| !refused.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[], &[]), 2);
+    assert_eq!(run(5000.0, &[2], &[]), 1);
+    assert_eq!(run(50.0, &[2], &[]), 1);
+    assert_eq!(run(20.0, &[2], &[]), 2);
+    assert_eq!(run(5000.0, &[], &[2]), 1);
+    assert_eq!(run(5000.0, &[], &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2], &[]), 102);
+    let mut ran = 0_u8;
+    let plain = settling_contacts(
+        || {
+            ran += 1;
+            note(ran, 5000.0);
+            ran
+        },
+        |_| true,
+    );
+    assert_eq!(plain, 1);
+}
+
 /// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
 /// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
 /// is held against neither.
@@ -1270,6 +1321,7 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
                         c.crossings().note();
                         c.crossings().note_dips(&[Dip {
                             at: [0.0; 3],
+                            middle: [0.0; 3],
                             tolerances,
                         }]);
                     }
@@ -1285,6 +1337,61 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(5000.0, &[1, 2]), 102);
     assert_eq!(run(500.0, &[1, 2]), 2);
     assert_eq!(run(50.0, &[1, 2]), 1);
+    // a second try holds the answer without the crossing as strictly as the one with it
+    let own = set_thread_second_try(true);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+    // and against the dips of a curve that no crossing was added to
+    let answer = settling_contacts_held(
+        || {
+            CONTACTS.with(|c| {
+                c.borrow().crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances: 500.0,
+                }]);
+            });
+            1_u8
+        },
+        |_| true,
+        |r, dips| (!dips.is_empty()).then_some(100 + r),
+    );
+    assert_eq!(answer, 101);
+    set_thread_second_try(own);
+}
+
+/// #35484: work tried again because the body check refused it does not settle for the answer
+/// without the added crossings, which nothing holds against the dips here: its refusal stands.
+#[test]
+fn a_second_try_does_not_leave_the_crossings_out() {
+    let mut ran = 0;
+    let mut attempt = || {
+        ran += 1;
+        if ran % 2 == 1 {
+            CONTACTS.with(|c| c.borrow().crossings().note());
+            return Err(Error::Empty);
+        }
+        Ok(ran)
+    };
+    assert!(matches!(
+        settling_contacts(&mut attempt, Result::is_ok),
+        Ok(2)
+    ));
+    assert!(matches!(settling_crossings(&mut attempt), Ok(4)));
+    let own = set_thread_second_try(true);
+    let contacts = settling_contacts(&mut attempt, Result::is_ok);
+    ran = 0;
+    let crossings = settling_crossings(|| -> Result<u8> {
+        ran += 1;
+        CONTACTS.with(|c| c.borrow().crossings().note());
+        Err(Error::Empty)
+    });
+    set_thread_second_try(own);
+    assert!(matches!(contacts, Err(Error::Empty)));
+    assert!(matches!(crossings, Err(Error::Empty)));
+    assert_eq!(ran, 1);
 }
 
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
@@ -1336,6 +1443,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
                 c.crossings().note();
                 c.crossings().note_dips(&[Dip {
                     at: [0.0; 3],
+                    middle: [0.0; 3],
                     tolerances: 5000.0,
                 }]);
             }

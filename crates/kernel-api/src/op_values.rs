@@ -48,6 +48,9 @@ pub struct MeetingEdge {
     pub interval: [f64; 2],
     /// Its points at the chord tolerance asked for, from its start to its end.
     pub points: Vec<Vec3>,
+    /// Whether it runs along an edge the first body already has (it ends on the second there), so
+    /// only the second body's imprint shows it. These come after the others.
+    pub on_own_edge: bool,
 }
 
 /// An offset of a curve along a face (`offset_on_face`).

@@ -2445,7 +2445,7 @@
   "dialog.no_shown_body_show_one": "Aucun corps affiché à modifier : affichez-en un",
   "dialog.pattern_sketch_not_object": "Choisissez des corps ou des fonctions : une esquisse n’est ni l’un ni l’autre. Répétez ses courbes avec la Répétition ou la Symétrie de l’esquisse, ou extrudez-la d’abord.",
   "dialog.preview_alignment_on_hover": "Prévisualiser l’alignement au survol",
-  "dialog.primitive_point_tip": "Un point qui remplit X, Y et Z : cliquer ici, puis sur un sommet, une arête ou une face du modèle, sur un point d’une esquisse ou sur l’origine.",
+  "dialog.primitive_point_tip": "Un point qui remplit X, Y et Z : cliquer ici, puis sur un sommet, une arête ou une face du modèle, sur un point ou une ligne d’une esquisse ou sur l’origine.",
   "dialog.reference_edge_tip": "Une arête droite de la face choisie, depuis laquelle la distance ci-dessous est mesurée : cliquer ici, puis sur l’arête.",
   "dialog.right_click_pick": "Sélectionner d’abord {input}",
   "dialog.secondary_alignment_origins_required": "Choisissez des origines de face, de cercle, de plan ou d’axe pour utiliser l’alignement secondaire.",
