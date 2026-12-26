@@ -237,3 +237,24 @@ fn a_resized_cones_section_with_as_many_points_gets_the_ids_a_later_step_names()
         run(&mut s, "timeline.compute_all", json!({}));
     }
 }
+
+/// The region of the resized rod is extruded by the ids `s3` and `s4`, which only that extrusion
+/// names. Without it the section keeps the ids the file holds; with it again after Undo, it gets the
+/// named ones back, also when everything was computed in between.
+#[test]
+fn a_section_gets_the_named_ids_back_when_the_step_that_names_them_is_undone() {
+    let (a, b) = axes(5.0, 5.0);
+    let mut s = opened("section-resized-then-extruded-0.73.0.sc");
+    plate_is(&mut s, 2.0 * PI * a * b, "opened");
+    let extrude = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { .. })).expect("the plate").id;
+    for compute in [false, true] {
+        run(&mut s, "timeline.delete", json!({"feature": extrude}));
+        if compute {
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+        assert_eq!(section_ids(&s), ["s1", "s2"], "without the extrusion, computed {compute}");
+        run(&mut s, "edit.undo", json!({}));
+        plate_is(&mut s, 2.0 * PI * a * b, &format!("undone, computed {compute}"));
+        assert_eq!(section_ids(&s), ["s3", "s4"], "undone, computed {compute}");
+    }
+}

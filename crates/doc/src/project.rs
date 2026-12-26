@@ -3646,17 +3646,46 @@ pub(crate) fn sketch_curves_unnamed(doc: &Document, id: u64) -> bool {
     })
 }
 
+/// Whether step `g` is built from sketch `id` or projects something of it. A link that cannot be
+/// read counts as one that does.
+fn uses_sketch(g: &crate::Feature, id: u64) -> bool {
+    g.id != id
+        && (g.kind.input_sketches().contains(&id)
+            || matches!(&g.kind, crate::FeatureKind::Sketch { sketch, .. }
+                if sketch.links.iter().any(|l| !source_sketches(&l.source).is_ok_and(|ids| !ids.contains(&id)))))
+}
+
+/// The ids of splines (`s1`, `s2`, ...) that steps may name of sketch `id`, by [`sketch_curves_named`]'s
+/// rule but read from each step as it is written out by `text`. Which section keeps which ids
+/// depends on them, so they belong to what tells one result of the sketch from another.
+pub(crate) fn spline_ids_named(doc: &Document, id: u64, text: &dyn Fn(&crate::Feature) -> Option<String>) -> std::collections::BTreeSet<String> {
+    let made: Vec<(u64, String)> = doc.features.iter().filter(|g| uses_sketch(g, id)).map(|g| (g.id, format!("F{}:", g.id))).collect();
+    let mut out = std::collections::BTreeSet::new();
+    if made.is_empty() {
+        return out;
+    }
+    for g in doc.features.iter().filter(|g| g.id != id) {
+        let Some(text) = text(g) else { continue };
+        let user = made.iter().any(|(u, _)| *u == g.id);
+        let in_name = made.iter().any(|(_, name)| text.contains(name.as_str()));
+        for (before, start) in [("\"s", user), (":s", in_name)] {
+            for rest in text.split(before).skip(1).filter(|_| start) {
+                let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+                let (number, after) = rest.split_at(digits);
+                if digits > 0 && !after.starts_with(char::is_alphanumeric) {
+                    out.insert(format!("s{number}"));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether a step that uses sketch `id` names one of `curves`, ids of its curves: as they are
 /// (a picked profile, a projected curve), or in the name of a face or edge it made or a later step
 /// picks (`F3:side:s1`). A step that cannot be read counts as one that does.
 fn sketch_curves_named(doc: &Document, id: u64, curves: &[String]) -> bool {
-    let uses = |g: &crate::Feature| {
-        g.id != id
-            && (g.kind.input_sketches().contains(&id)
-                || matches!(&g.kind, crate::FeatureKind::Sketch { sketch, .. }
-                    if sketch.links.iter().any(|l| !source_sketches(&l.source).is_ok_and(|ids| !ids.contains(&id)))))
-    };
-    let users: Vec<(u64, String)> = doc.features.iter().filter(|g| uses(g)).map(|g| (g.id, format!("F{}:", g.id))).collect();
+    let users: Vec<(u64, String)> = doc.features.iter().filter(|g| uses_sketch(g, id)).map(|g| (g.id, format!("F{}:", g.id))).collect();
     let roles: Vec<String> = curves.iter().map(|c| format!(":{c}")).collect();
     let in_name = |text: &str| {
         users.iter().any(|(_, made)| text.contains(made.as_str()))

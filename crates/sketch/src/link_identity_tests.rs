@@ -3022,3 +3022,27 @@ fn a_sections_spline_between_two_new_ones_is_neither() {
     assert!(sk.curve_index("s1").is_none());
     assert!(sk.refresh_offsets().unwrap_err().to_string().contains("source vanished"));
 }
+
+/// A point set at 0.3 of a section's spline stays where it was when the spline comes back with other
+/// points and from its other end: at 0.7 of it.
+#[test]
+fn a_point_at_a_share_of_a_sections_spline_stays_when_it_comes_back_reversed() {
+    for (reverse, share) in [(false, 0.3), (true, 0.7)] {
+        let mut sk = Sketch::new();
+        let link = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rod".into() }, &wave_between_rails(12, &[5.0], false)).unwrap();
+        let spline = sk.curve_index("s1").unwrap();
+        let at = sk.add_point(Vec2::new(3.0, 5.0), None).unwrap();
+        sk.add_constraint(crate::ConstraintKind::PointAlong { p: at, c: spline, at: 0.3 }, None).unwrap();
+        crate::solver::solve(&mut sk);
+        let point = sk.points[at].id.clone();
+        let place = |sk: &Sketch| sk.points.iter().find(|p| p.id == point).unwrap().pos;
+        let was = place(&sk);
+        assert!((was.x - 3.0).abs() < 0.2, "{was:?}");
+        sk.update_link_by_course(&link, &wave_between_rails(17, &[5.0], reverse), &[], &[]).unwrap();
+        let shares: Vec<f64> =
+            sk.constraints.iter().filter_map(|k| if let crate::ConstraintKind::PointAlong { at, .. } = k.kind { Some(at) } else { None }).collect();
+        assert!(shares.len() == 1 && (shares[0] - share).abs() < 1e-12, "{shares:?}, reversed {reverse}");
+        crate::solver::solve(&mut sk);
+        assert!(place(&sk).dist(was) < 1e-2, "{:?}, not {was:?}, reversed {reverse}", place(&sk));
+    }
+}
