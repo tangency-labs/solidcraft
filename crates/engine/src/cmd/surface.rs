@@ -7229,7 +7229,7 @@ mod tests {
     /// The disc's rim turns away from it there by the angle whose cosine is 4 / 5.
     #[test]
     fn a_trim_names_a_side_above_a_lower_sheet_and_past_a_round_base() {
-        let said = |reply: &Value| {
+        let said = |reply: &Value| -> [(usize, String, String, [f64; 3]); 1] {
             let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}")).to_string();
             sides_past(&said).try_into().unwrap_or_else(|_| panic!("{said}"))
         };
