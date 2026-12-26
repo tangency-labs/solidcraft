@@ -101,3 +101,35 @@ fn a_shell_open_at_a_split_dome_saved_by_0_70_0_gets_its_rim_back() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("P", PI * (128.0 + 16.0 * 3f64.sqrt()), 6)]);
 }
+
+/// #38184: `shell-loft-seam-at-start-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a loft
+/// 7.4 high through two closed splines, shelled 1.56 inward and open at its top. A connector put
+/// the loft's seam at 5/6 of both splines, where 0.69.0 built the shell; it was then moved to
+/// their start, where 0.69.0 refused the shell for a vertex beside the seam. So the design holds
+/// the solid loft and the refusal on the Hollow step.
+///
+/// Both volumes are integrated apart from the kernel, from the ruled wall between the splines and
+/// its exact offset (see solidcore's `a_loft_of_closed_splines_shells_wherever_its_seam_starts`):
+/// the loft holds 4900.211660 and the cavity 2521.401571, so the shell 2378.810089. It has 5
+/// faces: the wall, its offset, the bottom, the cavity's floor and the ring at the top.
+///
+/// The design opens as saved, the note names the Dish, and Undo shows it shelled.
+#[test]
+fn a_loft_shell_with_its_seam_at_the_start_refused_by_0_69_0_builds_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-loft-seam-at-start-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let refused: Vec<&str> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(refused.len() == 1 && refused[0].contains("Face Near missing Seam"), "0.69.0 refused the shell: {refused:?}");
+    let solid = [("Dish", 4_900.211_660, 3)];
+    holds(&mut s, "shown as saved", &solid);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Dish came out differently") && said.contains("Undo"), "{said}");
+    holds(&mut s, "kept as saved", &solid);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let (got, want) = (volume(&mut s), 2_378.810_089);
+    assert!(rel(got, want) < 1e-6, "rebuilt: {got} against {want}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((&m["body_count"], &m["bodies"][0]["faces"]), (&json!(1), &json!(5)), "{m}");
+}

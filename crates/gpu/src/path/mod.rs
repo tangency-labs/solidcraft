@@ -127,14 +127,22 @@ pub fn host() -> Result<ImageHost> {
 /// Open an independent job device on the viewport's selected adapter. In particular,
 /// software fallback and safe mode must not rediscover a failing hardware driver.
 /// An explicit incompatible SOLIDCRAFT_GPU policy leaves this executor unavailable.
-/// The path tracer runs on Vulkan, or Metal on macOS. On Windows it must keep the viewport's
+/// The path tracer runs on Vulkan, Metal on macOS, or D3D12 with DXC on Windows. On Windows it must keep the viewport's
 /// backend: opening Vulkan drivers that startup avoided can crash inside native driver code.
 /// Elsewhere a viewport on another backend is reopened on the same GPU through one of them.
 /// Without a usable adapter the executor is unavailable; CPU image methods remain usable.
 pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     let policy = crate::env::policy().map_err(gpu)?;
     let info = adapter.get_info();
-    if !viewport_path_backends(info.backend, cfg!(target_os = "windows")).intersects(solidcraft_viewport_gpu::select::path_backends()) {
+    let allowed = viewport_path_backends(info.backend, info.device_type, cfg!(target_os = "windows"));
+    let path_backends = solidcraft_viewport_gpu::select::path_backends();
+    let dx12_dxc_allowed = dx12_dxc_path_allowed(
+        info.backend,
+        info.device_type,
+        cfg!(target_os = "windows"),
+        !matches!(solidcraft_viewport_gpu::dx12_compiler(), wgpu::Dx12Compiler::Fxc),
+    );
+    if !allowed.intersects(path_backends) && !dx12_dxc_allowed {
         if cfg!(target_os = "windows") {
             return Err(gpu(format!(
                 "GPU path tracing needs a Vulkan session on Windows; the window uses {:?}. Select Vulkan in Preferences > Graphics > Graphics API and restart SolidCraft, or select a CPU image method",
@@ -145,6 +153,11 @@ pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     }
     if !policy.admits(solidcraft_viewport_gpu::select::tier_of(info.device_type)) {
         return Err(gpu(format!("viewport adapter does not satisfy SOLIDCRAFT_GPU={}", policy.name())));
+    }
+    if dx12_dxc_allowed {
+        let (device, queue) = open_device(adapter)?;
+        log::info!("gpu-path viewport GPU: {} (native DX12/DXC compute)", info.name);
+        return ImageHost::with_executor(Arc::new(Executor::new(device, queue)?));
     }
     if !matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal) {
         let (picked, _) = solidcraft_viewport_gpu::select::pick_path(policy, |i| i.vendor == info.vendor && i.device == info.device)
@@ -158,11 +171,16 @@ pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     ImageHost::with_executor(Arc::new(Executor::new(device, queue)?))
 }
 
-// D3D12 shader compilation is avoided; the user can select a CPU image method instead.
+// On Windows, hardware D3D12 adapters can run native DXC compute without probing Vulkan;
+// software fallback, FXC-only D3D12, and GL keep the viewport's backend so no other driver loads.
 const VULKAN_ONLY: &str = "the GPU path tracer requires a Vulkan driver (Metal on macOS); select a CPU image method when none is available";
 
+fn dx12_dxc_path_allowed(backend: wgpu::Backend, device_type: wgpu::DeviceType, windows: bool, has_dxc: bool) -> bool {
+    windows && backend == wgpu::Backend::Dx12 && device_type != wgpu::DeviceType::Cpu && has_dxc
+}
+
 /// Backends a viewport's path device may open, before any driver is loaded.
-fn viewport_path_backends(backend: wgpu::Backend, windows: bool) -> wgpu::Backends {
+fn viewport_path_backends(backend: wgpu::Backend, _device_type: wgpu::DeviceType, windows: bool) -> wgpu::Backends {
     if windows { wgpu::Backends::from(backend) } else { solidcraft_viewport_gpu::select::path_backends() }
 }
 
