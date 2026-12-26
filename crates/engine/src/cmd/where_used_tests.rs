@@ -163,6 +163,80 @@ fn a_design_that_cannot_be_read_is_named_and_the_scan_goes_on() {
     assert_eq!(r["scanned"], 3, "a file that is not a design is not counted: {r}");
 }
 
+/// Date the file at `path` `secs` seconds back. A scan keeps nothing of a file written just now:
+/// written again within one tick of its file system's clock, it could keep its time and size.
+fn date_back(path: &Path, secs: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+}
+
+/// A second scan of a folder whose designs did not change reads none of them again; after one is
+/// saved again, that one alone is read; and the answers stay those of a scan that reads them all.
+#[test]
+fn a_scan_reads_again_only_the_designs_that_changed() {
+    let t = tree("unchanged");
+    let other = t.root.join("parts/other.sc");
+    save_box(&other, 12.0);
+    for file in [&t.child, &t.sub, &t.master, &other] {
+        date_back(file, 3600);
+    }
+    let mut s = Session::default();
+    let ask = |s: &mut Session, path: &Path| {
+        let before = super::design_link_reads();
+        let r = run(s, "inspect.where_used", json!({"path": path, "root": t.root}));
+        (super::design_link_reads() - before, r)
+    };
+    let (reads, first) = ask(&mut s, &t.child);
+    assert_eq!(reads, 4, "{first}");
+    assert_eq!(leaves(&first["order"]), ["sub.sc", "master.sc"], "{first}");
+    assert_eq!(first["scanned"], 4, "{first}");
+    let (reads, second) = ask(&mut s, &t.child);
+    assert_eq!(reads, 0, "no design changed, none is read again: {second}");
+    assert_eq!(second, first);
+    // The master is saved again, now linking the other part too.
+    assembly(&t.master, &[&t.sub, &other]);
+    date_back(&t.master, 1800);
+    let (reads, third) = ask(&mut s, &t.child);
+    assert_eq!(reads, 1, "only the master changed: {third}");
+    assert_eq!(third, first, "the master still links the child through the subassembly");
+    let (reads, r) = ask(&mut s, &other);
+    assert_eq!(reads, 0, "{r}");
+    assert_eq!(leaves(&r["order"]), ["master.sc"], "the master's new link was read: {r}");
+}
+
+/// Bench, run by hand: `inspect.where_used` over a chain of 16 designs whose documents hold 4 MB
+/// each, the first time and then again with nothing changed.
+#[test]
+#[ignore = "bench"]
+fn where_used_scan_bench() {
+    let root = folder("bench");
+    let filler = "x".repeat(4 << 20);
+    for i in 0..16 {
+        let link = if i == 0 { "base.sc".to_string() } else { format!("d{}.sc", i - 1) };
+        let file = root.join(format!("parts/d{i}.sc"));
+        std::fs::write(&file, json!({"links": {"1": {"path": link}}, "notes": filler}).to_string()).unwrap();
+        date_back(&file, 3600);
+    }
+    let mut s = Session::default();
+    let ask = json!({"path": root.join("parts/base.sc"), "root": root});
+    let mut times = Vec::new();
+    let mut first = Value::Null;
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let r = run(&mut s, "inspect.where_used", ask.clone());
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(r["order"].as_array().map(Vec::len), Some(16), "{r}");
+        if first.is_null() {
+            first = r;
+        } else {
+            assert_eq!(r, first);
+        }
+    }
+    let again = times[1..].iter().copied().fold(f64::INFINITY, f64::min);
+    println!("WHERE_USED_PERF first_ms={:.1} again_ms={again:.1}", times[0]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_root_that_is_not_a_folder_is_refused() {
     let t = tree("badroot");
@@ -413,4 +487,32 @@ fn the_links_followed_in_one_scan_are_capped() {
     assert!(capped.designs.iter().map(|d| d.links.len()).sum::<usize>() <= 1);
     // The real cap is the documented one.
     assert_eq!(super::MAX_TOTAL_LINKS, 100_000);
+}
+
+#[test]
+fn read_links_without_clock_or_version_skips_clock_and_cache() {
+    let key = format!("browser-virtual-{}.sc", std::process::id());
+    let before = super::design_link_reads();
+    let first = super::read_links_with(
+        &key,
+        false,
+        || panic!("SystemTime::now must not be called when the clock is disabled (wasm32)"),
+        |_| None,
+        |_| Ok(vec!["part.sc".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(first, vec!["part.sc".to_string()]);
+    assert_eq!(super::design_link_reads(), before + 1);
+
+    // Nothing was cached when version is None, so a second read calls read_disk again.
+    let second = super::read_links_with(
+        &key,
+        false,
+        || panic!("SystemTime::now must not be called when the clock is disabled (wasm32)"),
+        |_| None,
+        |_| Ok(vec!["other.sc".to_string()]),
+    )
+    .unwrap();
+    assert_eq!(second, vec!["other.sc".to_string()]);
+    assert_eq!(super::design_link_reads(), before + 2);
 }

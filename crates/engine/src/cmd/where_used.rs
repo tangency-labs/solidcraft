@@ -8,6 +8,10 @@
 //! the caller's folder scope (`solidcraft_io::vfs`), as the files a link names do; a link that
 //! the scope or the network rules refuse is not followed.
 //!
+//! A design's `document.json` is read whole, and an assembly's can be large, so the scan keeps
+//! what it read for the next scans of this process: a design whose file has the same version is
+//! not read again.
+//!
 //! Propagating opens each parent in a session of its own, never the caller's: it runs
 //! `component.update_links` there as the user would, saves it, and drops it, so the design open
 //! in the caller's session is neither replaced nor changed.
@@ -15,6 +19,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
@@ -127,6 +133,128 @@ fn key_of(file: &Path, known: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
     known.entry(file.to_path_buf()).or_insert_with(|| real_file(file).unwrap_or_else(|| file.to_path_buf())).clone()
 }
 
+/// The most designs whose links are kept between scans ([`MEMORY`]).
+const MAX_REMEMBERED: usize = 2 * MAX_DESIGNS;
+
+/// The most link names kept between scans, all designs together.
+const MAX_REMEMBERED_LINKS: usize = 2 * MAX_TOTAL_LINKS;
+
+/// A design's links are kept only if its file was last written at least this long before they
+/// were read: a file written again within one tick of its file system's clock (two seconds on FAT)
+/// could keep its time and its size.
+const SETTLED: Duration = Duration::from_secs(5);
+
+/// What the links read from a design depend on: its file's version and the design and STEP/import
+/// size limits ([`solidcraft_io::design_link_paths_version`]).
+type Version = (solidcraft_io::vfs::FileVersion, usize, usize);
+
+/// The links read from one design file.
+struct Remembered {
+    version: Version,
+    names: Vec<String>,
+    /// When it was last used ([`Memory::clock`]).
+    used: u64,
+}
+
+/// The links of the designs earlier scans read, by file, for every scan of this process: a design
+/// whose file has not changed since is not read again.
+struct Memory {
+    designs: BTreeMap<String, Remembered>,
+    /// Link names kept, all designs together.
+    links: usize,
+    clock: u64,
+}
+
+static MEMORY: Mutex<Memory> = Mutex::new(Memory { designs: BTreeMap::new(), links: 0, clock: 0 });
+
+fn remembered() -> MutexGuard<'static, Memory> {
+    MEMORY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Memory {
+    /// The links read from `file` when it was at `version`, if they are kept.
+    fn recall(&mut self, file: &str, version: &Version) -> Option<Vec<String>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let kept = self.designs.get_mut(file).filter(|kept| kept.version == *version)?;
+        kept.used = clock;
+        Some(kept.names.clone())
+    }
+
+    /// Keep the links read from `file` at `version`. Past the caps, the designs used least
+    /// recently give way until a quarter is free.
+    fn keep(&mut self, file: String, version: Version, names: Vec<String>) {
+        self.clock += 1;
+        self.links = self.links.saturating_add(names.len());
+        if let Some(old) = self.designs.insert(file, Remembered { version, names, used: self.clock }) {
+            self.links = self.links.saturating_sub(old.names.len());
+        }
+        if self.designs.len() <= MAX_REMEMBERED && self.links <= MAX_REMEMBERED_LINKS {
+            return;
+        }
+        let mut by_use: Vec<(u64, String)> = self.designs.iter().map(|(file, kept)| (kept.used, file.clone())).collect();
+        by_use.sort_unstable();
+        for (_, file) in by_use {
+            if self.designs.len() <= MAX_REMEMBERED / 4 * 3 && self.links <= MAX_REMEMBERED_LINKS / 4 * 3 {
+                break;
+            }
+            if let Some(gone) = self.designs.remove(&file) {
+                self.links = self.links.saturating_sub(gone.names.len());
+            }
+        }
+    }
+}
+
+/// Whether a file last written at `modified` was settled when a read started at `started`
+/// ([`SETTLED`]). A time ahead of the clock is not.
+fn settled(modified: SystemTime, started: SystemTime) -> bool {
+    started.duration_since(modified).is_ok_and(|age| age >= SETTLED)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Designs [`read_links`] read from disk on this thread, for tests.
+    static LINK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn design_link_reads() -> usize {
+    LINK_READS.with(std::cell::Cell::get)
+}
+
+/// The links of the design at `text`: kept from an earlier scan when the file has not changed
+/// since, else read from disk. The scope and limit checks run inside
+/// [`solidcraft_io::design_link_paths_version`] before anything kept is consulted.
+fn read_links(text: &str) -> std::result::Result<Vec<String>, String> {
+    read_links_with(text, !cfg!(target_arch = "wasm32"), SystemTime::now, solidcraft_io::design_link_paths_version, |p| {
+        solidcraft_io::read_design_link_paths(p).map_err(|e| e.to_string())
+    })
+}
+
+fn read_links_with<C, V, R>(text: &str, use_clock: bool, now: C, version_of: V, read_disk: R) -> std::result::Result<Vec<String>, String>
+where
+    C: FnOnce() -> SystemTime,
+    V: FnOnce(&str) -> Option<Version>,
+    R: FnOnce(&str) -> std::result::Result<Vec<String>, String>,
+{
+    let started = use_clock.then(now);
+    let version = version_of(text);
+    if let Some(ref version) = version
+        && let Some(names) = remembered().recall(text, version)
+    {
+        return Ok(names);
+    }
+    #[cfg(test)]
+    LINK_READS.with(|n| n.set(n.get().saturating_add(1)));
+    let links = read_disk(text)?;
+    if let Some(version) = version
+        && started.is_some_and(|at| settled(version.0.modified(), at))
+    {
+        remembered().keep(text.to_string(), version, links.clone());
+    }
+    Ok(links)
+}
+
 /// Read the link information of every `.sc` design under `root`, within the caps. `link_budget`:
 /// the most links followed over the whole scan ([`MAX_TOTAL_LINKS`]).
 fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>, link_budget: usize) -> Result<Scan> {
@@ -168,10 +296,10 @@ fn scan(root: &Path, cmd: &str, known: &mut HashMap<PathBuf, PathBuf>, link_budg
                 break 'walk;
             }
             let text = show(&file);
-            let mut names = match solidcraft_io::read_design_link_paths(&text) {
+            let mut names = match read_links(&text) {
                 Ok(names) => names,
                 Err(e) => {
-                    out.unreadable(&file, e.to_string());
+                    out.unreadable(&file, e);
                     continue;
                 }
             };
