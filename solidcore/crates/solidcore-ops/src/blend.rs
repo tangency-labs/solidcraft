@@ -12542,8 +12542,10 @@ fn pieces_between_ends(
 /// ([`solidcore::blend::run_out::regions_in_plane`]). Under each the part's material is kept, so
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
 /// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
-/// side wall a chamfer takes whole) comes loose all the same. `None` where `cut` did not come
-/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
+/// side wall a chamfer takes whole) comes loose all the same. What
+/// stands on the wall is kept whether `cut` came apart or not: a peg held by the floor as well lost
+/// its other foot. `None` where `cut` did not come apart and there is no such wall, nothing stands
+/// in the band, or no fewer pieces come loose than in `cut`; with
 /// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
 /// bridge's other foot holds it).
 ///
@@ -12561,11 +12563,17 @@ fn leaving_what_stands(
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
     use solidcore::Point2 as P;
     let loose = cut.solid_count()?;
-    if !keep_all && loose <= out.solid_count()? {
+    let apart = loose > out.solid_count()?;
+    // (what stands on a wall taken whole loses its foot there, whatever else holds it)
+    let on_the_wall = p.closed_along_side();
+    if !keep_all && !apart && !on_the_wall {
         return Ok(None);
     }
     let mut kept = Vec::new();
     for f in p.band_faces() {
+        if !keep_all && !apart && !f.taken {
+            continue;
+        }
         // the layer from the face's plane out, `near` to `far` in from the edge
         let past = |[near, far]: [f64; 2]| {
             let ring = [
@@ -12645,7 +12653,8 @@ fn leaving_what_stands(
         result = less;
     }
     // a piece nothing can hold comes loose all the same; what can stand stands beside it
-    Ok((keep_all || result.solid_count()? < loose).then_some(result))
+    let better = keep_all || !apart || result.solid_count()? < loose;
+    Ok(better.then_some(result))
 }
 
 /// A corner of a piece of `cut` that lies wholly within the chamfers' full bars `carriers`, for a

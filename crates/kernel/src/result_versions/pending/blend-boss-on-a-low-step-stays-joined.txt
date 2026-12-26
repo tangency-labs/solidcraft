@@ -1,0 +1,1 @@
+blend: A round wider than a low step's wall keeps a boss on that wall joined, its sides run on to the round; it left the boss loose, a second piece (#40639)

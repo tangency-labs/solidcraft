@@ -474,6 +474,13 @@ impl RunOut {
         (to - from > self.tolerance).then_some([from, to])
     }
 
+    /// Whether this is the run-out closed along the narrow face a round runs past, for what stands off
+    /// that face ([`RunOut::flush_with_side`]).
+    #[must_use]
+    pub fn closed_along_side(&self) -> bool {
+        self.side.is_some_and(|s| s.closed)
+    }
+
     /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes, and the narrow face
     /// a round runs past, as wide as it is: a round takes that one whole, and a boss on it is held
     /// by the round alone.
