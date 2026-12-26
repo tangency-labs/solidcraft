@@ -1,1 +1,0 @@
-blend: a round that rolls onto the round beside it runs smoothly into it where a flush boss ends beside its contact line, not up to a flat ledge (#38631)
