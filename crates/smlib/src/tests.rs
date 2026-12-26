@@ -236,6 +236,7 @@ const ANSWERING: &[&str] = &[
     "merge_faces_keeping_edges",
     "draft",
     "draft_faces",
+    "draft_faces_rounds",
     "split_faces",
     "split_body",
     "split_body_by_sheet",
@@ -437,6 +438,7 @@ fn every_entry_point_answers() {
     says("merge_faces_keeping_edges", a.merge_faces_keeping_edges(&[0]));
     says("draft", a.draft(&[p(5.0, 10.0, 5.0)], 0.1, [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
     says("draft_faces", a.draft_faces(&[0], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1));
+    says("draft_faces_rounds", a.draft_faces_rounds(&[0], ([0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1), false));
     assert!(a.draft_faces(&[], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
     assert!(a.draft_faces(&[usize::MAX], [0.0; 3], p(0.0, 0.0, 1.0), p(0.0, 0.0, 1.0), 0.1).is_err());
     let tool =
