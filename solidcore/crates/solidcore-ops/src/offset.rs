@@ -729,6 +729,27 @@ fn replace_keeping(
     }))
 }
 
+/// [`replace_closed`] of a wall, after the certified heal of fitted curves
+/// (`heal_fitted_curves`): the curve where two offsets of a fitted sheet meet is itself fitted, and
+/// it can kink or draw a turn far smaller than its edge's tolerance, which the check refuses
+/// (tangency-labs/solidcraft#39087). The heal draws such a curve again within that tolerance and
+/// raises none; a wall without one stays as it was made.
+fn replace_wall(
+    k: &mut Kernel,
+    b: &mut Brep,
+    mut made: Brep,
+    expect: Expect,
+) -> solidcore::Result<Result<()>> {
+    // (a failed heal is no change)
+    match solidcore::topology::brep::p3::edit_brep(k, &mut made, |k, b, scope| {
+        solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
+    }) {
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => {}
+    }
+    replace_closed(k, b, made, expect)
+}
+
 /// Puts `made` in `b`'s place once it meets `expect` under the plain call's contract
 /// ([`finish_closed`]: the topology test alone): the proof's volume sign cannot be taken over
 /// an offset surface with no NURBS form (it errors), so a valid result with one is not refused
@@ -1735,7 +1756,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
             }
         }
         match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => match replace_closed(k, b, made, expect)? {
+            Ok(made) => match replace_wall(k, b, made, expect)? {
                 Err(refused) if !symmetric => {
                     if thicken_back_from_moved(k, b, thickness, expect)? {
                         Ok(Ok(()))
@@ -1757,7 +1778,7 @@ fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) 
                 )]
                 let against = -thickness;
                 match shell_brep_full(k, b, against, &[]) {
-                    Ok(made) => replace_closed(k, b, made, expect),
+                    Ok(made) => replace_wall(k, b, made, expect),
                     Err(again) if again.is_cancelled() => Err(again),
                     Err(_) => {
                         turn_over_sheet(k, b)?;
@@ -1806,7 +1827,7 @@ fn thicken_back_from_moved(
             // (the moved sheet's edges are new and carry nothing of `b`'s, so without this
             // the walls would not be known by the edges they stand on)
             carry_edge_attributes(k, b, &mut made)?;
-            Ok(replace_closed(k, b, made, expect)?.is_ok())
+            Ok(replace_wall(k, b, made, expect)?.is_ok())
         }
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
@@ -1876,7 +1897,7 @@ pub fn thicken_closed(body: &Body, thickness: f64, symmetric: bool) -> Result<()
             shell_brep_simple(k, &work, options, &[])
         };
         match made {
-            Ok(hollow) => replace_closed(k, b, hollow, expect),
+            Ok(hollow) => replace_wall(k, b, hollow, expect),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
