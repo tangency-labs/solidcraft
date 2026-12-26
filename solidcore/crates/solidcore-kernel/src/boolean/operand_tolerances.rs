@@ -13,7 +13,10 @@
 //! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
 use std::collections::BTreeMap;
+use std::f64::consts::TAU;
 
+use crate::boolean::merge::p4::points_in_face;
+use crate::boolean::wall_strips::coaxial_circle_gap;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
@@ -21,11 +24,12 @@ use crate::error::Result;
 use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
-    coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
-    GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
+    coincidence_reach_3d, coincidence_tol_3d, contact_tol_3d, size_estimate_to_zone_tol_3d,
+    zone_reach_3d, GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT,
+    ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{det, Point3, Vec3};
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -37,7 +41,8 @@ use crate::topology::brep::validation::{
     check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel,
 };
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::face::p4::vertices as face_vertices;
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
 /// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
 /// `direction`, times the length of `direction`. A body moved or turned into place stores each
@@ -330,6 +335,167 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
+const OP_SMOOTH_CIRCLES: &str = "boolean::operand_tolerances::distinct_smooth_circles";
+
+/// A circle, or an arc of one, with one surface on both its sides, so that the body's boundary
+/// runs smoothly across it: a torus's own seam, or the circle a cylinder's wall was split at.
+struct SmoothCircle {
+    centre: Point3,
+    axis: Point3,
+    radius: f64,
+    /// Unit directions from the centre: to the edge's start, and square to it, the way the edge
+    /// runs.
+    along: [Vec3; 2],
+    /// The angle the edge covers from its start, a full turn where it is closed.
+    span: f64,
+    tolerance: f64,
+}
+
+impl SmoothCircle {
+    /// Points of the edge, one in each piece it is cut in by its quarters and by the vertices of
+    /// face `f` of `other`. Each side of a wall that goes only part of the way round ends at
+    /// vertices of it, so a sector however narrow holds one of the points.
+    fn points_beside(&self, other: &Brep, f: FaceId) -> Result<Vec<Point3>> {
+        let [first, second] = self.along;
+        let mut cuts: Vec<f64> = [0.0, 0.25, 0.5, 0.75, 1.0].map(|at| at * self.span).into();
+        for v in face_vertices(other, f, None, false, None)? {
+            let out = other.vertex(v)?.point - self.centre;
+            let at = det::atan2(out.dot(second), out.dot(first));
+            let at = if at < 0.0 { at + TAU } else { at };
+            if at < self.span {
+                cuts.push(at);
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+        let middles = cuts.iter().zip(cuts.iter().skip(1)).map(|(from, to)| {
+            let (sin, cos) = det::sin_cos(0.5 * (from + to));
+            self.centre + self.radius * (cos * first + sin * second)
+        });
+        Ok(middles.collect())
+    }
+}
+
+/// The [`SmoothCircle`]s among the edges of `body`.
+fn smooth_circles(k: &Kernel, body: &Brep) -> Result<Vec<SmoothCircle>> {
+    let mut found = Vec::new();
+    for id in body.edges().ids() {
+        k.check_cancelled(OP_SMOOTH_CIRCLES)?;
+        let data = body.edge(id)?;
+        let Some(curve) = data.curve.as_ref() else {
+            continue;
+        };
+        let CurveKind::Ellipse(circle) = curve.kind() else {
+            continue;
+        };
+        let radius = circle.radius();
+        if !(circle.is_circle_class() && circle.radius_y == radius && radius > 0.0) {
+            continue;
+        }
+        // a sheet's own edge has a face on one side only, and so a pair of uses, not two pairs
+        if data.edgeuses.len() < 4 {
+            continue;
+        }
+        let centre = circle.position.origin();
+        let corner = Point3::new(radius, radius, radius);
+        let region = Extent3d::from_points(centre - corner, centre + corner);
+        let faces = edge::faces(body, id, None)?;
+        let smooth = match faces.as_slice() {
+            [_] => true,
+            [first, second] => match (&body.face(*first)?.surface, &body.face(*second)?.surface) {
+                (Some(first), Some(second)) => {
+                    first.same_analytic_surface(second, contact_tol_3d(k), &region) == Some(true)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !smooth {
+            continue;
+        }
+        let at = |at: f64| -> Result<Vec3> {
+            let point = curve.evaluate_point(k, data.interval.evaluate(at))?;
+            Ok((point - centre) / radius)
+        };
+        let axis = circle.position.z_axis();
+        let (first, early, last) = (at(0.0)?, at(0.125)?, at(1.0)?);
+        // an eighth of a circle is under half a turn, so it tells which way the edge runs
+        let second = if axis.cross(first).dot(early) < 0.0 {
+            first.cross(axis)
+        } else {
+            axis.cross(first)
+        };
+        let (start, end) = edge::start_end_vertices(body, id)?;
+        let span = if start == end {
+            TAU
+        } else {
+            let turn = det::atan2(last.dot(second), last.dot(first));
+            if turn <= 0.0 {
+                turn + TAU
+            } else {
+                turn
+            }
+        };
+        found.push(SmoothCircle {
+            centre,
+            axis,
+            radius,
+            along: [first, second],
+            span,
+            tolerance: data.tolerance,
+        });
+    }
+    Ok(found)
+}
+
+/// A smooth circle of one operand is one distance all round from a coaxial wall of the other.
+/// Past the coincidence reach the two are apart, yet up to the sum of the operands' zones the
+/// imprint takes the circle for lying on the wall and draws it there. Where the surface the
+/// circle runs in crosses the wall a hair to either side, the thin band between the crossings
+/// was then taken for a touch, and the result was refused or lost the band (#34750); and a rod
+/// whose side is split by such a circle met the wall of the hole it stands clear in. Lower the
+/// working zone for a gap proved after rounding, as [`distinct_circular_rims`] does for two rims.
+///
+/// Where the two axes lie a hair apart the gap differs round the circle. The two are told apart
+/// by what it is about one axis, and the zone is lowered for the least of it.
+///
+/// A circle between two different surfaces is a corner of its body, and is left alone here.
+fn distinct_smooth_circles(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    for (body, other) in [(a, b), (b, a)] {
+        for circle in smooth_circles(k, body)? {
+            let place = (circle.centre, circle.axis, circle.radius);
+            for f in other.faces().ids() {
+                k.check_cancelled(OP_SMOOTH_CIRCLES)?;
+                let Some(gap) = coaxial_circle_gap(k, other, f, place)? else {
+                    continue;
+                };
+                // how far apart they are at the nearest, and as if about one axis
+                let rounding = gamma(32) * gap.size + UNDERFLOW_ROOT;
+                let separation = gap.about - gap.moved - rounding;
+                let wall = other.face(f)?.tolerance;
+                let reach = zone_reach_3d(circle.tolerance + wall, gap.size);
+                let coincident = coincidence_reach_3d(k, circle.tolerance, wall, gap.size);
+                if separation <= 0.0
+                    || gap.about - rounding <= coincident
+                    || separation > reach
+                    || separation >= smallest
+                {
+                    continue;
+                }
+                // the wall may stop short of the circle, or go only part of the way round it
+                for point in circle.points_beside(other, f)? {
+                    if points_in_face(k, other, f, &[point], reach)? {
+                        smallest = separation;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
@@ -407,6 +573,8 @@ pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<
     resolve_distinct_corner_feet(k, a, b)?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
+    let circle_clearance = distinct_smooth_circles(k, a, b)?;
+    tighten_for_clearance(k, a, b, circle_clearance)?;
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)
 }
@@ -980,6 +1148,110 @@ mod tests {
             counted.polls().unwrap()
         };
         assert_eq!(polls(filled), polls(2.5));
+    }
+
+    /// #34750: a torus of radii 30 and 8 has its own seam round its outer equator, a circle of
+    /// radius 38. A coaxial cylinder's wall of radius 38 + g is g from it: two places where g is
+    /// past the coincidence tolerance (1e-5) and within the two zones' sum (2e-5), whether the
+    /// wall is outside the circle or inside it. One place below that, and too far to be confused
+    /// above it. A wall that ends short of the circle's plane isn't beside it.
+    #[test]
+    fn a_torus_seam_a_hair_from_a_coaxial_wall_is_another_place() {
+        use crate::primitive::api_primitives::{create_cylinder, create_torus};
+
+        let clearance = |g: f64, low: f64| {
+            let mut k = Kernel::default();
+            let torus = create_torus(&mut k, Point3::ZERO, 30.0, 8.0).unwrap();
+            let base = Point3::new(0.0, 0.0, low);
+            let wall = create_cylinder(&mut k, base, 38.0 + g, 30.0).unwrap();
+            let one = distinct_smooth_circles(&k, &torus, &wall).unwrap();
+            let other = distinct_smooth_circles(&k, &wall, &torus).unwrap();
+            assert!(one.to_bits() == other.to_bits(), "{one:e} {other:e}");
+            one
+        };
+        for g in [1.2e-5_f64, 1.9e-5, -1.2e-5, -1.9e-5] {
+            let found = clearance(g, -15.0);
+            assert!((found - g.abs()).abs() < 1e-12, "{g:e}: {found:e}");
+        }
+        for g in [0.0, 5e-6, -5e-6, 3e-5, -3e-5] {
+            assert!(clearance(g, -15.0).is_infinite(), "{g:e}");
+        }
+        assert!(clearance(1.5e-5, 1.0).is_infinite());
+    }
+
+    /// #34750: the same seam, of radius 38, beside a cylinder's wall of radius 38 + g whose axis
+    /// stands m to one side of the torus's: the wall comes within g − m of the seam, not g, and
+    /// that is the gap a finer zone has to resolve. With m past g the two cross.
+    #[test]
+    fn a_wall_moved_sideways_is_as_near_a_torus_seam_as_its_nearest_side() {
+        use crate::primitive::api_primitives::{create_cylinder, create_torus};
+
+        for (g, m, apart) in [
+            (1.9e-5, 5e-6, true),
+            (1.5e-5, 2e-6, true),
+            (1.5e-5, 1e-5, true),
+            (1.2e-5, 1.3e-5, false),
+        ] {
+            let mut k = Kernel::default();
+            let torus = create_torus(&mut k, Point3::ZERO, 30.0, 8.0).unwrap();
+            let base = Point3::new(0.6 * m, 0.8 * m, -15.0);
+            let wall = create_cylinder(&mut k, base, 38.0 + g, 30.0).unwrap();
+            let found = distinct_smooth_circles(&k, &torus, &wall).unwrap();
+            if apart {
+                assert!((found - (g - m)).abs() < 1e-12, "{g:e} {m:e}: {found:e}");
+            } else {
+                assert!(found.is_infinite(), "{g:e} {m:e}: {found:e}");
+            }
+        }
+    }
+
+    /// #34750: a circle of radius 0.04 lies g above a ball of radius 1e5, round its top. The gap
+    /// is the difference of two numbers near 1e5, whose spacing is 2^-36 = 1.5e-11, so the size it
+    /// is read at is the ball's and its centre's, not the circle's.
+    #[test]
+    fn the_gap_over_a_large_ball_is_read_at_the_balls_size() {
+        use crate::primitive::api_primitives::create_sphere;
+
+        let mut k = Kernel::default();
+        let (ball, circle, g) = (1e5_f64, 0.04_f64, 1.5e-5);
+        let height = ((ball - circle) * (ball + circle)).sqrt() + g;
+        let round = create_sphere(&mut k, Point3::new(0.0, 0.0, -height), ball).unwrap();
+        let f = round.faces().ids().next().unwrap();
+        let place = (Point3::ZERO, Point3::new(0.0, 0.0, 1.0), circle);
+        let gap = coaxial_circle_gap(&k, &round, f, place).unwrap().unwrap();
+        assert!((gap.about - g).abs() < 1e-10, "{:e}", gap.about);
+        assert!(gap.moved.abs() < 1e-15, "{:e}", gap.moved);
+        assert!(gap.size > 2.0 * ball, "{:e}", gap.size);
+    }
+
+    /// #34750: a wall 1.5e-5 outside a torus's seam all round, kept only over a narrow sector, is
+    /// beside the seam it faces, wherever round the seam that is.
+    #[test]
+    fn a_wall_over_a_narrow_sector_is_beside_the_seam_it_faces() {
+        use crate::boolean::api_brep::boolean_intersection;
+        use crate::primitive::api_primitives::{create_box, create_cylinder, create_torus};
+
+        let clearance = |corner: [f64; 2], size: [f64; 2]| {
+            let mut k = Kernel::default();
+            let torus = create_torus(&mut k, Point3::ZERO, 30.0, 8.0).unwrap();
+            let base = Point3::new(0.0, 0.0, -15.0);
+            let rod = create_cylinder(&mut k, base, 38.0 + 1.5e-5, 30.0).unwrap();
+            let corner = Point3::new(corner[0], corner[1], -20.0);
+            let slab = create_box(&mut k, corner, size[0], size[1], 40.0).unwrap();
+            let wall = boolean_intersection(&mut k, rod, slab).unwrap();
+            distinct_smooth_circles(&k, &torus, &wall).unwrap()
+        };
+        // about 9 degrees of the wall, along x and along y, and a sliver of it
+        for (corner, size) in [
+            ([10.0, -3.0], [40.0, 6.0]),
+            ([-3.0, 10.0], [6.0, 40.0]),
+            ([-50.0, 1.0], [40.0, 0.5]),
+        ] {
+            let found = clearance(corner, size);
+            assert!((found - 1.5e-5).abs() < 1e-12, "{corner:?}: {found:e}");
+        }
+        // a slab that ends inside the seam has none of the wall
+        assert!(clearance([-3.0, 10.0], [6.0, 10.0]).is_infinite());
     }
 
     #[test]
