@@ -24006,8 +24006,13 @@ struct ExtrudeConstructor {
 /// called: the kernel's own message, `end = 1000000000`, names no field (#9625).
 const MAX_EXTRUDE_REACH: f64 = 1e7;
 
-/// Refuse an extrusion whose ends lie past [`MAX_EXTRUDE_REACH`] from the sketch plane.
+/// Refuse an extrusion whose ends are not finite, or lie past [`MAX_EXTRUDE_REACH`] from the
+/// sketch plane. A NaN end passed the length check before (`NaN >= limit` is false) and reached
+/// the cap naming, where it read as a role by a coincidence of comparisons (#30008).
 fn extrude_within_reach(ends: [f64; 2]) -> Result<()> {
+    if let Some(x) = ends.into_iter().find(|x| !x.is_finite()) {
+        return Err(DocError::Invalid(format!("the extrusion's end is {x} mm from the sketch plane: the height must be a finite number")));
+    }
     match ends.into_iter().find(|x| x.abs() >= MAX_EXTRUDE_REACH) {
         Some(x) => Err(DocError::Invalid(format!(
             "the extrusion is too long: its end is {x} mm from the sketch plane, past the limit of {MAX_EXTRUDE_REACH} mm"
@@ -46988,6 +46993,24 @@ mod blend_reference_hardening_tests {
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0].dir, Vec3::ZERO, "the rim at {top}");
         assert_eq!((refs[1].dir.x, refs[1].dir.y, refs[1].dir.z.abs()), (0.0, 0.0, 1.0), "the seam");
+    }
+}
+
+#[cfg(test)]
+mod extrude_within_reach_tests {
+    use super::extrude_within_reach;
+
+    /// #30008: a NaN end passed the length check (`NaN >= limit` is false) and reached the cap
+    /// naming, where it read as a role by a coincidence of comparisons; the guard refuses a
+    /// non-finite end by name instead. The expression layer already refuses a division by zero,
+    /// so this guards programmatic callers of the document crate.
+    #[test]
+    fn a_non_finite_end_is_refused_and_a_finite_one_is_fine() {
+        for end in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let e = extrude_within_reach([0.0, end]).unwrap_err().to_string();
+            assert!(e.contains("must be a finite number"), "{end}: {e}");
+        }
+        assert!(extrude_within_reach([0.0, 100.0]).is_ok());
     }
 }
 

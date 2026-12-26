@@ -1060,13 +1060,39 @@ pub(crate) fn section_numbers(body: &Body, segments: usize) -> Option<Vec<usize>
 /// The role of an extrude's cap at `height` along the sketch normal: on the sketch plane, above
 /// it or below it.
 pub(crate) fn extrude_cap_role(height: f64) -> String {
-    let tol = 1e-6 * (1.0 + height.abs());
-    if height.abs() <= tol {
+    // An absolute tolerance of 1e-6 mm: `1e-6 * (1.0 + height.abs())` reads as relative but
+    // works out to 1.000001e-6 mm however large the height is (#30008). A non-finite height
+    // never lands in the tolerance branch — an infinite tolerance used to name +inf `start` —
+    // and reads by its sign instead; `extrude_within_reach` refuses one upstream.
+    if !height.is_finite() {
+        return if height > 0.0 { "top".into() } else { "bottom".into() };
+    }
+    if height.abs() <= 1.000_001e-6 {
         "start".into()
     } else if height > 0.0 {
         "top".into()
     } else {
         "bottom".into()
+    }
+}
+
+#[cfg(test)]
+mod extrude_cap_role_tests {
+    use super::extrude_cap_role;
+
+    #[test]
+    fn a_cap_reads_by_its_height_and_never_names_a_non_finite_height_start() {
+        // #30008: ±inf used to land in the tolerance branch (an infinite tolerance) and read
+        // `start`; NaN used to read `bottom` by a coincidence of comparisons. Both read by
+        // their sign now, and every finite height keeps its role.
+        assert_eq!(extrude_cap_role(0.0), "start");
+        assert_eq!(extrude_cap_role(5e-7), "start");
+        assert_eq!(extrude_cap_role(-5e-7), "start");
+        assert_eq!(extrude_cap_role(1e-5), "top");
+        assert_eq!(extrude_cap_role(-1e-5), "bottom");
+        assert_eq!(extrude_cap_role(f64::INFINITY), "top");
+        assert_eq!(extrude_cap_role(f64::NEG_INFINITY), "bottom");
+        assert_eq!(extrude_cap_role(f64::NAN), "bottom");
     }
 }
 
