@@ -380,6 +380,13 @@ impl<C: ImportCheckRun> ImportReport<C> {
         self.checks.is_running()
     }
 
+    /// Whether the report has nothing to keep once its checks have ended: no issue, and no word on
+    /// the values the file states. Values that all match are no issue and are still kept, so that
+    /// they can be told from values that were not looked at.
+    pub fn is_blank(&self) -> bool {
+        self.issues.is_empty() && self.stated.is_none()
+    }
+
     fn with_checks(&self, found: &[ImportIssue]) -> ImportReport<C> {
         let mut issues = self.issues.clone();
         issues.extend(found.iter().cloned());

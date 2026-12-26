@@ -12232,7 +12232,7 @@ impl Model {
                 held.release(r.id);
                 r.stale = true;
                 let as_read = kernel::ImportReport { checks: Default::default(), ..(**report).clone() };
-                r.import_report = (!as_read.issues.is_empty()).then(|| Arc::new(as_read));
+                r.import_report = (!as_read.is_blank()).then(|| Arc::new(as_read));
                 continue;
             }
             // The evaluation that brings healed parts in takes the read the model holds, whose
@@ -12248,7 +12248,7 @@ impl Model {
             // view of the report shows them, and the import is read again.
             if heals.is_some() && !known && !heal {
                 let as_read = kernel::ImportReport { checks: Default::default(), ..(**report).clone() };
-                r.import_report = (!as_read.issues.is_empty()).then(|| Arc::new(as_read));
+                r.import_report = (!as_read.is_blank()).then(|| Arc::new(as_read));
                 stale_from = Some(stale_from.map_or(i, |s| s.min(i)));
                 continue;
             }
@@ -12265,7 +12265,7 @@ impl Model {
             }
             let settled = report.current().into_owned();
             r.warning = import_warning(&settled.issues.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>());
-            r.import_report = (!settled.issues.is_empty()).then(|| Arc::new(settled));
+            r.import_report = (!settled.is_blank()).then(|| Arc::new(settled));
             if fresh {
                 found.push(r.id);
             }
@@ -40892,7 +40892,7 @@ fn eval_feature_kind(
                 // SMLib's check of the parts may still be running: the report holds it, and what it
                 // finds joins the warning when it ends ([`Model::settle_import_checks`]).
                 *warning = import_warning(&read_warnings);
-                if warning.is_some() || !read_report.issues.is_empty() || !read_report.checks.is_empty() {
+                if warning.is_some() || !read_report.is_blank() || !read_report.checks.is_empty() {
                     *import_report = Some(Arc::new(read_report.clone()));
                 }
             }
