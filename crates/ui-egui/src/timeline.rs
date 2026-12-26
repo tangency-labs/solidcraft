@@ -920,6 +920,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let targets = menu_targets(app, id);
     let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
+    v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
     // A new folder of the selected features, or of this one when it isn't selected.
     v.push(
         Item::action("ui.groupFeatures", "Group Features", "feature_group")
@@ -1189,6 +1190,17 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
     result.import_report.as_deref().map(import_summary)
 }
 
+/// Keep every warning of an open's or an import's `reply` in Messages. The status line has room
+/// for the first one only.
+pub(crate) fn keep_warnings(app: &mut SolveApp, reply: &Value) {
+    use crate::i18n::LocaleNames as _;
+
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    for warning in reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        app.messages.push(&language.diagnostic(warning), false, crate::now_ms());
+    }
+}
+
 /// The status line after an open or an import that warns: the import's summary
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
@@ -1389,7 +1401,21 @@ pub(crate) fn kept_items(session: &solidcraft_engine::Session, id: u64) -> Vec<I
 /// A running check asks for no frames: it wakes the window once when it ends, for the frame its
 /// result needs. (Asking every frame it runs kept an untouched window redrawing at 4 Hz for the
 /// minutes a large import's parts take to check.)
+///
+/// The browser's page has no thread to run the checks on: they wait for it
+/// ([`solidcraft_engine::kernel::ImportChecks::defer_on_this_thread`]), and it runs them here, a part at a time for
+/// about a staged read's share of each frame, from the frame after the import shows, asking for
+/// the next frame while any are left. While a file still opens a frame at a time, its frames are
+/// its own: what it imports shows only once the whole file is read, and the checks begin after.
+/// The desktop's run on their own thread, so nothing waits here.
 pub(crate) fn tick_import_checks(app: &mut SolveApp, ctx: &egui::Context) {
+    use solidcraft_engine::kernel::ImportChecks;
+    let began = web_time::Instant::now();
+    let in_budget = || began.elapsed().as_secs_f64() * 1000.0 < crate::file_load::STAGED_FRAME_MS;
+    let left = if app.file_load.busy() { ImportChecks::hold_deferred() } else { ImportChecks::run_deferred(in_budget) };
+    if left {
+        ctx.request_repaint();
+    }
     // Asked before the checks are settled: a check that ends between the two calls is woken for
     // (or wakes at once), never left for the next frame nobody asks for.
     if app.session.model.checking_imports() {
@@ -2682,7 +2708,7 @@ mod tests {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
         }
         for (id, plane) in [
-            ("midplane", PlaneRef::Midplane { a: reference(), b: reference(), old_frame: false }),
+            ("midplane", PlaneRef::Midplane { a: reference(), b: reference(), old_frame: false, other_bisector: false }),
             ("axis_point", PlaneRef::AxisPoint { axis: reference(), point: reference() }),
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),

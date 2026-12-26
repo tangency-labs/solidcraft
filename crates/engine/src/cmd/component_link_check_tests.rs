@@ -829,6 +829,8 @@ fn links_check_reads_a_file_once_for_all_its_components() {
         let checked = run(&mut s, "component.links_check", params);
         (solidcraft_io::vfs::file_calls() - before, checked["links"].as_array().map(Vec::len))
     };
+    // The counts rest on the file's digest staying in the cache; a save in another test can drop it (#37675).
+    let _digest_guard = super::FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     calls(json!({}));
     let (one, three) = (calls(json!({"component": "Sub"})), calls(json!({})));
     assert_eq!((one.1, three.1), (Some(1), Some(3)));

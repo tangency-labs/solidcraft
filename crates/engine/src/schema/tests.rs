@@ -857,6 +857,35 @@ fn long_values_in_handler_messages_are_capped() {
     assert!(w.starts_with("unknown side `xxx") && w.len() <= 4096 + "…".len(), "{} bytes", w.len());
 }
 
+/// A refusal that lists what a command takes gives the whole list, at every checking level; only
+/// the caller's own word or key is cut.
+#[test]
+fn a_refusal_keeps_its_whole_list_of_accepted_names() {
+    let long = "x".repeat(100_000);
+    let calls = [
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "A3"}}}), "`a3`", "`a4x9`"),
+        ("drawing.create", json!({"first_sheet_paper": {"size": {"standard": long}}}), "xxx…", "`a4x9`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {"scal": 2}}), "`scale`", "`name`"),
+        ("drawing.view.edit", json!({"view": "View1", "set": {long.as_str(): 2}}), "xxx…", "`name`"),
+    ];
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        for (command, params, has, last) in &calls {
+            let mut s = Session { param_check: level, ..Session::default() };
+            // A view is edited only with a drawing open.
+            sketch_rectangle(&mut s);
+            s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
+            s.execute("drawing.create", &json!({})).unwrap();
+            let e = s.execute(command, params).map(|v| v.to_string()).unwrap_err().to_string();
+            assert!(e.contains(has) && e.ends_with(last), "{level:?} {command}: {e}");
+            assert!(e.len() < 2000, "{level:?} {command}: {} bytes", e.len());
+        }
+    }
+    // A refusal that lists no names of the parser's is cut as one, whatever the caller wrote in it.
+    let issues = super::issues("pointcloud.insert", &json!({"path": "a.xyz", "units": format!("m, expected {long}")}));
+    let e = issues.first().map(|i| i.message.as_str()).unwrap_or_default();
+    assert!(e.starts_with("`units` must be one of") && e.ends_with('…') && e.len() < 400, "{} bytes", e.len());
+}
+
 /// The pick types accept what the pick readers accept. (Comparing a type with the helper it
 /// calls only guards against the two drifting apart; the schema comparisons and the handler
 /// tests below are the real checks.)
