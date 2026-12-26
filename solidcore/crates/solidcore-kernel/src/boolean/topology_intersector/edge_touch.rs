@@ -47,6 +47,7 @@ use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
 use crate::intersect::point_class::ClassObject;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::topology::edge;
 use crate::topology::face::p4::edges as face_edges;
 use crate::{Brep, EdgeId, EntityRef, FaceId};
 
@@ -59,7 +60,7 @@ const PREDICTION_SLACK: f64 = 0.25;
 /// Replaces every stretch `solutions` reports between the edge curve `curve` (over `interval`)
 /// and an edge of the other B-rep by its touching end, when the two edges only touch there, and
 /// drops the points where the curve only leaves a face beside such a touch (module docs).
-/// `tolerance` is the one the solve ran at.
+/// `tolerance` is the one the solve ran at, `reach` the tolerances of the edge's two vertices.
 ///
 /// # Errors
 ///
@@ -69,6 +70,7 @@ pub(super) fn touches_not_stretches<O: ClassObject + SolutionObject>(
     geometry: &impl IntersectorBrep<O>,
     curve: O,
     interval: &Extent1d,
+    reach: [f64; 2],
     tolerance: f64,
     solutions: &mut SolutionArray<O>,
 ) -> Result<()> {
@@ -101,7 +103,8 @@ pub(super) fn touches_not_stretches<O: ClassObject + SolutionObject>(
                 }
             }
             (SolutionType::SingleValue, Some((b, EntityRef::Edge(e)))) => {
-                if crosses_within_a_touch(k, b, &[e], side, solution.start.param(0)?, tolerance)? {
+                let at = solution.start.param(0)?;
+                if crosses_within_a_touch(k, b, &[e], side, reach, at, tolerance)? {
                     index -= 1;
                     solutions.remove_at(index, 1);
                 }
@@ -110,7 +113,7 @@ pub(super) fn touches_not_stretches<O: ClassObject + SolutionObject>(
                 let (at, gap) = (solution.start.param(0)?, solution.start.solution_value);
                 let edges = face_edges(b, f, None, false, None)?;
                 if leaves_beside_a_touch(k, b, f, side, at, gap, tolerance)?
-                    || crosses_within_a_touch(k, b, &edges, side, at, tolerance)?
+                    || crosses_within_a_touch(k, b, &edges, side, reach, at, tolerance)?
                 {
                     index -= 1;
                     solutions.remove_at(index, 1);
@@ -179,52 +182,70 @@ fn leaves_beside_a_touch(
 
 /// Whether the point of `side`'s curve at `at` is where the curve crosses one of `edges` once more
 /// within their touch at a common end (module docs): the two are proved within `tolerance` of
-/// each other from that end to the point ([`certified_parting`]).
+/// each other from that end to the point ([`certified_parting`]). The ends are common where they
+/// lie within the tolerance of their vertices (`reach` holds the curve's), at least `tolerance`:
+/// a touch on a fitted curve can lie off the exact one along both edges by far more than the
+/// fit's error, and its vertex says so. The two are then compared from where both have begun.
 fn crosses_within_a_touch(
     k: &Kernel,
     b: &Brep,
     edges: &[EdgeId],
     side: (&Curve, &Extent1d),
+    reach: [f64; 2],
     at: f64,
     tolerance: f64,
 ) -> Result<bool> {
     let (curve, interval) = side;
     let point = curve.evaluate_point(k, at)?;
-    let ends = [
-        (interval.min(), curve.evaluate_point(k, interval.min())?),
-        (interval.max(), curve.evaluate_point(k, interval.max())?),
-    ];
-    if ends.iter().any(|(_, end)| end.distance(point) <= tolerance) {
-        return Ok(false); // the end itself
+    let mut ends = Vec::new();
+    for (t, reach) in [interval.min(), interval.max()].into_iter().zip(reach) {
+        let (end, reach) = (curve.evaluate_point(k, t)?, reach.max(tolerance));
+        if end.distance(point) <= reach {
+            return Ok(false); // the end itself
+        }
+        ends.push((end, reach));
     }
+    let drop = |curve: &Curve, over: &Extent1d, point: Point3| {
+        let least = SolverOperation::Minimize;
+        curve.drop_point(k, over, point, None, tolerance, None, least)
+    };
     for &e in edges {
         let edge = b.edge(e)?;
         let Some(other) = edge.curve.as_ref() else {
             continue;
         };
-        for u in [edge.interval.min(), edge.interval.max()] {
-            let far = other.evaluate_point(k, u)?;
-            if far.distance(point) <= tolerance {
-                break; // a vertex of the other edge
-            }
-            for &(t, end) in &ends {
-                if end.distance(far) > tolerance {
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        let mut far_ends = Vec::new();
+        for (u, v) in [(edge.interval.min(), start), (edge.interval.max(), end)] {
+            let own = match v {
+                Some(v) => b.vertex(v)?.tolerance,
+                None => 0.0,
+            };
+            far_ends.push((other.evaluate_point(k, u)?, own.max(tolerance)));
+        }
+        if far_ends
+            .iter()
+            .any(|(far, own)| far.distance(point) <= *own)
+        {
+            continue; // a vertex of the other edge
+        }
+        for &(far, far_reach) in &far_ends {
+            for &(end, reach) in &ends {
+                if end.distance(far) > reach.max(far_reach) {
                     continue;
                 }
-                let dropped = other.drop_point(
-                    k,
-                    &edge.interval,
-                    point,
-                    None,
-                    tolerance,
-                    None,
-                    SolverOperation::Minimize,
-                )?;
-                let stretch = |p: f64, q: f64| Extent1d::from_min_max(p.min(q), p.max(q));
-                let (mine, theirs) = (stretch(t, at), stretch(u, dropped.parameter));
-                let within = certified_parting(curve, &mine, other, &theirs)
-                    .is_some_and(|parting| parting <= tolerance);
-                if dropped.success && within {
+                let from = [
+                    drop(curve, interval, far)?,
+                    drop(other, &edge.interval, end)?,
+                ];
+                let to = drop(other, &edge.interval, point)?;
+                let [mine, theirs] = [(from[0].parameter, at), (from[1].parameter, to.parameter)]
+                    .map(|(p, q)| Extent1d::from_min_max(p.min(q), p.max(q)));
+                let dropped = to.success && from.iter().all(|d| d.success);
+                if dropped
+                    && certified_parting(curve, &mine, other, &theirs)
+                        .is_some_and(|parting| parting <= tolerance)
+                {
                     return Ok(true);
                 }
             }
@@ -300,10 +321,10 @@ mod tests {
     fn a_crossing_within_a_touch_is_the_touch() {
         let mut k = Kernel::default();
         let line = Curve::from(create_line_segment(Point3::ZERO, Point3::Y * 20.0).unwrap());
-        let mut crosses = |out: f64, from_line: bool| {
-            let centre = Point3::new(3.5 - out, 0.0, 0.0);
+        let mut crosses = |out: f64, from_line: bool, ahead: f64, reach: [f64; 2]| {
+            let centre = Point3::new(3.5 - out, ahead, 0.0);
             let arc = Curve::from(create_arc(centre, 3.5, 90.0, 180.0).unwrap());
-            let height = (7.0 * out - out * out).sqrt();
+            let height = ahead + (7.0 * out - out * out).sqrt();
             let (source, target) = if from_line {
                 (&line, &arc)
             } else {
@@ -325,13 +346,19 @@ mod tests {
             let b = create_wire(&mut k, std::slice::from_ref(target)).unwrap();
             let edges = b.edge_list().to_vec();
             let side = (source, &interval);
-            crosses_within_a_touch(&k, &b, &edges, side, met.parameter, 1e-5).unwrap()
+            crosses_within_a_touch(&k, &b, &edges, side, reach, met.parameter, 1e-5).unwrap()
         };
         for out in [2e-6, 5e-6, 9e-6] {
-            assert!(crosses(out, false) && crosses(out, true), "{out:e}");
+            assert!(crosses(out, false, 0.0, [1e-5; 2]) && crosses(out, true, 0.0, [1e-5; 2]));
+            // the arc starts 5e-5 before the line or after it: the vertices have to cover that
+            for ahead in [-5e-5, 5e-5] {
+                assert!(crosses(out, false, ahead, [6e-5; 2]), "{out:e} {ahead:e}");
+                assert!(crosses(out, true, ahead, [6e-5; 2]), "{out:e} {ahead:e}");
+                assert!(!crosses(out, true, ahead, [1e-5; 2]), "{out:e} {ahead:e}");
+            }
         }
         for out in [2e-5, 1e-3, 0.5] {
-            assert!(!crosses(out, false) && !crosses(out, true), "{out:e}");
+            assert!(!crosses(out, false, 0.0, [1e-5; 2]) && !crosses(out, true, 0.0, [1e-5; 2]));
         }
     }
 }
