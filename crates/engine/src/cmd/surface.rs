@@ -2036,6 +2036,88 @@ mod tests {
         }
     }
 
+    /// #38598: a flat middle between two bends of radius 5, 45° each, 100 long, written to STEP and
+    /// read back (each face trimmed within its surface). Both ends 10 further in tangent mode, in
+    /// one step, are what they are one at a time: the middle 2 · 12.928932188134524 =
+    /// 25.857864376269048 wide, two arcs of 5π/4 and two flats of 10, times 100.
+    #[test]
+    fn tangent_extend_takes_both_ends_of_an_imported_bent_sheet_together() {
+        let path = std::env::temp_dir().join(format!("solidcraft-extend-both-ends-{}.step", std::process::id()));
+        let mut s = Session::default();
+        let (x, y) = (16.464_466_094_067_262, -1.464_466_094_067_262_5);
+        let (mx, my, flat) = (14.842_349_349_959_974, -0.380_602_337_443_566_1, 12.928_932_188_134_524);
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-x, y], "through": [-mx, my], "end": [-flat, 0.0]}));
+        run(&mut s, "sketch.line", json!({"points": [[-flat, 0.0], [flat, 0.0]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [flat, 0.0], "through": [mx, my], "end": [x, y]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1", "l1", "a2"], "distance": 100, "body_name": "W"}));
+        run(&mut s, "file.export_step", json!({"path": path.to_string_lossy()}));
+        run(&mut s, "solid.remove", json!({"bodies": ["W"]}));
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        run(&mut s, "surface.extend", json!({"body": "W", "edges": [[50, -x, y], [50, x, y]], "distance": 10, "mode": "tangent"}));
+        let want = (2.0 * flat + 2.5 * std::f64::consts::PI + 20.0) * 100.0;
+        assert!((area(&s, "W") / want - 1.0).abs() < 1e-6, "{} != {want}", area(&s, "W"));
+    }
+
+    /// #38598: a flat of 4 between a bend of radius 2, 135°, and one of radius 12, 170°, 10 wide,
+    /// written to STEP and read back. Both ends run off flat in tangent mode. The strip off the
+    /// small bend leaves (-2 - √2, -2 - √2) at 45° down, and is 12 from the big bend's axis at
+    /// (2, -12) after 21.69: 15 further builds, (4 + 2 · 3π/4 + 12 · 17π/18 + 2 · 15) · 10, and 25
+    /// further is refused, as the strip would run through the big bend.
+    #[test]
+    fn tangent_extend_never_runs_one_end_through_the_sheets_other_bend() {
+        let path = std::env::temp_dir().join(format!("solidcraft-extend-into-bend-{}.step", std::process::id()));
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let (small, big) = ([-3.414_213_562, -3.414_213_562], [4.083_778_132, -23.817_693_036]);
+        run(&mut s, "sketch.arc.three_point", json!({"start": small, "through": [-3.847_759_065, -1.234_633_135], "end": [-2.0, 0.0]}));
+        run(&mut s, "sketch.line", json!({"points": [[-2.0, 0.0], [2.0, 0.0]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [2.0, 0.0], "through": [13.954_336_377, -10.954_131_087], "end": big}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1", "l1", "a2"], "distance": 10, "body_name": "W"}));
+        run(&mut s, "file.export_step", json!({"path": path.to_string_lossy()}));
+        run(&mut s, "solid.remove", json!({"bodies": ["W"]}));
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        let bent = (4.0 + (1.5 + 12.0 * 17.0 / 18.0) * std::f64::consts::PI) * 10.0;
+        let extend = |d: f64| json!({"body": "W", "edges": [[small[0], small[1], 5.0], [big[0], big[1], 5.0]], "distance": d, "mode": "tangent"});
+        assert!(s.execute("surface.extend", &extend(25.0)).is_err(), "the strip would run through the other bend");
+        assert!((area(&s, "W") / bent - 1.0).abs() < 1e-6, "left as it was: {} != {bent}", area(&s, "W"));
+        run(&mut s, "surface.extend", extend(15.0));
+        let want = bent + 300.0;
+        assert!((area(&s, "W") / want - 1.0).abs() < 1e-6, "{} != {want}", area(&s, "W"));
+    }
+
+    /// #38598: `extend-two-trimmed-ends-follow-the-bend-0.70.0.sc`, saved by 0.70.0, is the sheet above
+    /// with both ends 3 further in tangent mode. 0.70.0 carried them on round the bends, to
+    /// 45° + 3 / 5 rad about (±12.928932, -5). It opens as saved. Once checked, it says that it came out
+    /// differently and shows both ends flat: from (±16.464466, -1.464466) 3 further at 45° down. A body
+    /// from a linked STEP file, as this one, is not kept as saved: it follows its file. The area is the
+    /// same either way.
+    #[test]
+    fn two_trimmed_ends_0_70_0_carried_on_round_the_bends_run_off_flat_when_rebuilt() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-two-trimmed-ends-follow-the-bend-0.70.0.sc");
+        let is = |s: &mut Session, [y, z]: [f64; 2], when: &str| {
+            let m = run(s, "inspect.measure", json!({"bodies": ["W"]}));
+            let b = &m["bodies"][0];
+            let area = b["area_mm2"].as_f64().unwrap();
+            assert!((area - 3_971.184_600_6).abs() < 1e-3, "{when}: {b}");
+            let ends = [b["bbox"]["max"][1].as_f64().unwrap(), -b["bbox"]["min"][1].as_f64().unwrap()];
+            assert!(ends.iter().all(|end| (end - y).abs() < 1e-4), "{when}: {ends:?}, not {y}");
+            let low = b["bbox"]["min"][2].as_f64().unwrap();
+            assert!((low - z).abs() < 1e-4, "{when}: {low}, not {z}");
+        };
+        let (round, flat) = ([17.843_247, -4.078_311], [18.585_786, -3.585_786]);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        is(&mut opened, round, "shown as it was saved at first");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("W came out differently") && said.contains("shown as rebuilt"), "{said}");
+        is(&mut opened, flat, "rebuilt");
+    }
+
     /// #37398: a closed spline's tube, 58.9626 high, picked where its seam meets a rim. Its walls
     /// are straight along z, so in every mode each rim moves straight on and the area grows as the
     /// height: by (h + d) / h. The seam carried on sideways gives d·h more instead (4 % here, not
