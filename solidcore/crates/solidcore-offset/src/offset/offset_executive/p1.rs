@@ -382,6 +382,9 @@ pub struct OffsetExecutive {
     /// uses whose edge `EdgeuseOffset` could not mate (`MateEdges` failed); the merge
     /// intersects their faces' offsets as upstream does, not taking them as mated.
     pub(super) unmated_edgeuses: BTreeSet<EdgeuseId>,
+    /// Not upstream (solidcraft#39735): the original's inside edges whose two faces' insets part,
+    /// each closed with a round ([`Self::find_parted_edges`]).
+    pub(super) parted_edges: BTreeSet<EdgeId>,
     /// Not upstream (#22792): a seam end of the edge being mated waits for the boundaries
     /// at its far corner (`PeriodicEnd::Pending`), noted during one `MateEdges`.
     pub(super) periodic_pending: bool,
@@ -511,6 +514,7 @@ impl OffsetExecutive {
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),
             unmated_edgeuses: BTreeSet::new(),
+            parted_edges: BTreeSet::new(),
             periodic_pending: false,
             pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
@@ -2427,7 +2431,8 @@ impl OffsetExecutive {
             // exactly, as a lamina side wall does, and is kept out of the face extensions
             // as one (extended along its rulings it can pass through its own axis, a step
             // round a circle, and fold over itself).
-            if cap.closing_wall {
+            // (nor is the round of a parted edge, which ends on its two rails)
+            if cap.closing_wall || self.parted_edges.contains(&edge) {
                 self.closing_faces.push(new_face);
             }
             // map origEdge to its offset capFaces

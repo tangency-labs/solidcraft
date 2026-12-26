@@ -25694,3 +25694,160 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// solidcraft#39735: a pipe of radius 10 bent along the rim of a disc of radius 50 (its middle
+/// line a circle of radius 56 about the disc's axis, over 80 degrees), both ends of the pipe open.
+/// The pipe reaches 4 into the disc, and its wall meets the rim along two inside edges, 8 above and
+/// below the middle. A wall under 2 cuts the two insets against each other. From 2 on they part
+/// (they touch at exactly 2), and the shell was refused. The wall of an inside edge is then bounded
+/// by the ball of the wall's radius about the edge, so each point of the hollow is the wall or more
+/// from the outside. With the disc's faces 12 from the middle the rim's inset ends above that round;
+/// at 10 with a wall of 2 it comes to nothing between the round and the inset of the disc's face,
+/// which lies level with the edge; at 9 and 8.5 that inset lies lower and ends on the round.
+///
+/// Volumes: everything turns about the disc's axis, and both open ends hold it, so each part is
+/// `80 degrees * the integral of r z dr` over its section, and
+/// `C(r) = the integral of r sqrt(a^2 - (r - c)^2) dr
+///       = c / 2 (s sqrt(a^2 - s^2) + a^2 asin(s / a)) - (a^2 - s^2)^(3/2) / 3`, `s = r - c`.
+/// The solid is the disc and twice `C` of the pipe (c 56, a 10) from r 50 on. The hollow is the
+/// disc's inset and, above and below the middle, from its rim on: the height of the lower of the
+/// inset of the disc's face and the ball (`8 - sqrt(w^2 - (r - 50)^2)`), up to the point where the
+/// ball touches the pipe's inset (r 50 + 0.6 w), then the pipe's inset (c 56, a 10 - w).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form of the expected value, not ops geometry
+fn a_pipe_bent_along_a_discs_rim_shells_with_a_wall_past_half_its_reach() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let turn = 80_f64.to_radians();
+    let arc = |r: f64, c: f64, a: f64| {
+        let s = r - c;
+        let h = (a * a - s * s).max(0.0).sqrt();
+        c / 2.0 * (s * h + a * a * (s / a).asin()) - h * h * h / 3.0
+    };
+    let flat = |a: f64, b: f64| (b * b - a * a) / 2.0;
+    let mut misses = Vec::new();
+    for (wall, below, above) in [
+        (1.9, 12.0, 12.0),
+        (2.0, 12.0, 12.0),
+        (2.5, 12.0, 12.0),
+        (3.0, 12.0, 12.0),
+        (2.0, 12.0, 10.0),
+        (2.0, 12.0, 9.0),
+        (2.5, 8.5, 9.0),
+    ] {
+        let label = format!("wall {wall}, disc {below} below and {above} above");
+        let circle = Curve::Arc {
+            center: [56.0, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        };
+        let pipe = revolve(&[circle], [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap();
+        let disc = make_cylinder([0.0, 0.0, -below], 50.0, below + above).unwrap();
+        let b = crate::boolean::boolean(pipe, disc, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let solid = PI * 2500.0 * (below + above)
+            + turn * 2.0 * (arc(66.0, 56.0, 10.0) - arc(50.0, 56.0, 10.0));
+        assert!(rel(volume(&b), solid) < 1e-9, "{label}: {}", volume(&b));
+
+        let (rim, tube) = (50.0 - wall, 10.0 - wall);
+        let beyond = |level: f64| {
+            if wall < 2.0 {
+                return arc(56.0 + tube, 56.0, tube) - arc(rim, 56.0, tube);
+            }
+            // where the ball takes over from the inset of the disc's face
+            let from = if level < 8.0 {
+                50.0 - (wall * wall - (8.0 - level) * (8.0 - level)).sqrt()
+            } else {
+                rim
+            };
+            let touch = 50.0 + 0.6 * wall;
+            level * flat(rim, from) + 8.0 * flat(from, touch)
+                - (arc(touch, 50.0, wall) - arc(from, 50.0, wall))
+                + arc(56.0 + tube, 56.0, tube)
+                - arc(touch, 56.0, tube)
+        };
+        let hollow = PI * rim * rim * (below + above - 2.0 * wall)
+            + turn * (beyond(below - wall) + beyond(above - wall));
+
+        let o = order(&b);
+        let far = [56.0 * turn.cos(), 56.0 * turn.sin()];
+        let ends: Vec<usize> = [[56.0, 0.0], far]
+            .iter()
+            .map(|c| {
+                face(&b, &o, |bx| {
+                    let mid = (bx.min() + bx.max()) * 0.5;
+                    // (an end's box is about its middle: the pipe's circle, cut at the rim)
+                    (mid.x - c[0]).hypot(mid.y - c[1]) < 3.0
+                        && bx.max().z - bx.min().z > 19.0
+                        && (bx.max().x - bx.min().x).hypot(bx.max().y - bx.min().y) < 21.0
+                })
+            })
+            .collect();
+        // every case is tried before the test fails
+        if let Err(e) = shell(&b, &o, &ends, -wall) {
+            misses.push(format!("{label}: {e}"));
+            continue;
+        }
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        let want = solid - hollow;
+        if !b.is_manifold_solid().unwrap() || failures != 0 || rel(volume(&b), want) >= 1e-7 {
+            misses.push(format!(
+                "{label}: {failures} check failures, volume {} for {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// solidcraft#39735: two cylinders of radius 10 and 8, their axes 14 apart, joined side by side
+/// (they reach 4 into each other), closed all round. A wall under 2 cuts their insets against each other;
+/// from 2 on those part, and each point of the hollow is the wall or more from the two edges the
+/// cylinders meet in.
+///
+/// Volumes: the edges are at `x = (14^2 + 10^2 - 8^2) / 28 = 58 / 7` from the first axis and
+/// `y = sqrt(10^2 - x^2)` from the middle plane. The hollow's section is the two inset circles and
+/// the neck between them, on each side of the middle plane the quadrilateral of the two axes and
+/// the edge twice less its three sectors: half `14 y` is the triangle of the axes and the edge, and
+/// at its corners the insets' sectors (10 - w, 8 - w) and the ball's (w) come off.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form of the expected value, not ops geometry
+fn two_cylinders_side_by_side_shell_with_a_wall_past_half_their_overlap() {
+    all_fixes();
+    let (x, tall) = (58.0 / 7.0, 40.0);
+    let y = (100.0_f64 - x * x).sqrt();
+    let angles = [y.atan2(x), y.atan2(14.0 - x)];
+    let ball = PI - angles[0] - angles[1];
+    let outside = |r: f64, angle: f64| (PI - angle) * r * r;
+    let solid = tall * (outside(10.0, angles[0]) + outside(8.0, angles[1]) + 14.0 * y);
+    let mut misses = Vec::new();
+    for wall in [2.0, 2.5, 4.0] {
+        let b = crate::boolean::boolean(
+            make_cylinder([0.0; 3], 10.0, tall).unwrap(),
+            make_cylinder([14.0, 0.0, 0.0], 8.0, tall).unwrap(),
+            crate::BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(rel(volume(&b), solid) < 1e-9, "{}", volume(&b));
+        let section = outside(10.0 - wall, angles[0]) + outside(8.0 - wall, angles[1]) + 14.0 * y
+            - ball * wall * wall;
+        let want = solid - section * (tall - 2.0 * wall);
+        if let Err(e) = shell(&b, &order(&b), &[], -wall) {
+            misses.push(format!("wall {wall}: {e}"));
+            continue;
+        }
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        if failures != 0 || rel(volume(&b), want) >= 1e-7 {
+            misses.push(format!(
+                "wall {wall}: {failures} check failures, volume {} for {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}

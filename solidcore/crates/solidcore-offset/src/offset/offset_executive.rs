@@ -34,6 +34,7 @@ mod open_step;
 mod overhang;
 pub mod p1;
 pub mod p2;
+mod parted_edges;
 pub mod past_axis;
 mod past_opening;
 mod periodic_boundary;
