@@ -3709,7 +3709,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     let origins: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     let add = bool_(p, "add").unwrap_or(false);
-    let mut cuts = Vec::new();
+    let mut cuts: Vec<Arc<crate::cut_face::CutFace>> = Vec::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
@@ -3745,7 +3745,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
         if matches!(one, Sel::CutFace { .. }) {
             let face = s.cut_face(&one).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
             // Another point of a cut face that is listed is the same one.
-            if cuts.iter().any(|x| Arc::ptr_eq(x, &face)) || add && s.selection.iter().any(|x| s.same_cut_face(x, &one)) {
+            if cuts.iter().any(|x| x.same(&face)) || add && s.selection.iter().any(|x| s.same_cut_face(x, &one)) {
                 continue;
             }
             cuts.push(face);

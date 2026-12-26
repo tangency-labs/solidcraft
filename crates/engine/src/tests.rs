@@ -6194,6 +6194,24 @@ fn a_cut_face_is_picked_and_measured() {
     assert!(Arc::ptr_eq(&doc, &s.doc));
 }
 
+/// More bodies' cut faces picked at once than the cuts that are kept (24): each is listed once, also
+/// the first, whose cut was let go of by the time another point of it comes (#6620).
+#[test]
+fn many_cut_faces_picked_at_once_are_each_listed_once() {
+    let mut s = Session::default();
+    let name = |i: usize| format!("Bar {i}");
+    let cut = |i: usize, z: f64| json!({"type": "cut_face", "body": name(i), "plane": 1, "point": [i * 10 + 2, 5, z]});
+    for i in 0..26 {
+        run(&mut s, "solid.box", json!({"body_name": name(i), "corner": [i * 10, 0, 0], "length": 5, "width": 10, "height": 10}));
+    }
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 5}));
+    let items: Vec<Value> = (0..26).map(|i| cut(i, 2.0)).chain([cut(0, 7.0), cut(25, 7.0)]).collect();
+    run(&mut s, "select.set", json!({"items": items}));
+    assert_eq!(s.selection.len(), 26, "{:?}", s.selection);
+    run(&mut s, "select.set", json!({"items": [cut(0, 8.0), cut(12, 8.0)], "add": true}));
+    assert_eq!(s.selection.len(), 26, "{:?}", s.selection);
+}
+
 /// A cancelled request that asks for a cut face, an agent's say, leaves no error in its place
 /// (#6620): the next one to ask gets the face.
 #[test]
