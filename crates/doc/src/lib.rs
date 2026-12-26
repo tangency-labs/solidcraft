@@ -315,6 +315,7 @@ pub use eval::edge_refs;
 pub use eval::emboss_apart;
 pub use eval::emboss_box;
 pub use eval::emboss_middle;
+pub use eval::emboss_past_picked_side;
 pub use eval::emboss_placement;
 pub use eval::face_point_names;
 pub use eval::face_point_state;

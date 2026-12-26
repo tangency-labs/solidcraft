@@ -69,15 +69,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                     _ => {
                         let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
-                        let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed)?;
+                        let made = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed)?;
+                        if made.past_picked_side {
+                            append_warning(warning, format!("{PAST_PICKED_SIDE}, so another side of the body was changed as well"));
+                        }
                         // Each piece is what the slab between the face's offsets kept of a
                         // prism: its faces from the slab (operand 1) are its floor.
                         let floors: Option<Vec<Vec<bool>>> = if *deboss {
-                            pieces.iter().map(|p| tool_faces(p, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }))).collect()
+                            made.pieces.iter().map(|p| tool_faces(p, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }))).collect()
                         } else {
                             None
                         };
-                        let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
+                        let (cut, floors) = apply_emboss_pieces(mb.traced(), made.pieces, signed, floors)?;
                         if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
                             append_warning(warning, deboss_through_note(&mb.name, d));
                         }
@@ -5295,6 +5298,21 @@ fn pieces_apart(olds: &[&Body], made: &Body) -> Option<usize> {
     }
     let holds = |piece: &Body| olds.iter().any(|old| kernel::boolean(piece, old, BoolOp::Intersect).map_or(true, |hit| hit.is_some()));
     (!pieces.iter().all(holds)).then_some(pieces.len())
+}
+
+/// What is wrong with an Emboss onto a picked face whose profile only fits another side of the body.
+const PAST_PICKED_SIDE: &str = "the profile runs past the edge of the picked side";
+
+/// Why the Emboss that gave `built` would be refused if it were made now (#34357): its profile runs
+/// past the edge of the side picked, and changed another side of the body it crosses whole. Asked
+/// by the commands that make or edit an Emboss, as [`emboss_apart`] is: a rebuild keeps both sides
+/// and warns. Read from that warning, which a saved model keeps with the result.
+#[must_use]
+pub fn emboss_past_picked_side(built: &FeatureResult) -> Option<String> {
+    built.warning.as_deref().filter(|w| w.contains(PAST_PICKED_SIDE))?;
+    Some(format!(
+        "emboss: {PAST_PICKED_SIDE}, and would change another side of the body as well; make the profile smaller, or move it so that it lies on the picked side"
+    ))
 }
 
 /// Why an Emboss that took the bodies from `before` to `after` would be refused if it were made now
