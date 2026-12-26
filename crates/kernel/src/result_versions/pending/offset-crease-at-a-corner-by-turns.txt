@@ -1,1 +1,1 @@
-offset: where an end face changes slope at an inside corner, a wall moved or drafted beside it keeps the crease where it was at both ends, unless the corner at either end looks like a step beside a step, as at slopes of about 45 degrees and more (#39608)
+offset: where an end face changes slope at an inside corner, a wall moved or drafted beside it keeps the crease where it was at both ends, unless the corner at either end looks like a step beside a step: slopes from about 35 degrees where the walls turn by 27, and from about 22 where they turn by 45 (#39608)
