@@ -127,6 +127,7 @@ mod trace_reach;
 mod trim_at_creases;
 pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
+pub(in crate::blend) use two_offsets::edge_section;
 
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.

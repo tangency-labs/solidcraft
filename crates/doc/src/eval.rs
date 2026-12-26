@@ -5065,6 +5065,8 @@ pub struct Model {
     import_notices: Vec<u64>,
     /// The import check runs this model has put in `import_notices`, by feature.
     told_imports: Vec<(u64, kernel::ImportChecks)>,
+    /// The imported parts later repairs made sound, whose notes `results` leaves out.
+    pub(crate) repaired_imports: crate::import_defects::RepairedImports,
     /// Import heals were settled into the model that no evaluation has brought in yet.
     import_heals_owed: bool,
     /// The reads of the imports whose SMLib check of their parts has not been settled yet
@@ -5312,8 +5314,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && let Some(rebuilt) = more::rebuilt_of_saved_body(doc, f)
     {
         // What it leaves follows from the feature after it too: the sheet of a body kept as it was
-        // saved stays. Designs saved while it went with the body rebuild once.
-        ("remove-keeps-the-sheet-of-a-saved-body", rebuilt).hash(&mut h);
+        // saved stays, marked with that feature's name. Designs saved while it went with the body,
+        // or stayed unmarked, rebuild once.
+        let base = doc.feature_index(f.id).and_then(|i| doc.features.get(i + 1)).map(|g| g.name.as_str());
+        ("remove-marks-the-sheet-of-a-saved-body", rebuilt, base).hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
         // Older cached member bodies do not have line provenance; rebuild them once.
@@ -11130,14 +11134,22 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, other);
             }
         }
-        // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
-        // the two are placed relative to that.
         FeatureKind::SurfaceFillet { a, b, trim, .. } | FeatureKind::SurfaceChamfer { a, b, trim, .. } => {
-            if *trim != crate::FilletTrim::None {
-                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
-            }
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
+            // The rounds alone (`trim` none) are kept in the feature's component, so they follow where
+            // the two are placed relative to that. A hold line's curves are read from their
+            // sketches, where they and the surfaces are shown: moving both surfaces together moves
+            // them along the line. The placements of both are read from the feature's own frame,
+            // not the first's.
+            if *trim != crate::FilletTrim::None && !matches!(f.kind, FeatureKind::SurfaceFillet { hold: Some(_), .. }) {
+                frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
+            }
+            if let FeatureKind::SurfaceFillet { hold: Some(line), .. } = &f.kind {
+                for sketch in line.sketches() {
+                    read_mapped_sketch(&mut reads, sketch.0);
+                }
+            }
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
@@ -12338,6 +12350,14 @@ impl Model {
         self.settle_import_checks_under(kernel::heals_tolerance_defects())
     }
 
+    /// Leave the imported parts that `doc`'s later repairs made sound out of their imports'
+    /// warnings, from the results as they are now ([`crate::import_defects::RepairedImports`]).
+    pub(crate) fn leave_out_repaired_imports(&mut self, doc: &Document) {
+        self.repaired_imports.restore(&mut self.results);
+        self.repaired_imports.find(doc, &self.results);
+        self.repaired_imports.apply(&mut self.results);
+    }
+
     /// Call `wake` once the SMLib check of each import's parts still running ends
     /// ([`kernel::ImportChecks::on_end`]): a window asks for the frame the result needs when it
     /// lands, instead of asking [`Self::checking_imports`] every frame while the checks run.
@@ -12374,6 +12394,12 @@ impl Model {
 
     /// [`Self::settle_import_checks`] with the heal preference given.
     pub(crate) fn settle_import_checks_under(&mut self, heal: bool) -> bool {
+        let ended = |r: &FeatureResult| r.import_report.as_ref().is_some_and(|i| !i.checks.is_empty() && !i.checking());
+        if !self.results.iter().any(ended) {
+            return self.import_heals_owed;
+        }
+        // What a check found joins the import as read; the parts repaired since are left out after.
+        self.repaired_imports.restore(&mut self.results);
         let (found, told) = (&mut self.import_notices, &mut self.told_imports);
         let digests = &mut self.import_digests;
         let held = &mut self.held_reads;
@@ -12440,6 +12466,7 @@ impl Model {
             self.placement_inputs = None;
             self.import_heals_owed = true;
         }
+        self.repaired_imports.apply(&mut self.results);
         self.import_heals_owed
     }
 
@@ -12900,7 +12927,8 @@ impl Model {
 
     /// This model's results as another takes them ([`Model::prime_also`]).
     fn offered(&self) -> Primed {
-        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
+        let as_read = |r: &FeatureResult| self.repaired_imports.as_read(r).into_owned();
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, as_read(r))).collect();
         Primed {
             context: self.context,
             validation: self.validation,
@@ -12919,7 +12947,8 @@ impl Model {
         if self.results.is_empty() || self.shown_only || self.is_stale() || self.checking_features() || self.checking_imports() {
             return None;
         }
-        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, r.clone())).collect();
+        let as_read = |r: &FeatureResult| self.repaired_imports.as_read(r).into_owned();
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, as_read(r))).collect();
         Some(KeptEvaluation(Arc::new(Primed {
             context: self.context,
             validation: self.validation,
@@ -13049,6 +13078,8 @@ impl Model {
         if self.shown_only {
             return;
         }
+        // Results are reused and cached as the imports were read, whatever was repaired after.
+        self.repaired_imports.restore(&mut self.results);
         // A second try still running beside a window is of the design as it was: it is stopped, not
         // waited for. Where its feature still has the same inputs, its check refuses it again, and
         // it is tried again beside the window.
@@ -14109,6 +14140,7 @@ impl Model {
                         }
                     }
                     track_altered_sheets(&state, &mut next, f, &mut warning);
+                    settle_saved_sheet(&mut next, f);
                     note_join_apart(doc, &state, &next, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
                 }
@@ -14436,6 +14468,7 @@ impl Model {
         self.held_reads.keep_current(&self.results);
         // A cached import's result is as its check left it, not as the import first showed.
         self.settle_import_checks();
+        self.leave_out_repaired_imports(doc);
         // Imports held for features no longer in the design go back to the bounded changes.
         if let Ok(mut m) = self.cache.lock()
             && !m.imports.is_empty()
@@ -15111,7 +15144,9 @@ impl Model {
         // copied"), apart from the notes worked out again below, and a sheet metal body it changed
         // keeps its name for the flat pattern's refusal ("can't include {name}").
         let quoted = self.results.iter().any(|r| without_retained_notes(r.warning.clone()).is_some_and(|w| w.contains(&old)));
-        let altered = self.results.iter().any(|r| r.state.surface_sheets.iter().any(|sk| sk.altered_by.as_deref() == Some(old.as_str())));
+        let altered = self.results.iter().any(|r| {
+            r.state.surface_sheets.iter().any(|sk| [&sk.altered_by, &sk.kept_as_saved].into_iter().any(|name| name.as_deref() == Some(old.as_str())))
+        });
         if quoted || altered {
             return false;
         }
@@ -16241,6 +16276,12 @@ fn absorb_sheet_cuts(
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(doc, before, after, f, weigh || !cuts, drawn.as_ref(), named.as_ref())? {
         let (mut sk, built) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
+            crate::sheet_surface_cuts::Absorbed::OnSavedBody => {
+                if let Some(sk) = after.surface_sheets.get_mut(i) {
+                    sk.altered_by = Some(f.name.clone());
+                }
+                continue;
+            }
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
             crate::sheet_surface_cuts::Absorbed::Refused(why)
@@ -16368,6 +16409,40 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
     }
 }
 
+/// Once the base feature `f` has brought back a sheet metal body as it was saved: where it is what
+/// this version builds from the sheet after all, it is no other body, and its flat pattern and
+/// later features read the sheet as they always did (see `SurfaceSheet::kept_as_saved`).
+fn settle_saved_sheet(after: &mut ModelState, f: &Feature) {
+    if !matches!(f.kind, FeatureKind::Import { .. }) {
+        return;
+    }
+    for i in 0..after.surface_sheets.len() {
+        let Some(sk) = after.surface_sheets.get(i).filter(|sk| sk.kept_as_saved.as_ref() == Some(&f.name)) else { continue };
+        let same = after.body(&sk.body).is_some_and(|saved| sk.clone().build().is_ok_and(|built| measures_alike(&saved.body, &built)));
+        let Some(sk) = after.surface_sheets.get_mut(i) else { continue };
+        if same {
+            sk.altered_by = None;
+            sk.kept_as_saved = None;
+        } else {
+            // What it says of its own body's faces is not the saved one's.
+            sk.parts.clear();
+        }
+    }
+}
+
+/// Whether two solids have as many faces, the same volume and area, and lie in the same place.
+fn measures_alike(a: &Body, b: &Body) -> bool {
+    let (Ok(x), Ok(y)) = (kernel::measure(a), kernel::measure(b)) else { return false };
+    let size = x.bbox.size().len();
+    let near = |p: Vec3, q: Vec3| p.dist(q) <= 1e-6 * size;
+    a.face_count() == b.face_count()
+        && (x.volume - y.volume).abs() <= 1e-7 * x.volume.abs()
+        && (x.area - y.area).abs() <= 1e-7 * x.area.abs()
+        && near(x.centroid, y.centroid)
+        && near(x.bbox.min, y.bbox.min)
+        && near(x.bbox.max, y.bbox.max)
+}
+
 /// Keeps each sheet metal body's flat pattern true to the body (see `SurfaceSheet::altered_by`,
 /// which [`absorb_sheet_cuts`] sets for a change the sheet can't hold). A feature that rebuilds
 /// the body from its sheet (a sheet metal feature, or one that changes the sheet) clears the
@@ -16393,12 +16468,28 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     for i in 0..after.surface_sheets.len() {
         let Some(sk) = after.surface_sheets.get(i) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
+        // A feature that left this sheet's body alone built another sheet (#41034).
+        if before.body(&sk.body).zip(after.body(&sk.body)).is_some_and(|(was, now)| was.body.same_shape(&now.body)) {
+            continue;
+        }
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
             && sk.altered_by.is_some()
             && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {
+            if let Some(base) = sk.kept_as_saved.take() {
+                let since =
+                    if lost == base { String::new() } else { format!(", and what was changed since, {lost} last, is not kept (not supported yet)") };
+                append_warning(
+                    warning,
+                    format!(
+                        "`{}` was kept as it was saved: {} builds it from its sheet metal features again, so it is now as this version builds it{since}",
+                        sk.body, f.name
+                    ),
+                );
+                continue;
+            }
             append_warning(
                 warning,
                 format!("`{}` is rebuilt from its sheet metal features: what {lost} changed is not kept (not supported yet)", sk.body),
@@ -20806,6 +20897,109 @@ impl ModelBody {
             topology.face_edge_loops(face).into_iter().flatten().flatten().map(|(edge, _)| edge as usize).collect::<std::collections::BTreeSet<_>>()
         };
         boundary(a).intersection(&boundary(b)).copied().collect()
+    }
+
+    /// The one straight chamfer made on the edge between these two planes. Other
+    /// common neighbours (including both end faces of a box) are never candidates.
+    pub fn chamfer_between(&self, doc: &Document, a: usize, b: usize) -> Option<usize> {
+        use crate::naming::{blend_sides, face_name_exact, face_names};
+        use crate::persistent_name::{is_blend, made_by};
+        if a == b || self.body.is_surface() || self.body.is_mesh() || !face_name_exact(self, a) || !face_name_exact(self, b) {
+            return None;
+        }
+        self.body.planar_face(a)?;
+        self.body.planar_face(b)?;
+        let names = face_names(self);
+        let (left, right) = (names.get(a)?.as_str(), names.get(b)?.as_str());
+        let mut candidates = names.iter().enumerate().filter_map(|(i, name)| {
+            let sides = blend_sides(name)?;
+            if sides != (left, right) && sides != (right, left) {
+                return None;
+            }
+            let maker = doc.feature(made_by(name)?)?;
+            (matches!(maker.kind, FeatureKind::Chamfer { .. }) && !maker.suppressed && is_blend(name) && face_name_exact(self, i)).then_some(i)
+        });
+        let strip = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        self.body.planar_face(strip)?;
+        let topology = self.body.topology();
+        let loops = topology.face_edge_loops(strip)?;
+        let [ring] = loops.as_slice() else { return None };
+        if ring.len() != 4 {
+            return None;
+        }
+        let mut neighbours = Vec::new();
+        for &(edge, _) in ring {
+            let adjacent = topology.edge_faces(edge as usize);
+            self.body.edge_line(edge as usize)?;
+            let other = adjacent.iter().copied().find(|f| *f != strip)?;
+            if adjacent.len() != 2 || neighbours.contains(&other) {
+                return None;
+            }
+            neighbours.push(other);
+        }
+        let [w, x, y, z] = neighbours.as_slice() else { return None };
+        let opposite = |u, v| (u == a && v == b) || (u == b && v == a);
+        (opposite(*w, *y) || opposite(*x, *z)).then_some(strip)
+    }
+
+    /// Heal exactly the stored bevel. Every other face must survive once, and the
+    /// named supports must meet on exactly one straight edge before rounding.
+    fn round_across_chamfer(&self, doc: &Document, saved: &[String], radius: f64, turn: kernel::FilletTurn) -> Result<Traced> {
+        use kernel::history::FaceOrigin;
+        let lost = || DocError::Invalid("the two faces no longer bound the saved straight chamfer".into());
+        let [left, right, bevel] = saved else { return Err(lost()) };
+        let names = crate::naming::face_names(self);
+        let find = |name: &str| {
+            let mut hits = names.iter().enumerate().filter(|(_, n)| n.as_str() == name);
+            let (i, _) = hits.next().ok_or_else(lost)?;
+            if hits.next().is_some() {
+                return Err(lost());
+            }
+            Ok(i)
+        };
+        let (a, b, strip) = (find(left)?, find(right)?, find(bevel)?);
+        if !self.shared_edges(a, b).is_empty() || self.chamfer_between(doc, a, b) != Some(strip) {
+            return Err(lost());
+        }
+        let healed = kernel::delete_faces(&self.body, &[strip])?;
+        let failed = || DocError::Invalid("healing the chamfer must preserve every other face and restore a single straight edge".into());
+        let mut kept = BTreeMap::new();
+        for (i, source) in healed.history().ok_or_else(failed)?.faces.iter().enumerate() {
+            let [FaceOrigin::Face { operand: 0, face }] = source.origins.as_slice() else { return Err(failed()) };
+            if *face >= self.body.face_count() || *face == strip || kept.insert(*face, i).is_some() {
+                return Err(failed());
+            }
+        }
+        if kept.len() + 1 != self.body.face_count() {
+            return Err(failed());
+        }
+        let stage = self.remade(Traced::step(healed, &[&self.traced()]));
+        let edges = stage.shared_edges(*kept.get(&a).ok_or_else(failed)?, *kept.get(&b).ok_or_else(failed)?);
+        let &[edge] = edges.as_slice() else { return Err(failed()) };
+        stage.body.edge_line(edge).ok_or_else(failed)?;
+        let mid = kernel::edge_middle(&stage.body, edge)?.ok_or_else(failed)?;
+        // A single exact round, without extending another face to accommodate an
+        // overflow. Even a successful round can consume a support at its limit.
+        let rounded = kernel::fillet_each(&stage.body, &[mid], &[radius], turn)?.with_preserved_planar_sources(&stage.body)?;
+        let overflow = || DocError::Invalid("the radius must fit between the two faces without consuming another face".into());
+        let mut expected = (0..stage.body.face_count()).map(|face| FaceOrigin::Face { operand: 0, face }).collect::<std::collections::BTreeSet<_>>();
+        expected.insert(FaceOrigin::Edge { operand: 0, edge });
+        for face in &rounded.history().ok_or_else(overflow)?.faces {
+            let [origin] = face.origins.as_slice() else { return Err(overflow()) };
+            if !expected.remove(origin) {
+                return Err(overflow());
+            }
+        }
+        if !expected.is_empty() {
+            return Err(overflow());
+        }
+        // The restored edge was made by the heal. Keep the intermediate stage
+        // so its two supporting face names also name the new round.
+        let _names = crate::lineage::CopiedBlendNames::on(true);
+        Ok(stage.traced().then(rounded))
     }
 }
 
@@ -26427,6 +26621,18 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+    rail_polylines_within(doc, st, rails, consumer, start, 1e-2)
+}
+
+/// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
+pub(crate) fn rail_polylines_within(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    chord: f64,
+) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -26449,7 +26655,11 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
             }
             match path_points(&curves, start)? {
                 Some(path) => Ok(kernel::point_path_points(&path)),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
+                None => {
+                    let segs = path_segments_at(&curves, start, None)?;
+                    let from = segs.first().map(kernel::PathSeg::start);
+                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+                }
             }
         })
         .collect()
@@ -27068,7 +27278,7 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
         });
     }
     for contour in &path.contours {
-        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new() })? {
+        for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new(), holes: Vec::new() })? {
             found.paths.push(region.outer.segs.iter().map(|seg| kernel::PathSeg::of_sketch(&ss.plane, seg)).collect());
             found.regions.push((ss.plane, region));
         }
@@ -31362,7 +31572,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             whole.push((k, Vec::new()));
             continue;
         }
-        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, n, from) {
+        if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, f.kind.face_body(), &f.face_names, n, from) {
             whole.push((k, pieces));
             continue;
         }
@@ -34773,6 +34983,10 @@ fn replay_planned(
             continue;
         }
         let placements_per_copy = produced.as_ref().and_then(|(_, count)| placement_count.checked_div(*count)).unwrap_or(0);
+        // A chamfer replacement needs the original three named faces, not a copied edge.
+        if matches!(&src.kind, FeatureKind::Fillet { style: crate::FilletStyle::AcrossChamfer, .. }) {
+            return Err(DocError::Invalid("cannot pattern or mirror a fillet that replaces a chamfer".into()));
+        }
         // A fillet or chamfer repeats at the copied edges.
         if let FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } = &src.kind {
             if let Some(batch) = pending.take() {
@@ -37721,12 +37935,13 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
     if let Some(name) = name {
         let Some(hit) = crate::naming::locate_face(st, name, at).or_else(|| crate::name_lookup::locate_mesh_facet(st, name, at)) else {
             // A name worked out from geometry when the design was saved (an Align that kept no
-            // history guessed the names of the faces it moved, #20308) finds nothing once the same
-            // face has its exact name (#22919). When the saved point still lies on a flat face
+            // history guessed the names of the faces it moved, #20308; 0.30.1 named a whole joined
+            // body after its last extrude, #15891) finds nothing once the same face has its exact
+            // name (#22919). When the saved point still lies on a flat face
             // that is exactly the picked plane (same normal, no farther along it than rounding),
             // the plane the sketch sits on is unchanged, and so is the sketch. A face that moved,
             // turned or is gone from under the point still fails, asking for it to be picked again.
-            let same_plane = crate::name_lookup::refound_at_saved_point(name, &st.bodies)
+            let same_plane = crate::name_lookup::refound_at_saved_point(name, at, &st.bodies)
                 && at.is_finite()
                 && st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
                     let rounding = (b.body.size() * 1e-6).max(1e-6);
@@ -40507,6 +40722,41 @@ fn eval_feature_kind(
             }
             Ok(())
         }
+        FeatureKind::Fillet {
+            style: crate::FilletStyle::AcrossChamfer,
+            body,
+            radius,
+            faces,
+            edges,
+            edge_radii,
+            fit,
+            corner,
+            setbacks,
+            tangent_chain,
+            turn,
+            overflow,
+            ..
+        } => {
+            if faces.len() != 3
+                || !edges.is_empty()
+                || !edge_radii.is_empty()
+                || !fit.is_exact()
+                || !corner.is_rolling()
+                || !setbacks.is_empty()
+                || *tangent_chain
+            {
+                return Err(DocError::Invalid("a fillet across a chamfer needs two support faces, the bevel and one exact radius".into()));
+            }
+            let _scope = kernel::fillet_overflow_scope(overflow.kernel());
+            let mb = st
+                .bodies
+                .iter_mut()
+                .find(|b| Some(b.name.as_str()) == body.as_deref())
+                .ok_or_else(|| DocError::Invalid("missing body of the chamfer".into()))?;
+            let round = mb.round_across_chamfer(doc, &f.face_names, val(vals, radius, Kind::Length)?, turn.kernel())?;
+            *mb = mb.remade(round);
+            Ok(())
+        }
         FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. } => full_round::apply(st, f),
         FeatureKind::Fillet { edges, radius, body, .. } | FeatureKind::Chamfer { edges, distance: radius, body, .. } => {
             let r = val(vals, radius, Kind::Length)?;
@@ -42696,6 +42946,19 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
         crate::naming::face_names_at(st, std::slice::from_ref(&p))
     };
     names.into_iter().next().unwrap_or_default()
+}
+
+/// Whether an Offset Face with the picks `kind` has on `st`, named `names` ([`face_point_names`]),
+/// means one piece by a split face's own name (`Feature::piece_face_names`).
+pub fn offset_face_names_one_piece(st: &ModelState, kind: &FeatureKind, names: &[String]) -> bool {
+    if !matches!(kind, FeatureKind::OffsetFace { .. }) {
+        return false;
+    }
+    let own: Vec<_> = kind.face_body().map(|n| st.bodies.iter().filter(|b| b.name == n).cloned().collect()).unwrap_or_default();
+    if own.is_empty() {
+        return crate::name_lookup::names_one_piece(st, names);
+    }
+    crate::name_lookup::names_one_piece(&ModelState { bodies: own, ..ModelState::default() }, names)
 }
 
 /// The walls of each sheet of a Midsurface that `kind`'s face points pick ([`Feature::sheet_walls`]),
