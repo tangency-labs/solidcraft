@@ -588,8 +588,9 @@ load servers you configured for them:
     Any other file shows the path of the file that would be read and **Show picture**, which draws
     that one file in this chat.
   - When what the agent may read changes, each file that isn't drawn yet is looked at again.
-  - The file an answer names is read again when it is drawn again, so it shows only while it is still
-    there. One that can't be read is tried once more when the message is answered.
+  - The file an answer names is read again when its picture is decoded again (see below): one deleted
+    meanwhile stays on show until then. One that can't be read is tried once more when the message is
+    answered.
   - The conversation keeps the newest 64 pictures the agent sent or its tools returned. One answer
     draws at most 64 files; the others show as their path.
   - A picture is decoded only when its place in the conversation is on screen. Its size, from the
