@@ -1682,3 +1682,36 @@ fn eval_reports_line_contact_notice_for_cylinders_overlapping_by_one_tolerance()
     assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{row}");
     assert!(evaluated["timeline"][0].get("notice").is_none(), "{evaluated}");
 }
+
+/// #40867: a face point on two touching parts changes the first one, and the step's warning says
+/// so on stderr on every path of `run`, not only in the results. Naming the part leaves no warning.
+#[test]
+fn run_prints_a_steps_warning_with_and_without_results() {
+    let scratch = Scratch::new();
+    let script = scratch.0.join("touching.json");
+    let write = |body: Option<&str>| {
+        let mut offset = json!({"faces": [[15, 0, 7.5]], "distance": 2});
+        if let Some(body) = body {
+            offset["body"] = json!(body);
+        }
+        let commands = json!({"commands": [
+            {"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "Big"}},
+            {"command": "solid.box", "params": {"corner": [10, -10, 5], "length": 10, "width": 10, "height": 5, "operation": "new", "body_name": "Small"}},
+            {"command": "solid.offset_face", "params": offset}
+        ]});
+        std::fs::write(&script, commands.to_string()).unwrap();
+    };
+    for (body, warned) in [(None, true), (Some("Small"), false)] {
+        write(body);
+        for extra in [&[][..], &["--results"], &["--timings"]] {
+            let output = cli().arg("run").arg(&script).args(extra).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{extra:?}: {stderr}");
+            let line =
+                "touching.json: step 3: warning: the face at [15, 0, 7.5] is on Big and Small, and Big was changed; name one with `body` to choose";
+            assert_eq!(stderr.matches(line).count(), usize::from(warned), "{body:?} {extra:?}: {stderr}");
+            assert_eq!(stderr.matches("warning:").count(), usize::from(warned), "{body:?} {extra:?}: {stderr}");
+            serde_json::from_slice::<Value>(&output.stdout).expect("stdout stays JSON alone");
+        }
+    }
+}
