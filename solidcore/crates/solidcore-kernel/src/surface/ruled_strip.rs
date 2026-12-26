@@ -14,8 +14,9 @@
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
 //!   halved ([`crate::nurbs::knots::span_midpoints`]), at most [`MAX_HALVINGS`] times.
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
-//! - Two flat strips of one plane that overlap at a corner are cut along the line from the corner to
-//!   where their far edges cross, by a wall standing on it ([`corner_wall`]).
+//! - Two strips that overlap at a corner ([`overlap`]) may both end where their rulings' ends meet
+//!   ([`meeting`]): exactly the strips cut there when they lie in one plane ([`in_one_plane`]), and
+//!   otherwise as far off the strips their rulings sweep as [`tilt`] measures.
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
@@ -122,24 +123,125 @@ pub fn strays(tol: f64, mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Opti
     Some(false)
 }
 
-/// How far past both of its ends the wall of [`corner_wall`] runs, in parts of the line it stands
-/// on: past the strips' boundary, so that it cuts them through, and no farther than it must.
-pub const WALL_MARGIN: f64 = 0.01;
-
-/// The corners, in order round it, of a flat wall that cuts two overlapping strips of one plane
-/// apart at the corner `vertex`: square to their plane, on the line from `vertex` to `meet` (where
-/// their far edges cross) and [`WALL_MARGIN`] past both, as high on either side of the plane as
-/// that line is long. `along` is any direction in the plane across the line (a far edge's).
-/// `None` where the three give no plane, or a wall that is not finite.
+/// Whether two strips overlap at a corner, the one ending there with its edge along `along_a` and
+/// its last ruling `ruling_a`, the other starting there along `along_b` with `ruling_b` (all unit):
+/// each ruling leans over the other's edge, not away from it.
 #[must_use]
-pub fn corner_wall(vertex: Vec3, meet: Vec3, along: Vec3) -> Option<[Vec3; 4]> {
-    let line = meet - vertex;
-    let up = line.cross(along).unitize().ok()? * line.length();
-    let (from, to) = (vertex - line * WALL_MARGIN, meet + line * WALL_MARGIN);
-    let wall = [from - up, to - up, to + up, from + up];
-    wall.iter()
-        .all(|p| p.length_squared().is_finite())
-        .then_some(wall)
+pub fn overlap(along_a: Vec3, ruling_a: Vec3, along_b: Vec3, ruling_b: Vec3) -> bool {
+    ruling_b.dot(along_a) - ruling_a.dot(along_b) < -1e-9
+}
+
+/// Whether four unit directions lie in one plane, that of the first two (which must not be
+/// parallel).
+#[must_use]
+pub fn in_one_plane(dirs: [Vec3; 4]) -> bool {
+    let [a, b, c, d] = dirs;
+    a.cross(b)
+        .unitize()
+        .is_ok_and(|n| n.dot(c).abs() <= 1e-9 && n.dot(d).abs() <= 1e-9)
+}
+
+/// Most steps [`meeting`] takes.
+pub const MEETING_STEPS: usize = 50;
+/// The step of a curve's parameter its slope is read over ([`meeting`]).
+const SLOPE_STEP: f64 = 1e-4;
+
+/// Where the curve `first` (its parameter from 0 to 1), followed back from its end, meets
+/// `second`, followed on from its start: both parameters and the point, midway between the two
+/// where curves in space pass each other. Each step goes along both tangents to where they come
+/// nearest, until neither parameter moves by more than 1e-9. Two curves that all but run along one
+/// another meet as sharply as any, since nothing is held to a distance.
+///
+/// `None` where they don't meet so within their ends, run parallel, or can't be evaluated.
+pub fn meeting(
+    mut first: impl FnMut(f64) -> Option<Vec3>,
+    mut second: impl FnMut(f64) -> Option<Vec3>,
+) -> Option<(f64, f64, Vec3)> {
+    let (mut s, mut t) = (1.0_f64, 0.0_f64);
+    for _ in 0..MEETING_STEPS {
+        let (p, u) = point_and_slope(&mut first, s)?;
+        let (q, v) = point_and_slope(&mut second, t)?;
+        let w = p - q;
+        let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
+        let (uw, vw) = (u.dot(w), v.dot(w));
+        let den = uu * vv - uv * uv;
+        if den.partial_cmp(&(1e-14 * uu * vv)) != Some(std::cmp::Ordering::Greater) {
+            return None;
+        }
+        let (ds, dt) = ((uv * vw - vv * uw) / den, (uu * vw - uv * uw) / den);
+        (s, t) = (s + ds, t + dt);
+        if !((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t)) {
+            return None;
+        }
+        if ds.abs().max(dt.abs()) <= 1e-9 {
+            return Some((s, t, (first(s)? + second(t)?) * 0.5));
+        }
+    }
+    None
+}
+
+/// A curve's point at `f` and its slope there, read over [`SLOPE_STEP`] towards its middle.
+fn point_and_slope(at: &mut impl FnMut(f64) -> Option<Vec3>, f: f64) -> Option<(Vec3, Vec3)> {
+    let h = if f > 0.5 { -SLOPE_STEP } else { SLOPE_STEP };
+    let (p, q, r) = (at(f)?, at(f + h)?, at(f + 2.0 * h)?);
+    Some((p, (q * 4.0 - p * 3.0 - r) * (0.5 / h)))
+}
+
+/// Parameters along a strip, ends included, where [`tilt`] measures it.
+pub const TILT_SAMPLES: usize = 32;
+
+/// How far a strip lies off the one its rulings sweep, `at(f)` giving the edge's point and the
+/// ruling's end at the parameter `f` from 0 to 1, when its far edge runs over the rulings' ends from
+/// the parameter `from` to `to` only, the edge's whole length still under it: every straight line
+/// across it then leans a little from its ruling. `a` and `b` are the far edge's own ends.
+///
+/// The largest distance of its points to the swept strip, at [`TILT_SAMPLES`] + 1 lines across it
+/// and four places on each: measured there only, not bounded between. `None` where `at` can't
+/// evaluate one or a distance is not a number.
+pub fn tilt(
+    mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>,
+    [from, to]: [f64; 2],
+    [a, b]: [Vec3; 2],
+) -> Option<f64> {
+    let mut worst = 0.0_f64;
+    for i in 0..=TILT_SAMPLES {
+        let f = i as f64 / TILT_SAMPLES as f64;
+        let over = from + (to - from) * f;
+        let edge = at(f)?.0;
+        let far = match i {
+            0 => a,
+            TILT_SAMPLES => b,
+            _ => at(over)?.1,
+        };
+        for v in [0.25, 0.5, 0.75, 1.0] {
+            let point = edge + (far - edge) * v;
+            // The swept strip's nearest point, from the one as far across, a few steps along both
+            // of its directions.
+            let (mut s, mut t) = (f + (over - f) * v, v);
+            for _ in 0..4 {
+                let h = if s > 0.5 { -1e-6 } else { 1e-6 };
+                let ((p, q), (p1, q1)) = (at(s)?, at(s + h)?);
+                let on = p + (q - p) * t;
+                let (u, w) = ((p1 + (q1 - p1) * t - on) * (1.0 / h), q - p);
+                let r = point - on;
+                let (uu, uw, ww) = (u.dot(u), u.dot(w), w.dot(w));
+                let den = uu * ww - uw * uw;
+                if den.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                    return None;
+                }
+                let (ur, wr) = (u.dot(r), w.dot(r));
+                s = (s + (ww * ur - uw * wr) / den).clamp(0.0, 1.0);
+                t = (t + (uu * wr - uw * ur) / den).clamp(0.0, 1.0);
+            }
+            let (p, q) = at(s)?;
+            let off = (point - (p + (q - p) * t)).length();
+            if !off.is_finite() {
+                return None;
+            }
+            worst = worst.max(off);
+        }
+    }
+    Some(worst)
 }
 
 /// The next, longer length tried for an extension up to a target that it missed, short of any
@@ -267,21 +369,74 @@ mod tests {
         assert!((length_between(1e308, 1.6e308) / 1.3e308 - 1.0).abs() < 1e-15);
     }
 
-    /// On the line from (1, 2, 5) to (4, 6, 5), 5 long, in the plane z = 5: a wall from 0.05 before
-    /// the first to 0.05 past the second, 5 up and 5 down. Along the line itself, or with no line,
-    /// there is no plane.
+    /// Two edges along X and, turned by `a` to the left, on from there; rulings to the left overlap,
+    /// to the right they don't, and rulings that agree do neither.
     #[test]
-    fn a_corner_wall_stands_on_its_line() {
-        let (v, m) = (Vec3::new(1.0, 2.0, 5.0), Vec3::new(4.0, 6.0, 5.0));
-        let wall = corner_wall(v, m, Vec3::new(2.0, 0.0, 0.0)).unwrap();
-        let (from, to) = ((0.97, 1.96), (4.03, 6.04));
-        let low = if wall[0].z < 5.0 { 0.0 } else { 10.0 };
-        let want = [(from, low), (to, low), (to, 10.0 - low), (from, 10.0 - low)];
-        for (p, ((x, y), z)) in wall.iter().zip(want) {
-            assert!((*p - Vec3::new(x, y, z)).length() < 1e-12, "{wall:?}");
+    fn strips_overlap_on_the_inside_of_a_corner() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        for a in [1e-6_f64, 0.1, 1.5] {
+            let along = Vec3::new(det::cos(a), det::sin(a), 0.0);
+            let left = Vec3::new(-det::sin(a), det::cos(a), 0.0);
+            assert!(overlap(x, y, along, left), "{a}");
+            assert!(!overlap(x, y * -1.0, along, left * -1.0), "{a}");
         }
-        assert_eq!(corner_wall(v, m, (m - v) * 2.0), None);
-        assert_eq!(corner_wall(v, v, Vec3::new(1.0, 0.0, 0.0)), None);
+        assert!(!overlap(x, y, x, y));
+        assert!(in_one_plane([x, y, x + y, x - y]));
+        assert!(!in_one_plane([x, y, x, Vec3::new(0.0, 1.0, 1e-6)]));
+        assert!(!in_one_plane([x, x, x, y]));
+    }
+
+    /// The line y = 1 to (0, 1), 10 long, and the line that starts at (-a, 1), where a = sin(turn),
+    /// 1 to the left of an edge turned by `turn`: they cross at x = -tan(turn / 2), at every turn
+    /// from a hundred-thousandth of a radian up. A line beside the first crosses it nowhere, nor
+    /// does one that starts past it.
+    #[test]
+    fn far_edges_meet_at_the_bisector_however_blunt_the_corner() {
+        let first = |f: f64| Some(Vec3::new(10.0 * f - 10.0, 1.0, 0.0));
+        for turn in [1e-5_f64, 1e-3, 0.02, 0.5, 1.5] {
+            let (c, s) = (det::cos(turn), det::sin(turn));
+            let second = |f: f64| Some(Vec3::new(10.0 * f * c - s, 10.0 * f * s + c, 0.0));
+            let back = det::tan(turn / 2.0);
+            let (f, g, p) = meeting(first, second).unwrap();
+            assert!(
+                (p - Vec3::new(-back, 1.0, 0.0)).length() < 1e-8,
+                "{turn}: {p:?}"
+            );
+            assert!((10.0 * (1.0 - f) - back).abs() < 1e-8, "{turn}: {f}");
+            assert!((10.0 * g - back).abs() < 1e-8, "{turn}: {g}");
+        }
+        let beside = |f: f64| Some(Vec3::new(10.0 * f, 2.0, 0.0));
+        assert_eq!(meeting(first, beside), None);
+        let past = |f: f64| Some(Vec3::new(1.0 + f, 1.0 + f, 0.0));
+        assert_eq!(meeting(first, past), None);
+        assert_eq!(meeting(first, |_| None), None);
+    }
+
+    /// The edge (t, 0, 0) with rulings to (t, 1, t) sweeps z = x y. With its far edge over the first
+    /// nine tenths only, the line across it at t runs from (t, 0, 0) to (0.9 t, 1, 0.9 t), 0.1 t v
+    /// (1 - v) under that surface: most at its last line's middle, 0.025 along z and
+    /// 0.025 / √(1 + 0.95² + 0.5²) = 0.017038 square to it. Over all of it, it lies on it.
+    #[test]
+    fn a_strip_over_part_of_its_rulings_is_as_far_off_as_its_lines_lean() {
+        let at = |t: f64| Some((Vec3::new(t, 0.0, 0.0), Vec3::new(t, 1.0, t)));
+        let off = tilt(
+            at,
+            [0.0, 0.9],
+            [Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.9, 1.0, 0.9)],
+        )
+        .unwrap();
+        assert!((off - 0.017038).abs() < 2e-4, "{off}");
+        let on = tilt(
+            at,
+            [0.0, 1.0],
+            [Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0)],
+        )
+        .unwrap();
+        assert!(on < 1e-12, "{on}");
+        assert_eq!(
+            tilt(|_| None, [0.0, 1.0], [Vec3::new(0.0, 0.0, 0.0); 2]),
+            None
+        );
     }
 
     #[test]

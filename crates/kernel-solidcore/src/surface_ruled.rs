@@ -15,7 +15,8 @@
 //! where their rulings agree; at a sharp corner of the chain they are mitred (each extended along
 //! its far edge until the two meet, or cut back where they overlap) or rounded (a planar or
 //! conical sector SMLib revolves from one ruling to the other; an inside corner is always cut
-//! back: straight far edges where they meet, any other strips where their faces do, [`cut_back`]).
+//! back: straight far edges where they meet, any other strips where their rulings' ends do
+//! ([`reaches`]) or, too far off there, where their faces do ([`cut_back`])).
 //!
 //! Every strip and corner face is built on its own on the record (each edge a NURBS curve, the
 //! edge's own curve as a NURBS where it stands on the body), and the faces are stitched by SMLib
@@ -205,11 +206,15 @@ fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
 /// What [`cut_back`] says of a corner it refuses, and [`chosen`] knows the refusal by.
 const CANT_CUT: &str = "can't be cut back there";
 
+/// Why the inside corner at `at` is refused.
+fn cant_cut(at: Vec3) -> KernelError {
+    KernelError::Invalid(format!("the strips overlap at the corner at {at} and {CANT_CUT}: try a shorter distance"))
+}
+
 /// The strips' faces (`pieces`, one for each of `strips`) cut back at the inside corners where two of
-/// them overlap and one isn't a plane under a straight edge ([`Joint::Cut`]): each loses what lies
-/// past the other, so that they share the curve from the corner to where their far edges meet. A
-/// strip is cut by the other one as it is, before it was cut itself; two flat strips of one plane by
-/// a wall on the line to where their far edges cross ([`solidcore_ops::ruled_strip::corner_wall`]).
+/// them overlap and don't both end where their far edges meet already ([`Joint::Cut`], see
+/// [`reaches`]): each loses what lies past the other, so that they share the curve from the corner to
+/// where their far edges meet. A strip is cut by the other one as it is, before it was cut itself.
 /// Where the two don't part each other so, or a strip between two corners has nothing of its far
 /// edge left, the corner is refused.
 fn cut_back(pieces: &mut [(Brep, Vec<FaceProv>)], strips: &[Strip], joints: &[Joint], body: &Body, tolerance: f64) -> Result<()> {
@@ -222,25 +227,23 @@ fn cut_back(pieces: &mut [(Brep, Vec<FaceProv>)], strips: &[Strip], joints: &[Jo
     if corners.is_empty() {
         return Ok(());
     }
-    let refuse = |at: Vec3| KernelError::Invalid(format!("the strips overlap at the corner at {at} and {CANT_CUT}: try a shorter distance"));
     let whole: Vec<Body> = pieces.iter().map(|p| sheet_of(vec![p.clone()], false, &[body])).collect::<Result<_>>()?;
     let mut cut = whole.clone();
     let mut by = std::collections::BTreeSet::new();
     for &(a, b, at) in &corners {
         let (Some(sa), Some(sb)) = (strips.get(a), strips.get(b)) else { return Err(KernelError::Failed("ruled surface: a corner".into())) };
-        let wall = flat_wall(sa, sb, at, tolerance)?.map(|w| sheet_of(vec![(w, vec![record::generated(vec![])])], false, &[])).transpose()?;
         for (k, other, strip) in [(a, b, sa), (b, a, sb)] {
             // Two strips that meet at both of their ends are cut there by one another at once.
-            if wall.is_none() && !by.insert((k, other)) {
+            if !by.insert((k, other)) {
                 continue;
             }
-            let (Some(own), Some(sheet), Some(keep)) = (cut.get_mut(k), wall.as_ref().or_else(|| whole.get(other)), point(&strip.base, 0.5)) else {
+            let (Some(own), Some(sheet), Some(keep)) = (cut.get_mut(k), whole.get(other), point(&strip.base, 0.5)) else {
                 return Err(KernelError::Failed("ruled surface: a corner".into()));
             };
             if k == other {
-                return Err(refuse(at));
+                return Err(cant_cut(at));
             }
-            *own = crate::surface_trim::trim_sheet_keep(own, sheet, TrimKeep::Regions(&[keep])).map_err(|_| refuse(at))?;
+            *own = crate::surface_trim::trim_sheet_keep(own, sheet, TrimKeep::Regions(&[keep])).map_err(|_| cant_cut(at))?;
         }
     }
     // Each strip is still one face, without its own corner past every cut and with those it keeps;
@@ -263,7 +266,7 @@ fn cut_back(pieces: &mut [(Brep, Vec<FaceProv>)], strips: &[Strip], joints: &[Jo
         let common = new_ends(a).iter().filter(|p| near(new_ends(b), **p)).count();
         let whole_edges = [a, b].iter().all(|k| new_ends(*k).len() >= corners.iter().filter(|c| c.0 == *k || c.1 == *k).count());
         if common < between || !whole_edges {
-            return Err(refuse(at));
+            return Err(cant_cut(at));
         }
         for k in [a, b] {
             let (Some(strip), Some(own), Some(piece)) = (strips.get(k), cut.get(k), pieces.get_mut(k)) else { continue };
@@ -271,7 +274,7 @@ fn cut_back(pieces: &mut [(Brep, Vec<FaceProv>)], strips: &[Strip], joints: &[Jo
             let cut_at = |j: usize| corners.iter().any(|c| c.1 == j);
             let right = |(j, end): &(usize, End)| has(own, end.at) && has(own, end.top) != cut_at(*j);
             if own.face_count() != 1 || !ends.iter().all(right) {
-                return Err(refuse(at));
+                return Err(cant_cut(at));
             }
             piece.0 = own.record().clone();
         }
@@ -279,20 +282,87 @@ fn cut_back(pieces: &mut [(Brep, Vec<FaceProv>)], strips: &[Strip], joints: &[Jo
     Ok(())
 }
 
-/// The wall that cuts two flat strips of one plane apart at the inside corner `at`
-/// ([`solidcore_ops::ruled_strip::corner_wall`]), or `None` for strips that aren't flat or whose far
-/// edges don't cross (their planes meet along a line, where each strip cuts the other).
-fn flat_wall(a: &Strip, b: &Strip, at: Vec3, tolerance: f64) -> Result<Option<Brep>> {
-    if !(a.planar && b.planar) {
-        return Ok(None);
+/// Which of its rulings' ends a strip's far edge runs over, from the parameter `over[0]` to
+/// `over[1]`, and where it starts and ends: all of them, from corner to corner, but at an inside
+/// corner where the strip ends together with its neighbour (`met`).
+#[derive(Clone, Copy)]
+struct Reach {
+    over: [f64; 2],
+    ends: [Vec3; 2],
+    met: bool,
+}
+
+impl Reach {
+    fn whole(s: &Sampled, d: f64) -> Reach {
+        Reach { over: [0.0, 1.0], ends: s.corners(d), met: false }
     }
-    let far = |s: &Strip| spline_curve(&hpoints(&s.top), s.top.knots.clone()).map(|(c, _)| c);
-    let crossings = solidcore_ops::curve::crossings(&far(a)?, &far(b)?, None, tolerance)
-        .map_err(|e| KernelError::Failed(format!("ruled surface: where two far edges cross: {e}")))?;
-    // The crossing nearest the corner: the last along the strip that ends there.
-    let Some(meet) = crossings.last().map(|c| c.on_a) else { return Ok(None) };
-    let Some(wall) = solidcore_ops::ruled_strip::corner_wall(a3(at), meet, a3(a.end.tangent)) else { return Ok(None) };
-    polygon(&wall.map(|p| Vec3::new(p[0], p[1], p[2])), tolerance).map(Some)
+
+    /// The parameter of the ruling's end that the far edge passes a fraction `f` of its way.
+    fn along(&self, f: f64) -> f64 {
+        let [from, to] = self.over;
+        from + (to - from) * f
+    }
+}
+
+/// How far each strip's far edge reaches ([`Reach`]): where two strips overlap at an inside corner
+/// ([`solidcore_ops::ruled_strip::overlap`]), not both under straight edges (which are mitred), both
+/// end where their rulings' ends meet ([`solidcore_ops::ruled_strip::meeting`]).
+///
+/// Two strips in one plane are then exactly what is left of them past one another. Any others lean
+/// a little from their rulings, most at the corner; they do so only where that takes them no farther
+/// than half of `tol` off the strips their rulings sweep
+/// ([`solidcore_ops::ruled_strip::tilt`]; the other half is their far edges' to use, [`followed`]).
+/// Where it would take one farther, the corner that moves its far edge's end most is left to
+/// [`cut_back`] instead, as are corners where the ends don't meet. A strip between two corners with nothing of its far edge left is refused.
+fn reaches(rulings: &[Rulings], sampled: &[Sampled], closed: bool, d: f64, tol: f64) -> Result<Vec<Reach>> {
+    use solidcore_ops::ruled_strip as strip;
+    let n = rulings.len();
+    let mut corners: Vec<(usize, usize, bool, [f64; 2], Vec3)> = Vec::new();
+    for a in 0..if closed { n } else { n.saturating_sub(1) } {
+        let b = (a + 1) % n;
+        let (Some(ra), Some(rb), Some(sa), Some(sb)) = (rulings.get(a), rulings.get(b), sampled.get(a), sampled.get(b)) else { continue };
+        let (end, start) = (&sa.last, &sb.first);
+        let overlap = strip::overlap(a3(end.1), a3(end.3), a3(start.1), a3(start.3));
+        if a == b || !overlap || (sa.line(ra.base) && sb.line(rb.base)) {
+            continue;
+        }
+        let ends = |r: &Rulings, f: f64| r.end_at(f).ok().map(a3);
+        let Some((over, [x, y, z])) = strip::meeting(|f| ends(ra, f), |f| ends(rb, f)) else { continue };
+        let flat = sa.planar && sb.planar && strip::in_one_plane([end.1, end.3, start.1, start.3].map(a3));
+        corners.push((a, b, flat, over, Vec3::new(x, y, z)));
+    }
+    loop {
+        let mut out: Vec<Reach> = sampled.iter().map(|s| Reach::whole(s, d)).collect();
+        for (a, b, _, [to, from], p) in &corners {
+            if let Some(r) = out.get_mut(*a) {
+                (r.over[1], r.ends[1], r.met) = (*to, *p, true);
+            }
+            if let Some(r) = out.get_mut(*b) {
+                (r.over[0], r.ends[0], r.met) = (*from, *p, true);
+            }
+        }
+        for (a, b, ..) in &corners {
+            for k in [a, b] {
+                if out.get(*k).is_some_and(|r| r.over[0] >= r.over[1]) {
+                    return Err(cant_cut(sampled.get(*b).map_or(Vec3::ZERO, |s| s.first.0)));
+                }
+            }
+        }
+        // Of the first strip that leans too far, the corner that moves its far edge's end most.
+        let far_off = |k: usize| {
+            let (Some(r), Some(ru)) = (out.get(k), rulings.get(k)) else { return false };
+            let at = |f: f64| Some((a3(point(ru.base, f)?), a3(ru.end_at(f).ok()?)));
+            !strip::tilt(at, r.over, r.ends.map(a3)).is_some_and(|far| far <= 0.5 * tol)
+        };
+        let moved = |k: usize, (a, _, _, [to, from], _): &(usize, usize, bool, [f64; 2], Vec3)| if *a == k { 1.0 - to } else { *from };
+        let worst = (0..n).find_map(|k| {
+            let own = corners.iter().enumerate().filter(|(_, (a, b, flat, ..))| (*a == k || *b == k) && !flat);
+            let (i, _) = own.max_by(|x, y| moved(k, x.1).total_cmp(&moved(k, y.1)))?;
+            far_off(k).then_some(i)
+        });
+        let Some(i) = worst else { return Ok(out) };
+        corners.remove(i);
+    }
 }
 
 /// The chain picked by `at`, each edge's rulings read, and its strips with their far edges (the
@@ -461,13 +531,18 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
         sampled.iter().zip(&bases).map(|(s, base)| s.affine.as_ref().map(|m| mapped(base, |p| m.apply(p)))).collect();
     // The free strips that follow their rulings' ends, each on its own.
     let tol = if let Follow::Within(tol) = follow { tol } else { solidcore_ops::ruled_strip::far_tolerance(body.size(), d) };
+    let reaches = reaches(&rulings_on(&bases, &sides, &field), &sampled, closed, d, tol)?;
     let mut follows = false;
-    for (k, (s, side)) in sampled.iter().zip(&sides).enumerate() {
-        if follow == Follow::Smoother || s.affine.is_some() || handles.get(k).is_some_and(Option::is_some) {
+    for (k, ((s, side), reach)) in sampled.iter().zip(&sides).zip(&reaches).enumerate() {
+        let (Some(base), Some(top)) = (bases.get_mut(k), known.get_mut(k)) else { continue };
+        // An exact strip that ends together with its neighbour isn't its edge's image any more.
+        let ended = s.affine.is_some() && reach.met && !s.line(base);
+        if ended {
+            *top = None;
+        } else if follow == Follow::Smoother || s.affine.is_some() || handles.get(k).is_some_and(Option::is_some) {
             continue;
         }
-        let (Some(base), Some(top)) = (bases.get_mut(k), known.get_mut(k)) else { continue };
-        let strip = match (followed(base, *side, &field, s, tol), follow) {
+        let strip = match (followed(base, *side, &field, reach, if reach.met { 0.5 * tol } else { tol }), follow) {
             (Ok((_, _, false)), Follow::Within(_)) => {
                 return Err(KernelError::Invalid(format!(
                     "the strip's far edge can't be made to follow its rulings within {tol} mm: try a shorter distance or a smaller angle"
@@ -484,7 +559,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
     // The rest, on handles or smoother, are solved together along the chain.
     let mut index = 0;
     let mut fars = Vec::with_capacity(n);
-    for (k, (ru, s)) in rulings_on(&bases, &sides, &field).into_iter().zip(&sampled).enumerate() {
+    for (k, ((ru, s), reach)) in rulings_on(&bases, &sides, &field).into_iter().zip(&sampled).zip(&reaches).enumerate() {
         let given = handles.get(k).cloned().flatten();
         if s.affine.is_some() && given.is_some() {
             return Err(KernelError::Invalid(format!("edge {} of the chain has an exact strip: it takes no far-curve handles", k + 1)));
@@ -497,16 +572,16 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
         if given.as_ref().is_some_and(|g| g.len() + 2 != count) {
             return Err(KernelError::Invalid(format!("edge {} of the chain takes {} far-curve handles", k + 1, count.saturating_sub(2))));
         }
-        let (start, [a, b]) = (index, s.corners(d));
+        let start = index;
         if given.is_none() {
             index += count.saturating_sub(2);
         }
-        fars.push(Some(Far { rulings: ru, a, b, given, index: start }));
+        fars.push(Some(Far { rulings: ru, reach: *reach, given, index: start }));
     }
     let tops = far_curves(&fars, &known, &smooth, false)?;
     let mut strips = Vec::with_capacity(n);
     let mut free = Vec::with_capacity(n);
-    for (k, s) in sampled.iter().enumerate() {
+    for (k, (s, reach)) in sampled.iter().zip(&reaches).enumerate() {
         let base = bases.get(k).cloned().ok_or_else(|| KernelError::Failed("ruled surface: an edge".into()))?;
         let top = known
             .get(k)
@@ -531,7 +606,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
             }
         }
         free.push(s.affine.is_none());
-        strips.push(Strip::new(base, top, s, d));
+        strips.push(Strip::new(base, top, s, reach));
     }
     Ok(Plan { chain, closed, mode, eps, strips, free, follows })
 }
@@ -542,8 +617,7 @@ fn folds(base: &CurveN<4>, top: &CurveN<4>) -> Option<bool> {
     solidcore_ops::ruled_strip::strip_folds(|f| Some((a3(point_tangent(base, f)?.1), a3(point_tangent(top, f)?.1))))
 }
 
-/// The free strip on `base` (beside `side`'s face, its rulings read as `s`) that follows its
-/// rulings' ends: `base` with its spans halved (exact knot insertion, the same curve) until the far
+/// The free strip on `base` (beside `side`'s face) that follows its rulings' ends, those `reach` says: `base` with its spans halved (exact knot insertion, the same curve) until the far
 /// curve fitted to those ends on its knots ([`far_curves`], close) passes within `tol` of them as
 /// the kernel measures it ([`solidcore_ops::ruled_strip::strays`]); that far curve; and whether it
 /// does. Not where [`solidcore_ops::ruled_strip::MAX_HALVINGS`] rounds, or [`MAX_FREE`] control
@@ -553,17 +627,16 @@ fn followed(
     base: &CurveN<4>,
     (face, forward, face_left): (&ExactSurface, bool, bool),
     field: &Field,
-    s: &Sampled,
+    reach: &Reach,
     tol: f64,
 ) -> Result<(CurveN<4>, CurveN<4>, bool)> {
     let fail = || KernelError::Failed("ruled surface: a far curve".into());
-    let [a, b] = s.corners(field.distance);
     let mut base = base.clone();
     let mut round = 0;
     loop {
-        let far = [Some(Far { rulings: Rulings { base: &base, face, forward, face_left, field }, a, b, given: None, index: 0 })];
+        let far = [Some(Far { rulings: Rulings { base: &base, face, forward, face_left, field }, reach: *reach, given: None, index: 0 })];
         let top = far_curves(&far, &[None], &[false], true)?.pop().flatten().ok_or_else(fail)?;
-        let ends = |f: f64| Some((a3(point(&top, f)?), a3(far.iter().flatten().next()?.rulings.end_at(f).ok()?)));
+        let ends = |f: f64| Some((a3(point(&top, f)?), a3(far.iter().flatten().next()?.end_at(f).ok()?)));
         let near = !solidcore_ops::ruled_strip::strays(tol, ends).ok_or_else(fail)?;
         if near || round >= solidcore_ops::ruled_strip::MAX_HALVINGS || 2 * base.ctrl.len() > MAX_FREE {
             return Ok((base, top, near));
@@ -819,6 +892,11 @@ impl Sampled {
         Ok(Sampled { first, last, planar, affine: affine(&samples, d, eps) })
     }
 
+    /// Whether the strip on `base` is the plane under a straight edge.
+    fn line(&self, base: &CurveN<4>) -> bool {
+        self.planar && self.affine.is_some() && base.degree == 1 && base.ctrl.len() == 2
+    }
+
     /// Where the first and the last ruling end, `d` long: the far corners of the strip.
     fn corners(&self, d: f64) -> [Vec3; 2] {
         [self.first, self.last].map(|(p, _, _, r)| p + r * d)
@@ -896,12 +974,11 @@ fn rational_basis(c: &CurveN<4>, t: f64) -> Option<Vec<(usize, [f64; 3])>> {
     )
 }
 
-/// One strip's far curve in the solve: its edge's NURBS and readings, its corners, and its interior
+/// One strip's far curve in the solve: its edge's NURBS and readings, its reach, and its interior
 /// control points: given (fixed) or unknowns starting at `index` in the solve's vector.
 struct Far<'a> {
     rulings: Rulings<'a>,
-    a: Vec3,
-    b: Vec3,
+    reach: Reach,
     given: Option<Vec<Vec3>>,
     index: usize,
 }
@@ -915,14 +992,19 @@ impl Far<'_> {
     fn slot(&self, i: usize) -> Result<std::result::Result<usize, Vec3>> {
         let n = self.count();
         Ok(if i == 0 {
-            Err(self.a)
+            Err(self.reach.ends[0])
         } else if i + 1 == n {
-            Err(self.b)
+            Err(self.reach.ends[1])
         } else if let Some(g) = &self.given {
             Err(*g.get(i - 1).ok_or_else(|| KernelError::Invalid("a ruled surface's far-curve handles are fewer than its control points".into()))?)
         } else {
             Ok(self.index + i - 1)
         })
+    }
+
+    /// Where the far curve should be a fraction `f` of its way.
+    fn end_at(&self, f: f64) -> Result<Vec3> {
+        self.rulings.end_at(self.reach.along(f))
     }
 
     /// The edge's speed (by its parameter) a fraction `f` of the way along.
@@ -1052,7 +1134,7 @@ fn far_curves(fars: &[Option<Far>], exact: &[Option<CurveN<4>>], smooth: &[bool]
         for i in 0..count {
             let g = c.knots.iter().skip(i + 1).take(c.degree).sum::<f64>() / c.degree.max(1) as f64;
             let f = ((g - t0) / (t1 - t0)).clamp(0.0, 1.0);
-            sys.row(&terms(g, 0, 1.0)?, far.rulings.end_at(f)?, W_CLOSE);
+            sys.row(&terms(g, 0, 1.0)?, far.end_at(f)?, W_CLOSE);
         }
         let spans: Vec<(f64, f64)> = c.knots.windows(2).filter(|w| w[1] > w[0] && w[0] >= t0 && w[1] <= t1).map(|w| (w[0], w[1])).collect();
         if close {
@@ -1060,7 +1142,7 @@ fn far_curves(fars: &[Option<Far>], exact: &[Option<CurveN<4>>], smooth: &[bool]
             for (a, z) in spans {
                 for q in 0..CLOSE_PER_SPAN {
                     let t = a + (z - a) * (q as f64 + 0.5) / CLOSE_PER_SPAN as f64;
-                    sys.row(&terms(t, 0, 1.0)?, far.rulings.end_at(((t - t0) / (t1 - t0)).clamp(0.0, 1.0))?, W_CLOSE);
+                    sys.row(&terms(t, 0, 1.0)?, far.end_at(((t - t0) / (t1 - t0)).clamp(0.0, 1.0))?, W_CLOSE);
                 }
             }
             continue;
@@ -1076,9 +1158,9 @@ fn far_curves(fars: &[Option<Far>], exact: &[Option<CurveN<4>>], smooth: &[bool]
             }
         }
         // Each end leaving along the chord, at the edge's speed there.
-        if let Some((d0, d1)) = end_directions(far.a, far.b) {
+        if let Some((d0, d1)) = end_directions(far.reach.ends[0], far.reach.ends[1]) {
             let (s0, s1) = (far.speed(0.0), far.speed(1.0));
-            let reach = far.a.dist(far.b) / length;
+            let reach = far.reach.ends[0].dist(far.reach.ends[1]) / length;
             sys.row(&terms(t0, 1, 1.0)?, d0 * (s0 * reach), W_TANGENT * length * length);
             sys.row(&terms(t1, 1, 1.0)?, d1 * (s1 * reach), W_TANGENT * length * length);
         }
@@ -1228,18 +1310,19 @@ struct Strip {
 
 impl Strip {
     /// The strip on `base` from its far curve `top` (on the base's knots and weights), as `sampled`
-    /// read the rulings along it.
-    fn new(base: CurveN<4>, top: CurveN<4>, sampled: &Sampled, d: f64) -> Strip {
+    /// read the rulings along it and `reach` says where that curve ends.
+    fn new(base: CurveN<4>, top: CurveN<4>, sampled: &Sampled, reach: &Reach) -> Strip {
         let (first, last) = (sampled.first, sampled.last);
         let kind = if sampled.planar { Kind::Plane { o: first.0, t: first.1, r: first.3 } } else { Kind::Ruled };
-        let line = sampled.planar && base.degree == 1 && base.ctrl.len() == 2 && sampled.affine.is_some();
+        let line = sampled.line(&base);
         let tangent = |f: f64| point_tangent(&top, f).and_then(|(_, t)| t.normalized()).unwrap_or(first.1);
-        let end = |(p, t, n, r): (Vec3, Vec3, Vec3, Vec3), tan: Vec3| End { at: p, ruling: r, top: p + r * d, along: t, tangent: tan, normal: n };
+        let end = |(p, t, n, r): Reading, top: Vec3, tan: Vec3| End { at: p, ruling: r, top, along: t, tangent: tan, normal: n };
         let cone = match sampled.affine {
-            Some(Affine::Radial { c, a, scale, .. }) if !sampled.planar && (scale - 1.0).abs() > 1e-12 => Some((c, a)),
+            Some(Affine::Radial { c, a, scale, .. }) if !sampled.planar && !reach.met && (scale - 1.0).abs() > 1e-12 => Some((c, a)),
             _ => None,
         };
-        Strip { start: end(first, tangent(0.0)), end: end(last, tangent(1.0)), base, top, kind, line, planar: sampled.planar, cone }
+        let [from, to] = reach.ends;
+        Strip { start: end(first, from, tangent(0.0)), end: end(last, to, tangent(1.0)), base, top, kind, line, planar: sampled.planar, cone }
     }
 
     /// The strip's face on its own: the base edge, up the end side (`up_end`, points from the
@@ -1522,8 +1605,8 @@ enum Joint {
     /// Mitred: the edge from the vertex to where the strips' far edges meet (`m`); a curved strip
     /// keeps its own side edge and gets a triangle up to `m` (its own side's top given).
     Mitre { at: Vec3, m: Vec3, incoming: Option<Vec3>, outgoing: Option<Vec3> },
-    /// Cut back: strips that overlap at an inside corner and aren't both planes under straight
-    /// edges, each made to its own side edge (to `incoming`, `outgoing`) and then cut where the two
+    /// Cut back: strips that overlap at an inside corner, aren't both planes under straight edges
+    /// and don't end together already ([`reaches`]), each made to its own side edge (to `incoming`, `outgoing`) and then cut where the two
     /// meet ([`cut_back`]).
     Cut { at: Vec3, incoming: Vec3, outgoing: Vec3 },
     /// Rounded: each strip's own side edge (to `incoming`, `outgoing`), and the sector SMLib
@@ -1562,10 +1645,10 @@ impl Joint {
         // straight, else where the strips do. Whether it is inside is read from the edges at the
         // corner: a far edge fitted to its rulings' ends has its tangent only to the fit's
         // tolerance, and a smoother one may point anywhere (#40960).
-        let inside = eb.ruling.dot(ea.along) - ea.ruling.dot(eb.along) < -1e-9;
+        let inside = solidcore_ops::ruled_strip::overlap(a3(ea.along), a3(ea.ruling), a3(eb.along), a3(eb.ruling));
         if inside && !(a.line && b.line) {
-            // So blunt a corner that the far edges end within the strips' tolerance of each other:
-            // there is nothing to cut, and strips so nearly one can't cut each other.
+            // Both end where their far edges meet already ([`reaches`]), or the corner is so blunt
+            // that they end within the strips' tolerance of each other.
             if ea.top.dist(eb.top) <= eps * 1e3 {
                 return Ok(Joint::Shared { at: vertex, top: (ea.top + eb.top) * 0.5 });
             }
@@ -2029,7 +2112,8 @@ mod tests {
         };
         let ends = Sampled { first: reading(0.0), last: reading(1.0), planar: false, affine: None };
         let (start, end) = (ends.first.0, ends.last.0);
-        let strip = Strip::new(foot.clone(), mapped(&foot, |p| p + up), &ends, 20.0);
+        let reach = Reach { over: [0.0, 1.0], ends: [start + up, end + up], met: false };
+        let strip = Strip::new(foot.clone(), mapped(&foot, |p| p + up), &ends, &reach);
         let face = strip.face(&[start, start + up], &[end, end + up], start + up, end + up, 1e-6).unwrap();
         sheet_of(vec![(face, vec![record::generated(vec![])])], true, &[]).unwrap()
     }
@@ -2377,7 +2461,8 @@ mod tests {
     /// A short edge between two inside corners: its strip is cut back from both ends, and past a width
     /// of 8.944 nothing of its far edge is left (its neighbours' far edges cross it in the wrong order),
     /// so that the strips beside it would run into one another. 5 wide the three are cut back; 15 wide
-    /// the corner is refused by its place, not built on smoother strips.
+    /// the corner is refused by its place, not built on smoother strips. Flat strips reach as far
+    /// sideways at 5.749, and are refused at 7.
     #[test]
     fn a_strip_used_up_between_two_inside_corners_is_refused() {
         let spans = [
@@ -2396,8 +2481,10 @@ mod tests {
             face: None,
         };
         assert_strips(&b, &spans, false, &leaning(5.0), angle, "5 wide");
-        let e = ruled_surface(&b, &at, &leaning(15.0)).unwrap_err().to_string();
-        assert!(e.contains("overlap at the corner at [17.") && e.contains(CANT_CUT), "{e}");
+        for r in [leaning(15.0), Ruled { mode: RuledMode::Normal, ..leaning(7.0) }] {
+            let e = ruled_surface(&b, &at, &r).unwrap_err().to_string();
+            assert!(e.contains("overlap at the corner at [17.") && e.contains(CANT_CUT), "{r:?}: {e}");
+        }
     }
 
     /// Whether a corner is inside is the edges' to say: on smoother strips, whose far edges point
@@ -2415,8 +2502,129 @@ mod tests {
             let plan = planned(&b, &at, &r, &[], follow).unwrap();
             let [first, second] = plan.strips.as_slice() else { panic!("two strips: {}", plan.strips.len()) };
             let joint = Joint::new(Some(first), Some(second), &plan.mode, r.corners, plan.eps).unwrap();
-            assert!(matches!(joint, Joint::Cut { .. }), "followed: {}", plan.follows);
+            assert!(matches!(joint, Joint::Cut { .. } | Joint::Shared { .. }), "followed: {}", plan.follows);
         }
+    }
+
+    /// The two halves of a gentle wave, 20 long each, that turn by `turn` degrees to the left where
+    /// they meet.
+    fn almost_smooth(turn: f64) -> [[(f64, f64); 4]; 2] {
+        let (s, c) = (turn.to_radians().det_sin(), turn.to_radians().det_cos());
+        [[(-20.0, -2.7), (-13.0, -1.5), (-7.0, 0.0), (0.0, 0.0)], [(0.0, 0.0), (7.0 * c, 7.0 * s), (13.0, 13.0 * s - 1.5), (20.0, 20.0 * s - 2.7)]]
+    }
+
+    /// Strips `width` wide off the top edges of `spans`, `degrees` from the wall's normal, on the
+    /// side that is inside their first corner, which turns to the left.
+    fn on_the_inside(b: &Body, spans: &[[(f64, f64); 4]], width: f64, degrees: f64) -> Ruled {
+        let angle = degrees.to_radians();
+        let mode = if degrees == 0.0 { RuledMode::Normal } else { RuledMode::Angle { angle, reference: None } };
+        let middle = cubic(&spans[0], 0.5).0;
+        let inside =
+            [false, true].map(|flip| Ruled { distance: width, mode, flip, corners: RuledCorners::Round, face: None }).into_iter().find(|r| {
+                let up = if r.flip { angle + PI } else { angle };
+                let one = ruled_surface(b, &[Vec3::new(middle.x, middle.y, 20.0)], r).unwrap();
+                side_of(&one, &spans[..1], width, up) * up.det_cos() > 0.0
+            });
+        inside.expect("one of the two sides is inside")
+    }
+
+    /// Curves that miss being tangent by a fraction of a degree to three: the strips overlap by
+    /// 0.0002 to 0.16 at their ends, too little or at too flat an angle for one to be cut by the other.
+    /// They end where their far edges meet, share that side, and have the area they should.
+    #[test]
+    fn strips_at_almost_smooth_inside_corners_end_where_their_far_edges_meet() {
+        for turn in [0.2, 1.0, 3.0] {
+            let spans = almost_smooth(turn);
+            assert!((corner_turn(&spans[0], &spans[1]).to_degrees() - turn).abs() < 1e-9);
+            let b = wall(&spans, false);
+            for degrees in [0.0, 50.0] {
+                for width in [0.05, 1.0, 3.0] {
+                    let r = on_the_inside(&b, &spans, width, degrees);
+                    assert_strips(&b, &spans, false, &r, degrees.to_radians(), &format!("turned {turn}, {degrees} degrees, {width} wide"));
+                }
+            }
+        }
+    }
+
+    /// A curve 2 long between two others, turning by a degree at both of its ends: its strip ends
+    /// where it meets its neighbours at both.
+    #[test]
+    fn a_short_strip_between_two_almost_smooth_corners_meets_both_neighbours() {
+        let on = |(x, y): (f64, f64), degrees: f64, l: f64| {
+            let a = degrees.to_radians();
+            (x + l * a.det_cos(), y + l * a.det_sin())
+        };
+        let (p, q) = ((0.0, 0.0), on((0.0, 0.0), 0.5, 2.0));
+        let spans = [
+            [(-20.0, -2.7), (-13.0, -1.5), (-7.0, 0.0), p],
+            [p, on(p, 1.0, 0.7), on(q, 0.0, -0.7), q],
+            [q, on(q, 1.0, 7.0), (15.0, -1.0), (22.0, -2.5)],
+        ];
+        for k in 0..2 {
+            assert!((corner_turn(&spans[k], &spans[k + 1]).to_degrees() - 1.0).abs() < 1e-9, "{k}");
+        }
+        let b = wall(&spans, false);
+        for degrees in [0.0, 50.0] {
+            for width in [0.3, 3.0] {
+                let r = on_the_inside(&b, &spans, width, degrees);
+                assert_strips(&b, &spans, false, &r, degrees.to_radians(), &format!("{degrees} degrees, {width} wide"));
+            }
+        }
+    }
+
+    /// How far strips leaning by 50 degrees that end together lie off the ones their rulings sweep,
+    /// measured apart from the kernel: a swept strip's points at the height z over the wall are
+    /// z / tan 50° from its curve, square to it. At a corner of one degree they end together, within
+    /// the tolerance every strip that follows its rulings has ([`solidcore_ops::ruled_strip::far_tolerance`]);
+    /// at one of 50 degrees that would take them farther off, so they are cut by one another.
+    #[test]
+    fn strips_that_end_together_stay_within_the_tolerance_of_their_rulings() {
+        let sharp = [[(0.0, 0.0), (10.0, 3.0), (20.0, 3.0), (30.0, 0.0)], [(30.0, 0.0), (36.0, 4.0), (48.0, 6.0), (60.0, 2.0)]];
+        for (spans, width, together) in [(almost_smooth(1.0), 3.0, true), (sharp, 4.0, false)] {
+            let b = wall(&spans, false);
+            let r = on_the_inside(&b, &spans, width, 50.0);
+            let at = spans.map(|s| cubic(&s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0));
+            let plan = planned(&b, &at, &r, &[], Follow::OrSmoother).unwrap();
+            let [first, second] = plan.strips.as_slice() else { panic!("two strips: {}", plan.strips.len()) };
+            let joint = Joint::new(Some(first), Some(second), &plan.mode, r.corners, plan.eps).unwrap();
+            assert_eq!(matches!(joint, Joint::Shared { .. }), together, "{width} wide");
+            assert_eq!(matches!(joint, Joint::Cut { .. }), !together, "{width} wide");
+            if !together {
+                continue;
+            }
+            let tol = solidcore_ops::ruled_strip::far_tolerance(b.size(), width);
+            let mut worst = 0.0f64;
+            for (strip, span) in plan.strips.iter().zip(&spans) {
+                let curve: Vec<Vec2> = (0..=4000).map(|i| cubic(span, f64::from(i) / 4000.0).0).collect();
+                for i in 0..=32 {
+                    let f = f64::from(i) / 32.0;
+                    let (near, far) = (point(&strip.base, f).unwrap(), point(&strip.top, f).unwrap());
+                    for v in [0.25, 0.5, 0.75, 1.0] {
+                        let p = near + (far - near) * v;
+                        let (out, up) = (curve.iter().map(|q| q.dist(Vec2::new(p.x, p.y))).fold(f64::MAX, f64::min), (p.z - 20.0).abs());
+                        let (s, c) = (50f64.to_radians().det_sin(), 50f64.to_radians().det_cos());
+                        // Square to the swept strip, which rises by tan 50° outwards.
+                        worst = worst.max((out * s - up * c).abs());
+                    }
+                }
+            }
+            assert!(worst < tol, "{worst} mm off, the tolerance is {tol}");
+        }
+    }
+
+    /// A corner that can't be cut back is refused even where smoother strips could be: the second
+    /// curve is short, and the first one's strip, 6 wide, passes over all of it, so their far edges
+    /// meet nowhere. The smoother strips' do, and those can be cut, but they aren't what was asked.
+    #[test]
+    fn a_refused_corner_is_not_built_on_smoother_strips() {
+        let spans = [[(-13.11, 0.0), (-9.54, -2.89), (-4.22, 1.79), (0.0, 0.0)], [(0.0, 0.0), (1.04, 0.69), (1.74, 1.77), (1.95, 3.0)]];
+        let b = wall(&spans, false);
+        let r = on_the_inside(&b, &spans, 6.0, 50.0);
+        let at = spans.map(|s| cubic(&s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0));
+        let smoother = built(&b, &r, planned(&b, &at, &r, &[], Follow::Smoother).unwrap()).expect("the smoother strips can be cut");
+        assert_eq!(smoother.crossed_face_loops().unwrap(), 0);
+        let e = ruled_surface(&b, &at, &r).unwrap_err().to_string();
+        assert!(e.contains(CANT_CUT), "{e}");
     }
 
     /// Edges that meet almost smoothly, turning by 1e-5 rad towards the strips: a strip 1 wide

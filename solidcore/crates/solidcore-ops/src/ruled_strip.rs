@@ -50,13 +50,47 @@ pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
     kernel::cut_away(vec(step), vec(direction), eps)
 }
 
-/// The corners of a flat wall that cuts two overlapping strips of one plane apart at the corner
-/// `vertex`, `meet` where their far edges cross and `along` a direction in the plane across the line
-/// between ([`kernel::corner_wall`]). `None` where they give no plane.
+/// Whether two strips overlap at a corner, from the unit direction of each edge there and its unit
+/// ruling ([`kernel::overlap`]).
 #[must_use]
-pub fn corner_wall(vertex: [f64; 3], meet: [f64; 3], along: [f64; 3]) -> Option<[[f64; 3]; 4]> {
-    let wall = kernel::corner_wall(vec(vertex), vec(meet), vec(along))?;
-    Some(wall.map(|p| [p.x, p.y, p.z]))
+pub fn overlap(
+    along_a: [f64; 3],
+    ruling_a: [f64; 3],
+    along_b: [f64; 3],
+    ruling_b: [f64; 3],
+) -> bool {
+    kernel::overlap(vec(along_a), vec(ruling_a), vec(along_b), vec(ruling_b))
+}
+
+/// Whether four unit directions lie in one plane ([`kernel::in_one_plane`]).
+#[must_use]
+pub fn in_one_plane(dirs: [[f64; 3]; 4]) -> bool {
+    kernel::in_one_plane(dirs.map(vec))
+}
+
+/// Where the curve `first`, followed back from its end, meets `second`, followed on from its start:
+/// both parameters (from 0 to 1) and the point ([`kernel::meeting`]). `None` where they don't.
+pub fn meeting(
+    mut first: impl FnMut(f64) -> Option<[f64; 3]>,
+    mut second: impl FnMut(f64) -> Option<[f64; 3]>,
+) -> Option<([f64; 2], [f64; 3])> {
+    let (s, t, p) = kernel::meeting(|f| first(f).map(vec), |f| second(f).map(vec))?;
+    Some(([s, t], [p.x, p.y, p.z]))
+}
+
+/// How far a strip lies off the one its rulings sweep when its far edge, from `ends[0]` to
+/// `ends[1]`, runs over the part `over` of the rulings' ends only, `at(f)` giving the edge's point
+/// and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::tilt`]: sampled, not bounded).
+pub fn tilt(
+    mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>,
+    over: [f64; 2],
+    ends: [[f64; 3]; 2],
+) -> Option<f64> {
+    kernel::tilt(
+        |f| at(f).map(|(a, b)| (vec(a), vec(b))),
+        over,
+        ends.map(vec),
+    )
 }
 
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).
