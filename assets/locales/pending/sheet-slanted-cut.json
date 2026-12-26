@@ -1,0 +1,26 @@
+{
+  "en": {
+    "diagnostic.sheet_slanted_cut": "`{body}`: {feature} is not square to the sheet. Sheet metal is cut square through its thickness, so this removes more material than the slanted cut shows"
+  },
+  "de": {
+    "diagnostic.sheet_slanted_cut": "`{body}`: {feature} steht nicht rechtwinklig zum Blech. Blech wird rechtwinklig durch seine Dicke geschnitten, deshalb entfernt dies mehr Material, als der schräge Schnitt zeigt"
+  },
+  "ja": {
+    "diagnostic.sheet_slanted_cut": "`{body}`: {feature} は板金に対して直角ではありません。板金は板厚方向に直角に切断されるため、斜めの切り込みが示すより多くの材料が除去されます"
+  },
+  "ko": {
+    "diagnostic.sheet_slanted_cut": "`{body}`: {feature}이(가) 판금에 수직이 아닙니다. 판금은 두께 방향으로 수직하게 절단되므로 비스듬한 절단이 보여 주는 것보다 더 많은 재료가 제거됩니다"
+  },
+  "zh": {
+    "diagnostic.sheet_slanted_cut": "`{body}`：{feature} 与钣金不垂直。钣金沿厚度方向垂直切割，因此去除的材料比倾斜切口显示的更多"
+  },
+  "vi": {
+    "diagnostic.sheet_slanted_cut": "`{body}`: {feature} không vuông góc với tấm kim loại. Tấm kim loại được cắt vuông góc xuyên qua độ dày, nên thao tác này loại bỏ nhiều vật liệu hơn so với đường cắt xiên hiển thị"
+  },
+  "ar": {
+    "diagnostic.sheet_slanted_cut": "`{body}`: {feature} ليس عموديًا على الصفيحة. تُقطع الصفائح المعدنية عموديًا عبر سماكتها، لذلك تُزال مادة أكثر مما يُظهره القطع المائل"
+  },
+  "he": {
+    "diagnostic.sheet_slanted_cut": "`{body}`: {feature} אינו ניצב ללוח. פח נחתך בניצב לאורך עוביו, ולכן נגרע יותר חומר ממה שהחיתוך האלכסוני מראה"
+  }
+}
