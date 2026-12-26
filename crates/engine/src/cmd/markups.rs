@@ -183,16 +183,18 @@ pub(super) fn reach(b: &ModelBody) -> f64 {
 }
 
 /// The body called `name` that the feature `maker` made (a later body can be given a gone one's
-/// name) or that Convert to Sheet Metal has remade under it, else the one body `maker` made (a body
-/// renamed since).
-fn find_body<'a>(doc: &Document, st: &'a ModelState, name: &str, maker: u64) -> Option<&'a ModelBody> {
-    st.body(name).filter(|b| maker == 0 || b.feature == maker || converted(doc, b, maker)).or_else(|| {
-        let mut made = st.bodies.iter().filter(|b| b.feature == maker && maker != 0);
-        match (made.next(), made.next()) {
-            (Some(b), None) => Some(b),
-            _ => None,
-        }
-    })
+/// name) or that Convert to Sheet Metal has remade under it, else, where a rename since can be
+/// unknown (`renamed`, [`Words::renamed`]), the one body `maker` made.
+fn find_body<'a>(doc: &Document, st: &'a ModelState, name: &str, maker: u64, renamed: bool) -> Option<&'a ModelBody> {
+    let named = st.body(name).filter(|b| maker == 0 || b.feature == maker || converted(doc, b, maker));
+    if named.is_some() || !renamed {
+        return named;
+    }
+    let mut made = st.bodies.iter().filter(|b| b.feature == maker && maker != 0);
+    match (made.next(), made.next()) {
+        (Some(b), None) => Some(b),
+        _ => None,
+    }
 }
 
 /// Whether `b` is the sheet converted from the body of its own name, with `maker` still in the design.
@@ -216,22 +218,38 @@ pub fn marked_body<'a>(
 ) -> Option<&'a ModelBody> {
     let at = at.map(vec);
     match (face, edge, at) {
-        (Some(face), _, Some(at)) => find_face(doc, st, body, maker, face, at).map(|(b, _)| b),
-        (_, Some(edge), Some(at)) => find_edge(doc, st, body, maker, edge, at).map(|(b, _)| b),
-        _ => find_body(doc, st, body, maker),
+        (Some(face), _, Some(at)) => find_face(doc, st, body, maker, face, at, true).map(|(b, _)| b),
+        (_, Some(edge), Some(at)) => find_edge(doc, st, body, maker, edge, at, true).map(|(b, _)| b),
+        _ => find_body(doc, st, body, maker, true),
     }
 }
 
 /// The body with the face named `face` marked at `at`, and its faces of that name.
-fn find_face<'a>(doc: &Document, st: &'a ModelState, body: &str, maker: u64, face: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
-    find_marked(doc, st, body, maker, |b| faces_named(b, face), |b, f| nearest_on_face(b, f, at).map(|(_, d)| d))
+fn find_face<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    body: &str,
+    maker: u64,
+    face: &str,
+    at: Vec3,
+    renamed: bool,
+) -> Option<(&'a ModelBody, Vec<usize>)> {
+    find_marked(doc, st, (body, maker, renamed), |b| faces_named(b, face), |b, f| nearest_on_face(b, f, at).map(|(_, d)| d))
 }
 
 /// The body with the edge named `edge` marked at `at`, and its edges of that name.
-fn find_edge<'a>(doc: &Document, st: &'a ModelState, body: &str, maker: u64, edge: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
+fn find_edge<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    body: &str,
+    maker: u64,
+    edge: &str,
+    at: Vec3,
+    renamed: bool,
+) -> Option<(&'a ModelBody, Vec<usize>)> {
     let of =
         |b: &ModelBody| edge_face_names(b).iter().enumerate().filter(|(_, n)| !n.is_empty() && same_edge_faces(n, edge)).map(|(i, _)| i).collect();
-    find_marked(doc, st, body, maker, of, |b, i| solidcraft_kernel::edge_distance(&b.body, i, at).ok().flatten())
+    find_marked(doc, st, (body, maker, renamed), of, |b, i| solidcraft_kernel::edge_distance(&b.body, i, at).ok().flatten())
 }
 
 /// The body a marked face or edge is on now, and which of its faces or edges carry the saved name
@@ -239,27 +257,30 @@ fn find_edge<'a>(doc: &Document, st: &'a ModelState, body: &str, maker: u64, edg
 /// unless the point is no longer on it and is on another body of `maker` (the bodies of one feature
 /// share face names, and renames can swap theirs). Without it, a body that has it where it was
 /// marked, `maker`'s first (renamed, or joined into another), else `maker`'s one body (renamed and
-/// moved). Each body's reach goes by its size, so it is tested before distances are compared.
+/// moved). A record that follows its body's renames (`renamed` is false) keeps to the body called
+/// `name` while that has it, and never takes `maker`'s one body for it. Each body's reach goes by
+/// its size, so it is tested before distances are compared.
 fn find_marked<'a>(
     doc: &Document,
     st: &'a ModelState,
-    name: &str,
-    maker: u64,
+    (name, maker, renamed): (&str, u64, bool),
     of: impl Fn(&ModelBody) -> Vec<usize>,
     off: impl Fn(&ModelBody, usize) -> Option<f64>,
 ) -> Option<(&'a ModelBody, Vec<usize>)> {
     let away = |b: &ModelBody, found: &[usize]| found.iter().filter_map(|i| off(b, *i)).min_by(f64::total_cmp);
-    let named = find_body(doc, st, name, maker).filter(|b| !b.body.is_mesh()).map(|b| (b, of(b))).filter(|(_, found)| !found.is_empty());
+    let named = find_body(doc, st, name, maker, renamed).filter(|b| !b.body.is_mesh()).map(|b| (b, of(b))).filter(|(_, found)| !found.is_empty());
     let by_name = named.as_ref().is_some_and(|(b, _)| b.name == name);
     if let Some((b, found)) = &named
         && by_name
-        && away(b, found).is_some_and(|d| d <= reach(b))
+        && (!renamed || away(b, found).is_some_and(|d| d <= reach(b)))
     {
         return named;
     }
+    // One copy of a pattern is never another, even where a closer spacing puts it in its place.
+    let copies = !renamed && doc.feature(maker).is_some_and(|f| matches!(f.kind, FeatureKind::Pattern { .. }));
     let mut sibling: Option<(f64, &ModelBody, Vec<usize>)> = None;
     let mut other: Option<(f64, &ModelBody, Vec<usize>)> = None;
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && !(copies && b.feature == maker)) {
         let found = of(b);
         let Some(d) = away(b, &found).filter(|d| *d <= reach(b)) else { continue };
         let best = if maker != 0 && b.feature == maker { &mut sibling } else { &mut other };
@@ -616,9 +637,13 @@ impl Found {
     }
 }
 
-/// How a reason speaks of what was marked: a markup is on a face, a kept measurement measures it
-/// (`measurement.list`, which finds its faces and edges through [`stand`] too).
+/// How [`stand`] looks for what was marked and how a reason speaks of it: a markup is on a face, a
+/// kept measurement measures it (`measurement.list`, which finds its faces and edges here too).
 pub(super) struct Words {
+    /// Whether the record may still call its body by a name it had: a set of markups lies beside
+    /// the design, where a rename does not reach it. A kept measurement is in the design and
+    /// follows every rename, so a body of another name is another body.
+    pub renamed: bool,
     /// After "the face of `Pin`", for the face a record names.
     pub on_it: &'static str,
     /// What was done to it, before the configuration it was done in.
@@ -627,7 +652,7 @@ pub(super) struct Words {
     pub gone: &'static str,
 }
 
-const MARKUP: Words = Words { on_it: " it was on", done: "marked", gone: "was deleted or replaced" };
+const MARKUP: Words = Words { renamed: true, on_it: " it was on", done: "marked", gone: "was deleted or replaced" };
 
 /// Why a face, edge or body that is not in the model is hidden rather than gone: the features
 /// that make it are all still in the design, and the history marker, a suppression or another
@@ -677,10 +702,10 @@ pub(super) fn stand<'a>(s: &Session, st: &'a ModelState, anchor: &Anchor, words:
     match anchor {
         Anchor::Face { body, maker, face, at, config } => {
             let p = vec(*at);
-            let Some((b, faces)) = find_face(&s.doc, st, body, *maker, face, p) else {
+            let Some((b, faces)) = find_face(&s.doc, st, body, *maker, face, p, words.renamed) else {
                 let mut features = face_features(face);
                 features.push(*maker);
-                let what = match find_body(&s.doc, st, body, *maker) {
+                let what = match find_body(&s.doc, st, body, *maker, words.renamed) {
                     Some(b) => format!("the face of `{}`{}", b.name, words.on_it),
                     None => format!("the body `{body}` this face was on"),
                 };
@@ -703,10 +728,10 @@ pub(super) fn stand<'a>(s: &Session, st: &'a ModelState, anchor: &Anchor, words:
         }
         Anchor::Edge { body, maker, edge, at, config } => {
             let p = vec(*at);
-            let Some((b, edges)) = find_edge(&s.doc, st, body, *maker, edge, p) else {
+            let Some((b, edges)) = find_edge(&s.doc, st, body, *maker, edge, p, words.renamed) else {
                 let mut features: Vec<u64> = edge_stem(edge).split('|').flat_map(face_features).collect();
                 features.push(*maker);
-                let what = match find_body(&s.doc, st, body, *maker) {
+                let what = match find_body(&s.doc, st, body, *maker, words.renamed) {
                     Some(b) => format!("the edge of `{}`{}", b.name, words.on_it),
                     None => format!("the body `{body}` this edge was on"),
                 };
@@ -726,7 +751,7 @@ pub(super) fn stand<'a>(s: &Session, st: &'a ModelState, anchor: &Anchor, words:
                 None => unchecked(),
             }
         }
-        Anchor::Body { body, maker, at, config } => match find_body(&s.doc, st, body, *maker) {
+        Anchor::Body { body, maker, at, config } => match find_body(&s.doc, st, body, *maker, words.renamed) {
             Some(b) => (Found::Anchored { at: *at }, Some((b, None))),
             None => hidden_or_gone(&[*maker], config, &format!("the body `{body}`"), *at),
         },

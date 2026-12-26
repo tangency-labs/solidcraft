@@ -2052,6 +2052,49 @@ fn update_links_keeps_the_placement_and_the_joint_of_a_part_its_design_moves_int
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A kept measurement (#39287) of a part its design moves into another component stays on that
+/// placement of it, in each placement of the unit. Where the other component is placed twice, the
+/// part is in two places and the measurement is lost rather than read at one of them.
+#[test]
+fn a_kept_measurement_follows_a_part_its_design_moves_into_another_component() {
+    for cells in [1, 2] {
+        let dir = scratch(&format!("kept-moved-in-{cells}"));
+        let unit = save_unit(&dir);
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-50, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": true}));
+        run(&mut s, "component.insert_design", json!({"path": unit, "reuse": true, "translate": [200, 0, 0]}));
+        // The unit's first pin stands at (5, 5, 5) in it: its side faces the block's from there.
+        let world = s.world_state().unwrap();
+        for x in [105.0, 205.0] {
+            let min = solidcraft_kernel::api::record::Vec3::new(x, 5.0, 5.0);
+            let pin = world.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.dist(min) < 1e-6).unwrap().name.clone();
+            let items = json!([{"type": "face", "body": "Block", "at": [-40, 7, 7]}, {"type": "face", "body": pin, "at": [x, 8, 7]}]);
+            run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
+        }
+        let numbers = |s: &mut Session| -> Vec<Option<i64>> {
+            let list = run(s, "measurement.list", json!({}));
+            list["measurements"].as_array().unwrap().iter().map(|m| m["mm"].as_f64().map(|n| (n * 1e3).round() as i64)).collect()
+        };
+        assert_eq!(numbers(&mut s), [Some(145_000), Some(245_000)]);
+
+        let mut source = open(&unit);
+        run(&mut source, "component.create", json!({"name": "Cell", "activate": false}));
+        run(&mut source, "occurrence.reparent", json!({"occurrence": "pin:1", "parent": "Cell"}));
+        if cells == 2 {
+            run(&mut source, "occurrence.copy", json!({"component": "Cell", "translate": [0, 50, 0]}));
+        }
+        run(&mut source, "file.save", json!({}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
+        let want = if cells == 1 { [Some(145_000), Some(245_000)] } else { [None, None] };
+        assert_eq!(numbers(&mut s), want, "{cells} placements of the cell");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(numbers(&mut s), [Some(145_000), Some(245_000)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A design holds at most 10 000 joints. When the linked design replaces a joint by another,
 /// the one here goes and the new one takes its place: the count does not grow, so a design
 /// that is full takes the update. Here one joint of the design's own, 9 998 suppressed copies of

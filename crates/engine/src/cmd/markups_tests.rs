@@ -771,6 +771,62 @@ fn a_kept_measurement_follows_its_body_and_never_another_one_given_its_name() {
     assert_eq!(numbers(&mut s)[0].1, "lost", "{:?}", kept(&mut s));
 }
 
+/// One copy of a pattern is not another: with the copy measured gone, its volume and its face are
+/// lost, though one copy is left and stands where the measured one did. Put back, it is measured.
+#[test]
+fn a_kept_measurement_never_takes_another_copy_of_a_pattern_for_its_own() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block", "name": "Block"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}));
+    let last = s.model.state().bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.x > 30.0).unwrap().name.clone();
+    // A pocket in the first copy only: the two have volumes of their own.
+    let first = s.model.state().bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.x - 20.0).abs() < 1e-6).unwrap().name.clone();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [22, 2, 5], "length": 4, "width": 4, "height": 5, "operation": "cut", "targets": [first], "name": "Pocket"}),
+    );
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": last}]}));
+    run(&mut s, "measurement.add", json!({"value": "area", "items": [{"type": "face", "body": last, "at": [50.0, 5.0, 5.0]}]}));
+    assert_numbers(&mut s, &[1000.0, 100.0]);
+    let states = |s: &mut Session| numbers(s).into_iter().map(|(_, state)| state).collect::<Vec<_>>();
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": "2"}}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    assert_eq!(states(&mut s), ["lost", "lost"], "{:?}", kept(&mut s));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.spacing1": "40"}}));
+    assert_eq!(states(&mut s), ["lost", "lost"], "{:?}", kept(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": "3"}}));
+    assert_numbers(&mut s, &[1000.0, 100.0]);
+}
+
+/// The name of a suppressed body is free, and another body can take it. The measurement stays with
+/// the suppressed one, and measures it again under the name it comes back with.
+#[test]
+fn a_kept_measurement_finds_its_body_again_when_another_took_its_name() {
+    let mut s = plate_pin_and_stop();
+    keep_the_three(&mut s);
+    run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": true}));
+    run(&mut s, "body.rename", json!({"body": "Stop", "name": "Pin"}));
+    let states: Vec<String> = numbers(&mut s).into_iter().map(|(_, state)| state).collect();
+    assert_eq!(states, ["not_now", "ok", "not_now"], "{:?}", kept(&mut s));
+    assert_eq!(kept(&mut s)[1]["items"][1]["body"], "Pin", "the stop is measured under its new name");
+
+    run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": false}));
+    let pin = s.model.state().bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.z < -4.0).unwrap().name.clone();
+    assert_ne!(pin, "Pin", "the stop has that name");
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+    assert_eq!(kept(&mut s)[2]["items"][0]["body"], json!(pin));
+    run(&mut s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": "4.8"}}));
+    assert_numbers(&mut s, &[0.2, 0.3, 9.6]);
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(numbers(&mut s)[2].1, "not_now", "{:?}", kept(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+}
+
 /// Two placements of one component are two things: each measurement stays with the placement it
 /// was picked in, follows it where it moves, and is lost with it.
 #[test]
@@ -821,6 +877,52 @@ fn a_kept_measurement_stays_with_its_placement_of_a_component() {
     run(&mut s, "occurrence.reparent", json!({"occurrence": second, "parent": outer["component"]}));
     assert_numbers(&mut s, &[12.0, 47.0, 12.0]);
     assert_eq!(kept(&mut s)[1]["items"][1]["occurrence"], json!([outer["occurrence"], second]));
+}
+
+/// A part in a subassembly placed twice is there twice, by the same occurrence of it. Each
+/// measurement is lost with its placement of the subassembly and never read at the other one, also
+/// when the part itself is taken out of the subassembly.
+#[test]
+fn a_kept_measurement_in_a_subassembly_placed_twice_stays_with_its_placement() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base", "name": "Base"}));
+    let unit = run(&mut s, "component.create", json!({"name": "Unit", "grounded": false}));
+    let part = run(&mut s, "component.create", json!({"name": "Part", "parent": unit["component"], "grounded": false}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Cube", "name": "Cube"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (first, cube) = (unit["occurrence"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+    let copied = run(&mut s, "occurrence.copy", json!({"component": unit["component"], "translate": [30, 0, 0]}));
+    let second = copied["occurrence"].as_u64().unwrap();
+    let world = s.world_state().unwrap();
+    let at = |x: f64| world.bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.x - x).abs() < 1e-6).unwrap().name.clone();
+    let side = |body: &str, x: f64| json!({"type": "face", "body": body, "at": [x, 5.0, 5.0]});
+    for x in [20.0, 50.0] {
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": [side("Base", 10.0), side(&at(x), x)]}));
+    }
+    assert_numbers(&mut s, &[10.0, 40.0]);
+    assert_eq!(kept(&mut s)[1]["items"][1]["occurrence"], json!([second, cube]));
+
+    for (gone, stays, n) in [(first, 1, 40.0), (second, 0, 10.0)] {
+        run(&mut s, "selection.delete", json!({"occurrences": [gone]}));
+        let got = numbers(&mut s);
+        assert!(got[stays].0.is_some_and(|got| (got - n).abs() < 1e-6), "{got:?}");
+        assert_eq!(got[1 - stays].1, "lost", "{got:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_numbers(&mut s, &[10.0, 40.0]);
+    }
+
+    // The part taken out of the unit from its second place: it is there, and nowhere in the first.
+    run(&mut s, "occurrence.reparent", json!({"occurrence": cube, "path": [second, cube], "parent": 0}));
+    let got = numbers(&mut s);
+    assert_eq!(got[0].1, "lost", "{got:?}");
+    assert!(got[1].0.is_some_and(|n| (n - 40.0).abs() < 1e-6), "{got:?}");
+    assert_eq!(kept(&mut s)[1]["items"][1]["occurrence"], json!([cube]));
+    run(&mut s, "edit.undo", json!({}));
+    assert_numbers(&mut s, &[10.0, 40.0]);
 }
 
 /// Bodies made into components keep the measurements kept before.
@@ -1007,6 +1109,29 @@ fn listing_kept_measurements_stops_when_it_is_cancelled() {
     let stopped = solidcraft_doc::progress::watch(progress, || s.execute("measurement.list", &json!({})));
     assert!(matches!(stopped, Err(crate::EngineError::Cancelled(_))), "{stopped:?}");
     assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+/// The farthest distance of two meshes is between two of their corners. It is exact when every
+/// corner was compared, as of two boxes, and not when only some were, as of a fine sphere.
+#[test]
+fn the_farthest_distance_of_two_meshes_is_exact_only_when_every_corner_was_compared() {
+    let (mut s, dir) = session("farthest-mesh");
+    let mut insert = |name: &str, made: &str, p: Value| {
+        let stl = dir.join(format!("{name}.stl")).to_string_lossy().to_string();
+        let mut one = Session::default();
+        run(&mut one, made, p);
+        run(&mut one, "file.export", json!({"path": stl}));
+        run(&mut s, "file.insert_mesh", json!({"path": stl}));
+        let last = s.world_state().unwrap().bodies.last().unwrap().clone();
+        assert!(last.body.is_mesh());
+        json!({"type": "body", "body": last.name})
+    };
+    let near = insert("near", "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let far = insert("far", "solid.box", json!({"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10}));
+    let ball = insert("ball", "solid.sphere", json!({"radius": 10, "center": [100, 0, 0]}));
+    let r = run(&mut s, "measurement.add", json!({"value": "max_distance", "items": [near, far]}));
+    assert!((r["mm"].as_f64().unwrap() - 1800.0_f64.sqrt()).abs() < 1e-4, "{r}");
+    assert_eq!(r["exact"], true, "{r}");
+    let r = run(&mut s, "measurement.add", json!({"value": "max_distance", "items": [near, ball]}));
+    assert_eq!(r["exact"], false, "{r}");
 }
 
 /// A saved measurement this version can't read, or one edited by hand, is kept as it is, says so

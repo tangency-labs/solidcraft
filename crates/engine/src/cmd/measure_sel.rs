@@ -1318,7 +1318,8 @@ pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items:
             (Some((p, d)), Some((q, e))) => Some(super::measure_shape::line_line(p, d, q, e)),
             _ => closest(a, b),
         };
-        let far = farthest(&a.geo, &b.geo);
+        let farthest = farthest(&a.geo, &b.geo);
+        let far = farthest.map(|(p, q, _)| (p, q));
         let c = centre(&a.shape, &b.shape);
         // An exact closest or farthest distance stands only where the mesh agrees with it to
         // within its chord error (a bounded face can end before the exact value's point).
@@ -1336,7 +1337,7 @@ pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items:
         on_mesh = OnMesh {
             distance: !meshes,
             center_distance: a.on_mesh.round || b.on_mesh.round,
-            max: !meshes,
+            max: !(meshes && farthest.is_some_and(|(.., all)| all)),
             angle: a.on_mesh.angle || b.on_mesh.angle,
             ..on_mesh
         };
@@ -1491,15 +1492,18 @@ impl MeasuredItems {
     }
 }
 
-/// Farthest pair of points between two pieces of geometry (on their samples and vertices).
-fn farthest(a: &Geo, b: &Geo) -> Option<(Vec3, Vec3)> {
-    let pts = |g: &Geo| -> Vec<Vec3> {
-        match g {
-            Geo::Points(p) => sample(p, 2000),
-            Geo::Tris(t) => sample(&t.iter().flat_map(|t| t.iter().copied()).collect::<Vec<_>>(), 2000),
-        }
+/// Farthest pair of points between two pieces of geometry (on their samples and vertices), and
+/// whether every vertex was looked at: of more than 2,000 only some are.
+fn farthest(a: &Geo, b: &Geo) -> Option<(Vec3, Vec3, bool)> {
+    const MOST: usize = 2000;
+    let pts = |g: &Geo| -> (Vec<Vec3>, bool) {
+        let all: Vec<Vec3> = match g {
+            Geo::Points(p) => p.clone(),
+            Geo::Tris(t) => t.iter().flatten().copied().collect(),
+        };
+        (sample(&all, MOST), all.len() <= MOST)
     };
-    let (p, q) = (pts(a), pts(b));
+    let ((p, all_p), (q, all_q)) = (pts(a), pts(b));
     let mut best: Option<(f64, Vec3, Vec3)> = None;
     for x in &p {
         for y in &q {
@@ -1509,5 +1513,5 @@ fn farthest(a: &Geo, b: &Geo) -> Option<(Vec3, Vec3)> {
             }
         }
     }
-    best.map(|(_, x, y)| (x, y))
+    best.map(|(_, x, y)| (x, y, all_p && all_q))
 }
