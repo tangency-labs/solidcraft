@@ -1139,17 +1139,16 @@ fn beside_a_cap(k: &Kernel, b: &Brep, e: EdgeId, sheet: &[FaceId]) -> Result<boo
     if sheet.contains(&one) == sheet.contains(&other) {
         return Ok(false);
     }
-    let mut normals = Vec::new();
-    for f in [one, other] {
+    let normal = |f: FaceId| -> Result<Option<Vec3>> {
         let surface =
             face::p2::surface(b, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-        let Some(frame) = plane_of(k, &surface)? else {
-            return Ok(false);
-        };
-        normals.push(frame.z);
-    }
+        Ok(plane_of(k, surface)?.map(|frame| frame.z))
+    };
+    let (Some(a), Some(c)) = (normal(one)?, normal(other)?) else {
+        return Ok(false);
+    };
     // (they share the edge, so parallel planes are one plane)
-    Ok(normals[0].cross(normals[1]).length() <= EFF_ZERO_SQRT)
+    Ok(a.cross(c).length() <= EFF_ZERO_SQRT)
 }
 
 /// `DeleteFace(face, TRUE)`.
