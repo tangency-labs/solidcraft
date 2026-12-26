@@ -1,13 +1,17 @@
 //! A flat face moved beside a round (a part of a cylinder or cone): the round is made longer or
 //! shorter and stays the cylinder or cone it was. Moved outward, it came out as a spline
-//! surface. Every volume is by hand.
+//! surface. Every volume is by hand, or that of the same part built at its new size.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+mod common;
 
 use std::f64::consts::PI;
 
+use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::{
-    make_box, make_cone, make_cylinder, offset_faces, Body, BooleanOp, CheckLevel,
+    blend, make_box, make_cone, make_cylinder, offset_faces, Blend, Body, BooleanOp, CheckLevel,
+    Corners,
 };
 use solidcore_record::brep::Surface;
 
@@ -59,6 +63,36 @@ fn a_quarter_round_stays_a_cylinder_when_the_face_at_its_end_moves() {
         // and moved back again, from the body the move made
         let back = moved(&up, [20.0, 10.0, 30.0 + d], -d);
         assert_eq!(rounds(&back), (vec![5.0], 0, 7), "{d} and back");
+    }
+}
+
+/// solidcraft#40020: a cone, radius 5 to 2.5 over a height of 120, cut by the plane x = 1.5, its
+/// curved top edge rounded at 0.25, and its wall moved 0.1 out. The round follows: the part is the
+/// one built from the cone whose radii are larger by `0.1 sqrt(1 + (2.5 / 120)^2)`, what 0.1 along
+/// the wall's normal is square to the axis, cut and rounded the same way. The cone's seam is
+/// turned round the axis, on the wall and off it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn the_wall_of_a_cut_cone_moves_out_with_the_round_on_its_top_edge() {
+    let grown = 0.1 * (1.0_f64 + (2.5_f64 / 120.0).powi(2)).sqrt();
+    let part = |more: f64, turn: f64| {
+        let cone = make_cone([0.0; 3], 5.0 + more, 2.5 + more, 120.0).unwrap();
+        cone.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+            .unwrap();
+        let side = make_box([1.5, -50.0, -5.0], [50.0, 100.0, 130.0]).unwrap();
+        let cut = boolean(cone, side, BooleanOp::Subtract).unwrap().unwrap();
+        let top = common::edge_at(&cut, [0.0, -2.5 - more, 120.0]);
+        blend(&cut, Blend::Round, &[top], &[0.25], &[], Corners::Filled).unwrap();
+        cut
+    };
+    let want = part(grown, 0.0).volume(1e-10).unwrap();
+    for turn in [0.0, PI / 4.0, PI / 2.0, PI] {
+        let out = moved(&part(0.0, turn), [0.0, -3.75, 60.0], 0.1);
+        let got = out.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-8 * want,
+            "{turn}: {got}, not {want}"
+        );
     }
 }
 
