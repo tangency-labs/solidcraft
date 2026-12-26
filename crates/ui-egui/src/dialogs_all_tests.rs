@@ -111,6 +111,44 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
+/// A saved curve pick whose region split at a line-arc touch refills with every recovered piece,
+/// so accepting the unchanged edit dialog does not drop the disc (#40159).
+#[test]
+fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
+    let mut h = Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center": [0, 0], "start": [5, -0.002], "end": [-5, 0]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[5, -10], [5, 0]]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sketch).unwrap();
+    let mut refilled = profile_indices(ss, &selection);
+    refilled.sort_unstable();
+    let disc = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::ZERO).unwrap();
+    let plate = solidcraft_engine::doc::sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(10.0, 0.0)).unwrap();
+    let mut expected = vec![disc, plate];
+    expected.sort_unstable();
+    assert_eq!(refilled, expected);
+    // Round-tripping the refilled indices through timeline.redefine keeps both pieces.
+    let made = h.app.run("solid.extrude", json!({"sketch": sketch, "profiles": [plate], "distance": 5})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    h.app
+        .run(
+            "timeline.redefine",
+            json!({"feature": feature, "command": "solid.extrude", "params": {"sketch": sketch, "profiles": refilled, "distance": 5}}),
+        )
+        .unwrap();
+    let measure = h.app.run("inspect.measure", json!({})).unwrap();
+    let volume = measure["total"]["volume_mm3"].as_f64().unwrap();
+    let disc_area = 25.0 * std::f64::consts::PI;
+    let want = 5.0 * (175.0 - disc_area / 4.0 + disc_area);
+    assert!((volume - want).abs() < 1e-3, "got {volume}, want {want}");
+}
+
 #[test]
 fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
     for command in ["solid.extrude", "solid.sweep"] {
@@ -3143,6 +3181,120 @@ fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
     }
 }
 
+/// Edit Feature of a trim by a solid whose points to keep are not all on a face: the box can't show
+/// those, and OK without a change still keeps what the trim kept. The 40 x 40 sheet at z = 10 is
+/// cut by the cube (0..20)³: 400 inside, 1200 outside. Dropping the point 50 above the sheet would
+/// leave one point, which keeps the inside alone; the list of one point above the cube picks the
+/// square under it, and the same point by itself keeps the outside. A new pick replaces them, and
+/// taking it out again does not bring them back: OK then keeps what the box shows, the inside (400)
+/// for the point still there, and asks for a point where the box is empty.
+#[test]
+fn trim_editor_keeps_points_that_are_on_no_face() {
+    for (keep, shown, kept) in [(json!([[5, 5, 10], [-5, -5, 60]]), 1, 1600.0), (json!([[10, 10, 21]]), 0, 400.0), (json!([10, 10, 21]), 0, 1200.0)] {
+        for change in ["none", "pick", "pick and unpick", "box and remove", "box and clear", "Esc and pick"] {
+            let mut h = Harness::new();
+            h.app.run("sketch.create", json!({"plane": "XY", "offset": 10, "name": "S"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [30, 30]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": "S", "body_name": "Sheet"})).unwrap();
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+            let trim = json!({"body": "Sheet", "tool": {"body": "Cube"}, "keep": keep});
+            let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+            let area = |h: &mut Harness| {
+                let measured = h.app.run("inspect.measure", json!({})).unwrap();
+                let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+                sheet["area_mm2"].as_f64().unwrap()
+            };
+            assert!((area(&mut h) - kept).abs() < 1e-6, "{keep}: new trim");
+            h.app.edit_feature(id);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[2].items.len(), shown, "{keep}: the points on a face are shown");
+            let outside = crate::dialogs::face_sel_on(&h.app.session, Some("Sheet"), Vec3::new(-5.0, 15.0, 10.0)).unwrap();
+            let s = &h.app.session;
+            let d = h.app.dialog.as_mut().unwrap();
+            d.active = 2;
+            // The area after OK; none where the box is left empty, which OK refuses.
+            let want = match change {
+                "none" => Some(kept),
+                "pick" => {
+                    d.pick(s, outside);
+                    // Beside the point still shown inside the cube, it keeps both parts.
+                    Some(if shown == 1 { 1600.0 } else { 1200.0 })
+                }
+                "pick and unpick" => {
+                    d.pick(s, outside.clone());
+                    d.pick(s, outside);
+                    (shown == 1).then_some(400.0)
+                }
+                "box and remove" => {
+                    d.take_box(s, vec![outside.clone()], false);
+                    d.remove_listed(s, 2, 0, &outside);
+                    None
+                }
+                "box and clear" => {
+                    d.take_box(s, vec![outside], false);
+                    crate::dialogs::clear_input(d, 2);
+                    None
+                }
+                // Esc empties a box that shows points; the same point picked again is a new pick.
+                _ if shown == 1 => {
+                    let was = d.inputs[2].items[0].clone();
+                    assert!(d.cancel_pending_places());
+                    d.pick(s, was);
+                    Some(400.0)
+                }
+                _ => continue,
+            };
+            assert_eq!(d.extra.contains_key("saved_keep_points"), change == "none", "{keep}, {change}");
+            let made = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+            let Some(want) = want else {
+                assert!(made.is_err(), "{keep}, {change}: an empty box must ask for a point: {made:?}");
+                continue;
+            };
+            let commands = made.unwrap_or_else(|e| panic!("{keep}, {change}: {e}"));
+            crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+            for (name, sent) in commands {
+                assert!(sent.get("saved_keep_points").is_none(), "{sent}");
+                h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+            }
+            let after = area(&mut h);
+            assert!((after - want).abs() < 1e-6, "{keep}, {change}: {after}, not {want}, after OK");
+        }
+    }
+}
+
+/// A mutual trim has two boxes to keep, and a change to one drops its saved points alone: two
+/// crossing 40 x 40 sheets, each kept by a point 3 off it.
+#[test]
+fn trim_editor_drops_the_saved_points_of_the_changed_box_alone() {
+    for (changed, body, on, saved, other) in [
+        (2, "Z0", [5.0, 5.0, 0.0], "saved_keep_points", "saved_keep_with_points"),
+        (4, "X0", [0.0, 5.0, 5.0], "saved_keep_with_points", "saved_keep_points"),
+    ] {
+        let mut h = Harness::new();
+        for (plane, name) in [("XY", "Z0"), ("YZ", "X0")] {
+            let sketch = format!("{name} sketch");
+            h.app.run("sketch.create", json!({"plane": plane, "name": sketch})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": sketch, "body_name": name})).unwrap();
+        }
+        let trim = json!({"body": "Z0", "keep": [5, 5, 3], "with": "X0", "keep_with": [3, 5, 5]});
+        let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+        h.app.edit_feature(id);
+        let pick = crate::dialogs::face_sel_on(&h.app.session, Some(body), Vec3::new(on[0], on[1], on[2])).unwrap();
+        let s = &h.app.session;
+        let d = h.app.dialog.as_mut().unwrap();
+        assert!(d.extra.contains_key(saved) && d.extra.contains_key(other), "{body}: both points are off their sheets");
+        d.active = changed;
+        d.pick(s, pick.clone());
+        d.pick(s, pick);
+        assert!(d.inputs[changed].items.is_empty(), "{body}: the pick was taken out");
+        assert!(!d.extra.contains_key(saved), "{body}: its saved points are gone");
+        assert!(d.extra.contains_key(other), "{body}: the other box is as it was");
+        assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "{body}: an empty box must ask for a point");
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
@@ -3983,6 +4135,38 @@ fn path_pattern_dialog_sends_the_start_point_orientation_and_flip_and_reopens_wi
     }
 }
 
+/// A Pattern on Path made with `even_spacing`, opened in its dialog and OK'd, stays evenly
+/// spaced: the dialog has no step to type, and sends `even_spacing` instead of a spacing or a
+/// distance (the command refuses both together).
+#[test]
+fn path_pattern_dialog_edit_keeps_even_spacing() {
+    let mut h = fixture();
+    let d = representative(&h, "solid.pattern.path");
+    let (_, mut p) = apply_commands(&h.app, &d).unwrap().first().cloned().unwrap();
+    if let Value::Object(m) = &mut p {
+        m.remove("spacing");
+        m.remove("distance");
+        m.insert("even_spacing".into(), json!(true));
+    }
+    h.app.run("solid.pattern.path", p).unwrap();
+    let id = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+    let even = |app: &SolveApp| {
+        matches!(
+            app.session.doc.feature(id).map(|f| &f.kind),
+            Some(FeatureKind::Pattern { pattern: PatternKind::Path { even_spacing: true, .. }, .. })
+        )
+    };
+    assert!(even(&h.app), "made evenly spaced");
+    let mut reopened = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(reopened.primary().is_none(), "no step to type");
+    let (cmd, full) = apply_commands(&h.app, &reopened).unwrap().first().cloned().unwrap();
+    let sent = if cmd == "timeline.redefine" { full["params"].clone() } else { full.clone() };
+    assert_eq!(sent["even_spacing"], json!(true), "{sent}");
+    assert!(sent.get("spacing").is_none() && sent.get("distance").is_none(), "{sent}");
+    h.app.run(&cmd, full).unwrap();
+    assert!(even(&h.app), "still evenly spaced after the edit");
+}
+
 /// A Pattern on Path saved before the rotation-minimising frame (no `follow_frame`), opened in
 /// its dialog and OK'd unchanged, keeps building what it built: the edit does not give it the
 /// frame. Choosing Identical there is a new choice, and gives it.
@@ -4099,7 +4283,16 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
+                listed: expanded.then_some(PickList {
+                    count,
+                    label: &label,
+                    detail: None,
+                    tone: None,
+                    missing: 0,
+                    lit: None,
+                    turn: None,
+                    rows: None,
+                }),
                 colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
