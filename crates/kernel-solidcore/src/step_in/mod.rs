@@ -220,18 +220,28 @@ fn unit_name(ex: &Exchange, id: u64) -> Option<String> {
     named.iter().find_map(Param::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
 }
 
-/// How much of its component a usage says the assembly holds (`4 pieces`, `2.5 metre`). `None`
-/// when it says nothing that can be read, or one piece, which is what a usage without a quantity
-/// means.
-fn stated_quantity(ex: &Exchange, usage: &Entity) -> Option<String> {
+/// Whether the unit `#id` counts pieces: it is `each`, or has no name.
+fn counts_pieces(ex: &Exchange, id: u64) -> bool {
+    let Some(e) = ex.get(id) else { return true };
+    if let Some(si) = e.record("SI_UNIT") {
+        return si.iter().take(2).all(|p| p.as_enum().is_none());
+    }
+    let named = e.record("CONVERSION_BASED_UNIT").or_else(|| e.record("CONTEXT_DEPENDENT_UNIT")).unwrap_or_default();
+    named.iter().find_map(Param::as_str).map(str::trim).is_none_or(|n| n.is_empty() || n.eq_ignore_ascii_case("each"))
+}
+
+/// How much of its component a usage says the assembly holds: the amount and its unit (`2.5
+/// metre`), or no unit for pieces. `None` when it says nothing that can be read, or one piece,
+/// which is what a usage without a quantity means.
+fn stated_quantity(ex: &Exchange, usage: &Entity) -> Option<(f64, Option<u64>)> {
     let measure = ex.get(usage.record("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE")?.last()?.as_ref_id()?)?;
     let p = &measure.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)?.params;
-    let (value, unit) = (p.first()?, p.get(1).and_then(Param::as_ref_id).and_then(|u| unit_name(ex, u)));
+    let value = p.first()?;
     let amount = value.as_f64().filter(|a| (1e-9..1e12).contains(a))?;
-    let pieces = matches!(value, Param::Typed(kind, _) if kind == "COUNT_MEASURE") || unit.as_deref().is_none_or(|u| u.eq_ignore_ascii_case("each"));
-    match (pieces, unit) {
-        (true, _) => (amount != 1.0).then(|| format!("{amount} pieces")),
-        (false, unit) => Some(format!("{amount} {}", unit.unwrap_or_default())),
+    let count = matches!(value, Param::Typed(kind, _) if kind == "COUNT_MEASURE");
+    match p.get(1).and_then(Param::as_ref_id).filter(|unit| !count && !counts_pieces(ex, *unit)) {
+        Some(unit) => Some((amount, Some(unit))),
+        None => (amount != 1.0).then_some((amount, None)),
     }
 }
 
@@ -638,7 +648,7 @@ impl Reader {
         let mut cdsrs: Vec<(u64, u64)> = Vec::new(); // (relationship, PDS)
         let mut nauos: Vec<(u64, u64, u64)> = Vec::new(); // (id, parent, child)
         let mut deeper: BTreeMap<u64, u64> = BTreeMap::new(); // usage naming a deeper placement → its component
-        let mut contexts: HashSet<u64> = HashSet::new(); // representations a style is given for
+        let mut contexts: HashSet<u64> = HashSet::new(); // representations a style or an invisibility is given for
         // Item → how many shape representations list it, and the one representation the item
         // comes from, to tell items the file converts exactly once (see `once`).
         let mut item_reps: HashMap<u64, usize> = HashMap::new();
@@ -706,7 +716,7 @@ impl Reader {
                         cdsrs.push((r, d));
                     }
                 }
-                "PRESENTATION_STYLE_BY_CONTEXT" => contexts.extend(rf(1)),
+                "PRESENTATION_STYLE_BY_CONTEXT" | "CONTEXT_DEPENDENT_INVISIBILITY" => contexts.extend(rf(1)),
                 "SHAPE_REPRESENTATION_RELATIONSHIP" | "REPRESENTATION_RELATIONSHIP" if !e.is_complex() => {
                     if let (Some(a), Some(b)) = (rf(2), rf(3)) {
                         self.rep_links.entry(a).or_default().push(b);
@@ -760,7 +770,9 @@ impl Reader {
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
         let mut invisible = HashSet::new();
         for target in std::mem::take(&mut self.invisible_targets) {
-            let mut queue = vec![self.styled_items.get(&target).copied().unwrap_or(target)];
+            let hidden = self.styled_items.get(&target).copied().unwrap_or(target);
+            contexts.insert(hidden);
+            let mut queue = vec![hidden];
             let mut seen = HashSet::new();
             while let Some(target) = queue.pop() {
                 if !seen.insert(target) {
@@ -768,7 +780,10 @@ impl Reader {
                 }
                 if let Some(layer) = self.ex.get(target).filter(|e| e.name() == "PRESENTATION_LAYER_ASSIGNMENT") {
                     let assigned = layer.params().get(2).and_then(Param::as_list).unwrap_or(&[]);
-                    queue.extend(assigned.iter().filter_map(Param::as_ref_id).map(|i| self.styled_items.get(&i).copied().unwrap_or(i)));
+                    for i in assigned.iter().filter_map(Param::as_ref_id).map(|i| self.styled_items.get(&i).copied().unwrap_or(i)) {
+                        contexts.insert(i);
+                        queue.push(i);
+                    }
                     continue;
                 }
                 if let Some((items, _)) = self.reps.get(&target) {
@@ -827,7 +842,7 @@ impl Reader {
             };
             self.pd_properties.entry(pd).or_default().push((name, value));
         }
-        let mut styled: BTreeSet<u64> = BTreeSet::new(); // usages naming a deeper placement, with a style for it
+        let mut styled: BTreeSet<u64> = BTreeSet::new(); // usages naming a deeper placement, with a style or an invisibility for it
         for (d, r) in sdrs {
             if let Some(&pd) = pds.get(&d) {
                 self.pd_reps.entry(pd).or_default().push(r);
@@ -899,15 +914,19 @@ impl Reader {
     /// is one placement), and a place or a style of its own for one placement deeper in the
     /// assembly (every placement of a part shares both with the part and assembly it is in).
     fn say_unused_usages(&mut self, placed: &[(u64, u64, u64)], deeper: &BTreeMap<u64, u64>, styled: &BTreeSet<u64>) {
-        let quantities: Vec<String> = placed
-            .iter()
-            .filter_map(|(id, _, child)| {
-                Some(format!("{} of \"{}\" (#{id})", stated_quantity(&self.ex, self.ex.get(*id)?)?, self.product_name(*child)))
-            })
-            .collect();
-        if !quantities.is_empty() {
-            let (n, more) = (quantities.len(), quantities.len().saturating_sub(NAMED_QUANTITIES));
-            let named = quantities.iter().take(NAMED_QUANTITIES).cloned().collect::<Vec<_>>().join(", ");
+        let mut n = 0;
+        // Only the ones shown have their names copied: thousands of usages can share a long one.
+        let mut named: Vec<String> = Vec::new();
+        for (id, _, child) in placed {
+            let Some((amount, unit)) = self.ex.get(*id).and_then(|usage| stated_quantity(&self.ex, usage)) else { continue };
+            n += 1;
+            if named.len() < NAMED_QUANTITIES {
+                let unit = unit.map_or_else(|| "pieces".into(), |unit| unit_name(&self.ex, unit).unwrap_or_default());
+                named.push(format!("{amount} {unit} of \"{}\" (#{id})", self.product_name(*child)));
+            }
+        }
+        if n > 0 {
+            let (named, more) = (named.join(", "), n - named.len());
             let more = if more > 0 { format!(", and {more} more") } else { String::new() };
             self.warn(format!("{n} component(s) state a quantity, and each is placed once: the file gives {named}{more}"));
         }

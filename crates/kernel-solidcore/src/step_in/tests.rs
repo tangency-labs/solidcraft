@@ -5288,6 +5288,54 @@ fn a_place_or_a_colour_for_one_deeper_placement_is_said_not_to_be_kept() {
     );
 }
 
+/// A deeper placement can be hidden with no style at all: an `INVISIBILITY` of the representation
+/// that stands for it, of an item styled there, of a layer with one of these, or one given for it
+/// as its context. Each is said too, and nothing else is hidden.
+#[test]
+fn a_deeper_placement_that_is_only_hidden_is_said_not_to_be_kept() {
+    let plain = step_import(&car("")).unwrap();
+    let anchor = wheels_named_from_the_car()
+        + "#720=PRODUCT_DEFINITION_SHAPE('','',#701);\n#721=SHAPE_REPRESENTATION('',(),#20);\n#722=SHAPE_DEFINITION_REPRESENTATION(#720,#721);\n";
+    assert!(step_import(&car(&anchor)).unwrap().warnings.is_empty(), "a representation alone says nothing");
+    for hidden in [
+        "#723=INVISIBILITY((#721));\n",
+        "#723=INVISIBILITY((#724));\n#724=STYLED_ITEM('',(),#721);\n",
+        "#723=INVISIBILITY((#725));\n#724=STYLED_ITEM('',(),#721);\n#725=PRESENTATION_LAYER_ASSIGNMENT('Hidden','',(#724));\n",
+        "#723=CONTEXT_DEPENDENT_INVISIBILITY((#724),#721);\n#724=STYLED_ITEM('',(),#101);\n",
+    ] {
+        let imp = step_import(&car(&(anchor.clone() + hidden))).unwrap();
+        assert_eq!(imp.tree, plain.tree);
+        assert!(imp.bodies.iter().all(|b| !b.hidden), "{hidden}");
+        assert_eq!(
+            imp.warnings,
+            [
+                "1 component(s) deeper in the assembly have a colour or visibility given for one placement only (first \"Wheel\", #701): this is not supported, so that placement is like the part's others"
+            ],
+            "{hidden}"
+        );
+    }
+    // A hidden representation of nothing deeper is as it was.
+    let other = anchor + "#725=SHAPE_REPRESENTATION('',(),#20);\n#723=INVISIBILITY((#725));\n";
+    assert!(step_import(&car(&other)).unwrap().warnings.is_empty());
+}
+
+/// 10,000 usages of one part whose name has a megabyte: only the few the message names have the
+/// name copied, where a copy for each was 10 GB.
+#[test]
+fn many_quantities_of_a_part_with_a_long_name_are_said_in_a_short_time() {
+    let name = "W".repeat(1 << 20);
+    let mut more = String::from("#30000=MEASURE_WITH_UNIT(COUNT_MEASURE(4.),#30001);\n#30001=CONTEXT_DEPENDENT_UNIT(#30002,'each');\n");
+    for id in 40_000..50_000 {
+        // Usages of an assembly nothing places: counted, and never walked.
+        more += &format!("#{id}=QUANTIFIED_ASSEMBLY_COMPONENT_USAGE('','','',#50,#50,$,#30000);\n");
+    }
+    let text = car(&more).replace("'Wheel'", &format!("'{name}'"));
+    let imp = step_import(&text).unwrap();
+    let said = imp.warnings.iter().find(|w| w.starts_with("10000 component(s) state a quantity")).expect("the quantities are said");
+    assert!(said.ends_with(", and 9995 more"), "{}", &said[said.len() - 40..]);
+    assert_eq!(said.matches(&name).count(), 5);
+}
+
 /// A usage with a quantity is written as one record of several types. It is a placement like any
 /// other: the screw is in its assembly, 50 mm to the side, and the message says that the file
 /// states four of them. Written without the quantity, the same file gives the same import.
