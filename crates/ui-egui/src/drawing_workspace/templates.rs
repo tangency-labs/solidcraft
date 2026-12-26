@@ -173,7 +173,7 @@ fn answer(ui: &mut egui::Ui, drawing: &Drawing, reply: &Result<Value, String>) {
     for change in changed {
         let id = change["sheet"].as_str().and_then(ids::decode);
         let Some(sheet) = drawing.sheets.iter().find(|sheet| Some(sheet.id) == id) else { continue };
-        let line = solidcraft_ui_text::format("ui.drawing_template.changes", &[("sheet", &sheet.name)]);
+        let line = solidcraft_ui_text::format("ui.drawing_template.changes", &[("sheet", &crate::i18n::tr_sheet_name(&sheet.name))]);
         ui_kit::text(ui, &line, ui_kit::Text::Report("drawing_template_changes", false));
         let lost: Vec<&str> = change["lost"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|cell| cell_label(sheet, cell)).collect();
         if !lost.is_empty() {

@@ -739,6 +739,18 @@ pub fn tr_dyn(text: &str) -> String {
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
 }
+/// The name SolidCraft gives a drawing's sheet (`Sheet 1`), in the interface language; none for a
+/// name someone typed. Apart from [`default_name`], so a body someone called "Sheet 1" keeps it.
+pub fn default_sheet_name(name: &str) -> Option<String> {
+    let number = split_numbered_prefix(name, "Sheet ")?;
+    Some(tr!("ui.drawing_sheets.default_name", number = number))
+}
+/// A drawing sheet's name as the app shows it. The saved name stays as it is (#28975): files,
+/// scripts and a title block read that one, and so do the fields it is edited in. A sheet someone
+/// called "Body2" keeps that name, so this does not use [`tr_name`].
+pub fn tr_sheet_name(name: &str) -> String {
+    default_sheet_name(name).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(name).into_owned())
+}
 pub fn tr_diagnostic(text: &str) -> String {
     solidcraft_ui_text::locale().diagnostic(text)
 }
@@ -1353,6 +1365,21 @@ mod tests {
             }
         }
         assert!(found.is_empty(), "mojibake in assets/locales:\n{}", found.join("\n"));
+    }
+
+    /// A sheet SolidCraft named is shown in the interface language, and a name someone typed as
+    /// typed. A body or component called "Sheet 1" is not a sheet, so it keeps its name (#28975).
+    #[test]
+    fn default_sheet_names_are_translated_and_typed_ones_are_not() {
+        install();
+        for (language, want) in [("de", "Blatt 2"), ("fr", "Feuille 2"), ("ja", "シート2"), ("en", "Sheet 2"), ("en-GB", "Sheet 2")] {
+            let _language = scope(language);
+            assert_eq!(tr_sheet_name("Sheet 2"), want, "{language}");
+            for typed in ["Sheet", "Sheet A", "Sheet 2b", "sheet 2", "Front plate", "Body2", "Sketch1", "Untitled"] {
+                assert_eq!(tr_sheet_name(typed), typed, "{language}: typed");
+            }
+            assert_eq!(tr_name("Sheet 2"), "Sheet 2", "{language}: a body's name");
+        }
     }
 
     /// A name someone gave is shown in display order, like a catalog message: a multi-word

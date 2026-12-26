@@ -6,6 +6,7 @@ use cad_values::Vec2;
 use egui::{Rect, Sense, Stroke, pos2, vec2};
 
 use crate::drawing_sheet_page::{active_sheet, select_sheet};
+use crate::i18n::tr_sheet_name;
 
 use crate::SolveApp;
 use crate::ui_kit::{self, Container, Edge, Surface};
@@ -1127,13 +1128,13 @@ fn sheet_settings_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(active) = active_sheet(app) else { return };
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
     if drawing.sheets.len() > 1 && !sheets_visible(app) && app.preferences.drawing_sheets_visibility != "legacy" {
-        let active_name = drawing.sheets.iter().find(|sheet| sheet.id == active).map_or("", |sheet| sheet.name.as_str());
+        let active_name = drawing.sheets.iter().find(|sheet| sheet.id == active).map(|sheet| tr_sheet_name(&sheet.name)).unwrap_or_default();
         let label = tr!(app, "ui.drawing_sheets.active").to_string();
         ui_kit::row(ui, &label, |ui| {
-            ui_kit::dropdown_menu(ui, "drawing_active_sheet", active_name, |ui| {
+            ui_kit::dropdown_menu(ui, "drawing_active_sheet", &active_name, |ui| {
                 for sheet in &drawing.sheets {
                     let key = format!("drawing_active_sheet:{}", sheet.id);
-                    if ui_kit::list_picker(ui, &key, &sheet.name, sheet.id == active).clicked() {
+                    if ui_kit::list_picker(ui, &key, &tr_sheet_name(&sheet.name), sheet.id == active).clicked() {
                         select_sheet(app, sheet.id);
                     }
                 }
@@ -1214,7 +1215,8 @@ fn sheet_card(
     let key = solidcraft_engine::doc::ids::encode(sheet.id);
     let target = format!("drawing:sheets:sheet:{key}");
     let response = ui.interact(photo, ui.scope_id().with(&target), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &sheet.name));
+    let shown = tr_sheet_name(&sheet.name);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &shown));
     crate::scenario::publish_target(&target, photo);
     ui.painter().rect_filled(
         card,
@@ -1235,7 +1237,7 @@ fn sheet_card(
     );
     paint_sheet_thumbnail(ui, rect, app, drawing, sheet);
     let ink = if selected { accent.ink } else { t.form_ink };
-    let label = egui::RichText::new(&sheet.name).size(t.font_label).color(ink);
+    let label = egui::RichText::new(shown).size(t.font_label).color(ink);
     let label = if selected { label.strong() } else { label };
     let name_response = ui.put(name, egui::Label::new(label).truncate().sense(Sense::click()));
     if response.clicked() || name_response.clicked() {
@@ -1342,7 +1344,7 @@ fn show_sheet_menu(app: &mut SolveApp, ctx: &egui::Context) {
                     .off_because(step_order(&drawing, sheet_id, step).is_none().then(|| app.tr_by_id(end).into()))
             });
             vec![
-                Item::heading(&sheet.name),
+                Item::heading(&tr_sheet_name(&sheet.name)),
                 Item::action("open_new", tr!(app, "sheet_views.open_new"), "sheet"),
                 Item::action("settings", tr!(app, "cmd.drawing_sheet_set"), "settings"),
                 Item::action("rename", app.tr_label("Rename"), "rename"),
@@ -1691,7 +1693,7 @@ fn show_delete_sheet(app: &mut SolveApp, ctx: &egui::Context) {
             let Some(sheet) = drawing.sheets.iter().find(|sheet| sheet.id == sheet_id).filter(|_| drawing.sheets.len() > 1) else { return };
             (
                 tr!(app, "cmd.drawing_sheet_delete"),
-                tr!("ui.drawing_sheets.delete_confirm", name = &sheet.name),
+                tr!("ui.drawing_sheets.delete_confirm", name = &tr_sheet_name(&sheet.name)),
                 "drawing.sheet.delete",
                 serde_json::json!({"sheet": encode(sheet_id), "contents": "delete"}),
             )

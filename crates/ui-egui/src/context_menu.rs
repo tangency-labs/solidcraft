@@ -1448,10 +1448,11 @@ fn to_sheet_rows(app: &SolveApp, view: u64, copy: bool) -> Vec<Item> {
         .iter()
         .map(|sheet| {
             let (view, to) = (encode(view), encode(sheet.id));
+            let name = crate::i18n::tr_sheet_name(&sheet.name);
             let mut row = if copy {
-                cmd(app, COPY_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "with_linked": true}))
+                cmd(app, COPY_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "with_linked": true}))
             } else {
-                cmd(app, MOVE_TO_SHEET, &sheet.name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
+                cmd(app, MOVE_TO_SHEET, &name).with(json!({"view": view, "sheet": to, "break_alignment": true}))
             };
             row.icon = "".into();
             row.off_because((!copy && sheet.id == on).then(|| here.clone()))
@@ -1471,7 +1472,7 @@ pub(crate) fn to_sheet(app: &mut SolveApp, id: &str, p: Value) {
         .session
         .drawing("drawing.inspect")
         .ok()
-        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| record.name.clone()))
+        .and_then(|drawing| drawing.sheets.iter().find(|record| Some(record.id) == sheet).map(|record| crate::i18n::tr_sheet_name(&record.name)))
         .unwrap_or_default();
     let outside = out["outside"].as_array().map_or(0, Vec::len);
     let message = if outside > 0 {

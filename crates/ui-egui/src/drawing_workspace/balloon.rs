@@ -124,9 +124,10 @@ fn parts_lists(drawing: &Drawing) -> Vec<(u64, String)> {
     lists
         .enumerate()
         .map(|(at, table)| {
-            let sheet = drawing.sheets.iter().find(|sheet| sheet.id == table.sheet).map_or("", |sheet| sheet.name.as_str());
+            let sheet = drawing.sheets.iter().find(|sheet| sheet.id == table.sheet);
+            let sheet = sheet.map(|sheet| crate::i18n::tr_sheet_name(&sheet.name)).unwrap_or_default();
             let number = (at + 1).to_string();
-            (table.id, tr!("ui.drawing_balloon.parts_list", number = number.as_str(), sheet = sheet))
+            (table.id, tr!("ui.drawing_balloon.parts_list", number = number.as_str(), sheet = &sheet))
         })
         .collect()
 }

@@ -1048,6 +1048,39 @@ fn move_to_sheet_keeps_a_view_off_its_own_sheet_and_moves_a_lined_up_view_apart(
     assert_eq!(status(&h), Some("Moved to Detail."));
 }
 
+/// In German the sheet SolidCraft named reads "Blatt 1": in the Browser, on its sheet card, and in
+/// the lists that name a sheet. A sheet someone named keeps its name, and the saved one is the
+/// same in every language (#28975).
+#[test]
+fn a_default_sheet_name_is_shown_in_the_interface_language_and_saved_as_it_was() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let (mut h, front, pane) = plate_and_detail_sheets();
+    // The app bar names the view, not the sheet: a view's own default name is "Sheet 1" too.
+    assert!(crate::documents::view_rename(&mut h.app, pane, "Plate view"));
+    h.app.ui.show_browser = true;
+    h.app.preferences.language = "de".into();
+    h.app.preferences.drawing_sheets_visibility = "multiple".into();
+    h.frames(8);
+    assert!(crate::drawing_workspace::sheets_visible(&h.app), "the sheet cards are shown");
+    let shown = texts(&h.shapes);
+    let times = |name: &str| shown.iter().filter(|text| *text == name).count();
+    assert_eq!((times("Blatt 1"), times("Sheet 1")), (2, 0), "the Browser row and the sheet card: {shown:?}");
+    assert_eq!(times("Detail"), 2, "a typed name stays: {shown:?}");
+
+    let entries: Vec<String> = crate::sheet_views::menu_entries(&h.app).into_iter().map(|(_, label)| label).collect();
+    assert!(entries[0].ends_with(" · Blatt 1") && entries[1].ends_with(" · Detail"), "{entries:?}");
+
+    select_drawing_objects(&mut h, &[front]);
+    h.app.start("drawing.view.move_to_sheet.planned");
+    h.frames(3);
+    let refused = crate::context_menu::pick(&mut h.app, "Blatt 1").unwrap_err();
+    assert!(refused.contains("disabled"), "the list names the view's own sheet, off: {refused}");
+
+    let saved: Vec<&str> = h.app.session.drawing("drawing.inspect").unwrap().sheets.iter().map(|sheet| sheet.name.as_str()).collect();
+    assert_eq!(saved, ["Sheet 1", "Detail"]);
+}
+
 /// The plate sheet with a revision table whose outline's top left is at (60, 120) mm, and `rows`
 /// revision rows described "First" and "Second": the harness and the table's id.
 fn sheet_with_revision_table(rows: usize) -> (Harness, u64) {
