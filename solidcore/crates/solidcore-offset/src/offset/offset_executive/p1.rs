@@ -311,6 +311,9 @@ pub struct OffsetExecutive {
     /// Not upstream (#38089): whether a local operation's reach reads a face held as a net that is
     /// a torus, or another revolved arc, as that ([`Self::read_tori`]).
     reads_tori: bool,
+    /// Not upstream (#36371): in a local operation, the edges where a wall may not be built to the
+    /// meeting found on its net ([`super::reach::walls_not_followed`]).
+    not_followed: BTreeSet<EdgeId>,
     /// Not upstream: the original edges of a local operation that keep their geometry
     /// (their faces, and every face at their vertices, keep their surfaces), and their
     /// edge uses ([`Self::keep_unmoved_edges`]).
@@ -613,6 +616,7 @@ impl OffsetExecutive {
             moved_faces: Vec::new(),
             carries_round: super::reach::Rounds::default(),
             reads_tori: false,
+            not_followed: BTreeSet::new(),
             kept_edges: BTreeSet::new(),
             kept_edgeuses: BTreeSet::new(),
             kept_faceuses: BTreeSet::new(),
@@ -793,18 +797,28 @@ impl OffsetExecutive {
         self.local_surfaces = surfaces;
         self.moved_faces = moved.to_vec();
         self.carries_round = super::reach::Rounds::default();
+        self.not_followed.clear();
         self.edge_bounds.clear();
     }
 
     /// Not upstream (#36429): reads off `original`, the body before the operation, whether the
     /// tori that stay beside the faces [`Self::set_local_surfaces`] moves carry on round their
-    /// tubes ([`super::reach::carries_round`]).
+    /// tubes ([`super::reach::carries_round`]), and at which edges a wall may not be built to the
+    /// meeting found on its net ([`super::reach::walls_not_followed`]).
     ///
     /// # Errors
     ///
-    /// Those of [`super::reach::carries_round`].
+    /// Those of [`super::reach::carries_round`] and [`super::reach::walls_not_followed`].
     pub fn find_carries_round(&mut self, kernel: &Kernel, original: &mut Brep) -> Result<()> {
         self.carries_round = super::reach::carries_round(kernel, original, &self.moved_faces)?;
+        let surfaces: Vec<(FaceId, &Surface)> = self
+            .local_faces
+            .iter()
+            .copied()
+            .zip(&self.local_surfaces)
+            .collect();
+        self.not_followed =
+            super::reach::walls_not_followed(kernel, original, &self.moved_faces, &surfaces)?;
         Ok(())
     }
 
@@ -1313,6 +1327,7 @@ impl OffsetExecutive {
                 &mut self.edge_bounds,
                 &self.carries_round,
                 self.reads_tori,
+                &self.not_followed,
             )?;
             for &e in found.iter().flat_map(|r| &r.crossing) {
                 self.crossing_edgeuses

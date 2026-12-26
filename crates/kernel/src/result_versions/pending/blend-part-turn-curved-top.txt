@@ -1,0 +1,1 @@
+blend: a rounding or chamfer that runs out of its faces may be backed by a face moved out as Offset Face moves one, whose neighbours beside a spline or offset face are now extended by another length, or at all (#36371)
