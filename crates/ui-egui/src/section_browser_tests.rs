@@ -950,6 +950,33 @@ fn the_dialog_makes_a_sketch_from_a_section_not_saved_yet() {
     assert!(h.app.session.section.is_empty() && h.app.dialog.is_some(), "the section is not saved, and the dialog is open");
 }
 
+/// With one of its references removed, a cut stays in view as it was, but it is no longer the one
+/// the dialog describes: no sketch is made on it until the reference is picked again.
+#[test]
+fn the_dialog_makes_no_sketch_from_a_cut_with_a_reference_missing() {
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    h.app.session.selection = vec![xy.clone(), section_point(0., 0., 0.), Sel::Axis { name: "X".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-3 mm");
+    let mut d = h.app.dialog.take().unwrap();
+    d.remove_listed(&h.app.session, 0, 0, &xy);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 1, "the last cut is still in view");
+    click(&mut h, "dialog:action:sketch_from_section");
+    h.frames(2);
+    assert!(h.app.session.model.state().sketches.is_empty(), "no sketch on it");
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, xy);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    click(&mut h, "dialog:action:sketch_from_section");
+    h.frames(2);
+    assert_eq!(sketched_areas(&h), [2160.0], "60 x 36 mm, below the bores");
+}
+
 /// A cut face's menu offers Edit Section View right above Turn Off Section View: it opens the
 /// dialog on that face's plane, where it was left.
 #[test]

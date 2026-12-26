@@ -27,9 +27,11 @@ pub(crate) fn menu_item(app: &SolveApp, on: SectionPlane) -> Option<Item> {
     Some(crate::context_menu::cmd(app, CMD, LABEL).with(params(on, bodies)))
 }
 
-/// The button of the Section Analysis dialog `d`, on the plane it shows; off until it has one.
+/// The button of the Section Analysis dialog `d`, on the plane it shows; off until it has one, and
+/// while a reference is missing: the view then shows the last cut, which Save doesn't take either.
 pub(crate) fn dialog_row(app: &mut SolveApp, d: &Dialog, host: &mut impl ToolBody) {
-    let plane = crate::dialogs::section_plane_of(app, d);
+    let complete = crate::dialogs::section_cut(&app.session, d).is_ok();
+    let plane = crate::dialogs::section_plane_of(app, d).filter(|_| complete);
     let mut clicked = false;
     render(host, [Field::action("sketch_from_section", solidcraft_ui_text::tr_command(CMD, LABEL), plane.is_some(), &mut clicked)]);
     if let Some(plane) = plane.filter(|_| clicked) {
