@@ -1086,6 +1086,12 @@ impl FaceTopologyStamps {
             && b.edges.writes() == self.edges
     }
 
+    /// Whether the snapshot is of `b` itself, as it was then or as it is.
+    #[must_use]
+    pub(crate) fn is_of(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
+    }
+
     /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
     /// `edgeuses`, `vertexuses`, `vertices`, `edges`), ignoring writes to `faces` (such as
     /// temporary `clear_surface_owner` scopes).
