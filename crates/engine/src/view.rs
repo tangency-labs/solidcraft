@@ -2627,7 +2627,7 @@ mod tests {
             s.execute("inspect.section", &json!({"plane": plane, "show_as": show})).unwrap();
             scene(&s, &cam).unwrap().meshes.iter().map(|m| m.hatch).collect::<Vec<_>>()
         };
-        let [cut_open, faces, outlines] = ["model", "face", "outline"].map(|show| hatches(show));
+        let [cut_open, faces, outlines] = ["model", "face", "outline"].map(hatches);
         assert_eq!(cut_open.len(), 2);
         assert_ne!(cut_open[0], cut_open[1]);
         assert_eq!(faces, cut_open);
