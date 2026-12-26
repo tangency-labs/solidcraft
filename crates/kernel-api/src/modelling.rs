@@ -132,7 +132,7 @@ impl FurtherSide {
 }
 
 /// Which of an edge's two faces an unequal chamfer's first size is along: the one whose outward
-/// normal, at the middle of the edge, leans most along a direction.
+/// normal, at the middle of the edge, leans most along a direction, or the one sewn from a surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FirstFace {
     /// The direction, in the body's coordinates. `None`: their +Z, and where the two faces lean
@@ -143,12 +143,15 @@ pub struct FirstFace {
     pub along: Option<Vec3>,
     /// The other face instead, also where the two lean alike.
     pub flip: bool,
+    /// On a body sewn from two surfaces, the one (the stitch's operand) whose face takes the size
+    /// at every edge between them, whichever way the faces lean: `along` is not read.
+    pub sewn_from: Option<usize>,
 }
 
 impl From<bool> for FirstFace {
     /// The face that looks most along the body's +Z, the other with `flip`.
     fn from(flip: bool) -> Self {
-        FirstFace { along: None, flip }
+        FirstFace { flip, ..Self::default() }
     }
 }
 

@@ -1879,7 +1879,7 @@ pub(crate) fn said(e: &KernelError) -> String {
 struct OtherSides<'a> {
     /// The surface's boundary and record, and the gap to the target.
     rim: Boundary,
-    record: solidcore_record::brep::Brep,
+    record: std::sync::Arc<solidcore_record::brep::Brep>,
     gap: Gap<'a>,
     /// The middles of the edges to grow at, the first side's first.
     at: Vec<Vec3>,
@@ -1912,7 +1912,7 @@ fn other_short_sides<'a>(x: &Body, grown: &Grown, target: &Target<'a>, other: &B
         return Ok(None);
     }
     let rim = boundary(x)?;
-    let record = crate::native::brep_record(x)?;
+    let record = crate::native::shared_brep_record(x)?;
     let gap = target.gap(x)?;
     let mut at = Vec::new();
     let (mut first, mut count) = (None, 0);
@@ -1990,7 +1990,7 @@ pub(crate) fn cut_lines(x: &Body, cut: &Body, touch: f64) -> Result<Vec<Vec<usiz
     use crate::distance::Members;
     let sides = boundary(x)?.ids;
     let inside: Vec<usize> = (0..x.face_count()).collect();
-    let record = crate::native::brep_record(cut)?;
+    let record = crate::native::shared_brep_record(cut)?;
     let mut edges: Vec<(usize, [u32; 2])> = Vec::new();
     for (k, e) in record.edges.iter().enumerate() {
         if e.uses.len() != 1 {

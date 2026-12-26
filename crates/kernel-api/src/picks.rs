@@ -73,6 +73,33 @@ pub struct EdgeCircle {
     pub angle: f64,
 }
 
+/// How an edge runs beside a point ([`FacePicks::edge_beside`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeBeside {
+    /// The unit direction the edge runs in where it is nearest the point, either way along it.
+    pub direction: Vec3,
+    /// How far the point is from the edge's line or circle, continued past the edge's ends; from
+    /// the edge itself for any other curve.
+    pub across: f64,
+    /// How far past the edge's end the point lies along that line or circle: 0 beside the edge,
+    /// and for any other curve.
+    pub past: f64,
+    /// How far the point is from the farther end of the edge; `None` for a closed edge.
+    pub to_end: Option<f64>,
+    /// The outward normals of the edge's two faces where it is nearest the point. `None` for an edge
+    /// of one face, or where a face has no normal.
+    pub normals: Option<[Vec3; 2]>,
+}
+
+/// An edge to blend, by the edge it is a copy of (`blend_edges_along`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeSought {
+    /// Where the middle of the copied edge is.
+    pub at: Vec3,
+    /// How the copied edge runs there, moved with it; `None` where that is not known.
+    pub along: Option<EdgeBeside>,
+}
+
 /// What one field of a split tool is, which says what its two sides are called.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
@@ -133,6 +160,9 @@ pub trait FacePicks: Backend {
     /// The exact distance from `at` to edge `edge`'s own curve over its interval. `None` for a
     /// periodic face's own seam, a pole, or an edge that is not there.
     fn edge_distance(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<f64>, Self::Error>;
+    /// How edge `edge` runs beside `at`. `None` for an edge that is not there or has no direction
+    /// where it is nearest `at`.
+    fn edge_beside(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>, Self::Error>;
     /// The point of edge `edge` at the middle of its parameter interval, on its own curve.
     fn edge_middle(&self, body: &Self::Form, edge: usize) -> Result<Option<Vec3>, Self::Error>;
     /// How far the middle of edge `edge` of `body` lies from `other`'s nearest face.

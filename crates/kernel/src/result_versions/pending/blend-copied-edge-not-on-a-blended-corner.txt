@@ -1,0 +1,1 @@
+blend: a mirrored or patterned round or chamfer takes the nearest edge beside it, and is refused on a corner that is already rounded or chamfered, where 0.72.0 took the nearest edge of any direction (#37045)
