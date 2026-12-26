@@ -16240,6 +16240,16 @@ fn a_sheet_kept_as_saved_leaves_the_steps_on_other_sheets_alone() {
     assert_eq!(of(&s, "Tray"), kept);
     let said = s.execute("sheet.flat_pattern", &json!({"body": "Tray"})).unwrap_err().to_string();
     assert!(said.contains("`Tray` is kept as it was saved"), "{said}");
+    // 0.72.0 saved a sheet of its own and a flange on it after `Plate` was kept: a hole takes its
+    // own 2 pi from the plate that is shown, not from the rebuilt one.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-kept-other-flange-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (plate, other) = (of(&s, "Plate"), of(&s, "Other"));
+    assert!((plate - 9313.98224).abs() < 1e-3, "{plate}");
+    run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 40, "base": [6, 10, -20], "axis": "Z", "operation": "cut", "targets": ["Plate"]}));
+    assert!((plate - of(&s, "Plate") - 2.0 * std::f64::consts::PI).abs() < 1e-3, "{}", of(&s, "Plate"));
+    assert_eq!(of(&s, "Other"), other);
 }
 
 /// A kept body that is what the timeline makes: its corner is still the sheet's, and a Corner Join
