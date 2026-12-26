@@ -38,7 +38,7 @@ use solidcraft_engine::{
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
-use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_flat, paint_pick, pick_with_flat, with_outline};
+use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_flat, paint_pick, pick_with_flat, with_outline, with_traced};
 use crate::{
     SolveApp,
     drawing_sheet_page::{OnScreen, text_snap::TextSnap},
@@ -277,6 +277,35 @@ fn stroke_centre(stroke: &[Seg2]) -> Option<Vec2> {
     solidcraft_kernel::planar::circumcentre(first.into(), middle.into(), last.into()).map(Into::into)
 }
 
+/// A lone outline as the edge it traces, when the engine refuses what the outline alone measures: a
+/// torus shows its radius only side on, and seen along its axis its outline traces a rim (#33716).
+/// Dry run on a copy of the session, as [`measured_round`] is.
+fn refused_alone(app: &SolveApp, view: u64, picked: &Picked) -> Option<Picked> {
+    let edge = picked.traced_edge()?;
+    if picked.round != Some(RoundFace::Torus) {
+        return None;
+    }
+    let params = json!({"view": ids::encode(view), "kind": {"torus": {"face": picked.edge()}}});
+    app.session.scratch().execute(COMMAND, &params).is_err().then_some(edge)
+}
+
+/// The picks that make a dimension at `at`: as they are when they do, so an outline keeps its own
+/// meaning, else with one outline, or both, taken as the edge it traces (#33716). None when neither way does.
+fn dimensionable(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Vec<Picked>> {
+    if made_kind(app, view, picks, at, RoundEnd::Centre).is_some() {
+        return Some(picks.to_vec());
+    }
+    let [first, second] = picks else { return None };
+    let (a, b) = (first.traced_edge(), second.traced_edge());
+    [[Some(first.clone()), b.clone()], [a.clone(), Some(second.clone())], [a, b]]
+        .into_iter()
+        .filter_map(|pair| {
+            let [a, b] = pair;
+            Some(vec![a?, b?])
+        })
+        .find(|picks| made_kind(app, view, picks, at, RoundEnd::Centre).is_some())
+}
+
 /// A linear dimension's direction as `drawing.dimension.add` takes it, square to a line running
 /// along `dir`: horizontal or vertical when that is one, else along it.
 fn across(dir: Vec2) -> Value {
@@ -443,7 +472,8 @@ fn side_kind(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2, far: bool) -
 /// [`on_sheet`]). Two outlines of different cylinders, parallel on paper, are the distance across
 /// them, each by the silhouette it is
 /// ([`DrawingOutline::sides`](solidcraft_engine::cmd::DrawingOutline::sides)). An outline with an
-/// edge measures nothing.
+/// edge measures nothing as an outline; the tool then takes it as the edge it traces, where it
+/// traces one ([`dimensionable`]).
 fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     // A face that couldn't be read goes as a cylinder's, as before the tool read surfaces, so the
     // engine's own reason shows.
@@ -741,7 +771,12 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             },
             hit => hit,
         };
-        let hit = hit.map(|(view, picked)| (view, with_outline(app, view, picked)));
+        let hit = hit.map(|(view, picked)| (view, with_traced(app, view, with_outline(app, view, picked), point)));
+        // A first pick's outline that the engine won't measure alone is the edge it traces.
+        let hit = hit.map(|(view, picked)| match refused_alone(app, view, &picked) {
+            Some(edge) if draft.is_none() => (view, edge),
+            _ => (view, picked),
+        });
         // An outline of a face on a surface the tool reads no size off (a torus) has none of its own
         // and pairs with no second line: the click ends there, the picks stay, nothing is placed, and
         // the status bar says why.
@@ -771,7 +806,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
                 picks.push(picked);
-                if made_kind(app, view, &picks, point, RoundEnd::Centre).is_some() {
+                if let Some(picks) = dimensionable(app, d.view, &picks, point) {
                     d.picks = picks;
                     d.preview = None;
                 } else {
@@ -935,6 +970,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
         add(&mut app, &view, json!({"length": {"edge": picked.edge()}})).unwrap();
     }
@@ -957,6 +993,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
@@ -1000,6 +1037,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
 
@@ -1052,6 +1090,7 @@ mod tests {
                 outline: None,
                 round: None,
                 ends: None,
+                traced: None,
             },
             Picked {
                 body: "Board".into(),
@@ -1063,6 +1102,7 @@ mod tests {
                 outline: None,
                 round: None,
                 ends: None,
+                traced: None,
             },
         ];
         let _ = occ1;
@@ -1106,6 +1146,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
@@ -1176,6 +1217,7 @@ mod tests {
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
         let picks = [picked(foot, Shape::Straight([Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)])), picked(rim, Shape::Round(Vec2::new(0.0, 15.0)))];
         let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(20.0, 8.0))

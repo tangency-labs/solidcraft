@@ -653,9 +653,30 @@ bound (`c7_tiny_loop_parab_1e-7`). Other conics take the field path.
 segment of the cylinder's circle, s / (1 − s) is a ratio of affine functions of the point, so a
 rational curve of degree p on the cylinder has a rational parameter s(t) of degree p and an axial
 height that is a polynomial over its weight. `surface_drop_lib/cylinder_section.rs` builds it in the
-curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced. On a
-plane every curve's UV image is the same curve in the plane's frame.
-Other exact pcurves (sphere, cone, torus sections) are open work.
+curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced.
+On a cone the same ratio holds for the point scaled about the axis to the circle's radius. The scale
+ρ is affine in the height, so the ratio's terms are linear in (x, y, ρ), ρ cancels, and the degrees
+are the cylinder's. The angle comes from the point itself, however near the apex the section passes:
+the traced fit of a section 2e-5 below an apex was up to 3e-4 off, several times the section's
+width, since a whole turn there fits within the drop tolerance. A curve through the apex has no
+angle there and is traced. A piece that ends within 1e-6 of a joint of the circle's segments runs on
+past it on its own segment's extension; there the UV curve is off by up to the square of that way
+over the radius, never by more than the drop tolerance.
+Being on the section does not make the curve a trim the body check takes, which also reads its shape
+in (u, v). On a cone a section is traced where its exact curve would fail there (`check_takes`), in
+two ways. A little below the apex the few control points of a rational piece turn to follow the apex's
+side of the domain. On a cone metres wide v runs over thousands and u does not, so the curve nearly
+stops in (u, v) where its height along the axis turns; that it does not stop on the surface is proved only for
+polynomial trims (`trim_image.rs`), which the traced fit is and a rational curve is not.
+On a plane every curve's UV image is the same curve in the plane's frame.
+Other exact pcurves (sphere, torus sections) are open work.
+
+**Where a closed section starts.** The start of a closed section is a vertex of the result that
+neither body has. An oblique section of a whole cone or cylinder starts at the end of its major
+axis. Within the two faces' tolerances of the seam that start was taken for the seam's crossing, and
+beside a cone's apex the two are a good part of a turn apart. There the section starts on the seam
+instead: the seam is a generator, so its crossing is a line's with the plane (`Cone::seam_start`,
+`surface/cone/p3.rs`).
 
 ## 6. Certification and tolerances
 
@@ -811,7 +832,7 @@ boolean's side.
 | [#2538](https://github.com/tangency-labs/solidcore/issues/2538) | a notch cylinder along a slanted box edge fails (1001, #36) |
 
 **Work that has no issue yet**, to be filed before it is claimed: a certified bound for general
-intersection curves (§6.1); exact pcurves for sphere, cone and torus sections; the merge of the two
+intersection curves (§6.1); exact pcurves for sphere and torus sections; the merge of the two
 implementations ([layers.md](layers.md) §2, step 4 of its order).
 
 ## 10. If you're stuck
