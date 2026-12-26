@@ -8010,7 +8010,7 @@ fn a_saved_import_report_keeps_what_came_of_the_files_check_values() {
         count: 3,
         ..row.clone()
     };
-    let stated = kernel::StatedChecks { rows: vec![row, unread], not_stated: 1 };
+    let stated = kernel::StatedChecks { rows: vec![row, unread], not_stated: 1, ..Default::default() };
     let report = kernel::ImportReport { parts: 2, solids: 2, issues: vec![issue], stated: Some(stated), ..Default::default() };
     model.results.iter_mut().find(|r| r.id == import).unwrap().import_report = Some(Arc::new(report.clone()));
 
