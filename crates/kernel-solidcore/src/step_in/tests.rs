@@ -14772,7 +14772,7 @@ fn a_shape_aspects_material_is_found_on_any_of_its_bodies() {
 
     // An aspect of nothing that came in as a body has its material on none.
     let none = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n".to_string()
-        + &aspect(40, &face)
+        + &aspect(40, face)
         + &material_property(700, "#40", "Brass", "8500.");
     assert_eq!(read(&none).1, [Unused(AttributeUnused::NoBody); 2]);
 }
