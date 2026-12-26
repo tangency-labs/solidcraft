@@ -1,0 +1,1 @@
+blend: the material kept under a boss beside a narrow strip ends on the blend it stands over, with no sliver below it (#39439)

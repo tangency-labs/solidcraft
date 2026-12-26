@@ -429,6 +429,23 @@ pub struct BandFace {
     pub width: f64,
 }
 
+impl BandFace {
+    /// Whether this face lies in `other`'s plane within `tolerance`, as far as the section goes.
+    #[must_use]
+    pub fn in_plane_of(&self, other: &Self, tolerance: f64) -> bool {
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let at = v(self.frame.origin);
+        let far = self.across[1];
+        [
+            at,
+            at + v(self.frame.x_axis) * far,
+            at + v(self.frame.y_axis) * far,
+        ]
+        .into_iter()
+        .all(|q| height(&other.frame, q).abs() <= tolerance)
+    }
+}
+
 impl RunOut {
     /// Whether the material with its corners at `points` lies between the faces the picks of
     /// this run-out end on, as far as the longer of two. Past them it is another part's of the

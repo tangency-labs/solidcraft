@@ -11460,6 +11460,8 @@ fn blend_running_out(
         Vec::new()
     };
     let mut built = None;
+    // The cuts of a chain made together, each with its prism and the pieces it takes.
+    let mut together: Vec<(solidcore::blend::run_out::RunOut, Prism, Vec<Body>)> = Vec::new();
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
     let mut runs = plans;
@@ -11598,7 +11600,12 @@ fn blend_running_out(
             && !through_walls
             && which != RunOutPlan::PastOverlappingStrips
         {
-            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
+            let cut = Cut {
+                run: p,
+                prism: &prism,
+                pieces: &pieces,
+            };
+            match leaving_what_stands(out, &blended, &[cut], whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                 Err(_) if whole.is_some() => return Ok(None),
@@ -11628,10 +11635,27 @@ fn blend_running_out(
             }
         }
         built = Some(blended);
+        if p.cut_together {
+            together.push((run, prism, pieces));
+        }
     }
-    let Some(out) = built else {
+    let Some(mut out) = built else {
         return Ok(None);
     };
+    // Cuts made together are judged together: one can leave a thing standing on the strip
+    // held by what the next one takes. What stands is read on the part as it was (#36570).
+    // A strip's part that comes apart all the same is refused below.
+    if !together.is_empty() && out.solid_count()? > snapshot.solid_count()? {
+        let cuts: Vec<Cut<'_>> = together
+            .iter()
+            .map(|(run, prism, pieces)| Cut { run, prism, pieces })
+            .collect();
+        match leaving_what_stands(&snapshot, &out, &cuts, false) {
+            Ok(Some(standing)) => out = standing,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     // a strip's cuts leave the part in as many pieces as it was, nothing on its own; a closed void
     // they open is one shell less, and they close none off
     if matches!(
@@ -12530,26 +12554,74 @@ fn pieces_between_ends(
     Ok(takes.are(&volumes, hollow).then_some(pieces))
 }
 
-/// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
-/// standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids than `out`:
+/// One convex run-out's cut: its prism, as far along the edge as it was cut, and the pieces of
+/// the part it takes.
+#[derive(Clone, Copy)]
+struct Cut<'a> {
+    run: &'a solidcore::blend::run_out::RunOut,
+    prism: &'a Prism,
+    pieces: &'a [Body],
+}
+
+/// What [`leaving_what_stands`] keeps: the layer past a face, or the column under a footprint on
+/// it, then `under` with the cut whose band the footprint is in and that face.
+struct Kept<'a> {
+    body: Body,
+    under: Option<(Cut<'a>, solidcore::blend::run_out::BandFace)>,
+}
+
+impl Kept<'_> {
+    /// What of this stays out of `taken`, a piece that `cut` takes: all of it, but of a column
+    /// under a face that `cut`'s edge is not on only what lies in the prism of the column's own
+    /// cut. The column ends on that cut's blend; what `cut` takes below it held nothing up
+    /// (tangency-labs/solidcraft#39439). On its own edge's faces `cut` finds the same
+    /// footprints itself, and takes nothing past its band. `None` where nothing stays out.
+    ///
+    /// # Errors
+    /// The kernel's errors from the prism, the copies and the booleans.
+    fn out_of(&self, taken: &Body, cut: &Cut<'_>) -> Result<Option<Body>> {
+        let whole = self.body.copy()?;
+        let Some((of, face)) = &self.under else {
+            return Ok(Some(whole));
+        };
+        let own = cut.run.band_faces();
+        if own.iter().any(|f| f.in_plane_of(face, of.run.tolerance)) {
+            return Ok(Some(whole));
+        }
+        // most columns stand clear of the other edges' pieces
+        let met = crate::boolean::boolean(
+            taken.copy()?,
+            self.body.copy()?,
+            crate::BooleanOp::Intersect,
+        )?;
+        if met.is_none() {
+            return Ok(None);
+        }
+        crate::boolean::boolean(whole, of.prism.body(of.run)?, crate::BooleanOp::Intersect)
+    }
+}
+
+/// `out` less the pieces of `cuts` with what stands on their edges' faces within the
+/// bands left standing (tangency-labs/solidcraft#36291), for a cut `cut` that has more solids
+/// than `out`:
 /// a pin on the face within the band lost all the material under it and hung in the air. The
 /// part's material past each face that holds the band, over the band, is what stands there; its
 /// faces in the face's plane are its footprints
 /// ([`solidcore::blend::run_out::regions_in_plane`]). Under each the part's material is kept, so
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
-/// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
-/// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
-/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
-/// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
-/// bridge's other foot holds it).
+/// its face, and nothing past the face's own plane is cut. Another edge's cut goes through the
+/// material below that blend as it would without the pin ([`Kept::out_of`]). A piece nothing can
+/// hold (a peg on a side wall the blend takes whole) comes loose all the same. `None` where `cut`
+/// did not come apart, nothing stands in the band, or no fewer pieces come loose than in `cut`;
+/// with `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though
+/// the bridge's other foot holds it).
 ///
 /// # Errors
 /// The kernel's errors from the counts, the prisms, the booleans and the classification.
 fn leaving_what_stands(
     out: &Body,
     cut: &Body,
-    pieces: &[Body],
-    p: &solidcore::blend::run_out::RunOut,
+    cuts: &[Cut<'_>],
     keep_all: bool,
 ) -> Result<Option<Body>> {
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
@@ -12559,7 +12631,11 @@ fn leaving_what_stands(
         return Ok(None);
     }
     let mut kept = Vec::new();
-    for f in p.band_faces() {
+    for (of, f) in cuts
+        .iter()
+        .flat_map(|of| of.run.band_faces().into_iter().map(move |f| (of, f)))
+    {
+        let p = of.run;
         // the layer from the face's plane out, `near` to `far` in from the edge
         let past = |[near, far]: [f64; 2]| {
             let ring = [
@@ -12594,12 +12670,16 @@ fn leaving_what_stands(
         })??;
         // the layer first, so no side of what stands is left for its column's sides to meet
         if !footprints.is_empty() {
-            kept.push(past(f.across)?);
+            kept.push(Kept {
+                body: past(f.across)?,
+                under: None,
+            });
         }
         for footprint in &footprints {
-            kept.push(crate::prism::extrude_in_frame(
-                &f.frame, footprint, f.across,
-            )?);
+            kept.push(Kept {
+                body: crate::prism::extrude_in_frame(&f.frame, footprint, f.across)?,
+                under: Some((*of, f.clone())),
+            });
         }
     }
     if kept.is_empty() {
@@ -12607,11 +12687,17 @@ fn leaving_what_stands(
     }
     // the pieces the cut took, whole: what is kept can cover the inside point, or part one
     let mut result = out.copy()?;
-    for piece in pieces {
+    for (by, piece) in cuts
+        .iter()
+        .flat_map(|by| by.pieces.iter().map(move |piece| (by, piece)))
+    {
         let mut taken = Some(piece.copy()?);
         for k in &kept {
             let Some(t) = taken else { break };
-            taken = crate::boolean::boolean(t, k.copy()?, crate::BooleanOp::Subtract)?;
+            taken = match k.out_of(&t, by)? {
+                Some(stays) => crate::boolean::boolean(t, stays, crate::BooleanOp::Subtract)?,
+                None => Some(t),
+            };
         }
         let Some(taken) = taken else { continue };
         let Some(less) = crate::boolean::boolean(result, taken, crate::BooleanOp::Subtract)? else {
