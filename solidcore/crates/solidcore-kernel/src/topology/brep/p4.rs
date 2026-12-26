@@ -1505,6 +1505,14 @@ fn new_vertex_shell(b: &mut Brep, shell: ShellId, vu: Option<VertexuseId>) -> Re
     region_post_insert(b, region, s)
 }
 
+/// Whether `shell` still holds face uses. A face deleted without region nesting splits the
+/// shell on one of its sides only, so the other side's shell can be left in parts that no longer
+/// touch. The part a deleted wire hangs on may then have no face although the shell has some,
+/// and the shell must keep those.
+fn shell_holds_faceuses(b: &Brep, shell: ShellId) -> Result<bool> {
+    Ok(matches!(&b.shell(shell)?.members, ShellMembers::Faceuses(list) if !list.is_empty()))
+}
+
 /// The wire branch of [`delete_edge`].
 fn delete_wire_edge(
     k: &mut Kernel,
@@ -1547,9 +1555,14 @@ fn delete_wire_edge(
 
     if v1 == v2 {
         if vertex::is_shell_vertex(b, v1)? {
-            // reset the shell parameters to be a vertexShell
             let head = vertex::primary_vertexuse(b, v1)?;
-            set_shell_head(b, shell, vu_head(head), Some(ShellType::Vertex))?;
+            if shell_holds_faceuses(b, shell)? {
+                // the faces of another part of the shell keep it
+                new_vertex_shell(b, shell, head)?;
+            } else {
+                // reset the shell parameters to be a vertexShell
+                set_shell_head(b, shell, vu_head(head), Some(ShellType::Vertex))?;
+            }
         } else if shell_is_wire_shell(b, shell)? {
             // give the shell a new primary Edgeuse
             let vu = deref(vertex::primary_vertexuse(b, v1)?, OP)?;
@@ -1565,7 +1578,12 @@ fn delete_wire_edge(
     let v2_shell = vertex::is_shell_vertex(b, v2)?;
     if v1_shell && v2_shell {
         // give V1 to the existing shell and create a new shell for V2
-        set_shell_head(b, shell, vu_head(vu1), Some(ShellType::Vertex))?;
+        if shell_holds_faceuses(b, shell)? {
+            // the faces of another part of the shell keep it
+            new_vertex_shell(b, shell, vu1)?;
+        } else {
+            set_shell_head(b, shell, vu_head(vu1), Some(ShellType::Vertex))?;
+        }
         new_vertex_shell(b, shell, vu2)?;
         delete_edgeuse(k, b, env, eu)?;
         delete_edgeuse(k, b, env, eu_mate)?;
@@ -1691,13 +1709,13 @@ fn wire_split_shell(
                 let mut walked = Marks::default();
                 let mut marks = super::p3::DeletionMarks::Indexed(&mut walked);
                 transfer_wire_split_component(k, b, env, &mut marks, lock, shell, v2)?;
-                let shell_keeps_faceuses = v1_has_faceuse
-                    || (!v1_exhausted
-                        && matches!(
-                            &b.shell(shell)?.members,
-                            ShellMembers::Faceuses(list) if !list.is_empty()
-                        ));
-                if !shell_keeps_faceuses {
+                let shell_keeps_faceuses = v1_has_faceuse || shell_holds_faceuses(b, shell)?;
+                if shell_keeps_faceuses {
+                    if v1_exhausted && !v1_has_faceuse {
+                        // the faces are another part's: the wires at `v1` get their own shell too
+                        transfer_wire_split_component(k, b, env, &mut marks, lock, shell, v1)?;
+                    }
+                } else {
                     let first = if v1_first_edgeuse.is_some() {
                         v1_first_edgeuse
                     } else {
@@ -1759,7 +1777,7 @@ fn wire_split_shell(
     let head = shell_head(b, shell)?;
     if head == Some(EntityRef::Edgeuse(eu))
         || head == Some(EntityRef::Edgeuse(eu_mate))
-        || (faceuses1.is_empty() && split_shell)
+        || (faceuses1.is_empty() && split_shell && !shell_holds_faceuses(b, shell)?)
     {
         if let Some(&first) = edgeuses1.first() {
             set_shell_head(b, shell, ShellMembers::Edgeuse(first), None)?;
