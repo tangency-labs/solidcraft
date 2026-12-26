@@ -52,12 +52,11 @@ pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
 
 /// The direction square to the normals of two different faces, where a round corner between a strip
 /// off each turns its ruling about that one, and not about the normals' bisector
-/// ([`kernel::corner_axis`]). Each strip as the unit directions of its edge, of its face's normal
-/// and of its ruling at the corner.
+/// ([`kernel::corner_axis`]). Each strip as its face's unit normal and its unit ruling at the
+/// corner.
 #[must_use]
-pub fn corner_axis(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<[f64; 3]> {
-    let strip = |[along, normal, ruling]: [[f64; 3]; 3]| kernel::AtCorner {
-        along: vec(along),
+pub fn corner_axis(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> Option<[f64; 3]> {
+    let strip = |[normal, ruling]: [[f64; 3]; 2]| kernel::AtCorner {
         normal: vec(normal),
         ruling: vec(ruling),
     };

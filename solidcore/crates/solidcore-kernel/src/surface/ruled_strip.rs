@@ -153,16 +153,11 @@ pub fn cut_away(step: Vec3, direction: Vec3, eps: f64) -> bool {
 /// How far apart two faces' unit normals must be for the faces to have a direction square to both
 /// ([`corner_axis`]).
 const TWO_NORMALS: f64 = 1e-6;
-/// How far from square to that direction an edge may run (the cosine of the angle between them) and
-/// still be level ([`corner_axis`]).
-const LEVEL: f64 = 1e-6;
 
-/// One strip at a corner: the unit direction of its edge, the unit normal of the face its rulings
-/// are measured from, and its unit ruling, all at the corner.
+/// One strip at a corner: the unit normal of the face its rulings are measured from, and its unit
+/// ruling there.
 #[derive(Clone, Copy, Debug)]
 pub struct AtCorner {
-    /// The edge's direction.
-    pub along: Vec3,
     /// The face's normal.
     pub normal: Vec3,
     /// The ruling.
@@ -173,42 +168,54 @@ pub struct AtCorner {
 /// off each turns its ruling about that one (two upright walls: the upright direction). `None` where
 /// it turns about the bisector of the two normals, or about neither.
 ///
-/// Both strips must keep the same angle to the direction. Where both edges run square to it (the
-/// level top edges of two walls) the corner is the one that leans from the walls' normal, turned
-/// from the one to the other, as much as the strips do all the way: rulings at the angle `α` to
-/// the normals of walls that turn by `T` sweep `w² / 2 · cos α · T`. About the bisector the same
-/// rulings go up and over instead, by nearly half a turn where `α` is small.
-///
-/// Where the edges are not square to it (two slopes that meet at a hip) neither axis keeps the
-/// lean, and the one the ruling has the shorter way about is taken.
+/// Both strips must keep the same angle to the direction. A strip off a face between the two,
+/// facing halfway, would lean from that face's normal as the two lean from theirs: so of the two
+/// axes the one is taken whose corner leans most nearly so at its middle. For walls with level
+/// tops that is the direction square to the normals, and the corner leans as the strips do all the
+/// way: rulings at the angle `α` to the normals of walls that turn by `T` sweep
+/// `w² / 2 · cos α · T`. About the bisector the same rulings go up and over instead, by nearly
+/// half a turn where `α` is small. For two almost level faces it is the bisector, as for one flat
+/// face its normal.
 #[must_use]
 pub fn corner_axis(a: AtCorner, b: AtCorner) -> Option<Vec3> {
     let across = a.normal.cross(b.normal);
     if across.length() <= TWO_NORMALS {
         return None;
     }
-    let upright = across.unitize().ok()?;
-    let way = ruling_way(a.ruling, b.ruling, upright)?;
-    let level = |along: Vec3| along.dot(upright).abs() <= LEVEL;
-    if level(a.along) && level(b.along) {
-        return Some(upright);
-    }
-    let bisector = (a.normal + b.normal).unitize().ok();
-    let over = bisector.and_then(|axis| ruling_way(a.ruling, b.ruling, axis));
-    over.is_none_or(|over| way < over - 1e-9).then_some(upright)
+    let square = across.unitize().ok()?;
+    let Ok(halfway) = (a.normal + b.normal).unitize() else {
+        return halfway_ruling(a.ruling, b.ruling, square).map(|_| square);
+    };
+    let lean = 0.5 * (angle(a.ruling, a.normal) + angle(b.ruling, b.normal));
+    let off = |axis: Vec3| {
+        halfway_ruling(a.ruling, b.ruling, axis).map(|r| (angle(r, halfway) - lean).abs())
+    };
+    let about_square = off(square)?;
+    off(halfway)
+        .is_none_or(|other| about_square <= other + 1e-9)
+        .then_some(square)
 }
 
-/// How far the end of the unit ruling `a` runs when it is turned into `b` about the unit direction
-/// `axis`, the shorter way round. `None` where the two are at different angles to the axis, run
-/// along it, or lie half a turn apart about it.
-fn ruling_way(a: Vec3, b: Vec3, axis: Vec3) -> Option<f64> {
-    if (a.dot(axis) - b.dot(axis)).abs() > 1e-9 {
+/// The angle between two directions, from 0 to π.
+fn angle(a: Vec3, b: Vec3) -> f64 {
+    det::atan2(a.cross(b).length(), a.dot(b))
+}
+
+/// The unit ruling halfway from `a` to `b` turned about the unit direction `axis`, the shorter way
+/// round. `None` where the two are at different angles to the axis, run along it, or lie half a
+/// turn apart about it.
+fn halfway_ruling(a: Vec3, b: Vec3, axis: Vec3) -> Option<Vec3> {
+    let along = a.dot(axis);
+    if (along - b.dot(axis)).abs() > 1e-9 {
         return None;
     }
-    let (from, to) = (a - axis * a.dot(axis), b - axis * b.dot(axis));
-    let turn = det::atan2(from.cross(to).length(), from.dot(to));
+    let (from, to) = (a - axis * along, b - axis * b.dot(axis));
     let known = from.length() > 1e-6 && to.length() > 1e-6;
-    (known && turn < std::f64::consts::PI - 1e-6).then(|| from.length() * turn)
+    if !known || angle(from, to) > std::f64::consts::PI - 1e-6 {
+        return None;
+    }
+    let out = (from + to).unitize().ok()?;
+    Some(out * from.length() + axis * along)
 }
 
 #[cfg(test)]
@@ -318,62 +325,66 @@ mod tests {
         let level = Vec3::new(-s, c, 0.0);
         let up = Vec3::new(0.0, 0.0, 1.0);
         AtCorner {
-            along: level * cc + up * sc,
             normal,
             ruling: normal * cl + (up * cc - level * sc) * sl,
         }
     }
 
     /// Two walls 50° apart with level tops: the upright direction at every lean but straight up,
-    /// where the two rulings are one. The ruling's end runs cos(lean) · 50° about it (#41463).
+    /// where the two rulings are one, and halfway round the corner leans as the strips do (#41463).
     #[test]
     fn a_corner_between_two_level_topped_walls_turns_about_the_upright() {
         for lean in [0.0, 0.1, 1.0, 5.0, 20.0, 54.3, 80.0, -30.0] {
             let (a, b) = (off_a_wall(0.0, 0.0, lean), off_a_wall(50.0, 0.0, lean));
             let axis = corner_axis(a, b).unwrap_or_else(|| panic!("{lean}: no axis"));
-            assert!(
-                (axis - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-12,
-                "{lean}: {axis:?}"
-            );
-            let way = ruling_way(a.ruling, b.ruling, axis).unwrap();
-            let want = det::cos(lean.to_radians()) * 50f64.to_radians();
-            assert!((way - want).abs() < 1e-12, "{lean}: {way}, not {want}");
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            assert!((axis - up).length() < 1e-12, "{lean}: {axis:?}");
+            let middle = halfway_ruling(a.ruling, b.ruling, axis).unwrap();
+            let want = off_a_wall(25.0, 0.0, lean).ruling;
+            assert!((middle - want).length() < 1e-12, "{lean}: {middle:?}");
         }
         assert!(corner_axis(off_a_wall(0.0, 0.0, 90.0), off_a_wall(50.0, 0.0, 90.0)).is_none());
     }
 
-    /// Tops that climb by 5° to the corner and fall from it, or climb on past it: at a small lean
-    /// the upright is the shorter way (the bisector's is nearly half a turn), at a large one it is
-    /// not. Climbing by 5° and then by 9° the rulings are at different angles to it, except
-    /// straight out from the walls.
+    /// Tops that climb by 5° to the corner and fall from it, or climb on past it: the upright still
+    /// keeps the lean best, to within 0.4° at 60° where the bisector is 5° off. Climbing by 5° and
+    /// then by 9° the rulings are at different angles to it, except straight out from the walls.
     #[test]
-    fn a_corner_between_two_sloping_topped_walls_turns_the_shorter_way() {
-        let (a, b) = (off_a_wall(0.0, 5.0, 2.0), off_a_wall(50.0, -5.0, 2.0));
-        assert!(corner_axis(a, b).is_some());
+    fn a_corner_between_two_sloping_topped_walls_turns_about_the_upright() {
+        for lean in [2.0, 30.0, 60.0] {
+            let a = off_a_wall(0.0, 5.0, lean);
+            assert!(corner_axis(a, off_a_wall(50.0, -5.0, lean)).is_some());
+        }
+        let a = off_a_wall(0.0, 5.0, 2.0);
         assert!(corner_axis(a, off_a_wall(50.0, 5.0, 2.0)).is_some());
-        assert!(corner_axis(off_a_wall(0.0, 5.0, 60.0), off_a_wall(50.0, -5.0, 60.0)).is_none());
         assert!(corner_axis(a, off_a_wall(50.0, 9.0, 2.0)).is_none());
         assert!(corner_axis(off_a_wall(0.0, 5.0, 0.0), off_a_wall(50.0, 9.0, 0.0)).is_some());
     }
 
-    /// Strips that carry two roof slopes of 10° on over their eaves at a square corner: about the
-    /// hip between the two they would go up and over, so it is the bisector, as for a flat top,
-    /// whose normals are one.
+    /// Strips off two roof slopes over their eaves at a square corner, from standing steeply on the
+    /// slope (30° from its normal) to carrying it on (90°): shallow slopes turn about the bisector,
+    /// as a flat top, whose normals are one, does about its normal. About the hip between the two
+    /// the corner of slopes of 0.01° would lean by 22° more than its strips at 60°.
     #[test]
-    fn a_corner_between_two_slopes_or_on_one_face_does_not_turn_about_the_hip() {
-        let (c, s) = (det::cos(10f64.to_radians()), det::sin(10f64.to_radians()));
-        for (c, s) in [(c, s), (1.0, 0.0)] {
-            let a = AtCorner {
-                along: Vec3::new(0.0, 1.0, 0.0),
-                normal: Vec3::new(s, 0.0, c),
-                ruling: Vec3::new(c, 0.0, -s),
-            };
-            let b = AtCorner {
-                along: Vec3::new(-1.0, 0.0, 0.0),
-                normal: Vec3::new(0.0, s, c),
-                ruling: Vec3::new(0.0, c, -s),
-            };
-            assert!(corner_axis(a, b).is_none(), "{c} {s}");
+    fn a_corner_between_two_shallow_slopes_or_on_one_face_does_not_turn_about_the_hip() {
+        for slope in [0.0, 0.01, 1.0, 10.0] {
+            for lean in [30.0, 40.0, 60.0, 90.0, -60.0] {
+                let (c, s) = (
+                    det::cos(f64::to_radians(slope)),
+                    det::sin(f64::to_radians(slope)),
+                );
+                let (cl, sl) = (
+                    det::cos(f64::to_radians(lean)),
+                    det::sin(f64::to_radians(lean)),
+                );
+                let strip = |normal: Vec3, down: Vec3| AtCorner {
+                    normal,
+                    ruling: normal * cl + down * sl,
+                };
+                let a = strip(Vec3::new(s, 0.0, c), Vec3::new(c, 0.0, -s));
+                let b = strip(Vec3::new(0.0, s, c), Vec3::new(0.0, c, -s));
+                assert!(corner_axis(a, b).is_none(), "{slope}° at {lean}°");
+            }
         }
     }
 

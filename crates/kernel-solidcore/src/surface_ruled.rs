@@ -1094,8 +1094,7 @@ struct End {
     at: Vec3,
     ruling: Vec3,
     top: Vec3,
-    /// The unit tangent of the edge, that of the strip's far edge, and the face's normal there.
-    along: Vec3,
+    /// The unit tangent of the strip's far edge there, and the face's normal.
     tangent: Vec3,
     normal: Vec3,
 }
@@ -1135,7 +1134,7 @@ impl Strip {
         let kind = if sampled.planar { Kind::Plane { o: first.0, t: first.1, r: first.3 } } else { Kind::Ruled };
         let line = sampled.planar && base.degree == 1 && base.ctrl.len() == 2 && sampled.affine.is_some();
         let tangent = |f: f64| point_tangent(&top, f).and_then(|(_, t)| t.normalized()).unwrap_or(first.1);
-        let end = |(p, t, n, r): (Vec3, Vec3, Vec3, Vec3), tan: Vec3| End { at: p, ruling: r, top: p + r * d, along: t, tangent: tan, normal: n };
+        let end = |(p, _, n, r): (Vec3, Vec3, Vec3, Vec3), tan: Vec3| End { at: p, ruling: r, top: p + r * d, tangent: tan, normal: n };
         let cone = match sampled.affine {
             Some(Affine::Radial { c, a, scale, .. }) if !sampled.planar && (scale - 1.0).abs() > 1e-12 => Some((c, a)),
             _ => None,
@@ -1481,7 +1480,7 @@ impl Joint {
         if let RuledMode::Angle { reference: Some(r), .. } = mode {
             axes.push(*r);
         }
-        let corner = |e: &End| [e.along, e.normal, e.ruling].map(a3);
+        let corner = |e: &End| [e.normal, e.ruling].map(a3);
         if let Some([x, y, z]) = solidcore_ops::ruled_strip::corner_axis(corner(ea), corner(eb)) {
             axes.push(Vec3::new(x, y, z));
         }
