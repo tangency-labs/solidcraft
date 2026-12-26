@@ -933,6 +933,9 @@ fn read_input(
         }
         return Ok((s, None));
     }
+    if let Some(why) = solidcraft_engine::io::step_package::unread_kind(path) {
+        return Err(format!("{path}: {why}"));
+    }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
     if solidcraft_engine::io::is_design_container(&bytes) {
         // Only this command's profiling request disables reuse. A kernel case running
@@ -3272,6 +3275,29 @@ mod tests {
         drop(open);
         assert_eq!(rx.recv().ok(), Some(false), "loaded with the check ended");
         loading.join().unwrap();
+    }
+
+    /// A packed STEP file is an input as the file inside it is, and a kind of STEP package that is
+    /// not read says so, instead of failing as a damaged design or a script that is no JSON.
+    #[test]
+    fn a_packed_step_file_is_an_input() {
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let file = |ending: &str| Temp(std::env::temp_dir().join(format!("solidcraft-packed-input-{}.{ending}", std::process::id())));
+        let (plain, packed) = (file("step"), file("stpZ"));
+        let mut built = solidcraft_engine_app::session();
+        built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        built.execute("file.export", &json!({"path": plain.0.to_string_lossy()})).unwrap();
+        let archive = solidcraft_engine::io::safe_zip::write(&[("part.stp", &std::fs::read(&plain.0).unwrap())]).unwrap();
+        std::fs::write(&packed.0, &archive).unwrap();
+        let s = super::load(&packed.0.to_string_lossy()).unwrap();
+        let volume = solidcraft_engine::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+        assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
+        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpx", "holds STEP data as XML")] {
+            let unread = file(ending);
+            std::fs::write(&unread.0, &archive).unwrap();
+            let said = super::load(&unread.0.to_string_lossy()).err().unwrap();
+            assert!(said.contains(reason), "{said}");
+        }
     }
 
     /// `eval` measures a STEP file's bodies while SMLib's check of its parts runs, as 0.52 did

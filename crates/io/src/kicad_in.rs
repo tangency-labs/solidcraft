@@ -2379,8 +2379,7 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                     (Vec::new(), Some("the model file is too large".to_string()), Vec::new())
                 } else {
                     // KiCad 10's library ships `….stpZ`: one STEP file inside a zip archive.
-                    let unpacked = if format.eq_ignore_ascii_case("stpz") { unzip_stpz(&model_bytes) } else { Ok(model_bytes) };
-                    let model_bytes = match unpacked {
+                    let model_bytes = match unpacked_model(&model_bytes) {
                         Ok(bytes) => bytes,
                         Err(reason) => {
                             warnings.push(format!("{}: not imported ({reason})", model_label(&model_path)));
@@ -2535,20 +2534,49 @@ fn component_name(path: &str) -> String {
     if stem.is_empty() { path.to_string() } else { stem.to_string() }
 }
 
-/// The STEP file inside a KiCad `….stpZ` (a zip archive holding one `….step`).
-fn unzip_stpz(bytes: &[u8]) -> std::result::Result<Vec<u8>, String> {
+/// The STEP text of a board's STEP model, packed (`….stpZ`) or not, as File > Open reads one.
+/// A model has always been the first file of its archive, whatever that is called and whatever is
+/// beside it. A board that names such an archive keeps its model: where Open refuses the archive
+/// (it holds several STEP files, or a name no folder could take), the first file is still read, and
+/// so is an archive with other bytes in front of it, which its first bytes do not give away.
+/// Nothing is written to the disk under that name.
+fn unpacked_model(bytes: &[u8]) -> std::result::Result<Cow<'_, [u8]>, String> {
+    use crate::step_package::{is_packed, starts_step, unpack};
+    let limit = crate::MAX_STEP_BYTES as u64;
+    let first = || first_file(bytes, limit).map(Cow::Owned);
+    match unpack(bytes, limit) {
+        Ok(text) if is_packed(bytes) || starts_step(bytes) => Ok(text),
+        Ok(text) => Ok(first().unwrap_or(text)),
+        Err(refused) => first().ok_or_else(|| refused_model(&refused).to_string()),
+    }
+}
+
+/// Why a packed model was refused, in a few words for the status line. The error itself names the
+/// entry and says what to do, which is too long for it, and [`short_reason`] would cut it at a dot
+/// in a file's name.
+fn refused_model(error: &crate::step_package::Error) -> &'static str {
+    use crate::{safe_zip::Error as Zip, step_package::Error};
+    match error {
+        Error::Zip(Zip::NotAZip(_)) => "the ZIP archive is damaged",
+        Error::Zip(Zip::UnsafeEntry { .. }) => "the archive has an entry with an unsafe path or type",
+        Error::Zip(Zip::Encrypted { .. }) => "the archive is encrypted",
+        Error::Zip(Zip::TooManyEntries(_)) => "the archive has too many entries",
+        Error::Zip(Zip::EntryTooLarge { .. } | Zip::TooLarge { .. }) | Error::TooLarge { .. } => "the model file is too large",
+        Error::GZip(_) => "the GZip data is damaged or cut short",
+        Error::Empty => "the archive is empty",
+        Error::NoStepFile(_) => "the archive holds no STEP file",
+        Error::SeveralStepFiles { .. } => "the archive holds several STEP files",
+        Error::Nested => "the packed file holds another packed file",
+    }
+}
+
+/// The first file of a zip archive, when it unpacks to at most `limit` bytes.
+fn first_file(bytes: &[u8], limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| short_reason(&e.to_string()))?;
-    if archive.is_empty() {
-        return Err("the stpZ archive is empty".into());
-    }
-    let entry = archive.by_index(0).map_err(|e| short_reason(&e.to_string()))?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
     let mut out = Vec::new();
-    entry.take(crate::MAX_STEP_BYTES as u64 + 1).read_to_end(&mut out).map_err(|e| short_reason(&e.to_string()))?;
-    if out.len() > crate::MAX_STEP_BYTES {
-        return Err("the model file is too large".into());
-    }
-    Ok(out)
+    archive.by_index(0).ok()?.take(limit.saturating_add(1)).read_to_end(&mut out).ok()?;
+    (!out.is_empty() && out.len() as u64 <= limit).then_some(out)
 }
 
 /// Collect the `embedded_files` blocks of a board: the board's own and each footprint's.

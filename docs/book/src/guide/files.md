@@ -16,6 +16,7 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers) |
+| Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the one STEP file inside, packed with ZIP or GZip | |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
@@ -152,6 +153,17 @@ as before. Preferences › General › Import with cadmpeg (off
 by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into B-rep instead of
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.
+
+A **packed STEP file** (`.stpZ`, `.stepZ`, `.step.gz` or `.stp.gz`) opens and inserts like the
+STEP file inside it, with the same bodies, names, colours and PMI. SolidCraft tells ZIP, GZip and
+plain STEP text apart by the file's first bytes, so a file with the wrong one of these endings, or a
+packed file named `.step`, opens too. A ZIP archive must hold exactly one STEP file. One with
+several is refused with their names: unpack it and open the one you need. An archive with a password,
+or with a path that leads out of its folder, is refused as well. The file is unpacked in memory and
+never changed, and nothing keeps a link to it. As with any STEP file, opening it makes a new,
+unsaved design, and inserting it adds its bodies to the current design. With **Save as separate
+files**, the parts are written as `.sc` designs, and the top one of these is opened or inserted.
+STEP packages (`.stpA`) and STEP XML (`.stpx`, `.stpxZ`) are not read.
 
 A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
 made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
@@ -615,7 +627,8 @@ SolidCraft opens STEP, IGES and the other CAD files it imports up to **512 MB**,
 up to **256 MB**. Mesh files (3MF, STL, OBJ, PLY) and point cloud files (PLY, PCD, E57, XYZ, PTS,
 ASC) follow the limit for import files: a point cloud file is read up to 1 GB, and more when that
 limit is raised.
-A larger file is refused before it is read, and the message says how to raise the limit. In the
+A larger file is refused before it is read, and the message says how to raise the limit. For a
+packed STEP file (`.stpZ`, `.step.gz`) the limit counts what it unpacks to. In the
 desktop app you can raise both:
 
 - **Preferences › General › File size limits** sets each limit in MB, from its default up to

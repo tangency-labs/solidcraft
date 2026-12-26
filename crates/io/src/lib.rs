@@ -172,6 +172,7 @@ pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
+pub mod step_package;
 mod step_pmi;
 mod svg;
 mod svg_out;
@@ -464,6 +465,12 @@ pub const MAX_STEP_BYTES: usize = 512 << 20;
 /// (`.igs` / `.iges`) or a format read through cadmpeg ([`is_native_cad_path`]), any case?
 pub fn is_step_path(path: &str) -> bool {
     formats::target_of(path) == Some(formats::ImportTarget::Brep)
+}
+
+/// Is this a STEP file name, plain (`.step` / `.stp`) or packed ([`step_package`]: `.stpZ`,
+/// `.stepZ`, `.step.gz`, `.stp.gz`), any case?
+pub fn is_step_file_path(path: &str) -> bool {
+    formats::import_for_path(path).is_some_and(|f| f.id == "step")
 }
 
 /// Is this an IGES file name (`.igs` / `.iges`, any case)?

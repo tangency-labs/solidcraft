@@ -1206,13 +1206,16 @@ fn any_case(exts: &[&str]) -> Vec<String> {
 }
 
 /// Linux file dialogs match patterns by case, so each extension goes in as lower and upper
-/// case, plus FreeCAD's own mixed casing.
+/// case, plus the mixed casing FreeCAD and packed STEP files (`.stpZ`) use.
 fn case_variants(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for e in exts {
         let mut forms: Vec<String> = dialog_patterns(e).iter().flat_map(|p| [p.to_ascii_lowercase(), p.to_ascii_uppercase()]).collect();
         if e.eq_ignore_ascii_case("fcstd") {
             forms.push("FCStd".into());
+        }
+        if let Some(step @ ("stp" | "step")) = e.strip_suffix('z') {
+            forms.push(format!("{step}Z"));
         }
         for v in forms {
             if !all.contains(&v) {
@@ -3817,6 +3820,7 @@ mod dialog_folder_tests {
         }
         assert_eq!(creo.first().map(String::as_str), Some("prt"), "the plain extension comes first");
         assert_eq!(super::case_variants(&["step"]), ["step", "STEP"]);
+        assert_eq!(super::case_variants(&["stpz"]), ["stpz", "STPZ", "stpZ"]);
         assert!(super::any_case(&["prt"]).contains(&"prt.1*".to_string()), "the assistant's file picker too");
     }
 

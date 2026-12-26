@@ -1885,4 +1885,5 @@ fn a_dialog_that_goes_by_the_last_extension_lists_creo_versions() {
         assert!(!listed(name), "{name}");
     }
     assert_eq!(dialog_last_extensions("step"), ["step"]);
+    assert_eq!(dialog_last_extensions("step.gz"), ["gz"], "all such a dialog sees of part.step.gz");
 }

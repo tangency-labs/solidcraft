@@ -42,6 +42,10 @@ fn every_file_name_opens_as_it_always_has() {
         ("a.scdwg", "drawing Drawing", "drawing"),
         ("a.step", "step Brep", "step"),
         ("a.stp", "step Brep", "step"),
+        ("a.stpz", "step Brep", "step"),
+        ("a.stepz", "step Brep", "step"),
+        ("a.step.gz", "step Brep", "step"),
+        ("a.stp.gz", "step Brep", "step"),
         ("a.igs", "iges Brep", "step iges"),
         ("a.iges", "iges Brep", "step iges"),
         ("a.fcstd", "fcstd Brep", "step native freecad"),
@@ -84,6 +88,13 @@ fn every_file_name_opens_as_it_always_has() {
         ("a.png", "-", ""),
         ("a.3", "-", ""),
         ("a.step.2", "-", ""),
+        ("a.gz", "-", ""),
+        ("a.igs.gz", "-", ""),
+        ("a.zip", "-", ""),
+        // STEP packages and STEP XML: `step_package::unread_kind` says why.
+        ("a.stpa", "-", ""),
+        ("a.stpx", "-", ""),
+        ("a.stpxz", "-", ""),
         ("a.prt.bak", "-", ""),
         ("step", "-", ""),
     ];
@@ -101,7 +112,7 @@ fn every_file_name_opens_as_it_always_has() {
 
 #[test]
 fn the_open_and_import_lists_are_these() {
-    let import = "step stp igs iges fcstd 3dm prt asm kicad_pcb kicad_pro stl 3mf obj osd glb gltf usd usda usdc usdz ply pcd e57 xyz pts asc";
+    let import = "step stp stpz stepz step.gz stp.gz igs iges fcstd 3dm prt asm kicad_pcb kicad_pro stl 3mf obj osd glb gltf usd usda usdc usdz ply pcd e57 xyz pts asc";
     assert_eq!(open_extensions(true).join(" "), format!("sc scprt scasm solidcraft json scdwg {import} dxf svg"));
     assert_eq!(import_extensions(true).join(" "), import);
     let without = import.replace("fcstd 3dm prt asm ", "");
@@ -114,7 +125,7 @@ fn the_open_and_import_lists_are_these() {
 #[test]
 fn the_mesh_and_part_lists_are_these() {
     assert_eq!(extensions_read_as(ImportTarget::Mesh).join(" "), "stl 3mf obj osd glb gltf usd usda usdc usdz ply");
-    let parts = "step stp igs iges fcstd 3dm prt asm stl 3mf obj osd glb gltf usd usda usdc usdz";
+    let parts = "step stp stpz stepz step.gz stp.gz igs iges fcstd 3dm prt asm stl 3mf obj osd glb gltf usd usda usdc usdz";
     assert_eq!(part_extensions(true).join(" "), parts);
     assert_eq!(part_extensions(false).join(" "), parts.replace("fcstd 3dm prt asm ", ""));
 }
@@ -125,7 +136,7 @@ fn the_open_dialogs_groups_are_these() {
     let all = [
         "SolidCraft design (container or JSON): sc scprt scasm solidcraft json",
         "SolidCraft drawing: scdwg",
-        "STEP: step stp",
+        "STEP: step stp stpz stepz step.gz stp.gz",
         "IGES: igs iges",
         "FreeCAD and Rhino: fcstd 3dm",
         "Creo: prt asm",

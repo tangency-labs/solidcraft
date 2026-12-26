@@ -140,21 +140,20 @@ fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
     Some(format!("Could not open design link: {message}"))
 }
 
-/// Choose the display name and loader extension from the URL path, never its query.
+/// Choose the display name and loader extension from the URL path, never its query. The extension
+/// is the one Open goes by, so `part.step.gz` keeps both its endings.
 #[cfg(any(target_arch = "wasm32", test))]
 fn linked_file(url: &url::Url) -> (String, String) {
     let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
     let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
-    let (stem, extension) = match decoded.rsplit_once('.') {
-        Some((stem, ext))
-            if !stem.is_empty()
-                && (solidcraft_engine::io::is_design_ext(ext)
-                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
-        {
-            (stem, ext.to_ascii_lowercase())
-        }
-        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
-    };
+    let known = solidcraft_engine::io::cad_extension(&decoded)
+        .filter(|ext| solidcraft_engine::io::is_design_ext(ext) || solidcraft_engine::io::formats::open_extensions(true).contains(&ext.as_str()));
+    // A name that goes on after its extension (`part.prt.3`) is not split.
+    let split = known.and_then(|ext| {
+        let (stem, ending) = decoded.split_at_checked(decoded.len().checked_sub(ext.len() + 1)?)?;
+        (!stem.is_empty() && ending.strip_prefix('.')?.eq_ignore_ascii_case(&ext)).then_some((stem, ext))
+    });
+    let (stem, extension) = split.unwrap_or_else(|| (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()));
     (stem.chars().take(255).collect(), extension)
 }
 
@@ -2137,6 +2136,12 @@ mod tests {
             ("https://x/part.igs#frag", "part", "igs"),
             ("https://x/part", "part", "sc"),
             ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+            ("https://x/part.stpZ", "part", "stpz"),
+            ("https://x/part.step.gz", "part", "step.gz"),
+            ("https://x/y/Part.v2.STP.GZ?raw=1", "Part.v2", "stp.gz"),
+            ("https://x/archiv.gz", "archiv.gz", "sc"),
+            ("https://x/.step.gz", ".step.gz", "sc"),
+            ("https://x/part.prt.3", "part.prt.3", "sc"),
         ] {
             assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
         }

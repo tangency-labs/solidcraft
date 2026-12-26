@@ -439,6 +439,15 @@ fn path_ext(text: &str) -> &'static str {
         "solidcraft" => "solidcraft",
         "step" => "step",
         "stp" => "stp",
+        "stpz" => "stpz",
+        "stepz" => "stepz",
+        // `.gz` alone may end a folder's name, and the path would seem to stop there. Only a
+        // packed STEP file is a file for sure.
+        "gz" => match name.get(..dot).and_then(|stem| stem.rsplit_once('.')) {
+            Some((_, inner)) if inner.eq_ignore_ascii_case("step") => "step.gz",
+            Some((_, inner)) if inner.eq_ignore_ascii_case("stp") => "stp.gz",
+            _ => "",
+        },
         "stl" => "stl",
         "json" => "json",
         "3mf" => "3mf",
@@ -530,7 +539,8 @@ mod tests {
                 "at C:\\Users\\ada\\AppData\\Local\\solidcraft\\driver.dll+0x20",
                 "at C:\\Program Files\\SolidCraft\\solidcraft.exe+0x10",
                 "driver.dll+0x1234",
-                "at C:\\Users\\ada\\Private Alpha Beta Gamma Delta Epsilon Zeta Eta\\driver.dll+0x20 (address 0x120)"
+                "at C:\\Users\\ada\\Private Alpha Beta Gamma Delta Epsilon Zeta Eta\\driver.dll+0x20 (address 0x120)",
+                "at C:\\Program.gz Secret Project\\SolidCraft\\solidcraft.exe+0x10"
             ]
         });
         let shared = for_draft(&report);
@@ -539,6 +549,7 @@ mod tests {
         assert_eq!(shared.backtrace[2], "at solidcraft.exe (app folder)+0x10");
         assert_eq!(shared.backtrace[3], "driver.dll+0x1234");
         assert_eq!(shared.backtrace[4], "at driver.dll (user folder)+0x20 (address 0x120)");
+        assert_eq!(shared.backtrace[5], "at solidcraft.exe (app folder)+0x10", "a folder's `.gz` does not end the path");
         assert!(!shared.backtrace.join(" ").contains("ada"));
     }
 
@@ -565,6 +576,12 @@ mod tests {
         });
         let shared = for_draft(&report);
         assert_eq!(shared.message, "unavailable <path #1 .sc> for body <name #1>");
+    }
+
+    #[test]
+    fn a_packed_step_file_ends_the_path_it_is_in() {
+        let report = json!({"kind": "unclean_exit", "message": "could not read D:\\Secret Project\\part.STEP.gz again"});
+        assert_eq!(for_draft(&report).message, "could not read <path #1 .step.gz> again");
     }
 
     #[test]

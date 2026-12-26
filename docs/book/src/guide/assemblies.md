@@ -665,7 +665,8 @@ or corrupt sources keep their previous bodies and are retried next time, without
 other links. The same **Update changed linked designs when a tab comes back** preference controls
 automatic STEP refresh. Use **Break Link** on the
 component to keep an independent copy, or pass `link: false` to `file.insert_step`. Older designs keep their unlinked imports. The web app keeps independent
-copies because uploaded files have no disk source path.
+copies because uploaded files have no disk source path. A packed STEP file (`.stpZ`, `.step.gz`)
+also comes in as an independent copy: unpack it first to link it.
 
 A file that an installed **importer plugin** reads links the same way: **Insert Design** takes it
 (`component.insert_design` with `path`, and `format` and `options` to choose the importer). The
