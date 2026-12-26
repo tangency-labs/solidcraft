@@ -366,6 +366,27 @@ pub(crate) struct Cut {
     pub(crate) held: bool,
 }
 
+impl Cut {
+    /// Whether the chamfer takes off `x`, between the supports [`cut`] was given: past the
+    /// chamfer's line by more than `near`, and on neither support's far side by more than that.
+    pub(crate) fn takes(&self, wedge: f64, kappa: [f64; 2], x: V, near: f64) -> bool {
+        let [p, q] = self.feet;
+        let line = sub(q, p);
+        // the edge is on the left of the line
+        if cross(line, sub(x, p)) <= near * dot(line, line).sqrt() {
+            return false;
+        }
+        let [a, b] = supports(wedge, kappa);
+        let on_side = |f: &Support| dot(x, f.m) - 0.5 * f.kappa * dot(x, x) >= -near;
+        // Past its end a face that bends away comes back to the line: what is cut there ends at
+        // the straight line from the edge to that end.
+        let before = |f: &Support, turn: f64, end: V| {
+            f.kappa > -STRAIGHT || turn >= -near * dot(end, end).sqrt()
+        };
+        on_side(&a) && on_side(&b) && before(&a, cross(p, x), p) && before(&b, cross(x, q), q)
+    }
+}
+
 /// The chamfer of `size` between supports of wedge `wedge` that bend towards the other face by
 /// `kappa` (as [`offsets`]), as the line between its two ends. A chamfer can have its ends on both
 /// faces and still have no offsets: the normals at its ends meet past the centre of a face, or
@@ -1005,6 +1026,32 @@ mod tests {
         ));
         // the point inside is between the flat and the chamfer's line
         assert!(made.inside[1] > 0.0);
+    }
+
+    /// What a chamfer takes off is what lies between its line and the faces' own curves: on a face
+    /// that bulges past the straight line to its end the bulge too, and on a hollow one nothing of
+    /// what lies across the hollow.
+    #[test]
+    fn a_cut_takes_what_lies_between_its_line_and_the_faces() {
+        let right = 0.5 * crate::math::PI;
+        let takes = |bend: f64, sizes: [f64; 2], x: V| {
+            let kappa = [0.0, bend];
+            let made = cut(right, kappa, ChamferSize::Distances(sizes)).unwrap();
+            made.unwrap().takes(right, kappa, x, 1e-6)
+        };
+        // two flats: the triangle, the points on the flats with it, its own two ends not
+        assert!(takes(0.0, [1.0, 1.0], [0.3, 0.3]));
+        assert!(takes(0.0, [1.0, 1.0], [0.5, 0.0]));
+        for x in [[0.6, 0.6], [-0.1, 0.1], [1.0, 0.0], [0.0, 1.0]] {
+            assert!(!takes(0.0, [1.0, 1.0], x), "{x:?}");
+        }
+        // a bar of radius 1 round (1, 0): its wall is past the straight line to the chamfer's end
+        assert!(takes(1.0, [0.5, 1.2], [0.2, 0.6]));
+        assert!(!takes(1.0, [0.5, 1.2], [0.1, 0.6]));
+        // a hollow of radius 1 round (-1, 0): nothing in it, and nothing on its far side
+        assert!(takes(-1.0, [2.0, 1.0], [0.1, 0.3]));
+        assert!(!takes(-1.0, [2.0, 1.0], [-0.3, 0.3]));
+        assert!(!takes(-1.0, [2.0, 1.0], [-3.0, 1.0]));
     }
 
     /// No cut where there is no such chamfer: a distance wider than the circle, a line that misses
