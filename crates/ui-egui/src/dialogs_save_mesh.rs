@@ -2474,7 +2474,12 @@ mod tests {
             h.frames(3);
         };
         let asked = |h: &crate::scenario::Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).map(|mut c| c.remove(0).1);
-        let row = |id: &str| crate::scenario::rect_of(&format!("dialog:{id}")).is_some();
+        // A closed list publishes only the point to click, no rectangle.
+        let row = |id: &str| crate::scenario::handle_at(&format!("dialog:{id}")).is_some();
+        let state = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::SaveMesh(k)) => format!("{:?}, rows {:?}", k.threads, solidcraft_ui_registry::handles("dialog:")),
+            other => format!("{other:?}"),
+        };
         // No thread: no row, and a choice made in another design asks for nothing here.
         h.app.preferences.save_mesh_threads = true;
         open(&mut h);
@@ -2487,10 +2492,12 @@ mod tests {
         h.app.run("solid.thread", thread).unwrap();
         let before = h.app.session.doc.clone();
         open(&mut h);
-        assert!(row("ui.save_mesh.threads") && !row("ui.thread_clearance"), "asked, and as in the design at first");
+        assert!(row("ui.save_mesh.threads"), "a design with a cosmetic thread is asked: {}", state(&h));
+        assert!(!row("ui.thread_clearance"), "as in the design at first, so no clearance: {}", state(&h));
         assert_eq!(asked(&h).unwrap().get("model_threads"), None);
         choose(&mut h, "ui.save_mesh.threads", "Modeled in the file");
         h.frames(2);
+        assert!(row("ui.thread_clearance"), "a thread modeled in the file has a clearance: {}", state(&h));
         let plain = asked(&h).unwrap();
         assert_eq!((&plain["model_threads"], plain.get("thread_clearance")), (&json!("all"), None), "no clearance unless typed");
         let clearance = |h: &mut crate::scenario::Harness, text: &str| {
