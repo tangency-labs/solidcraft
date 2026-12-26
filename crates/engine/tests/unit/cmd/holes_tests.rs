@@ -1302,10 +1302,12 @@ fn a_files_holes_follow_the_body_and_say_what_the_design_changed() {
     let mut fresh = Session::new((*s.doc).clone());
     assert_eq!(one(&mut fresh), moved, "evaluated anew");
 
-    // Twice as large about the hole's axis: 20 mm wide, and still 10 mm as the file has it.
+    // Twice as large about the hole's axis: 20 mm wide, and still 10 mm as the file has it. Its
+    // top went from z = 3 to 6, so the file's place for it is not given as the body's.
     run(&mut again, "solid.scale", json!({"bodies": ["Ring"], "factor": 2, "origin": [0, 10, 0]}));
     let scaled = one(&mut again);
-    assert_eq!(finding_kinds(&scaled), vec!["diameter_differs"], "{scaled}");
+    assert_eq!(finding_kinds(&scaled), vec!["diameter_differs", "position_differs"], "{scaled}");
+    assert_eq!((scaled.get("center"), scaled.get("axis")), (None, None), "{scaled}");
     assert!(scaled["findings"][0]["detail"].as_str().is_some_and(|d| d.contains("is 20 mm wide")), "{scaled}");
     // Bored out: none of its faces is left.
     run(&mut s, "solid.cylinder", json!({"base": [0, 10, -1], "diameter": 16, "height": 6, "operation": "cut", "targets": ["Ring"]}));
@@ -1343,6 +1345,78 @@ fn a_files_hole_the_design_moved_or_remade_says_so() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Joined to another body, a part keeps its hole where it was put, and takes it along when that
+/// body moves: the washer is lifted onto a plate, 10 mm up, and the two then go 5 mm along x.
+#[test]
+fn a_joined_parts_file_hole_is_where_the_part_was() {
+    let (dir, path) = washer_file("joined", WASHER_HOLE);
+    let mut s = crate::session();
+    let washer = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].clone();
+    run(&mut s, "solid.move", json!({"bodies": [washer], "translate": [0, 0, 10]}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 0], "operation": "new", "body_name": "Base"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Base"], "translate": [0, 2, 0]}));
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": [washer], "operation": "join"}));
+    let one = |s: &mut Session| {
+        let r = run(s, "inspect.holes", json!({}));
+        let all = file_holes(&r);
+        assert_eq!(all.len(), 1, "{r}");
+        assert!(all[0].0.starts_with("Base") && finding_kinds(&all[0].1).is_empty(), "{r}");
+        assert_eq!(all[0].1["faces"].as_array().map(Vec::len), Some(walls(s, "Base", 10.0).len()), "{r}");
+        (all[0].1["center"].clone(), all[0].1["axis"].clone())
+    };
+    assert_eq!(one(&mut s), (json!([0.0, 0.0, 13.0]), json!([0.0, 0.0, -1.0])));
+    run(&mut s, "solid.move", json!({"bodies": ["Base"], "translate": [5, 0, 0]}));
+    assert_eq!(one(&mut s), (json!([5.0, 0.0, 13.0]), json!([0.0, 0.0, -1.0])));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A part the file has twice, both joined to one body, has its hole there twice, each with its
+/// own faces. One of them bored out is the one that is gone.
+#[test]
+fn a_repeated_part_joined_to_one_body_keeps_each_of_its_file_holes() {
+    let (dir, path) = washer_file("united", &format!("{WASHER_HOLE}{WASHER_TWICE}"));
+    let mut s = crate::session();
+    let bodies = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true}))["bodies"].clone();
+    // A bar from one ring to the other, clear of both holes.
+    run(&mut s, "solid.box", json!({"length": 92, "width": 5, "height": 3, "corner": [10, 10, 0], "operation": "new", "body_name": "Bar"}));
+    run(&mut s, "solid.combine", json!({"target": bodies[0], "tools": [bodies[1], "Bar"], "operation": "join"}));
+    let listed = |s: &mut Session| {
+        let r = run(s, "inspect.holes", json!({}));
+        let all = file_holes(&r);
+        assert_eq!(all.len(), 2, "{r}");
+        assert_eq!(all[0].0, all[1].0, "{r}");
+        all.into_iter().map(|(_, h)| (h["center"].clone(), finding_kinds(&h), h["faces"].as_array().unwrap().clone())).collect::<Vec<_>>()
+    };
+    let both = listed(&mut s);
+    assert_eq!((&both[0].0, &both[1].0), (&json!([0.0, 0.0, 3.0]), &json!([103.0, 0.0, 0.0])));
+    assert!(both.iter().all(|(_, findings, faces)| findings.is_empty() && !faces.is_empty()), "{both:?}");
+    assert!(both[0].2.iter().all(|f| !both[1].2.contains(f)), "{both:?}");
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "diameter": 16, "height": 6, "operation": "cut", "targets": [bodies[0]]}));
+    let left = listed(&mut s);
+    assert_eq!((&left[0].1, left[0].2.len()), (&vec!["face_gone".to_string()], 0), "{left:?}");
+    assert_eq!((&left[1].0, left[1].1.len(), left[1].2.is_empty()), (&json!([103.0, 0.0, 0.0]), 0, false), "{left:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A copy the design makes of a part has its hole, whose place there is not given: the file has
+/// it at another.
+#[test]
+fn a_copied_parts_file_hole_does_not_claim_a_place() {
+    let (dir, path) = washer_file("copied", WASHER_HOLE);
+    let mut s = crate::session();
+    let washer = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].clone();
+    // Along the hole's own axis, where the copy's wall is on the file's axis too.
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": [washer], "dir1": [0, 0, 1], "count1": 2, "spacing1": 50}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let all = file_holes(&r);
+    assert_eq!(all.len(), 2, "{r}");
+    let (own, copy): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, h)| h.get("center").is_some());
+    assert_eq!((own.len(), &own[0].1["center"], finding_kinds(&own[0].1).len()), (1, &json!([0.0, 0.0, 3.0]), 0), "{r}");
+    assert_eq!(finding_kinds(&copy[0].1), vec!["position_differs"], "{r}");
+    assert!(copy[0].1["faces"].as_array().is_some_and(|f| !f.is_empty()) && copy[0].1["diameter"] == 10.0, "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Split through its hole, each half has the hole with the faces it kept.
 #[test]
 fn a_split_bodys_pieces_each_keep_the_files_hole() {
@@ -1358,6 +1432,21 @@ fn a_split_bodys_pieces_each_keep_the_files_hole() {
         assert_eq!((&hole["id"], &hole["center"], finding_kinds(hole)), (&json!(201), &json!([0.0, 0.0, 3.0]), Vec::new()), "{r}");
         assert!(hole["faces"].as_array().is_some_and(|f| !f.is_empty()), "{r}");
     }
+    // The half that is not called as the washer was, bored out: its hole is gone there, and said.
+    let half = all.iter().map(|(name, _)| name.clone()).find(|name| *name != body).unwrap();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "diameter": 16, "height": 6, "operation": "cut", "targets": [half]}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let found: std::collections::BTreeMap<String, Vec<String>> = file_holes(&r).into_iter().map(|(name, h)| (name, finding_kinds(&h))).collect();
+    assert_eq!(found, [(body.clone(), Vec::new()), (half, vec!["face_gone".to_string()])].into_iter().collect(), "{r}");
+
+    // Split beside it, 15 mm along x: the hole is the larger piece's alone.
+    let mut s = crate::session();
+    let body = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].as_str().unwrap().to_string();
+    run(&mut s, "solid.split_body", json!({"body": body, "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let all = file_holes(&r);
+    assert_eq!((all.len(), finding_kinds(&all[0].1).len(), &all[0].0), (1, 0, &holes(&r)[0]["body"].as_str().unwrap().to_string()), "{r}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
