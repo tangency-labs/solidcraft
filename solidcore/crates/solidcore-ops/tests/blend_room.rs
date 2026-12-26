@@ -5848,3 +5848,85 @@ fn a_notched_strip_s_edges_are_rounded_with_one_piece_left_out() {
     let want = above + below;
     assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
 }
+
+/// A slab leaning back 45 degrees stands on a base, one of its upright corners rounded 12, so its
+/// foot is a straight run and a piece of an ellipse; the ellipse leaves the base's top at its
+/// front edge, y = -10, 1.059 past the slab's side. An end plate stands across the base with its
+/// face at x = `plate`. The round along the whole foot reaches the plate before it reaches the
+/// front edge, however near the two come: it stops at the plate's face and at the base's front
+/// (SolidCraft #39694). At 0 and 1.5 it ends clear of the other of the two.
+///
+/// What the round adds is worked out without a kernel: the ball touching the slab's face and the
+/// base's top is known at every point of the foot, and the region between its envelope and the two
+/// faces, cut at y = -10 and x = `plate`, is summed as tetrahedra from a point on both cuts.
+#[allow(clippy::disallowed_methods)] // the test's own set-up
+#[test]
+fn a_round_along_a_leaning_slab_s_foot_ends_on_an_end_plate() {
+    all_fixes();
+    let across: Plane = [[0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let base = [
+        (-60.0, -60.0),
+        (20.0, -60.0),
+        (20.0, 0.0),
+        (-10.0, 0.0),
+        (-10.0, -30.0),
+        (-60.0, -30.0),
+    ];
+    let base = prism_in(across, &base, 0.0, 100.0);
+    let slab = [(15.0, -15.0), (-35.0, 35.0), (-70.0, 0.0), (-20.0, -50.0)];
+    let slab = prism_in(across, &slab, 0.0, 60.0);
+    let corner = edge_at(&slab, [0.0, -15.0, 15.0]);
+    blend(
+        &slab,
+        Blend::Round,
+        &[corner],
+        &[12.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let standing = with_tool(base, slab, BooleanOp::Union);
+    // on the straight run, and on the ellipse 0.35 rad round the corner
+    let (sin, cos) = (det::sin(0.35), det::cos(0.35));
+    let foot = [
+        [30.0, 0.0, 0.0],
+        [
+            12.0 * (1.0 - sin),
+            -12.0 * (1.0 - cos) * 2.0_f64.sqrt(),
+            0.0,
+        ],
+    ];
+    for (plate, r, want) in [
+        (0.0, 1.0, 1.773_770_71),
+        (0.3, 1.0, 1.773_770_71),
+        (0.315, 1.0, 1.773_770_63),
+        (0.36, 1.0, 1.773_767_32),
+        (0.5, 1.0, 1.773_541_79),
+        (0.9, 1.0, 1.758_528_28),
+        (1.0, 1.0, 1.745_782_61),
+        (1.05, 1.0, 1.736_950_47),
+        (1.5, 1.0, 1.629_506_17),
+        (1.0, 0.1, 0.017_881_76),
+        (1.0, 0.4, 0.284_151_25),
+        (1.0, 2.0, 6.809_637_24),
+        (0.5, 2.0, 6.993_813_54),
+    ] {
+        let wall = [(-60.0, -60.0), (20.0, -60.0), (20.0, 20.0), (-60.0, 20.0)];
+        let wall = prism_in(across, &wall, -10.0, 10.0 + plate);
+        let b = with_tool(standing.copy().unwrap(), wall, BooleanOp::Union);
+        let sharp = b.volume(1e-12).unwrap();
+        let picks: Vec<usize> = foot.iter().map(|&p| edge_at(&b, p)).collect();
+        blend(&b, Blend::Round, &picks, &[r; 2], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("plate {plate}, r {r}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "plate {plate}, r {r}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "plate {plate}, r {r}");
+        let got = b.volume(1e-12).unwrap() - sharp;
+        assert!(
+            (got - want).abs() < 2e-7,
+            "plate {plate}, r {r}: {got} vs {want}"
+        );
+    }
+}
