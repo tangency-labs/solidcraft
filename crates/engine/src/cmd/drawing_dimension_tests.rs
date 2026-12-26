@@ -8923,3 +8923,25 @@ fn an_arc_across_a_gap_doesnt_lend_its_far_side() {
         assert!(far(edge).unwrap().dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {edge}, left of the slot");
     }
 }
+
+#[test]
+fn iso_dimensions_use_a_decimal_comma() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 22.5, "width": 20, "height": 10, "body_name": "Box"}));
+    run(
+        &mut s,
+        "drawing.create",
+        json!({
+            "units": "mm",
+            "projection": "first",
+            "first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape"}
+        }),
+    );
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}));
+    let dimension = run(&mut s, ADD, json!({"view": view["view"], "kind": {"overall": {"body": "Box"}}}));
+    reads(&dimension, 22.5, "22,50");
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+    assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "22,50"), "{group}");
+}
