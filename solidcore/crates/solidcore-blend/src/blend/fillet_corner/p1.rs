@@ -2289,7 +2289,17 @@ impl FilletCorner {
         // (not upstream: first the rib's pieces past the end face's corner, whose ends are both
         // placed: a piece that fails fails the corner)
         for foot in self.foot_ribs.clone() {
-            calculate(context, self, foot)?;
+            if let Err(cause) = calculate(context, self, foot) {
+                if cause.is_unported_or_cancelled() {
+                    return Err(cause);
+                }
+                return Err(Failure::new(
+                    OP_EDGE_GEOM,
+                    BlendFailure::CornerPatchNotMade(CornerPatchMiss::EdgeGeometryNotCalculated),
+                )
+                .caused_by(cause)
+                .into_error());
+            }
             let ivl = pseudo(context)
                 .brep()
                 .edge(foot)?
@@ -2332,9 +2342,12 @@ impl FilletCorner {
                 // Not upstream: the end ribs of the mitre that ends on its end face are its
                 // construction (each round ends on that face along its rib, from the crease's
                 // end): a rib that fails fails the corner, whatever another corner asked of
-                // the global merge, which would cut the round by the body instead.
+                // the global merge, which would cut the round by the body instead. So does an
+                // edge of a cap that stops at the end face's corner: without it the rib's piece
+                // past the corner would be left on its own in the round's boundary.
                 if !global_merge(context)
                     || self.end_face_mitre.is_some()
+                    || !self.foot_ribs.is_empty()
                     || pseudo(context).fillet_edge(curr_edge)?.edge_type
                         != FilletEdgeType::FilletXSideFace
                 {
@@ -4586,6 +4599,104 @@ mod tests {
                 CornerPatchMiss::EdgeGeometryNotCalculated,
                 &cause,
             );
+        }
+    }
+
+    /// A cap that stops at the end face's corner: whichever fails, the rib's piece past the
+    /// corner (calculated first) or an edge of the cap, the corner fails and keeps the
+    /// calculator's error. A global merge drops neither edge: the other would be left alone.
+    #[test]
+    fn a_failed_edge_of_a_short_cap_fails_its_corner_under_a_global_merge() {
+        use crate::blend::fillet_geom::p1::FilletCornerId;
+
+        for cause in calculator_errors() {
+            for foot_fails in [true, false] {
+                let mut pseudo = FilletBrep::new();
+                let mut edges = Vec::new();
+                for x in [0.0, 1.0] {
+                    let (from, to) = (Point3::new(x, 0.0, 0.0), Point3::new(x + 1.0, 0.0, 0.0));
+                    let start = pseudo.brep_mut().add_vertex(from).unwrap();
+                    let end = pseudo.brep_mut().add_vertex(to).unwrap();
+                    let edge = pseudo
+                        .new_fillet_edge(start, end, Some(FilletCornerId(0)))
+                        .unwrap();
+                    pseudo
+                        .fillet_edge_mut(edge)
+                        .unwrap()
+                        .set_fillet_edge_type(FilletEdgeType::FilletXSideFace);
+                    let line = BSplineCurve::create_line_segment(3, from, to).unwrap();
+                    pseudo.brep_mut().edge_mut(edge).unwrap().curve = Some(Curve::from(line));
+                    edges.push(edge);
+                }
+                let (rib, foot) = (edges[0], edges[1]);
+                let failing = if foot_fails { foot } else { rib };
+                let mut corner =
+                    FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+                corner.edges = vec![rib];
+                corner.foot_ribs = vec![foot];
+                let e = corner
+                    .calc_corner_edge_geom_with(
+                        &mut pseudo,
+                        |_, _, edge| {
+                            if edge == failing {
+                                return Err(cause.clone());
+                            }
+                            Ok(())
+                        },
+                        |_| true,
+                        |pseudo| pseudo,
+                        |_, _| panic!("no edge of the cap may be deleted"),
+                    )
+                    .unwrap_err();
+                assert_corner_failure_keeps(
+                    &e,
+                    OP_EDGE_GEOM,
+                    CornerPatchMiss::EdgeGeometryNotCalculated,
+                    &cause,
+                );
+                assert_eq!((corner.edges, corner.foot_ribs), (vec![rib], vec![foot]));
+            }
+        }
+    }
+
+    /// Work that was stopped at the rib's piece past the corner passes on as it is: it says
+    /// nothing about the corner, so no fallback may read it as a corner that can't be made.
+    #[test]
+    fn stopped_work_at_a_short_cap_passes_on_unchanged() {
+        for stopped in [
+            SolidError::Cancelled {
+                operation: "calculator",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: "calculator",
+                entity: EntityRef::Face(FaceId::from_index(0)),
+            },
+        ] {
+            let mut pseudo = FilletBrep::new();
+            let start = pseudo
+                .brep_mut()
+                .add_vertex(Point3::new(0.0, 0.0, 0.0))
+                .unwrap();
+            let end = pseudo
+                .brep_mut()
+                .add_vertex(Point3::new(1.0, 0.0, 0.0))
+                .unwrap();
+            let foot = pseudo.new_fillet_edge(start, end, None).unwrap();
+            let mut corner =
+                FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+            corner.foot_ribs = vec![foot];
+            let e = corner
+                .calc_corner_edge_geom_with(
+                    &mut pseudo,
+                    |_, _, _| Err(stopped.clone()),
+                    |_| true,
+                    |pseudo| pseudo,
+                    |_, _| panic!("no edge of the cap may be deleted"),
+                )
+                .unwrap_err();
+            assert_eq!(e.operation(), "calculator", "{e:?}");
+            assert!(e.is_unported_or_cancelled(), "{e:?}");
+            assert_eq!(e.blend_failure(), None, "{e:?}");
         }
     }
 
