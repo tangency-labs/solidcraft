@@ -228,6 +228,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Reads the whole text of every STEP file imported.
+    "annotation.graphics.list",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -351,6 +353,10 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     // A checkpoint restored is evaluated ahead too (the copy takes it, `Session::ahead_for`); one
     // only forgotten evaluates nothing.
     if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
+        return true;
+    }
+    // The copy reads the drawings of the STEP files; what it read is there when the command runs here.
+    if id == "annotation.graphics.visibility" {
         return true;
     }
     let area = id.split('.').next().unwrap_or_default();

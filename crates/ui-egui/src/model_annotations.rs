@@ -495,7 +495,7 @@ pub(crate) fn browser_rows(
     let notes = notes_on(app, component, None);
     // Weld symbols are the root's: welds belong to the design.
     let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
-    if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
+    if app.tree.search.on() || (planes.is_empty() && notes.is_empty() && welds.is_empty() && !crate::drawn_annotations::any(app, component)) {
         return None;
     }
     let key = folder_key(component);
@@ -599,7 +599,9 @@ pub(crate) fn browser_rows(
         menu = note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden).or(menu);
     }
     menu = notes_rows(app, rows, component, &notes, depth + 1, folder_shown).or(menu);
-    weld_rows(app, rows, &welds, depth + 1, folder_shown, acts).or(menu)
+    menu = weld_rows(app, rows, &welds, depth + 1, folder_shown, acts).or(menu);
+    crate::drawn_annotations::browser_rows(app, rows, component, &format!("c{component}"), depth + 1, !folder_shown);
+    menu
 }
 
 /// The Weld Symbols group after Notes (RFC 0025, §5.2): a row per weld with a symbol; the group's

@@ -419,6 +419,30 @@ pub fn step_read_pmi(text: &str, bodies: &[crate::ImportedBody]) -> Result<solid
     Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
 }
 
+/// The annotations `text`, a STEP file, draws.
+///
+/// # Errors
+/// Always, in the stub build: it reads no STEP.
+pub fn step_read_drawings(text: &str) -> Result<solidcraft_kernel_api::record::step::drawing::Drawings> {
+    Err(KernelError::Failed(format!("STEP drawings: {NO_KERNEL}")))
+}
+
+/// Whether a STEP file has records that draw annotations: never in the stub build, which reads none.
+#[must_use]
+pub fn step_may_draw(_text: &str) -> bool {
+    false
+}
+
+/// The annotations a STEP file draws, with their lines: none in the stub build, which reads no STEP.
+///
+/// # Errors
+/// Always, in the stub build: it reads no STEP.
+pub fn step_read_drawn_lines(
+    text: &str,
+) -> Result<(solidcraft_kernel_api::record::step::drawing::Drawings, Vec<solidcraft_kernel_api::record::step::drawing::DrawnLines>)> {
+    Err(KernelError::Failed(format!("STEP drawings: {NO_KERNEL}")))
+}
+
 /// A STEP file being read a piece at a time: none in the stub build, which reads no STEP
 /// ([`StepReading::new`] refuses).
 pub struct StepReading(super::Never);

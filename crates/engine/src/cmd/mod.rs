@@ -58,6 +58,7 @@ macro_rules! planned {
 pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
+pub(crate) mod annotation_graphics;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_rules;
 mod annotation_zone;
@@ -488,6 +489,7 @@ pub(crate) use sketch::collapse_reason;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
+pub(crate) use sketch::face::same_place;
 pub(crate) use sketch::fixed_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
@@ -1089,6 +1091,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
+    v.extend(annotation_graphics::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());

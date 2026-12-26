@@ -1,0 +1,98 @@
+{
+  "en": {
+    "cmd.annotation.graphics.visibility": "Show or Hide Drawn Annotations",
+    "operations.step_drawings": "Reading drawings of STEP files",
+    "ui.drawn_annotations_failed": "The drawings cannot be read",
+    "ui.drawn_annotations_file": "From {file}",
+    "ui.drawn_annotations_no_part": "The file does not say which part this drawing belongs to.",
+    "ui.drawn_annotations_no_view": "Not in a view",
+    "ui.drawn_annotations_place_only": "The file gives this annotation a place but no drawing.",
+    "ui.drawn_annotations_reading": "Reading the drawings…",
+    "ui.drawn_annotations_tip": "Drawing from the file. SolidCraft does not check it.",
+    "ui.drawn_annotations_too_many": "Some drawings of STEP files are not shown: together they have more than 2,000,000 lines and triangles. Hide some to see the others."
+  },
+  "de": {
+    "cmd.annotation.graphics.visibility": "Gezeichnete Anmerkungen ein- oder ausblenden",
+    "operations.step_drawings": "Zeichnungen aus STEP-Dateien lesen",
+    "ui.drawn_annotations_failed": "Die Zeichnungen lassen sich nicht lesen",
+    "ui.drawn_annotations_file": "Aus {file}",
+    "ui.drawn_annotations_no_part": "Die Datei sagt nicht, zu welchem Teil diese Zeichnung gehört.",
+    "ui.drawn_annotations_no_view": "In keiner Ansicht",
+    "ui.drawn_annotations_place_only": "Die Datei gibt für diese Anmerkung einen Platz an, aber keine Zeichnung.",
+    "ui.drawn_annotations_reading": "Zeichnungen werden gelesen…",
+    "ui.drawn_annotations_tip": "Zeichnung aus der Datei. SolidCraft prüft sie nicht.",
+    "ui.drawn_annotations_too_many": "Einige Zeichnungen aus STEP-Dateien werden nicht angezeigt: Zusammen haben sie mehr als 2.000.000 Linien und Dreiecke. Blenden Sie einige aus, um die anderen zu sehen."
+  },
+  "ar": {
+    "cmd.annotation.graphics.visibility": "إظهار التعليقات المرسومة أو إخفاؤها",
+    "operations.step_drawings": "قراءة رسومات ملفات STEP",
+    "ui.drawn_annotations_failed": "تعذرت قراءة الرسومات",
+    "ui.drawn_annotations_file": "من {file}",
+    "ui.drawn_annotations_no_part": "لا يذكر الملف الجزء الذي ينتمي إليه هذا الرسم.",
+    "ui.drawn_annotations_no_view": "ليست في أي عرض",
+    "ui.drawn_annotations_place_only": "يحدد الملف موضعًا لهذا التعليق ولكن دون رسم.",
+    "ui.drawn_annotations_reading": "جارٍ قراءة الرسومات…",
+    "ui.drawn_annotations_tip": "رسم من الملف. لا يتحقق SolidCraft منه.",
+    "ui.drawn_annotations_too_many": "بعض رسومات ملفات STEP غير معروضة: مجموعها أكثر من 2,000,000 خط ومثلث. أخفِ بعضها لرؤية البقية."
+  },
+  "he": {
+    "cmd.annotation.graphics.visibility": "הצגה או הסתרה של הערות משורטטות",
+    "operations.step_drawings": "קריאת שרטוטים של קובצי STEP",
+    "ui.drawn_annotations_failed": "לא ניתן לקרוא את השרטוטים",
+    "ui.drawn_annotations_file": "מתוך {file}",
+    "ui.drawn_annotations_no_part": "הקובץ אינו מציין לאיזה חלק השרטוט הזה שייך.",
+    "ui.drawn_annotations_no_view": "לא באף מבט",
+    "ui.drawn_annotations_place_only": "הקובץ נותן להערה הזו מיקום אך לא שרטוט.",
+    "ui.drawn_annotations_reading": "קורא את השרטוטים…",
+    "ui.drawn_annotations_tip": "שרטוט מהקובץ. SolidCraft אינו בודק אותו.",
+    "ui.drawn_annotations_too_many": "חלק מהשרטוטים של קובצי STEP אינם מוצגים: יחד יש בהם יותר מ-2,000,000 קווים ומשולשים. הסתירו חלק מהם כדי לראות את האחרים."
+  },
+  "ja": {
+    "cmd.annotation.graphics.visibility": "作図された注記の表示/非表示",
+    "operations.step_drawings": "STEP ファイルの作図の読み込み",
+    "ui.drawn_annotations_failed": "作図を読み込めません",
+    "ui.drawn_annotations_file": "{file} から",
+    "ui.drawn_annotations_no_part": "この作図がどの部品のものか、ファイルに記載がありません。",
+    "ui.drawn_annotations_no_view": "ビューに含まれないもの",
+    "ui.drawn_annotations_place_only": "ファイルにはこの注記の位置だけがあり、作図がありません。",
+    "ui.drawn_annotations_reading": "作図を読み込んでいます…",
+    "ui.drawn_annotations_tip": "ファイル内の作図です。SolidCraft は内容を確認しません。",
+    "ui.drawn_annotations_too_many": "STEP ファイルの作図の一部は表示されていません。合計で 2,000,000 を超える線と三角形があります。残りを見るには一部を非表示にしてください。"
+  },
+  "ko": {
+    "cmd.annotation.graphics.visibility": "그려진 주석 표시 또는 숨기기",
+    "operations.step_drawings": "STEP 파일의 그림 읽기",
+    "ui.drawn_annotations_failed": "그림을 읽을 수 없습니다",
+    "ui.drawn_annotations_file": "{file}에서",
+    "ui.drawn_annotations_no_part": "이 그림이 어느 부품의 것인지 파일에 나와 있지 않습니다.",
+    "ui.drawn_annotations_no_view": "뷰에 없음",
+    "ui.drawn_annotations_place_only": "파일에 이 주석의 위치만 있고 그림은 없습니다.",
+    "ui.drawn_annotations_reading": "그림을 읽는 중…",
+    "ui.drawn_annotations_tip": "파일에 있는 그림입니다. SolidCraft는 이를 검사하지 않습니다.",
+    "ui.drawn_annotations_too_many": "STEP 파일의 일부 그림이 표시되지 않습니다. 모두 합쳐 선과 삼각형이 2,000,000개를 넘습니다. 나머지를 보려면 일부를 숨기세요."
+  },
+  "vi": {
+    "cmd.annotation.graphics.visibility": "Hiện hoặc ẩn chú thích được vẽ",
+    "operations.step_drawings": "Đọc hình vẽ của tệp STEP",
+    "ui.drawn_annotations_failed": "Không đọc được các hình vẽ",
+    "ui.drawn_annotations_file": "Từ {file}",
+    "ui.drawn_annotations_no_part": "Tệp không cho biết hình vẽ này thuộc chi tiết nào.",
+    "ui.drawn_annotations_no_view": "Không thuộc khung nhìn nào",
+    "ui.drawn_annotations_place_only": "Tệp cho biết vị trí của chú thích này nhưng không có hình vẽ.",
+    "ui.drawn_annotations_reading": "Đang đọc các hình vẽ…",
+    "ui.drawn_annotations_tip": "Hình vẽ từ tệp. SolidCraft không kiểm tra hình này.",
+    "ui.drawn_annotations_too_many": "Một số hình vẽ của tệp STEP không được hiển thị: tổng cộng chúng có hơn 2.000.000 đường và tam giác. Hãy ẩn bớt để xem các hình còn lại."
+  },
+  "zh": {
+    "cmd.annotation.graphics.visibility": "显示或隐藏绘制的标注",
+    "operations.step_drawings": "读取 STEP 文件的图形",
+    "ui.drawn_annotations_failed": "无法读取图形",
+    "ui.drawn_annotations_file": "来自 {file}",
+    "ui.drawn_annotations_no_part": "文件未说明此图形属于哪个零件。",
+    "ui.drawn_annotations_no_view": "不在任何视图中",
+    "ui.drawn_annotations_place_only": "文件只给出此标注的位置，没有图形。",
+    "ui.drawn_annotations_reading": "正在读取图形…",
+    "ui.drawn_annotations_tip": "来自文件的图形。SolidCraft 不会检查它。",
+    "ui.drawn_annotations_too_many": "部分 STEP 文件的图形未显示：它们合计超过 2,000,000 条线和三角形。隐藏一些即可看到其余图形。"
+  }
+}

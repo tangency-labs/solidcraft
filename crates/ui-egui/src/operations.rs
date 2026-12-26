@@ -114,6 +114,8 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// The drawings of STEP files being read beside the window.
+    StepDrawings,
     /// A Motion Study step solving beside the window.
     MotionStudy,
     /// Check Drawing checking beside the window.
@@ -250,6 +252,14 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: m.job.progress.is_cancelled(),
             cancel: Some(Cancel::Thickness),
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
+        });
+    }
+    // The annotations STEP files draw, read when they are first listed or shown.
+    if let Some(r) = crate::drawn_annotations::reading(app).filter(|r| r.long) {
+        rows.push(Row {
+            cancelling: r.cancelled,
+            cancel: Some(Cancel::StepDrawings),
+            ..Row::new(crate::drawn_annotations::key(r), tr!("operations.step_drawings").to_string())
         });
     }
     // A Motion Study step solving: the step of how many, once it has taken long enough to show.
@@ -545,6 +555,8 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }
+        // The read cannot be cut short: its drawings are hidden again, and what it reads is kept.
+        Cancel::StepDrawings => crate::drawn_annotations::cancel(app),
         // It stops at its next check: the pose that landed last stays shown.
         Cancel::MotionStudy => {
             if !crate::motion_study_job::cancel(app) {

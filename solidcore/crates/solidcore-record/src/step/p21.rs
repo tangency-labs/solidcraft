@@ -895,6 +895,15 @@ fn long_name(name: String) -> String {
     }
 }
 
+/// The short name of entity `long` in ISO's short-names file, which [`parse`] reads as `long`.
+#[must_use]
+pub fn short_name(long: &str) -> Option<&'static str> {
+    SHORT_NAMES
+        .iter()
+        .find(|(_, l)| *l == long)
+        .map(|(short, _)| *short)
+}
+
 /// Decode the Part 21 string escapes (`\X\hh`, `\X2\…\X0\`, `\X4\…\X0\`, `\S\c`, `\\`).
 fn decode_string(raw: &[u8]) -> String {
     decode_string_with(raw, |rest| rest.windows(4).position(|w| w == b"\\X0\\"))

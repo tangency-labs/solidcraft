@@ -2785,6 +2785,452 @@ fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
     assert!(refused(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true"));
 }
 
+/// #36564: the annotations a STEP file only draws are listed from the text the design keeps, with
+/// what each is linked to, and none of them counts as a tolerance. The sample block gets a view
+/// that shows a drawing of its flatness tolerance F1, a drawing the file holds no data for, a place
+/// without a drawing and a drawing with a wrong index.
+#[test]
+fn drawn_annotations_of_a_step_file_are_listed_and_are_never_tolerances() {
+    let sample = include_str!("../../../../docs/formats/samples/pmi-block.step");
+    let drawn = |id: u64, name: &str, lines: &str| {
+        let [set, curves] = [id + 1, id + 2];
+        format!(
+            "#{id}=TESSELLATED_ANNOTATION_OCCURRENCE('{name}',(),#{set});\n#{set}=TESSELLATED_GEOMETRIC_SET('flatness',(#{curves}));\n\
+             #{curves}=TESSELLATED_CURVE_SET('',#9000,({lines}));\n"
+        )
+    };
+    let entities = [
+        "#9000=COORDINATES_LIST('',3,((0.,0.,20.),(8.,0.,20.),(8.,0.,24.)));\n",
+        &drawn(9010, "Drawn F1", "(1,2),(2,3)"),
+        &drawn(9020, "Drawn only", "(1,2)"),
+        &drawn(9030, "Broken", "(1,4)"),
+        "#9040=ANNOTATION_PLACEHOLDER_OCCURRENCE('Placed',(),#9041,.ANNOTATION_TEXT.,1.);\n#9041=GEOMETRIC_SET('flatness',(#13));\n",
+        "#9050=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#225,#9060,#9010);\n#9051=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#232,#9060,#9020);\n",
+        "#9060=(CHARACTERIZED_OBJECT('','')CHARACTERIZED_REPRESENTATION()DRAUGHTING_MODEL()REPRESENTATION('Top',(#9061,#9010,#9020,#9030,#9040),#9));\n\
+         #9061=CAMERA_MODEL_D3('Top',#13,$);\n#9070=ANNOTATION_PLANE('',(),#9071,(#9010));\n#9071=PLANE('',#9072);\n\
+         #9072=AXIS2_PLACEMENT_3D('',#9073,#9074,#9075);\n#9073=CARTESIAN_POINT('',(0.,0.,0.));\n#9074=DIRECTION('',(0.,-1.,0.));\n#9075=DIRECTION('',(1.,0.,0.));\n",
+    ]
+    .concat();
+    let end = "ENDSEC;\nEND-ISO-10303-21;";
+    let text = sample.replace(end, &format!("{entities}{end}"));
+    assert_ne!(text, sample);
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        json!({"path": path, "pmi": true})
+    };
+
+    let mut s = Session::default();
+    let before = run(&mut s, "file.insert_step", file("plain.step", sample));
+    assert!(before["pmi"].get("drawings").is_none(), "{before}");
+    let none = run(&mut s, "annotation.graphics.list", json!({}));
+    assert_eq!(none, json!({"drawings": [], "counts": {"drawn": 0, "without_data": 0, "place_only": 0}, "not_read": []}));
+
+    let mut s = Session::default();
+    let reply = run(&mut s, "file.insert_step", file("drawn.step", &text));
+    let pmi = &reply["pmi"];
+    assert_eq!((&pmi["datums"], &pmi["tolerances"]), (&before["pmi"]["datums"], &before["pmi"]["tolerances"]), "drawings add none: {reply}");
+    assert_eq!(pmi["drawings"], json!({"drawn": 2, "without_data": 1, "place_only": 1}), "{reply}");
+    let broken = "drawing `Broken` (#9030): #9032: tessellated index refers to a missing vertex";
+    assert_eq!(pmi["not_read"].as_array().unwrap().iter().filter(|l| *l == broken).count(), 1, "{reply}");
+    assert_eq!(reply["warnings"].as_array().map(Vec::len), Some(1), "{reply}");
+
+    // Saved and opened again, the design still has the text they are read from.
+    let saved = dir.path().join("drawn.sc");
+    run(&mut s, "file.save", json!({"path": saved}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": saved}));
+    let listed = run(&mut s, "annotation.list", json!({}))["items"].clone();
+    let list = run(&mut s, "annotation.graphics.list", json!({}));
+    assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], listed);
+    assert_eq!(list["counts"], pmi["drawings"], "{list}");
+    assert_eq!(list["not_read"], json!([format!("import `pmi-block`: {broken}")]), "{list}");
+    let [f1, only, placed] = list["drawings"].as_array().unwrap().as_slice() else { panic!("{list}") };
+    assert_eq!((&f1["item"], &f1["name"], &f1["kind"], &f1["views"]), (&json!(9010), &json!("Drawn F1"), &json!("flatness"), &json!(["Top"])));
+    assert_eq!(f1["data"], json!([{"kind": "tolerance", "record": 225}]));
+    assert_eq!(f1["plane"], json!({"origin": [0.0, 0.0, 0.0], "normal": [0.0, -1.0, 0.0], "x": [1.0, 0.0, 0.0]}));
+    let size = json!({"points": 3, "min": [0.0, 0.0, 20.0], "max": [8.0, 0.0, 24.0], "size_mm": [8.0, 4.0]});
+    assert_eq!(f1["drawn"], size);
+    // Its face is the one the frame of the same tolerance is on.
+    let frame = listed.as_array().unwrap().iter().find(|i| i["kind"] == "frame" && i["text"].as_str().is_some_and(|t| t.starts_with('⏥'))).unwrap();
+    let [face] = f1["faces"].as_array().unwrap().as_slice() else { panic!("{f1}") };
+    let on = &frame["references"][0];
+    assert_eq!((&face["record"], &face["body"], &face["face"]), (&json!(208), &on["body"], &on["name"]), "{frame}");
+    assert_eq!((&only["name"], &only["data"], &only["faces"][0]["record"]), (&json!("Drawn only"), &json!([]), &json!(98)));
+    assert!(only["drawn"].get("size_mm").is_none(), "it is on no plane: {only}");
+    assert!(placed["name"] == "Placed" && placed.get("drawn").is_none() && placed["plane"].is_object(), "{placed}");
+
+    let import = f1["feature"].clone();
+    assert_eq!(run(&mut s, "annotation.graphics.list", json!({"feature": import})), list);
+    assert!(refused(&mut s, "annotation.graphics.list", json!({"feature": 987_654})).contains("must be the id of an Import feature"));
+
+    // They start hidden. Showing them changes nothing of the design, and no list or export has them.
+    const SHOW: &str = "annotation.graphics.visibility";
+    assert!(s.drawn_view().pieces.is_empty() && list["drawings"].as_array().unwrap().iter().all(|d| d["shown"] == false), "{list}");
+    let (doc, dirty, frame) = (s.doc.clone(), s.is_dirty(), crate::view::bounds(&s).unwrap());
+    let lines = |s: &Session| crate::view::scene(s, &crate::view::home_camera(s).unwrap()).unwrap().lines.len();
+    let plain = lines(&s);
+    let shown = run(&mut s, SHOW, json!({"visible": true}));
+    assert_eq!(shown, json!({"visible": true, "imports": [{"feature": import, "shown": 2, "of": 2}], "not_read": []}));
+    assert_eq!(lines(&s), plain + 3, "a picture has their three lines");
+    assert_eq!(crate::view::bounds(&s).unwrap().max.z, frame.max.z.max(24.0), "Fit frames them");
+    let on: Vec<Value> =
+        run(&mut s, "annotation.graphics.list", json!({}))["drawings"].as_array().unwrap().iter().map(|d| d["shown"].clone()).collect();
+    assert_eq!(on, [true, true, false], "one the file gives no drawing for cannot be shown");
+    // The copy an agent's reading and a batch are answered from says so too.
+    let copied = run(&mut s.scratch(), "annotation.graphics.list", json!({}));
+    assert_eq!(copied, run(&mut s, "annotation.graphics.list", json!({})));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &doc) && s.is_dirty() == dirty, "nothing to save or undo");
+    assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], listed);
+    let out = dir.path().join("again.step");
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let wrote = run(&mut s, "file.export_step", json!({"path": out, "pmi": true, "bodies": bodies}));
+    assert_eq!((&wrote["pmi"]["datums"], &wrote["pmi"]["tolerances"]), (&pmi["datums"], &pmi["tolerances"]), "{wrote}");
+    assert!(!std::fs::read_to_string(&out).unwrap().contains("Drawn"));
+    // The face one points to, as the view has it; none where the design no longer has the file's.
+    let id = import.as_u64().unwrap();
+    let [(body, at)] = s.drawn_faces(id, 9010).try_into().unwrap();
+    let st = s.model.state();
+    assert_eq!(json!(solidcraft_doc::naming::face_names(st.body(&body).unwrap())[at]), face["face"]);
+    assert!(s.drawn_faces(id, 9040).is_empty() && s.drawn_faces(id, 1).is_empty());
+    // One by one, by view, and what is no drawing of the file.
+    let count = |s: &mut Session, p: Value| run(s, SHOW, p)["imports"][0]["shown"].clone();
+    assert_eq!(count(&mut s, json!({"visible": false, "feature": import, "items": [9010]})), json!(1));
+    assert!(!s.drawn_shown(id, 9010) && s.drawn_shown(id, 9020));
+    assert_eq!(count(&mut s, json!({"visible": false, "feature": import, "view": "Top"})), json!(0));
+    assert_eq!(count(&mut s, json!({"visible": true, "feature": import, "items": [9020]})), json!(1));
+    for (params, why) in [
+        (json!({"visible": true, "feature": import, "items": [9010, 9030]}), "has no drawing #9030"),
+        (json!({"visible": true, "feature": import, "view": "Side"}), "no drawings in a saved view named `Side`"),
+        (json!({"visible": true, "items": [9010]}), "need `feature`"),
+        (json!({"visible": true, "feature": import, "items": []}), "must list 1..10000"),
+        (json!({"visible": true, "feature": import, "view": "Top", "items": [9010]}), "not both"),
+        (json!({"visible": true, "feature": 987_654}), "must be the id of an Import feature"),
+        (json!({"feature": import}), "visible"),
+    ] {
+        let said = refused(&mut s, SHOW, params);
+        assert!(said.contains(why), "{said}");
+        assert!(!s.drawn_shown(id, 9010) && s.drawn_shown(id, 9020), "a refused call changes nothing");
+    }
+    // Hidden with the body it is on, and gone with it.
+    run(&mut s, "browser.visibility", json!({"items": [body], "visible": false}));
+    assert!(s.drawn_view().pieces.is_empty());
+    run(&mut s, "browser.visibility", json!({"items": [body], "visible": true}));
+    assert_eq!(s.drawn_view().pieces.len(), 1);
+    let folder = format!("c{}/annotations", s.doc.feature(id).unwrap().component);
+    run(&mut s, "browser.visibility", json!({"tree_folders": [folder], "visible": false}));
+    assert!(s.drawn_view().pieces.is_empty(), "the eye of the Annotations folder hides them too");
+    // The design opens with them hidden.
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": saved}));
+    assert!(!s.drawings_shown());
+    // While a sketch is edited they are out of the way, of Fit too.
+    run(&mut s, SHOW, json!({"visible": true}));
+    assert!(s.drawings_shown());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    assert!(!s.drawings_shown() && s.drawn_shown(id, 9010));
+    let framed = crate::view::bounds(&s).unwrap();
+    run(&mut s, SHOW, json!({"visible": false}));
+    let without = crate::view::bounds(&s).unwrap();
+    assert_eq!((framed.min, framed.max), (without.min, without.max));
+
+    // A file may write the names of its records small, or as ISO's short names.
+    let names = [
+        ("TESSELLATED_ANNOTATION_OCCURRENCE", "TSANOC"),
+        ("ANNOTATION_PLACEHOLDER_OCCURRENCE", "ANPLOC"),
+        ("ANNOTATION_PLANE", "ANNPLN"),
+        (".ANNOTATION_TEXT.", "$"),
+    ];
+    let small = names.iter().fold(text.clone(), |text, (long, _)| text.replace(long, &long.to_lowercase()));
+    let short = names.iter().fold(text.clone(), |text, (long, short)| text.replace(long, short));
+    for (name, text) in [("small.step", small), ("short.step", short)] {
+        assert!(!text.contains("ANNOTATION_"));
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", file(name, &text));
+        assert_eq!(s.drawn_imports().len(), 1, "{name}");
+        assert_eq!(run(&mut s, "annotation.graphics.list", json!({}))["counts"], pmi["drawings"], "{name}");
+    }
+}
+
+/// The number of the first record `NAME(...` of STEP file `text` that has `holds`, with its `#`.
+fn step_record(text: &str, name: &str, holds: &str) -> String {
+    let mut lines = text.lines().filter(|l| l.contains(&format!("={name}(")) && l.contains(holds));
+    lines.next().and_then(|l| l.split('=').next()).unwrap_or_else(|| panic!("no {name} with {holds}: {text}")).to_string()
+}
+
+/// The records that record `id` of STEP file `text` refers to, with their `#`.
+fn step_refs(text: &str, id: &str) -> Vec<String> {
+    let line = text.lines().find_map(|l| l.strip_prefix(&format!("{id}="))).unwrap();
+    line.split('#').skip(1).map(|r| format!("#{}", r.split(|c: char| !c.is_ascii_digit()).next().unwrap())).collect()
+}
+
+/// A STEP file of an assembly, Rig, that places its part Plate twice, once turned, and its part
+/// Post once; and where it places the plate.
+fn rig() -> (String, [solidcraft_doc::Mat; 2]) {
+    use solidcraft_doc::rigid;
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+    let plate = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 3.0)).unwrap();
+    let post = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 30.0)).unwrap();
+    let product =
+        |name: &str, bodies, children| ExportProduct { part_number: String::new(), revision: String::new(), name: name.into(), bodies, children };
+    let places = [
+        rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0),
+        rigid(Vec3::new(0.0, 50.0, 7.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2),
+    ];
+    let mut children: Vec<_> = places.iter().enumerate().map(|(k, at)| (1, *at, format!("Plate-{k}"))).collect();
+    children.push((2, rigid(Vec3::new(-40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0), "Post".into()));
+    let part = |name: &str, body| product(name, vec![ExportBody { name: name.into(), body, color: None }], Vec::new());
+    let products = [product("Rig", Vec::new(), children), part("Plate", &plate), part("Post", &post)];
+    (step_export_products(&products, 0, &StepHeader::default()).unwrap(), places)
+}
+
+/// The records, from `#first` on, of a drawing named after `part` of STEP file `text` that points
+/// to its first face: two lines, from (1, 2, 3) over (9, 2, 3) to (9, 2, 8), in `context` or else in
+/// the part's own.
+fn drawing_on(text: &str, part: &str, first: u64, context: Option<&str>) -> String {
+    let named = format!("'{part}'");
+    let shape = step_record(text, "ADVANCED_BREP_SHAPE_REPRESENTATION", &named);
+    let context = context.map_or_else(|| step_refs(text, &shape).pop().unwrap(), str::to_owned);
+    let of = format!("{})", step_record(text, "SHAPE_REPRESENTATION", &named));
+    let part_shape = step_refs(text, &step_record(text, "SHAPE_DEFINITION_REPRESENTATION", &of)).remove(0);
+    let shell = step_refs(text, &step_record(text, "MANIFOLD_SOLID_BREP", &named)).remove(0);
+    let face = step_refs(text, &shell).remove(0);
+    let [points, call, set, curves, aspect, usage, link, model] = std::array::from_fn(|k| format!("#{}", first + 10 * k as u64));
+    format!(
+        "{points}=COORDINATES_LIST('',3,((1.,2.,3.),(9.,2.,3.),(9.,2.,8.)));\n{call}=TESSELLATED_ANNOTATION_OCCURRENCE({named},(),{set});\n\
+         {set}=TESSELLATED_GEOMETRIC_SET('note',({curves}));\n{curves}=TESSELLATED_CURVE_SET('',{points},((1,2),(2,3)));\n\
+         {aspect}=SHAPE_ASPECT('','',{part_shape},.T.);\n{usage}=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{aspect},{shape},{face});\n\
+         {link}=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',{aspect},{model},{call});\n{model}=DRAUGHTING_MODEL('',({call}),{context});\n"
+    )
+}
+
+/// The lines the view shows of the drawings of STEP files.
+fn drawn_segments(s: &Session) -> Vec<[Vec3; 2]> {
+    s.drawn_view().pieces.iter().flat_map(|p| p.segments().collect::<Vec<_>>()).collect()
+}
+
+/// Where the lines of [`drawing_on`] are at `places`.
+#[track_caller]
+fn assert_drawn_at(s: &Session, places: &[solidcraft_doc::Mat], said: &str) {
+    let mut got = drawn_segments(s);
+    assert_eq!(got.len(), 2 * places.len(), "{said}: {got:?}");
+    for at in places {
+        let [a, b, c] = [(1.0, 2.0, 3.0), (9.0, 2.0, 3.0), (9.0, 2.0, 8.0)].map(|(x, y, z)| solidcraft_doc::apply_point(at, Vec3::new(x, y, z)));
+        for want in [[a, b], [b, c]] {
+            let near = |g: &[Vec3; 2]| (g[0] - want[0]).len() < 1e-9 && (g[1] - want[1]).len() < 1e-9;
+            let found = got.iter().position(near).unwrap_or_else(|| panic!("{said}: no {want:?} in {got:?}"));
+            got.remove(found);
+        }
+    }
+}
+
+/// #36564: a drawing stands on every placement of its part, in the size and place its file gives,
+/// and moves with it. The assembly places the plate twice, once turned.
+#[test]
+fn drawn_annotations_stand_on_every_placement_of_their_part() {
+    use solidcraft_doc::{IDENTITY, apply_point, mat_mul, rigid};
+    let (text, places) = rig();
+    let end = "ENDSEC;\nEND-ISO-10303-21;";
+    let text = text.replace(end, &format!("{}{end}", drawing_on(&text, "Plate", 9000, None)));
+    let inch = text
+        .replace("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))", "(CONVERSION_BASED_UNIT('INCH',#9100)LENGTH_UNIT()NAMED_UNIT(*))")
+        .replace(
+            end,
+            &format!(
+                "#9100=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#9101);\n#9101=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n{end}"
+            ),
+        );
+    assert_ne!(text, inch);
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text, unit) in [("mm.step", text, 1.0), ("inch.step", inch, 25.4)] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        for flatten in [false, true] {
+            let mut s = Session::default();
+            let reply = run(&mut s, "file.insert_step", json!({"path": path, "link": false, "flatten": flatten}));
+            let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap().id;
+            // Where the file has the drawing at each placement, moved by `by`.
+            let check = |s: &Session, by: &solidcraft_doc::Mat| {
+                let mut got = drawn_segments(s);
+                assert_eq!(got.len(), 4, "{name} flatten={flatten}: {reply}");
+                for at in &places {
+                    let at = |x: f64, y: f64, z: f64| apply_point(by, apply_point(at, Vec3::new(x, y, z)) * unit);
+                    for want in [[at(1.0, 2.0, 3.0), at(9.0, 2.0, 3.0)], [at(9.0, 2.0, 3.0), at(9.0, 2.0, 8.0)]] {
+                        let near = |g: &[Vec3; 2]| (g[0] - want[0]).len() < 1e-9 && (g[1] - want[1]).len() < 1e-9;
+                        let found = got.iter().position(near).unwrap_or_else(|| panic!("{name} flatten={flatten}: no {want:?} in {got:?}"));
+                        got.remove(found);
+                    }
+                }
+            };
+            assert!(s.drawn_view().pieces.is_empty());
+            let shown = run(&mut s, "annotation.graphics.visibility", json!({"visible": true}));
+            assert_eq!(shown["imports"], json!([{"feature": feature, "shown": 1, "of": 1}]), "{name} flatten={flatten}");
+            check(&s, &IDENTITY);
+            let faces = s.drawn_faces(feature, 9010);
+            assert_eq!(faces.len(), 2, "the face it points to, at both places: {faces:?}");
+            if flatten {
+                continue;
+            }
+            // The assembly moves, then one plate is hidden, then the part is deleted.
+            let top = s.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+            let opened = run(&mut s, "browser.expand_all", json!({}))["open_by_default"].clone();
+            assert!(opened.as_array().unwrap().contains(&json!(format!("o:{top}/annotations"))), "{opened}");
+            let by = rigid(Vec3::new(5.0, 6.0, 7.0), Vec3::ZERO, Vec3::Z, 0.5);
+            let was = s.doc.occurrences.iter().find(|o| o.id == top).unwrap().transform;
+            let to = mat_mul(&by, &was);
+            // The command takes a matrix by its rows.
+            let to: [[f64; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| to[c][r]));
+            run(&mut s, "occurrence.move", json!({"occurrence": top, "matrix": to, "capture": true, "move_grounded": true}));
+            check(&s, &by);
+            let (one, part) = s.doc.occurrences.iter().find(|o| o.parent != 0).map(|o| (o.id, o.component)).unwrap();
+            run(&mut s, "browser.visibility", json!({"paths": [[top, one]], "visible": false}));
+            assert_eq!((s.drawn_view().pieces.len(), s.drawn_faces(feature, 9010).len()), (1, 1), "{name}");
+            run(&mut s, "browser.visibility", json!({"paths": [[top, one]], "visible": true}));
+            assert_eq!(s.drawn_view().pieces.len(), 2, "{name}");
+            run(&mut s, "component.delete", json!({"component": part}));
+            assert!(s.drawn_view().pieces.is_empty() && s.drawn_faces(feature, 9010).is_empty(), "{name}");
+        }
+    }
+}
+
+/// #36564: an assembly draws in the coordinates of the file, not on its parts. Its drawing stands
+/// there once, though the file has the plate it points to twice, and moves with the assembly.
+#[test]
+fn drawn_annotations_of_an_assembly_stand_once_where_its_file_has_them() {
+    use solidcraft_doc::{IDENTITY, mat_mul, rigid};
+    let (text, _) = rig();
+    let end = "ENDSEC;\nEND-ISO-10303-21;";
+    // The assembly's shape gets a context of its own, and the drawing is in it.
+    let shape = step_record(&text, "SHAPE_REPRESENTATION", "'Rig'");
+    let shared = step_refs(&text, &shape).pop().unwrap();
+    let line = text.lines().find(|l| l.starts_with(&format!("{shape}="))).unwrap();
+    let context = text.lines().find_map(|l| l.strip_prefix(&format!("{shared}="))).unwrap();
+    let own = format!("#9200={context}\n");
+    let text = text.replace(line, &line.replace(&format!("{shared});"), "#9200);"));
+    let linked = drawing_on(&text, "Plate", 9000, Some("#9200"));
+    let loose = linked.lines().filter(|l| !l.contains("DRAUGHTING_MODEL_ITEM_ASSOCIATION")).map(|l| format!("{l}\n")).collect::<String>();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, drawing) in [("linked", linked), ("loose", loose)] {
+        let path = dir.path().join(format!("{name}.step"));
+        std::fs::write(&path, text.replace(end, &format!("{own}{drawing}{end}"))).unwrap();
+        for flatten in [false, true] {
+            let said = format!("{name} flatten={flatten}");
+            let mut s = Session::default();
+            run(&mut s, "file.insert_step", json!({"path": path, "link": false, "flatten": flatten}));
+            run(&mut s, "annotation.graphics.visibility", json!({"visible": true}));
+            assert_drawn_at(&s, &[IDENTITY], &said);
+            if flatten {
+                continue;
+            }
+            let top = s.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id;
+            let by = rigid(Vec3::new(5.0, 6.0, 7.0), Vec3::ZERO, Vec3::Z, 0.5);
+            // The command takes a matrix by its rows.
+            let matrix: [[f64; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| by[c][r]));
+            let mut at = IDENTITY;
+            // Moved and not captured yet, then moved on and captured.
+            for capture in [false, true] {
+                run(&mut s, "occurrence.move", json!({"occurrence": top, "matrix": matrix, "capture": capture, "move_grounded": true}));
+                at = mat_mul(&by, &at);
+                assert_drawn_at(&s, &[at], &format!("{said} capture={capture}"));
+            }
+            run(&mut s, "browser.visibility", json!({"paths": [[top]], "visible": false}));
+            assert!(drawn_segments(&s).is_empty(), "{said}: hidden with the assembly");
+        }
+    }
+}
+
+/// #36564: an import of one body of a file (`body_index`) shows the drawings on that body's part,
+/// at its place, and none of the other parts'.
+#[test]
+fn an_import_of_one_body_shows_the_drawings_of_its_part() {
+    use solidcraft_doc::rigid;
+    let (text, places) = rig();
+    let end = "ENDSEC;\nEND-ISO-10303-21;";
+    let drawings = [drawing_on(&text, "Plate", 9000, None), drawing_on(&text, "Post", 9200, None)].concat();
+    let text = text.replace(end, &format!("{drawings}{end}"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rig.step");
+    std::fs::write(&path, &text).unwrap();
+    let post = rigid(Vec3::new(-40.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    for (index, at) in [places[0], places[1], post].into_iter().enumerate() {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path, "link": false, "body_index": index}));
+        assert_eq!(s.model.state().bodies.len(), 1, "body_index {index}");
+        run(&mut s, "annotation.graphics.visibility", json!({"visible": true}));
+        assert_drawn_at(&s, &[at], &format!("body_index {index}"));
+    }
+}
+
+/// #36564: Split Body leaves the drawings on every piece's part: they stay with the pieces that are
+/// left when the first is hidden or deleted, and are never shown twice.
+#[test]
+fn drawn_annotations_stay_with_the_pieces_of_a_split_body() {
+    use solidcraft_doc::IDENTITY;
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+    let plate = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 3.0)).unwrap();
+    let product = ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Plate".into(),
+        bodies: vec![ExportBody { name: "Plate".into(), body: &plate, color: None }],
+        children: Vec::new(),
+    };
+    let text = step_export_products(&[product], 0, &StepHeader::default()).unwrap();
+    let end = "ENDSEC;\nEND-ISO-10303-21;";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.step");
+    std::fs::write(&path, text.replace(end, &format!("{}{end}", drawing_on(&text, "Plate", 9000, None)))).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path, "link": false}));
+    let names = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let [whole] = names(&s).try_into().unwrap();
+    run(&mut s, "annotation.graphics.visibility", json!({"visible": true}));
+    assert_drawn_at(&s, &[IDENTITY], "whole");
+    run(&mut s, "solid.split_body", json!({"body": whole, "plane": {"origin": [5, 0, 0], "normal": [1, 0, 0]}}));
+    let pieces = names(&s);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    assert_drawn_at(&s, &[IDENTITY], "two pieces");
+    for hidden in &pieces {
+        run(&mut s, "browser.visibility", json!({"items": [hidden], "visible": false}));
+        assert_drawn_at(&s, &[IDENTITY], &format!("without {hidden}"));
+        run(&mut s, "browser.visibility", json!({"items": [hidden], "visible": true}));
+    }
+    run(&mut s, "browser.visibility", json!({"items": pieces, "visible": false}));
+    assert!(drawn_segments(&s).is_empty());
+    run(&mut s, "browser.visibility", json!({"items": pieces, "visible": true}));
+    run(&mut s, "solid.remove", json!({"bodies": [whole]}));
+    assert_eq!(names(&s).len(), 1);
+    assert_drawn_at(&s, &[IDENTITY], "the first piece deleted");
+}
+
+/// The public NIST PMI files (`solidcore/scripts/fetch-nist-pmi-corpus.sh`, not in the repository;
+/// `SOLIDCORE_STEP_CORPUS` is their directory): a file of drawings without data shows all of them
+/// and brings in no tolerance.
+#[test]
+#[ignore = "reads the NIST files in SOLIDCORE_STEP_CORPUS"]
+fn the_nist_drawings_are_shown_and_none_is_a_tolerance() {
+    let dir = std::path::PathBuf::from(std::env::var("SOLIDCORE_STEP_CORPUS").unwrap());
+    for (name, count) in [("nist_ftc_08_asme1_ap242-e1-tg.stp", 60), ("nist_ftc_08_asme1_ap242-e2.stp", 0), ("nist_ftc_09_asme1_ap242-e1.stp", 0)] {
+        let mut s = Session::default();
+        let reply = run(&mut s, "file.insert_step", json!({"path": dir.join(name), "pmi": true}));
+        let start = std::time::Instant::now();
+        let shown = run(&mut s, "annotation.graphics.visibility", json!({"visible": true}));
+        let read = start.elapsed();
+        let view = s.drawn_view();
+        let drawn = start.elapsed() - read;
+        let pieces: usize = view.pieces.iter().map(|p| p.segments().count() + p.triangles().count()).sum();
+        println!("{name}: {shown}, listed in {read:?}, lines and places in {drawn:?}, {pieces} pieces and triangles");
+        let import = &shown["imports"][0];
+        assert_eq!((view.pieces.len(), &import["shown"], view.cut), (import["of"].as_u64().unwrap() as usize, &import["of"], false), "{name}");
+        assert_eq!(import["of"], reply["pmi"]["drawings"]["drawn"], "{name}: {reply}");
+        if count > 0 {
+            assert_eq!((view.pieces.len(), &reply["pmi"]["tolerances"], &reply["pmi"]["datums"]), (count, &json!(0), &json!(0)), "{name}: {reply}");
+            assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], json!([]), "{name}");
+        }
+    }
+}
+
 /// RFC 0025 S3: a datum and a frame on model edges are written on those edges: datum A's
 /// feature and the straightness frame's toleranced feature each have one usage, of an
 /// `EDGE_CURVE`, the frame's a different one from the datum's.

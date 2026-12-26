@@ -66,6 +66,15 @@ fn reference(p: Option<&Param>, what: &str) -> R<u64> {
     p.and_then(Param::as_ref_id).ok_or_else(|| format!("{what}: expected a reference"))
 }
 
+/// The points a `POLYLINE` with parameters `p` names, as many as a curve may have.
+fn polyline_points(p: &[Param]) -> R<&[Param]> {
+    let ids = p.get(1).and_then(Param::as_list).ok_or("POLYLINE without points")?;
+    if ids.len() < 2 || ids.len() > MAX_CTRL {
+        return Err("polyline point count".into());
+    }
+    Ok(ids)
+}
+
 fn num(p: Option<&Param>, what: &str) -> R<f64> {
     let x = p.and_then(Param::as_f64).ok_or_else(|| format!("{what}: expected a number"))?;
     if x.is_finite() && x.abs() < MAX_COORD { Ok(x) } else { Err(format!("{what}: {x} out of range")) }
@@ -333,6 +342,12 @@ impl<'a> Reader<'a> {
         self.point_scaled(id, [l, l, l], 3)
     }
 
+    /// The points of `POLYLINE` `e` in millimetres, one after the other, as [`Self::curve`] has
+    /// them all at once.
+    pub(crate) fn polyline<'e>(&'e self, e: &'e Entity) -> R<impl ExactSizeIterator<Item = R<P3>> + 'e> {
+        Ok(polyline_points(e.params())?.iter().map(|c| self.point(reference(Some(c), "polyline point")?)))
+    }
+
     /// A DIRECTION, as a unit vector (with 2D axes scaled by `s` first).
     fn direction_scaled(&self, id: u64, s: [f64; 3], dim: usize) -> R<P3> {
         let e = entity(self.ex, id)?;
@@ -546,10 +561,7 @@ impl<'a> Reader<'a> {
             }
             "B_SPLINE_CURVE_WITH_KNOTS" | "BEZIER_CURVE" | "UNIFORM_CURVE" | "QUASI_UNIFORM_CURVE" => self.bspline_curve(e, s, dim),
             "POLYLINE" => {
-                let ids = p.get(1).and_then(Param::as_list).ok_or("POLYLINE without points")?;
-                if ids.len() < 2 || ids.len() > MAX_CTRL {
-                    return Err("polyline point count".into());
-                }
+                let ids = polyline_points(p)?;
                 let pts = ids.iter().map(|c| self.point_scaled(reference(Some(c), "polyline point")?, s, dim)).collect::<R<_>>()?;
                 Ok(Curve::Polyline(pts))
             }
