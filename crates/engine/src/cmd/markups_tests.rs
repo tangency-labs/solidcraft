@@ -1074,6 +1074,7 @@ fn a_kept_measurement_goes_with_the_body_it_is_on_at_each_step_and_no_other() {
         run(s, "measurement.add", json!({"value": "length", "items": [{"type": "edge", "body": "Ear", "at": [220, 20, 12]}]}));
         assert_numbers(s, &[20.0]);
     };
+    let face = json!({"value": "area", "items": [{"type": "face", "body": "Ear", "at": [220, 20, 9]}]});
     let block = |s: &mut Session| run(s, "solid.box", solid("Block", [200.0, 17.5], [10.0, 10.0]));
     let moved = |s: &mut Session, body: &str, by: f64| run(s, "solid.move", json!({"bodies": [body], "translate": [0, by, 0]}));
     let join = |s: &mut Session, target: &str, tool: &str| {
@@ -1090,11 +1091,14 @@ fn a_kept_measurement_goes_with_the_body_it_is_on_at_each_step_and_no_other() {
     block(&mut s);
     moved(&mut s, "Block", -17.5);
     ear(&mut s);
+    // The whole face there, 30 × 12 less the notch, is found on Block as well.
+    run(&mut s, "measurement.add", face);
     join(&mut s, "Block", "Ear");
-    assert_on_block(&mut s);
+    assert_numbers(&mut s, &[20.0, 350.0]);
     // From then on Ear goes with it.
     moved(&mut s, "Block", 17.5);
-    assert_on_block(&mut s);
+    assert_numbers(&mut s, &[20.0, 350.0]);
+    assert_eq!(kept(&mut s)[1]["items"][0]["body"], "Block");
 
     // Only the upper half of Ear is joined on, after Block moved: the lower one is still there.
     let mut s = Session::default();
