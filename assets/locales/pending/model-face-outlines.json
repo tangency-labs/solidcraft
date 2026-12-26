@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.model.face_outlines": "Read Face Outlines"
+  },
+  "ar": {
+    "cmd.model.face_outlines": "قراءة حدود الأوجه"
+  },
+  "de": {
+    "cmd.model.face_outlines": "Flächenkonturen lesen"
+  },
+  "he": {
+    "cmd.model.face_outlines": "קריאת גבולות פאות"
+  },
+  "ja": {
+    "cmd.model.face_outlines": "面の境界を読み取る"
+  },
+  "ko": {
+    "cmd.model.face_outlines": "면 경계 읽기"
+  },
+  "vi": {
+    "cmd.model.face_outlines": "Đọc đường biên của mặt"
+  },
+  "zh": {
+    "cmd.model.face_outlines": "读取面的边界"
+  }
+}
