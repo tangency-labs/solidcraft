@@ -55,6 +55,8 @@ pub struct NoteLeader {
     half: Vec2,
     line_mm: f64,
     ends: EndStyle,
+    /// Whether a leader before it draws the landing on the text's left and on its right.
+    landed: [bool; 2],
 }
 
 impl NoteLeader {
@@ -78,10 +80,12 @@ impl NoteLeader {
     }
 
     /// What it draws when it runs as `run` instead, its tip and its text where they are, as the sheet
-    /// draws it once the note saves that. None when it is too short for its arrowhead.
+    /// draws it once the note saves that: without a landing where a leader before it draws one. None
+    /// when it is too short for its arrowhead.
     pub fn drawn_as(&self, run: &LeaderRun) -> Option<Vec<Item>> {
         let bends: Vec<Vec2> = on_paper(self.place, run).collect();
-        leader(self.tip, &bends, run.shape, (self.centre, self.half), self.line_mm, self.ends, &mut [false; 2]).map(|laid| laid.items)
+        let mut landed = self.landed;
+        leader(self.tip, &bends, run.shape, (self.centre, self.half), self.line_mm, self.ends, &mut landed).map(|laid| laid.items)
     }
 }
 
@@ -114,6 +118,7 @@ pub fn note_group(note: &Note, text: &str, tips: &[Tip], line_mm: f64, ends: End
     for Tip { leader: number, at: tip } in tips {
         let run = note.run(*number);
         let bends: Vec<Vec2> = on_paper(place, &run).collect();
+        let before = landed;
         let Some(Laid { items: drawn, pieces }) = leader(*tip, &bends, run.shape, (centre, text.half), line_mm, ends, &mut landed) else {
             why = why.or_else(|| Some("its leader ends too near its text to draw".to_string()));
             continue;
@@ -122,7 +127,7 @@ pub fn note_group(note: &Note, text: &str, tips: &[Tip], line_mm: f64, ends: End
         // Its arrowhead points at its tip from the next point, as the arrowhead is placed.
         layout.arrows.extend(points.get(1).and_then(|next| leader::arrow_direction(*tip, *next)).map(|dir| (*tip, dir)));
         layout.lines.push((LineRole::Leader, points));
-        layout.leaders.push(NoteLeader { leader: *number, tip: *tip, place, run, pieces, centre, half: text.half, line_mm, ends });
+        layout.leaders.push(NoteLeader { leader: *number, tip: *tip, place, run, pieces, centre, half: text.half, line_mm, ends, landed: before });
         items.extend(drawn);
     }
     if !text.runs.is_empty() {
@@ -223,48 +228,45 @@ struct Laid {
 /// beside the text it ends with a landing on the side it comes from, unless one is drawn there
 /// (`landed`, left then right): then it ends where that landing starts, a curve level with it. From over
 /// or under it, where a landing would run back through it, straight to the nearer side. A bend that
-/// leaves its piece no length, or no room for the arrowhead, is passed by. None when it is too short
-/// for its arrowhead without one.
+/// leaves its piece no length, or no room for the arrowhead, is passed by, and the leader is laid out as
+/// if it had no such bend. None when it is too short for its arrowhead without one.
 fn leader(tip: Vec2, bends: &[Vec2], shape: LeaderShape, text: (Vec2, Vec2), line_mm: f64, ends: EndStyle, landed: &mut [bool; 2]) -> Option<Laid> {
     let (centre, half) = text;
     let landing = LANDING_PER_LINE_WIDTH * line_mm;
     let beside = half.x + GAP_MM;
     let (left, right) = (centre.x - beside, centre.x + beside);
-    let from = bends.last().copied().unwrap_or(tip);
-    // Where it ends, and the way its landing goes on from there.
-    let (end, level) = if from.x < left - landing {
-        (left - landing, Some(Vec2::X))
-    } else if from.x > right + landing {
-        (right + landing, Some(-Vec2::X))
-    } else {
-        (if from.x < centre.x { left } else { right }, None)
-    };
-    let side = landed.get_mut(usize::from(from.x > centre.x))?;
-    let landing_mm = level.map(|_| landing).filter(|_| !*side);
-    // Each point with the number a bend added before it takes: a bend's own, or the next for the end.
-    let mut points = vec![(0, tip)];
-    points.extend(bends.iter().copied().enumerate());
-    points.push((bends.len(), Vec2::new(end, centre.y)));
-    points.dedup_by(|next, before| next.1 == before.1);
-    let items = loop {
+    // The bend next to the arrow is the one passed by, never the end at the text, which follows from the
+    // points that are left.
+    (0..=bends.len()).find_map(|passed| {
+        // Each point with the number a bend added before it takes: a bend's own, or the next for the end.
+        let mut points = vec![(0, tip)];
+        points.extend(bends.iter().copied().enumerate().skip(passed));
+        let (_, from) = points.last().copied()?;
+        // Where it ends, and the way its landing goes on from there.
+        let (end, level) = if from.x < left - landing {
+            (left - landing, Some(Vec2::X))
+        } else if from.x > right + landing {
+            (right + landing, Some(-Vec2::X))
+        } else {
+            (if from.x < centre.x { left } else { right }, None)
+        };
+        points.push((bends.len(), Vec2::new(end, centre.y)));
+        points.dedup_by(|next, before| next.1 == before.1);
+        let side = landed.get_mut(usize::from(from.x > centre.x))?;
+        let landing_mm = level.map(|_| landing).filter(|_| !*side);
         let through = points.iter().map(|(_, at)| *at).collect();
         let line = Leader { points: through, landing_mm, terminator: terminator(ends, line_mm), width_mm: line_mm };
         let drawn = match shape {
             LeaderShape::Straight => line.items(),
             LeaderShape::Curve => line.curved(level),
         };
-        match drawn {
-            Ok(items) => break items,
-            // The bend next to the arrow is passed by, never the end at the text.
-            Err(_) if points.len() > 2 => drop(points.remove(1)),
-            Err(_) => return None,
-        }
-    };
-    *side |= landing_mm.is_some();
-    let path = items.iter().find_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None });
-    // A piece runs to each point but the tip. The landing after the last is none of the leader's to bend.
-    let pieces = points.iter().skip(1).map(|(bend, _)| *bend).zip(path.into_iter().flatten().copied()).collect();
-    Some(Laid { items, pieces })
+        let items = drawn.ok()?;
+        *side |= landing_mm.is_some();
+        let path = items.iter().find_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None });
+        // A piece runs to each point but the tip. The landing after the last is none of the leader's to bend.
+        let pieces = points.iter().skip(1).map(|(bend, _)| *bend).zip(path.into_iter().flatten().copied()).collect();
+        Some(Laid { items, pieces })
+    })
 }
 
 #[cfg(test)]

@@ -293,6 +293,17 @@ fn a_leader_runs_through_its_bends_straight_or_as_a_curve() {
         let lines = saved.group.items.iter().filter(|item| !matches!(item, Item::Text(_))).cloned().collect::<Vec<_>>();
         assert_eq!(leader.drawn_as(&again), Some(lines));
     }
+    // So is one that ends at a landing another draws: it shows none of its own.
+    let tips = [tip, Vec2::new(-30.0, -20.0)];
+    let two = |leaders: &[LeaderRun]| {
+        note_group(&running(&plain, leaders), "ROUND", &numbered(&tips), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
+    };
+    let again = LeaderRun { bends: vec![[-35.0, 5.0]], shape: LeaderShape::Straight };
+    let saved = two(&[LeaderRun::default(), again.clone()]);
+    let [first, second] = &saved.layout.lines[..] else { panic!("two leaders: {:?}", saved.layout) };
+    assert_eq!((first.1.len(), second.1.len()), (3, 3), "the first with the landing, the second with its bend: {:?}", saved.layout.lines);
+    let shown = two(&[]).layout.leaders[1].drawn_as(&again).unwrap();
+    assert_eq!(leader_points(tips[1], &shown), second.1);
     let middle = straight.layout.leaders[0].pieces[1].1.mid();
     assert!(middle.dist(Vec2::new(20.0, 37.5)) < 1e-9, "{middle:?}");
     // A bend added on a piece, as near as the band allows, goes between the two its piece runs between.
@@ -326,6 +337,27 @@ fn a_bend_in_the_way_is_passed_by_and_a_lost_leader_takes_only_its_own() {
             let numbers = on.layout.leaders[0].pieces.iter().map(|(bend, _)| *bend).collect::<Vec<_>>();
             assert_eq!(numbers, [drawn_to, bends.len()], "{bends:?} {shape:?}");
         }
+    }
+}
+
+/// With its last bend passed by, a leader comes to its text from the points that are left. The text's right
+/// end is at x = 11 here, and a landing there would start 5 further out. The bend is past that, within the
+/// arrowhead of an arrow short of it: from the arrow there is no landing, and the leader is the one it is
+/// without the bend.
+#[test]
+fn a_leader_whose_last_bend_is_passed_by_comes_to_its_text_from_what_is_left() {
+    let place = [11.0 - GAP_MM - width("ROUND", TEXT_MM) / 2.0, 0.0];
+    let plain = note(place, None);
+    let starts = 11.0 + LANDING_PER_LINE_WIDTH * LINE_MM;
+    let (tip, bend) = (Vec2::new(starts - 1.0, 30.0), Vec2::new(starts + 1.0, 30.0));
+    let without = drawn(&plain, "ROUND", Some(tip));
+    let [(LineRole::Leader, line)] = &without.layout.lines[..] else { panic!("one leader: {:?}", without.layout) };
+    assert!(line.len() == 2 && line[0] == tip && line[1].dist(Vec2::new(11.0, 0.0)) < 1e-9, "straight to its text: {line:?}");
+    let bends = vec![[bend.x - place[0], bend.y - place[1]]];
+    for shape in [LeaderShape::Straight, LeaderShape::Curve] {
+        let run = |bends: &[[f64; 2]]| drawn(&running(&plain, &[LeaderRun { bends: bends.to_vec(), shape }]), "ROUND", Some(tip));
+        let (bent, none) = (run(&bends), run(&[]));
+        assert_eq!((&bent.group, &bent.layout.lines), (&none.group, &without.layout.lines), "{shape:?}");
     }
 }
 
