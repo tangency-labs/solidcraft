@@ -255,6 +255,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.align" => &[("bodies", Body)],
         // A tag's seat is picked where it is shown, as Align's frames are.
         "solid.amalgam_tag" => &[("remove", Body), ("add", Body), ("new", Body)],
+        "solid.amalgamate" => &[("remove_from", Body), ("add_to", Body)],
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],

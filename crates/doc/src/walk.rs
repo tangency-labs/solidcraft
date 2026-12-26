@@ -985,3 +985,6 @@ impl Walk for PointDef {
     }
     construct_geometry!();
 }
+
+// Embedded tool records name no geometry of the receiving design.
+impl Walk for Box<crate::amalgam::AmalgamTool> {}

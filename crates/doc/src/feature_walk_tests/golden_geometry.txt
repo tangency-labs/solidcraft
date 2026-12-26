@@ -337,3 +337,4 @@ mesh_reduce
 mesh_import
 repair
 amalgam_tag
+amalgamate

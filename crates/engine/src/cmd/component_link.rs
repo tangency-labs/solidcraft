@@ -2451,6 +2451,31 @@ fn configuration_id(bytes: &[u8], key: Option<RowKey<'_>>, expected: Option<Opti
     Ok(Some(selected))
 }
 
+/// Open a tool through the same bounded source and configuration evaluation as Insert Design.
+pub(super) fn open_amalgam_tool(s: &Session, p: &Value, given: &str, cmd: &str) -> Result<(Session, solidcraft_doc::amalgam::AmalgamSource)> {
+    let selection = configuration_key(p, None, cmd)?;
+    link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
+    let file = absolute(Path::new(given));
+    let bytes = read_link_checked(&file, s.path.as_deref())?;
+    let configuration = configuration_id(&bytes, selection, None).map_err(|e| bad(cmd, e.to_string()))?;
+    let source = Source::File(file.clone());
+    let (doc, saved) = parse_design_bytes(&source, &bytes)?;
+    let _opening = Opening::enter(s.path.as_deref(), LinkedRead::All);
+    let (part, _, _) = open_parsed_design(&source, &bytes, doc, saved, configuration, s.validation(), false, None)?;
+    if let Some(error) = part.model.results.iter().find_map(|r| r.error.as_ref()) {
+        return Err(bad(cmd, format!("{}: the tool design has a feature that fails ({error}); fix it first", file.display())));
+    }
+    Ok((
+        part,
+        solidcraft_doc::amalgam::AmalgamSource {
+            path: stored(s.path.as_deref(), &file),
+            configuration: configuration.and_then(|c| c.row),
+            configuration_identity: configuration.and_then(|c| c.identity),
+            file_sha256: Some(DesignLink::file_digest(&bytes)),
+        },
+    ))
+}
+
 /// Validate a generator preview with the same source selection and evaluation as insertion.
 pub(super) fn validate_generator(s: &Session, file: &Path, row: Option<&str>, parameters: &std::collections::BTreeMap<String, String>) -> Result<()> {
     let bytes = read_link(file, s.path.as_deref(), false)?;
@@ -3165,18 +3190,16 @@ fn saved_by_another_build(bytes: &[u8], validation: solidcraft_kernel::Validatio
     part.model.results.iter().all(|r| r.error.is_none()).then_some(part)
 }
 
-fn evaluate_parsed_design(
+fn open_parsed_design(
     source: &Source,
     bytes: &[u8],
     doc: Document,
     saved: Option<solidcraft_doc::SavedModel>,
     configuration: Option<SelectedConfiguration>,
     validation: solidcraft_kernel::Validation,
-    structure: bool,
-    joints: bool,
     reuse: bool,
     failed_key: Option<FailedDesignKey>,
-) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
+) -> Result<(Session, Vec<String>, bool)> {
     let shown = source.shown();
     if let Some(selected) = configuration
         && let Some(row) = selected.row
@@ -3331,6 +3354,24 @@ fn evaluate_parsed_design(
             }
         }
     }
+    Ok((part, load_warnings, has_left_out_links))
+}
+
+fn evaluate_parsed_design(
+    source: &Source,
+    bytes: &[u8],
+    doc: Document,
+    saved: Option<solidcraft_doc::SavedModel>,
+    configuration: Option<SelectedConfiguration>,
+    validation: solidcraft_kernel::Validation,
+    structure: bool,
+    joints: bool,
+    reuse: bool,
+    failed_key: Option<FailedDesignKey>,
+) -> Result<(Linked, tree::SourceTree, LinkedImages, bool)> {
+    let shown = source.shown();
+    let allow_failing = allow_failing_features();
+    let (part, mut load_warnings, has_left_out_links) = open_parsed_design(source, bytes, doc, saved, configuration, validation, reuse, failed_key)?;
     record_failing_feature_warnings(&part, &shown, &mut load_warnings);
     record_left_out_welds(&part, &shown, &mut load_warnings);
     // A failing feature of its own, or of a design it links and reads as it opens (saved without
