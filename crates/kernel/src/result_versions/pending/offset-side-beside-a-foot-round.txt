@@ -1,1 +1,1 @@
-offset: Offset Face: a plate's side moved in beside a boss whose foot round runs over the rounded corner takes the corner with it, which stayed where it was and was cut by the side (#39443)
+offset: Offset Face: a plate's side moved in beside a boss whose foot round runs over the rounded corner takes the corner with it, which stayed where it was and was cut by the side; one that would leave a boss's foot chamfer hanging over the corner is refused, where it was made (#39443)

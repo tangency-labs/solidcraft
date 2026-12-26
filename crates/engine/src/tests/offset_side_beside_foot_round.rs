@@ -192,6 +192,28 @@ fn a_leaning_side_that_would_leave_its_corner_behind_is_refused() {
     }
 }
 
+/// A side moved in under the foot chamfers of a boss at each end. They were left whole and hung over
+/// it: 26005.034 for 26002.493. Refused as in 0.73.0, the part as it was.
+#[test]
+fn a_side_is_not_moved_in_under_a_foot_chamfer_left_whole() {
+    let (l, w, t) = (60.135, 41.9822, 10.0465);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": t, "body_name": "P"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "radius": 8.2865, "edges": [[l, 0, t / 2.0], [l, w, t / 2.0]]}));
+    for y in [34.1381, 7.8441] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [55.2472, y, t - 1.0], "radius": 3.6165, "height": 15.9742, "operation": "join", "targets": ["P"]}),
+        );
+        run(&mut s, "solid.chamfer", json!({"body": "P", "distance": 1.2692, "edges": [[51.6307, y, t]]}));
+    }
+    let before = volume(&mut s);
+    let moved = s.execute("solid.offset_face", &json!({"body": "P", "faces": [[l, w / 2.0, t / 2.0]], "distance": -0.7912}));
+    assert!(moved.is_err(), "{moved:?}: {}", volume(&mut s));
+    assert!(rel(volume(&mut s), before) < 1e-9);
+}
+
 /// The issue's first plate made at its moved size: the foot round runs over the corner by 0.09 and
 /// by 0.02 mm, where its line on the corner's wall rises 0.003 and 0.0002 mm over the plate's top.
 /// 0.72.0 refused both as larger than the faces allow.
