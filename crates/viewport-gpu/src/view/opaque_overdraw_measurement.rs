@@ -299,6 +299,8 @@ fn overdraw_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, finish
         sky: [up.x as f32, up.y as f32, up.z as f32, if finished { 2.0 } else { 0.0 }],
         ssaa: 1.0,
         moving: None,
+        edge_layer: None,
+        edge_layer_fade: 1.0,
         motions: Default::default(),
         ground: None,
         occlusion: false,

@@ -51,11 +51,15 @@ pub struct Options {
     /// views stay on the calling thread), 1 runs on the calling thread, a larger number caps the
     /// workers (at most [`MAX_THREADS`]). The drawing is the same either way.
     pub threads: usize,
+    /// Trim each face only when it is first asked about (its report then lists no trim it could
+    /// not classify): what an interactive view's visibility needs ([`occlusion`]), which reaches
+    /// few of a large body's faces.
+    pub lazy: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tangent_edges: true, freeform: false, trim_samples: 256, max_tracks: MAX_ITEMS, max_rays: 20_000_000, threads: 0 }
+        Options { tangent_edges: true, freeform: false, trim_samples: 256, max_tracks: MAX_ITEMS, max_rays: 20_000_000, threads: 0, lazy: false }
     }
 }
 
@@ -254,4 +258,37 @@ pub struct Silhouette {
     /// turned onto its outline, seen square to the axis): in space, placed, with the
     /// parameters of its ends and the ends themselves. `None` otherwise.
     pub exact: Option<(Curve, [f64; 2], [Vec3; 2])>,
+}
+
+/// Which parts of a placed body's edges a viewer sees, as values: where the view is seen from
+/// ([`Eye`]) and what is found of an edge ([`EdgePieces`]). The faces that hide the edges, and
+/// the finding, are the kernel's.
+pub mod occlusion {
+    use cad_values::Vec3;
+
+    /// Where the view is seen from.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Eye {
+        /// An orthographic view looking along this direction.
+        Along(Vec3),
+        /// A perspective view from this point.
+        At(Vec3),
+    }
+
+    /// An edge's visible and hidden parameter ranges, in order along it.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct EdgePieces {
+        /// Stretches seen, in order along the edge.
+        pub visible: Vec<[f64; 2]>,
+        /// Stretches hidden, in order along the edge.
+        pub hidden: Vec<[f64; 2]>,
+        /// Rays cast for it.
+        pub rays: usize,
+        /// Stretches found hidden whole by one plane face without sampling them.
+        pub covered: usize,
+        /// Faces its rays were tested against.
+        pub tests: usize,
+        /// Of those, how many were spline surfaces.
+        pub spline_tests: usize,
+    }
 }

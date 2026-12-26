@@ -36,6 +36,7 @@
 
 pub mod body;
 pub(crate) mod curve;
+pub mod occlusion;
 mod silhouette;
 pub(crate) mod spline;
 pub(crate) mod surface;
@@ -139,7 +140,8 @@ impl Placement {
     fn local(&self, p: Vec3) -> Vec3 {
         self.local_dir(p - self.translation)
     }
-    fn rigid(&self) -> bool {
+    /// Whether the placement is a rotation and a translation (the only ones hidden lines take).
+    pub fn rigid(&self) -> bool {
         let [a, b, c] = self.rotation;
         [a, b, c]
             .iter()
@@ -178,7 +180,12 @@ struct FaceData {
     analytic: Analytic,
     /// Faces of this body on the same quadric or torus (patches of one surface), itself included.
     group: Vec<usize>,
-    trim: Trim,
+    /// Its trim, built when first asked for ([`FaceData::trim`]) when the body was prepared
+    /// lazily ([`Options::lazy`]), else built with it.
+    trim: OnceLock<Trim>,
+    /// Its number in the body's record and what its trim is built from.
+    index: usize,
+    source: std::sync::Arc<TrimSource>,
     lo: Vec3,
     hi: Vec3,
     /// Neither a plane nor a recognised quadric or torus.
@@ -186,6 +193,34 @@ struct FaceData {
     /// The record face's [`body::Face::bound`]: how far `surface` may lie from the face's
     /// definition.
     bound: f64,
+    /// The other faces it shares an edge with, sorted.
+    neighbours: Vec<usize>,
+}
+
+/// What a lazily prepared body's trims are built from: its record (moved to its centre), its
+/// edges' curves and the boundary samples per curve piece.
+struct TrimSource {
+    /// Kept only when trims are built later.
+    record: Option<Brep>,
+    curves: Vec<C3>,
+    samples: usize,
+}
+
+impl FaceData {
+    /// The face's trim, built now if it has not been.
+    fn trim(&self) -> &Trim {
+        self.trim.get_or_init(|| {
+            match self
+                .source
+                .record
+                .as_ref()
+                .and_then(|r| r.faces.get(self.index))
+            {
+                Some(f) => trim::build(f, &self.source.curves, &self.surface, self.source.samples),
+                None => Trim::refused("face reference"),
+            }
+        })
+    }
 }
 
 /// A body prepared once and shared by all of its placements.
@@ -206,6 +241,11 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// The body's box where it was modelled (its faces' boxes, curved faces by their surfaces').
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        (self.lo + self.offset, self.hi + self.offset)
+    }
+
     /// An estimate of the heap the prepared body holds: what keeping it costs. It counts each
     /// face's trim (its boundaries, sampled per face whatever the face's size, usually the most)
     /// and surface (a spline patch's net and sample grid), and each edge's curve (a spline's
@@ -217,7 +257,7 @@ impl Prepared {
             .iter()
             .map(|f| {
                 size_of::<FaceData>()
-                    + f.trim.heap_bytes()
+                    + f.trim.get().map_or(0, Trim::heap_bytes)
                     + f.surface.heap_bytes()
                     + f.group.capacity() * size_of::<usize>()
             })
@@ -513,8 +553,18 @@ fn prepare_until(
         curves.push((c, acc));
     }
     let local_curves: Vec<C3> = curves.iter().map(|(c, _)| c.clone()).collect();
+    let source = std::sync::Arc::new(TrimSource {
+        record: opts.lazy.then(|| b.clone()),
+        curves: if opts.lazy {
+            local_curves.clone()
+        } else {
+            Vec::new()
+        },
+        samples: opts.trim_samples,
+    });
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); b.edges.len()];
     let mut surfaces = Vec::new();
+    let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); b.faces.len()];
     // Faces and edges by their numbers in the record. Validation puts every face in a shell; its
     // loops are stored the same whichever side a shell uses, and hidden lines look at both, so the
     // shells' orientation does not come into it (a face two shells share is one face). An edge no
@@ -616,6 +666,8 @@ fn prepare_until(
             } else {
                 EdgeKind::Seam
             }
+        } else if opts.lazy {
+            EdgeKind::Sharp
         } else if let [f1, f2] = distinct.as_slice() {
             let [t0, t1] = c.domain();
             let normals_parallel = [0.25, 0.5, 0.75].iter().all(|k| {
@@ -651,6 +703,16 @@ fn prepare_until(
             EdgeKind::Seam => report.seam_edges += 1,
             EdgeKind::Sharp => {}
         }
+        for (i, a) in distinct.iter().enumerate() {
+            for b in distinct.iter().skip(i + 1) {
+                if let Some(n) = neighbours.get_mut(*a) {
+                    n.push(*b);
+                }
+                if let Some(n) = neighbours.get_mut(*b) {
+                    n.push(*a);
+                }
+            }
+        }
         edges.push(EdgeData {
             curve: c,
             acc,
@@ -658,6 +720,10 @@ fn prepare_until(
             kind,
             ranges: None,
         });
+    }
+    for n in &mut neighbours {
+        n.sort_unstable();
+        n.dedup();
     }
     // Faces on one quadric or torus. Only surfaces of one kind whose size (radius, half angle,
     // major radius) agrees to the tolerance can match, so each face is compared with the faces
@@ -717,17 +783,26 @@ fn prepare_until(
         return Ok(None);
     }
     let closed = !users.is_empty() && users.iter().all(|u| u.len() == 2);
-    let shapes = surfaces.into_iter().zip(groups);
-    for (fi, (f, ((surface, analytic), group))) in b.faces.iter().zip(shapes).enumerate() {
+    let shapes = surfaces.into_iter().zip(groups).zip(neighbours);
+    for (fi, (f, (((surface, analytic), group), neighbours))) in
+        b.faces.iter().zip(shapes).enumerate()
+    {
         if cancel() {
             return Err(HlrError::Cancelled);
         }
-        let trim = trim::build(f, &local_curves, &surface, opts.trim_samples);
-        if let Some(why) = trim.unsupported {
-            report.unsupported_trims.push((fi, why.to_string()));
-        }
-        report.max_trim_chord = report.max_trim_chord.max(trim.chord_error);
-        let (mut lo, mut hi) = (trim.lo, trim.hi);
+        let built = OnceLock::new();
+        let (mut lo, mut hi) = if opts.lazy {
+            trim::boundary_box(f, &local_curves, opts.trim_samples)
+        } else {
+            let trim = trim::build(f, &local_curves, &surface, opts.trim_samples);
+            if let Some(why) = trim.unsupported {
+                report.unsupported_trims.push((fi, why.to_string()));
+            }
+            report.max_trim_chord = report.max_trim_chord.max(trim.chord_error);
+            let bounds = (trim.lo, trim.hi);
+            let _ = built.set(trim);
+            bounds
+        };
         // Curved faces can bulge past their boundary: bound them by the whole surface's
         // guaranteed box (spline hull, turned profile), clipped to nothing tighter.
         if !matches!(surface, S3::Plane { .. }) {
@@ -748,11 +823,14 @@ fn prepare_until(
             surface,
             analytic,
             group,
-            trim,
+            trim: built,
+            index: fi,
+            source: source.clone(),
             lo,
             hi,
             freeform,
             bound: f.bound,
+            neighbours,
         });
     }
     report.faces = faces.len();
@@ -854,6 +932,10 @@ pub struct Options {
     pub max_tracks: usize,
     /// Most visibility rays in the whole call, counted over all worker threads.
     pub max_rays: usize,
+    /// Build each face's trim when it is first needed, and leave edges unclassified (sharp but for
+    /// seams): what an interactive view's visibility needs ([`occlusion`]), which reaches few of
+    /// a large body's faces. A drawing builds everything up front.
+    pub lazy: bool,
     /// Worker threads the [`Workers`] given to [`hidden_lines_on`] and [`silhouettes_on`] may
     /// run: 0 uses one per core (small views stay on the calling thread), 1 runs on the calling
     /// thread, a larger number caps the workers (at most [`MAX_THREADS`]). [`hidden_lines`] and
@@ -870,6 +952,7 @@ impl Default for Options {
             trim_samples: 256,
             max_tracks: MAX_ITEMS,
             max_rays: 20_000_000,
+            lazy: false,
             threads: 0,
         }
     }
@@ -1586,7 +1669,7 @@ fn lines_of_within(
                     face: fi,
                     reason: "freeform face",
                 });
-            } else if let Some(reason) = f.trim.unsupported {
+            } else if let Some(reason) = f.trim().unsupported {
                 unsupported.push(Unsupported {
                     placement: pi,
                     face: fi,
@@ -1989,7 +2072,7 @@ fn silhouette_sets(
     let supported: Vec<bool> = def
         .faces
         .iter()
-        .map(|f| !(f.freeform && !opts.freeform) && f.trim.unsupported.is_none())
+        .map(|f| !(f.freeform && !opts.freeform) && f.trim().unsupported.is_none())
         .collect();
     // Faces on one surface (a sphere in two halves, say) share their silhouettes, keyed by
     // the set's first face: one curve along their seams, not one per face.
@@ -2046,7 +2129,7 @@ fn trace_silhouette_set(
     let parts: Vec<(&S3, &Trim)> = members
         .iter()
         .filter_map(|j| def.faces.get(*j))
-        .map(|m| (&m.surface, &m.trim))
+        .map(|m| (&m.surface, m.trim()))
         .collect();
     let size = members
         .iter()
@@ -5135,15 +5218,15 @@ fn classify_point_counted(
                             continue;
                         }
                     }
-                    let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len() + margin;
+                    let tol = 2. * f.trim().chord_error + 1e-7 * (f.hi - f.lo).len() + margin;
                     // A hit on the boundary is uncertain on either side of it, so the parity test
                     // is left out there: its cost grows with the boundary around the hit, all of a
                     // circle when bodies in line along the view meet each other on their circles.
-                    if f.trim.near(p, tol) {
+                    if f.trim().near(p, tol) {
                         uncertain = true;
                         continue;
                     }
-                    match f.trim.contains(h.uv) {
+                    match f.trim().contains(h.uv) {
                         None => uncertain = true,
                         Some(inside) => {
                             // An unsupported freeform face never hides anything for certain.
@@ -5257,11 +5340,11 @@ fn runs_inside_its_body(
                     continue;
                 }
                 let p = f.surface.point(h.uv);
-                let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len();
-                if f.trim.near(p, tol) {
+                let tol = 2. * f.trim().chord_error + 1e-7 * (f.hi - f.lo).len();
+                if f.trim().near(p, tol) {
                     return None;
                 }
-                if f.trim.contains(h.uv)? {
+                if f.trim().contains(h.uv)? {
                     crossings += 1;
                 }
             }

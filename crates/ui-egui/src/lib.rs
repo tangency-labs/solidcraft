@@ -338,6 +338,7 @@ pub mod drawing_sheet_page;
 mod drawing_tool_panel;
 pub mod drawing_workspace;
 pub(crate) mod edge_detail;
+pub(crate) mod exact_edges;
 #[cfg(test)]
 mod file_load_ui_tests;
 #[cfg(test)]

@@ -8,6 +8,8 @@ use solidcore_ops::hlr as k;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 
+pub mod occlusion;
+
 pub use k::{PrepareReport, Prepared, SilhouetteClip, scaled};
 pub use solidcraft_kernel_api::hlr::{
     CurveAccuracy, Drawing, EdgeKind, HlrError, Line, MAX_COORDINATE, MAX_ITEMS, MAX_THREADS, MAX_TRIM_SAMPLES, Options, Piece, Placement, Serial,
@@ -57,6 +59,7 @@ fn kernel_options(o: &Options) -> k::Options {
         max_tracks: o.max_tracks,
         max_rays: o.max_rays,
         threads: o.threads,
+        lazy: o.lazy,
     }
 }
 
@@ -76,6 +79,13 @@ fn kernel_view(v: &View) -> k::View {
 
 fn kernel_placement(p: &Placement) -> k::Placement {
     k::Placement { body: p.body, rotation: p.rotation, translation: p.translation }
+}
+
+/// Whether the placement is a rotation and a translation, the only ones hidden lines take
+/// ([`solidcore_ops::hlr::Placement::rigid`]).
+#[must_use]
+pub fn rigid(p: &Placement) -> bool {
+    kernel_placement(p).rigid()
 }
 
 fn visibility(v: k::Visibility) -> Visibility {
@@ -283,8 +293,8 @@ mod tests {
         assert_eq!(super::MAX_COORDINATE.to_bits(), k::MAX_COORDINATE.to_bits());
         let (api, kernel) = (super::Options::default(), k::Options::default());
         assert_eq!(
-            (api.tangent_edges, api.freeform, api.trim_samples, api.max_tracks, api.max_rays, api.threads),
-            (kernel.tangent_edges, kernel.freeform, kernel.trim_samples, kernel.max_tracks, kernel.max_rays, kernel.threads)
+            (api.tangent_edges, api.freeform, api.trim_samples, api.max_tracks, api.max_rays, api.threads, api.lazy),
+            (kernel.tangent_edges, kernel.freeform, kernel.trim_samples, kernel.max_tracks, kernel.max_rays, kernel.threads, kernel.lazy)
         );
     }
 
