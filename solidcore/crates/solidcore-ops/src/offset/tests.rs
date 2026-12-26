@@ -16445,6 +16445,155 @@ fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
     c
 }
 
+/// A 20 x 40 x 20 block joined with a post of radius 4 from `z0` to `z1` whose axis is at
+/// (4 - `out`, `y`): it stands `out` proud of the side x = 0. The block is an extrusion and the
+/// body goes through its record, as in SolidCraft.
+fn block_with_post_at_its_side(out: f64, y: f64, z0: f64, z1: f64) -> (Body, Order) {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 40.0], [0.0, 40.0]];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ([ax, ay], [bx, by]) = (corners[i], corners[(i + 1) % 4]);
+            Curve::Line {
+                start: [ax, ay, 0.0],
+                end: [bx, by, 0.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let block = extrude(&sides, up, 20.0, 0.0, DraftCorner::default(), true).unwrap();
+    let post = turned_cylinder([4.0 - out, y, z0], 4.0, z1 - z0);
+    let joined = crate::boolean::union_copies(&block, &post)
+        .unwrap()
+        .unwrap();
+    let (record, _) = joined.to_record().unwrap();
+    Body::from_record(&record, true).unwrap()
+}
+
+/// solidcraft#40370: a block with a post that stands a few 1e-6 proud of its side, less than the
+/// Boolean's tolerance, shelled 0.5 inward. Where the two sides meet, an edge of the wall runs
+/// along the offset of a face it only touches: the post's, whose offset dips 1e-6 through the
+/// block's over a hundredth of a millimetre, or the corner of the top the post cuts off, on one
+/// plane with the rest of it. The edge has to end at the touch, not where that stretch ends.
+///
+/// The volumes are the flush post's, which these differ from by less than 1e-6: the block less
+/// its inset, and the post's wall over the block (and under it). So are the faces, edges and
+/// vertices, counted by hand. In the corner the outside has the block's 12 edges and 8 vertices,
+/// the two touches (each splits an edge of the top), and the post's foot (3 arcs, cut at the
+/// touches and the seam), seam and end; the hollow has as many.
+#[test]
+fn a_post_barely_proud_of_a_blocks_side_shells() {
+    all_fixes();
+    let (outer, inner) = (PI * 16.0, PI * 12.25);
+    let open = 20.0 * 40.0 * 20.0 - 19.0 * 39.0 * 19.5;
+    let closed = 20.0 * 40.0 * 20.0 - 19.0 * 39.0 * 19.0;
+    // the wall of a post 2 high whose end is closed and whose foot is open to the block's hollow,
+    // and of one that stands on the open face, its end closed 1.5 above it
+    let (on_hollow, on_open) = (2.0 * (outer - inner), 2.0 * outer - 1.5 * inner);
+    let (bottom, top) = ([10.0, 30.0, 0.0], [10.0, 30.0, 20.0]);
+    let cases = [
+        (
+            "corner, bottom open",
+            4.0,
+            0.0,
+            Some(bottom),
+            open + on_hollow,
+            [17, 38, 24],
+        ),
+        (
+            "corner, closed",
+            4.0,
+            0.0,
+            None,
+            closed + on_hollow,
+            [18, 38, 24],
+        ),
+        (
+            "side, bottom open",
+            15.0,
+            0.0,
+            Some(bottom),
+            open + on_hollow,
+            [15, 34, 22],
+        ),
+        (
+            "side, through",
+            15.0,
+            -2.0,
+            Some(top),
+            open + on_hollow + on_open,
+            [20, 48, 30],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, y, z0, pick, want, topology) in cases {
+        for out in [0.0, 2e-6, 5e-6, 8e-6] {
+            let (b, o) = block_with_post_at_its_side(out, y, z0, 22.0);
+            let picked: Vec<usize> = pick.iter().map(|&p| through(&b, &o, p)).collect();
+            if let Err(e) = shell(&b, &o, &picked, -0.5) {
+                wrong.push(format!("{what}, {out:e} proud: {e}"));
+                continue;
+            }
+            b.check_solid().unwrap();
+            assert!(b.is_manifold_solid().unwrap(), "{what}, {out:e} proud");
+            let (measured, counts) = (volume(&b), b.counts().unwrap());
+            let right = rel(measured, want) <= 1e-9 && counts == topology;
+            if !right {
+                wrong.push(format!(
+                    "{what}, {out:e} proud: {measured} not {want}, {counts:?} not {topology:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// solidcraft#40370: a block whose top falls by a degree along y, joined with a post in its corner
+/// that stands 4e-6 proud of the side x = 0 and 9e-6 proud of y = 0, shelled 1.081 inward open at
+/// its bottom. Along x the post's offset touches the curves where the old corner drops onto them,
+/// as on a level block, but the two faces of the edge do not stand square: an edge that ends at
+/// that touch parts from the others there, and the shell is refused.
+///
+/// The volume is the block's under its mean height and the post's over it, less the inset's:
+/// the top's offset lies its distance over the slope's cosine below it.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_post_barely_proud_under_a_sloping_top_still_shells() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let (x, y, z0, z1) = (47.228, 27.981, 23.859205085878227, 23.37079491412177);
+    let (r, h, wall) = (7.222, 30.71620524297381, 1.081);
+    let corners = [[0.0, 0.0, 0.0], [0.0, y, 0.0], [0.0, y, z1], [0.0, 0.0, z0]];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let along_x = [1.0, 0.0, 0.0];
+    let block = extrude(&sides, along_x, x, 0.0, DraftCorner::default(), true).unwrap();
+    let axis_y = r - 9e-6;
+    let post = turned_cylinder([r - 4e-6, axis_y, 0.0], r, h);
+    let joined = crate::boolean::union_copies(&block, &post)
+        .unwrap()
+        .unwrap();
+    let (record, _) = joined.to_record().unwrap();
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let bottom = through(&b, &o, [0.8 * x, 0.8 * y, 0.0]);
+    shell(&b, &o, &[bottom], -wall).unwrap();
+    b.check_solid().unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    let slope = (z1 - z0) / y;
+    let below = wall * (1.0 + slope * slope).sqrt();
+    let (mean, at_post) = ((z0 + z1) / 2.0, z0 + slope * axis_y);
+    let outside = x * y * mean + PI * r * r * (h - at_post);
+    let inset = (x - 2.0 * wall) * (y - 2.0 * wall) * (mean - below)
+        + PI * (r - wall) * (r - wall) * (h - wall - at_post + below);
+    let (measured, want) = (volume(&b), outside - inset);
+    assert!(rel(measured, want) <= 1e-9, "{measured} not {want}");
+    assert_eq!(b.counts().unwrap()[0], 17);
+}
+
 /// solidcraft#31742: the 60 x 40 x 25 block with its upright edges rounded off by a ball about
 /// its centre, shelled inward open at its top. The ball's face at each upright edge is narrow
 /// half way up, and past a small wall the insets of the two sides meet there before the ball's
