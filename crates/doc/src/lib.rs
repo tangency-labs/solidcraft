@@ -95,6 +95,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+pub mod linked_face_numbers;
 pub mod markup_image;
 mod mesh_reconstruct;
 pub mod metadata;

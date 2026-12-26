@@ -4487,6 +4487,33 @@ fn nearest_face_at_a_growing_reach_is_the_nearest_of_every_face() {
     }
 }
 
+/// #39268: the faces within reach of many points at once: on one face, on an edge, on a corner,
+/// in the bore's opening (within the top's box, on no face), off the body, and at a longer reach.
+#[test]
+fn faces_within_reach_of_many_points_are_those_of_each_point() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let hole = cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+    let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    let points = [[5.0, 5.0, 10.0], [40.0, 5.0, 10.0], [0.0, 0.0, 0.0], [20.0, 15.0, 10.0], [25.0, 15.0, 5.0], [90.0, 5.0, 10.0]].map(Vec3::from);
+    let every: Vec<usize> = (0..drilled.face_count()).collect();
+    let counts = |reach: f64| -> Vec<usize> {
+        let each = drilled.faces_within_each(&points, &every, reach).unwrap();
+        for (p, faces) in points.iter().zip(&each) {
+            let alone: Vec<usize> = drilled.faces_within(*p, reach).unwrap().into_iter().map(|(face, _)| face).collect();
+            assert_eq!(*faces, alone, "{p:?} within {reach}");
+        }
+        each.iter().map(Vec::len).collect()
+    };
+    assert_eq!(counts(1e-4), [1, 2, 3, 0, 1, 0]);
+    // The middle of the opening is 5 from the top and from the bore.
+    assert_eq!(counts(5.5), [3, 3, 3, 2, 3, 0]);
+    // Only the faces asked for, and a point inside each of them is on it alone.
+    let some = [6, 0, 3];
+    let inside = drilled.points_inside_faces(&some).unwrap();
+    assert_eq!(drilled.faces_within_each(&inside, &every, 1e-4).unwrap(), some.map(|face| vec![face]));
+    assert_eq!(drilled.faces_within_each(&inside, &some[..1], 1e-4).unwrap(), [vec![6], vec![], vec![]]);
+}
+
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was
 /// measured, and the record gives each again on its next use with the same answers. Clones
 /// share the forms, so letting go through one lets go for all. A 40 x 30 x 10 block less a
