@@ -21,6 +21,8 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_direction.rs"]
+mod direction;
 #[path = "link_kept.rs"]
 mod kept;
 #[path = "link_loops.rs"]
@@ -2772,8 +2774,16 @@ impl Sketch {
             None => false,
         };
         // Pieces that exact face names pair with others than the ones in the same place are not
-        // the same entities read again: they are taken to their faces' curves by the rebuild.
-        let same = same && !(by_face && one_for_one);
+        // the same entities read again: they are taken to their faces' curves by the rebuild. A
+        // spline picked in place of the old one (Repair Link) that runs the other way has its start
+        // where the old one ended: the rebuild pairs what joined the ends by their places.
+        let reversed_pick = || {
+            let (true, [ci], [_]) = (picked && one_for_one, curves.as_slice(), lay.curves.as_slice()) else { return false };
+            let of_sketch = self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
+            let ways = self.curve_link_geom(*ci).zip(direction::spline_of(&lay, 0)).filter(|_| of_sketch);
+            ways.and_then(|(old, new)| direction::turned(&old, &new, direction::ReadFrom::PickedCurve)) == Some(true)
+        };
+        let same = same && !(by_face && one_for_one) && !reversed_pick();
         if let Some(l) = self.links.iter_mut().find(|l| l.id == id) {
             l.lost = false;
         }

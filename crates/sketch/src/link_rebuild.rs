@@ -10,6 +10,7 @@ use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
+use super::direction::{ReadFrom, spline_of, turned};
 use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
 use crate::model::{ConstraintKind, CurveKind, Result, Sketch};
 
@@ -67,7 +68,7 @@ fn point_kinds(curves: &[LCurve], points: usize, depths: Option<&[usize]>) -> Ve
 /// where it was (it did not move), else the one of its kind nearest to where it was relative
 /// to the whole link (the link grew or shrank around it), when that one is clearly the nearest.
 /// Two old points never become one new point.
-fn match_points(old: &[Vec2], old_kind: &[u8], new: &[Vec2], new_kind: &[u8], needed: &[usize]) -> Vec<Option<usize>> {
+pub(super) fn match_points(old: &[Vec2], old_kind: &[u8], new: &[Vec2], new_kind: &[u8], needed: &[usize]) -> Vec<Option<usize>> {
     let mut map = vec![None; old.len()];
     if needed.len().saturating_mul(new.len()) > MAX_MATCH_WORK {
         return map;
@@ -393,11 +394,11 @@ pub(super) fn needs_arc_ends(k: &ConstraintKind, c: usize) -> bool {
 }
 
 /// Twice the signed area a closed spline's control polygon encloses (its start, its inner points,
-/// back to the start): positive where it turns anticlockwise. `None` for another curve or a point
-/// it does not have.
+/// its end where that is another point, back to the start): positive where it turns anticlockwise.
+/// `None` for another curve or a point it does not have.
 pub(super) fn spline_turn(c: &LCurve, pts: &[Vec2]) -> Option<f64> {
-    let LCurve::Spline(a, _, f, n, ..) = *c else { return None };
-    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
+    let LCurve::Spline(a, b, f, n, ..) = *c else { return None };
+    let ring: Vec<Vec2> = std::iter::once(a).chain(f..f + n).chain((b != a).then_some(b)).map(|k| pts.get(k).copied()).collect::<Option<_>>()?;
     let next = ring.iter().skip(1).chain(ring.first());
     Some(ring.iter().zip(next).map(|(p, q)| p.x * q.y - q.x * p.y).sum())
 }
@@ -410,10 +411,22 @@ pub(super) enum PairedBy {
     /// The names of the faces an Intersect section cuts ([`face_curve_identities`]).
     Face,
     /// The link follows one curve of another sketch, by that curve's id: its reading is that
-    /// curve however many points it has now, and runs from its start to its end as before.
+    /// curve however many points it has now ([`ReadFrom::SameCurve`]).
     SketchCurve,
-    /// The link's one curve of another sketch was picked in place of the old one (Repair Link).
+    /// The link's one curve of another sketch was picked in place of the old one (Repair Link,
+    /// [`ReadFrom::PickedCurve`]).
     PickedCurve,
+}
+
+impl PairedBy {
+    /// For a link to one curve of another sketch: what it is read from.
+    fn read_from(self) -> Option<ReadFrom> {
+        match self {
+            PairedBy::Edge | PairedBy::Face => None,
+            PairedBy::SketchCurve => Some(ReadFrom::SameCurve),
+            PairedBy::PickedCurve => Some(ReadFrom::PickedCurve),
+        }
+    }
 }
 
 /// The pairs of a link that is one curve before and after a rebuild: its only curve is that curve.
@@ -424,9 +437,7 @@ pub(super) const ONE_CURVE: &[(usize, usize)] = &[(0, 0)];
 /// traversal direction is witnessed and `None` when a moved open curve's direction is not yet
 /// established (so offsets never silently assume unchanged orientation; #29086).
 /// Pieces of an Intersect section that exact face names pair are paired by
-/// [`face_curve_identities`] instead. A curve of another sketch keeps its direction, unless its
-/// two ends have changed places: then it was reversed there, or turned half round
-/// ([`Sketch::turned_half_round`]).
+/// [`face_curve_identities`] instead. Which way a curve of another sketch runs, [`turned`] says.
 fn named_curve_identities(
     cur: &[LCurve],
     old: &[Vec2],
@@ -437,7 +448,6 @@ fn named_curve_identities(
     if by == PairedBy::Face {
         return face_curve_identities(cur, old, lay, names);
     }
-    let unseen = (by == PairedBy::SketchCurve).then_some(false);
     let old_all = old;
     let ends = |c: &LCurve| match *c {
         LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
@@ -468,7 +478,7 @@ fn named_curve_identities(
                     {
                         return Some((i, (j, Some(was * now < 0.0))));
                     }
-                    return same_shape(a, b).then_some((i, (j, unseen)));
+                    return same_shape(a, b).then_some((i, (j, None)));
                 }
                 let agrees = |points: &[Vec2]| solidcraft_kernel::curves::ordered_nearby_points(&old, points, TOL, 16).unwrap_or(false);
                 match (agrees(&fresh), agrees(&[fresh[1], fresh[0]])) {
@@ -477,7 +487,7 @@ fn named_curve_identities(
                     _ => {}
                 }
             }
-            same_shape(a, b).then_some((i, (j, unseen)))
+            same_shape(a, b).then_some((i, (j, None)))
         })
         .collect()
 }
@@ -511,9 +521,8 @@ fn face_curve_identities(cur: &[LCurve], old: &[Vec2], lay: &Layout, names: &[(u
 }
 
 /// Old layout point -> new layout point in `map`, for the ends and centres of the curves exact face
-/// names pair, or the ends of a link's one sketch curve (`identities`, from
-/// [`named_curve_identities`]): a point is where its paired curves
-/// put it when all of them that run through it agree, and no other point goes there. Where the
+/// names pair, or the ends of a link's one sketch curve (`identities`): a point is where its paired
+/// curves put it when all of them that run through it agree, and no other point goes there. Where the
 /// curves through a point disagree (a corner between a face that moved and one that did not), the
 /// match by place stands, unless the point it found is another's by its curves. A line whose
 /// direction is not witnessed puts its ends nowhere: the match by place stands for them.
@@ -557,15 +566,6 @@ fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identi
 }
 
 impl Sketch {
-    /// Whether curve `new` is open curve `old` turned half round, rather than `old` read from its
-    /// other end ([`cad_geom::sketch::turned_half_round`]).
-    fn turned_half_round(&self, old: usize, new: usize) -> bool {
-        let Some((a, b)) = self.curves.get(old).and_then(|c| c.kind.ends()) else { return false };
-        let (Some(a), Some(b)) = (self.point(a), self.point(b)) else { return false };
-        let at = |c: usize| move |share: f64| crate::solver::point_along(self, c, share);
-        cad_geom::sketch::turned_half_round([a, b], at(old), at(new))
-    }
-
     /// Whether the design names a curve or point of this sketch by an id that it would only have
     /// if link `id` were made anew as `lay`, with nothing said to be the old curve, rather than
     /// with its one curve kept ([`ONE_CURVE`], paired by `kept`). Builds up to 0.73.0 made it anew
@@ -653,7 +653,14 @@ impl Sketch {
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
-        let mut identities = named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by);
+        let mut identities = match by.read_from() {
+            Some(from) => {
+                let old = curves.first().and_then(|ci| self.curve_link_geom(*ci));
+                let reversed = old.zip(spline_of(lay, 0)).and_then(|(old, new)| turned(&old, &new, from));
+                named_edges.iter().map(|(i, j)| (*i, (*j, reversed))).collect()
+            }
+            None => named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by),
+        };
         let named_old: BTreeSet<usize> = identities.keys().copied().collect();
         let named_fresh: BTreeSet<usize> = identities.values().map(|(j, _)| *j).collect();
         // What refers to the old entities: the sketch's own curves and its constraints.
@@ -677,13 +684,6 @@ impl Sketch {
         }));
         let first_curve = self.curves.len();
         let made = self.build_link(id, lay)?;
-        if by == PairedBy::SketchCurve {
-            for (k, (j, reverse)) in &mut identities {
-                if *reverse == Some(true) && curves.get(*k).is_some_and(|old| self.turned_half_round(*old, first_curve + *j)) {
-                    *reverse = Some(false);
-                }
-            }
-        }
         // Old local point -> new layout point, old local curve -> (new layout curve, a piece).
         // `id_points` and `id_curves` add the entities nothing in the sketch holds: features
         // outside it pick a profile by the ids of its curves (#14249). They are matched after the
@@ -695,7 +695,7 @@ impl Sketch {
                 let mut new_kind = point_kinds(&lay.curves, lay.pts.len(), depths.map(|d| d.1.as_slice()));
                 let held: Vec<usize> = needed.iter().copied().collect();
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
-                if matches!(by, PairedBy::Face | PairedBy::SketchCurve) {
+                if by != PairedBy::Edge {
                     paired_points(&mut map, cur, lay, &identities);
                 }
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
@@ -880,8 +880,8 @@ impl Sketch {
         let mut curve_flags: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         let mut reversed = BTreeSet::new();
         let mut unknown_direction = BTreeSet::new();
-        let mut turned = Vec::new();
-        let mut along = Vec::new();
+        let mut turned_lines = Vec::new();
+        let mut along = BTreeSet::new();
         for (k, (j, dir)) in &identities {
             if let (Some(new), Some(old)) = (self.curves.get(first_curve + j), curves.get(*k).and_then(|c| self.curves.get(*c))) {
                 curve_ids.insert(new.id.clone(), old.id.clone());
@@ -890,12 +890,12 @@ impl Sketch {
                     // A line read back from its other end keeps the way it ran: what turns about it
                     // (a plane at an angle, #38476) or was offset from it stays on its side.
                     Some(true) if matches!(new.kind, CurveKind::Line { .. }) => {
-                        turned.push(first_curve + j);
+                        turned_lines.push(first_curve + j);
                     }
                     Some(true) => {
                         reversed.insert(old.id.clone());
-                        if matches!(by, PairedBy::SketchCurve | PairedBy::PickedCurve) {
-                            along.push(first_curve + j);
+                        if by.read_from().is_some() {
+                            along.insert(first_curve + j);
                         }
                     }
                     Some(false) => {}
@@ -905,15 +905,7 @@ impl Sketch {
                 }
             }
         }
-        // A share of the length from the start of a reversed curve is the rest from its new start.
-        for k in &mut self.constraints {
-            if let ConstraintKind::PointAlong { c, at, .. } = &mut k.kind
-                && along.contains(c)
-            {
-                *at = 1.0 - *at;
-            }
-        }
-        for i in turned {
+        for i in turned_lines {
             if let Some(CurveKind::Line { a, b }) = self.curves.get_mut(i).map(|c| &mut c.kind) {
                 std::mem::swap(a, b);
             }
@@ -948,37 +940,21 @@ impl Sketch {
                 }
             }
         }
-        for offset in &mut self.offsets {
-            for (source, forward) in &mut offset.sources {
-                if unknown_direction.contains(source) {
-                    if let Some(temp) = retired.get(source) {
-                        source.clone_from(temp);
-                    }
-                } else {
-                    *forward ^= reversed.contains(source);
-                }
+        let sources = self
+            .offsets
+            .iter_mut()
+            .flat_map(|o| &mut o.sources)
+            .chain(self.freeform_chain_offsets.iter_mut().flat_map(|o| &mut o.sources))
+            .map(|(source, _)| source)
+            .chain(self.freeform_offsets.iter_mut().map(|o| &mut o.source));
+        for source in sources {
+            if unknown_direction.contains(source)
+                && let Some(temp) = retired.get(source)
+            {
+                source.clone_from(temp);
             }
         }
-        for offset in &mut self.freeform_offsets {
-            if unknown_direction.contains(&offset.source) {
-                if let Some(temp) = retired.get(&offset.source) {
-                    offset.source.clone_from(temp);
-                }
-            } else {
-                offset.forward ^= reversed.contains(&offset.source);
-            }
-        }
-        for offset in &mut self.freeform_chain_offsets {
-            for (source, forward) in &mut offset.sources {
-                if unknown_direction.contains(source) {
-                    if let Some(temp) = retired.get(source) {
-                        source.clone_from(temp);
-                    }
-                } else {
-                    *forward ^= reversed.contains(source);
-                }
-            }
-        }
+        self.follow_turned_curves(&reversed, &along);
         // Nothing refers to the old entities any more: they go without taking anything along.
         // A rebuild of grouped text is not a user deletion: preserve its group and axis.
         // Closed groups recapture the outline; open groups keep its replacement member IDs.
