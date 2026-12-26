@@ -795,11 +795,12 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// caller that checks the result itself (SolidCraft checks every wall it tries once): the proof
 /// is not made a second time.
 ///
-/// A shell refused by the usual rules that left a hair of an offset closing to a point is made once
-/// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953), and one on a body with a
-/// curved wall at a corner of four faces by the rules for such a wall
-/// ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused too, the first refusal is
-/// the answer.
+/// A shell the validity check refuses that left a hair of an offset closing to a point is made once
+/// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953): the pole there is found
+/// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
+/// refused shell of a body with a curved wall at a corner of four faces is made once more by the
+/// rules for such a wall ([`ShellRules::TouchingWalls`], solidcore#3776). Where those are refused
+/// too, the first refusal is the answer.
 ///
 /// # Errors
 /// Those of [`shell`], the result's under `contract`; under [`Contract::Closed`] a closed
@@ -815,7 +816,11 @@ pub fn shell_with(
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
     let left = shells_leaving_a_closing_hair();
     let mut first = by(ShellRules::Usual);
-    if shells_leaving_a_closing_hair() != left {
+    let invalid = matches!(
+        first,
+        Err(Error::NotSolidBecause(crate::SolidTest::Invalid))
+    );
+    if invalid && shells_leaving_a_closing_hair() != left {
         first = crate::session::settling_by(first, || by(ShellRules::ClosingHairs), stands);
     }
     crate::session::settling_by(first, || by(ShellRules::TouchingWalls), stands)

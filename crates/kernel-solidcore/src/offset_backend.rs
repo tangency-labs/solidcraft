@@ -420,13 +420,16 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // which may build the shell without them; it says so, or the evaluation could keep its refusal
     // as final. That holds with no certified run behind it too: a preview would show, and offer to
     // later picks, a body OK does not make.
-    // Before that, one refused that left a hair of an offset closing to a point is made once more with
-    // it carried on (#40953): once, and not for the thinner walls a refusal tries, or the tries would
-    // multiply. A fast run leaves it to the certified run too.
+    // Before that, one that left a hair of an offset closing to a point, and is refused for the pole
+    // the hair makes there, is made once more with it carried on (#40953): once, and not for the
+    // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
+    // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
+    // certified run too.
     let attempt = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
         let mut first = by(t, ShellRules::Usual);
-        if further && !stands(&first) && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
+        let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
+        if further && pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
             if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                 crate::rigor::worded_by_rigor();
                 return first;
