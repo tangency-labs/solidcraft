@@ -22455,3 +22455,126 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// Exact overlap volume of a sphere of radius `big_r` and a vertical cylinder of radius `r`
+/// whose axis lies at horizontal distance `d` from the sphere center, via midpoint integration
+/// of the circle-circle cross-section overlap over `z` (symmetric in `z`).
+#[allow(clippy::disallowed_methods)] // the test's analytical volume oracle, not ops computing geometry
+fn sphere_cylinder_overlap(big_r: f64, r: f64, d: f64) -> f64 {
+    let min_gap = (d - r).abs();
+    if d >= big_r + r {
+        return 0.0;
+    }
+    let z_max = (big_r * big_r - min_gap * min_gap).sqrt();
+    let steps = 4096_usize;
+    let dz = z_max / steps as f64;
+    let mut half = 0.0;
+    for i in 0..steps {
+        let z = (i as f64 + 0.5) * dz;
+        let a = (big_r * big_r - z * z).sqrt();
+        let area = if d >= a + r {
+            0.0
+        } else if d <= (a - r).abs() {
+            let m = a.min(r);
+            PI * m * m
+        } else {
+            let alpha = ((d * d + a * a - r * r) / (2.0 * d * a))
+                .clamp(-1.0, 1.0)
+                .acos();
+            let beta = ((d * d + r * r - a * a) / (2.0 * d * r))
+                .clamp(-1.0, 1.0)
+                .acos();
+            let rad = ((-d + a + r) * (d + a - r) * (d - a + r) * (d + a + r))
+                .max(0.0)
+                .sqrt();
+            a * a * alpha + r * r * beta - 0.5 * rad
+        };
+        half += area * dz;
+    }
+    2.0 * half
+}
+
+/// #38469: a thin cylinder internally tangent to a sphere (both 50 m from the origin and at the
+/// origin), and the 30-degree +1e-5 case where the uncut cylinder came back whole, must either
+/// produce the true overlap volume or be refused with an error — never return a body extending
+/// outside an operand (0.259137 mm³ or 0.376991 mm³).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and volume oracle, not ops computing geometry
+fn a_thin_cylinder_tangent_inside_a_ball_intersects_to_the_overlap_or_refuses() {
+    all_fixes();
+    let big_r = 1.0;
+    let r = 0.2;
+    let h = 3.0;
+    let deg30 = 30.0_f64.to_radians();
+    let cases = [
+        (
+            "far_38469",
+            [50_000.0, 0.0, 50_000.0],
+            0.650_890_315_17,
+            0.465_125_571_886_265_13,
+        ),
+        (
+            "origin_38469",
+            [0.0, 0.0, 0.0],
+            0.650_890_315_17,
+            0.465_125_571_886_265_13,
+        ),
+        (
+            "deg30_1e5",
+            [0.0, 0.0, 0.0],
+            (0.8 + 1e-5) * det::cos(deg30),
+            (0.8 + 1e-5) * det::sin(deg30),
+        ),
+    ];
+
+    for (name, center, dx, dy) in cases {
+        let d = dx.hypot(dy);
+        let want = sphere_cylinder_overlap(big_r, r, d);
+        let make_pair = || {
+            let sphere = make_sphere(center, big_r).unwrap();
+            let cyl = solidcore_ops::make_cylinder(
+                [center[0] + dx, center[1] + dy, center[2] - 0.5 * h],
+                r,
+                h,
+            )
+            .unwrap();
+            (sphere, cyl)
+        };
+        let (s0, c0) = make_pair();
+        let (s1, c1) = make_pair();
+        let (s2, c2) = make_pair();
+        let tries = [
+            ("boolean(s,c)", boolean(s0, c0, BooleanOp::Intersect)),
+            (
+                "intersect_copies(s,c)",
+                solidcore_ops::boolean::intersect_copies(&s1, &c1),
+            ),
+            ("boolean(c,s)", boolean(c2, s2, BooleanOp::Intersect)),
+        ];
+        for (call, res) in tries {
+            match res {
+                Ok(Some(hit)) => {
+                    assert_eq!(hit.solid_count().unwrap(), 1, "{name} {call}");
+                    let got = volume(&hit);
+                    assert!(
+                        (got - want).abs() <= 1e-4 * want,
+                        "{name} {call}: got {got}, want {want}"
+                    );
+                }
+                Err(Error::IntersectOutsideOperand { at }) => {
+                    let (s, c) = make_pair();
+                    assert!(
+                        s.classify_point(at).unwrap() == PointClass::Outside
+                            || c.classify_point(at).unwrap() == PointClass::Outside,
+                        "{name} {call}: {at:?} is not outside either operand"
+                    );
+                }
+                Err(other) => {
+                    // Other kernel refusals are acceptable; never return a wrong volume.
+                    let _ = other;
+                }
+                Ok(None) => panic!("{name} {call}: unexpected empty intersection"),
+            }
+        }
+    }
+}

@@ -98,6 +98,13 @@ pub enum Error {
         /// The operand's vertex on the lost piece.
         at: [f64; 3],
     },
+    /// An intersection of solids whose result has a vertex `at` strictly outside an operand's
+    /// material, though an intersection lies inside both: an intersection of the operands was
+    /// missed (tangency-labs/solidcraft#38469).
+    IntersectOutsideOperand {
+        /// The result's vertex that lies outside an operand.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -903,6 +910,7 @@ impl Error {
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::PieceLost { .. } => "PieceLost",
+            Error::IntersectOutsideOperand { .. } => "IntersectOutsideOperand",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -1036,6 +1044,7 @@ impl Error {
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
             | Error::PieceLost { .. }
+            | Error::IntersectOutsideOperand { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -2228,6 +2237,10 @@ impl std::fmt::Display for Error {
             Error::PieceLost { at: [x, y, z] } => write!(
                 f,
                 "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
+            ),
+            Error::IntersectOutsideOperand { at: [x, y, z] } => write!(
+                f,
+                "the intersection extends outside an operand: the result's vertex ({x}, {y}, {z}) lies outside an operand, though an intersection lies inside both: an intersection was missed"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
@@ -3897,6 +3910,8 @@ mod remedy_tests {
             (Error::ToolMissed { at: p }, REPORT),
             // a piece was marked as void: the kernel's fault
             (Error::PieceLost { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::IntersectOutsideOperand { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike

@@ -7415,3 +7415,47 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
+
+/// #38469: intersecting a sphere of radius 1 at (50000, 0, 50000) with a thin cylinder
+/// (r = 0.2, h = 3) internally tangent to it must either produce the overlap volume (~0.141283 mm³)
+/// or refuse with an error — never return the wrong 0.259137 mm³ solid carrying an outside cap.
+#[test]
+fn issue_38469_internally_tangent_cylinder_in_sphere_far_from_origin() {
+    let center = Vec3::new(50_000.0, 0.0, 50_000.0);
+    let (dx, dy) = (0.650_890_315_17_f64, 0.465_125_571_886_265_13_f64);
+    let (big_r, r, h) = (1.0_f64, 0.2_f64, 3.0_f64);
+    let d = dx.det_hypot(dy);
+    let z_max = (big_r * big_r - (d - r) * (d - r)).sqrt();
+    let steps = 4096_usize;
+    let dz = z_max / steps as f64;
+    let mut want = 0.0;
+    for i in 0..steps {
+        let z = (i as f64 + 0.5) * dz;
+        let a = (big_r * big_r - z * z).sqrt();
+        let area = if d >= a + r {
+            0.0
+        } else if d <= (a - r).abs() {
+            let m = a.min(r);
+            PI * m * m
+        } else {
+            let alpha = ((d * d + a * a - r * r) / (2.0 * d * a)).clamp(-1.0, 1.0).det_acos();
+            let beta = ((d * d + r * r - a * a) / (2.0 * d * r)).clamp(-1.0, 1.0).det_acos();
+            let rad = ((-d + a + r) * (d + a - r) * (d - a + r) * (d + a + r)).max(0.0).sqrt();
+            a * a * alpha + r * r * beta - 0.5 * rad
+        };
+        want += 2.0 * area * dz;
+    }
+
+    let s = sphere(center, big_r).unwrap();
+    let c = cylinder(Vec3::new(center.x + dx, center.y + dy, center.z - 0.5 * h), Vec3::Z, r, h).unwrap();
+    match boolean(&s, &c, BoolOp::Intersect) {
+        Ok(Some(hit)) => {
+            let vol = measure(&hit).unwrap().volume;
+            assert!((vol - want).abs() <= 1e-3 * want, "got {vol}, want {want}");
+        }
+        Err(err) => {
+            assert!(!err.to_string().is_empty(), "expected non-empty refusal message");
+        }
+        Ok(None) => panic!("unexpected empty intersection"),
+    }
+}

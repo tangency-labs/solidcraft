@@ -824,8 +824,11 @@ fn finish_or_refute_empty(
             if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
                 return Ok(Done::Refused(Error::ToolMissed { at }));
             }
-            Ok(match witnesses.piece_lost(k, &b)? {
-                Some(at) => Done::Refused(Error::PieceLost { at }),
+            if let Some(at) = witnesses.piece_lost(k, &b)? {
+                return Ok(Done::Refused(Error::PieceLost { at }));
+            }
+            Ok(match witnesses.outside_operand(k, &b)? {
+                Some(at) => Done::Refused(Error::IntersectOutsideOperand { at }),
                 None => Done::Body(Box::new(b), outward),
             })
         }
@@ -865,7 +868,7 @@ fn probe_not_solid_operands(
 ) -> KernelResult<Option<BooleanFailure>> {
     const MAX_FOCUS_BOXES: usize = 64;
     let focus_primary = match witnesses
-        .0
+        .checks
         .first()
         .map(|w| face_boxes(k, &w.against, None, MAX_FOCUS_BOXES))
     {
@@ -888,7 +891,7 @@ fn probe_not_solid_operands(
     }
     // Check any saved copy of the second operand (`Subtract` holds `b` at index 0; `Intersect`
     // holds `b` at index 0 and `a` at index 1).
-    for (idx, check) in witnesses.0.iter_mut().enumerate() {
+    for (idx, check) in witnesses.checks.iter_mut().enumerate() {
         let in_other = idx == 0;
         let opts =
             SelfIntersectionProbeOptions::default().with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS);
@@ -914,24 +917,33 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean, which verify an empty answer and that no piece is
-/// lost ([`Witnesses::piece_lost`]), and the second operand's vertices, which verify an
-/// answer that is the first operand whole.
-struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
+/// The witness checks held across a boolean, which verify an empty answer, that no piece is
+/// lost ([`Witnesses::piece_lost`]), and that an intersection stays inside both operands
+/// ([`Witnesses::outside_operand`]), plus the second operand's vertices, which verify an answer
+/// that is the first operand whole.
+struct Witnesses {
+    op: BooleanOp,
+    checks: Vec<WitnessCheck>,
+    tool: Vec<([f64; 3], f64)>,
+}
 
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
-            return Ok(Self(Vec::new(), Vec::new()));
+            return Ok(Self {
+                op,
+                checks: Vec::new(),
+                tool: Vec::new(),
+            });
         }
         let pairs: &[(&Brep, &Brep, bool)] = match op {
             BooleanOp::Union => &[],
             BooleanOp::Subtract => &[(a, b, false)],
             BooleanOp::Intersect => &[(a, b, true), (b, a, true)],
         };
-        let mut held = Vec::new();
+        let mut checks = Vec::new();
         for &(from, against, material) in pairs {
-            held.push(WitnessCheck {
+            checks.push(WitnessCheck {
                 points: vertices(k, from)?,
                 against: against.clone_for_trial_keeping_definitions()?,
                 material,
@@ -941,7 +953,7 @@ impl Witnesses {
             BooleanOp::Union => Vec::new(),
             BooleanOp::Subtract | BooleanOp::Intersect => vertices(k, b)?,
         };
-        Ok(Self(held, tool))
+        Ok(Self { op, checks, tool })
     }
 
     /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
@@ -953,7 +965,7 @@ impl Witnesses {
     /// came back whole. A result with any other face is not looked at, so a cut that made one
     /// pays nothing.
     fn tool_missed(&self, k: &Kernel, result: &Brep, primary_orig_slots: u32) -> Option<[f64; 3]> {
-        if self.1.is_empty()
+        if self.tool.is_empty()
             || result
                 .faces()
                 .ids()
@@ -961,9 +973,9 @@ impl Witnesses {
         {
             return None;
         }
-        self.1
+        self.tool
             .iter()
-            .zip(locate_points_with_tolerances(k, result, &self.1))
+            .zip(locate_points_with_tolerances(k, result, &self.tool))
             .find(|(_, l)| {
                 matches!(
                     l,
@@ -988,7 +1000,7 @@ impl Witnesses {
     /// # Errors
     /// Those of [`at_faces_between_voids`].
     fn piece_lost(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
-        for check in &self.0 {
+        for check in &self.checks {
             let points: Vec<(Point3, f64)> = check
                 .points
                 .iter()
@@ -1011,8 +1023,40 @@ impl Witnesses {
         Ok(None)
     }
 
+    /// Not upstream (tangency-labs/solidcraft#38469): a vertex of an intersection `result`
+    /// strictly outside the material of either operand (past the vertex's tolerance, using the
+    /// same tolerances and classifier as [`Witnesses::refute`]). Every point of an intersection
+    /// lies inside or on both operands, so such a vertex shows an intersection of the operands
+    /// was missed (e.g. a thin cylinder internally tangent to a sphere kept an outside cap).
+    fn outside_operand(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<[f64; 3]>> {
+        if self.op != BooleanOp::Intersect || self.checks.is_empty() {
+            return Ok(None);
+        }
+        let pts = vertices(k, result)?;
+        if pts.is_empty() {
+            return Ok(None);
+        }
+        // `checks` for `Intersect` holds `b` first and `a` second; reverse to check `a` then `b`
+        // deterministically.
+        for check in self.checks.iter().rev() {
+            let located = locate_points_with_tolerances(k, &check.against, &pts);
+            if let Some((&(at, _), _)) = pts.iter().zip(located).find(|(_, l)| {
+                matches!(
+                    l,
+                    Ok(Located::InRegion {
+                        material: Some(false),
+                        ..
+                    })
+                )
+            }) {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+
     fn refute(self, k: &Kernel) -> Done {
-        for check in &self.0 {
+        for check in &self.checks {
             let located = locate_points_with_tolerances(k, &check.against, &check.points);
             let on_its_side = |l: &std::result::Result<Located, _>| matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m == check.material);
             if let Some((&(at, _), _)) = check
@@ -2411,6 +2455,68 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#38469: an intersection result whose vertex lies strictly outside either operand
+    /// (past the vertex's tolerance) is refuted; vertices inside or on both operands, or within
+    /// their vertex tolerance of an operand's boundary, are accepted.
+    #[test]
+    fn an_intersection_result_with_a_vertex_outside_an_operand_is_refuted() {
+        all_fixes();
+        let a = make_box([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+        let b = make_box([1.0, 0.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+        let outside = |res: &Body, op: BooleanOp| {
+            session::run("outside_operand", |k| {
+                let ga = a.lock();
+                let gb = b.lock();
+                let gr = res.lock();
+                let w = Witnesses::of(k, &ga, &gb, op, Expect::SOLID)?;
+                Ok(Some(w.outside_operand(k, &gr)?))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let shifted = |x_pos: f64, vertex_tol: f64| {
+            let r = make_box([1.2, 0.5, 0.5], [0.5, 1.0, 1.0]).unwrap();
+            let mut g = r.lock();
+            let ids = g.vertex_list().to_vec();
+            let mut moved = 0usize;
+            for vid in ids {
+                let v = g.vertex_mut(vid).unwrap();
+                if (v.point.x - 1.7).abs() < 1e-9 && v.point.y < 1.0 && v.point.z < 1.0 {
+                    v.point.x = x_pos;
+                    v.tolerance = vertex_tol;
+                    moved += 1;
+                }
+            }
+            assert_eq!(moved, 1);
+            drop(g);
+            r
+        };
+
+        // Strictly inside both operands, and touching their boundaries: accepted.
+        let inside = make_box([1.2, 0.5, 0.5], [0.6, 1.0, 1.0]).unwrap();
+        assert_eq!(outside(&inside, BooleanOp::Intersect), None);
+        let exact = make_box([1.0, 0.0, 0.0], [1.0, 2.0, 2.0]).unwrap();
+        assert_eq!(outside(&exact, BooleanOp::Intersect), None);
+
+        // Corner 0.001 outside operand `a` (x = 2.0) with vertex tolerance 0.002: on boundary.
+        let within_tol = shifted(2.001, 0.002);
+        assert_eq!(outside(&within_tol, BooleanOp::Intersect), None);
+
+        // Corner strictly outside operand `a` (x = 2.005 > 2.0 + 0.002): refuted at that corner.
+        let past_a = shifted(2.005, 0.002);
+        let at_a = outside(&past_a, BooleanOp::Intersect).unwrap();
+        assert!((at_a[0] - 2.005).abs() < 1e-12, "{at_a:?}");
+
+        // Corner strictly outside operand `b` (x < 1.0): refuted at that corner.
+        let past_b = make_box([0.5, 0.5, 0.5], [1.0, 1.0, 1.0]).unwrap();
+        let at_b = outside(&past_b, BooleanOp::Intersect).unwrap();
+        assert!((at_b[0] - 0.5).abs() < 1e-12, "{at_b:?}");
+
+        // Subtract and Union are never checked by `outside_operand`.
+        assert_eq!(outside(&past_a, BooleanOp::Subtract), None);
+        assert_eq!(outside(&past_a, BooleanOp::Union), None);
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
