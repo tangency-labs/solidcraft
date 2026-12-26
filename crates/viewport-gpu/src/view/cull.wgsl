@@ -50,7 +50,7 @@ struct View {
 // Per placement: its triangles' entry and slot, its edges' entry and slot (NONE: not drawn).
 @group(0) @binding(4) var<storage, read_write> picks: array<u32>;
 @group(0) @binding(5) var hiz: texture_2d<f32>;
-// The scene's palette (`Rg32Uint`, 2048 entries to a row): an entry's second word holds its
+// The scene's palette (`Rgba32Uint`, 2048 entries to a row): an entry's second word holds its
 // body's motion slot above its low byte.
 @group(0) @binding(6) var pal: texture_2d<u32>;
 // The motion table (`motions.rs`): three texels a slot, each row of the motion less the

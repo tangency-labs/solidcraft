@@ -24,6 +24,9 @@ use crate::{GpuError, Result, caught, error_scopes};
 /// takes the same entry and another one takes an entry of its own.
 type FinishKey = (u64, u64, u64);
 
+/// What the entry a face is drawn with is matched by: its colour, finish and motion slot.
+type EntryKey = ([u8; 4], Option<FinishKey>, u32);
+
 /// The key a surface's finish is matched by.
 fn finish_key(surface: &OpaqueSurface) -> FinishKey {
     (surface.metallic().to_bits(), surface.roughness().to_bits(), surface.dielectric_ior().to_bits())
@@ -826,6 +829,9 @@ fn frame_with_slot(
 /// colour with different finishes do not share one. At the palette's cap no entry of its own is
 /// made: the face is drawn with the entry its colour already has, and no entry's finish is
 /// written.
+///
+/// A face in a colour apart from its body's is drawn with an entry that also carries the body's
+/// colour, for a section's cut ([`Palette::set_cut`]).
 pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let by_part = scene.part_hatch.is_some() && !scene.clip.is_empty();
     let slot_of = |slot: u32| if slot < crate::view::MAX_MOTIONS { slot } else { crate::view::UNMOVED_SLOT };
@@ -866,8 +872,9 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         palette.set_material(i, Material::of(surface));
     }
     let mut sc = GpuScene::with_palette(palette);
-    // The entries the colours with a finish take: the same colour and finish share one.
-    let mut finished: HashMap<([u8; 4], Option<FinishKey>, u32), PaletteIndex> = HashMap::new();
+    // The entries the colours with a finish or a cut colour of their own take: the same colour,
+    // finish and cut colour share one.
+    let mut finished: HashMap<(EntryKey, Option<[u8; 4]>), PaletteIndex> = HashMap::new();
     for (mi, m) in scene.meshes.iter().enumerate() {
         let slot = slot_of(m.motion_slot);
         // Each face with a look of its own: its colour and its finish (a face without one takes
@@ -878,33 +885,48 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
             let rgba = palette_colour(m, colour);
             let key = (rgba, finish.map(finish_key), slot);
+            let body = palette_colour(m, m.color);
+            let cut = (!scene.clip.is_empty() && m.closed && rgba != body).then_some(body);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
-                Some(i) => *i,
-                None => match finish {
-                    None if slot != crate::view::UNMOVED_SLOT => Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot),
-                    None => sc.color(rgba),
-                    Some(surface) => match finished.get(&key) {
-                        Some(i) => *i,
-                        None => {
-                            let palette = Arc::make_mut(&mut sc.palette);
-                            let i = palette.own_entry(rgba);
-                            match i {
-                                Some(i) => {
+                Some(i) => {
+                    if let Some(cut) = cut {
+                        Arc::make_mut(&mut sc.palette).set_cut(*i, cut);
+                    }
+                    *i
+                }
+                None if finish.is_none() && cut.is_none() => {
+                    if slot != crate::view::UNMOVED_SLOT {
+                        Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot)
+                    } else {
+                        sc.color(rgba)
+                    }
+                }
+                None => match finished.get(&(key, cut)) {
+                    Some(i) => *i,
+                    None => {
+                        let palette = Arc::make_mut(&mut sc.palette);
+                        match palette.own_entry(rgba) {
+                            Some(i) => {
+                                if let Some(surface) = finish {
                                     palette.set_material(i, Material::of(surface));
-                                    if slot != crate::view::UNMOVED_SLOT {
-                                        palette.set_motion(i, slot);
-                                    }
-                                    finished.insert(key, i);
-                                    i
                                 }
-                                // The palette is full: the face is drawn with the entry its
-                                // colour already has, as `intern` does, and no other entry's
-                                // finish is written.
-                                None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
-                                None => sc.color(rgba),
+                                if let Some(cut) = cut {
+                                    palette.set_cut(i, cut);
+                                }
+                                if slot != crate::view::UNMOVED_SLOT {
+                                    palette.set_motion(i, slot);
+                                }
+                                finished.insert((key, cut), i);
+                                i
                             }
+                            // The palette is full (`MAX_PALETTE`): the face is drawn with the
+                            // entry its colour already has, or the first one where it has none,
+                            // as `intern` does. No other entry's finish or cut colour is written,
+                            // so a cut there keeps the painted colour.
+                            None if slot != crate::view::UNMOVED_SLOT => palette.intern_moved(rgba, slot),
+                            None => sc.color(rgba),
                         }
-                    },
+                    }
                 },
             };
             let [Some(a), Some(b), Some(c)] = t.map(|k| mesh.positions.get(k as usize).copied()) else { continue };

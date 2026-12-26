@@ -88,13 +88,21 @@ fn sectioned() -> bool {
     return length(u.clip[0].xyz) > 0.5;
 }
 @group(0) @binding(0) var<uniform> u: U;
-// The scene's colours, 2048 entries to a row: an Rg32Uint texture rather than a storage buffer,
+// The scene's colours, 2048 entries to a row: an Rgba32Uint texture rather than a storage buffer,
 // so the viewport draws on WebGL2 (which has no storage buffers) as well. Each entry is the
-// colour's bytes, then 1 + the section hatch of the body it colours (0: the cap's own).
+// colour's bytes, then 1 + the section hatch of the body it colours (0: the cap's own), then
+// the bytes of the colour a section cuts that body in (0: the entry's own).
 @group(0) @binding(1) var pal: texture_2d<u32>;
 
 fn palette_entry(i: u32) -> vec2<u32> {
     return textureLoad(pal, vec2<i32>(i32(i & 2047u), i32(i >> 11u)), 0).xy;
+}
+
+/// The colour a section cuts what entry `i` (`e`) colours in, as `cap_color` reads it: the
+/// colour's three bytes, the top byte clear.
+fn cut_word(i: u32, e: vec2<u32>) -> u32 {
+    let cut = textureLoad(pal, vec2<i32>(i32(i & 2047u), i32(i >> 11u)), 0).z;
+    return select(cut, e.x, cut == 0u) & 0x00ffffffu;
 }
 
 // The rigid motions bodies are drawn moved by (`motions.rs`): three texels a slot, the rows of
@@ -214,6 +222,9 @@ struct TOut {
     // sphere about it; 0 for every vertex shader that gives none), and its direction.
     @location(6) @interpolate(flat) turn_at: vec4<f32>,
     @location(7) @interpolate(flat) turn_along: vec3<f32>,
+    // The colour a section cuts the body in (`cut_word`), with `HOVER_FLAG` over it for a
+    // placement of a hovered body.
+    @location(8) @interpolate(flat) cut: u32,
 };
 
 /// A built triangle's vertex: its value word is an f32's bits, or all ones for none
@@ -247,6 +258,7 @@ fn tri_vertex(local: vec3<f32>, n: vec3<f32>, c: u32) -> TOut {
     let t = turn_of(c);
     o.turn_at = vec4<f32>(placed_by(m, t.at.xyz), t.at.w);
     o.turn_along = turned_by(m, t.along);
+    o.cut = cut_word(c, e);
     return o;
 }
 
@@ -287,6 +299,7 @@ fn vs_tri_inst(
     o.n = turned_by(m, pn);
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
+    o.cut = cut_word(c, e) | (word & HOVER_FLAG);
     o.wp = wp;
     // shortcut: no turn axis (a copy's brushing picks a world axis), since the palette's axis is
     // in the first copy's frame; move it from the definition's frame if copies of turned metal
@@ -305,6 +318,7 @@ struct FOut {
     @location(0) rp: vec3<f32>,
     @location(1) c: vec4<f32>,
     @location(2) @interpolate(flat) h: u32,
+    @location(3) @interpolate(flat) cut: u32,
 };
 
 @vertex
@@ -325,6 +339,7 @@ fn vs_tri_inst_flat(
     o.rp = wp - u.eye.xyz;
     o.c = placement_color(word, e);
     o.h = finish_h(c, e.y & 255u);
+    o.cut = cut_word(c, e) | (word & HOVER_FLAG);
     return o;
 }
 
@@ -341,6 +356,7 @@ fn flat_fragment(i: FOut, front: bool) -> TOut {
     o.n = n;
     o.c = i.c;
     o.h = i.h;
+    o.cut = i.cut;
     o.wp = i.rp + u.eye.xyz;
     return o;
 }
@@ -531,9 +547,12 @@ fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
 /// The cut face in its body's colour ("from component" colouring), tinted toward the cap colour
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
-/// 0), plain in the body's own colour.
+/// 0), plain in the body's own colour. The body's, whatever colour the face drawn here has: which
+/// far face that is changes with the view.
 fn cap_color(i: TOut) -> vec4<f32> {
-    if (u.cap.a < 0.5) { return out_color(vec4<f32>(i.c.rgb, 1.0)); }
+    var body_rgb = unpack_color(i.cut).rgb;
+    if ((i.cut & HOVER_FLAG) != 0u) { body_rgb += u.tint.rgb; }
+    if (u.cap.a < 0.5) { return out_color(vec4<f32>(body_rgb, 1.0)); }
     var tint = u.cap.rgb;
     var s = u.plane_hatch[min(kept_span(i.wp).k, 5u)].xy;
     if ((i.h & 255u) > 0u) {
@@ -541,7 +560,7 @@ fn cap_color(i: TOut) -> vec4<f32> {
         tint = u.hatch[min(k >> 1u, 2u)].rgb;
         if ((k & 1u) == 1u) { s = vec2<f32>(-s.y, s.x); }
     }
-    let base = mix(i.c.rgb, tint, 0.35);
+    let base = mix(body_rgb, tint, 0.35);
     let h = fract(dot(i.pos.xy, s));
     return out_color(vec4<f32>(select(base, base * 0.6, h < 0.22), 1.0));
 }

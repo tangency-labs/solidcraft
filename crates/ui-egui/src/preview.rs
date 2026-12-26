@@ -2719,14 +2719,21 @@ fn build_scene(
         // A part a joint poses is drawn in the view's display style, as the view draws it before
         // and after (#32861); a feature's preview keeps its faces and edges.
         let style = PosedStyle::of(motion, c, &am);
+        // The new faces' tint, which a section's cut does not take: it is the body's colour
+        // wherever the view ray leaves the body.
+        let new_col = if cut {
+            Some(cut_face)
+        } else if tint_new {
+            Some(added_color)
+        } else {
+            None
+        };
+        let new_col = new_col.filter(|_| new_face.contains(&true)).map(|col| sc.color_cut_as(col, kept));
         for (t, f) in am.triangles.iter().zip(&am.tri_face).filter(|_| style.faces) {
             let new = new_face.get(*f as usize).copied().unwrap_or(false);
-            let col = if new && cut {
-                cut_face
-            } else if new && tint_new {
-                added_color
-            } else {
-                kept
+            let col = match new_col {
+                Some(tinted) if new => tinted,
+                Some(_) | None => kept,
             };
             for k in t {
                 let i = *k as usize;

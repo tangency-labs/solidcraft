@@ -4967,6 +4967,10 @@ fn body_scene(
         let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
+        // A section cuts the body in this colour, whatever colours its faces have.
+        let palette = std::sync::Arc::make_mut(&mut sc.palette);
+        palette.set_cut(slots.body, col);
+        palette.set_cut(slots.instance, col);
         // Appearances: the body's opacity, and faces with looks of their own.
         let opacity = if ghosted { FRAME_GHOST_OPACITY } else { resolved.opacity };
         // PBR finishes (metallic, roughness) for opaque bodies and faces in their own colours
@@ -5035,6 +5039,7 @@ fn body_scene(
                     };
                     let slot = slots.face(f);
                     set_palette_color(&mut arena, &mut sc.palette, slot, rgba);
+                    std::sync::Arc::make_mut(&mut sc.palette).set_cut(slot, col);
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
