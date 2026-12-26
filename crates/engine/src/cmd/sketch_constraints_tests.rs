@@ -648,17 +648,20 @@ fn a_dimensioned_slot_moves_whole_onto_a_fixed_lines_midpoint() {
         run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
         run(&mut s, "sketch.slot.overall", json!({"p0": [20, 8], "p1": [20, 1], "width": 2.54}));
         run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "3.81"}));
+        // `l4` spans the outer ends of an Overall Slot, so its width must be dimensioned to hold
+        // the radius at 1.27 while the overall length moves from 7.0 to 3.81 (#35713).
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "diameter", "value": "2.54"}));
         run(&mut s, "sketch.constraint.midpoint", json!({"a": a, "b": "l1"}));
         let sk = sketch(&s);
         let at = |id: &str| sk.resolve_point(id).and_then(|i| sk.point(i)).unwrap();
         assert!(at("p5").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}: {:?}", at("p5"));
         assert!(line_midpoint(&sk, "l4").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}");
         assert!((at("l4.start").dist(at("l4.end")) - 3.81).abs() < 1e-6, "{a}: the length holds");
-        // The fixed line stays, and the slot keeps its width (its sides 2.54 apart, as long as
-        // its centre line).
+        // The fixed line stays, and the slot keeps its width (2.54) and overall length (3.81), so
+        // each straight side is overall length minus width (3.81 - 2.54 = 1.27).
         assert!(at("l1.start").dist(Vec2::new(0.0, 0.0)) < 1e-9 && at("l1.end").dist(Vec2::new(0.0, 12.0)) < 1e-9, "{a}");
         for side in ["l2", "l3"] {
-            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - 3.81).abs() < 1e-6, "{a}: {side}");
+            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - (3.81 - 2.54)).abs() < 1e-6, "{a}: {side}");
         }
         let width = at("l2.start").dist(at("l3.end")).min(at("l2.start").dist(at("l3.start")));
         assert!((width - 2.54).abs() < 1e-6, "{a}: width {width}");

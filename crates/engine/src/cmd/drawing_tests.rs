@@ -3599,9 +3599,19 @@ fn sheet_next_polygon_commands_keep_analytic_paper_geometry_and_history() {
 fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
     use cad_values::Vec2;
     use solidcraft_sketch::CurveKind;
-    for (command, params, centres) in [
-        ("sketch.slot.center_to_center", json!({"p0":[30,30],"p1":[70,30],"width":10}), [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)]),
-        ("sketch.slot.overall", json!({"p0":[30,30],"p1":[90,30],"width":10}), [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)]),
+    for (command, params, centres, axis_ends) in [
+        (
+            "sketch.slot.center_to_center",
+            json!({"p0":[30,30],"p1":[70,30],"width":10}),
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(70.0, 30.0)],
+        ),
+        (
+            "sketch.slot.overall",
+            json!({"p0":[30,30],"p1":[90,30],"width":10}),
+            [Vec2::new(35.0, 30.0), Vec2::new(85.0, 30.0)],
+            [Vec2::new(30.0, 30.0), Vec2::new(90.0, 30.0)],
+        ),
     ] {
         let (mut s, d, sk, _) = sheet_editor();
         let before = s.doc.clone();
@@ -3618,7 +3628,7 @@ fn sheet_next_slots_keep_tangent_caps_and_drawing_local_undo() {
         let (axis, guide) = guides[0];
         assert_eq!(result["centre_line"].as_str(), Some(guide.id.as_str()));
         let CurveKind::Line { a, b } = guide.kind else { panic!("expected slot centre line") };
-        assert!(sketch.points[a].pos.dist(centres[0]) < 1e-7 && sketch.points[b].pos.dist(centres[1]) < 1e-7);
+        assert!(sketch.points[a].pos.dist(axis_ends[0]) < 1e-7 && sketch.points[b].pos.dist(axis_ends[1]) < 1e-7);
         let middle = sketch.resolve_point(result["middle"].as_str().unwrap()).unwrap();
         assert!(sketch.points[middle].pos.dist((centres[0] + centres[1]) * 0.5) < 1e-7);
         assert!(
