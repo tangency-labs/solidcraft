@@ -718,6 +718,46 @@ impl Followed {
     }
 }
 
+/// (not in the fork, tangency-labs/solidcraft#39443) How many feet of bosses hang over an edge of
+/// the plate they stand on: a round or a chamfer round the foot, a torus or a cone beside a
+/// cylinder, with the plate's face beside it and, on the same plane, a face that looks the other
+/// way, the foot's own underside. A foot made there would be cut by the plate's side.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the evaluation.
+fn hanging_feet(k: &Kernel, b: &Brep) -> Result<usize> {
+    let tol: f64 = b.tolerance();
+    let mut hanging = 0;
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        let chamfer = match crate::topology::face::p2::surface(b, f)?.map(Surface::kind) {
+            Some(SurfaceKind::Cone(c)) if !c.is_cylinder() => true,
+            Some(SurfaceKind::Torus(_)) => false,
+            _ => continue,
+        };
+        let mut planes = Vec::new();
+        let mut on_boss = !chamfer;
+        for g in neighbours(b, f)? {
+            if consumed::plane(b, g)?.is_some() {
+                planes.extend(outward_normal(k, b, g)?);
+            } else {
+                on_boss |= matches!(level(k, b, g)?, Some(Level::Cylinder { .. }));
+            }
+        }
+        let against = |(at, n): &(crate::math::Vec3, crate::math::Vec3)| {
+            planes.iter().any(|(there, m)| {
+                n.dot(*m) < 0.0
+                    && n.cross(*m).length() <= 1.0e-9
+                    && n.dot(*at - *there).abs() <= tol
+            })
+        };
+        if on_boss && planes.iter().any(against) {
+            hanging += 1;
+        }
+    }
+    Ok(hanging)
+}
+
 /// Not in the fork (tangency-labs/solidcraft#37278): [`identify_fillet`], asked again of a face it
 /// finds no fillet with the face's surface trimmed to the face ([`trimmed_fillet`]).
 ///
@@ -961,6 +1001,9 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
+    /// (not in the fork, tangency-labs/solidcraft#39443) Whether a try at the move left a boss's
+    /// foot hanging over an edge ([`hanging_feet`]).
+    hung_over: bool,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -6304,6 +6347,8 @@ impl OffsetFacesExecutive {
     /// a bore cuts it), or would take the tip past a hole in it, which would be gone, the moved side
     /// cuts it instead. That failing too, the first try stands, unless it was made without a hole of
     /// the part ([`Holes::lost_in`]): that is no answer, and the second's refusal is given (#39074).
+    /// Nor is it made again where a boss's foot was left hanging over a corner's round
+    /// ([`hanging_feet`]): a plate's corner is no such tip, and stays behind (#39443).
     ///
     /// # Errors
     ///
@@ -6317,6 +6362,7 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         self.inward = distance < 0.0;
         self.trimmed = TrimmedRounds::Follow;
+        self.hung_over = false;
         let outlines = inner_outlines(b)?;
         let holes = Holes::of(k, b, faces)?;
         // Whether it was made with every hole of the part though it has fewer outlines: a hole that
@@ -6339,6 +6385,7 @@ impl OffsetFacesExecutive {
         );
         let first = match first {
             Ok(true) => None,
+            Err(e) if self.hung_over => return Err(e),
             Err(e) if self.trimmed == TrimmedRounds::Met && !e.is_unported_or_cancelled() => {
                 Some(e)
             }
@@ -6974,6 +7021,11 @@ impl OffsetFacesExecutive {
         mut blends: Vec<Followed>,
         how: Move<'_>,
     ) -> Result<()> {
+        let hanging = if blends.is_empty() {
+            0
+        } else {
+            hanging_feet(k, b)?
+        };
         // 2. What each stands for, kept, and marks on the faces around it.
         self.keep_and_mark(b, &mut blends)?;
         // 3. Each taken off, its faces met at the sharp edge.
@@ -6989,6 +7041,14 @@ impl OffsetFacesExecutive {
         }
         // 5. The sharp edges blended again, all in one call.
         self.reblend(k, b, &blends)?;
+        if hanging_feet(k, b)? > hanging {
+            self.hung_over = true;
+            return Err(self.refuse(
+                OffsetFacesRefusal::NotPutBack,
+                "the round or chamfer round a boss's foot would be left hanging over the edge of the moved face or of a round that follows it",
+                None,
+            ));
+        }
         // 6. The new blend faces stand for the blends they replace.
         Self::restore(k, b, &blends)?;
         FollowedBlendMark::remove_from_topology(b)
