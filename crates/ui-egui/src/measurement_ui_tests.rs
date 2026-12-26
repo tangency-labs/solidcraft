@@ -1110,6 +1110,19 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     }
     let place = |of: &str| text.iter().position(|s| s.starts_with(of)).unwrap();
     assert!(place("Enclosed area") < place("Item 1"), "the area comes before the edges' lengths: {text:?}");
+    // With Dual units the area and the perimeter have their second unit in its own cell, as the
+    // distance has, and each edge's length has it in the weaker ink (#23600).
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(3);
+    let text = painted_text(&mut h);
+    let second = |h: &Harness, value: f64, power: i32| crate::prefs::show_measure_secondary(&h.app, value, power);
+    for want in ["60.00 mm²".to_owned(), second(&h, 60.0, 2), "32.00 mm".to_owned(), second(&h, 32.0, 1)] {
+        assert!(text.contains(&want), "{want}: {text:?}");
+    }
+    let length = format!("[{}]", second(&h, 10.0, 1));
+    let lines = two_part_lines(&mut h, &length);
+    let t = solidcraft_theme::Tokens::get();
+    assert!(!lines.is_empty() && lines.iter().all(|(_, job)| colour_of(job, &length) == t.form_dim), "{length}: {lines:?}");
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
