@@ -11,6 +11,7 @@ use std::sync::{Mutex, PoisonError};
 
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
+use solidcraft_feature_mesh_fit::untessellator::{Reconstruction, reconstruct_watched};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::mesh_fit::{MeshFitError, separate_mesh_parts};
@@ -28,6 +29,10 @@ pub(crate) struct Reconstructed<'a> {
     pub tolerance: f64,
     /// Places read as two bands of cylinders or cones that could also be one round face.
     pub also_round: usize,
+    /// Round faces that could also be two bands of cylinders or cones.
+    pub also_bands: usize,
+    /// How far those faces are from the middles of the sides of the mesh's facets, at most (mm).
+    pub also_bands_off: f64,
     /// The part's own corners and facets, which its faces are named after: the mesh's as they are
     /// when it is one part.
     pub positions: Cow<'a, [Vec3]>,
@@ -87,19 +92,26 @@ struct Rebuilt {
     facet_faces: usize,
     tolerance: f64,
     also_round: usize,
+    also_bands: usize,
+    also_bands_off: f64,
 }
 
 impl Rebuilt {
     fn of<'a>(self, positions: Cow<'a, [Vec3]>, triangles: Cow<'a, [[u32; 3]]>) -> Reconstructed<'a> {
-        let Rebuilt { body, surface_faces, facet_faces, tolerance, also_round } = self;
-        Reconstructed { body, surface_faces, facet_faces, tolerance, also_round, positions, triangles }
+        let Rebuilt { body, surface_faces, facet_faces, tolerance, also_round, also_bands, also_bands_off } = self;
+        Reconstructed { body, surface_faces, facet_faces, tolerance, also_round, also_bands, also_bands_off, positions, triangles }
     }
 }
 
 /// The solid of one part: its outside, the first of `shells`, and the hollows in it, each shell
 /// fitted on its own. It ends as cancelled where `stop` says so.
+///
+/// The kernel's check refuses some solids of the right shape: a round read by the rows of facets
+/// beside it, or a wall read as a cone. The part is then built without such a reading, as it was
+/// before there was one, so that what converted still does.
 fn rebuild(positions: &[Vec3], shells: &[&[[u32; 3]]], tolerance: f64, bar: &Bar, stop: &(dyn Fn() -> bool + Sync)) -> Result<Rebuilt, KernelError> {
     let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let cancelled_now = || stop() || bar.cancelled();
     let mut fitted = Vec::with_capacity(shells.len());
     for &shell in shells {
         let step = AtomicUsize::new(0);
@@ -108,19 +120,68 @@ fn rebuild(positions: &[Vec3], shells: &[&[[u32; 3]]], tolerance: f64, bar: &Bar
             let before = step.fetch_max(now, Ordering::Relaxed);
             bar.forward(shell.len(), now.saturating_sub(before));
         };
-        let cancelled_now = || stop() || bar.cancelled();
         let watch = Watch::new(&cancelled_now, &progress);
-        fitted.push(solidcraft_kernel::guard("mesh fitting", || {
-            solidcraft_feature_mesh_fit::untessellator::reconstruct_watched(&points, shell, tolerance, &watch).map_err(|e| match e {
-                Error::Cancelled => cancelled(),
-                Error::Refused(why) => KernelError::Invalid(why),
-            })
-        })?);
+        fitted.push(solidcraft_kernel::guard("mesh fitting", || reconstruct_watched(&points, shell, tolerance, &watch).map_err(refused))?);
     }
     // The kernel does not ask `stop`: a part after a refused one is not built for nothing.
     if stop() {
         return Err(cancelled());
     }
+    // The first choice is the likeliest, so what is said of it is what the user reads.
+    let why = match built(&fitted) {
+        Err(why) if !cancelled_now() => why,
+        made => return made,
+    };
+    // The bar has run its course.
+    let quiet = |_: Stage, _: usize, _: usize| {};
+    let again = Watch::new(&cancelled_now, &quiet);
+    // A part of one surface is its solid: the first other reading of it that is built is the part's.
+    if fitted.len() == 1 {
+        let other = fitted.pop().map(|first| next_built(first, &again, &cancelled_now)).transpose()?.flatten();
+        return other.map(|(_, made)| made).ok_or(why);
+    }
+    // Of a part with hollows, each surface is built as a solid of its own: that names the ones whose
+    // reading the check refuses, and only those are read another way.
+    let mut changed = false;
+    let mut settled = Vec::with_capacity(fitted.len());
+    for first in fitted {
+        if built(std::slice::from_ref(&first)).is_ok() {
+            settled.push(first);
+            continue;
+        }
+        let Some((other, _)) = next_built(first, &again, &cancelled_now)? else { return Err(why) };
+        settled.push(other);
+        changed = true;
+    }
+    if !changed {
+        return Err(why);
+    }
+    built(&settled).map_err(|_| if cancelled_now() { cancelled() } else { why })
+}
+
+/// The first reading of a surface after `first` that the kernel builds as a solid of its own, and that
+/// solid; none when it builds none of them.
+///
+/// # Errors
+/// Only when the work is to stop.
+fn next_built(first: Reconstruction, again: &Watch, cancelled_now: &dyn Fn() -> bool) -> Result<Option<(Reconstruction, Rebuilt)>, KernelError> {
+    let mut last = first;
+    loop {
+        let next = solidcraft_kernel::guard("mesh fitting", || last.or_else(again).map_err(refused));
+        if cancelled_now() {
+            return Err(cancelled());
+        }
+        let Ok(Some(other)) = next else { return Ok(None) };
+        if let Ok(made) = built(std::slice::from_ref(&other)) {
+            return Ok(Some((other, made)));
+        }
+        last = other;
+    }
+}
+
+/// The fitter's surfaces of one part as a body, with what was read of the mesh: its outside, the first
+/// of `fitted`, and the hollows in it.
+fn built(fitted: &[Reconstruction]) -> Result<Rebuilt, KernelError> {
     let mut solids = fitted.iter().map(|f| solid(&f.brep));
     let mut outside = solids.next().ok_or_else(|| KernelError::Internal("a part of the mesh has no shell".into()))?;
     outside.voids = solids.collect();
@@ -136,7 +197,16 @@ fn rebuild(positions: &[Vec3], shells: &[&[[u32; 3]]], tolerance: f64, bar: &Bar
         facet_faces: fitted.iter().map(|f| f.brep.facet_faces()).sum(),
         tolerance: fitted.iter().map(|f| f.tolerance).fold(0.0, f64::max),
         also_round: fitted.iter().map(|f| f.also_round).sum(),
+        also_bands: fitted.iter().map(|f| f.also_bands).sum(),
+        also_bands_off: fitted.iter().map(|f| f.also_bands_off).fold(0.0, f64::max),
     })
+}
+
+fn refused(e: Error) -> KernelError {
+    match e {
+        Error::Cancelled => cancelled(),
+        Error::Refused(why) => KernelError::Invalid(why),
+    }
 }
 
 fn cancelled() -> KernelError {

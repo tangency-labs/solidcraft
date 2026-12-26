@@ -41296,15 +41296,24 @@ fn eval_feature_kind(
                             "{surface_faces} faces on planes, cylinders, cones, spheres or tori; {facet_faces} faces left as the mesh's facets, which no primitive holds within {within} mm"
                         ));
                     }
-                    let also_round: usize = parts.iter().map(|p| p.also_round).sum();
-                    if also_round > 0 {
-                        let note = format!(
-                            "bands read as cylinders or cones in {also_round} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both"
-                        );
+                    let mut also = |note: String| {
                         *warning = Some(match warning.take() {
                             Some(other) => format!("{other}; {note}"),
                             None => note,
                         });
+                    };
+                    let also_round: usize = parts.iter().map(|p| p.also_round).sum();
+                    if also_round > 0 {
+                        also(format!(
+                            "bands read as cylinders or cones in {also_round} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both"
+                        ));
+                    }
+                    let also_bands: usize = parts.iter().map(|p| p.also_bands).sum();
+                    if also_bands > 0 {
+                        let off = parts.iter().map(|p| p.also_bands_off).fold(0.0, f64::max);
+                        also(format!(
+                            "{also_bands} round face(s) of a ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {off:.3} mm from the round face"
+                        ));
                     }
                     let color = source.body.color();
                     let named = |part: crate::mesh_reconstruct::Reconstructed| {
