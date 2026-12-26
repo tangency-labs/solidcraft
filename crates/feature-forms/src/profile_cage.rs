@@ -6,8 +6,9 @@ use super::{Cage, EdgeCrease, Result, SubdivisionError, VertexCrease, bad};
 use cad_geom::cage_profile::{Path, Piece, ProfileCage, Refused};
 use std::collections::BTreeMap;
 
-/// The sharpness that keeps an edge sharp, and a control where it is, at every level.
-const SHARP: f64 = 10.0;
+/// The sharpness that keeps an edge sharp, and a control where it is, at every level. A pipe's
+/// flat ends take it too.
+pub(crate) const SHARP: f64 = 10.0;
 /// The most faces of a profile's cage: a new Form is shown at level 2, 16 quads to a face of
 /// its cage, within the mesh budget.
 pub const MAX_CAGE_FACES: usize = crate::MAX_FACES / 16;

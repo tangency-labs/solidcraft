@@ -9523,6 +9523,58 @@ fn a_rounded_offset_with_a_wall_returning_near_its_smooth_seam_is_sound_or_refus
     }
 }
 
+/// #37280: a box with one edge bevelled, grown round past the lengths of its edges. The box is
+/// a prism of length L along z on the outline below (area A, perimeter P), and convex, so grown
+/// by d it holds (Steiner) V + S d + (sum over edges of length x turn) d^2 / 2 + 4 pi d^3 / 3:
+/// V = A L; S = 2 A + L P; the five long edges turn 2 pi together (2 pi L), and each end's
+/// edges, P long together, turn pi / 2 (pi P for the two ends).
+///
+/// The 3 x 2 x 4 box bevelled 0.5 x 1: A = 8 - 1/4, P = 10.5 + sqrt(1.25), L = 3 (536.479 at
+/// d = 3). The 4 x 4 x 4 box bevelled 1 x 2: A = 16 - 1, P = 13 + sqrt(5), L = 4.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle
+fn a_bevelled_box_grown_round_past_its_edges_holds_every_point_within_the_distance() {
+    use crate::sweep::Curve;
+    all_fixes();
+    let small = [[0.0, 0.0], [2.0, 0.0], [2.0, 4.0], [0.5, 4.0], [0.0, 3.0]];
+    let large = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [1.0, 4.0], [0.0, 2.0]];
+    for (outline, long, area, round) in [
+        (small, 3.0, 7.75, 10.5 + 1.25f64.sqrt()),
+        (large, 4.0, 15.0, 13.0 + 5.0f64.sqrt()),
+    ] {
+        for d in [1.0, 1.5, 2.0, 3.0, 5.0] {
+            let sides: Vec<Curve> = outline
+                .iter()
+                .zip(outline.iter().cycle().skip(1))
+                .map(|(a, b)| Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                })
+                .collect();
+            let x = crate::sweep::extrude(
+                &sides,
+                [0.0, 0.0, 1.0],
+                long,
+                0.0,
+                crate::sweep::DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            offset_solid(&x, d, true).unwrap_or_else(|e| panic!("L {long} d {d}: {e}"));
+            assert!(x.is_manifold_solid().unwrap(), "L {long} d {d}");
+            let want = area * long
+                + (2.0 * area + long * round) * d
+                + (PI * long + PI * round / 2.0) * d * d
+                + 4.0 / 3.0 * PI * d * d * d;
+            assert!(
+                rel(volume(&x), want) < 1e-8,
+                "L {long} d {d}: {} {want}",
+                volume(&x)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_block_offsets_as_a_solid_sharp_or_rounded() {
     all_fixes();
