@@ -346,6 +346,7 @@ impl KeptShort {
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
     left_out: bool,
+    every_dip: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
 }
@@ -357,6 +358,9 @@ pub struct AddedCrossings {
 pub struct Dip {
     /// The point of the curve.
     pub at: [f64; 3],
+    /// The point halfway from there to the plane, in the gap or the material between the two: a
+    /// body that lost the dip can still have `at` on an edge of its own.
+    pub middle: [f64; 3],
     /// How many times the tolerance of the solve it is away from the plane.
     pub tolerances: f64,
 }
@@ -371,11 +375,28 @@ impl AddedCrossings {
         }
     }
 
+    /// Such crossings are added, and [`AddedCrossings::dips`] holds those of every curve solved
+    /// against a plane, also where no crossing was added to it: for an answer that is not to be
+    /// trusted on its check alone.
+    #[must_use]
+    pub fn noting_every_dip() -> Self {
+        Self {
+            every_dip: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the dips of every curve are noted ([`AddedCrossings::noting_every_dip`]).
+    pub(crate) const fn notes_every_dip(&self) -> bool {
+        self.every_dip
+    }
+
     /// As these, with a record of its own.
     #[must_use]
     pub fn watched(&self) -> Self {
         Self {
             left_out: self.left_out,
+            every_dip: self.every_dip,
             ..Self::default()
         }
     }
@@ -399,8 +420,9 @@ impl AddedCrossings {
             .extend_from_slice(dips);
     }
 
-    /// Where the curves a crossing was added to are farthest from the plane, between each two of
-    /// their crossings.
+    /// Where the curves a crossing was added to (or every curve,
+    /// [`AddedCrossings::noting_every_dip`]) are farthest from the plane, between each two of their
+    /// crossings.
     #[must_use]
     pub fn dips(&self) -> Vec<Dip> {
         self.dips
@@ -854,6 +876,35 @@ impl ShortWalls {
     /// called.
     pub fn leave_alone(&self, leave: bool) -> bool {
         self.left_alone.set(leave);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#35983): whether an inset cuts a ball's zone, at a dip in
+/// a round's radius, with every face through the zone's end that is not tangent to the ball, and
+/// whether it met any that it took for one that only touches. Only a shell asks for it: one that
+/// was refused with such a face left uncut is made again with it cut.
+#[derive(Debug, Default)]
+pub struct ZoneCrossings {
+    cut: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl ZoneCrossings {
+    /// Whether such faces are cut with the zone.
+    #[must_use]
+    pub fn cut(&self) -> bool {
+        self.cut.get()
+    }
+
+    /// Notes that one was left uncut.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Cuts them from here on, or not. Whether one was left uncut since this was last called.
+    pub fn set_cut(&self, cut: bool) -> bool {
+        self.cut.set(cut);
         self.met.replace(false)
     }
 }
@@ -3247,6 +3298,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
+    /// the end of a ball's zone that are not tangent to the ball.
+    pub zone_crossings: ZoneCrossings,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3467,6 +3521,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            zone_crossings: ZoneCrossings::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3613,6 +3668,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            zone_crossings: ZoneCrossings::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
