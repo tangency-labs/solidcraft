@@ -2686,6 +2686,8 @@ pub struct CombReading {
     /// Each comb's teeth as (foot, tip), in world coordinates.
     pub teeth: Vec<Vec<[Vec3; 2]>>,
     curves: Vec<(String, f64)>,
+    /// Where two of the curves meet end to end.
+    joins: Vec<schema::sketch_inspect::CurveJoin>,
     pub issues: Vec<CombIssue>,
     notice: std::sync::atomic::AtomicBool,
 }
@@ -4799,6 +4801,8 @@ impl Session {
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
+        // Welds sized by expressions take the parameters' values before their beads are laid.
+        self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);
@@ -8862,8 +8866,9 @@ impl Session {
     }
 
     /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
-    /// loft an older version made keeps how its sections are spaced, and unchanged connectors stay as
-    /// they were saved.
+    /// loft an older version made keeps how its sections are spaced, unchanged connectors stay as
+    /// they were saved, and a surface loft keeps whether it builds construction curves when `params`
+    /// leave that choice out.
     pub fn loft_handles_editing(
         &self,
         edited: Option<&str>,

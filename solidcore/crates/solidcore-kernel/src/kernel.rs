@@ -167,6 +167,58 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// Which points near a pole of a surface a dropped curve takes for the pole (not upstream,
+/// tangency-labs/solidcraft#29854). The singularity test reads a point as singular by the
+/// surface's derivatives, in a band that grows with the surface: 1.5e-4 from the pole of a sphere
+/// of radius 100. On the pole the drop gives the point the parameter of its curve's tangent, which
+/// off the pole moves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PoleReading {
+    /// Those within reach of the pole: the drop's and the intersection's tolerance.
+    #[default]
+    ByDistance,
+    /// All that the singularity test reads as singular, as upstream. For an operation that is done
+    /// again where its result by [`PoleReading::ByDistance`] is refused.
+    ByDerivatives,
+}
+
+/// The [`PoleReading`] a thread's drops use, and how often [`PoleReading::ByDistance`] took a
+/// point off a pole that [`PoleReading::ByDerivatives`] puts on it. A clone counts into the same
+/// record ([`ContactReadings`]).
+#[derive(Clone, Debug, Default)]
+pub struct PoleReadings {
+    reading: PoleReading,
+    beside: Arc<AtomicU64>,
+}
+
+impl PoleReadings {
+    /// Readings by `reading`, with none counted yet.
+    #[must_use]
+    pub fn by(reading: PoleReading) -> Self {
+        Self {
+            reading,
+            ..Self::default()
+        }
+    }
+
+    /// How points near a pole are read.
+    #[must_use]
+    pub const fn reading(&self) -> PoleReading {
+        self.reading
+    }
+
+    /// Counts a drop that took a point near a pole as off it.
+    pub(crate) fn note_beside(&self) {
+        self.beside.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many drops took a point near a pole as off it.
+    #[must_use]
+    pub fn beside(&self) -> u64 {
+        self.beside.load(Ordering::Relaxed)
+    }
+}
+
 /// What [`ContactReadings`] can have noted, each by a bit of its own. Two notes with one number do
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
@@ -183,22 +235,67 @@ enum Note {
     Exact = 1 << 2,
     /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     PairTurned = 1 << 3,
+    /// A run two curves share was kept (#40519).
+    SharedRunKept = 1 << 4,
+    /// A loose end of a curve was dropped (#40519).
+    LooseEndDropped = 1 << 5,
+    /// A loose end of a curve was kept (#40519).
+    LooseEndKept = 1 << 6,
     /// An edge was split at a vertex exactly the tolerance off it
     /// ([`ContactReadings::strict`]).
     SplitAtTolerance = 1 << 7,
     /// The two [`HookTurns`] turned an end differently.
     HookInDoubt = 1 << 8,
+    /// Two walls cross at an angle a hair into each other (#36870).
+    Crossed = 1 << 9,
+    /// A short line leaving an edge was taken as running along it (#39060).
+    ShortLine = 1 << 10,
+    /// Two curves pass a near miss on either side (#39609).
+    PassedBeside = 1 << 11,
+    /// A near miss with a thin gap was taken as a touch (#39609).
+    ThinTouched = 1 << 12,
+    /// An edge was copied onto a face farther off it than the tolerance (#38386).
+    CopiedOff = 1 << 13,
+    /// An edge's offset was taken from another crossing (#37882).
+    CrossingChanged = 1 << 14,
+    /// Two crossings one vertex may stand for were each given one (#37966).
+    Apart = 1 << 15,
+    /// Two corners of a curve were made one (#38325).
+    CornersMerged = 1 << 16,
+    /// A vertex that splits an edge beside a seam was put on it (#39218).
+    PutOnSeam = 1 << 17,
+    /// A curve had a thin dip through a plane (#39024).
+    ThinDip = 1 << 18,
+    /// A step onto a near crossing of two branches was refused (#40934).
+    KeptApart = 1 << 19,
+    /// A step onto a near crossing of two branches was taken (#40934).
+    SteppedThrough = 1 << 20,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 21] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
         Self::PairTurned,
+        Self::SharedRunKept,
+        Self::LooseEndDropped,
+        Self::LooseEndKept,
         Self::SplitAtTolerance,
         Self::HookInDoubt,
+        Self::Crossed,
+        Self::ShortLine,
+        Self::PassedBeside,
+        Self::ThinTouched,
+        Self::CopiedOff,
+        Self::CrossingChanged,
+        Self::Apart,
+        Self::CornersMerged,
+        Self::PutOnSeam,
+        Self::ThinDip,
+        Self::KeptApart,
+        Self::SteppedThrough,
     ];
 }
 
@@ -247,21 +344,37 @@ pub enum HookTurns {
     ByControlPoint,
 }
 
-/// The [`ContactReading`], [`NodeEnds`] and [`HookTurns`] an operation's intersections use, and
-/// what was in doubt: which readings [`ContactReading::Measured`] gave, whether
-/// [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and whether the
-/// two [`HookTurns`] differed. A clone notes into the same record, so
-/// what an operation's worker threads read is known to the caller that made it.
+/// The [`ContactReading`], [`NodeEnds`], [`PoleReadings`] and [`HookTurns`] an operation's
+/// intersections use, and what was in doubt: which readings [`ContactReading::Measured`] gave,
+/// whether [`NodeEnds::Straight`] drew an end that [`NodeEnds::Paired`] leaves as traced, and
+/// whether the two [`HookTurns`] differed. A clone notes into the same record, so what an
+/// operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    poles: PoleReadings,
     hook_turns: HookTurns,
     given: Arc<AtomicU32>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    loose_edges: LooseEdges,
+}
+
+/// Where a boolean puts the vertex that splits an edge beside a seam of the other body, when the
+/// edge's own tolerance covers the seam's point (not upstream, tangency-labs/solidcraft#36678): an
+/// edge read from a file can lie 0.04 beside its face; or when the seam's point is more than a tenth
+/// of that tolerance away: two walls can run a hair apart. The vertex goes to the seam, off the edge;
+/// a boolean may build only so, or only with the vertex on the edge. A clone notes into the same
+/// record.
+#[derive(Clone, Debug, Default)]
+struct LooseEdges {
+    /// The vertex is merged as without the seam ([`ContactReadings::on_loose_edges`]).
+    kept: bool,
+    /// Whether some vertex was put on the seam that would have been merged otherwise.
+    left: Arc<AtomicBool>,
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -275,6 +388,7 @@ pub struct AddedCrossings {
     every_dip: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
+    walls: Arc<AtomicBool>,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -338,6 +452,19 @@ impl AddedCrossings {
         self.added.load(Ordering::Relaxed)
     }
 
+    /// Notes that some crossing was added to where a wall and a plane meet, not to where a curve
+    /// meets one (tangency-labs/solidcraft#38047).
+    pub fn note_wall(&self) {
+        self.note();
+        self.walls.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added to where a wall and a plane meet.
+    #[must_use]
+    pub fn of_a_wall(&self) -> bool {
+        self.walls.load(Ordering::Relaxed)
+    }
+
     /// Notes where the curves a crossing was added to are farthest from the plane.
     pub fn note_dips(&self, dips: &[Dip]) {
         self.dips
@@ -395,6 +522,18 @@ impl ContactReadings {
             node_ends,
             ..Self::default()
         }
+    }
+
+    /// These readings with the points near poles read, and counted, by `poles`.
+    #[must_use]
+    pub fn with_poles(self, poles: PoleReadings) -> Self {
+        Self { poles, ..self }
+    }
+
+    /// How points near poles are read.
+    #[must_use]
+    pub const fn poles(&self) -> &PoleReadings {
+        &self.poles
     }
 
     /// How ends at nodes are drawn.
@@ -525,6 +664,36 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.has(Note::SplitAtTolerance)
+    }
+}
+
+impl ContactReadings {
+    /// These readings with the vertex that splits an edge beside a seam of the other body not
+    /// moved to the seam in two cases: where the edge's own tolerance covers the seam's point it
+    /// stays on the edge, and where that point is more than a tenth of the tolerance away it goes
+    /// between the two, as it does with no seam there.
+    /// They note into the same record.
+    #[must_use]
+    pub fn on_loose_edges(&self) -> Self {
+        let mut readings = self.clone();
+        readings.loose_edges.kept = true;
+        readings
+    }
+
+    /// Whether such a vertex is merged as without the seam ([`Self::on_loose_edges`]); where it does not, that
+    /// is noted ([`Self::left_a_loose_edge`]).
+    pub(crate) fn keeps_on_loose_edge(&self) -> bool {
+        if !self.loose_edges.kept {
+            self.loose_edges.left.store(true, Ordering::Relaxed);
+        }
+        self.loose_edges.kept
+    }
+
+    /// Whether a vertex was moved to a seam that [`Self::on_loose_edges`] does not move there, so
+    /// an operation that failed with these may succeed with those.
+    #[must_use]
+    pub fn left_a_loose_edge(&self) -> bool {
+        self.loose_edges.left.load(Ordering::Relaxed)
     }
 }
 
@@ -838,6 +1007,7 @@ pub struct WorkCounters {
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
+    keep_feature_edge_drops: Cell<u64>,
     proto_edge_intersections: Cell<u64>,
     shell_traversal_faces: Cell<u64>,
     proto_vertex_point_solves: Cell<u64>,
@@ -852,6 +1022,7 @@ pub struct WorkCounters {
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
+    loop_walk_candidates: Cell<u64>,
     target_record_seedings: Cell<u64>,
     classification_snapshots: Cell<u64>,
     orient_boxes: Cell<u64>,
@@ -991,6 +1162,13 @@ impl WorkCounters {
         self.keep_feature_creases.get()
     }
 
+    /// Points keep features drops on a crease or rim curve to find whether an edge lies along
+    /// it (`edge_along`). Not the fork's.
+    #[must_use]
+    pub fn keep_feature_edge_drops(&self) -> u64 {
+        self.keep_feature_edge_drops.get()
+    }
+
     /// Curve intersections a boolean ran to split its proto edges where they cross
     /// (`SplitIntersectingProtoEdges`): pairs of lines whose boxes are apart are not
     /// counted, as no intersection runs for them (#14329). Not the fork's.
@@ -1109,6 +1287,15 @@ impl WorkCounters {
     #[must_use]
     pub fn loop_walk_edge_uses(&self) -> u64 {
         self.loop_walk_edge_uses.get()
+    }
+
+    /// Edge uses the loop walks ([`Self::loop_walks`]) look at: each is asked whether its
+    /// edge curve's box reaches the point and whether its trim lies off the point's axes,
+    /// and only the few that do not pass are dropped onto or stepped along. Not the
+    /// fork's.
+    #[must_use]
+    pub fn loop_walk_candidates(&self) -> u64 {
+        self.loop_walk_candidates.get()
     }
 
     /// Seedings of a fillet session's notification records over every entity of its target
@@ -1745,6 +1932,7 @@ impl WorkCounters {
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
+        self.keep_feature_edge_drops.set(0);
         self.proto_edge_intersections.set(0);
         self.shell_traversal_faces.set(0);
         self.proto_vertex_point_solves.set(0);
@@ -1759,6 +1947,7 @@ impl WorkCounters {
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
+        self.loop_walk_candidates.set(0);
         self.target_record_seedings.set(0);
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
@@ -2136,6 +2325,12 @@ impl WorkCounters {
             .set(self.keep_feature_creases.get().saturating_add(1));
     }
 
+    /// Counts one point keep features drops on a curve to find whether an edge lies along it.
+    pub fn add_keep_feature_edge_drop(&self) {
+        self.keep_feature_edge_drops
+            .set(self.keep_feature_edge_drops.get().saturating_add(1));
+    }
+
     /// Counts one curve intersection of two proto edges.
     pub(crate) fn add_proto_edge_intersection(&self) {
         self.proto_edge_intersections
@@ -2273,6 +2468,7 @@ impl WorkCounters {
             loops_classified,
             wall_body_copies,
             keep_feature_creases,
+            keep_feature_edge_drops,
             proto_edge_intersections,
             shell_traversal_faces,
             proto_vertex_point_solves,
@@ -2287,6 +2483,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            loop_walk_candidates,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -2373,6 +2570,7 @@ impl WorkCounters {
             loops_classified,
             wall_body_copies,
             keep_feature_creases,
+            keep_feature_edge_drops,
             proto_edge_intersections,
             shell_traversal_faces,
             proto_vertex_point_solves,
@@ -2387,6 +2585,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            loop_walk_candidates,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -2518,6 +2717,12 @@ impl WorkCounters {
     pub(crate) fn add_loop_walk_edge_use(&self) {
         self.loop_walk_edge_uses
             .set(self.loop_walk_edge_uses.get().saturating_add(1));
+    }
+
+    /// Counts one edge use a loop walk looks at.
+    pub(crate) fn add_loop_walk_candidate(&self) {
+        self.loop_walk_candidates
+            .set(self.loop_walk_candidates.get().saturating_add(1));
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.
@@ -3128,6 +3333,10 @@ pub struct Kernel {
     /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
     /// call; the kernel never changes it.
     pub certify_geometry: bool,
+    /// Not upstream: this call only tries whether a size builds, and what it builds is thrown
+    /// away (`false` by default). A chamfer's distance and angle held at every station, proved
+    /// whatever [`Self::certify_geometry`], is sampled then. A caller sets it per call.
+    pub trying_size: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -3418,6 +3627,7 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
+            trying_size: k.trying_size,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -3576,6 +3786,7 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
             certify_geometry: true,
+            trying_size: false,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),
