@@ -10061,6 +10061,8 @@ fn gusset_that_does_not_fit_says_the_largest_sizes_that_do() {
         (json!({"thickness": 41, "offset": 5}), "Thickness 30 mm"),
         (json!({"leg1": 1000, "leg2": 1000, "relief": 10}), "First Leg 260 mm, Second Leg 175 mm"),
         (json!({"leg1": 300, "thickness": 50}), "First Leg 260 mm, Thickness 40 mm"),
+        // The clipping would use up the outline of the shortest legs, but not of these.
+        (json!({"leg1": 400, "leg2": 150, "clip": 100}), "First Leg 360 mm"),
     ] {
         let mut p = good.clone();
         for (key, value) in set.as_object().unwrap() {
