@@ -37,11 +37,11 @@ A STEP **assembly** keeps its structure: each product under the file's root beco
 
 Three kinds of assembly records are read like this:
 
-- A record that only names a placement deeper in the assembly, seen from further up (`SPECIFIED_HIGHER_USAGE_OCCURRENCE`), adds no part. A position, a colour or a visibility it gives this one placement is not supported: the placement is like the part's others, and a warning says so.
-- A usage with a quantity (`QUANTIFIED_ASSEMBLY_COMPONENT_USAGE`, on its own or in a complex record) is one placement like any other. A warning names the quantity, unless it is one piece.
+- A record that only names a placement deeper in the assembly, seen from further up (`SPECIFIED_HIGHER_USAGE_OCCURRENCE`), adds no part. A position it gives is used where neither usage on the way has one and the sub-assembly is used once. Any other position, a colour or a visibility for this one placement is not supported: the placement is like the part's others, and a warning says so.
+- A usage with a quantity (`QUANTIFIED_ASSEMBLY_COMPONENT_USAGE`, on its own or in a complex record) is one placement like any other. A warning names the quantity, unless it is one piece. A unit of several pieces, such as a dozen, is named as the file has it, and an amount whose unit can't be read is given as that.
 - A part or assembly whose definition lists its documents (`PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS`) is read like one without. The definition of a document itself, which has no shape and no components, is no part.
 
-Versions up to 0.72 took the first kind for one more part and missed the other two, so parts lost their assembly and position. A design saved with such a file keeps the components, placements and bodies it has, each where it was; only in a flattened import the extra body of a deeper name goes, as the file has none. Insert the file again to get the file's own structure. For a linked file, **Update Links** gives the design the file's bodies in their places once the file has changed, and its components too if the import had components; while the file is the same, it changes nothing.
+Versions up to 0.72 took the first kind for one more part and missed the other two, so parts lost their assembly and position. A design saved with such a file keeps the components, placements and bodies it has, each where it was; only in a flattened import the extra body of a deeper name goes, as the file has none, and a step that only removed it is suppressed. An import of one body (`body_index`) keeps that body too, and its index becomes the one this version counts it by. Insert the file again to get the file's own structure. For a linked file, **Update Links** gives the design the file's bodies in their places once the file has changed, and its components too if the import had components; while the file is the same, it changes nothing.
 
 A part bought in, such as a circuit board's 3D model, never moves inside, and its structure costs hundreds of components and joints. `file.insert_step` with **`flatten: true`** brings every solid in as a body of the import's own component instead: no components below it, no further occurrences, no joints and no rigid group, so the reply has no `subcomponents` or `rigid_members`. A part the file places several times becomes one body per placement, each where the file puts it (nothing is skipped). As no component says any more which part a body belongs to, each body's name is prefixed with the outermost named product holding it below the file's root (`R63: Terminal`), and a placeholder name (empty, a bare number such as a library model's id, or the names an exporter makes up for sub-shapes, such as Open CASCADE's `Open CASCADE STEP translator 7.5 2.1.1`) gives way to its nearest named product's. The names are stored with the Import feature, so reopening, undo and rebuilding give the same bodies.
 
@@ -127,6 +127,39 @@ per length cubed (the density). `solidcore-step`'s `material` module reads them;
 opened file's bodies get the material (`file_import.rs`, `file_material`). A STEP export writes
 the same form for every body whose material is not the Default one. Not read: the "material as
 product" form (their section 5), and materials through the cadmpeg reader.
+
+## Attributes of the file
+
+A STEP file can state more of a part than its shape: a part number, a revision and a description,
+attributes someone gave it (`coating` = `ZnNi`) and values of its material. Not all of it has a place
+in a design, so `file.insert_step` and `doc.open` answer with `attributes`: how many of them the
+design keeps (`kept`), how many it does not (`not_kept`), and `rows` with each one, the ones not kept
+first:
+
+```json
+{"part": "Housing", "on": "part", "name": "coat thickness", "class": "user", "type": "measure",
+ "value": 0.02, "unit": "millimetre", "kept": false, "reason": "not_text"}
+```
+
+- `value` and `unit` are what the file says, not converted. A text longer than 1024 bytes is
+  cut and ends in `…`.
+- `on` is `part`, `occurrence` (one placement, named in `occurrence`), `shape` (such as a face),
+  `pmi` or `other`; `class` is `user`, `pdm`, `system` or `material`.
+- `reason` says why a value is not kept: a part number, a revision, a description or a text attribute
+  is kept with `split_to_files` only (`only_with_split_to_files`), a material's name and density only
+  without it (`not_with_split_to_files`). Neither way keeps a number, a measure or a yes or no
+  (`not_text`), an attribute of a placement or a face (`not_on_a_part`), or a material value other
+  than the density (`material_value`), such as its thermal expansion. The schema of
+  `file.insert_step` lists them all.
+- At most 100 rows are listed; `rows_left_out` counts the rest. With `body_index` they are those of
+  that body's part.
+- The volume, area, centroid and other values a file gives to check its own shape by (validation
+  properties) are no attributes and are not listed.
+
+It is no warning: the status line and Messages say how many are not kept, with the first three names,
+and `solidcraft-cli` does so on stderr as `note: attributes not kept: 3 (…)`, which
+`--fail-on-import-warnings` does not stop at. A property left out used to give one warning each; those
+left out for one reason now share one. Only SolidCraft's own reader lists attributes.
 
 ## Imported appearances
 

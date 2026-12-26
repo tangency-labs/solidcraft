@@ -141,7 +141,7 @@ pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
-pub use profile_refs::{capture_patch_loops, patch_loops};
+pub use profile_refs::{capture_patch_loops, patch_loop_mostly_new, patch_loops};
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub use profile_refs::{default_profile_selection, material_profiles};
 pub use saved_radii::SavedRadii;
@@ -321,6 +321,7 @@ pub use eval::hole_direction_at;
 pub use eval::hole_on_surface;
 pub use eval::hole_start;
 pub use eval::import_body_names;
+pub use eval::import_tree_bodies;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
 pub use eval::living_hinge::HingeReport;
@@ -372,6 +373,7 @@ pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
+pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
 pub use eval::world_state;
@@ -384,11 +386,12 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt, tapped_wall_probe_salt};
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
+pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use lineage::SplitBody;
@@ -477,6 +480,8 @@ pub struct RefusedFaces {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RefusedHead {
+    /// Both sides refused faces at different angles (degrees). Positive groups come first.
+    Parting { positive_groups: usize, positive: f64, negative: f64 },
     /// Draft faces by `degrees`.
     Draft { degrees: f64 },
     /// Draft the walls by `degrees` with Enlarge (Parting Draft).

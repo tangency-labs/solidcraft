@@ -1,1 +1,0 @@
-offset: a boolean inside the operation finds where two surfaces that nearly touch along a seam cross (#38841)

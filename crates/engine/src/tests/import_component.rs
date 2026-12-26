@@ -560,7 +560,7 @@ fn step_component_export_refuses_to_drop_bodies_placements_or_flat_options() {
 
 /// #26619 with #30858: `structure: component` writes the component's whole tree, so with a hidden
 /// body `visible_only` is refused instead of writing that body. With nothing hidden it changes
-/// nothing, and the default export still goes flat when a body is hidden.
+/// nothing, and the default export leaves the hidden body out and keeps its component (#31156).
 #[test]
 fn step_component_export_with_visible_only_refuses_a_hidden_body() {
     let dir = tempfile::tempdir().unwrap();
@@ -585,9 +585,10 @@ fn step_component_export_with_visible_only_refuses_a_hidden_body() {
     let hidden = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).find(|n| n.contains("Hidden")).unwrap();
     run(&mut s, "browser.visibility", json!({"visible": false, "items": [hidden]}));
     assert!(!s.body_visible(&hidden));
-    // The default export follows #26619: flat, without the hidden body.
-    run(&mut s, "file.export_step", json!({"path": at("flat.step"), "visible_only": true}));
-    assert_eq!(read(&at("flat.step")), (0, 1));
+    // The default export follows #26619 and #31156: without the hidden body, the shown one in its
+    // component, placed by the one link.
+    run(&mut s, "file.export_step", json!({"path": at("shown.step"), "visible_only": true}));
+    assert_eq!(read(&at("shown.step")), (1, 1));
     let error = s.execute("file.export_step", &component(true)).unwrap_err().to_string();
     assert!(error.contains("`structure: component`") && error.contains("hidden"), "{error}");
     assert_eq!(read(&at("part.step")), whole, "the refused export leaves the file as it was");
@@ -1821,17 +1822,34 @@ fn with_record(text: &str, line: &str, record: &str) -> String {
 /// reads the way the older one read `file`, the same records but one, so the design has the
 /// bodies, names, tree and components it had then, and the feature holds `file` itself.
 fn saved_by_an_older_reader(dir: &std::path::Path, seen: &str, file: &str, flatten: bool) -> (Session, solidcraft_doc::Document) {
+    let mut s = Session::default();
+    let doc = inserted_by_an_older_reader(&mut s, dir, seen, file, json!({"flatten": flatten}));
+    (s, doc)
+}
+
+/// [`saved_by_an_older_reader`], the file inserted into `s` with `options`.
+fn inserted_by_an_older_reader(s: &mut Session, dir: &std::path::Path, seen: &str, file: &str, options: Value) -> solidcraft_doc::Document {
     let path = dir.join("rig.step");
     std::fs::write(&path, seen).unwrap();
-    let mut s = Session::default();
-    run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+    let mut params = options;
+    params["path"] = json!(path);
+    run(s, "file.insert_step", params);
     let mut doc = (*s.doc).clone();
-    let import = doc.features.iter_mut().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap();
-    if let solidcraft_doc::FeatureKind::Import { step, .. } = &mut import.kind {
-        *step = file.into();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::Import { step, .. } = &mut f.kind {
+            *step = file.into();
+        }
     }
     std::fs::write(&path, file).unwrap();
-    (s, doc)
+    doc
+}
+
+/// The design `doc` opened, with no feature in error.
+fn opened_clean(doc: solidcraft_doc::Document, what: &str) -> Session {
+    let opened = Session::opened(doc, None);
+    let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{what}: {errors:?}");
+    opened
 }
 
 /// Each body the design shows, by name and place.
@@ -1879,6 +1897,16 @@ fn misread_rigs(dir: &std::path::Path) -> Vec<(String, String, String)> {
         assert!(file.contains("#90001=MEASURE"));
         out.push((format!("a quantity of {name}"), with_record(&rig, line, "UNREAD()"), file));
     }
+    // The same of both arms: the arm came in once beside the rig, its pin away from the origin.
+    let mut both = (rig.clone(), rig.clone());
+    for name in ["Arm-1", "Arm-2"] {
+        let (_, line) = usage_line(&rig, name);
+        let ends = refs(line);
+        let counted = format!("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE('{name}','{name}','',{},{},$,#90001)", ends[0], ends[1]);
+        both = (with_record(&both.0, line, "UNREAD()"), with_record(&both.1, line, &counted));
+    }
+    let measure = "#90001=MEASURE_WITH_UNIT(COUNT_MEASURE(1.),#90002);\n#90002=NAMED_UNIT($);\nENDSEC;\nEND-ISO";
+    out.push(("a quantity of both arms".into(), both.0, both.1.replace("ENDSEC;\nEND-ISO", measure)));
     // The rig's definition lists its documents: the older reader took it for no top part, so
     // each part came in once, at the origin.
     let (top, _) = usage_line(&rig, "Base-1").1.split_once(",#").map(|(_, rest)| rest.split_once(',').unwrap()).unwrap();
@@ -1888,6 +1916,20 @@ fn misread_rigs(dir: &std::path::Path) -> Vec<(String, String, String)> {
     let unread = after(line).replace("PRODUCT_DEFINITION(", "UNREAD(");
     out.push(("documents".into(), with_record(&rig, line, &unread), with_record(&rig, line, &listed)));
     out
+}
+
+/// A file with one screw, 10 x 20 x 5, that its assembly places 50 along x with a quantity: as an
+/// older reader read it, at the origin, and as it is.
+fn misread_screw() -> (String, String) {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-regressions/assembly_usage_with_quantity.step");
+    let file = std::fs::read_to_string(file).unwrap();
+    let counted = file.lines().find(|l| l.contains("QUANTIFIED_ASSEMBLY_COMPONENT_USAGE(")).unwrap();
+    (with_record(&file, counted, "UNREAD()"), file.clone())
+}
+
+/// Where the pin is that the older reader placed for a deeper name ([`misread_rigs`]).
+fn extra_pin(what: &str) -> [i64; 6] {
+    if what.contains("last") { [90000, 50000, 5000, 92000, 52000, 15000] } else { [0, 0, 0, 2000, 2000, 10000] }
 }
 
 /// A design saved with one more part than its file has, or with parts outside their assembly
@@ -1904,9 +1946,8 @@ fn a_design_with_an_older_readers_assembly_opens_with_its_parts_in_place() {
             let (older, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
             let mut expected = shown_bodies(&older);
             if flatten && what.starts_with("a deeper name") {
-                let extra = if what.contains("last") { [90000, 50000, 5000, 92000, 52000, 15000] } else { [0, 0, 0, 2000, 2000, 10000] };
                 let count = expected.len();
-                expected.retain(|(_, at)| *at != extra);
+                expected.retain(|(_, at)| *at != extra_pin(&what));
                 assert_eq!(expected.len(), count - 1, "{what}: {expected:?}");
             }
             let opened = Session::opened(doc, None);
@@ -1917,6 +1958,368 @@ fn a_design_with_an_older_readers_assembly_opens_with_its_parts_in_place() {
             assert_eq!(shown_bodies(&again), expected, "{what}, opened again");
             assert_eq!(again.doc.features, opened.doc.features, "{what}, opened again");
             assert_eq!(again.doc.body_offsets, opened.doc.body_offsets, "{what}, opened again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The older reader made two pins of one whose only place is in the name it has from the rig: one
+/// at its arm's origin, and one where that name puts it (#40820). Nested, a design it saved keeps
+/// both. Flattened, it keeps one of them, where it was.
+#[test]
+fn an_older_readers_part_placed_from_further_up_stays_in_place() {
+    let dir = temp_dir("older-assembly-above");
+    let mut seen = std::fs::read_to_string(rig_file(&dir)).unwrap();
+    // One arm, with no place, and its pin with none.
+    let (_, second) = usage_line(&seen, "Arm-2");
+    seen = with_record(&seen, second, "UNREAD()");
+    for name in ["Arm-1", "Pin-1"] {
+        let (usage, _) = usage_line(&seen, name);
+        let shape = seen.lines().find(|l| l.contains("=PRODUCT_DEFINITION_SHAPE(") && l.ends_with(&format!(",{usage});"))).expect("its shape");
+        let shape = shape.split('=').next().unwrap();
+        let place = seen.lines().find(|l| l.contains("=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(") && l.ends_with(&format!(",{shape});")));
+        seen = with_record(&seen, place.expect("its place"), "UNREAD()");
+    }
+    let (_, line) = usage_line(&seen, "Pin-3");
+    let ends: Vec<&str> = line.split([',', ')']).filter(|p| p.starts_with('#') && !p.contains('=')).collect();
+    let (arm, inner) = (usage_line(&seen, "Arm-1").0, usage_line(&seen, "Pin-1").0);
+    let named = format!("SPECIFIED_HIGHER_USAGE_OCCURRENCE('Pin-3','','',{},{},$,{arm},{inner})", ends[0], ends[1]);
+    let file = with_record(&seen, line, &named);
+    for flatten in [false, true] {
+        let (older, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+        let before = shown_bodies(&older);
+        assert_eq!(before.len(), 4, "the base, the beam and two pins: {before:?}");
+        let opened = opened_clean(doc, &format!("flatten {flatten}"));
+        let shown = shown_bodies(&opened);
+        assert!(shown.iter().all(|body| before.contains(body)), "flatten {flatten}: {shown:?}, before {before:?}");
+        assert_eq!(shown.len(), if flatten { 3 } else { 4 }, "{shown:?}");
+        assert_eq!(shown_bodies(&opened_clean((*opened.doc).clone(), "again")), shown, "flatten {flatten}, opened again");
+    }
+    // Inserted now, the file has one pin, where the name puts it.
+    let mut s = Session::default();
+    let path = dir.join("rig.step");
+    std::fs::write(&path, &file).unwrap();
+    let reply = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(reply["warnings"], json!([]), "{reply}");
+    let pins: Vec<_> = shown_bodies(&s).into_iter().filter(|(name, _)| name.contains("Pin")).map(|(_, at)| at).collect();
+    assert_eq!(pins, [[90000, 50000, 5000, 92000, 52000, 15000]]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The steps before such an import take or leave names the import's bodies have (#40820): a
+/// suppressed import and a removed body have theirs no more, and a box has one of them. Each
+/// body stays in place under the name it had, and a design that stores no names for the import,
+/// or only the first, opens the same.
+#[test]
+fn an_older_readers_parts_stay_in_place_whatever_the_steps_before_have_for_names() {
+    let dir = temp_dir("older-assembly-names");
+    let earlier: [(&str, fn(&mut Session, &std::path::Path)); 3] = [
+        ("a suppressed import", |s, path| {
+            run(s, "file.insert_step", json!({"path": path, "flatten": true}));
+            let feature = s.doc.features[0].id;
+            run(s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+        }),
+        ("removed bodies", |s, path| {
+            run(s, "file.insert_step", json!({"path": path, "flatten": true}));
+            let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+            run(s, "solid.remove", json!({"bodies": bodies}));
+        }),
+        ("a box", |s, _| {
+            for (k, name) in ["Base", "Beam", "Pin"].iter().enumerate() {
+                run(s, "solid.box", json!({"corner": [500 + 50 * k, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": name}));
+            }
+        }),
+    ];
+    for (what, seen, file) in misread_rigs(&dir) {
+        for (first, before) in &earlier {
+            for stored in [usize::MAX, 0, 1] {
+                let what = format!("{what}, {first}, {stored} names stored");
+                let path = dir.join("rig.step");
+                std::fs::write(&path, &seen).unwrap();
+                let mut older = Session::default();
+                before(&mut older, &path);
+                let mut doc = inserted_by_an_older_reader(&mut older, &dir, &seen, &file, json!({}));
+                let expected = shown_bodies(&older);
+                doc.features.last_mut().unwrap().body_names.truncate(stored);
+                // Without the stored names, the older reader's own numbering gives the same ones.
+                let mut unnamed = (*older.doc).clone();
+                unnamed.features.last_mut().unwrap().body_names.truncate(stored);
+                assert_eq!(shown_bodies(&opened_clean(unnamed, &what)), expected, "{what}: as the older reader read it");
+                let opened = opened_clean(doc, &what);
+                assert_eq!(shown_bodies(&opened), expected, "{what}");
+                let again = opened_clean((*opened.doc).clone(), &what);
+                assert_eq!(shown_bodies(&again), expected, "{what}, opened again");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What keeps an older reader's part in place is its own import's (#40820): a part of the same
+/// name from a later file, which this reader places as the older one did, is not moved with it,
+/// nor is the file's own part when it is inserted again after the first was deleted.
+#[test]
+fn only_an_older_readers_own_part_is_kept_in_place_not_a_later_one_of_its_name() {
+    let dir = temp_dir("older-assembly-same-name");
+    let (seen, file) = misread_screw();
+    let (origin, filed) = ([0, 0, 0, 10000, 20000, 5000], [50000, 0, 0, 60000, 20000, 5000]);
+    let screw = |at: [i64; 6]| ("Screw".to_string(), at);
+    let later = dir.join("later.step");
+    std::fs::write(&later, &seen).unwrap();
+    for flatten in [false, true] {
+        let what = format!("flatten {flatten}");
+        let (mut older, _) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+        assert_eq!(shown_bodies(&older), [screw(origin)], "{what}");
+        let first = older.doc.features[0].id;
+        run(&mut older, "solid.remove", json!({"bodies": ["Screw"]}));
+        run(&mut older, "file.insert_step", json!({"path": later, "flatten": flatten}));
+        let expected = shown_bodies(&older);
+        assert_eq!(expected, [screw(origin)], "{what}: the later part has the name again");
+        let mut doc = (*older.doc).clone();
+        if let solidcraft_doc::FeatureKind::Import { step, .. } = &mut doc.feature_mut(first).unwrap().kind {
+            *step = file.as_str().into();
+        }
+        let opened = opened_clean(doc, &what);
+        assert_eq!(shown_bodies(&opened), expected, "{what}: the later part");
+        assert_eq!(shown_bodies(&opened_clean((*opened.doc).clone(), &what)), expected, "{what}, opened again");
+
+        // The import deleted, and the file inserted again.
+        let (_, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+        let mut again = opened_clean(doc, &what);
+        assert_eq!(shown_bodies(&again), [screw(origin)], "{what}");
+        run(&mut again, "timeline.delete", json!({"features": [first]}));
+        assert_eq!(shown_bodies(&again), [], "{what}");
+        run(&mut again, "file.insert_step", json!({"path": dir.join("rig.step"), "flatten": flatten}));
+        assert_eq!(shown_bodies(&again), [screw(filed)], "{what}: where the file has it");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part of such a design that was moved in it stays where it was moved to (#40820): its place in
+/// its component as the design stores it, its component moved, or a Move step. The screw was at the
+/// origin and the file has it 50 along x.
+#[test]
+fn an_older_readers_part_moved_in_the_design_stays_where_it_was_moved_to() {
+    let dir = temp_dir("older-assembly-moved");
+    let (seen, file) = misread_screw();
+    let offset = |doc: &mut solidcraft_doc::Document, name: &str| {
+        let own = doc.body_offsets.get(name).copied().unwrap_or(solidcraft_doc::IDENTITY);
+        doc.body_offsets.insert(name.into(), solidcraft_doc::mat_mul(&at(0.0, 30.0, 0.0), &own));
+    };
+    let moves: [(&str, [i64; 6]); 3] = [
+        ("its stored place", [0, 30000, 0, 10000, 50000, 5000]),
+        ("its component", [0, 0, 40000, 10000, 20000, 45000]),
+        ("a Move step", [7000, 0, 0, 17000, 20000, 5000]),
+    ];
+    for flatten in [false, true] {
+        for (moved, place) in moves {
+            let what = format!("{moved}, flatten {flatten}");
+            let (mut older, mut doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+            assert_eq!(shown_bodies(&older), [("Screw".to_string(), [0, 0, 0, 10000, 20000, 5000])], "{what}: before");
+            match moved {
+                "its stored place" => offset(&mut doc, "Screw"),
+                "its component" => {
+                    let top = doc.features[0].component;
+                    doc.occurrences.iter_mut().find(|o| o.component == top).expect("its placement").transform = at(0.0, 0.0, 40.0);
+                }
+                _ => {
+                    run(&mut older, "solid.move", json!({"bodies": ["Screw"], "translate": [7, 0, 0]}));
+                    doc.features.push(older.doc.features.last().unwrap().clone());
+                    doc.next_id = older.doc.next_id;
+                }
+            }
+            let opened = opened_clean(doc, &what);
+            assert_eq!(shown_bodies(&opened), [("Screw".to_string(), place)], "{what}: opened");
+            assert_eq!(shown_bodies(&opened_clean((*opened.doc).clone(), &what)), [("Screw".to_string(), place)], "{what}: opened again");
+        }
+    }
+    // Parts with a place of their own in their component keep it under the move.
+    for (what, seen, file) in misread_rigs(&dir) {
+        let (older, mut doc) = saved_by_an_older_reader(&dir, &seen, &file, false);
+        let mut same = (*older.doc).clone();
+        for body in &older.model.state().bodies {
+            offset(&mut same, &body.name);
+            offset(&mut doc, &body.name);
+        }
+        let expected = shown_bodies(&opened_clean(same, &what));
+        assert_ne!(expected, shown_bodies(&older), "{what}");
+        assert_eq!(shown_bodies(&opened_clean(doc, &what)), expected, "{what}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Undo and redo in such a design, opened with the model it was saved with and rebuilt beside
+/// the window: every step taken before the rebuild keeps the parts where they were (#40820).
+#[test]
+fn undo_and_redo_keep_an_older_readers_parts_in_place() {
+    let dir = temp_dir("older-assembly-undo");
+    // A file with one part keeps its index and name, so its import is as it was.
+    let (seen, file) = misread_screw();
+    let one = ("a quantity of the only part".to_string(), seen, file);
+    for (what, seen, file) in misread_rigs(&dir).into_iter().chain([one]) {
+        let (older, doc) = saved_by_an_older_reader(&dir, &seen, &file, false);
+        let expected = shown_bodies(&older);
+        let first = opened_clean(doc.clone(), &what);
+        let doc_features = doc.features.clone();
+        let mut shown = Session::with_model(std::sync::Arc::new(doc), solidcraft_doc::Visibility::default(), older.model.clone());
+        shown.mark_saved();
+        shown.undo.push(crate::Snapshot::of(&shown, "Hide"));
+        shown.redo.push(crate::Snapshot::of(&shown, "Show"));
+        // A step from before the import has no body to keep in place.
+        let mut empty = crate::Snapshot::of(&shown, "Insert");
+        empty.doc = Default::default();
+        shown.undo.insert(0, empty);
+        shown.recheck = crate::cmd::open_saved_model::Recheck::start(shown.doc.clone(), None, shown.model.state(), shown.validation());
+        let said = shown.settle_recheck(true);
+        assert!(said.is_empty(), "{what}: {said:?}");
+        assert_eq!(shown_bodies(&shown), expected, "{what}");
+        assert_eq!(first.doc.body_offsets, older.doc.body_offsets, "{what}: the design's own places are as they were");
+        if what == "a quantity of the only part" {
+            assert_eq!(first.doc.features, doc_features, "{what}: the import is as it was");
+        }
+        for step in shown.undo.iter().skip(1).chain(&shown.redo) {
+            assert_eq!(step.doc.body_offsets, first.doc.body_offsets, "{what}, {}", step.label);
+            assert_eq!(step.doc.features, first.doc.features, "{what}, {}", step.label);
+        }
+        assert!(shown.undo[0].doc.body_offsets.is_empty(), "{what}");
+        for step in ["edit.undo", "edit.redo", "edit.redo"] {
+            run(&mut shown, step, json!({}));
+            assert_eq!(shown_bodies(&shown), expected, "{what}, {step}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Such a design opens with the model it was saved with (#40820): every body is where that model
+/// has it, so none came out differently, though the file has some of them elsewhere. One that did
+/// (here a round of another size) is kept as it was saved, in its place, and so is the part a
+/// flattened file never had. A linked import's bodies are shown as rebuilt instead, for the link to
+/// follow the file. The command line compares them the same.
+#[test]
+fn a_part_kept_as_an_older_reader_saved_it_stays_in_place() {
+    use crate::cmd::open_saved_model::{Recheck, keep_saved_model};
+    let dir = temp_dir("older-assembly-model");
+    for (what, seen, file) in misread_rigs(&dir) {
+        for case in 0..8 {
+            let [flatten, round, link] = [1, 2, 4].map(|bit| case & bit != 0);
+            let what = format!("{what}, flatten {flatten}, round {round}, link {link}");
+            let mut older = Session::default();
+            let mut doc = inserted_by_an_older_reader(&mut older, &dir, &seen, &file, json!({"flatten": flatten, "link": link}));
+            if round {
+                let state = older.world_state().unwrap();
+                let pin = state.bodies.iter().find(|b| b.name.ends_with("Pin")).unwrap();
+                let at = solidcraft_kernel::measure(&pin.body).unwrap().bbox;
+                run(&mut older, "solid.fillet", json!({"edges": [[(at.min.x + at.max.x) / 2.0, at.min.y, at.max.z]], "radius": 0.5}));
+                let mut step = older.doc.features.last().unwrap().clone();
+                if let solidcraft_doc::FeatureKind::Fillet { radius, .. } = &mut step.kind {
+                    *radius = "0.25".into();
+                }
+                doc.features.push(step);
+                doc.next_id = older.doc.next_id;
+            }
+            let gone = flatten && what.starts_with("a deeper name");
+            let mut expected = shown_bodies(&older);
+            if gone && link {
+                expected.retain(|(_, at)| *at != extra_pin(&what));
+            }
+            let saved = || older.model.saved(&older.doc).unwrap();
+            let mut opened = Session::opened(doc.clone(), None);
+            let told = opened.rebuilt_differently(&saved());
+            let said = keep_saved_model(&mut opened, &saved());
+            for lines in [&told, &said] {
+                assert_eq!(lines.is_empty(), !(round || gone), "{what}: {lines:?}");
+                assert!(lines.iter().all(|line| line.contains("Pin") || line.contains("Fillet")), "{what}: {lines:?}");
+            }
+            assert_eq!(shown_bodies(&opened), expected, "{what}");
+            // The same beside the window.
+            let mut shown = Session::with_model(std::sync::Arc::new(doc), solidcraft_doc::Visibility::default(), older.model.clone());
+            shown.recheck = Recheck::start(shown.doc.clone(), Some(saved()), shown.model.state(), shown.validation());
+            assert_eq!(shown.settle_recheck(true), said, "{what}");
+            assert_eq!(shown_bodies(&shown), expected, "{what}, beside the window");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design that holds one body of such a file (`body_index`) keeps that body in its place,
+/// though this reader counts the file's bodies otherwise (#40820): by the old count it was
+/// another body, or none.
+#[test]
+fn a_single_body_an_older_reader_chose_stays_the_same_body_in_place() {
+    let dir = temp_dir("older-assembly-body");
+    for (what, seen, file) in misread_rigs(&dir) {
+        let count = solidcraft_kernel::step_import(&seen).unwrap().bodies.len();
+        for (index, flatten) in (0..count).flat_map(|k| [(k, false), (k, true)]) {
+            let what = format!("{what}, body {index}, flatten {flatten}");
+            let mut older = Session::default();
+            let doc = inserted_by_an_older_reader(&mut older, &dir, &seen, &file, json!({"body_index": index, "flatten": flatten}));
+            let expected = shown_bodies(&older);
+            assert_eq!(expected.len(), 1, "{what}");
+            let opened = opened_clean(doc, &what);
+            assert_eq!(shown_bodies(&opened), expected, "{what}");
+            let again = opened_clean((*opened.doc).clone(), &what);
+            assert_eq!(shown_bodies(&again), expected, "{what}, opened again");
+            assert_eq!(again.doc.features, opened.doc.features, "{what}, opened again");
+            let mut linked = opened;
+            let reply = run(&mut linked, "component.update_links", json!({}));
+            assert_eq!(shown_bodies(&linked), expected, "{what}, the same file: {reply}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Steps made on such a design's parts after the import, a pocket sketched on a face and a round,
+/// keep their result: the parts they are on are where they were when each step runs (#40820).
+#[test]
+fn steps_on_an_older_readers_part_keep_their_result() {
+    use sha2::{Digest, Sha256};
+    let dir = temp_dir("older-assembly-steps");
+    let shown = |s: &Session| -> Vec<(String, [i64; 6], i64)> {
+        let measured = |b: &solidcraft_doc::ModelBody| {
+            let m = solidcraft_kernel::measure(&b.body).unwrap();
+            (b.name.clone(), key(m.bbox), (m.volume * 1000.0).round() as i64)
+        };
+        let mut out: Vec<_> = s.world_state().unwrap().bodies.iter().map(measured).collect();
+        out.sort();
+        out
+    };
+    let place = |s: &Session, name: &str| {
+        let state = s.world_state().unwrap();
+        let body = state.bodies.iter().find(|b| b.name.ends_with(name)).unwrap();
+        solidcraft_kernel::measure(&body.body).unwrap().bbox
+    };
+    for (what, seen, file) in misread_rigs(&dir) {
+        for flatten in [false, true] {
+            let what = format!("{what}, flatten {flatten}");
+            let (mut older, _) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+            let base = place(&older, "Base");
+            let top = [base.min.x + 80.0, base.min.y + 30.0, base.max.z];
+            let sketch = run(&mut older, "sketch.create", json!({"plane": {"face": top}}))["sketch"].clone();
+            run(&mut older, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [7, 7]}));
+            run(&mut older, "sketch.finish", json!({}));
+            run(&mut older, "solid.extrude", json!({"sketch": sketch, "distance": -2, "operation": "cut"}));
+            let beam = place(&older, "Beam");
+            let edge = [(beam.min.x + beam.max.x) / 2.0, beam.min.y, beam.max.z];
+            run(&mut older, "solid.fillet", json!({"edges": [edge], "radius": 1}));
+            // The file is the same one for both readers, so the faces the steps name in it, by
+            // its hash, are of the file with the record too.
+            let digest = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+            let mut doc = (*older.doc).clone();
+            let mut read = String::new();
+            for f in &mut doc.features {
+                if let solidcraft_doc::FeatureKind::Import { step, .. } = &mut f.kind {
+                    read = digest(step);
+                    *step = file.as_str().into();
+                }
+            }
+            let text = serde_json::to_string(&doc).unwrap();
+            assert!(text.contains(&read), "{what}: no step names a face of the file");
+            let doc = serde_json::from_str(&text.replace(&read, &digest(&file))).unwrap();
+            let mut expected = shown(&older);
+            if flatten && what.starts_with("a deeper name") {
+                expected.retain(|(_, at, _)| *at != extra_pin(&what));
+            }
+            assert_eq!(shown(&opened_clean(doc, &what)), expected, "{what}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -2511,6 +2914,111 @@ fn split_to_files_metadata_limits_and_bad_properties_warn() {
     assert!(text.contains("not usable"), "{text}");
     assert!(text.contains("no text value"), "{text}");
     assert!(out.join("bracket.sc").exists(), "the file is written anyway");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The reply names every attribute, part number and material value of the file that the design does
+/// not have, as the file writes it, and the design has the others (#36637): inserted, the material
+/// alone; split into files, the part number and the texts, and not the material.
+#[test]
+fn attributes_a_step_file_loses_are_named_with_their_values() {
+    let dir = temp_dir("attributes-named");
+    let path = bracket_step(&dir, StepHeader::default());
+    let property = |base: u32, name: &str, description: &str, item: &str| {
+        format!(
+            "#{base}=PROPERTY_DEFINITION('{name}','{description}',#{{pds}});\n#{}=REPRESENTATION('',(#{}),#{{ctx}});\n#{1}={item};\n\
+             #{}=PROPERTY_DEFINITION_REPRESENTATION(#{base},#{0});\n",
+            base + 1,
+            base + 2,
+            base + 3
+        )
+    };
+    let ratio = |value: &str, unit: u32| format!("MEASURE_REPRESENTATION_ITEM('',POSITIVE_RATIO_MEASURE({value}),#{unit})");
+    let properties = [
+        property(9010, "coating", "", "DESCRIPTIVE_REPRESENTATION_ITEM('','ZnNi')"),
+        property(9020, "coat thickness", "", "MEASURE_REPRESENTATION_ITEM('',LENGTH_MEASURE(0.02),#9001)"),
+        property(9030, "material property", "material name", "DESCRIPTIVE_REPRESENTATION_ITEM('','Housing alloy')"),
+        property(9040, "material property", "density", &ratio("7.", 9002)),
+        property(9050, "material property", "thermal expansion", &ratio("1.2E-05", 9003)),
+        "#9001=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#9002=DERIVED_UNIT((#9004,#9005));\n\
+           #9003=DERIVED_UNIT((#9006));\n#9004=DERIVED_UNIT_ELEMENT(#9007,1.);\n#9005=DERIVED_UNIT_ELEMENT(#9008,-3.);\n\
+           #9006=DERIVED_UNIT_ELEMENT(#9009,-1.);\n#9007=(MASS_UNIT()NAMED_UNIT(*)SI_UNIT($,.GRAM.));\n\
+           #9008=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));\n\
+           #9009=(NAMED_UNIT(*)SI_UNIT($,.KELVIN.)THERMODYNAMIC_TEMPERATURE_UNIT());\n"
+            .to_string(),
+    ]
+    .concat();
+    patch_product(&path, "Bracket", "BR-7", "C", &properties);
+
+    let row = |name: &str, class: &str, kind: &str, value: Value, unit: Option<&str>, reason: Option<&str>| {
+        let mut row = json!({"part": "Bracket", "on": "part", "name": name, "class": class, "type": kind, "value": value, "kept": reason.is_none()});
+        for (key, text) in [("unit", unit), ("reason", reason)] {
+            if let Some(text) = text {
+                row[key] = json!(text);
+            }
+        }
+        row
+    };
+    let density = "gram centimetre^-3";
+    let lost = [
+        row("coat thickness", "user", "measure", json!(0.02), Some("millimetre"), Some("not_text")),
+        row("thermal expansion", "material", "measure", json!(1.2e-5), Some("kelvin^-1"), Some("material_value")),
+    ];
+    let texts = |reason: Option<&str>| {
+        [("coating", "user", "ZnNi"), ("part_number", "pdm", "BR-7"), ("revision", "pdm", "C"), ("description", "pdm", "Wspornik")]
+            .map(|(name, class, value)| row(name, class, "text", json!(value), None, reason))
+    };
+    let material = |reason: Option<&str>| {
+        [
+            row("material name", "material", "text", json!("Housing alloy"), None, reason),
+            row("density", "material", "measure", json!(7.0), Some(density), reason),
+        ]
+    };
+    let sorted = |rows: &[Value]| {
+        let mut rows: Vec<String> = rows.iter().map(Value::to_string).collect();
+        rows.sort();
+        rows
+    };
+    let check = |reply: &Value, kept: &[Value], not_kept: &[Value]| {
+        let attributes = &reply["attributes"];
+        assert_eq!((&attributes["kept"], &attributes["not_kept"]), (&json!(kept.len()), &json!(not_kept.len())), "{attributes}");
+        assert!(attributes.get("rows_left_out").is_none(), "{attributes}");
+        let rows = attributes["rows"].as_array().unwrap();
+        assert_eq!(sorted(&rows[..not_kept.len()]), sorted(not_kept), "the ones not kept come first");
+        assert_eq!(sorted(&rows[not_kept.len()..]), sorted(kept));
+    };
+
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        let r = run(&mut s, command, json!({"path": path}));
+        check(&r, &material(None), &[&lost[..], &texts(Some("only_with_split_to_files"))].concat());
+        let body = &s.world_state().unwrap().bodies[0].name;
+        assert_eq!(s.doc.materials.get(body).map(String::as_str), Some("Housing alloy"));
+        let c = s.doc.components.iter().find(|c| c.name.contains("racket")).unwrap();
+        assert!(c.metadata.text("part_number").is_none() && c.properties.is_empty(), "{c:?}");
+    }
+
+    let out = dir.join("parts");
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    check(&r, &texts(None), &[&lost[..], &material(Some("not_with_split_to_files"))].concat());
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": out.join("bracket.sc").to_string_lossy()}));
+    let root = part.doc.components.iter().find(|c| c.parent == 0).expect("the root component");
+    for (key, value) in [("part_number", "BR-7"), ("revision", "C"), ("description", "Wspornik")] {
+        assert_eq!(root.metadata.text(key), Some(value));
+    }
+    assert_eq!(root.properties.get("coating").map(String::as_str), Some("ZnNi"));
+    assert!(part.doc.materials.is_empty(), "{:?}", part.doc.materials);
+
+    // A name alone, of a material the design does not have, gives the body none.
+    let text = std::fs::read_to_string(&path).unwrap().replace("'density',#", "'hardness',#").replace("#9002);", "#9003);");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    let name = r["attributes"]["rows"].as_array().unwrap().iter().find(|row| row["name"] == "material name").unwrap();
+    assert_eq!((&name["kept"], &name["reason"]), (&json!(false), &json!("material_not_used")), "{name}");
+    assert!(s.doc.materials.is_empty(), "{:?}", s.doc.materials);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3213,6 +3721,169 @@ fn step_export_says_a_move_not_captured_yet() {
     assert!(out["warnings"].to_string().contains("capture_position"), "{out}");
 }
 
+/// #31156: a STEP export of chosen bodies (the Browser's Export… of a component or a selection)
+/// keeps the components they are placed in, by name, with a link per placement, as the whole
+/// design's export does. Only the components that hold a chosen body are written.
+#[test]
+fn step_export_of_chosen_bodies_keeps_their_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PartB"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let occurrence = |part: &str| {
+        let id = s.doc.components.iter().find(|c| c.name == part).unwrap().id;
+        s.doc.occurrences.iter().find(|o| o.component == id).unwrap().name.clone()
+    };
+    let (a, b) = (occurrence("PartA"), occurrence("PartB"));
+    let export = |s: &mut Session, file: &str, chosen: &[String]| {
+        let path = dir.path().join(file);
+        run(s, "file.export", json!({"path": path.to_string_lossy(), "bodies": chosen}));
+        std::fs::read_to_string(&path).unwrap()
+    };
+
+    let both = export(&mut s, "both.step", &bodies);
+    for (part, placed) in [("PartA", &a), ("PartB", &b)] {
+        assert!(both.contains(&format!("PRODUCT('','{part}'")), "{part}: {both}");
+        assert!(both.contains(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{placed}','{placed}',")), "{placed}: {both}");
+    }
+    assert_eq!(both.matches("MANIFOLD_SOLID_BREP").count(), 2, "{both}");
+
+    // One body: its component alone, still by name and placed by a link.
+    let one = export(&mut s, "one.step", &bodies[..1]);
+    let parts = ["PartA", "PartB"].iter().filter(|part| one.contains(&format!("PRODUCT('','{part}'"))).count();
+    assert_eq!(parts, 1, "{one}");
+    assert_eq!(one.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 1, "{one}");
+    assert_eq!(one.matches("MANIFOLD_SOLID_BREP").count(), 1, "{one}");
+}
+
+/// #31156 (bherbruck on #33886): a STEP export of chosen bodies puts each one where the design
+/// shows it. The file is inserted into a new design and its bodies' boxes compared:
+/// - the issue's PartA at the origin and PartB at x = 40;
+/// - a component `Holder` of two 4 mm cubes (at x = 0 and x = 10, y = 50) placed twice, the
+///   second placement 30 along x: its body chosen there alone comes back at x = 30, once;
+/// - one cube chosen in each placement (the first at x = 0, the other at 10 + 30 = 40), so the
+///   two placements are written as two products, each with its own cube.
+#[test]
+fn step_export_of_chosen_bodies_puts_each_where_the_design_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PartB"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 50, 0]}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 50, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Holder", "translate": [30, 0, 0]}));
+    // A shown body by where it is: the least corner of its box, in mm.
+    let named = |s: &Session, corner: [i64; 3]| {
+        let world = s.world_state().unwrap();
+        let found: Vec<String> = world
+            .bodies
+            .iter()
+            .filter(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox)[..3] == corner.map(|c| c * 1000))
+            .map(|b| b.name.clone())
+            .collect();
+        assert_eq!(found.len(), 1, "{corner:?}: {found:?}");
+        found[0].clone()
+    };
+    let round_trip = |s: &mut Session, file: &str, corners: &[[i64; 3]]| {
+        let chosen: Vec<String> = corners.iter().map(|c| named(s, *c)).collect();
+        let path = dir.path().join(file);
+        run(s, "file.export", json!({"path": path.to_string_lossy(), "bodies": chosen}));
+        let mut back = Session::default();
+        run(&mut back, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        (shown_boxes(&back), std::fs::read_to_string(&path).unwrap())
+    };
+    let mm = |b: [i64; 6]| b.map(|v| v * 1000);
+
+    let (boxes, _) = round_trip(&mut s, "parts.step", &[[0, 0, 0], [40, 0, 0]]);
+    assert_eq!(boxes, [mm([0, 0, 0, 20, 20, 10]), mm([40, 0, 0, 50, 10, 10])]);
+
+    let (boxes, file) = round_trip(&mut s, "second.step", &[[30, 50, 0]]);
+    assert_eq!(boxes, [mm([30, 50, 0, 34, 54, 4])]);
+    assert_eq!(file.matches("PRODUCT('','Holder'").count(), 1, "{file}");
+
+    let (boxes, file) = round_trip(&mut s, "each.step", &[[0, 50, 0], [40, 50, 0]]);
+    assert_eq!(boxes, [mm([0, 50, 0, 4, 54, 4]), mm([40, 50, 0, 44, 54, 4])]);
+    assert_eq!(file.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2, "{file}");
+    assert_eq!(file.matches("MANIFOLD_SOLID_BREP").count(), 2, "{file}");
+}
+
+/// #31153 with #31156 (bherbruck on #33886): `instance_suffix: false` applies to a STEP export of
+/// chosen bodies as it does to the whole design's. `Pin` is placed twice and both bodies chosen:
+/// two links named `Pin`, and by default `Pin:1` and `Pin:2`. A component whose own name ends in
+/// `:1` keeps it and loses only its index.
+#[test]
+fn step_export_of_chosen_bodies_can_omit_the_instance_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [5, 5, 5]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [20, 0, 0]}));
+    run(&mut s, "component.create", json!({"name": "Ratio 2:1"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let chosen: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(chosen.len(), 3, "{chosen:?}");
+    let links = |text: &str, name: &str| text.matches(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}',")).count();
+    for command in ["file.export", "file.export_step"] {
+        let path = dir.path().join("chosen.step");
+        run(&mut s, command, json!({"path": path, "bodies": chosen}));
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(["Pin:1", "Pin:2", "Ratio 2:1:1"].map(|name| links(&kept, name)), [1, 1, 1], "{command}: {kept}");
+
+        run(&mut s, command, json!({"path": path, "bodies": chosen, "instance_suffix": false}));
+        let clean = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(["Pin", "Ratio 2:1"].map(|name| links(&clean, name)), [2, 1], "{command}: {clean}");
+        assert!(!clean.contains("Pin:1") && !clean.contains("Pin:2") && !clean.contains("Ratio 2:1:1"), "{command}: {clean}");
+    }
+}
+
+/// #31156 (CodeRabbit on #33886): a mesh chosen in a STEP export of chosen bodies is left out
+/// with a note by the name it has where it is placed, one for each placement chosen. A component
+/// `Holder` holds a mesh and is placed twice; with a box of another component chosen beside both
+/// placements of the mesh, the reply names each placement's mesh, not the mesh's own name once.
+#[test]
+fn step_export_of_chosen_bodies_notes_each_placed_mesh_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let stl = dir.path().join("Scan.stl");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Scan"}));
+    run(&mut s, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Holder", "translate": [30, 0, 0]}));
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 2, "corner": [0, 40, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let names: Vec<String> = world.bodies.iter().map(|b| b.name.clone()).collect();
+    let meshes: Vec<String> = world.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+    assert_eq!(meshes.len(), 2, "{names:?}");
+    assert_ne!(meshes[0], meshes[1], "{names:?}");
+    let path = dir.path().join("chosen.step");
+    let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "bodies": names}));
+    let text = reply.to_string();
+    for mesh in &meshes {
+        assert!(text.contains(&format!("{mesh}: skipped")), "{mesh}: {text}");
+    }
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written.matches("MANIFOLD_SOLID_BREP").count(), 1, "{written}");
+}
+
 /// #32276: a fresh insert of a 12,000-body STEP assembly imports all 12,000 placements with no
 /// warning, while a design saved under the earlier 10,000-body cap keeps a feature warning on open
 /// and re-save saying the import was cut at insert and to insert it again to bring the rest.
@@ -3283,4 +3954,34 @@ fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resa
     assert_eq!(reopened_again.world_state().unwrap().bodies.len(), 10_000);
     let warn2 = reopened_again.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must survive re-save");
     assert!(warn2.contains("cut at 10000 bodies") && warn2.contains("insert it again"), "{warn2}");
+}
+
+/// #35269 with #31156: a closed surface body chosen for a STEP export stays a surface when the
+/// design has components, as it does in the whole design's file. `Ring` holds a closed profile
+/// turned all the way round, which encloses a volume but is not a solid.
+#[test]
+fn step_export_of_a_chosen_closed_surface_body_stays_a_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Ring"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, -10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "body_name": "R"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    for (file, params) in [("whole.step", json!({})), ("chosen.step", json!({"bodies": bodies}))] {
+        let path = dir.path().join(file);
+        let mut params = params;
+        params["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export_step", params);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let kinds = ["MANIFOLD_SOLID_BREP(", "SHELL_BASED_SURFACE_MODEL("].map(|kind| text.matches(kind).count());
+        assert_eq!(kinds, [0, 1], "{file}: solids and surface models");
+        let mut back = Session::default();
+        run(&mut back, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let world = back.world_state().unwrap();
+        assert_eq!(world.bodies.iter().map(|b| b.is_surface()).collect::<Vec<_>>(), [true], "{file}: read back");
+    }
 }

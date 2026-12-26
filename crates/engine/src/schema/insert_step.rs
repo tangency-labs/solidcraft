@@ -470,6 +470,10 @@ pub struct StepInserted {
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_import: Option<StepImportHeader>,
+    /// The attributes, part numbers and material values a STEP file states, and which of them the
+    /// design keeps. Only when it states some. It is no warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<AttributesRead>,
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
@@ -488,6 +492,98 @@ pub struct PmiRead {
     /// Each datum, tolerance or dimension of the file not brought in, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_read: Vec<String>,
+}
+
+/// What a STEP file states of its parts and materials: user defined attributes, part numbers,
+/// revisions, descriptions and material values. The values of its validation properties are not
+/// among them.
+#[derive(Debug, Default, Serialize, serde::Deserialize, JsonSchema)]
+pub struct AttributesRead {
+    /// How many the design keeps.
+    pub kept: usize,
+    /// How many it does not.
+    pub not_kept: usize,
+    /// Each of them, the ones not kept first: 100 at most.
+    pub rows: Vec<AttributeRow>,
+    /// How many more there are than `rows` lists. Only when there are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_left_out: Option<usize>,
+}
+
+/// One attribute of a STEP file, as the file writes it. A long text is cut and ends in `…`.
+#[derive(Debug, Serialize, serde::Deserialize, JsonSchema)]
+pub struct AttributeRow {
+    /// The file's name for the part it is of; empty when the file says none.
+    pub part: String,
+    /// What it is on: `part`, `occurrence` (one placement of the part), `shape` (some of its
+    /// shape, such as a face), `pmi` (a dimension, a tolerance or a datum) or `other`.
+    pub on: String,
+    /// With `on: occurrence`: the file's name for that placement, when it gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
+    /// Its name. The part's own number, revision and description are `part_number`, `revision`
+    /// and `description`.
+    pub name: String,
+    /// The name of this value, where the attribute has several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component: Option<String>,
+    /// Whose it is: `user`, `pdm` (product data), `system` (the program that wrote the file) or
+    /// `material`.
+    pub class: String,
+    /// `text`, `integer`, `real`, `boolean`, `measure`, or `none` when the file gives no value that
+    /// can be read.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The value; a measure's in `unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<FileValue>,
+    /// A measure's unit in words, such as `millimetre`, when the file gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Whether the design keeps it.
+    pub kept: bool,
+    /// Why it does not: `only_with_split_to_files` (part numbers and text attributes),
+    /// `not_with_split_to_files` (materials), `not_text` (a number, a measure or a yes or no),
+    /// `not_on_a_part`, `no_component` (its part is not placed, or has no body), `no_body`,
+    /// `no_value`, `not_read` (a value of another kind), `other_value_kept` (another of that name),
+    /// `reserved_name`, `name_not_usable`, `value_not_usable` (too long, a control character or a
+    /// placeholder), `too_many`, `material_value` (other than the name and density a body keeps),
+    /// `material_form` (a designation, or a material given as a product) or `material_not_used`
+    /// (a name the design has no material of and no density, or a density without a name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// How many attributes of its file an import's `reply` says the design does not keep, with the
+/// first three of their names, for one line of text; `None` when there are none.
+pub fn attributes_not_kept(reply: &serde_json::Value) -> Option<(u64, String)> {
+    const NAMES: usize = 3;
+    const NAME_CHARS: usize = 40;
+    let read = reply.get("attributes")?;
+    let count = read.get("not_kept")?.as_u64().filter(|n| *n > 0)?;
+    let mut names: Vec<&str> = Vec::new();
+    let rows = read.get("rows").and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    for name in rows.iter().filter(|row| row["kept"] == false).filter_map(|row| row["name"].as_str()).filter(|n| !n.is_empty()) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let shown = |name: &&str| match name.char_indices().nth(NAME_CHARS) {
+        Some((end, _)) => format!("{}…", name.get(..end).unwrap_or_default()),
+        None => name.to_string(),
+    };
+    let more = if names.len() > NAMES { ", …" } else { "" };
+    Some((count, names.iter().take(NAMES).map(shown).collect::<Vec<_>>().join(", ") + more))
+}
+
+/// A value of a STEP file.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FileValue {
+    Text(String),
+    Boolean(bool),
+    Integer(i64),
+    Real(f64),
 }
 
 /// The STEP header fields a split writes into the top-level `.sc` as `step.import`.

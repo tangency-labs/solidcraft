@@ -27,6 +27,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             file_name: String::new(),
             time_stamp: String::new(),
             authorization: String::new(),
+            attributes: FileAttributes::default(),
         })
     };
     let mut cache = Vec::new();
@@ -2125,6 +2126,38 @@ fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports
     }
 }
 
+/// #38757: a ball of radius 10 with a hole of radius 2.5 whose edge runs 0.00003 to 0.001 mm past its
+/// sphere's pole, so the pole is just inside the hole: straight down, past both poles, and at a slant,
+/// past one. The edge's angle about the axis turns by nearly half a turn within that distance, and the
+/// ball came back from its file open, or closed with a part of its volume. The hole takes 2√(R² − ρ²)
+/// at each distance ρ from the parallel through the ball's centre: the volumes are the ball's less
+/// that, integrated over the hole's disc.
+#[test]
+fn a_ball_with_a_hole_edge_just_past_its_pole_reads_back_whole() {
+    let ball = sphere(Vec3::ZERO, 10.0).unwrap();
+    for (tilt, past, volume) in [
+        (0.0, 0.00003, 3815.196994),
+        (0.0, 0.0001, 3815.196258),
+        (0.0, 0.001, 3815.186796),
+        (0.3, 0.00003, 3833.022445),
+        (0.3, 0.0001, 3833.021669),
+        (0.3, 0.001, 3833.011691),
+    ] {
+        let along = Vec3::new(tilt, 0.0, 1.0).normalized().unwrap();
+        let axis_at = Vec3::new(0.0, 2.5 - past, 10.0);
+        let hole = cylinder(axis_at - along * 40.0, along, 2.5, 60.0).unwrap();
+        let body = boolean(&ball, &hole, BoolOp::Cut).unwrap().unwrap();
+        let text = step_export(&[&body], "test").unwrap();
+        assert!(!text.contains("VERTEX_LOOP("), "{tilt} {past}: the face is bounded by its seam and the hole's edges");
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{tilt} {past}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("repair")), "{tilt} {past}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-6, "{tilt} {past}: {} vs {volume}", m.volume);
+        assert_eq!(m.faces, 2, "{tilt} {past}");
+    }
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
@@ -2179,6 +2212,45 @@ fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
     assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
     assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
+/// #39482: the same ball with its sphere's axis written 40 ways all round it. The axis says nothing
+/// about the ball, whose seam still runs between the two points where it was.
+#[test]
+fn a_ball_whose_own_seam_is_not_along_its_axis_imports_whole() {
+    let text = include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step");
+    let (axis, x_axis) = ("#449=DIRECTION('',(0.0,-0.0,1.0));", "#448=DIRECTION('',(1.0,6.129543372433333E-16,0.0));");
+    assert!(text.contains(axis) && text.contains(x_axis));
+    let mut wrong = Vec::new();
+    for k in 0..40 {
+        // Axes all round the ball, each with an x axis square to it.
+        let (s, c) = (0.13 + 0.07 * f64::from(k)).det_sin_cos();
+        let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
+        let turned = text
+            .replace(axis, &format!("#449=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
+            .replace(x_axis, &format!("#448=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
+        let imp = step_import(&turned).unwrap();
+        let [body] = imp.bodies.as_slice() else { panic!("axes {k}: {:?}", imp.warnings) };
+        let m = measure(&body.body).unwrap();
+        if !(body.closed && imp.warnings.is_empty() && m.faces == 3 && rel(m.volume, 3_739.897_664) < 1e-6) {
+            wrong.push((k, body.closed, m.volume, m.faces, imp.warnings));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 40: {wrong:?}", wrong.len());
+}
+
+/// The same for a ball of radius 27.054 with two holes at a right angle, its sphere's axis passing
+/// 0.27 mm inside the edge of the smaller one: it came in as the walls of its holes. Each hole takes
+/// 2√(R² − ρ²) at each distance ρ from the parallel through the ball's centre, integrated over its
+/// disc; the two do not meet.
+#[test]
+fn a_ball_whose_axis_passes_just_inside_a_hole_beside_its_own_seam_imports_whole() {
+    let imp = step_import(include_str!("../../tests/fixtures/ball_two_holes_axis_inside_a_rim.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 76_969.100_380) < 1e-6, "{}", m.volume);
     assert_eq!(m.faces, 3);
 }
 
@@ -5288,6 +5360,97 @@ fn a_place_or_a_colour_for_one_deeper_placement_is_said_not_to_be_kept() {
     );
 }
 
+/// `text` without its records `ids`.
+fn without_records(text: &str, ids: &[u64]) -> String {
+    let left_out: Vec<String> = ids.iter().map(|id| format!("#{id}=")).collect();
+    assert!(left_out.iter().all(|id| text.lines().any(|line| line.starts_with(id.as_str()))), "{ids:?}");
+    text.lines().filter(|line| !left_out.iter().any(|id| line.starts_with(id.as_str()))).map(|line| format!("{line}\n")).collect()
+}
+
+/// A file can give a wheel its place only in the record that names it from the car: neither the
+/// axle's usage nor the wheel's own has one. The wheel is there. An axle used twice can't hold a
+/// wheel in one of its two places, which is said.
+#[test]
+fn a_place_given_only_from_further_up_places_the_part() {
+    let named = "#700=SPECIFIED_HIGHER_USAGE_OCCURRENCE('W0','Wheel 0','',#90,#50,$,#600,#620);\n".to_string()
+        + &usage_place(710, CAR, WHEEL, [5.0, 6.0, 7.0]).replace("('','',#710)", "('','',#700)");
+    // The places of the front axle and of its left wheel, and the rear axle.
+    let one_axle = without_records(&car(&named), &[606, 626, 610, 616]);
+    let imp = step_import(&one_axle).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.iter().map(|b| b.path.join("/")).collect::<Vec<_>>(), ["Car/Axle/Wheel", "Car/Axle/Wheel"]);
+    let corners: Vec<Vec3> = imp.bodies.iter().map(low_corner).collect();
+    assert!(corners[0].dist(Vec3::new(5.0, 6.0, 7.0)) < 1e-6 && corners[1].dist(Vec3::new(0.0, 30.0, 0.0)) < 1e-6, "{corners:?}");
+
+    let two_axles = step_import(&without_records(&car(&named), &[606, 626])).unwrap();
+    assert_eq!(two_axles.bodies.len(), 4);
+    assert!(low_corner(&two_axles.bodies[0]).dist(Vec3::new(0.0, 0.0, 0.0)) < 1e-6);
+    assert!(two_axles.warnings.len() == 1 && two_axles.warnings[0].contains("have a position given for one placement only (first \"Wheel\", #700)"));
+}
+
+/// A wheel whose axle is not in the file, which nothing else uses, still comes in, and the message
+/// names it: the record that names it from the car says no path to it.
+#[test]
+fn a_part_named_from_further_up_with_its_assembly_missing_still_comes_in() {
+    let named = "#700=SPECIFIED_HIGHER_USAGE_OCCURRENCE('W0','Wheel 0','',#90,#50,$,#600,#620);\n";
+    let imp = step_import(&without_records(&car(named), &[70, 600, 610])).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 1.0) < 1e-9);
+    assert!(
+        imp.warnings.len() == 1 && imp.warnings[0].contains("not reachable from any top-level product (first #50, \"Wheel\")"),
+        "{:?}",
+        imp.warnings
+    );
+}
+
+/// A deeper placement can be hidden with no style at all: an `INVISIBILITY` of the representation
+/// that stands for it, of an item styled there, of a layer with one of these, or one given for it
+/// as its context. Each is said too, and nothing else is hidden.
+#[test]
+fn a_deeper_placement_that_is_only_hidden_is_said_not_to_be_kept() {
+    let plain = step_import(&car("")).unwrap();
+    let anchor = wheels_named_from_the_car()
+        + "#720=PRODUCT_DEFINITION_SHAPE('','',#701);\n#721=SHAPE_REPRESENTATION('',(),#20);\n#722=SHAPE_DEFINITION_REPRESENTATION(#720,#721);\n";
+    assert!(step_import(&car(&anchor)).unwrap().warnings.is_empty(), "a representation alone says nothing");
+    for hidden in [
+        "#723=INVISIBILITY((#721));\n",
+        "#723=INVISIBILITY((#724));\n#724=STYLED_ITEM('',(),#721);\n",
+        "#723=INVISIBILITY((#725));\n#724=STYLED_ITEM('',(),#721);\n#725=PRESENTATION_LAYER_ASSIGNMENT('Hidden','',(#724));\n",
+        "#723=CONTEXT_DEPENDENT_INVISIBILITY((#724),#721);\n#724=STYLED_ITEM('',(),#101);\n",
+    ] {
+        let imp = step_import(&car(&(anchor.clone() + hidden))).unwrap();
+        assert_eq!(imp.tree, plain.tree);
+        assert!(imp.bodies.iter().all(|b| !b.hidden), "{hidden}");
+        assert_eq!(
+            imp.warnings,
+            [
+                "1 component(s) deeper in the assembly have a colour or visibility given for one placement only (first \"Wheel\", #701): this is not supported, so that placement is like the part's others"
+            ],
+            "{hidden}"
+        );
+    }
+    // A hidden representation of nothing deeper is as it was.
+    let other = anchor + "#725=SHAPE_REPRESENTATION('',(),#20);\n#723=INVISIBILITY((#725));\n";
+    assert!(step_import(&car(&other)).unwrap().warnings.is_empty());
+}
+
+/// 10,000 usages of one part whose name has a megabyte: only the few the message names have the
+/// name copied, where a copy for each was 10 GB.
+#[test]
+fn many_quantities_of_a_part_with_a_long_name_are_said_in_a_short_time() {
+    let name = "W".repeat(1 << 20);
+    let mut more = String::from("#30000=MEASURE_WITH_UNIT(COUNT_MEASURE(4.),#30001);\n#30001=CONTEXT_DEPENDENT_UNIT(#30002,'each');\n");
+    for id in 40_000..50_000 {
+        // Usages of an assembly nothing places: counted, and never walked.
+        more += &format!("#{id}=QUANTIFIED_ASSEMBLY_COMPONENT_USAGE('','','',#50,#50,$,#30000);\n");
+    }
+    let text = car(&more).replace("'Wheel'", &format!("'{name}'"));
+    let imp = step_import(&text).unwrap();
+    let said = imp.warnings.iter().find(|w| w.starts_with("10000 component(s) state a quantity")).expect("the quantities are said");
+    assert!(said.ends_with(", and 9995 more"), "{}", &said[said.len() - 40..]);
+    assert_eq!(said.matches(&name).count(), 5);
+}
+
 /// A usage with a quantity is written as one record of several types. It is a placement like any
 /// other: the screw is in its assembly, 50 mm to the side, and the message says that the file
 /// states four of them. Written without the quantity, the same file gives the same import.
@@ -5326,6 +5489,32 @@ fn a_usage_with_a_quantity_places_its_part_and_the_quantity_is_said() {
     assert!(measured("MEASURE_WITH_UNIT($,$)").is_empty(), "a quantity that can't be read says nothing");
     let wire = measured("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(2.5),#1)");
     assert!(wire.len() == 1 && wire[0].contains("the file gives 2.5 millimetre of \"Screw\""), "{wire:?}");
+
+    // A dozen is one unit of twelve pieces, however its amount is written, not one piece. An amount
+    // whose unit can't be read is given as that, not as pieces.
+    let of_pieces = |id: u32, name: &str, factor: &str| {
+        format!(
+            "#{id}=(CONVERSION_BASED_UNIT('{name}',#{})NAMED_UNIT(#182));\n#{}=MEASURE_WITH_UNIT(COUNT_MEASURE({factor}),#183);\n",
+            id + 1,
+            id + 1
+        )
+    };
+    let units = of_pieces(900, "dozen", "12.") + &of_pieces(910, "", "12.") + &of_pieces(920, "piece", "1.");
+    for (measure, said) in [
+        ("COUNT_MEASURE(1.),#900", "1 dozen of \"Screw\""),
+        ("RATIO_MEASURE(1.),#900", "1 dozen of \"Screw\""),
+        ("COUNT_MEASURE(1.),#910", "1 of \"Screw\" in a unit that can't be read"),
+        ("MASS_MEASURE(2.5),#999", "2.5 of \"Screw\" in a unit that can't be read"),
+        ("MASS_MEASURE(2.5),$", "2.5 of \"Screw\" in a unit that can't be read"),
+        ("COUNT_MEASURE(4.),#920", "4 pieces of \"Screw\""),
+        ("COUNT_MEASURE(4.),$", "4 pieces of \"Screw\""),
+    ] {
+        let t = text.replace("#184=MEASURE_WITH_UNIT(COUNT_MEASURE(4.),#183)", &format!("{units}#184=MEASURE_WITH_UNIT({measure})"));
+        assert_ne!(t, text);
+        let imp = step_import(&t).unwrap();
+        assert_eq!(imp.tree, simple.tree, "{measure}");
+        assert_eq!(imp.warnings, [format!("1 component(s) state a quantity, and each is placed once: the file gives {said} (#189)")], "{measure}");
+    }
 }
 
 /// The definition of a top part that lists its documents is a top part like any other: the
@@ -7919,6 +8108,48 @@ fn edges_written_off_their_spline_face_carry_their_gap_as_their_tolerance() {
     assert!(refused, "{far:?}");
 }
 
+/// #38418, `box_top_face_above_its_edges.step`: a 20 x 20 x 10 mm box whose top plane stands
+/// 0.0055 mm above the four edges round it, in a file stating 0.00002 mm. A 5 x 5 x 20 box in its
+/// corner is joined to it.
+///
+/// The kernel's body tolerance is half the file's, 1e-5, and its check takes an edge under 1000
+/// times that, 0.01. The reader gives an edge three times its gap, 1.5 times as the kernel holds
+/// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
+/// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
+/// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
+/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
+///
+/// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
+/// its area times the gap, `400 x gap`.
+#[test]
+fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
+    let text = include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step");
+    assert_eq!(text.matches("10.0055000000").count(), 1, "the top plane's height");
+    let post = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 20.0)).unwrap();
+    for (height, gap, sound) in [("10.0000000000", 0.0, true), ("10.0055000000", 0.0055, true), ("10.0067000000", 0.0067, false)] {
+        let imp = step_import(&text.replace("10.0055000000", height)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{height}: {:?}", imp.warnings);
+        let part = &imp.bodies[0].body;
+        let says = |words: &str| imp.warnings.iter().any(|w| w.contains(words));
+        assert_eq!(says("edges lie off their faces' surfaces"), gap > 0.0, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("rebuild the faces there so that they meet"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("needs repair"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(crate::validation::check_kept(part).is_ok(), sound, "{height}: the part's own check");
+        let joined = boolean(part, &post, BoolOp::Union).and_then(|made| {
+            let made = made.expect("two solids that overlap");
+            crate::validation::check_kept(&made).map(|()| made)
+        });
+        if !sound {
+            let why = joined.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(why.contains("SMLib's check refuses the result"), "{height}: {why}");
+            continue;
+        }
+        let made = joined.unwrap_or_else(|e| panic!("{height}: {e}"));
+        let volume = measure(&made).unwrap().volume;
+        assert!((volume - 4250.0).abs() <= 400.0 * gap + 1e-6, "{height}: {volume}");
+    }
+}
+
 #[test]
 fn spline_edges_off_their_plane_by_less_than_the_file_states_get_their_closed_form() {
     // 0.8e-6 mm off, inside the file's 1e-6 mm but past the half of it a closed-form pcurve is
@@ -8343,6 +8574,27 @@ fn elliptic_rings_whose_splines_ends_are_a_rounding_apart_are_whole_solids() {
     for (text, faces, want) in [
         (include_str!("../../../../tests/step-regressions/elliptic_ring_ends_a_rounding_apart.step"), 3, 132.398945298),
         (include_str!("../../../../tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step"), 2, 44.484154720),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, faces);
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
+/// Rings on one closed rational spline surface whose ends lie up to 2e-8 mm apart along both
+/// parameters, as a file written with few digits has them (#38635): farther than a rounding, far
+/// within the file's 1e-5 mm. The one in four faces came in closed with 3.2590 mm³, the stretched
+/// and tilted one in two faces with 63.0660 mm³. The volume is Pappus' 2π · M · π · a · b, times the
+/// stretch, for the ring each was written from.
+#[test]
+fn rings_whose_splines_ends_are_within_the_files_uncertainty_keep_their_volume() {
+    for (text, faces, want) in [
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart.step"), 4, 75.5943),
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart_two_faces.step"), 2, 69.751140239),
     ] {
         let imp = step_import(text).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
@@ -13976,7 +14228,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();
@@ -14091,6 +14343,147 @@ fn step_import_skips_an_oversized_identifier_for_a_valid_fallback() {
     let imp = step_import(&text).unwrap();
     let root = imp.tree.first().expect("a root product");
     assert_eq!(root.metadata.part_number, "R-77", "the drawing number is the fallback when the product id exceeds the metadata limit");
+}
+
+/// A property of `of` as `#base` to `#base + 3`, with the value `item` (#base + 3).
+fn property(base: u64, name: &str, of: &str, item: &str) -> String {
+    format!(
+        "#{base}=PROPERTY_DEFINITION('{name}',$,{of});\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{base},#{});\n#{1}=REPRESENTATION('',(#{}),#20);\n#{2}={item};\n",
+        base + 1,
+        base + 2,
+        base + 3
+    )
+}
+
+/// What the import says it made of each attribute, by name.
+fn fates(attributes: &FileAttributes) -> Vec<(&str, AttributeFate)> {
+    attributes.listed.iter().map(|a| (a.name.as_str(), a.fate)).collect()
+}
+
+/// Every attribute, part number and material value of a file is listed with what became of it
+/// (#36637): a text of the part is in its metadata, its material in its body, and each other one
+/// has its reason. What is given twice is counted once as kept.
+#[test]
+fn every_attribute_a_file_states_says_what_became_of_it() {
+    use AttributeFate::{Material, Metadata, Unused};
+    let text = |value: &str| format!("DESCRIPTIVE_REPRESENTATION_ITEM('','{value}')");
+    let long = "x".repeat(5000);
+    let more = property(800, "coating", "#50", &text("ZnNi"))
+        + &property(810, "coating", "#50", &text("Zn"))
+        + &property(820, "coat thickness", "#50", "MEASURE_REPRESENTATION_ITEM('',LENGTH_MEASURE(0.02),#855)")
+        + &property(830, "license", "#50", &text("MIT"))
+        + &property(840, &"n".repeat(200), "#50", &text("x"))
+        + &property(850, "note", "#50", &text(&long))
+        + "#855=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+        + &property(860, "coating", "#865", &text("none"))
+        + "#865=SHAPE_ASPECT('','',#54,.T.);\n"
+        + &material_property(700, "#50", "Steel", "7850.")
+        + &property(870, "material property", "#50", "MEASURE_REPRESENTATION_ITEM('expansion',RATIO_MEASURE(1.2E-05),#875)")
+            .replace("$", "'thermal expansion'")
+        + "#875=DERIVED_UNIT((#876));\n#876=DERIVED_UNIT_ELEMENT(#877,-1.);\n#877=(NAMED_UNIT(*)SI_UNIT($,.KELVIN.)THERMODYNAMIC_TEMPERATURE_UNIT());\n"
+        + "#880=MATERIAL_DESIGNATION('1.4301',(#50));\n"
+        + &MATERIAL_UNITS.lines().skip(2).map(|line| format!("{line}\n")).collect::<String>();
+    let file = product_with_metadata().replace(TAIL, &(more + TAIL));
+    let imp = step_import(&file).unwrap();
+    let meta = &imp.tree[0].metadata;
+    assert_eq!(meta.properties.get("coating").map(String::as_str), Some("ZnNi"));
+    assert_eq!(imp.bodies[0].material, file_material("Steel", 7.85));
+
+    let listed = &imp.attributes.listed;
+    let fate = |name: &str| listed.iter().filter(|a| a.name == name).map(|a| a.fate).collect::<Vec<_>>();
+    // `material` is also what the designation is called: the part's text, then the designation.
+    for (name, expected) in [
+        ("drawing_number", vec![Metadata]),
+        ("material", vec![Metadata, Unused(AttributeUnused::MaterialForm)]),
+        ("material name", vec![Material(0)]),
+        ("density", vec![Material(0)]),
+        ("thermal expansion", vec![Unused(AttributeUnused::MaterialValue)]),
+        ("coating", vec![Metadata, Unused(AttributeUnused::OtherValueKept), Unused(AttributeUnused::OtherValueKept)]),
+        ("coat thickness", vec![Unused(AttributeUnused::NotText)]),
+        ("license", vec![Unused(AttributeUnused::ReservedName)]),
+        ("note", vec![Unused(AttributeUnused::ValueNotUsable)]),
+        ("part_number", vec![Metadata]),
+        ("revision", vec![Metadata]),
+        // The part's own, the product's and the formation's.
+        ("description", vec![Metadata, Unused(AttributeUnused::OtherValueKept), Unused(AttributeUnused::OtherValueKept)]),
+    ] {
+        assert_eq!(fate(name), expected, "{name}");
+    }
+    assert_eq!(fate(&"n".repeat(200)), [Unused(AttributeUnused::NameNotUsable)]);
+    let total: usize = imp.attributes.counts.iter().map(|(_, n)| n).sum();
+    assert_eq!((listed.len(), total), (18, 18), "{listed:#?}");
+
+    let row = |name: &str| listed.iter().find(|a| a.name == name).unwrap();
+    let thickness = row("coat thickness");
+    assert_eq!((thickness.value.clone(), thickness.unit.as_deref()), (Some(AttributeValue::Measure(0.02)), Some("millimetre")));
+    assert_eq!((thickness.part.as_str(), thickness.on, thickness.class), ("Bracket", AttributeOn::Part, AttributeClass::User));
+    let expansion = row("thermal expansion");
+    assert_eq!((expansion.value.clone(), expansion.unit.as_deref()), (Some(AttributeValue::Measure(1.2e-5)), Some("kelvin^-1")));
+    let Some(AttributeValue::Text(note)) = &row("note").value else { panic!("the note is a text") };
+    assert!(note.len() < 1100 && note.ends_with("x…"), "a long text is cut: {} bytes", note.len());
+
+    // Kept with the import, as the list a read of the kept import answers with.
+    let kept = super::store::decode(&super::store::encode(&imp).unwrap()).unwrap();
+    assert_eq!(kept.attributes, imp.attributes);
+    // A file that states nothing has none.
+    let plain = step_export(&[&box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap()], "plain").unwrap();
+    assert_eq!(step_import(&plain).unwrap().attributes, FileAttributes::default());
+}
+
+/// Each part's attributes go by its own component and body: a material two parts share by name is
+/// each one's own, an attribute of a placement is on no part, and one of a part the file does not
+/// place has no component. A read of one body lists those of its part alone.
+#[test]
+fn attributes_are_told_by_part_and_for_one_body() {
+    use AttributeFate::{Material, Metadata, Unused};
+    let text = |value: &str| format!("DESCRIPTIVE_REPRESENTATION_ITEM('','{value}')");
+    let mut t = String::from(HEAD) + &cube_entities() + &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))") + MATERIAL_UNITS;
+    t += &(product(50, "Steel part") + &product(70, "Light part") + &product(90, "Unplaced"));
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n\
+          #81=SHAPE_DEFINITION_REPRESENTATION(#74,#60);\n";
+    t += &(material_property(700, "#50", "Alloy", "7000.") + &material_property(720, "#70", "Alloy", "2000."));
+    t += &(property(800, "colour code", "#50", &text("RAL 7035")) + &property(810, "colour code", "#70", &text("RAL 9005")));
+    t += &(property(820, "colour code", "#90", &text("none")) + &property(830, "count", "#70", "INTEGER_REPRESENTATION_ITEM('',2)"));
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    let by_part = |part: &str| imp.attributes.listed.iter().filter(|a| a.part == part).map(|a| (a.name.as_str(), a.fate)).collect::<Vec<_>>();
+    let steel = [("material name", Material(0)), ("density", Material(0)), ("colour code", Metadata)];
+    assert_eq!(by_part("Steel part"), steel);
+    let light = [("material name", Material(1)), ("density", Material(1)), ("colour code", Metadata), ("count", Unused(AttributeUnused::NotText))];
+    assert_eq!(by_part("Light part"), light);
+    assert_eq!(by_part("Unplaced"), [("colour code", Unused(AttributeUnused::NoComponent))]);
+
+    let one = step_import_selection_shared(&t, Some(1)).unwrap();
+    assert_eq!(fates(&one.attributes).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["material name", "density", "colour code", "count"]);
+    assert!(one.attributes.listed.iter().all(|a| a.part == "Light part"));
+    assert_eq!(one.attributes.listed[0].fate, Material(0), "the one body it brings in");
+}
+
+/// Thousands of properties that are left out for one reason share one warning, are all counted
+/// and only the first of them listed, long names and values cut: the list a hostile file gives
+/// stays short (#36637).
+#[test]
+fn thousands_of_attributes_are_counted_and_the_first_listed() {
+    let name = "é".repeat(2000);
+    let mut more = format!(
+        "#900=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#901=DESCRIPTIVE_REPRESENTATION_ITEM('','{}');\n#902=REPRESENTATION('',(#901),#20);\n",
+        "ü".repeat(20_000)
+    );
+    const EACH: usize = 3000;
+    for k in 0..EACH as u64 {
+        more += &property(10_000 + 10 * k, &format!("{k} {name}"), "#50", "MEASURE_REPRESENTATION_ITEM('',LENGTH_MEASURE(0.02),#900)");
+        let note = 100_000 + 10 * k;
+        more += &format!("#{note}=PROPERTY_DEFINITION('note {k}',$,#50);\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{note},#902);\n", note + 1);
+    }
+    let imp = step_import(&product_with_metadata().replace(TAIL, &(more + TAIL))).unwrap();
+    let count = |why| imp.attributes.counts.iter().find(|(fate, _)| *fate == AttributeFate::Unused(why)).map(|(_, n)| *n);
+    assert_eq!(count(AttributeUnused::NotText), Some(EACH));
+    let unused = imp.attributes.listed.iter().filter(|a| matches!(a.fate, AttributeFate::Unused(_))).count();
+    assert_eq!(unused, FileAttributes::LISTED);
+    assert!(imp.attributes.listed.iter().all(|a| a.name.len() <= 260));
+    let grouped: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("no text value")).collect();
+    let [one] = grouped[..] else { panic!("one warning for all of them: {}", grouped.len()) };
+    assert!(one.starts_with("3000 properties have no text value; skipped: `0 é") && one.ends_with(" …") && one.len() < 1000, "{one}");
 }
 
 /// A tapered tube, radius 4 at z = 0 and 1 at z = 14, its wall one closed cubic B-spline surface

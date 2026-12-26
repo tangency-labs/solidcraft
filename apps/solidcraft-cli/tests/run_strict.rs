@@ -194,6 +194,29 @@ fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
     assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
 }
 
+/// An attribute of the file that the design does not keep is a note on stderr, not a warning: the
+/// strict gate lets the import through (#36637). A file without one has no note.
+#[test]
+fn an_attribute_not_kept_is_a_note_that_strict_imports_pass() {
+    let dir = Scratch::new();
+    let (plain, _, _) = step_inputs(&dir);
+    let text = std::fs::read_to_string(&plain).unwrap();
+    let part = text.lines().find_map(|line| line.split_once("=PRODUCT_DEFINITION('").map(|(id, _)| id)).expect("a part");
+    let attribute = format!(
+        "#90001=PROPERTY_DEFINITION('coating',$,{part});\n#90002=PROPERTY_DEFINITION_REPRESENTATION(#90001,#90003);\n\
+         #90003=REPRESENTATION('',(#90004),$);\n#90004=DESCRIPTIVE_REPRESENTATION_ITEM('','ZnNi');\n"
+    );
+    let with_attribute = dir.0.join("coated.step");
+    std::fs::write(&with_attribute, text.replace("ENDSEC;\nEND-ISO", &format!("{attribute}ENDSEC;\nEND-ISO"))).unwrap();
+    for (file, note) in [(&plain, None), (&with_attribute, Some("coated.step: note: attributes not kept: 1 (coating)"))] {
+        let output = cli().args(["eval", "--fail-on-import-warnings"]).arg(file).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && !stderr.contains("warning:"), "{stderr}");
+        assert_eq!(stderr.lines().filter(|line| line.contains("note: attributes")).count(), usize::from(note.is_some()), "{stderr}");
+        assert!(note.is_none_or(|note| stderr.contains(note)), "{stderr}");
+    }
+}
+
 /// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
 /// for a part that check fails. The strict gate waits for it and stops all the same, on a first
 /// read and on a reused import alike. The reader takes this block as it is, and the check fails
@@ -581,6 +604,55 @@ fn run_update_links_saves_design_when_chamfer_loses_reference_but_refuses_step_e
     let expected_volume = std::f64::consts::PI * 100.0 * 30.0 + (1000.0 - std::f64::consts::PI * 4.0 * 10.0);
     let actual_volume = report["total"]["volume_mm3"].as_f64().unwrap();
     assert!((actual_volume - expected_volume).abs() < 1.0, "expected {expected_volume}, got {actual_volume}");
+}
+
+/// `component.update_links` goes on past a linked design it cannot read: the step succeeds, and that
+/// component keeps its old bodies. (With no link readable the step fails instead.) `run` and `eval` name it on stderr, `--quiet` included.
+#[test]
+fn a_link_update_links_could_not_update_is_named_on_stderr() {
+    let dir = Scratch::new();
+    let part = dir.0.join("part.sc");
+    let other = dir.0.join("other.sc");
+    let design = dir.0.join("asm.sc");
+    let script = |name: &str, commands: Value| {
+        let path = dir.0.join(name);
+        std::fs::write(&path, json!({ "commands": commands }).to_string()).unwrap();
+        path
+    };
+
+    let make_part = script("part.json", json!([{"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4}}]));
+    for path in [&part, &other] {
+        let output = cli().arg("run").arg(&make_part).arg("--save").arg(path).arg("--quiet").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let insert = script(
+        "asm.json",
+        json!([
+            {"command": "component.insert_design", "params": {"path": &part, "name": "Pin"}},
+            {"command": "component.insert_design", "params": {"path": &other, "name": "Cap"}},
+        ]),
+    );
+    let output = cli().arg("run").arg(&insert).arg("--save").arg(&design).arg("--quiet").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let update = script("update.json", json!([{"command": "component.update_links", "params": {}}]));
+    let note = "warning: component.update_links: Pin keeps its bodies: ";
+    let run = |extra: &[&str]| cli().arg("run").arg(&update).arg("--in").arg(&design).args(extra).output().unwrap();
+    let readable = run(&["--quiet"]);
+    assert!(readable.status.success(), "{}", String::from_utf8_lossy(&readable.stderr));
+    assert!(!String::from_utf8_lossy(&readable.stderr).contains("keeps its bodies"));
+
+    std::fs::remove_file(&part).unwrap();
+    for extra in [&["--quiet"][..], &["--results"][..]] {
+        let output = run(extra);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{extra:?}: {stderr}");
+        assert!(stderr.contains(note), "{extra:?}: {stderr}");
+    }
+    let output = cli().arg("eval").arg(&update).arg("--in").arg(&design).arg("--quiet").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(note), "{stderr}");
 }
 
 /// #25680: a body the kernel cannot measure is left out of every total, so the measurement reads as
