@@ -11,7 +11,7 @@ fn near(a: Vec3, b: Vec3) -> bool {
 }
 
 /// The sides of the polygon through `corners`, one path each.
-fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
+pub(super) fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
     Ring::new(corners.to_vec())
         .edges()
         .map(|(a, b)| vec![*a, *b])
@@ -29,7 +29,7 @@ fn polylines(paths: &[Vec<Vec3>], forward: bool) -> Vec<Path<'_>> {
     paths.iter().map(|path| polyline(path)).collect()
 }
 
-fn forward(paths: &[Vec<Vec3>]) -> Vec<Path<'_>> {
+pub(super) fn forward(paths: &[Vec<Vec3>]) -> Vec<Path<'_>> {
     polylines(paths, true)
 }
 
@@ -50,7 +50,7 @@ fn settings(segments: usize, corner_angle: f64, caps: bool) -> Extrusion {
 
 /// The volume the faces enclose when they face outward (the divergence theorem, each face as a
 /// fan of triangles).
-fn volume(cage: &Extruded) -> f64 {
+pub(super) fn volume(cage: &ProfileCage) -> f64 {
     let at = |index: usize| cage.points[index];
     let fan = |face: &Vec<usize>| {
         (1..face.len() - 1)
@@ -62,7 +62,7 @@ fn volume(cage: &Extruded) -> f64 {
 
 /// How many edges have a face on one side only. Panics when two faces run along an edge the
 /// same way, or more than two share it.
-fn open_edges(cage: &Extruded) -> usize {
+pub(super) fn open_edges(cage: &ProfileCage) -> usize {
     let mut uses = BTreeMap::<(usize, usize), usize>::new();
     for face in &cage.faces {
         assert_eq!(face.len(), 4);
@@ -229,7 +229,7 @@ fn the_faces_point_outward_whichever_way_the_profile_runs_and_goes() {
     let mut paths = rectangle();
     paths.reverse();
     let backward = polylines(&paths, false);
-    let z_range = |cage: &Extruded| {
+    let z_range = |cage: &ProfileCage| {
         let z = cage.points.iter().map(|point| point.z);
         [
             z.clone().fold(f64::MAX, f64::min),
@@ -255,7 +255,7 @@ fn the_faces_point_outward_whichever_way_the_profile_runs_and_goes() {
 }
 
 /// Whether every face is a flat quad without a corner that turns back.
-fn convex_quads(cage: &Extruded) -> bool {
+fn convex_quads(cage: &ProfileCage) -> bool {
     cage.faces.iter().all(|face| {
         let at: Vec<Vec3> = face.iter().map(|&index| cage.points[index]).collect();
         let normal = (at[2] - at[0]).cross(at[3] - at[1]);
@@ -270,7 +270,7 @@ fn convex_quads(cage: &Extruded) -> bool {
 
 /// The controls of the first ring that are a corner of the grid on that end: each is in one
 /// of its quads only. `layers` is the number of layers the cage was made with.
-fn grid_corners(cage: &Extruded, layers: usize) -> Vec<Vec3> {
+fn grid_corners(cage: &ProfileCage, layers: usize) -> Vec<Vec3> {
     let sides = layers * cage.around;
     let cap = &cage.faces[sides..sides + (cage.faces.len() - sides) / 2];
     (0..cage.around)
@@ -467,7 +467,7 @@ fn a_profile_has_corners_only_where_the_directions_of_two_pieces_differ() {
     // Eight stations on a circle: the neighbours of a control add up to 2 cos 45 degrees of
     // it, so the controls lie at 10 * 6 / (4 + 2 cos 45 degrees) from the centre.
     let radius = 60.0 / (4.0 + 2.0_f64.sqrt());
-    let round = |cage: &Extruded| {
+    let round = |cage: &ProfileCage| {
         let from_centre = |control: &Vec3| p(control.x, control.y).len();
         cage.creases.is_empty()
             && cage
@@ -1079,6 +1079,34 @@ fn a_profile_with_too_many_sides_close_together_is_refused_and_not_searched() {
     assert_eq!(around(&comb), Err(Refused::Corners(8003)));
     let turned: Vec<Vec3> = comb.iter().map(|corner| p(corner.y, corner.x)).collect();
     assert_eq!(around(&turned), Err(Refused::Corners(8003)));
+}
+
+#[test]
+fn the_sides_passed_beside_one_another_are_counted_on_from_one_chain_to_the_next() {
+    // About +Z the sides are swept along Y. A comb of 100 sides between y = 0 and y = 1, each
+    // 0.001 mm further along x than the last, returns through (1, 40) and (-1, 40). Its 100
+    // sides and the two that leave and reach it all start at y = 0 and lie beside one another
+    // along Y: 102 * 101 / 2 = 5151 pairs. The side at y = 40 lies beside those two: 5153.
+    // No box meets another but its neighbours', so no distance is measured.
+    let mut comb: Vec<Vec3> = (0..=100)
+        .map(|step| p(f64::from(step) * 1e-3, f64::from(step % 2)))
+        .collect();
+    comb.extend([p(1.0, 40.0), p(-1.0, 40.0)]);
+    let searched = |passed: usize| {
+        let mut search = Search {
+            passed,
+            measured: 0,
+        };
+        let meets = meets_itself(&comb, true, Vec3::Z, 0.0, &mut search);
+        (meets, search.passed, search.measured)
+    };
+    assert_eq!(searched(0), (Ok(false), 5153, 0));
+    // One chain of the most source points has 32768 * 32767 / 2 pairs of sides, and as many
+    // are passed: chains that share a search, as the sections of a loft do, are refused past
+    // that.
+    assert_eq!(PASSING_BUDGET, 536_854_528);
+    assert_eq!(searched(536_854_528 - 5153), (Ok(false), 536_854_528, 0));
+    assert_eq!(searched(536_854_528 - 5152).0, Err(Refused::Tangled));
 }
 
 #[test]

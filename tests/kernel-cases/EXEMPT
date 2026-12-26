@@ -318,6 +318,7 @@ form.edit                          Forms editing: hierarchical_face_drag_keeps_o
 form.edit_face                     Forms Edit Face: form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo in crates/engine/src/cmd/edit_face_tests.rs
 form.edit_face.move                Forms Edit Face: form_mode_moves_points_by_their_share_of_an_expression in crates/engine/src/cmd/edit_face_tests.rs
 form.extrude                       Forms construction: form_extrude_of_a_sketch_rectangle_finishes_to_its_prism_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/extrude.rs
+form.loft                          Forms construction: form_loft_of_two_sketch_squares_finishes_to_their_frustum_follows_both_sketches_and_reopens in crates/engine/src/cmd/forms_prototype/loft.rs
 form.pipe                          Forms construction: pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs
@@ -358,7 +359,9 @@ form.prototype.weld              Forms topology: unweld_and_draft_weld_stage_obj
 form.refined_weld                 Saved Forms topology: refined_weld_retains_both_finished_sources_through_save_edit_remove_and_undo in crates/engine/src/cmd/forms_prototype.rs
 form.refined_weld.remove          Saved Forms topology: refined_weld_retains_both_finished_sources_through_save_edit_remove_and_undo in crates/engine/src/cmd/forms_prototype.rs
 form.repair                       Forms repair: retained_support_repair_is_explicit_cancelable_and_recoverable_without_document_mutation in crates/engine/src/cmd/forms_prototype.rs
+form.revolve                      Forms construction: form_revolve_of_a_sketch_half_disc_about_its_diameter_finishes_to_a_sphere_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/revolve.rs
 form.surface                      Forms construction: form_surface_guides_keep_the_rim_preview_cancel_and_saved_editing in crates/engine/src/cmd/forms_prototype.rs
+form.sweep                        Forms construction: form_sweep_of_a_square_around_a_right_angle_finishes_to_its_mitred_bar_follows_the_path_and_reopens in crates/engine/src/cmd/forms_prototype/sweep.rs
 frame.cope                        a retained round-tube cope: geometry in closed form in crates/engine/src/cmd/frame_tests.rs
 frame.end_cap                     plates on member ends; tested in crates/engine/src/cmd/frame_tests.rs
 frame.end_plate                   plates joining member ends to other members; tested in crates/engine/src/cmd/frame_tests.rs

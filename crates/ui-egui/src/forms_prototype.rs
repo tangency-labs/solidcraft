@@ -335,27 +335,36 @@ pub(crate) fn enter(app: &mut SolveApp, id: u64) {
         app.forms_prototype.repair_offer = Some((id, error.clone()));
     }
 }
-/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude` or
-/// `form.surface`.
+/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude`,
+/// `form.revolve`, `form.loft`, `form.sweep` or `form.surface`.
 pub(crate) fn start_source(app: &mut SolveApp, command: &str) {
     let mode = match command {
         "form.pipe" => tool_panel::Mode::Pipe,
         "form.extrude" => tool_panel::Mode::Extrude,
+        "form.revolve" => tool_panel::Mode::Revolve,
+        "form.loft" => tool_panel::Mode::Loft,
+        "form.sweep" => tool_panel::Mode::Sweep,
         _ => tool_panel::Mode::Surface,
     };
     let pipe = mode != tool_panel::Mode::Surface;
     if app.session.forms_prototype.is_none() {
         let state = app.session.model.state();
-        let available = if pipe {
-            !state.sketches.is_empty() || state.bodies.iter().any(|b| !b.body.is_mesh() && b.body.edge_count() > 0)
+        let edges = state.bodies.iter().any(|b| !b.body.is_mesh() && b.body.edge_count() > 0);
+        let available = if mode == tool_panel::Mode::Sweep {
+            // A profile and a path in a sketch of its own, or a profile of CAD edges.
+            state.sketches.len() > 1 || !state.sketches.is_empty() && edges
+        } else if pipe {
+            !state.sketches.is_empty() || edges
         } else {
             state.bodies.iter().any(|b| !b.body.is_mesh() && !b.body.is_surface())
         };
         if !available {
-            app.set_status(
-                (if pipe { tr!(app, "forms.prototype.pipe_source_required") } else { tr!(app, "forms.prototype.surface_required") }).to_owned(),
-                true,
-            );
+            let reason = match mode {
+                tool_panel::Mode::Sweep => tr!(app, "forms.sweep.path_required"),
+                tool_panel::Mode::Surface => tr!(app, "forms.prototype.surface_required"),
+                _ => tr!(app, "forms.prototype.pipe_source_required"),
+            };
+            app.set_status(reason.to_owned(), true);
             return;
         }
         if !run(app, "form.prototype.create", json!({})) {
@@ -486,6 +495,9 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.surface"
             | "form.pipe"
             | "form.extrude"
+            | "form.revolve"
+            | "form.loft"
+            | "form.sweep"
             | "form.blend.import"
     ) {
         app.forms_prototype.elements.clear();

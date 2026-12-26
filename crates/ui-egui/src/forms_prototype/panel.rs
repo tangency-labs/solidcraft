@@ -31,10 +31,17 @@ pub(super) fn title(app: &SolveApp) -> String {
     {
         return solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&feature.name);
     }
+    let generator = generator(app);
     app.tr(if form.profile.is_some() {
         msg!("forms.prototype.surface_edit_title")
-    } else if extruded(app) {
+    } else if generator == Some(tool_panel::Mode::Extrude) {
         msg!("forms.extrude.edit_title")
+    } else if generator == Some(tool_panel::Mode::Revolve) {
+        msg!("forms.revolve.edit_title")
+    } else if generator == Some(tool_panel::Mode::Loft) {
+        msg!("forms.loft.edit_title")
+    } else if generator == Some(tool_panel::Mode::Sweep) {
+        msg!("forms.sweep.edit_title")
     } else if form.pipe.is_some() {
         msg!("forms.prototype.pipe_edit_title")
     } else if form.imported.is_some() {
@@ -424,15 +431,40 @@ fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Extrude);
     }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.revolve.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_revolve", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Revolve);
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.loft.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_loft", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Loft);
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.sweep.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_sweep", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Sweep);
+    }
 }
-/// Whether the open Form is an extruded profile (Form Extrude) and not a pipe along its source.
-fn extruded(app: &SolveApp) -> bool {
-    app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()).is_some_and(|pipe| pipe.generator.is_some())
+/// The tool that made the open Form of its source when that is no pipe along it: Form Extrude,
+/// Form Revolve, Form Loft or Form Sweep.
+fn generator(app: &SolveApp) -> Option<tool_panel::Mode> {
+    use solidcraft_engine::doc::forms::Generator;
+    match app.session.forms_prototype.as_ref()?.pipe.as_ref()?.generator.as_ref()? {
+        Generator::Extrude(_) => Some(tool_panel::Mode::Extrude),
+        Generator::Revolve(_) => Some(tool_panel::Mode::Revolve),
+        Generator::Loft(_) => Some(tool_panel::Mode::Loft),
+        Generator::Sweep(_) => Some(tool_panel::Mode::Sweep),
+    }
 }
 fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let extrude = extruded(app);
+    let generator = generator(app);
+    let is = |mode: tool_panel::Mode| generator == Some(mode);
+    let (extrude, revolve, loft, sweep) =
+        (is(tool_panel::Mode::Extrude), is(tool_panel::Mode::Revolve), is(tool_panel::Mode::Loft), is(tool_panel::Mode::Sweep));
     if let Some(pipe) = app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()) {
-        let source = match &pipe.source {
+        let named = |source: &solidcraft_engine::doc::forms::PipeSource| match source {
             solidcraft_engine::doc::forms::PipeSource::Sketch { sketch, .. } => app
                 .session
                 .doc
@@ -441,20 +473,48 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .unwrap_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned()),
             solidcraft_engine::doc::forms::PipeSource::Edges { body, .. } => body.0.clone(),
         };
-        ui.label(if extrude { tr!("forms.extrude.summary", source = &source) } else { tr!("forms.prototype.pipe_summary", source = &source) });
-        let status = match (pipe.follow_path, extrude) {
-            (true, false) => tr!(app, "forms.prototype.pipe_parametric"),
-            (true, true) => tr!(app, "forms.extrude.parametric"),
-            (false, false) => tr!(app, "forms.prototype.pipe_sculpted"),
-            (false, true) => tr!(app, "forms.extrude.sculpted"),
+        let source = named(&pipe.source);
+        let sections = pipe.sources().count();
+        ui.label(if extrude {
+            tr!("forms.extrude.summary", source = &source)
+        } else if loft {
+            tr!("forms.loft.summary", source = &source, count = &sections.to_string())
+        } else if revolve {
+            tr!("forms.revolve.summary", source = &source)
+        } else if let Some(path) = pipe.path() {
+            tr!("forms.sweep.summary", source = &source, path = &named(path))
+        } else {
+            tr!("forms.prototype.pipe_summary", source = &source)
+        });
+        let status = match (pipe.follow_path, generator) {
+            (true, Some(tool_panel::Mode::Extrude)) => tr!(app, "forms.extrude.parametric"),
+            (true, Some(tool_panel::Mode::Revolve)) => tr!(app, "forms.revolve.parametric"),
+            (true, Some(tool_panel::Mode::Loft)) => tr!(app, "forms.loft.parametric"),
+            (true, Some(tool_panel::Mode::Sweep)) => tr!(app, "forms.sweep.parametric"),
+            (true, _) => tr!(app, "forms.prototype.pipe_parametric"),
+            (false, Some(tool_panel::Mode::Extrude)) => tr!(app, "forms.extrude.sculpted"),
+            (false, Some(tool_panel::Mode::Revolve)) => tr!(app, "forms.revolve.sculpted"),
+            (false, Some(tool_panel::Mode::Loft)) => tr!(app, "forms.loft.sculpted"),
+            (false, Some(tool_panel::Mode::Sweep)) => tr!(app, "forms.sweep.sculpted"),
+            (false, _) => tr!(app, "forms.prototype.pipe_sculpted"),
         };
         ui.add(egui::Label::new(status).wrap());
     }
-    let label = if extrude { tr!(app, "forms.extrude.settings") } else { tr!(app, "forms.prototype.pipe_settings") };
+    let label = if extrude {
+        tr!(app, "forms.extrude.settings")
+    } else if revolve {
+        tr!(app, "forms.revolve.settings")
+    } else if loft {
+        tr!(app, "forms.loft.settings")
+    } else if sweep {
+        tr!(app, "forms.sweep.settings")
+    } else {
+        tr!(app, "forms.prototype.pipe_settings")
+    };
     let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
     crate::scenario::publish_handle("forms_pipe_settings", r.rect.center());
     if r.clicked() {
-        tool_panel::start(app, if extrude { tool_panel::Mode::Extrude } else { tool_panel::Mode::Pipe });
+        tool_panel::start(app, generator.unwrap_or(tool_panel::Mode::Pipe));
     }
 }
 fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
