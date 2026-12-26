@@ -830,6 +830,18 @@ pub(crate) fn params_now(app: &mut SolveApp, serial: u64, params: Value) -> Valu
 pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<Value, String>) {
     if let Some(r) = app.released.take_if(|r| r.serial == serial) {
         landed(app, r.command, &r.params, result);
+        if result.is_err() {
+            drop_waiting_undo(app);
+        }
+    }
+}
+
+/// An Undo waiting to take back a release that was refused or cancelled has nothing to take back:
+/// it would undo the edit before the drag.
+fn drop_waiting_undo(app: &mut SolveApp) {
+    if app.deferred_queue.first().is_some_and(|(id, _, _)| id == "edit.undo") {
+        let (_, _, undo) = app.deferred_queue.remove(0);
+        crate::operations::ended(app, &format!("history:{undo}"), crate::operations::Outcome::Cancelled);
     }
 }
 
@@ -842,6 +854,7 @@ pub(crate) fn forget_dropped(app: &mut SolveApp) {
         if !waiting {
             hide_released(app);
             app.released = None;
+            drop_waiting_undo(app);
         }
     }
     follow_design(app);
@@ -2037,6 +2050,145 @@ mod tests {
         let reply = h.call_queued("document.export", json!({})).0;
         let design = solidcraft_engine::io::read_design(reply["result"]["text"].as_str().unwrap().as_bytes()).unwrap();
         assert!(apply_point(&joints::occurrence_world(&design, arm), end).dist(end) > 1.0, "the design's text");
+    }
+
+    /// An export its caller may not write lands nothing, on the shown design or behind another tab,
+    /// and neither does Propagate Changes, which reads the designs as they are on disk.
+    #[test]
+    fn a_refused_export_or_a_propagation_leaves_a_slow_release_computing() {
+        for (off_thread, behind) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut h, _, _, _, gate) = computing_release();
+            // Landing it would wait for its computation: let go in the end, so that this fails then.
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                drop(gate);
+            });
+            h.app.preferences.agent_off_thread = off_thread;
+            let document = h.app.session.document_id.clone();
+            let inside = h.dir.join("inside");
+            std::fs::create_dir_all(&inside).unwrap();
+            if behind {
+                put_behind(&mut h);
+            }
+            let computing =
+                |h: &mut Harness| if behind { h.app.docs.background_mut().next().unwrap().jobs.has_release() } else { h.app.released.is_some() };
+            let path = h.dir.join("arm.stl").to_string_lossy().into_owned();
+            let call =
+                json!({"document": document, "command": "file.export_stl", "params": {"path": path}, "allow_paths": [inside], "animate": false});
+            let request = |params: Value| crate::ControlRequest::new("engine.execute", params);
+            // Sent without waiting: on the window thread it is held until the release is in.
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app.control_rx = Some(rx);
+            let (req, reply) = request(call);
+            tx.send(req).unwrap();
+            let case = format!("off the window thread {off_thread}, behind {behind}");
+            let answer = (0..300).find_map(|_| {
+                h.frame();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                reply.try_recv().ok()
+            });
+            if let Some(answer) = answer {
+                assert_eq!(answer["ok"], false, "{case}: {answer}");
+            }
+            assert!(computing(&mut h), "{case}: a refused export");
+            if off_thread {
+                let part = inside.join("part.sc").to_string_lossy().into_owned();
+                let call = json!({"document": document, "command": "assembly.propagate", "params": {"path": part, "root": inside}, "animate": false});
+                let (req, reply) = request(call);
+                tx.send(req).unwrap();
+                assert!((0..3000).any(|_| {
+                    h.frame();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    reply.try_recv().is_ok()
+                }));
+                assert!(computing(&mut h), "{case}: a propagation");
+            }
+        }
+    }
+
+    /// The design's text asked for while a file dialog holds the release waits for both.
+    #[test]
+    fn the_designs_text_waits_for_a_slow_release_a_file_dialog_holds() {
+        let (mut h, end, _, _, gate) = computing_release();
+        gate.send(()).unwrap();
+        let mut left = 50;
+        h.app.services.pick_save = Some(Box::new(move |_, _| {
+            Box::pin(std::future::poll_fn(move |cx| {
+                left -= 1;
+                if left <= 0 {
+                    return std::task::Poll::Ready(None);
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }))
+        }));
+        h.app.pick_save("arm.sc", &["sc"], |_, _| {});
+        assert!(h.app.file_picker_busy(), "the dialog is open");
+        let arm = occurrence(&h, "Arm");
+        let reply = h.call_queued("document.export", json!({})).0;
+        let design = solidcraft_engine::io::read_design(reply["result"]["text"].as_str().unwrap().as_bytes()).unwrap();
+        assert!(apply_point(&joints::occurrence_world(&design, arm), end).dist(end) > 1.0);
+    }
+
+    /// An Undo waiting to take back a release that is then refused or cancelled has nothing to take
+    /// back: the edit before it stays.
+    #[test]
+    fn undo_of_a_slow_release_that_never_lands_leaves_the_edit_before_it() {
+        for cancelled in [false, true] {
+            let (mut h, end, _, _, gate) = computing_release();
+            // The design changed meanwhile, so the release runs again, with the parameters below.
+            run(&mut h, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+            let undo = h.app.session.undo.len();
+            crate::toolbar::FileAction::Undo.run(&mut h.app);
+            assert_eq!(h.app.deferred_queue.len(), 1, "the undo waits");
+            if cancelled {
+                // In the operations panel, which cancels that row alone.
+                let release = h.app.released.as_ref().unwrap().serial;
+                crate::operations::cancel(&mut h.app, &format!("history:{release}")).unwrap();
+            } else {
+                h.app.released.as_mut().unwrap().params = json!({"occurrence": u64::MAX});
+            }
+            for _ in 0..3 {
+                // Nobody may be waiting any more.
+                let _ = gate.send(());
+            }
+            settle(&mut h);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "the undo did not end");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                h.frame();
+            }
+            assert!(arm_at(&h, end).dist(end) < 1e-9, "cancelled {cancelled}: the arm went back");
+            assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), (undo, 0), "cancelled {cancelled}");
+            assert!(h.app.session.doc.params.iter().any(|p| p.name == "width"), "cancelled {cancelled}");
+        }
+    }
+
+    /// Save All says that a release behind another tab was refused, after what it saved.
+    #[test]
+    fn a_save_all_says_a_slow_release_behind_was_refused() {
+        for by_command in [false, true] {
+            let (mut h, _, _, _, _gate) = computing_release();
+            let path = h.dir.join("arm.sc");
+            h.app.session.path = Some(path.to_string_lossy().into_owned());
+            h.app.released.as_mut().unwrap().params = json!({"occurrence": u64::MAX});
+            put_behind(&mut h);
+            if by_command {
+                h.app.run("file.save_all", json!({})).unwrap();
+            } else {
+                assert!(crate::save_job::start_all(&mut h.app), "a save is under way");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while h.app.saving.is_some() {
+                    assert!(std::time::Instant::now() < deadline, "the save did not end");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    h.frame();
+                }
+            }
+            assert!(path.exists(), "by command {by_command}: the design is saved");
+            let (said, _, error) = h.app.status.clone().unwrap();
+            assert!(error, "by command {by_command}: {said}");
+        }
     }
 
     /// An agent's Save All leaves a design outside its folders alone: its release goes on
