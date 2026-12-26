@@ -149,7 +149,8 @@ dropped before there was a choice. Where that result does not stand, the combine
 choice made, and then with each that came into it made otherwise by itself, the lens two cylinders
 crossing by a hair cut out of each other (`CylinderLenses`) too. The last is a short closed edge left
 where vertices were made one, between two faces that each have more edges (`ClosedEdges`): it is drawn
-into the vertex or kept, and deleted in that last try. Where none stands, the answer is the
+into the vertex or kept, and deleted in that last try, which also leaves out the crossings with a plane
+that the first one added. Where none stands, the answer is the
 first, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
