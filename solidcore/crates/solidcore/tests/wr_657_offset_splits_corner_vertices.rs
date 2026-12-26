@@ -23,7 +23,7 @@ mod offset_fixture;
 
 use offset_fixture::{offset_full, planar_faces_at, report, shell, Notifications};
 use solidcore::blend::fillet_executive::api::fillet_edges;
-use solidcore::error::offset::{OffsetFailure, Unsoundness};
+use solidcore::error::offset::{OffsetFailure, WallContact};
 use solidcore::error::Reason;
 use solidcore::geom::attribute::AttributeStore;
 use solidcore::mass::integrator::properties::face_area;
@@ -343,13 +343,18 @@ fn wr_657_fully_chamfered_box_inset_open_at_a_chamfer_is_refused() {
     let b = chamfered(&mut k, None);
     let open = face_at(&k, &b, [29.0, 10.0, 9.0]);
     match shell(&mut k, b, -1.0, &[open]) {
-        Err(SolidError::Failed(failure)) => assert_eq!(
-            failure.reason,
-            Reason::Offset(OffsetFailure::Unsound {
-                what: Unsoundness::NotManifoldSolid
-            })
+        Err(SolidError::Failed(failure)) => assert!(
+            matches!(
+                failure.reason,
+                Reason::Offset(OffsetFailure::WallsTouch {
+                    contact: WallContact::Touch,
+                    ..
+                })
+            ),
+            "expected WallsTouch refusal, got {:?}",
+            failure.reason
         ),
-        other => panic!("a refusal as no manifold solid expected: {other:?}"),
+        other => panic!("a refusal as walls touching expected: {other:?}"),
     }
 }
 

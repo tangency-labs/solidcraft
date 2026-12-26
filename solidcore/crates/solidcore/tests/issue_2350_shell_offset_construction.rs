@@ -2658,6 +2658,7 @@ fn s2b_sharp_mitre_curves_and_certified_offset_edges() {
         .unwrap();
         assert_eq!(plan.sheets.len(), 2);
         let mut curved_checked = 0usize;
+        let mut straight_checked = 0usize;
         for s in &plan.sheets {
             let def = s
                 .base_surface
@@ -2720,47 +2721,67 @@ fn s2b_sharp_mitre_curves_and_certified_offset_edges() {
                         "offset rail endpoints ({off_p0:?}, {off_p1:?}) must match displaced edgeuse endpoints ({exp_p0:?}, {exp_p1:?})"
                     );
                     let const_z = ((src_p0.z - src_p1.z).abs() < 1e-9).then_some(src_p0.z);
-                    if let CurveKind::BSpline(bsp) = off.curve.kind() {
-                        assert!(
-                            bsp.degree().unwrap() >= 2,
-                            "curved offset rail must be smooth (degree >= 2), not a degree-1 polyline"
-                        );
-                        for i in 0..=16 {
-                            let p = off
-                                .curve
-                                .evaluate_point(&k, off.interval.evaluate(f64::from(i) / 16.0))
-                                .unwrap();
-                            let err = (distance_to_arc(p.x, p.y) - 1.0).abs();
+                    match off.curve.kind() {
+                        CurveKind::BSpline(bsp) => {
                             assert!(
-                                err <= tol,
-                                "parabolic offset rail off distance 1 by {err} (two_spans={two_spans})"
+                                bsp.degree().unwrap() >= 2,
+                                "curved offset rail must be smooth (degree >= 2), not a degree-1 polyline"
                             );
-                            if let Some(z_want) = const_z {
+                            for i in 0..=16 {
+                                let p = off
+                                    .curve
+                                    .evaluate_point(&k, off.interval.evaluate(f64::from(i) / 16.0))
+                                    .unwrap();
+                                let err = (distance_to_arc(p.x, p.y) - 1.0).abs();
                                 assert!(
-                                    (p.z - z_want).abs() <= tol,
-                                    "parabolic offset rail drifted from z={z_want} to {} (two_spans={two_spans})",
-                                    p.z
+                                    err <= tol,
+                                    "parabolic offset rail off distance 1 by {err} (two_spans={two_spans})"
+                                );
+                                if let Some(z_want) = const_z {
+                                    assert!(
+                                        (p.z - z_want).abs() <= tol,
+                                        "parabolic offset rail drifted from z={z_want} to {} (two_spans={two_spans})",
+                                        p.z
+                                    );
+                                }
+                            }
+                            curved_checked += 1;
+                        }
+                        CurveKind::Line(_) => {
+                            for i in 0..=16 {
+                                let p = off
+                                    .curve
+                                    .evaluate_point(&k, off.interval.evaluate(f64::from(i) / 16.0))
+                                    .unwrap();
+                                let err = (distance_to_arc(p.x, p.y) - 1.0).abs();
+                                assert!(
+                                    err <= tol,
+                                    "straight offset rail off distance 1 by {err} (two_spans={two_spans})"
                                 );
                             }
+                            straight_checked += 1;
                         }
-                        curved_checked += 1;
+                        other => panic!(
+                            "unexpected parabolic offset lamina curve kind (two_spans={two_spans}): {other:?}"
+                        ),
                     }
                 }
             }
         }
         assert_eq!(
-            curved_checked, 8,
-            "2 sides * 4 lamina edges must be checked (two_spans={two_spans})"
+            (curved_checked, straight_checked),
+            (4, 4),
+            "2 sides * (2 parabolic + 2 straight) lamina edges must be checked (two_spans={two_spans})"
         );
         let _ = SheetSide::Forward;
     }
 
-    // 3. Whole-interval iso-line guard on an S1 B-spline sheet: a spline edge lying exactly on
-    //    `parabola_sheet` that sits on the `v = 0` iso-line at EVERY station in
+    // 3. Whole-interval iso-line & pcurve guard on an S1 B-spline sheet: a spline edge lying
+    //    exactly on `parabola_sheet` that sits on the `v = 0` iso-line at EVERY station in
     //    `{0, 0.25, 0.5, 0.75, 1.0}` while bulging strictly off `v = 0` in `(0.56, 0.74)` must
-    //    NOT be accepted as the flat `v = 0` iso-curve; `offset_edge_curve` must refuse with
-    //    `OffsetFailure::NotCertified` (both with a consistent wavy 2D pcurve and even if a
-    //    stale flat 2D pcurve were left attached).
+    //    NOT be certified as the flat `v = 0` iso-curve when a stale flat 2D pcurve is attached
+    //    (`OffsetFailure::NotCertified`), and when the consistent wavy 2D pcurve IS attached it
+    //    must certify the actual bulging offset curve on the exact `OffsetSurface`.
     let mut wavy = parabola_sheet(&mut k, false);
     let wavy_tol = wavy.tolerance();
     let wavy_plan = build_offset_sheets(
@@ -2877,14 +2898,42 @@ fn s2b_sharp_mitre_curves_and_certified_offset_edges() {
         "expected OffsetFailure::NotCertified (stale pcurve), got {stale_pcurve_err:?}"
     );
     wavy.edgeuse_mut(v0_eu).unwrap().uv_trim_curve = Some(wavy_2d);
-    let wavy_pcurve_err = offset_edge_curve(&k, &mut wavy, v0_eu, wavy_sheet, wavy_tol)
-        .expect_err("wavy spline with consistent wavy pcurve must refuse with NotCertified");
+    let wavy_off = offset_edge_curve(&k, &mut wavy, v0_eu, wavy_sheet, wavy_tol)
+        .expect("wavy spline with consistent wavy pcurve certifies via OffsetSurface");
+    let max_z = (0..=20)
+        .map(|i| {
+            wavy_off
+                .curve
+                .evaluate_point(&k, wavy_off.interval.evaluate(f64::from(i) / 20.0))
+                .unwrap()
+                .z
+        })
+        .fold(0.0_f64, f64::max);
     assert!(
-        matches!(
-            wavy_pcurve_err.failure().map(|f| &f.reason),
-            Some(Reason::Offset(OffsetFailure::NotCertified { .. }))
-        ),
-        "expected OffsetFailure::NotCertified (wavy pcurve), got {wavy_pcurve_err:?}"
+        max_z > 1.0,
+        "certified wavy offset curve must bulge off z=0 (got max_z={max_z})"
+    );
+    let exact_off = Surface::from(
+        OffsetSurface::new(
+            &k,
+            wavy_sheet.displacement,
+            wavy_sheet.source_surface.clone(),
+            true,
+            SS_UNKNOWN,
+        )
+        .unwrap(),
+    );
+    assert!(
+        curve_on_surfaces(
+            &k,
+            &wavy_off.curve,
+            wavy_off.interval,
+            [&exact_off, &exact_off],
+            wavy_off.tolerance,
+        )
+        .unwrap(),
+        "certified wavy offset curve must lie on exact OffsetSurface within {}",
+        wavy_off.tolerance
     );
 }
 
@@ -5513,6 +5562,7 @@ fn s4_walls_touch_rig_4711_and_non_manifold_vertex() {
             mult_sigma: if rev { -1 } else { 1 },
             sources_b: Vec::new(),
             sources_sigma: Vec::new(),
+            hole_sigma_sheets: BTreeSet::new(),
             sigma_winding: Vec::new(),
         });
         cells[pc.0].boundary_pieces.push(pid);

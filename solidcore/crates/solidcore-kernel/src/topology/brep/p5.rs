@@ -3132,6 +3132,27 @@ pub fn remove_topological_with_notifications(
     remove_topological_in(k, b, keep_edges, keep_vertices, None, false, env).map(drop)
 }
 
+/// Not upstream (#13827): [`remove_topological_with_notifications`] with
+/// [`Caches::cover_across_sweeps`](crate::kernel::Caches::cover_across_sweeps) enabled so
+/// split pieces of one closed sweep (`Cone`, `Sphere`, `Torus`, or `SurfOfRevolution` with a
+/// planar generator) merge while preserving edit notifications.
+///
+/// # Errors
+///
+/// Those of [`remove_topological_with_notifications`].
+pub fn remove_splits_of_one_sweep_with_notifications(
+    k: &mut Kernel,
+    b: &mut Brep,
+    keep_edges: Option<&[EdgeId]>,
+    keep_vertices: Option<&[VertexId]>,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+) -> Result<()> {
+    let was = k.caches.cover_across_sweeps.replace(true);
+    let r = remove_topological_with_notifications(k, b, keep_edges, keep_vertices, notifications);
+    k.caches.cover_across_sweeps.set(was);
+    r
+}
+
 /// Removes only the named redundant joins and their vertices. A local extension
 /// must leave the trims and isolated loop vertices of unrelated faces in place.
 pub fn remove_topological_joins(

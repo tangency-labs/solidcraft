@@ -949,7 +949,19 @@ pub fn shell_brep_with_walls(
     }
     let inward = options.offset.distance < 0.0;
     let refused = match shell_brep_simple(k, b, options, open) {
-        Err(e) if inward && refused_for_a_thin_feature(&e) => {
+        Err(e)
+            if inward
+                && (refused_for_a_thin_feature(&e)
+                    || (open.is_empty()
+                        && matches!(
+                            e.failure().map(|f| &f.reason),
+                            Some(Reason::Offset(
+                                OffsetFailure::ShellLeavesNoCavity { .. }
+                                    | OffsetFailure::WallsTouch { .. }
+                                    | OffsetFailure::FacesApart { .. }
+                            ))
+                        ))) =>
+        {
             match shell_taking_off_thin_features(k, b, options, open, Some(&e))? {
                 Some(made) => return Ok(made),
                 None => e,

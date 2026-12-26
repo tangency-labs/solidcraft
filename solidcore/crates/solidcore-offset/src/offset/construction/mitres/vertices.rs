@@ -36,7 +36,7 @@ use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
-use solidcore_kernel::math::EFF_ZERO;
+use solidcore_kernel::math::{det, EFF_ZERO};
 use solidcore_kernel::surface::surface::p2::SurfaceKind;
 use solidcore_kernel::surface::surface::p4::NoObject;
 
@@ -46,13 +46,16 @@ use super::edges::{
     datum_tolerances, plane_plane_line, select_curve_for_endpoints, sharp_mitre_curves,
     solve_three_planes, trim_curve_between_points,
 };
-use super::sheets::{sheet_displacement_normal_at, sheet_plane, PreparedSheet};
+use super::sheets::{
+    inward_pointed_cone_apex, sheet_displacement_normal_at, sheet_plane, PreparedSheet,
+};
 use super::verify::surface_for_incidence_proof;
 use super::{MitreOptions, SheetId};
 
 const OP: &str = "offset::construction::mitres::vertices";
 const MAX_ARRANGEMENT_TRIPLES: usize = 8_192;
 
+#[track_caller]
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
 }
@@ -268,6 +271,50 @@ pub fn intersect_curve_with_sheet(
         return Ok(None);
     }
 
+    // Exact analytic circle-plane intersection avoiding NURBS SSI numerical sensitivity.
+    if let (CurveKind::Ellipse(ell), Some((p_pl, n_pl))) = (curve.kind(), sheet_plane(sheet)) {
+        if ell.is_circle_class() {
+            let c = ell.position().origin();
+            let u = ell.position().x_axis();
+            let v = ell.position().y_axis();
+            let r = ell.radius_x;
+            let a = r * u.dot(n_pl);
+            let b = r * v.dot(n_pl);
+            let rhs = (p_pl - c).dot(n_pl);
+            let amp = (a * a + b * b).sqrt();
+            if amp > EFF_ZERO {
+                let ratio = rhs / amp;
+                if ratio.abs() <= 1.0 + 1e-9 {
+                    #[allow(clippy::manual_clamp)] // `f64::clamp` is banned as a panic site
+                    let clamped = if ratio > 1.0 {
+                        1.0
+                    } else if ratio < -1.0 {
+                        -1.0
+                    } else {
+                        ratio
+                    };
+                    let phi = det::atan2(b, a);
+                    let delta = det::acos(clamped);
+                    let on_arc_tol = (sheet.tolerance + tol) * 4.0 + 1e-6;
+                    let mut best_pt: Option<(f64, Point3)> = None;
+                    for theta in [phi + delta, phi - delta] {
+                        let p = c + u * (r * det::cos(theta)) + v * (r * det::sin(theta));
+                        let (_, _, arc_dist) =
+                            super::edges::closest_param_on_curve(k, curve, ivl, p, tol)?;
+                        if arc_dist <= on_arc_tol {
+                            let d = p.distance(guess);
+                            if best_pt.is_none_or(|(bd, _)| d < bd) {
+                                best_pt = Some((d, p));
+                            }
+                        }
+                    }
+                    return Ok(best_pt.map(|(_, p)| p));
+                }
+                return Ok(None);
+            }
+        }
+    }
+
     let dom = sheet.extended_surface.natural_uv_domain_with_nurb(k)?;
     let sols = sheet
         .extended_surface
@@ -383,8 +430,19 @@ fn refine_corner_on_sheets(
     guess: Point3,
     tol: f64,
 ) -> Result<Option<(Point3, f64)>> {
+    let max_surf_tol = corner_sheets
+        .iter()
+        .map(|s| s.tolerance)
+        .fold(0.0_f64, f64::max);
+    let budget = if corner_sheets.len() >= 4 {
+        (max_surf_tol + tol * 100.0).max(1e-3)
+    } else {
+        max_surf_tol + tol * 20.0
+    };
+
     let sheet_ids: BTreeSet<SheetId> = corner_sheets.iter().map(|s| s.id).collect();
-    let mut best: Option<(f64, Point3)> = None;
+    let mut best_valid: Option<(f64, f64, Point3)> = None;
+    let mut best_any: Option<(f64, Point3)> = None;
 
     for &(sa, sb, curve, ivl) in incident_curves {
         k.check_cancelled(OP)?;
@@ -395,25 +453,29 @@ fn refine_corner_on_sheets(
             if third.id != sa && third.id != sb {
                 if let Some(p) = intersect_curve_with_sheet(k, curve, ivl, third, guess, tol)? {
                     let (max_d, _) = max_residual_on_sheets(k, corner_sheets, p, tol)?;
-                    if best.is_none_or(|(bd, _)| max_d < bd) {
-                        best = Some((max_d, p));
+                    if max_d <= budget {
+                        let d_guess = p.distance(guess);
+                        if best_valid.is_none_or(|(bg, _, _)| d_guess < bg) {
+                            best_valid = Some((d_guess, max_d, p));
+                        }
+                    }
+                    if best_any.is_none_or(|(bd, _)| max_d < bd) {
+                        best_any = Some((max_d, p));
                     }
                 }
             }
         }
     }
 
-    let (max_d, pt) = if let Some((bd, p)) = best {
+    if let Some((_, max_d, pt)) = best_valid {
+        return Ok(Some((pt, max_d)));
+    }
+    let (max_d, pt) = if let Some((bd, p)) = best_any {
         (bd, p)
     } else {
         let (gd, _) = max_residual_on_sheets(k, corner_sheets, guess, tol)?;
         (gd, guess)
     };
-    let max_surf_tol = corner_sheets
-        .iter()
-        .map(|s| s.tolerance)
-        .fold(0.0_f64, f64::max);
-    let budget = max_surf_tol + tol * 20.0;
     if max_d <= budget {
         Ok(Some((pt, max_d)))
     } else {
@@ -449,22 +511,51 @@ fn solve_rank2_vertex(
         return Err(failed(OffsetFailure::VertexNotGiven));
     };
 
-    let line = plane_plane_line(
+    let line_opt = plane_plane_line(
         k, lp0.point, lp0.normal, lp1.point, lp1.normal, orig_point, 1.0, tol,
-    )?
-    .ok_or_else(|| {
-        failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        })
-    })?;
-    let line_c = Curve::from(line);
-    let (_, guess, _) = super::edges::closest_param_on_curve(
-        k,
-        &line_c,
-        line_c.natural_interval(),
-        orig_point,
-        tol,
     )?;
+    let has_line = line_opt.is_some();
+    let guess = if let Some(line) = line_opt {
+        let line_c = Curve::from(line);
+        super::edges::closest_param_on_curve(
+            k,
+            &line_c,
+            line_c.natural_interval(),
+            orig_point,
+            tol,
+        )?
+        .1
+    } else {
+        if incident_curves.is_empty() {
+            return Err(failed(OffsetFailure::FacesApart {
+                face: first_sheet.source_face,
+            }));
+        }
+        let mut best_guess: Option<(f64, Point3)> = None;
+        for &(sa, sb, curve, ivl) in incident_curves {
+            if sa == sb {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let (_, pt, d) = super::edges::closest_param_on_curve(k, curve, ivl, orig_point, tol)?;
+            if best_guess.is_none_or(|(bd, _)| d < bd) {
+                best_guess = Some((d, pt));
+            }
+        }
+        if let Some((_, pt)) = best_guess {
+            pt
+        } else {
+            for &(_, _, curve, ivl) in incident_curves {
+                k.check_cancelled(OP)?;
+                let (_, pt, d) =
+                    super::edges::closest_param_on_curve(k, curve, ivl, orig_point, tol)?;
+                if best_guess.is_none_or(|(bd, _)| d < bd) {
+                    best_guess = Some((d, pt));
+                }
+            }
+            best_guess.map_or(orig_point, |(_, pt)| pt)
+        }
+    };
 
     let find_sheet = |id: SheetId| -> Option<&PreparedSheet> {
         incident_sheets.iter().copied().find(|s| s.id == id)
@@ -501,10 +592,17 @@ fn solve_rank2_vertex(
         }
     }
 
+    let g0_all_planar = group0.iter().all(|id| {
+        find_sheet(*id).is_some_and(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)))
+    });
+    let g1_all_planar = group1.iter().all(|id| {
+        find_sheet(*id).is_some_and(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)))
+    });
     let plane_budget = (lp0.sheet_tol + lp1.sheet_tol + tol * 50.0).max(tol * 20.0);
     let in_plane_pair = |p: Point3| -> bool {
-        (p - lp0.point).dot(lp0.normal).abs() <= plane_budget
-            && (p - lp1.point).dot(lp1.normal).abs() <= plane_budget
+        !has_line
+            || ((!g0_all_planar || (p - lp0.point).dot(lp0.normal).abs() <= plane_budget)
+                && (!g1_all_planar || (p - lp1.point).dot(lp1.normal).abs() <= plane_budget))
     };
 
     let merge_tol = lp0.sheet_tol.max(lp1.sheet_tol) + tol * 20.0;
@@ -603,23 +701,91 @@ fn solve_rank2_vertex(
         }));
     }
 
-    // Case C: exactly 2 distinct sheets with no within-group curve (e.g. a cross-group curve
-    // intersecting both sheets at a single point along `line_c`). Project `guess` onto an
-    // incident curve if present, or validate `guess` itself on both sheets; refuse if it does
-    // not lie within tolerance of both sheets.
-    if incident_sheets.len() == 2 {
-        let candidate = if let Some((_, _, curve, ivl)) = incident_curves.first() {
-            super::edges::closest_param_on_curve(k, curve, *ivl, guess, tol)?.1
-        } else {
-            guess
-        };
-        let (max_d, max_surf_tol) = max_residual_on_sheets(k, incident_sheets, candidate, tol)?;
-        if max_d <= max_surf_tol + tol * 20.0 {
+    // Case C: concurring rank-2 corners where hits_from_g0/g1 are empty or sheets agree
+    // directly at `guess` or a projection of `guess` onto an incident curve (or, when a
+    // periodic surface seam edge is present at the corner, the intersection of that seam curve
+    // with the partner sheet so the solved vertex lies on both sheets AND the seam curve).
+    if incident_sheets.len() >= 2 {
+        let mut seam_curves: Vec<(SheetId, &Curve, Extent1d)> = Vec::new();
+        let mut shared_pairs: BTreeMap<(SheetId, SheetId), Vec<(&Curve, Extent1d)>> =
+            BTreeMap::new();
+        for &(sa, sb, curve, ivl) in incident_curves {
+            if sa == sb {
+                seam_curves.push((sa, curve, ivl));
+            } else {
+                shared_pairs
+                    .entry(ordered_sheet_pair(sa, sb))
+                    .or_default()
+                    .push((curve, ivl));
+            }
+        }
+
+        let mut candidates = vec![guess];
+        candidates.extend(hits_from_g0.iter().map(|&(p, _)| p));
+        candidates.extend(hits_from_g1.iter().map(|&(p, _)| p));
+        for &(_, _, curve, ivl) in incident_curves {
+            k.check_cancelled(OP)?;
+            candidates.push(super::edges::closest_param_on_curve(k, curve, ivl, guess, tol)?.1);
+        }
+        for &(sa, sb, curve, ivl) in incident_curves {
+            for &sheet in incident_sheets {
+                k.check_cancelled(OP)?;
+                if sheet.id != sa && sheet.id != sb {
+                    if let Some(hit) = intersect_curve_with_sheet(k, curve, ivl, sheet, guess, tol)?
+                    {
+                        candidates.push(hit);
+                    }
+                }
+            }
+        }
+
+        let seam_tol = tol * 10.0;
+        let mut best: Option<(bool, bool, f64, Point3, f64)> = None;
+        for cand in candidates {
+            k.check_cancelled(OP)?;
+            let (max_d, max_surf_tol) = max_residual_on_sheets(k, incident_sheets, cand, tol)?;
+            if max_d <= max_surf_tol + tol * 20.0 {
+                let shared_tol = (tol * 5.0).max(max_surf_tol * 2.0);
+                let mut off_shared = false;
+                for pair_curves in shared_pairs.values() {
+                    let mut pair_hit = false;
+                    for &(sc, s_ivl) in pair_curves {
+                        if super::edges::closest_param_on_curve(k, sc, s_ivl, cand, tol)?.2
+                            <= shared_tol
+                        {
+                            pair_hit = true;
+                            break;
+                        }
+                    }
+                    if !pair_hit {
+                        off_shared = true;
+                        break;
+                    }
+                }
+                let mut off_seam = false;
+                for &(_, seam_curve, seam_ivl) in &seam_curves {
+                    if super::edges::closest_param_on_curve(k, seam_curve, seam_ivl, cand, tol)?.2
+                        > seam_tol
+                    {
+                        off_seam = true;
+                        break;
+                    }
+                }
+                let d_guess = cand.distance(guess);
+                let pt_tol = max_d.max(max_surf_tol).max(tol);
+                if best.is_none_or(|(b_shared, b_seam, bg, _, _)| {
+                    (off_shared, off_seam, d_guess) < (b_shared, b_seam, bg)
+                }) {
+                    best = Some((off_shared, off_seam, d_guess, cand, pt_tol));
+                }
+            }
+        }
+        if let Some((_, _, _, candidate, pt_tol)) = best {
             return Ok(VertexSolution {
                 vertices: vec![LocalCornerVertex {
                     point: candidate,
                     sheets: all_ids,
-                    tolerance: max_d.max(max_surf_tol).max(tol),
+                    tolerance: pt_tol,
                 }],
                 graph_edges: Vec::new(),
             });
@@ -699,6 +865,290 @@ fn merge_arrangement_candidate(
     });
 }
 
+fn refine_corner_vertex(
+    k: &Kernel,
+    v: &mut LocalCornerVertex,
+    incident_sheets: &[&PreparedSheet],
+    incident_curves: &[(SheetId, SheetId, &Curve, Extent1d)],
+    first_sheet: &PreparedSheet,
+    tol: f64,
+) -> Result<()> {
+    let v_sheets: Vec<&PreparedSheet> = incident_sheets
+        .iter()
+        .copied()
+        .filter(|s| v.sheets.contains(&s.id))
+        .collect();
+    let all_planar = v_sheets
+        .iter()
+        .all(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)));
+    if all_planar {
+        let (max_d, max_surf_tol) = max_residual_on_sheets(k, &v_sheets, v.point, tol)?;
+        v.tolerance = max_d.max(max_surf_tol).max(tol);
+    } else {
+        let Some((refined, max_d)) =
+            refine_corner_on_sheets(k, &v_sheets, incident_curves, v.point, tol)?
+        else {
+            return Err(failed(OffsetFailure::NotCertified {
+                face: first_sheet.source_face,
+                distance: first_sheet.displacement,
+            }));
+        };
+        let max_surf_tol = v_sheets.iter().map(|s| s.tolerance).fold(0.0_f64, f64::max);
+        v.point = refined;
+        v.tolerance = max_d.max(max_surf_tol).max(tol);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_solve_paw_graph(
+    k: &Kernel,
+    planes: &[LocalPlane],
+    incident_sheets: &[&PreparedSheet],
+    adjacent_pairs: &BTreeSet<(SheetId, SheetId)>,
+    incident_curves: &[(SheetId, SheetId, &Curve, Extent1d)],
+    first_sheet: &PreparedSheet,
+    all_ids: &BTreeSet<SheetId>,
+    tol: f64,
+) -> Result<Option<VertexSolution>> {
+    if planes.len() != 4 || adjacent_pairs.len() != 4 {
+        return Ok(None);
+    }
+    let mut hub: Option<LocalPlane> = None;
+    let mut leaf: Option<LocalPlane> = None;
+    let mut tri: Vec<LocalPlane> = Vec::new();
+    for &p in planes {
+        let deg = adjacent_pairs
+            .iter()
+            .filter(|&&(sa, sb)| sa == p.sheet || sb == p.sheet)
+            .count();
+        match deg {
+            3 if hub.is_none() => hub = Some(p),
+            1 if leaf.is_none() => leaf = Some(p),
+            2 => tri.push(p),
+            _ => return Ok(None),
+        }
+    }
+    let (Some(ph), Some(pl), Some(&pa), Some(&pb)) = (hub, leaf, tri.first(), tri.get(1)) else {
+        return Ok(None);
+    };
+    if tri.len() != 2
+        || !adjacent_pairs.contains(&ordered_sheet_pair(ph.sheet, pl.sheet))
+        || !adjacent_pairs.contains(&ordered_sheet_pair(ph.sheet, pa.sheet))
+        || !adjacent_pairs.contains(&ordered_sheet_pair(ph.sheet, pb.sheet))
+        || !adjacent_pairs.contains(&ordered_sheet_pair(pa.sheet, pb.sheet))
+    {
+        return Ok(None);
+    }
+
+    let Some(v_ab) = solve_three_planes(
+        k, ph.point, ph.normal, pa.point, pa.normal, pb.point, pb.normal, tol,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let v_hl_opt = match (
+        solve_three_planes(
+            k, ph.point, ph.normal, pl.point, pl.normal, pa.point, pa.normal, tol,
+        )?,
+        solve_three_planes(
+            k, ph.point, ph.normal, pl.point, pl.normal, pb.point, pb.normal, tol,
+        )?,
+    ) {
+        (Some(va), Some(vb)) => Some(Point3::new(
+            0.5 * (va.x + vb.x),
+            0.5 * (va.y + vb.y),
+            0.5 * (va.z + vb.z),
+        )),
+        _ => {
+            if let Ok(line_dir) = ph.normal.cross(pl.normal).unitize() {
+                solve_three_planes(
+                    k, ph.point, ph.normal, pl.point, pl.normal, v_ab, line_dir, tol,
+                )?
+            } else {
+                None
+            }
+        }
+    };
+    let Some(v_hl) = v_hl_opt else {
+        return Ok(None);
+    };
+
+    if v_hl.distance(v_ab) <= tol {
+        let mid = Point3::new(
+            0.5 * (v_hl.x + v_ab.x),
+            0.5 * (v_hl.y + v_ab.y),
+            0.5 * (v_hl.z + v_ab.z),
+        );
+        return Ok(Some(certify_single_corner_vertex(
+            k,
+            incident_sheets,
+            incident_curves,
+            first_sheet,
+            all_ids.clone(),
+            mid,
+            tol,
+        )?));
+    }
+
+    let mut s0 = BTreeSet::new();
+    s0.insert(ph.sheet);
+    s0.insert(pl.sheet);
+    let mut s1 = BTreeSet::new();
+    s1.insert(ph.sheet);
+    s1.insert(pa.sheet);
+    s1.insert(pb.sheet);
+
+    let mut v0 = LocalCornerVertex {
+        point: v_hl,
+        sheets: s0,
+        tolerance: ph.sheet_tol.max(pl.sheet_tol).max(tol),
+    };
+    let mut v1 = LocalCornerVertex {
+        point: v_ab,
+        sheets: s1,
+        tolerance: ph.sheet_tol.max(pa.sheet_tol).max(pb.sheet_tol).max(tol),
+    };
+    refine_corner_vertex(
+        k,
+        &mut v0,
+        incident_sheets,
+        incident_curves,
+        first_sheet,
+        tol,
+    )?;
+    refine_corner_vertex(
+        k,
+        &mut v1,
+        incident_sheets,
+        incident_curves,
+        first_sheet,
+        tol,
+    )?;
+
+    if v0.point.distance(v1.point) <= tol {
+        let mid = Point3::new(
+            0.5 * (v0.point.x + v1.point.x),
+            0.5 * (v0.point.y + v1.point.y),
+            0.5 * (v0.point.z + v1.point.z),
+        );
+        return Ok(Some(certify_single_corner_vertex(
+            k,
+            incident_sheets,
+            incident_curves,
+            first_sheet,
+            all_ids.clone(),
+            mid,
+            tol,
+        )?));
+    }
+
+    let mut graph_edges = Vec::new();
+    let Some(sh) = incident_sheets.iter().copied().find(|s| s.id == ph.sheet) else {
+        return Err(failed(OffsetFailure::Defect {
+            why: "missing hub sheet when building paw graph bridge edge",
+        }));
+    };
+    if matches!(sh.base_surface.kind(), SurfaceKind::Plane(_)) {
+        let Some(proof_h) = surface_for_incidence_proof(k, &sh.extended_surface)? else {
+            return Err(failed(OffsetFailure::NotCertified {
+                face: sh.source_face,
+                distance: sh.displacement,
+            }));
+        };
+        let line = Curve::from(Line::from_points(v0.point, v1.point, 3));
+        let ivl = line.natural_interval();
+        let bridge_tol = sh
+            .tolerance
+            .max(if v0.tolerance > tol {
+                v0.tolerance
+            } else {
+                0.0
+            })
+            .max(if v1.tolerance > tol {
+                v1.tolerance
+            } else {
+                0.0
+            });
+        if !curve_on_surfaces(k, &line, ivl, [&proof_h, &proof_h], bridge_tol.max(tol))? {
+            return Err(failed(OffsetFailure::NotCertified {
+                face: sh.source_face,
+                distance: sh.displacement,
+            }));
+        }
+        graph_edges.push(LocalGraphEdge {
+            sheet_a: sh.id,
+            sheet_b: sh.id,
+            start_idx: 0,
+            end_idx: 1,
+            curve_3d: line,
+            interval: ivl,
+            tolerance: bridge_tol,
+        });
+    }
+
+    Ok(Some(VertexSolution {
+        vertices: vec![v0, v1],
+        graph_edges,
+    }))
+}
+
+/// Seeds a corner point by intersecting non-seam `incident_curves` against the remaining
+/// `incident_sheets` when local tangent planes at `orig_point` are parallel (e.g. a curved
+/// unmoved open face meeting a tangent offset face).
+fn seed_corner_from_incident_curves(
+    k: &Kernel,
+    orig_point: Point3,
+    incident_sheets: &[&PreparedSheet],
+    incident_curves: &[(SheetId, SheetId, &Curve, Extent1d)],
+    tol: f64,
+) -> Result<Option<Point3>> {
+    let curve_tol = tol * 20.0;
+    let mut best: Option<(bool, f64, f64, f64, Point3)> = None;
+
+    for &(sa, sb, curve, ivl) in incident_curves {
+        if sa == sb {
+            continue;
+        }
+        for &sc in incident_sheets {
+            if sc.id == sa || sc.id == sb {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let Some(p) = intersect_curve_with_sheet(k, curve, ivl, sc, orig_point, tol)? else {
+                continue;
+            };
+            let (max_d, max_surf_tol) = max_residual_on_sheets(k, incident_sheets, p, tol)?;
+            if max_d > max_surf_tol + tol * 50.0 {
+                continue;
+            }
+            let mut max_curve_d = 0.0_f64;
+            for &(ca, cb, c, c_ivl) in incident_curves {
+                if ca == cb {
+                    continue;
+                }
+                k.check_cancelled(OP)?;
+                let (_, _, d) = super::edges::closest_param_on_curve(k, c, c_ivl, p, tol)?;
+                max_curve_d = max_curve_d.max(d);
+            }
+            let off_curve = max_curve_d > curve_tol;
+            let orig_d = p.distance(orig_point);
+            let better = match best {
+                None => true,
+                Some((b_off, b_cd, b_sd, b_od, _)) => {
+                    (off_curve, max_curve_d, max_d, orig_d) < (b_off, b_cd, b_sd, b_od)
+                }
+            };
+            if better {
+                best = Some((off_curve, max_curve_d, max_d, orig_d, p));
+            }
+        }
+    }
+
+    Ok(best.map(|(_, _, _, _, p)| p))
+}
+
 /// Solves a vertex mitre as a pure function of its original point, incident sheets, already-adjacent
 /// sheet pairs, and any sharp/tangent mitre curves incident to the vertex.
 ///
@@ -725,6 +1175,29 @@ pub fn solve_vertex_mitre(
     tol: f64,
     options: &MitreOptions,
 ) -> Result<VertexSolution> {
+    solve_vertex_mitre_with_convexity(
+        k,
+        orig_point,
+        incident_sheets,
+        adjacent_pairs,
+        &BTreeMap::new(),
+        incident_curves,
+        tol,
+        options,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_vertex_mitre_with_convexity(
+    k: &Kernel,
+    orig_point: Point3,
+    incident_sheets: &[&PreparedSheet],
+    adjacent_pairs: &BTreeSet<(SheetId, SheetId)>,
+    edge_convexity: &BTreeMap<(SheetId, SheetId), i8>,
+    incident_curves: &[(SheetId, SheetId, &Curve, Extent1d)],
+    tol: f64,
+    options: &MitreOptions,
+) -> Result<VertexSolution> {
     k.check_cancelled(OP)?;
 
     let Some(first_sheet) = incident_sheets.first().copied() else {
@@ -738,8 +1211,12 @@ pub fn solve_vertex_mitre(
 
     // 1-sheet case (e.g. meridian seam pole on a single closed face).
     if incident_sheets.len() == 1 {
-        let n = sheet_displacement_normal_at(k, first_sheet, orig_point, tol)?;
-        let pt = orig_point + n * first_sheet.displacement;
+        let pt = if let Some(apex_pt) = inward_pointed_cone_apex(first_sheet, orig_point, tol) {
+            apex_pt
+        } else {
+            let n = sheet_displacement_normal_at(k, first_sheet, orig_point, tol)?;
+            orig_point + n * first_sheet.displacement
+        };
         return Ok(VertexSolution {
             vertices: vec![LocalCornerVertex {
                 point: pt,
@@ -850,33 +1327,39 @@ pub fn solve_vertex_mitre(
             best_p1 = Some((cross_len, *lp));
         }
     }
-    let Some((_, p1)) = best_p1 else {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    };
-    let Some((_, axis)) = p0.normal.cross(p1.normal).length_and_unit() else {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
-    };
-    let mut best_p2: Option<(f64, LocalPlane)> = None;
-    for (lp, _) in &distinct_planes {
-        k.check_cancelled(OP)?;
-        let d = lp.normal.dot(axis).abs();
-        if best_p2.is_none_or(|(bd, _)| d > bd) {
-            best_p2 = Some((d, *lp));
+    let plane_triple_pt = if let Some((_, p1)) = best_p1 {
+        if let Some((_, axis)) = p0.normal.cross(p1.normal).length_and_unit() {
+            let mut best_p2: Option<(f64, LocalPlane)> = None;
+            for (lp, _) in &distinct_planes {
+                k.check_cancelled(OP)?;
+                let d = lp.normal.dot(axis).abs();
+                if best_p2.is_none_or(|(bd, _)| d > bd) {
+                    best_p2 = Some((d, *lp));
+                }
+            }
+            if let Some((_, p2)) = best_p2 {
+                solve_three_planes(
+                    k, p0.point, p0.normal, p1.point, p1.normal, p2.point, p2.normal, tol,
+                )?
+            } else {
+                None
+            }
+        } else {
+            None
         }
-    }
-    let Some((_, p2)) = best_p2 else {
-        return Err(failed(OffsetFailure::FacesApart {
-            face: first_sheet.source_face,
-        }));
+    } else {
+        None
     };
-    let Some(first_x) = solve_three_planes(
-        k, p0.point, p0.normal, p1.point, p1.normal, p2.point, p2.normal, tol,
-    )?
-    else {
+
+    let (first_x, seeded_from_curves, force_split) = if let Some(pt) = plane_triple_pt {
+        (pt, false, false)
+    } else if let Some(seeded) =
+        seed_corner_from_incident_curves(k, orig_point, incident_sheets, incident_curves, tol)?
+    {
+        (seeded, true, false)
+    } else if planes.len() >= 4 {
+        (orig_point, true, true)
+    } else {
         return Err(failed(OffsetFailure::FacesApart {
             face: first_sheet.source_face,
         }));
@@ -895,11 +1378,19 @@ pub fn solve_vertex_mitre(
         );
     }
 
-    // k >= 4: check whether all incident planes concur at `first_x` before enumerating triples.
-    let all_agree = planes.iter().all(|lp| {
-        let budget = lp.sheet_tol + tol * 20.0;
-        (lp.normal.dot(first_x - lp.point)).abs() <= budget
-    });
+    // k >= 4: check whether all incident planes (or surfaces when seeded from curves) concur
+    // at `first_x` before enumerating triples.
+    let all_agree = if force_split {
+        false
+    } else if seeded_from_curves {
+        let (max_d, max_surf_tol) = max_residual_on_sheets(k, incident_sheets, first_x, tol)?;
+        max_d <= max_surf_tol + tol * 20.0
+    } else {
+        planes.iter().all(|lp| {
+            let budget = lp.sheet_tol + tol * 20.0;
+            (lp.normal.dot(first_x - lp.point)).abs() <= budget
+        })
+    };
     if all_agree {
         return certify_single_corner_vertex(
             k,
@@ -917,6 +1408,34 @@ pub fn solve_vertex_mitre(
     let find_sheet = |id: SheetId| -> Option<&PreparedSheet> {
         incident_sheets.iter().copied().find(|s| s.id == id)
     };
+    let solve_triple_point =
+        |pa: LocalPlane, pb: LocalPlane, pc: LocalPlane| -> Result<Option<(Point3, bool)>> {
+            if let Some(pt) = solve_three_planes(
+                k, pa.point, pa.normal, pb.point, pb.normal, pc.point, pc.normal, tol,
+            )? {
+                return Ok(Some((pt, false)));
+            }
+            let ids = [pa.sheet, pb.sheet, pc.sheet];
+            let mut best: Option<(f64, Point3)> = None;
+            for &(sa, sb, curve, ivl) in incident_curves {
+                if sa == sb || !ids.contains(&sa) || !ids.contains(&sb) {
+                    continue;
+                }
+                let Some(&third_id) = ids.iter().find(|&&id| id != sa && id != sb) else {
+                    continue;
+                };
+                let Some(sc) = find_sheet(third_id) else {
+                    continue;
+                };
+                if let Some(p) = intersect_curve_with_sheet(k, curve, ivl, sc, orig_point, tol)? {
+                    let d = p.distance(orig_point);
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, p));
+                    }
+                }
+            }
+            Ok(best.map(|(_, p)| (p, true)))
+        };
     let mut candidates_neg: Vec<LocalCornerVertex> = Vec::new();
     let mut candidates_pos: Vec<LocalCornerVertex> = Vec::new();
     let p_count = planes.len();
@@ -942,16 +1461,49 @@ pub fn solve_vertex_mitre(
                 let Some(pm) = planes.get(m) else {
                     continue;
                 };
-                let Some(x) = solve_three_planes(
-                    k, pi.point, pi.normal, pj.point, pj.normal, pm.point, pm.normal, tol,
-                )?
-                else {
+                let Some((x, from_curves)) = solve_triple_point(*pi, *pj, *pm)? else {
                     continue;
                 };
+
+                let mut on_sheets = BTreeSet::new();
+                let mut max_surf_tol = 0.0_f64;
+                if from_curves {
+                    for sh_id in [pi.sheet, pj.sheet, pm.sheet] {
+                        on_sheets.insert(sh_id);
+                        if let Some(sh) = find_sheet(sh_id) {
+                            max_surf_tol = max_surf_tol.max(sh.tolerance);
+                        }
+                    }
+                    for &sh in incident_sheets {
+                        if on_sheets.contains(&sh.id) {
+                            continue;
+                        }
+                        if let Ok((d, _)) = max_residual_on_sheets(k, &[sh], x, tol) {
+                            if d <= sh.tolerance + tol * 20.0 {
+                                on_sheets.insert(sh.id);
+                                max_surf_tol = max_surf_tol.max(sh.tolerance);
+                            }
+                        }
+                    }
+                } else {
+                    for lp in &planes {
+                        let budget = lp.sheet_tol + tol * 20.0;
+                        if lp.normal.dot(x - lp.point).abs() <= budget {
+                            on_sheets.insert(lp.sheet);
+                            max_surf_tol = max_surf_tol.max(lp.sheet_tol);
+                        }
+                    }
+                }
+                if on_sheets.len() < 3 {
+                    continue;
+                }
 
                 let mut feasible_neg = true;
                 let mut feasible_pos = true;
                 for lp in &planes {
+                    if from_curves && on_sheets.contains(&lp.sheet) {
+                        continue;
+                    }
                     let signed_dist = lp.normal.dot(x - lp.point);
                     let budget = lp.sheet_tol + tol * 20.0;
                     if signed_dist > budget {
@@ -965,19 +1517,6 @@ pub fn solve_vertex_mitre(
                     }
                 }
                 if !feasible_neg && !feasible_pos {
-                    continue;
-                }
-
-                let mut on_sheets = BTreeSet::new();
-                let mut max_surf_tol = 0.0_f64;
-                for lp in &planes {
-                    let budget = lp.sheet_tol + tol * 20.0;
-                    if lp.normal.dot(x - lp.point).abs() <= budget {
-                        on_sheets.insert(lp.sheet);
-                        max_surf_tol = max_surf_tol.max(lp.sheet_tol);
-                    }
-                }
-                if on_sheets.len() < 3 {
                     continue;
                 }
                 let merge_tol = max_surf_tol + tol * 20.0;
@@ -1004,7 +1543,170 @@ pub fn solve_vertex_mitre(
         }
     }
 
-    let mut kept_vertices = if candidates_neg.len() >= 2 {
+    let covers_adjacent_pairs = |verts: &[LocalCornerVertex]| -> bool {
+        adjacent_pairs.iter().all(|&(sa, sb)| {
+            verts
+                .iter()
+                .any(|v| v.sheets.contains(&sa) && v.sheets.contains(&sb))
+        })
+    };
+
+    let has_convex = edge_convexity.values().any(|&c| c > 0);
+    let has_concave = edge_convexity.values().any(|&c| c < 0);
+    let neg_valid = candidates_neg.len() >= 2 && covers_adjacent_pairs(&candidates_neg);
+    let pos_valid = candidates_pos.len() >= 2 && covers_adjacent_pairs(&candidates_pos);
+
+    let mut kept_vertices = if has_concave && !has_convex && pos_valid {
+        candidates_pos
+    } else if !has_concave && neg_valid {
+        candidates_neg
+    } else if !has_convex && pos_valid {
+        candidates_pos
+    } else if planes.len() == 4 && adjacent_pairs.len() == 4 {
+        let mut best_convexity_split: Option<(f64, Vec<LocalCornerVertex>)> = None;
+        let mut best_fallback_split: Option<(f64, Vec<LocalCornerVertex>)> = None;
+        let mut single_collapse: Option<Point3> = None;
+        for a in 0..4usize {
+            for b in (a + 1)..4usize {
+                k.check_cancelled(OP)?;
+                let (Some(pa), Some(pb)) = (planes.get(a), planes.get(b)) else {
+                    continue;
+                };
+                if adjacent_pairs.contains(&ordered_sheet_pair(pa.sheet, pb.sheet)) {
+                    continue;
+                }
+                let mut others: Vec<LocalPlane> = Vec::new();
+                for idx in 0..4usize {
+                    if idx != a && idx != b {
+                        if let Some(&po) = planes.get(idx) {
+                            others.push(po);
+                        }
+                    }
+                }
+                let (Some(&po0), Some(&po1)) = (others.first(), others.get(1)) else {
+                    continue;
+                };
+                let Some((x0, _)) = solve_triple_point(*pa, *pb, po0)? else {
+                    continue;
+                };
+                let Some((x1, _)) = solve_triple_point(*pa, *pb, po1)? else {
+                    continue;
+                };
+                if x0.distance(x1) <= tol {
+                    single_collapse.get_or_insert_with(|| {
+                        Point3::new(
+                            0.5 * (x0.x + x1.x),
+                            0.5 * (x0.y + x1.y),
+                            0.5 * (x0.z + x1.z),
+                        )
+                    });
+                    continue;
+                }
+                let mut s0 = BTreeSet::new();
+                s0.insert(pa.sheet);
+                s0.insert(pb.sheet);
+                s0.insert(po0.sheet);
+                let mut s1 = BTreeSet::new();
+                s1.insert(pa.sheet);
+                s1.insert(pb.sheet);
+                s1.insert(po1.sheet);
+                let t0 = pa.sheet_tol.max(pb.sheet_tol).max(po0.sheet_tol).max(tol);
+                let t1 = pa.sheet_tol.max(pb.sheet_tol).max(po1.sheet_tol).max(tol);
+                let cand = vec![
+                    LocalCornerVertex {
+                        point: x0,
+                        sheets: s0,
+                        tolerance: t0,
+                    },
+                    LocalCornerVertex {
+                        point: x1,
+                        sheets: s1,
+                        tolerance: t1,
+                    },
+                ];
+                if !covers_adjacent_pairs(&cand) {
+                    continue;
+                }
+                let pair_conv = |s1_id: SheetId, s2_id: SheetId| -> i8 {
+                    edge_convexity
+                        .get(&ordered_sheet_pair(s1_id, s2_id))
+                        .copied()
+                        .unwrap_or(0)
+                };
+                let c1a = pair_conv(pa.sheet, po1.sheet);
+                let c1b = pair_conv(pb.sheet, po1.sheet);
+                let d_x0_po1 = po1.normal.dot(x0 - po1.point);
+                let b1 = po1.sheet_tol + tol * 20.0;
+                let po1_ok = !((c1a > 0 && c1b > 0 && d_x0_po1 > b1)
+                    || (c1a < 0 && c1b < 0 && d_x0_po1 < -b1));
+
+                let c0a = pair_conv(pa.sheet, po0.sheet);
+                let c0b = pair_conv(pb.sheet, po0.sheet);
+                let d_x1_po0 = po0.normal.dot(x1 - po0.point);
+                let b0 = po0.sheet_tol + tol * 20.0;
+                let po0_ok = !((c0a > 0 && c0b > 0 && d_x1_po0 > b0)
+                    || (c0a < 0 && c0b < 0 && d_x1_po0 < -b0));
+
+                let score = x0.distance(orig_point).max(x1.distance(orig_point));
+                if po0_ok
+                    && po1_ok
+                    && best_convexity_split
+                        .as_ref()
+                        .is_none_or(|(bs, _)| score < *bs)
+                {
+                    best_convexity_split = Some((score, cand.clone()));
+                }
+                if best_fallback_split
+                    .as_ref()
+                    .is_none_or(|(bs, _)| score < *bs)
+                {
+                    best_fallback_split = Some((score, cand));
+                }
+            }
+        }
+        if let Some((_, best)) = best_convexity_split {
+            best
+        } else if neg_valid {
+            candidates_neg
+        } else if pos_valid {
+            candidates_pos
+        } else if let Some((_, fb)) = best_fallback_split {
+            fb
+        } else if let Some(pt) = single_collapse {
+            return certify_single_corner_vertex(
+                k,
+                incident_sheets,
+                incident_curves,
+                first_sheet,
+                all_ids,
+                pt,
+                tol,
+            );
+        } else if let Some(paw_sol) = try_solve_paw_graph(
+            k,
+            &planes,
+            incident_sheets,
+            adjacent_pairs,
+            incident_curves,
+            first_sheet,
+            &all_ids,
+            tol,
+        )? {
+            return Ok(paw_sol);
+        } else if candidates_neg.len() >= 2 {
+            candidates_neg
+        } else if candidates_pos.len() >= 2 {
+            candidates_pos
+        } else {
+            return Err(failed(OffsetFailure::Defect {
+                why: "k >= 4 offset sheets neither concur nor form a valid local vertex graph",
+            }));
+        }
+    } else if neg_valid {
+        candidates_neg
+    } else if pos_valid {
+        candidates_pos
+    } else if candidates_neg.len() >= 2 {
         candidates_neg
     } else if candidates_pos.len() >= 2 {
         candidates_pos
@@ -1017,30 +1719,7 @@ pub fn solve_vertex_mitre(
     // Refine any split vertex touching curved sheets onto those sheets.
     for v in &mut kept_vertices {
         k.check_cancelled(OP)?;
-        let v_sheets: Vec<&PreparedSheet> = incident_sheets
-            .iter()
-            .copied()
-            .filter(|s| v.sheets.contains(&s.id))
-            .collect();
-        let all_planar = v_sheets
-            .iter()
-            .all(|s| matches!(s.base_surface.kind(), SurfaceKind::Plane(_)));
-        if all_planar {
-            let (max_d, max_surf_tol) = max_residual_on_sheets(k, &v_sheets, v.point, tol)?;
-            v.tolerance = max_d.max(max_surf_tol).max(tol);
-        } else {
-            let Some((refined, max_d)) =
-                refine_corner_on_sheets(k, &v_sheets, incident_curves, v.point, tol)?
-            else {
-                return Err(failed(OffsetFailure::NotCertified {
-                    face: first_sheet.source_face,
-                    distance: first_sheet.displacement,
-                }));
-            };
-            let max_surf_tol = v_sheets.iter().map(|s| s.tolerance).fold(0.0_f64, f64::max);
-            v.point = refined;
-            v.tolerance = max_d.max(max_surf_tol).max(tol);
-        }
+        refine_corner_vertex(k, v, incident_sheets, incident_curves, first_sheet, tol)?;
     }
 
     // Mint certified connecting edges for every non-adjacent pair of sheets sharing two distinct

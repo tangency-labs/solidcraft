@@ -160,10 +160,12 @@ fn issue_1453_shelled_cylinder_edges_are_exact() {
         fixed.largest_tolerance
     );
     assert_eq!(fixed.inner, 3, "floor circle, seam, rim circle");
-    // The floor and rim circles are exact. The seam, where the inner wall meets
-    // itself, has no exact intersection of two analytic copies (one cylinder twice),
-    // so it stays the marched B-spline, on the line x = 4, y = 0.
-    assert_eq!(fixed.exact, 2, "floor and rim are circles");
+    // In unified construction (#13827), the floor circle, seam line, and rim circle are all
+    // exact analytic curves (`Line` on the seam, `Ellipse` circles on floor and rim).
+    assert_eq!(
+        fixed.exact, 3,
+        "floor circle, seam line, and rim circle are exact"
+    );
     assert!(fixed.worst <= 1e-12, "inner edges on r 4: {}", fixed.worst);
     let got = fixed.volume.unwrap();
     assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
@@ -188,7 +190,10 @@ fn on_frustum(p: Point3) -> f64 {
 fn issue_1453_shelled_cone_edges_are_exact() {
     let fixed = shelled("issue_1453 cone", frustum, 10.0, -1.0, on_frustum, None);
     assert_eq!((fixed.edges, fixed.vertices), (6, 4));
-    assert_eq!(fixed.exact, 2, "floor and rim are circles");
+    assert_eq!(
+        fixed.exact, 3,
+        "floor circle, seam line, and rim circle are exact"
+    );
     assert!(
         fixed.worst <= 1e-12,
         "inner edges on the inner cone: {}",

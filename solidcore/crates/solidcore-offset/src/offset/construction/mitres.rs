@@ -45,6 +45,7 @@ use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{
     ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT,
 };
+use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::geom_utility::p2::ContinuityType;
@@ -52,10 +53,13 @@ use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
-use solidcore_kernel::math::{EFF_ZERO_SQRT, PI};
+use solidcore_kernel::math::{det, EFF_ZERO_SQRT, PI};
+use solidcore_kernel::nurbs::b_spline_curve::p1::BSplineCurve;
 use solidcore_kernel::nurbs::crv_adv::p1::CurveEnd;
+use solidcore_kernel::nurbs::crv_fit::p1::ParamMethod;
 use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
+use solidcore_kernel::surface::sphere::{Sphere, SphereOptions};
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
 use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::brep::p1 as bp1;
@@ -63,14 +67,17 @@ use solidcore_kernel::topology::{
     edge, edgeuse::p1 as eu1, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
 };
 
+use crate::offset::curve_on_surfaces::curve_on_surfaces;
+
 use self::edges::{
-    build_step_wall_surface, classify_edge_pair, edgeuse_vertices, expected_edge_midpoint,
-    expected_edge_point, is_lamina_edge, offset_edge_curve, orient_trimmed_curve,
-    select_curve_for_endpoints, sharp_edge_tangent_line, sharp_mitre_curves,
-    trim_curve_between_points, StepWallSurface,
+    build_step_wall_surface, classify_edge_pair, edge_pair_convexity, edgeuse_vertices,
+    eval_binormal_along_eu, expected_edge_midpoint, expected_edge_point, is_lamina_edge,
+    offset_edge_curve, orient_trimmed_curve, select_curve_for_endpoints, sharp_edge_tangent_line,
+    sharp_mitre_curves, trim_curve_between_points, StepWallSurface,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
-use self::vertices::solve_vertex_mitre;
+use self::verify::surface_for_incidence_proof;
+use self::vertices::solve_vertex_mitre_with_convexity;
 
 pub use self::verify::{ClosednessDefect, ClosednessReport};
 
@@ -375,6 +382,7 @@ impl RawOffsetSurface {
 /// by it too).
 pub(super) const OP: &str = "offset::construction::mitres";
 
+#[track_caller]
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
 }
@@ -382,6 +390,176 @@ fn failed(reason: OffsetFailure) -> SolidError {
 /// Extends exact analytic [`CurveKind::Line`] segments by `reach` at both ends and promotes
 /// partial circular arcs to full `0..360°` circles so candidate curves reach shifted corner
 /// vertices prior to [`select_curve_for_endpoints`] and [`trim_curve_between_points`].
+#[allow(clippy::too_many_arguments)]
+fn trim_or_extend_step_rail(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+    p_start: Point3,
+    p_end: Point3,
+    expected_mid: Point3,
+    sheet: Option<&PreparedSheet>,
+    rail_tol: f64,
+) -> Result<(Curve, Extent1d, f64)> {
+    let (trimmed, trimmed_ivl) =
+        trim_curve_between_points(k, curve, ivl, p_start, p_end, Some(expected_mid), rail_tol)?;
+    let c0 = trimmed.evaluate_point(k, trimmed_ivl.min())?;
+    let c1 = trimmed.evaluate_point(k, trimmed_ivl.max())?;
+    let need_start = c0.distance(p_start) > rail_tol;
+    let need_end = c1.distance(p_end) > rail_tol;
+    if !need_start && !need_end {
+        return Ok((trimmed, trimmed_ivl, rail_tol));
+    }
+    let Some(sh) = sheet else {
+        return Ok((trimmed, trimmed_ivl, rail_tol));
+    };
+    if !matches!(trimmed.kind(), CurveKind::BSpline(_)) {
+        let reach = c0.distance(p_start).max(c1.distance(p_end)) * 2.0 + 1.0;
+        let (ext, ext_ivl) = extend_offset_candidate(k, &trimmed, trimmed_ivl, reach)?;
+        let (re_c, re_ivl) = trim_curve_between_points(
+            k,
+            &ext,
+            ext_ivl,
+            p_start,
+            p_end,
+            Some(expected_mid),
+            rail_tol,
+        )?;
+        let rc0 = re_c.evaluate_point(k, re_ivl.min())?;
+        let rc1 = re_c.evaluate_point(k, re_ivl.max())?;
+        if rc0.distance(p_start) <= rail_tol && rc1.distance(p_end) <= rail_tol {
+            let proof = surface_for_incidence_proof(k, &sh.extended_surface)?
+                .unwrap_or_else(|| sh.extended_surface.clone());
+            if curve_on_surfaces(k, &re_c, re_ivl, [&proof, &proof], rail_tol)? {
+                return Ok((re_c, re_ivl, rail_tol));
+            }
+        }
+        return Ok((trimmed, trimmed_ivl, rail_tol));
+    }
+
+    let surf = &sh.extended_surface;
+    let proof = surface_for_incidence_proof(k, surf)?.unwrap_or_else(|| surf.clone());
+    let eval_surf = if surf.offset_definition().is_some() {
+        &proof
+    } else {
+        surf
+    };
+    let dom = eval_surf.natural_uv_domain_with_nurb(k)?;
+    let solve_tol = (sh.tolerance + rail_tol).max(1e-3);
+    let solve_uv = |pt: Point3| -> Result<Option<Point2>> {
+        let sols = eval_surf.global_point_solve::<NoObject>(
+            k,
+            None,
+            &dom,
+            SolverOperation::Minimize,
+            pt,
+            solve_tol,
+            None,
+            SolutionRequested::Single,
+        )?;
+        let Some(sol) = sols.as_slice().first() else {
+            return Ok(None);
+        };
+        Ok(Some(Point2::new(sol.start.param(0)?, sol.start.param(1)?)))
+    };
+
+    let (Some(uv_0), Some(uv_1)) = (solve_uv(c0)?, solve_uv(c1)?) else {
+        return Ok((trimmed, trimmed_ivl, rail_tol));
+    };
+    let uv_s = if need_start {
+        let Some(uv) = solve_uv(p_start)? else {
+            return Ok((trimmed, trimmed_ivl, rail_tol));
+        };
+        uv
+    } else {
+        uv_0
+    };
+    let uv_e = if need_end {
+        let Some(uv) = solve_uv(p_end)? else {
+            return Ok((trimmed, trimmed_ivl, rail_tol));
+        };
+        uv
+    } else {
+        uv_1
+    };
+
+    let base_tol = (sh.tolerance + rail_tol).max(2e-6);
+    let mut mid_pts = Vec::new();
+    for i in 0..=16usize {
+        let f = i as f64 / 16.0;
+        mid_pts.push(trimmed.evaluate_point(k, trimmed_ivl.evaluate(f))?);
+    }
+    let mid_base = BSplineCurve::interpolate_points(
+        &mid_pts,
+        None,
+        3,
+        None,
+        None,
+        false,
+        ParamMethod::ChordLength,
+    )?;
+    let join_tol = solve_tol.max(1e-3);
+    for ext_steps in [8usize, 16usize, 32usize] {
+        let mut combined = mid_base.clone();
+        if need_start {
+            let mut start_pts = Vec::new();
+            start_pts.push(p_start);
+            for i in 1..ext_steps {
+                let f = i as f64 / ext_steps as f64;
+                let uv = Point2::new(
+                    uv_s.x + (uv_0.x - uv_s.x) * f,
+                    uv_s.y + (uv_0.y - uv_s.y) * f,
+                );
+                start_pts.push(eval_surf.evaluate_point(k, uv)?);
+            }
+            start_pts.push(c0);
+            let mut start_bsp = BSplineCurve::interpolate_points(
+                &start_pts,
+                None,
+                3,
+                None,
+                None,
+                false,
+                ParamMethod::ChordLength,
+            )?;
+            start_bsp.join_with(k, true, &mut combined, false, Some(join_tol))?;
+            combined = start_bsp;
+        }
+        if need_end {
+            let mut end_pts = Vec::new();
+            end_pts.push(c1);
+            for i in 1..ext_steps {
+                let f = i as f64 / ext_steps as f64;
+                let uv = Point2::new(
+                    uv_1.x + (uv_e.x - uv_1.x) * f,
+                    uv_1.y + (uv_e.y - uv_1.y) * f,
+                );
+                end_pts.push(eval_surf.evaluate_point(k, uv)?);
+            }
+            end_pts.push(p_end);
+            let mut end_bsp = BSplineCurve::interpolate_points(
+                &end_pts,
+                None,
+                3,
+                None,
+                None,
+                false,
+                ParamMethod::ChordLength,
+            )?;
+            combined.join_with(k, true, &mut end_bsp, false, Some(join_tol))?;
+        }
+        let ext_curve = Curve::from(combined);
+        let ext_ivl = ext_curve.natural_interval();
+        for mult in [1.0, 2.0, 4.0, 8.0] {
+            let cand_tol = (base_tol * mult).min(1e-3);
+            if curve_on_surfaces(k, &ext_curve, ext_ivl, [&proof, &proof], cand_tol)? {
+                return Ok((ext_curve, ext_ivl, rail_tol.max(cand_tol)));
+            }
+        }
+    }
+    Ok((trimmed, trimmed_ivl, rail_tol))
+}
+
 fn extend_offset_candidate(
     k: &Kernel,
     curve: &Curve,
@@ -569,6 +747,23 @@ struct PendingSharedEdge {
     candidates: Vec<(Curve, Extent1d)>,
 }
 
+/// Pending spherical apex cap replacing the sharp apex of an outward-opening pointed cone.
+#[derive(Debug, Clone)]
+struct PendingApexCap {
+    sheet_id: SheetId,
+    corner_key: CornerKey,
+    v_apex: VertexId,
+    apex_pt: Point3,
+    u_axis: Vec3,
+    alpha_deg: f64,
+    radius: f64,
+    r_tan: f64,
+    c_tan: Point3,
+    v_tan_id: Option<MitreVertexId>,
+    cap_x: Option<Vec3>,
+    cap_edge_on_cone: Option<(MitreEdgeId, EdgeDirection)>,
+}
+
 /// Pending step wall connecting two rails (`sheet_a` and `sheet_b`) along an original edge.
 #[derive(Debug, Clone)]
 struct PendingStepWall {
@@ -598,15 +793,25 @@ struct PendingStepWall {
 struct SpineContraction {
     ufs: BTreeMap<SheetSide, VertexUnion>,
     across_partner: BTreeMap<(SheetSide, EdgeuseId), EdgeuseId>,
+    across_step_partner: BTreeMap<(SheetSide, EdgeuseId), EdgeuseId>,
+    across_spine_face: BTreeMap<(SheetSide, EdgeuseId), FaceId>,
     collapsed_eus: BTreeSet<(SheetSide, EdgeuseId)>,
 }
 
-fn contract_spine_faces(brep: &Brep, plan: &SheetPlan) -> Result<SpineContraction> {
+fn contract_spine_faces(
+    k: &Kernel,
+    brep: &mut Brep,
+    plan: &SheetPlan,
+    options: &MitreOptions,
+) -> Result<SpineContraction> {
     let mut ufs: BTreeMap<SheetSide, VertexUnion> = BTreeMap::new();
     let mut across_partner: BTreeMap<(SheetSide, EdgeuseId), EdgeuseId> = BTreeMap::new();
+    let mut across_step_partner: BTreeMap<(SheetSide, EdgeuseId), EdgeuseId> = BTreeMap::new();
+    let mut across_spine_face: BTreeMap<(SheetSide, EdgeuseId), FaceId> = BTreeMap::new();
     let mut collapsed_eus: BTreeSet<(SheetSide, EdgeuseId)> = BTreeSet::new();
 
     for &(spine_face, side) in &plan.spine_faces {
+        k.check_cancelled(OP)?;
         let Some(fu) = solidcore_kernel::topology::face::p2::outer_faceuse(brep, spine_face)?
             .or(brep.face(spine_face)?.faceuse)
         else {
@@ -620,7 +825,9 @@ fn contract_spine_faces(brep: &Brep, plan: &SheetPlan) -> Result<SpineContractio
             }
         });
 
-        let mut surviving_rails: Vec<(EdgeuseId, FaceId)> = Vec::new();
+        let mut cross_section_pairs: Vec<(VertexId, VertexId)> = Vec::new();
+        let mut surviving_rails: Vec<(EdgeuseId, EdgeuseId, FaceId, VertexId, VertexId)> =
+            Vec::new();
         let loopuses = brep.faceuse(fu)?.loopuses.clone();
         for lu in loopuses {
             if !loopuse::is_edge_loopuse(brep, lu)? {
@@ -647,37 +854,153 @@ fn contract_spine_faces(brep: &Brep, plan: &SheetPlan) -> Result<SpineContractio
                 };
 
                 if is_cross_section_arc {
-                    uf_union(&mut ufs, side, vs, ve);
+                    cross_section_pairs.push((vs, ve));
                     collapsed_eus.insert((side, eu));
                     collapsed_eus.insert((side, rad));
                     if let Some(m) = eu1::mate(brep, rad)? {
                         collapsed_eus.insert((side, m));
                     }
                 } else if other_face != spine_face {
-                    surviving_rails.push((rad, other_face));
+                    surviving_rails.push((eu, rad, other_face, vs, ve));
                 }
             }
         }
 
-        if surviving_rails.len() == 2 {
-            if let (Some(&(rad_a, _)), Some(&(rad_b, _))) =
+        if surviving_rails.len() > 2 {
+            let cos_thresh = det::cos(options.tangency_tol_rad.abs());
+            let mut tangent_rails = Vec::new();
+            let mut sharp_ends = Vec::new();
+            for &(eu, rad, other_face, vs, ve) in &surviving_rails {
+                let eu_other = plan
+                    .by_face
+                    .get(&(other_face, side))
+                    .and_then(|sid| plan.sheets.get(sid.0))
+                    .map_or(Ok(rad), |sh| -> Result<EdgeuseId> {
+                        if eu1::faceuse(brep, rad)? == Some(sh.source_faceuse) {
+                            Ok(rad)
+                        } else {
+                            Ok(eu1::mate(brep, rad)?.unwrap_or(rad))
+                        }
+                    })?;
+                let n_spine = eval_binormal_along_eu(k, brep, eu, 0.5)?
+                    .face_normal
+                    .unitize()?;
+                let n_other = eval_binormal_along_eu(k, brep, eu_other, 0.5)?
+                    .face_normal
+                    .unitize()?;
+                if n_spine.dot(n_other) >= cos_thresh {
+                    tangent_rails.push((eu, rad, other_face, vs, ve));
+                } else {
+                    sharp_ends.push((eu, rad, other_face, vs, ve));
+                }
+            }
+            if tangent_rails.len() == 2 {
+                for (eu, rad, _, vs, ve) in sharp_ends {
+                    cross_section_pairs.push((vs, ve));
+                    collapsed_eus.insert((side, eu));
+                    collapsed_eus.insert((side, rad));
+                    if let Some(m) = eu1::mate(brep, rad)? {
+                        collapsed_eus.insert((side, m));
+                    }
+                }
+                surviving_rails = tangent_rails;
+            }
+        }
+
+        // In a 4-edge fillet strip (e.g. a toroidal or spline round in a chain of rounds) where
+        // one cross-section arc is already known (shared with another spine face or perpendicular
+        // to the spine axis) and the other end meets a tangent surviving face, the unique edge
+        // vertex-disjoint from the known cross-section arc is the opposite cross-section arc.
+        if surviving_rails.len() == 3 && cross_section_pairs.len() == 1 {
+            if let Some(&(c0, c1)) = cross_section_pairs.first() {
+                let mut adjacent = Vec::new();
+                let mut opposite = Vec::new();
+                for &rail in &surviving_rails {
+                    let (_, _, _, vs, ve) = rail;
+                    if vs == c0 || vs == c1 || ve == c0 || ve == c1 {
+                        adjacent.push(rail);
+                    } else {
+                        opposite.push(rail);
+                    }
+                }
+                if adjacent.len() == 2 && opposite.len() == 1 {
+                    for (eu, rad, _, vs, ve) in opposite {
+                        cross_section_pairs.push((vs, ve));
+                        collapsed_eus.insert((side, eu));
+                        collapsed_eus.insert((side, rad));
+                        if let Some(m) = eu1::mate(brep, rad)? {
+                            collapsed_eus.insert((side, m));
+                        }
+                    }
+                    surviving_rails = adjacent;
+                }
+            }
+        }
+
+        let is_antiparallel_plane_spine = if surviving_rails.len() == 2 {
+            if let (Some(&(_, _, face_a, _, _)), Some(&(_, _, face_b, _, _))) =
                 (surviving_rails.first(), surviving_rails.get(1))
             {
-                let (a0, a1) = edgeuse_vertices(brep, rad_a)?;
-                let (b0, b1) = edgeuse_vertices(brep, rad_b)?;
-                let pa0 = brep.vertex(a0)?.point;
-                let pa1 = brep.vertex(a1)?.point;
-                let pb0 = brep.vertex(b0)?.point;
-                let pb1 = brep.vertex(b1)?.point;
-                if pa0.distance(pb1) + pa1.distance(pb0) <= pa0.distance(pb0) + pa1.distance(pb1) {
-                    uf_union(&mut ufs, side, a0, b1);
-                    uf_union(&mut ufs, side, a1, b0);
-                } else {
-                    uf_union(&mut ufs, side, a0, b0);
-                    uf_union(&mut ufs, side, a1, b1);
+                let sh_a = plan
+                    .by_face
+                    .get(&(face_a, side))
+                    .and_then(|sid| plan.sheets.get(sid.0));
+                let sh_b = plan
+                    .by_face
+                    .get(&(face_b, side))
+                    .and_then(|sid| plan.sheets.get(sid.0));
+                match (sh_a, sh_b) {
+                    (Some(sa), Some(sb)) => {
+                        match (sheets::sheet_plane(sa), sheets::sheet_plane(sb)) {
+                            // `sheet_plane` already returns the outward-oriented normal (`source_fu_opposite` applied).
+                            (Some((_, na)), Some((_, nb))) => na.dot(nb) < -0.999,
+                            _ => false,
+                        }
+                    }
+                    _ => false,
                 }
-                across_partner.insert((side, rad_a), rad_b);
-                across_partner.insert((side, rad_b), rad_a);
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if is_antiparallel_plane_spine {
+            if let (Some(&(_, rad_a, _, _, _)), Some(&(_, rad_b, _, _, _))) =
+                (surviving_rails.first(), surviving_rails.get(1))
+            {
+                across_step_partner.insert((side, rad_a), rad_b);
+                across_step_partner.insert((side, rad_b), rad_a);
+            }
+        } else {
+            for &(vs, ve) in &cross_section_pairs {
+                uf_union(&mut ufs, side, vs, ve);
+            }
+            if surviving_rails.len() == 2 {
+                if let (Some(&(_, rad_a, _, _, _)), Some(&(_, rad_b, _, _, _))) =
+                    (surviving_rails.first(), surviving_rails.get(1))
+                {
+                    let (a0, a1) = edgeuse_vertices(brep, rad_a)?;
+                    let (b0, b1) = edgeuse_vertices(brep, rad_b)?;
+                    let pa0 = brep.vertex(a0)?.point;
+                    let pa1 = brep.vertex(a1)?.point;
+                    let pb0 = brep.vertex(b0)?.point;
+                    let pb1 = brep.vertex(b1)?.point;
+                    if pa0.distance(pb1) + pa1.distance(pb0)
+                        <= pa0.distance(pb0) + pa1.distance(pb1)
+                    {
+                        uf_union(&mut ufs, side, a0, b1);
+                        uf_union(&mut ufs, side, a1, b0);
+                    } else {
+                        uf_union(&mut ufs, side, a0, b0);
+                        uf_union(&mut ufs, side, a1, b1);
+                    }
+                    across_partner.insert((side, rad_a), rad_b);
+                    across_partner.insert((side, rad_b), rad_a);
+                    across_spine_face.insert((side, rad_a), spine_face);
+                    across_spine_face.insert((side, rad_b), spine_face);
+                }
             }
         }
     }
@@ -685,6 +1008,8 @@ fn contract_spine_faces(brep: &Brep, plan: &SheetPlan) -> Result<SpineContractio
     Ok(SpineContraction {
         ufs,
         across_partner,
+        across_step_partner,
+        across_spine_face,
         collapsed_eus,
     })
 }
@@ -759,6 +1084,16 @@ fn find_unique_splice_path(
         }
     }
 
+    if found.is_none() && std::env::var_os("DIAG_OPS").is_some() {
+        let sid_adj: Vec<_> = adj
+            .iter()
+            .filter(|((s, _), _)| *s == sid)
+            .map(|((_, v), list)| (v, list))
+            .collect();
+        eprintln!(
+            "DIAG_OPS missing splice path: sid={sid:?} start={start:?} goal={goal:?} adj={sid_adj:?}"
+        );
+    }
     found.ok_or_else(|| {
         failed(OffsetFailure::Defect {
             why: "missing vertex-graph splice path in offset sheet loop",
@@ -792,6 +1127,36 @@ fn step_wall_outward_reversed(
     );
     let surf_nat_n = surface_normal_near(k, wall_surf, wall_dom, wall_mid, tol)?;
     Ok(surf_nat_n.dot(loop_outward_n) < 0.0)
+}
+
+fn face_has_lamina_edge(brep: &Brep, face: FaceId) -> Result<bool> {
+    let Some(fu) = solidcore_kernel::topology::face::p2::outer_faceuse(brep, face)?
+        .or(brep.face(face)?.faceuse)
+    else {
+        return Ok(false);
+    };
+    for lu in brep.faceuse(fu)?.loopuses.clone() {
+        if !loopuse::is_edge_loopuse(brep, lu)? {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(brep, lu)? {
+            if is_lamina_edge(brep, eu)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn analytic_collapse_radius(brep: &Brep, face: FaceId) -> Option<f64> {
+    let surf = brep.face(face).ok()?.surface.as_ref()?;
+    match surf.kind() {
+        SurfaceKind::Cone(cone) if cone.is_cylinder() => Some(cone.bot_radius().abs()),
+        SurfaceKind::Sphere(s) => Some(s.radius.abs()),
+        SurfaceKind::BallPatch(b) => Some(b.radius().abs()),
+        SurfaceKind::Torus(t) => Some(t.minor_radius().abs()),
+        _ => None,
+    }
 }
 
 /// The natural unit normal of `surf` at the point of `dom` nearest `p` (a plane's own normal).
@@ -955,21 +1320,47 @@ pub(crate) fn assemble_raw_offset_surface(
     // 1. Stage S1: exact analytic & certified B-spline offset sheets.
     let plan = build_offset_sheets(k, brep, spec, options)?;
 
-    // Refuse outward pointed cones whose zero-radius pole opens into a rim requiring ApexCap.
-    for sheet in &plan.sheets {
-        if let SurfaceKind::Cone(cone) = sheet.source_surface.kind() {
-            if (cone.bot_radius().abs() <= tol || cone.top_radius().abs() <= tol)
-                && sheet.displacement > tol
+    if let OffsetSpec::Thicken { d1, d2 } = *spec {
+        for &(spine_face, side) in &plan.spine_faces {
+            if plan.sheets.iter().all(|s| s.side != side) || face_has_lamina_edge(brep, spine_face)?
             {
-                return Err(failed(OffsetFailure::Defect {
-                    why: "outward cone apex cap is not yet supported in Stage S2",
-                }));
+                let side_d = match side {
+                    SheetSide::Forward => d1.max(d2),
+                    SheetSide::Reversed => d1.min(d2),
+                };
+                let radius =
+                    analytic_collapse_radius(brep, spine_face).unwrap_or_else(|| side_d.abs());
+                return Err(Failure::new(
+                    OP,
+                    OffsetFailure::Collapses {
+                        face: spine_face,
+                        distance: side_d,
+                        radius,
+                    },
+                )
+                .into_error());
+            }
+        }
+        for sheet in &plan.sheets {
+            if sheet.class == SheetClass::Inverted && face_has_lamina_edge(brep, sheet.source_face)?
+            {
+                if let Some(radius) = analytic_collapse_radius(brep, sheet.source_face) {
+                    return Err(Failure::new(
+                        OP,
+                        OffsetFailure::Collapses {
+                            face: sheet.source_face,
+                            distance: sheet.displacement,
+                            radius,
+                        },
+                    )
+                    .into_error());
+                }
             }
         }
     }
 
     // 2. Contract Spine faces (r + d = 0) per side so surviving neighbours mitre directly.
-    let mut spine = contract_spine_faces(brep, &plan)?;
+    let mut spine = contract_spine_faces(k, brep, &plan, options)?;
 
     // 3. Collect all loops of every surviving input faceuse before building edges.
     let mut sheet_input_loops: Vec<(SheetId, bool, Vec<EdgeuseId>)> = Vec::new();
@@ -995,6 +1386,96 @@ pub(crate) fn assemble_raw_offset_surface(
                 }
             }
         }
+    }
+
+    // 3b. Detect outward-opening pointed cones requiring an `ApexCap` spherical cap.
+    let mut apex_caps: Vec<PendingApexCap> = Vec::new();
+    for sheet in &plan.sheets {
+        k.check_cancelled(OP)?;
+        if sheet.class != SheetClass::Regular || sheet.displacement.abs() <= tol {
+            continue;
+        }
+        let SurfaceKind::Cone(cone) = sheet.source_surface.kind() else {
+            continue;
+        };
+        if cone.is_cylinder() {
+            continue;
+        }
+        let (z_min, z_max) = sheets::cone_axial_span(k, cone, tol)?;
+        let r_min = cone.radius(z_min);
+        let r_max = cone.radius(z_max);
+        if (r_min <= tol) == (r_max <= tol) {
+            continue;
+        }
+        let apex_at_min = r_min <= tol;
+        let z_apex = if apex_at_min { z_min } else { z_max };
+        let signed_surf_d = if sheet.source_fu_opposite {
+            -sheet.displacement
+        } else {
+            sheet.displacement
+        };
+        let alpha_deg = cone.semi_angle_deg.abs();
+        let alpha_rad = alpha_deg * PI / 180.0;
+        let cos_a = det::cos(alpha_rad);
+        let sin_a = det::sin(alpha_rad);
+        let dr = cos_a * sheets::cone_offset_sign(cone) * signed_surf_d;
+        if dr <= tol {
+            continue;
+        }
+
+        let z_axis = cone.rev.position.z_axis().unitize()?;
+        let u_axis = if apex_at_min { z_axis } else { -z_axis };
+        let apex_pt = cone.rev.position.origin() + z_axis * z_apex;
+
+        let mut found_v_apex: Option<(f64, VertexId)> = None;
+        for &(sid, _, ref eus) in &sheet_input_loops {
+            if sid != sheet.id {
+                continue;
+            }
+            for &eu in eus {
+                let (vs, ve) = edgeuse_vertices(brep, eu)?;
+                for v in [vs, ve] {
+                    let v_pt = brep.vertex(v)?.point;
+                    let v_tol = tol.max(vertex::tolerance(brep, v)?);
+                    let dist = v_pt.distance(apex_pt);
+                    if dist <= v_tol && found_v_apex.is_none_or(|(best_d, _)| dist < best_d) {
+                        found_v_apex = Some((dist, v));
+                    }
+                }
+            }
+        }
+        let Some((_, v_apex)) = found_v_apex else {
+            return Err(failed(OffsetFailure::Defect {
+                why: "outward cone apex cap is not yet supported in Stage S2",
+            }));
+        };
+        if vertex::edges(brep, v_apex, None)?.len() != 1 {
+            return Err(failed(OffsetFailure::Defect {
+                why: "outward cone apex cap is not yet supported in Stage S2",
+            }));
+        }
+
+        let radius = sheet.displacement.abs();
+        let c_tan = apex_pt - u_axis * (radius * sin_a);
+        let ckey = CornerKey {
+            vertex: uf_find(&mut spine.ufs, sheet.side, v_apex),
+            side: sheet.side,
+            disp_cluster: None,
+        };
+        apex_caps.push(PendingApexCap {
+            sheet_id: sheet.id,
+            corner_key: ckey,
+            v_apex,
+            apex_pt,
+            u_axis,
+            alpha_deg,
+            radius,
+            r_tan: dr,
+            c_tan,
+            v_tan_id: None,
+            cap_x: None,
+            cap_edge_on_cone: None,
+        });
     }
 
     // 4. First pass: detect step-wall corners in non-thicken mode so we build tolerance-merged
@@ -1072,6 +1553,8 @@ pub(crate) fn assemble_raw_offset_surface(
     let mut eu_binding: BTreeMap<(SheetId, EdgeuseId), OrientedEdge> = BTreeMap::new();
     let mut seen_pairs: BTreeSet<(SheetSide, EdgeuseId, EdgeuseId)> = BTreeSet::new();
     let mut vertex_adj_pairs: BTreeMap<CornerKey, BTreeSet<(SheetId, SheetId)>> = BTreeMap::new();
+    let mut vertex_pair_convexity: BTreeMap<CornerKey, BTreeMap<(SheetId, SheetId), i8>> =
+        BTreeMap::new();
     let mut vertex_sheets: BTreeMap<CornerKey, BTreeSet<SheetId>> = BTreeMap::new();
 
     // 5. Second pass: build every edge curve and step wall.
@@ -1196,7 +1679,12 @@ pub(crate) fn assemble_raw_offset_surface(
 
             // Manifold (or across-spine) edge between two sheets on the same `SheetSide`.
             let is_across_spine = spine.across_partner.contains_key(&(sheet_a.side, eu_a));
+            let is_across_spine_step = spine
+                .across_step_partner
+                .contains_key(&(sheet_a.side, eu_a));
             let partner_eu = if let Some(&p) = spine.across_partner.get(&(sheet_a.side, eu_a)) {
+                Some(p)
+            } else if let Some(&p) = spine.across_step_partner.get(&(sheet_a.side, eu_a)) {
                 Some(p)
             } else {
                 eu1::radial(brep, eu_a)?
@@ -1230,6 +1718,8 @@ pub(crate) fn assemble_raw_offset_surface(
 
             let kind = if is_across_spine {
                 MitreKind::AcrossSpine
+            } else if is_across_spine_step {
+                MitreKind::StepWall
             } else {
                 classify_edge_pair(k, brep, eu_a, eu_b, &sheet_a, &sheet_b, tol, options)?
             };
@@ -1241,8 +1731,18 @@ pub(crate) fn assemble_raw_offset_surface(
             if kind == MitreKind::StepWall {
                 let off_a = offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?;
                 let off_b_opp = offset_edge_curve(k, brep, eu_b, &sheet_b, tol)?;
+                let (vs_b, ve_b) = edgeuse_vertices(brep, eu_b)?;
+                let flip_b = if is_across_spine_step {
+                    let pa0 = brep.vertex(vs)?.point;
+                    let pa1 = brep.vertex(ve)?.point;
+                    let pb0 = brep.vertex(vs_b)?.point;
+                    let pb1 = brep.vertex(ve_b)?.point;
+                    pa0.distance(pb1) + pa1.distance(pb0) <= pa0.distance(pb0) + pa1.distance(pb1)
+                } else {
+                    true
+                };
                 let (rail_b_raw, rail_b_raw_ivl) =
-                    orient_trimmed_curve(k, off_b_opp.curve, off_b_opp.interval, true)?;
+                    orient_trimmed_curve(k, off_b_opp.curve, off_b_opp.interval, flip_b)?;
                 let rail_a_mid = off_a
                     .curve
                     .evaluate_point(k, off_a.interval.evaluate(0.5))?;
@@ -1274,8 +1774,20 @@ pub(crate) fn assemble_raw_offset_surface(
                 };
                 let va_s = step_key(cvs, sheet_a.displacement);
                 let va_e = step_key(cve, sheet_a.displacement);
-                let vb_s = step_key(cvs, sheet_b.displacement);
-                let vb_e = step_key(cve, sheet_b.displacement);
+                let (vb_s, vb_e) = if is_across_spine_step {
+                    let (vb_s_v, vb_e_v) = if flip_b { (ve_b, vs_b) } else { (vs_b, ve_b) };
+                    let cvb_s = uf_find(&mut spine.ufs, sheet_a.side, vb_s_v);
+                    let cvb_e = uf_find(&mut spine.ufs, sheet_a.side, vb_e_v);
+                    (
+                        step_key(cvb_s, sheet_b.displacement),
+                        step_key(cvb_e, sheet_b.displacement),
+                    )
+                } else {
+                    (
+                        step_key(cvs, sheet_b.displacement),
+                        step_key(cve, sheet_b.displacement),
+                    )
+                };
 
                 vertex_sheets.entry(va_s).or_default().insert(sid_a);
                 vertex_sheets.entry(va_e).or_default().insert(sid_a);
@@ -1293,7 +1805,11 @@ pub(crate) fn assemble_raw_offset_surface(
                     (sid_b, eu_b),
                     OrientedEdge {
                         edge: rail_b_id,
-                        direction: EdgeDirection::Reversed,
+                        direction: if flip_b {
+                            EdgeDirection::Reversed
+                        } else {
+                            EdgeDirection::Forward
+                        },
                     },
                 );
 
@@ -1322,7 +1838,7 @@ pub(crate) fn assemble_raw_offset_surface(
             }
 
             // Shared mitre edge (`Sharp`, `AcrossSpine`, `TangentSame`, or `Seam`).
-            let expected_mid = expected_edge_midpoint(
+            let mut expected_mid = expected_edge_midpoint(
                 k,
                 brep,
                 eu_a,
@@ -1364,20 +1880,85 @@ pub(crate) fn assemble_raw_offset_surface(
             };
             let (candidates, edge_tol) = match kind {
                 MitreKind::Sharp | MitreKind::AcrossSpine => {
-                    let p0 = brep.vertex(vs)?.point;
-                    let p1 = brep.vertex(ve)?.point;
-                    let span = p0.distance(p1).max(1.0);
-                    let cands = sharp_mitre_curves(
-                        k,
-                        &sheet_a,
-                        &sheet_b,
-                        expected_mid,
-                        span,
-                        tol,
-                        options,
-                    )?;
-                    let etol = sheet_a.tolerance.max(sheet_b.tolerance).max(tol);
-                    (cands, etol)
+                    if kind == MitreKind::Sharp
+                        && sheet_a.displacement == 0.0
+                        && sheet_b.displacement == 0.0
+                    {
+                        let off = offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?;
+                        (vec![(off.curve, off.interval)], off.tolerance.max(tol))
+                    } else {
+                        let p0 = brep.vertex(vs)?.point;
+                        let p1 = brep.vertex(ve)?.point;
+                        let span = p0.distance(p1).max(1.0);
+                        let cands = if kind == MitreKind::Sharp {
+                            if let Some((open_cands, open_mid)) =
+                                edges::tangent_curved_open_mitre_curves(
+                                    k, brep, eu_a, eu_b, &sheet_a, &sheet_b, tol, options,
+                                )?
+                            {
+                                expected_mid = open_mid;
+                                open_cands
+                            } else {
+                                sharp_mitre_curves(
+                                    k,
+                                    &sheet_a,
+                                    &sheet_b,
+                                    expected_mid,
+                                    span,
+                                    tol,
+                                    options,
+                                )?
+                            }
+                        } else {
+                            match sharp_mitre_curves(
+                                k,
+                                &sheet_a,
+                                &sheet_b,
+                                expected_mid,
+                                span,
+                                tol,
+                                options,
+                            ) {
+                                Ok(cands) => cands,
+                                Err(err)
+                                    if matches!(
+                                        err.failure().map(|f| &f.reason),
+                                        Some(solidcore_kernel::error::Reason::Offset(
+                                            OffsetFailure::FacesApart { .. }
+                                        ))
+                                    ) =>
+                                {
+                                    if let Some(spine_face) = spine
+                                        .across_spine_face
+                                        .get(&(sheet_a.side, eu_a))
+                                        .or_else(|| {
+                                            spine.across_spine_face.get(&(sheet_a.side, eu_b_raw))
+                                        })
+                                        .copied()
+                                    {
+                                        let d = if sheet_a.displacement == 0.0 {
+                                            sheet_b.displacement
+                                        } else {
+                                            sheet_a.displacement
+                                        };
+                                        return Err(Failure::new(
+                                            OP,
+                                            OffsetFailure::Collapses {
+                                                face: spine_face,
+                                                distance: d,
+                                                radius: d.abs(),
+                                            },
+                                        )
+                                        .into_error());
+                                    }
+                                    return Err(err);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        };
+                        let etol = sheet_a.tolerance.max(sheet_b.tolerance).max(tol);
+                        (cands, etol)
+                    }
                 }
                 MitreKind::TangentSame
                 | MitreKind::Seam
@@ -1385,12 +1966,114 @@ pub(crate) fn assemble_raw_offset_surface(
                 | MitreKind::VertexGraph
                 | MitreKind::ApexCap
                 | MitreKind::CornerStep => {
-                    let off = offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?;
-                    let reach = sheet_a
-                        .extension_margin
-                        .max(sheet_b.extension_margin)
-                        .max(tol * 100.0)
-                        * 4.0;
+                    let ball_uses_b = kind == MitreKind::TangentSame
+                        && matches!(sheet_a.base_surface.kind(), SurfaceKind::BallPatch(_))
+                        && matches!(
+                            sheet_b.base_surface.kind(),
+                            SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
+                        );
+                    let mut off = if ball_uses_b {
+                        let off_b = offset_edge_curve(k, brep, eu_b, &sheet_b, tol)?;
+                        let rev = eu1::orientation(brep, eu_a)? != eu1::orientation(brep, eu_b)?;
+                        let (curve, interval) =
+                            orient_trimmed_curve(k, off_b.curve, off_b.interval, rev)?;
+                        edges::OffsetEdgeCurve {
+                            curve,
+                            interval,
+                            tolerance: off_b.tolerance,
+                        }
+                    } else {
+                        offset_edge_curve(k, brep, eu_a, &sheet_a, tol)?
+                    };
+                    if kind == MitreKind::TangentSame {
+                        let ps_a = match surface_for_incidence_proof(k, &sheet_a.extended_surface)?
+                        {
+                            Some(s) => Some(s),
+                            None => surface_for_incidence_proof(k, &sheet_a.base_surface)?,
+                        };
+                        let ps_b = match surface_for_incidence_proof(k, &sheet_b.extended_surface)?
+                        {
+                            Some(s) => Some(s),
+                            None => surface_for_incidence_proof(k, &sheet_b.base_surface)?,
+                        };
+                        if let (Some(ref pa), Some(ref pb)) = (ps_a, ps_b) {
+                            let max_sheet_tol = sheet_a.tolerance.max(sheet_b.tolerance);
+                            let base_tol = (off.tolerance + max_sheet_tol).max(tol);
+                            if !curve_on_surfaces(k, &off.curve, off.interval, [pa, pb], base_tol)?
+                            {
+                                let alt_res = if ball_uses_b {
+                                    offset_edge_curve(k, brep, eu_a, &sheet_a, tol)
+                                } else {
+                                    match offset_edge_curve(k, brep, eu_b, &sheet_b, tol) {
+                                        Ok(off_b) => {
+                                            let rev = eu1::orientation(brep, eu_a)?
+                                                != eu1::orientation(brep, eu_b)?;
+                                            let (curve, interval) = orient_trimmed_curve(
+                                                k,
+                                                off_b.curve,
+                                                off_b.interval,
+                                                rev,
+                                            )?;
+                                            Ok(edges::OffsetEdgeCurve {
+                                                curve,
+                                                interval,
+                                                tolerance: off_b.tolerance,
+                                            })
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                };
+                                let mut replaced = false;
+                                match alt_res {
+                                    Ok(alt) => {
+                                        let alt_tol = (alt.tolerance + max_sheet_tol).max(tol);
+                                        if curve_on_surfaces(
+                                            k,
+                                            &alt.curve,
+                                            alt.interval,
+                                            [pa, pb],
+                                            alt_tol,
+                                        )? {
+                                            off = alt;
+                                            replaced = true;
+                                        }
+                                    }
+                                    Err(e) if e.is_cancelled() => return Err(e),
+                                    Err(_) => {}
+                                }
+                                if !replaced {
+                                    for mult in [2.0, 4.0, 8.0] {
+                                        let cand_tol = (base_tol * mult).min(1e-3);
+                                        if cand_tol > off.tolerance
+                                            && curve_on_surfaces(
+                                                k,
+                                                &off.curve,
+                                                off.interval,
+                                                [pa, pb],
+                                                cand_tol,
+                                            )?
+                                        {
+                                            off.tolerance = cand_tol;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let reach = if kind == MitreKind::TangentSame
+                        && matches!(off.curve.kind(), CurveKind::Line(_))
+                    {
+                        sheet_a.extension_margin.max(sheet_b.extension_margin)
+                            + sheet_a.displacement.abs().max(sheet_b.displacement.abs()) * 2.0
+                            + 1.0
+                    } else {
+                        sheet_a
+                            .extension_margin
+                            .max(sheet_b.extension_margin)
+                            .max(tol * 100.0)
+                            * 4.0
+                    };
                     let ext = extend_offset_candidate(k, &off.curve, off.interval, reach)?;
                     (vec![ext], off.tolerance)
                 }
@@ -1443,6 +2126,21 @@ pub(crate) fn assemble_raw_offset_surface(
                 };
                 vertex_adj_pairs.entry(ks).or_default().insert(adj);
                 vertex_adj_pairs.entry(ke).or_default().insert(adj);
+                let conv = if kind == MitreKind::Sharp {
+                    edge_pair_convexity(k, brep, eu_a, eu_b, options.tangency_tol_rad)?
+                } else {
+                    0
+                };
+                if conv != 0 {
+                    vertex_pair_convexity
+                        .entry(ks)
+                        .or_default()
+                        .insert(adj, conv);
+                    vertex_pair_convexity
+                        .entry(ke)
+                        .or_default()
+                        .insert(adj, conv);
+                }
             }
 
             eu_binding.insert(
@@ -1491,6 +2189,30 @@ pub(crate) fn assemble_raw_offset_surface(
         }
     }
 
+    let mut corner_step_rails: BTreeMap<CornerKey, Vec<(SheetId, usize, bool)>> = BTreeMap::new();
+    for (idx, sw) in step_walls.iter().enumerate() {
+        corner_step_rails
+            .entry(sw.va_start_key)
+            .or_default()
+            .push((sw.sheet_a, idx, true));
+        if sw.va_end_key != sw.va_start_key {
+            corner_step_rails
+                .entry(sw.va_end_key)
+                .or_default()
+                .push((sw.sheet_a, idx, true));
+        }
+        corner_step_rails
+            .entry(sw.vb_start_key)
+            .or_default()
+            .push((sw.sheet_b, idx, false));
+        if sw.vb_end_key != sw.vb_start_key {
+            corner_step_rails
+                .entry(sw.vb_end_key)
+                .or_default()
+                .push((sw.sheet_b, idx, false));
+        }
+    }
+
     let mut out_vertices: Vec<MitreVertex> = Vec::new();
     let mut corner_vertex_ids: BTreeMap<CornerKey, Vec<MitreVertexId>> = BTreeMap::new();
     let mut corner_solutions: BTreeMap<CornerKey, vertices::VertexSolution> = BTreeMap::new();
@@ -1535,6 +2257,76 @@ pub(crate) fn assemble_raw_offset_surface(
                 }
             }
         }
+        if let Some(rails) = corner_step_rails.get(ckey) {
+            for &(sid, sw_idx, is_a) in rails {
+                if let Some(sw) = step_walls.get(sw_idx) {
+                    if is_a {
+                        inc_curves.push((sid, sid, &sw.rail_a_curve, sw.rail_a_ivl));
+                    } else {
+                        inc_curves.push((sid, sid, &sw.rail_b_curve, sw.rail_b_ivl));
+                    }
+                }
+            }
+        }
+
+        if let Some(cap) = apex_caps.iter_mut().find(|c| c.corner_key == *ckey) {
+            let mut v_rad_cand: Option<Vec3> = None;
+            if let Some(edge_indices) = corner_shared_edges.get(ckey) {
+                'seam_probe: for &idx in edge_indices {
+                    if let Some(se) = shared_edges.get(idx) {
+                        for (c, ivl) in &se.candidates {
+                            let p_mid = c.evaluate_point(k, ivl.evaluate(0.5))?;
+                            let diff = p_mid - cap.apex_pt;
+                            let radial = diff - cap.u_axis * diff.dot(cap.u_axis);
+                            if let Ok(unit) = radial.unitize() {
+                                v_rad_cand = Some(unit);
+                                break 'seam_probe;
+                            }
+                        }
+                        let diff = se.expected_mid - cap.apex_pt;
+                        let radial = diff - cap.u_axis * diff.dot(cap.u_axis);
+                        if let Ok(unit) = radial.unitize() {
+                            v_rad_cand = Some(unit);
+                            break 'seam_probe;
+                        }
+                    }
+                }
+            }
+            let cone_x_fallback = plan
+                .sheets
+                .get(cap.sheet_id.0)
+                .and_then(|s| match s.source_surface.kind() {
+                    SurfaceKind::Cone(cone) => cone.rev.position.x_axis().unitize().ok(),
+                    _ => None,
+                })
+                .unwrap_or_else(|| Vec3::new(1.0, 0.0, 0.0));
+            let cap_x = v_rad_cand.unwrap_or(cone_x_fallback);
+            let v_tan_pt = cap.c_tan + cap_x * cap.r_tan;
+
+            let vid = MitreVertexId(out_vertices.len());
+            out_vertices.push(MitreVertex {
+                id: vid,
+                point: v_tan_pt,
+                tolerance: orig_v_tol,
+                provenance: VertexProvenance::InputVertex(cap.v_apex),
+            });
+            cap.v_tan_id = Some(vid);
+            cap.cap_x = Some(cap_x);
+
+            corner_vertex_ids.insert(*ckey, vec![vid]);
+            corner_solutions.insert(
+                *ckey,
+                vertices::VertexSolution {
+                    vertices: vec![vertices::LocalCornerVertex {
+                        point: v_tan_pt,
+                        sheets: sids.iter().copied().collect(),
+                        tolerance: 0.0,
+                    }],
+                    graph_edges: Vec::new(),
+                },
+            );
+            continue;
+        }
 
         let meet = match lamina_corners.get(ckey) {
             Some(corner) => match corners::split_lamina_corner(
@@ -1560,9 +2352,20 @@ pub(crate) fn assemble_raw_offset_surface(
             },
             None => None,
         };
+        let empty_pair_conv = BTreeMap::new();
+        let pair_conv = vertex_pair_convexity.get(ckey).unwrap_or(&empty_pair_conv);
         let sol = match &meet {
             Some(meet) => meet.solution(),
-            None => solve_vertex_mitre(k, orig_pt, &inc_sheets, &adj, &inc_curves, tol, options)?,
+            None => solve_vertex_mitre_with_convexity(
+                k,
+                orig_pt,
+                &inc_sheets,
+                &adj,
+                pair_conv,
+                &inc_curves,
+                tol,
+                options,
+            )?,
         };
 
         let mut allocated = Vec::new();
@@ -1606,8 +2409,10 @@ pub(crate) fn assemble_raw_offset_surface(
                 };
                 add_sheet_splice(&mut sheet_splice_adj, ge.sheet_a, v0, v1, fwd);
                 add_sheet_splice(&mut sheet_splice_adj, ge.sheet_a, v1, v0, rev);
-                add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v0, v1, fwd);
-                add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v1, v0, rev);
+                if ge.sheet_b != ge.sheet_a {
+                    add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v0, v1, fwd);
+                    add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v1, v0, rev);
+                }
             }
         }
 
@@ -1710,8 +2515,238 @@ pub(crate) fn assemble_raw_offset_surface(
         }
     }
 
+    let mut collapsed_edges: BTreeSet<MitreEdgeId> = BTreeSet::new();
+
+    // Coalesce `MitreVertexId`s across edges whose offset endpoints already coincide within
+    // edge tolerance so Step 9 sees matching consecutive vertices across collapsed edges instead
+    // of failing with `missing vertex-graph splice path in offset sheet loop`.
+    let v_count = out_vertices.len();
+    let mut coalesced_shift: Vec<f64> = vec![0.0; v_count];
+    if !plan.is_thicken && v_count > 1 {
+        let mut parent: Vec<usize> = (0..v_count).collect();
+        let uf_find_v = |parent: &[usize], mut x: usize| -> usize {
+            let mut steps = 0usize;
+            while let Some(&p) = parent.get(x) {
+                if p == x || steps > v_count {
+                    break;
+                }
+                x = p;
+                steps += 1;
+            }
+            x
+        };
+
+        let mut did_union = false;
+        let max_iters = v_count.saturating_add(1);
+        for _ in 0..max_iters {
+            k.check_cancelled(OP)?;
+            let mut changed_round = false;
+
+            for se in &shared_edges {
+                if se.v_start_key == se.v_end_key {
+                    continue;
+                }
+                let Some(vs) = resolve_pair_vertex(se.v_start_key, se.sheet_a, se.sheet_b) else {
+                    continue;
+                };
+                let Some(ve) = resolve_pair_vertex(se.v_end_key, se.sheet_a, se.sheet_b) else {
+                    continue;
+                };
+                let rs = uf_find_v(&parent, vs.0);
+                let re = uf_find_v(&parent, ve.0);
+                let collapse_tol = tol.max(se.edge_tol);
+                let is_collapsed = rs == re
+                    || matches!(
+                        (out_vertices.get(rs), out_vertices.get(re)),
+                        (Some(ps), Some(pe)) if ps.point.distance(pe.point) <= collapse_tol
+                    );
+                if is_collapsed {
+                    collapsed_edges.insert(se.mitre_id);
+                    if rs != re {
+                        let (keep, drop) = if rs < re { (rs, re) } else { (re, rs) };
+                        if let Some(slot) = parent.get_mut(drop) {
+                            *slot = keep;
+                            changed_round = true;
+                            did_union = true;
+                        }
+                    }
+                }
+            }
+
+            let extra_ids: Vec<MitreEdgeId> = final_edges.keys().copied().collect();
+            for eid in extra_ids {
+                let Some(ee) = final_edges.get(&eid) else {
+                    continue;
+                };
+                let rs = uf_find_v(&parent, ee.start.0);
+                let re = uf_find_v(&parent, ee.end.0);
+                let collapse_tol = tol.max(ee.tolerance);
+                let is_collapsed = rs == re
+                    || matches!(
+                        (out_vertices.get(rs), out_vertices.get(re)),
+                        (Some(ps), Some(pe)) if ps.point.distance(pe.point) <= collapse_tol
+                    );
+                if is_collapsed && rs != re {
+                    let (keep, drop) = if rs < re { (rs, re) } else { (re, rs) };
+                    if let Some(slot) = parent.get_mut(drop) {
+                        *slot = keep;
+                        changed_round = true;
+                        did_union = true;
+                    }
+                }
+            }
+
+            for sw in &step_walls {
+                if sw.va_start_key == sw.va_end_key {
+                    continue;
+                }
+                let (Some(va_s), Some(va_e), Some(vb_s), Some(vb_e)) = (
+                    resolve_sheet_vertex(sw.va_start_key, sw.sheet_a),
+                    resolve_sheet_vertex(sw.va_end_key, sw.sheet_a),
+                    resolve_sheet_vertex(sw.vb_start_key, sw.sheet_b),
+                    resolve_sheet_vertex(sw.vb_end_key, sw.sheet_b),
+                ) else {
+                    continue;
+                };
+                let ras = uf_find_v(&parent, va_s.0);
+                let rae = uf_find_v(&parent, va_e.0);
+                let rbs = uf_find_v(&parent, vb_s.0);
+                let rbe = uf_find_v(&parent, vb_e.0);
+                let a_collapsed = ras == rae
+                    || matches!(
+                        (out_vertices.get(ras), out_vertices.get(rae)),
+                        (Some(ps), Some(pe)) if ps.point.distance(pe.point) <= tol.max(sw.rail_a_tol)
+                    );
+                let b_collapsed = rbs == rbe
+                    || matches!(
+                        (out_vertices.get(rbs), out_vertices.get(rbe)),
+                        (Some(ps), Some(pe)) if ps.point.distance(pe.point) <= tol.max(sw.rail_b_tol)
+                    );
+                if a_collapsed && b_collapsed {
+                    collapsed_edges.insert(sw.rail_a_id);
+                    collapsed_edges.insert(sw.rail_b_id);
+                    if ras != rae {
+                        let (keep, drop) = if ras < rae { (ras, rae) } else { (rae, ras) };
+                        if let Some(slot) = parent.get_mut(drop) {
+                            *slot = keep;
+                            changed_round = true;
+                            did_union = true;
+                        }
+                    }
+                    if rbs != rbe {
+                        let (keep, drop) = if rbs < rbe { (rbs, rbe) } else { (rbe, rbs) };
+                        if let Some(slot) = parent.get_mut(drop) {
+                            *slot = keep;
+                            changed_round = true;
+                            did_union = true;
+                        }
+                    }
+                }
+            }
+
+            if !changed_round {
+                break;
+            }
+        }
+
+        if did_union {
+            let mut new_vertices: Vec<MitreVertex> = Vec::new();
+            let mut root_to_new: Vec<Option<MitreVertexId>> = vec![None; v_count];
+            let mut old_to_new: Vec<MitreVertexId> = vec![MitreVertexId(0); v_count];
+
+            for idx in 0..v_count {
+                let r = uf_find_v(&parent, idx);
+                let new_id = if let Some(Some(existing)) = root_to_new.get(r).copied() {
+                    existing
+                } else {
+                    let nid = MitreVertexId(new_vertices.len());
+                    if let Some(rep) = out_vertices.get(r).cloned() {
+                        new_vertices.push(MitreVertex { id: nid, ..rep });
+                    }
+                    if let Some(slot) = root_to_new.get_mut(r) {
+                        *slot = Some(nid);
+                    }
+                    nid
+                };
+                if let Some(slot) = old_to_new.get_mut(idx) {
+                    *slot = new_id;
+                }
+            }
+
+            coalesced_shift = vec![0.0; new_vertices.len()];
+            for (old_idx, member) in out_vertices.iter().enumerate() {
+                if let Some(&nid) = old_to_new.get(old_idx) {
+                    let move_dist = new_vertices
+                        .get(nid.0)
+                        .map_or(0.0, |rep| rep.point.distance(member.point));
+                    if let Some(slot) = coalesced_shift.get_mut(nid.0) {
+                        *slot = (*slot).max(move_dist);
+                    }
+                    if let Some(rep) = new_vertices.get_mut(nid.0) {
+                        rep.tolerance = rep.tolerance.max(member.tolerance).max(move_dist);
+                    }
+                }
+            }
+            out_vertices = new_vertices;
+
+            for vlist in corner_vertex_ids.values_mut() {
+                for vid in vlist {
+                    if let Some(&nid) = old_to_new.get(vid.0) {
+                        *vid = nid;
+                    }
+                }
+            }
+
+            let mut remapped_final: BTreeMap<MitreEdgeId, MitreEdge> = BTreeMap::new();
+            for (eid, mut ee) in final_edges {
+                if let Some(&ns) = old_to_new.get(ee.start.0) {
+                    ee.start = ns;
+                }
+                if let Some(&ne) = old_to_new.get(ee.end.0) {
+                    ee.end = ne;
+                }
+                let shift_s = coalesced_shift.get(ee.start.0).copied().unwrap_or(0.0);
+                let shift_e = coalesced_shift.get(ee.end.0).copied().unwrap_or(0.0);
+                ee.tolerance = ee.tolerance.max(shift_s).max(shift_e);
+                if ee.start == ee.end {
+                    collapsed_edges.insert(eid);
+                } else {
+                    remapped_final.insert(eid, ee);
+                }
+            }
+            final_edges = remapped_final;
+
+            let old_adj = std::mem::take(&mut sheet_splice_adj);
+            for ((sid, v_from), entries) in old_adj {
+                let nv_from = old_to_new.get(v_from.0).copied().unwrap_or(v_from);
+                for (v_to, oe) in entries {
+                    let nv_to = old_to_new.get(v_to.0).copied().unwrap_or(v_to);
+                    if nv_from != nv_to && final_edges.contains_key(&oe.edge) {
+                        add_sheet_splice(&mut sheet_splice_adj, sid, nv_from, nv_to, oe);
+                    }
+                }
+            }
+        }
+    }
+
+    let resolve_pair_vertex =
+        |ckey: CornerKey, sa: SheetId, sb: SheetId| -> Option<MitreVertexId> {
+            let sol = corner_solutions.get(&ckey)?;
+            let idx = sol.vertex_for_pair(sa, sb)?;
+            corner_vertex_ids.get(&ckey)?.get(idx).copied()
+        };
+
+    let resolve_sheet_vertex = |ckey: CornerKey, s: SheetId| -> Option<MitreVertexId> {
+        let sol = corner_solutions.get(&ckey)?;
+        let idx = sol.vertex_for_sheet(s)?;
+        corner_vertex_ids.get(&ckey)?.get(idx).copied()
+    };
+
     for se in &shared_edges {
         k.check_cancelled(OP)?;
+        if collapsed_edges.contains(&se.mitre_id) {
+            continue;
+        }
         let v_start = resolve_pair_vertex(se.v_start_key, se.sheet_a, se.sheet_b)
             .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))?;
         let v_end = resolve_pair_vertex(se.v_end_key, se.sheet_a, se.sheet_b)
@@ -1726,6 +2761,25 @@ pub(crate) fn assemble_raw_offset_surface(
             .map(|v| v.point)
             .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))?;
 
+        let shift_s = coalesced_shift.get(v_start.0).copied().unwrap_or(0.0);
+        let shift_e = coalesced_shift.get(v_end.0).copied().unwrap_or(0.0);
+        let v_tol_s = out_vertices.get(v_start.0).map_or(0.0, |v| v.tolerance);
+        let v_tol_e = out_vertices.get(v_end.0).map_or(0.0, |v| v.tolerance);
+        let v_excess = if v_tol_s > tol || v_tol_e > tol {
+            v_tol_s.max(v_tol_e) * (1.0 + 1e-6)
+        } else {
+            0.0
+        };
+        let mut edge_tol = se.edge_tol.max(shift_s).max(shift_e).max(v_excess);
+        let sel_tol = tol.max(edge_tol);
+        if !plan.is_thicken
+            && se.v_start_key != se.v_end_key
+            && (v_start == v_end || p_start.distance(p_end) <= sel_tol)
+        {
+            collapsed_edges.insert(se.mitre_id);
+            continue;
+        }
+
         let anchor_mid = if v_start == v_end {
             se.expected_mid
         } else if let Some((lp, ld)) = se.expected_tangent_line {
@@ -1739,32 +2793,180 @@ pub(crate) fn assemble_raw_offset_surface(
             se.expected_mid
         };
 
-        let sel_tol = tol.max(se.edge_tol);
-        let chosen =
-            select_curve_for_endpoints(k, &se.candidates, p_start, p_end, anchor_mid, sel_tol)?
-                .ok_or_else(|| {
-                    let src_face = plan
-                        .sheets
-                        .get(se.sheet_a.0)
-                        .map_or(FaceId::from_index(0), |s| s.source_face);
-                    let disp = plan
-                        .sheets
-                        .get(se.sheet_a.0)
-                        .map_or(0.0, |s| s.displacement);
-                    failed(OffsetFailure::NotCertified {
-                        face: src_face,
-                        distance: disp,
-                    })
-                })?;
+        let mut trim_tol = sel_tol;
+        let selected_cand = match select_curve_for_endpoints(
+            k,
+            &se.candidates,
+            p_start,
+            p_end,
+            anchor_mid,
+            sel_tol,
+        )? {
+            Some(c) => Some((c.0.clone(), c.1)),
+            None if matches!(se.kind, MitreKind::Sharp | MitreKind::TangentSame) => {
+                let mut found: Option<(Curve, Extent1d)> = None;
+                for &cand_tol in &[sel_tol * 2.0, sel_tol * 5.0, sel_tol * 25.0, 1e-3] {
+                    if cand_tol <= sel_tol || cand_tol > 1e-3 + 1e-12 {
+                        continue;
+                    }
+                    if let Some(c) = select_curve_for_endpoints(
+                        k,
+                        &se.candidates,
+                        p_start,
+                        p_end,
+                        anchor_mid,
+                        cand_tol,
+                    )? {
+                        edge_tol = edge_tol.max(cand_tol);
+                        trim_tol = trim_tol.max(cand_tol);
+                        found = Some((c.0.clone(), c.1));
+                        break;
+                    }
+                }
+                if found.is_none()
+                    && (se.kind == MitreKind::TangentSame
+                        || (se.kind == MitreKind::Sharp && se.candidates.len() == 1))
+                {
+                    if let Some((cand_curve, cand_ivl)) = se.candidates.first() {
+                        for sheet_opt in
+                            [plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0)]
+                        {
+                            let (ext_c, ext_ivl, ext_tol) = trim_or_extend_step_rail(
+                                k, cand_curve, *cand_ivl, p_start, p_end, anchor_mid, sheet_opt,
+                                sel_tol,
+                            )?;
+                            let check_tol = sel_tol.max(ext_tol);
+                            if select_curve_for_endpoints(
+                                k,
+                                &[(ext_c.clone(), ext_ivl)],
+                                p_start,
+                                p_end,
+                                anchor_mid,
+                                check_tol,
+                            )?
+                            .is_some()
+                            {
+                                edge_tol = edge_tol.max(ext_tol);
+                                trim_tol = trim_tol.max(ext_tol);
+                                found = Some((ext_c, ext_ivl));
+                                break;
+                            } else if std::env::var_os("DIAG_OPS").is_some() {
+                                let c0 = ext_c.evaluate_point(k, ext_ivl.min())?;
+                                let c1 = ext_c.evaluate_point(k, ext_ivl.max())?;
+                                eprintln!(
+                                    "DIAG_OPS trim_or_extend_step_rail miss: edge={:?} kind={:?} d0={} d1={} ext_tol={} check_tol={}",
+                                    se.mitre_id,
+                                    cand_curve.kind(),
+                                    c0.distance(p_start).min(c0.distance(p_end)),
+                                    c1.distance(p_start).min(c1.distance(p_end)),
+                                    ext_tol,
+                                    check_tol
+                                );
+                            }
+                        }
+                    }
+                }
+                if found.is_none() && se.kind == MitreKind::Sharp {
+                    if let (Some(sa), Some(sb)) =
+                        (plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0))
+                    {
+                        if let Some(circle) =
+                            edges::cone_plane_perpendicular_circle(k, sa, sb, tol)?
+                        {
+                            let ivl = circle.natural_interval();
+                            let fallback = vec![(circle, ivl)];
+                            found = select_curve_for_endpoints(
+                                k, &fallback, p_start, p_end, anchor_mid, sel_tol,
+                            )?
+                            .map(|c| (c.0.clone(), c.1));
+                        }
+                        if found.is_none() && v_start != v_end && p_start.distance(p_end) > sel_tol
+                        {
+                            let line = Curve::from(Line::from_points(p_start, p_end, 3));
+                            let line_ivl = line.natural_interval();
+                            let pa = surface_for_incidence_proof(k, &sa.extended_surface)?
+                                .unwrap_or_else(|| sa.extended_surface.clone());
+                            let pb = surface_for_incidence_proof(k, &sb.extended_surface)?
+                                .unwrap_or_else(|| sb.extended_surface.clone());
+                            let line_tol = sa.tolerance.max(sb.tolerance).max(tol).max(1e-3);
+                            if curve_on_surfaces(k, &line, line_ivl, [&pa, &pb], line_tol)? {
+                                edge_tol = edge_tol.max(line_tol);
+                                trim_tol = trim_tol.max(line_tol);
+                                found = Some((line, line_ivl));
+                            }
+                        }
+                    }
+                }
+                found
+            }
+            None if se.kind == MitreKind::Seam => {
+                if let Some((cand_curve, cand_ivl)) = se.candidates.first() {
+                    let (ext_c, ext_ivl, ext_tol) = trim_or_extend_step_rail(
+                        k,
+                        cand_curve,
+                        *cand_ivl,
+                        p_start,
+                        p_end,
+                        anchor_mid,
+                        plan.sheets.get(se.sheet_a.0),
+                        sel_tol,
+                    )?;
+                    let check_tol = sel_tol.max(ext_tol);
+                    if select_curve_for_endpoints(
+                        k,
+                        &[(ext_c.clone(), ext_ivl)],
+                        p_start,
+                        p_end,
+                        anchor_mid,
+                        check_tol,
+                    )?
+                    .is_some()
+                    {
+                        edge_tol = edge_tol.max(ext_tol);
+                        Some((ext_c, ext_ivl))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let (curve_3d, ivl) = selected_cand.ok_or_else(|| {
+            if std::env::var_os("DIAG_OPS").is_some() {
+                eprintln!(
+                    "DIAG_OPS selected_cand None: edge={:?} kind={:?} cands={} p_start={:?} p_end={:?} sel_tol={:e}",
+                    se.mitre_id,
+                    se.kind,
+                    se.candidates.len(),
+                    p_start,
+                    p_end,
+                    sel_tol
+                );
+            }
+            let src_face = plan
+                .sheets
+                .get(se.sheet_a.0)
+                .map_or(FaceId::from_index(0), |s| s.source_face);
+            let disp = plan
+                .sheets
+                .get(se.sheet_a.0)
+                .map_or(0.0, |s| s.displacement);
+            failed(OffsetFailure::NotCertified {
+                face: src_face,
+                distance: disp,
+            })
+        })?;
 
         let (trimmed_curve, trimmed_ivl) = trim_curve_between_points(
             k,
-            &chosen.0,
-            chosen.1,
+            &curve_3d,
+            ivl,
             p_start,
             p_end,
             Some(anchor_mid),
-            sel_tol,
+            trim_tol,
         )?;
         let (trimmed_curve, trimmed_ivl) = if v_start == v_end {
             let q_fwd = trimmed_curve.evaluate_point(k, trimmed_ivl.evaluate(0.25))?;
@@ -1778,6 +2980,50 @@ pub(crate) fn assemble_raw_offset_surface(
             (trimmed_curve, trimmed_ivl)
         };
 
+        if matches!(se.kind, MitreKind::TangentSame | MitreKind::Sharp) {
+            let ps_a = plan
+                .sheets
+                .get(se.sheet_a.0)
+                .map(|sh| surface_for_incidence_proof(k, &sh.extended_surface))
+                .transpose()?
+                .flatten();
+            let ps_b = plan
+                .sheets
+                .get(se.sheet_b.0)
+                .map(|sh| surface_for_incidence_proof(k, &sh.extended_surface))
+                .transpose()?
+                .flatten();
+            if let (Some(ref pa), Some(ref pb)) = (ps_a, ps_b) {
+                let sheet_tol_a = plan.sheets.get(se.sheet_a.0).map_or(0.0, |s| s.tolerance);
+                let sheet_tol_b = plan.sheets.get(se.sheet_b.0).map_or(0.0, |s| s.tolerance);
+                let cur_limit = (edge_tol + sheet_tol_a.min(sheet_tol_b)).max(tol);
+                if !curve_on_surfaces(k, &trimmed_curve, trimmed_ivl, [pa, pb], cur_limit)? {
+                    for mult in [2.0, 4.0, 8.0, 16.0] {
+                        let cand_tol = (cur_limit * mult).min(1e-3);
+                        if cand_tol > edge_tol
+                            && curve_on_surfaces(
+                                k,
+                                &trimmed_curve,
+                                trimmed_ivl,
+                                [pa, pb],
+                                cand_tol,
+                            )?
+                        {
+                            edge_tol = cand_tol;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let q_start = trimmed_curve.evaluate_point(k, trimmed_ivl.min())?;
+        let q_end = trimmed_curve.evaluate_point(k, trimmed_ivl.max())?;
+        let end_gap = q_start.distance(p_start).max(q_end.distance(p_end));
+        if end_gap > edge_tol && end_gap <= sel_tol * 10.0 {
+            edge_tol = edge_tol.max(end_gap * (1.0 + 1e-6));
+        }
+
         final_edges.insert(
             se.mitre_id,
             MitreEdge {
@@ -1787,7 +3033,7 @@ pub(crate) fn assemble_raw_offset_surface(
                 interval: trimmed_ivl,
                 start: v_start,
                 end: v_end,
-                tolerance: se.edge_tol,
+                tolerance: edge_tol,
             },
         );
     }
@@ -1866,22 +3112,33 @@ pub(crate) fn assemble_raw_offset_surface(
             .map(|v| v.point)
             .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))?;
 
-        let (ra_c, ra_ivl) = trim_curve_between_points(
+        if sw.va_start_key != sw.va_end_key
+            && (va_s == va_e || pa_s.distance(pa_e) <= tol.max(sw.rail_a_tol))
+            && (vb_s == vb_e || pb_s.distance(pb_e) <= tol.max(sw.rail_b_tol))
+        {
+            collapsed_edges.insert(sw.rail_a_id);
+            collapsed_edges.insert(sw.rail_b_id);
+            continue;
+        }
+
+        let (ra_c, ra_ivl, ra_tol) = trim_or_extend_step_rail(
             k,
             &sw.rail_a_curve,
             sw.rail_a_ivl,
             pa_s,
             pa_e,
-            Some(sw.rail_a_mid),
+            sw.rail_a_mid,
+            plan.sheets.get(sw.sheet_a.0),
             tol.max(sw.rail_a_tol),
         )?;
-        let (rb_c, rb_ivl) = trim_curve_between_points(
+        let (rb_c, rb_ivl, rb_tol) = trim_or_extend_step_rail(
             k,
             &sw.rail_b_curve,
             sw.rail_b_ivl,
             pb_s,
             pb_e,
-            Some(sw.rail_b_mid),
+            sw.rail_b_mid,
+            plan.sheets.get(sw.sheet_b.0),
             tol.max(sw.rail_b_tol),
         )?;
 
@@ -1894,7 +3151,7 @@ pub(crate) fn assemble_raw_offset_surface(
                 interval: ra_ivl,
                 start: va_s,
                 end: va_e,
-                tolerance: sw.rail_a_tol,
+                tolerance: ra_tol,
             },
         );
         final_edges.insert(
@@ -1906,7 +3163,7 @@ pub(crate) fn assemble_raw_offset_surface(
                 interval: rb_ivl,
                 start: vb_s,
                 end: vb_e,
-                tolerance: sw.rail_b_tol,
+                tolerance: rb_tol,
             },
         );
 
@@ -2042,7 +3299,7 @@ pub(crate) fn assemble_raw_offset_surface(
         // is left as it is built.
         let StepWallSurface {
             surface: wall_surf,
-            tolerance: wall_tol,
+            tolerance: step_wall_tol,
         } = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
         let wall_surf = if plan.is_thicken
             && matches!(
@@ -2057,6 +3314,26 @@ pub(crate) fn assemble_raw_offset_surface(
         let outward_reversed = step_wall_outward_reversed(
             k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,
         )?;
+        let mut wall_tol = if matches!(
+            wall_surf.kind(),
+            SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
+        ) {
+            0.0
+        } else {
+            step_wall_tol.max(tol)
+        };
+        if let Some(proof_wall) = surface_for_incidence_proof(k, &wall_surf)? {
+            for &cand_tol in &[tol, tol * 5.0, tol * 20.0, 1e-4, 5e-4, 1e-3] {
+                if curve_on_surfaces(k, &ra_c, ra_ivl, [&proof_wall, &proof_wall], cand_tol)?
+                    && curve_on_surfaces(k, &rb_c, rb_ivl, [&proof_wall, &proof_wall], cand_tol)?
+                {
+                    if cand_tol > tol {
+                        wall_tol = wall_tol.max(cand_tol);
+                    }
+                    break;
+                }
+            }
+        }
         let wall_id = SheetId(next_sheet_idx);
 
         built_step_sheets.push(TrimmedSheet {
@@ -2125,13 +3402,167 @@ pub(crate) fn assemble_raw_offset_surface(
         }
     }
 
-    // 8. Assemble dense edge vector (strictly indexed 0..N by MitreEdgeId).
+    // Build tangency circles and spherical `ApexCap` sheets for outward-opening pointed cones.
+    let mut built_apex_cap_sheets: Vec<TrimmedSheet> = Vec::new();
+    for cap in &mut apex_caps {
+        k.check_cancelled(OP)?;
+        let (Some(v_tan_id), Some(cap_x)) = (cap.v_tan_id, cap.cap_x) else {
+            return Err(failed(OffsetFailure::VertexNotGiven));
+        };
+        let v_tan_pt = out_vertices
+            .get(v_tan_id.0)
+            .map(|v| v.point)
+            .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))?;
+        let cone_sheet = plan
+            .sheets
+            .get(cap.sheet_id.0)
+            .ok_or_else(|| failed(OffsetFailure::FaceuseNotGiven))?;
+
+        let mut p_rim: Option<Point3> = None;
+        for edge in final_edges.values() {
+            let other = if edge.start == v_tan_id && edge.end != v_tan_id {
+                Some(edge.end)
+            } else if edge.end == v_tan_id && edge.start != v_tan_id {
+                Some(edge.start)
+            } else {
+                None
+            };
+            if let Some(vid) = other {
+                p_rim = out_vertices.get(vid.0).map(|v| v.point);
+                if p_rim.is_some() {
+                    break;
+                }
+            }
+        }
+        let p_rim = p_rim.ok_or_else(|| {
+            failed(OffsetFailure::Defect {
+                why: "apex cap cone has no incident seam edge to rim",
+            })
+        })?;
+        let t_into = (p_rim - v_tan_pt).unitize()?;
+
+        let cone_dom = cone_sheet.extended_surface.natural_uv_domain_with_nurb(k)?;
+        let sols = cone_sheet.extended_surface.global_point_solve::<NoObject>(
+            k,
+            None,
+            &cone_dom,
+            SolverOperation::Minimize,
+            v_tan_pt,
+            tol.max(1e-6),
+            None,
+            SolutionRequested::Single,
+        )?;
+        let sol = sols.as_slice().first().ok_or_else(|| {
+            failed(OffsetFailure::Defect {
+                why: "apex cap tangency vertex did not solve onto cone sheet",
+            })
+        })?;
+        let uv_tan = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
+        let mut n_cone = cone_sheet
+            .extended_surface
+            .evaluate_normal(k, uv_tan, Side::Right, Side::Right)?
+            .unitize()?;
+        if cone_sheet.outward_reversed {
+            n_cone = -n_cone;
+        }
+        let t_desired_cone = t_into.cross(n_cone).unitize()?;
+
+        let circle_pos = Axis2Placement::new(cap.c_tan, cap_x, t_desired_cone);
+        let circle_curve = Curve::from(Ellipse::create_canonical_circle(
+            k,
+            &circle_pos,
+            cap.r_tan,
+            None,
+            None,
+        )?);
+        let circle_ivl = circle_curve.natural_interval();
+        let e_cap = MitreEdgeId(next_edge_idx);
+        next_edge_idx += 1;
+        final_edges.insert(
+            e_cap,
+            MitreEdge {
+                id: e_cap,
+                kind: MitreKind::ApexCap,
+                curve_3d: circle_curve,
+                interval: circle_ivl,
+                start: v_tan_id,
+                end: v_tan_id,
+                tolerance: 0.0,
+            },
+        );
+        cap.cap_edge_on_cone = Some((e_cap, EdgeDirection::Forward));
+
+        let cap_z = -cap.u_axis;
+        let cap_y = cap_z.cross(cap_x).unitize()?;
+        let anal_dom = Extent2d::from_bounds(0.0, cap.alpha_deg, 360.0, 90.0);
+        let mut cap_sph = Sphere::new(
+            k,
+            cap.apex_pt,
+            cap_x,
+            cap_y,
+            anal_dom,
+            cap.radius,
+            SphereOptions {
+                swap_uv: false,
+                inside_out: false,
+                circle_nurb: None,
+            },
+        )?;
+        cap_sph.make_nurb(k)?;
+        let cap_surf = Surface::from(cap_sph);
+        let cap_dom = cap_surf.natural_uv_domain_with_nurb(k)?;
+        let sph_mid_pt = cap_surf.evaluate_point(k, cap_dom.mid())?;
+        let sph_nat_n = cap_surf
+            .evaluate_normal(k, cap_dom.mid(), Side::Right, Side::Right)?
+            .unitize()?;
+        let r_out = (v_tan_pt - cap.apex_pt).unitize()?;
+        let desired_cap_n = if n_cone.dot(r_out) >= 0.0 {
+            (sph_mid_pt - cap.apex_pt).unitize()?
+        } else {
+            (cap.apex_pt - sph_mid_pt).unitize()?
+        };
+        let cap_outward_reversed = sph_nat_n.dot(desired_cap_n) < 0.0;
+
+        built_apex_cap_sheets.push(TrimmedSheet {
+            id: SheetId(0),
+            role: SheetRole::ApexCap {
+                vertex: cap.v_apex,
+                radius: cap.radius,
+            },
+            surface: cap_surf,
+            uv_domain: cap_dom,
+            tolerance: 0.0,
+            outward_reversed: cap_outward_reversed,
+            loops: vec![MitreLoop {
+                edges: vec![OrientedEdge {
+                    edge: e_cap,
+                    direction: EdgeDirection::Reversed,
+                }],
+                is_outer: true,
+            }],
+        });
+    }
+
+    // 8. Assemble dense edge vector (strictly indexed 0..N by MitreEdgeId), remapping IDs if any
+    //    collapsed edge was omitted.
     let mut out_edges: Vec<MitreEdge> = Vec::new();
+    let mut edge_remap: BTreeMap<MitreEdgeId, MitreEdgeId> = BTreeMap::new();
     for idx in 0..next_edge_idx {
-        if let Some(e) = final_edges.remove(&MitreEdgeId(idx)) {
+        let old_id = MitreEdgeId(idx);
+        if let Some(mut e) = final_edges.remove(&old_id) {
+            let new_id = MitreEdgeId(out_edges.len());
+            e.id = new_id;
+            edge_remap.insert(old_id, new_id);
             out_edges.push(e);
         }
     }
+
+    let remap_oe = |oe: OrientedEdge| -> Option<OrientedEdge> {
+        edge_remap.get(&oe.edge).copied().map(|edge| OrientedEdge {
+            edge,
+            direction: oe.direction,
+        })
+    };
 
     // 9. Assemble trimmed loops for every surviving offset sheet, splicing in any `VertexGraph`
     //    or unbalanced `StepWall` ruling edges wherever consecutive loop edges differ at vertices.
@@ -2156,7 +3587,12 @@ pub(crate) fn assemble_raw_offset_surface(
         let mut raw_loop_edges: Vec<OrientedEdge> = Vec::new();
         for &eu in eus {
             if let Some(&oe) = eu_binding.get(&(sid, eu)) {
-                raw_loop_edges.push(oe);
+                if collapsed_edges.contains(&oe.edge) {
+                    continue;
+                }
+                if let Some(mapped) = remap_oe(oe) {
+                    raw_loop_edges.push(mapped);
+                }
             }
         }
         if raw_loop_edges.is_empty() {
@@ -2170,6 +3606,20 @@ pub(crate) fn assemble_raw_offset_surface(
         }
 
         let mut chained: Vec<OrientedEdge> = Vec::new();
+        let sheet_caps: Vec<(MitreVertexId, OrientedEdge)> = apex_caps
+            .iter()
+            .filter(|c| c.sheet_id == sid)
+            .filter_map(|c| {
+                let v_tan = c.v_tan_id?;
+                let (e_cap, dir) = c.cap_edge_on_cone?;
+                let mapped = remap_oe(OrientedEdge {
+                    edge: e_cap,
+                    direction: dir,
+                })?;
+                Some((v_tan, mapped))
+            })
+            .collect();
+        let mut inserted_caps = vec![false; sheet_caps.len()];
         let len = raw_loop_edges.len();
         for pos in 0..len {
             let Some(&curr) = raw_loop_edges.get(pos) else {
@@ -2189,10 +3639,23 @@ pub(crate) fn assemble_raw_offset_surface(
                     EdgeDirection::Forward => ne.start,
                     EdgeDirection::Reversed => ne.end,
                 };
-                if curr_end != next_start {
+                if curr_end == next_start {
+                    for (cap_idx, &(v_tan, cap_oe)) in sheet_caps.iter().enumerate() {
+                        if curr_end == v_tan && inserted_caps.get(cap_idx).copied() == Some(false) {
+                            if let Some(slot) = inserted_caps.get_mut(cap_idx) {
+                                *slot = true;
+                            }
+                            chained.push(cap_oe);
+                        }
+                    }
+                } else {
                     let bridge_path =
                         find_unique_splice_path(k, &sheet_splice_adj, sid, curr_end, next_start)?;
-                    chained.extend(bridge_path);
+                    for boe in bridge_path {
+                        if let Some(mapped) = remap_oe(boe) {
+                            chained.push(mapped);
+                        }
+                    }
                 }
             }
         }
@@ -2205,8 +3668,79 @@ pub(crate) fn assemble_raw_offset_surface(
         }
     }
 
-    for sw_sheet in built_step_sheets {
+    for mut sw_sheet in built_step_sheets {
+        for lp in &mut sw_sheet.loops {
+            let mut remapped = Vec::new();
+            for &oe in &lp.edges {
+                if let Some(mapped) = remap_oe(oe) {
+                    remapped.push(mapped);
+                }
+            }
+            lp.edges = remapped;
+        }
         out_sheets.push(sw_sheet);
+    }
+
+    for mut cap_sheet in built_apex_cap_sheets {
+        for lp in &mut cap_sheet.loops {
+            let mut remapped = Vec::new();
+            for &oe in &lp.edges {
+                if let Some(mapped) = remap_oe(oe) {
+                    remapped.push(mapped);
+                }
+            }
+            lp.edges = remapped;
+        }
+        out_sheets.push(cap_sheet);
+    }
+
+    out_sheets.retain(|ts| !ts.loops.is_empty());
+    for (idx, ts) in out_sheets.iter_mut().enumerate() {
+        ts.id = SheetId(idx);
+    }
+
+    // Prune any unused `MitreKind::VertexGraph` bridge edges (e.g. when a pinch vertex
+    // stays split into separate loops rather than spliced in a single loop) and compact
+    // `out_edges` before closedness verification.
+    let mut edge_use_counts = vec![0usize; out_edges.len()];
+    for ts in &out_sheets {
+        for lp in &ts.loops {
+            for oe in &lp.edges {
+                if let Some(slot) = edge_use_counts.get_mut(oe.edge.0) {
+                    *slot += 1;
+                }
+            }
+        }
+    }
+    let has_unused_vg = out_edges.iter().enumerate().any(|(i, e)| {
+        e.kind == MitreKind::VertexGraph && edge_use_counts.get(i).copied() == Some(0)
+    });
+    if has_unused_vg {
+        let mut compacted_edges: Vec<MitreEdge> = Vec::new();
+        let mut remap: Vec<Option<MitreEdgeId>> = vec![None; out_edges.len()];
+        for (old_idx, mut e) in out_edges.into_iter().enumerate() {
+            let unused_vg = e.kind == MitreKind::VertexGraph
+                && edge_use_counts.get(old_idx).copied() == Some(0);
+            if unused_vg {
+                continue;
+            }
+            let new_id = MitreEdgeId(compacted_edges.len());
+            e.id = new_id;
+            if let Some(slot) = remap.get_mut(old_idx) {
+                *slot = Some(new_id);
+            }
+            compacted_edges.push(e);
+        }
+        for ts in &mut out_sheets {
+            for lp in &mut ts.loops {
+                for oe in &mut lp.edges {
+                    if let Some(Some(nid)) = remap.get(oe.edge.0).copied() {
+                        oe.edge = nid;
+                    }
+                }
+            }
+        }
+        out_edges = compacted_edges;
     }
 
     // For trimmed `Inverted` `Cone` or `Torus` sheets (`J < 0`, one negative principal
@@ -2239,7 +3773,7 @@ pub(crate) fn assemble_raw_offset_surface(
         }
     }
 
-    Ok(RawOffsetSurface {
+    let raw = RawOffsetSurface {
         tolerance: tol,
         sheets: out_sheets,
         edges: out_edges,
@@ -2251,5 +3785,22 @@ pub(crate) fn assemble_raw_offset_surface(
             .into_iter()
             .map(|((face, side), (kind, operation))| (face, side, kind, operation))
             .collect(),
-    })
+    };
+
+    // 10. Self-certify before returning: never return an unclosed or uncertified `Σ`.
+    let report = raw.verify_closed(k)?;
+    if !report.is_closed() {
+        if std::env::var_os("DIAG_OPS").is_some() {
+            eprintln!(
+                "DIAG_OPS verify_closed defects ({}): {:#?}",
+                report.defects.len(),
+                report.defects
+            );
+        }
+        return Err(failed(OffsetFailure::Defect {
+            why: "built raw offset surface failed certified closedness verification",
+        }));
+    }
+
+    Ok(raw)
 }
