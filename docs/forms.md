@@ -569,11 +569,14 @@ are not told apart by edge, so all their seams are counted by their kind, as
 are the seams of a sharp cage point (a vertex crease).
 
 At a smooth star point (other than four cage edges meet there, none of them
-creased for good) Finish gives the patches one tangent plane, so they meet there
-without a kink. Along the seams that end there a kink of up to about 3° can
-remain; a smaller fit tolerance makes it smaller. Where many edges meet, as at
-the poles of a sphere, the plane can make those seams kink more: such a point
-goes without it. Where that fit doesn't reach
+creased for good) Finish gives the patches one tangent plane, there and all along
+the seams that end there, so they meet without a kink. Where that fit doesn't
+reach the tolerance, the patches share the plane only at the point itself. On
+simple shapes a kink of up to about 3° can then remain along those seams. Where
+the cage bends sharply, as at the foot of a pulled-out face, it can be much
+larger; a smaller fit tolerance usually makes it smaller. Where many edges meet,
+as at the poles of a sphere, the plane at the point alone can make the seams kink
+more: such a point goes without it. Where that fit doesn't reach
 the tolerance, for a Form with refined faces or a Match, and for one with a
 point where only two cage edges meet, Finish fits each patch on its own, and the normals at the point can be up to about 20° apart. A
 Form finished before SolidCraft had this fit keeps the body it was saved with, fitted that way,

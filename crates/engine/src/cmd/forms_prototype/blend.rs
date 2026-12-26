@@ -57,6 +57,7 @@ fn definition(object: &Object, file: &str) -> Definition {
         frozen: Default::default(),
         result: None,
         smooth_star_points: false,
+        smooth_star_seams: false,
     }
 }
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {

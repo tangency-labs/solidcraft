@@ -457,6 +457,17 @@ pub mod form_subdivision {
         pub sharpness: f64,
     }
 
+    /// The patch corners around a vertex the surface is smooth at, in cyclic order: the edge to one's
+    /// previous corner is the edge to the following one's next corner.
+    #[derive(Clone, Debug)]
+    pub struct SeamRing {
+        /// Patches and which of their corners, (0, 0), (1, 0), (1, 1), (0, 1) in that order.
+        pub corners: Vec<(usize, usize)>,
+        /// At a regular vertex the cage points at the far end of each corner's edge to its next
+        /// corner and across each corner's quad. None at a star point.
+        pub regular: Option<[[Vec3; 4]; 2]>,
+    }
+
     /// A trim wall's preview: its top, normals and the controls it moves.
     pub struct TrimWallGeometry {
         /// The wall's top stations.
@@ -510,6 +521,17 @@ pub mod form_subdivision {
     /// Unanswered: nothing.
     pub fn star_tangents(derivatives: &[Vec3]) -> Vec<Vec3> {
         unanswered("form_services::star_tangents", Vec::new())
+    }
+
+    /// Refused: no kernel fits patches.
+    pub fn tied_patches(
+        parameters: &[f64],
+        samples: &[Vec<Vec3>],
+        fixed: &[bool],
+        rings: &[SeamRing],
+        seams: &[[(usize, usize); 2]],
+    ) -> Result<Vec<solidcore_nurbs::interpolation::Interpolated<3>>> {
+        refused("Form seam fit")
     }
 
     /// Unanswered: false.

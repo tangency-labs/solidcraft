@@ -465,6 +465,7 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
         frozen: Default::default(),
         result: None,
         smooth_star_points: false,
+        smooth_star_seams: false,
     };
     if let Some(current) = &s.forms_prototype
         && let (Some(old), Some(next)) = (&current.profile, &definition.profile)
@@ -1014,7 +1015,10 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         match form.since_opened(saved) {
             SinceOpened::Same => unchanged = Some(saved.clone()),
             // Its source is brought up to date; nobody asked for another fit.
-            SinceOpened::Updated => definition.smooth_star_points = saved.smooth_star_points,
+            SinceOpened::Updated => {
+                definition.smooth_star_points = saved.smooth_star_points;
+                definition.smooth_star_seams = saved.smooth_star_seams;
+            }
             SinceOpened::Edited if definition.is_unchanged_from(saved) => unchanged = Some(saved.clone()),
             SinceOpened::Edited => {}
         }
@@ -2495,6 +2499,7 @@ mod tests {
                 // As saved when the fit still held, and as an older version saved it.
                 let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("Form") };
                 definition.smooth_star_points = marked;
+                definition.smooth_star_seams = marked;
                 let crate::doc::FeatureKind::Box { width, .. } = &mut s.doc_mut().feature_mut(base).unwrap().kind else { panic!("Box") };
                 *width = "25 mm".into();
                 s.refresh();
@@ -4341,6 +4346,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         }
     }
     #[test]
@@ -4543,6 +4549,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 2, None).unwrap()));
             s.execute("form.prototype.commit", &json!({"name": if lower {"Lower"} else {"Upper"}, "tolerance": 0.05})).unwrap()["feature"]
@@ -5133,6 +5140,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(definition.clone(), 1, None).unwrap())),
@@ -5188,6 +5196,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let mut s = Session::new(crate::doc::Document::new("Bridge"));
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));
@@ -6329,6 +6338,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(before.clone(), 1, None).unwrap())),
@@ -7600,6 +7610,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 0, None).unwrap()));
         s.execute("form.prototype.match", &json!({"body":"RoundSupport","face":top,"edge":[ring[0],ring[1]],"order":order})).unwrap();
@@ -9359,6 +9370,7 @@ mod tests {
                         if !marked {
                             let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().features[0].kind else { panic!("Form") };
                             definition.smooth_star_points = false;
+                            definition.smooth_star_seams = false;
                             s.refresh();
                         }
                         let (saved, steps) = (s.doc.clone(), s.undo.len());
@@ -9440,6 +9452,7 @@ mod tests {
             for mark in [true, false] {
                 let crate::doc::FeatureKind::Form { definition, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("Form") };
                 definition.smooth_star_points = mark;
+                definition.smooth_star_seams = mark;
                 s.refresh();
                 for active in [component.clone(), json!("root")] {
                     s.execute("component.activate", &json!({"component":active})).unwrap();

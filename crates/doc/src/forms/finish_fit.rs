@@ -45,7 +45,7 @@ fn in_its_own_axes(definition: &Definition) -> Definition {
 impl Definition {
     /// Whether this is the Form `saved` is, whichever fit that was saved with.
     pub fn is_unchanged_from(&self, saved: &Self) -> bool {
-        Self { smooth_star_points: saved.smooth_star_points, ..self.clone() } == *saved
+        Self { smooth_star_points: saved.smooth_star_points, smooth_star_seams: saved.smooth_star_seams, ..self.clone() } == *saved
     }
     /// This definition as Finish saves it: marked smooth at its star points only where that fit
     /// holds at `tolerance`. A Form without a star point, or whose fit falls back to each patch on
@@ -60,6 +60,7 @@ impl Definition {
     /// The work was cancelled ([`crate::progress`]).
     pub fn settle_star_points(mut self, tolerance: f64) -> Result<Self> {
         self.smooth_star_points &= self.has_its_own_cage_fit() && !matches!(self.cage.star_fit_counts(), Ok(None));
+        self.smooth_star_seams &= self.smooth_star_points;
         if !self.smooth_star_points {
             return Ok(self);
         }
@@ -73,10 +74,12 @@ impl Definition {
         }
         let Ok(Ok(made)) = made else {
             self.smooth_star_points = false;
+            self.smooth_star_seams = false;
             return Ok(self);
         };
         self.smooth_star_points = made.1.shared_star_planes;
-        let definition = Definition { smooth_star_points: self.smooth_star_points, ..own };
+        self.smooth_star_seams = made.1.tied_star_seams;
+        let definition = Definition { smooth_star_points: self.smooth_star_points, smooth_star_seams: self.smooth_star_seams, ..own };
         let settled = Settled { definition, tolerance, rigor: kernel::rigor::rigor(), heals: kernel::heals_tolerance_defects(), made, used };
         let mut kept = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
         let dropped = (kept.len() >= SETTLED_KEPT).then(|| kept.remove(0));

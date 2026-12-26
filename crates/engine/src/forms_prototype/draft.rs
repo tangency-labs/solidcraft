@@ -214,6 +214,7 @@ impl State {
                 frozen: s.frozen.clone(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             },
             levels: s.levels,
             parts: s.parts.clone(),

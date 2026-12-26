@@ -160,6 +160,7 @@ pub(super) fn install(
         frozen: Default::default(),
         result: None,
         smooth_star_points: false,
+        smooth_star_seams: false,
     };
     if let Some(current) = &mut s.forms_prototype {
         current.adopt_pipe(definition)?;

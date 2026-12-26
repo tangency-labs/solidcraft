@@ -200,7 +200,9 @@ impl Hierarchy {
         for level in self.depth.max(2)..=6 {
             let grids = self.patch_grids(level)?;
             let fine = self.patch_grids(level + 1)?;
-            if let Some(fit) = root_grid::fit(&grids, &fine, level, root_grid::Limit::SameParameters(tolerance), &mut last, None, &[])? {
+            if let Some(fit) =
+                root_grid::fit(&grids, &fine, level, root_grid::Limit::SameParameters(tolerance), &mut last, None, root_grid::Stars::Planes(&[]))?
+            {
                 return Ok(fit);
             }
         }

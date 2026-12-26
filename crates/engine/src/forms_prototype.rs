@@ -419,6 +419,7 @@ impl Form {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: true,
+                smooth_star_seams: true,
             },
             levels,
             None,
@@ -440,6 +441,7 @@ impl Form {
             frozen,
             result,
             smooth_star_points: _,
+            smooth_star_seams: _,
         } = definition;
         if symmetry.is_some() && hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
             return Err(error("trim walls require symmetry off"));
@@ -586,6 +588,7 @@ impl Form {
             frozen: self.frozen.clone(),
             result: self.result,
             smooth_star_points: false,
+            smooth_star_seams: false,
         }
         .with_smooth_star_points()
     }

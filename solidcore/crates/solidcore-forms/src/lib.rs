@@ -10,5 +10,6 @@ pub mod form_curves;
 pub mod form_limit;
 pub mod form_match;
 pub mod form_pipe;
+pub mod form_seams;
 pub mod form_subdivision;
 pub mod form_symmetry;

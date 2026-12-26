@@ -1,5 +1,7 @@
 //! Record-coordinate access to subdivision stencils.
+use solidcore::form_seams;
 use solidcore::form_subdivision as kernel;
+use solidcore::geom::spline_interpolation::Interpolated;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
@@ -82,6 +84,55 @@ pub fn star_tangents(derivatives: &[Vec3]) -> Vec<Vec3> {
     let derivatives = derivatives.iter().copied().map(vec3).collect::<Vec<_>>();
     let tangents = kernel::star_tangents(&derivatives).into_iter();
     tangents.map(record_vec3).collect()
+}
+
+/// The patch corners around a vertex the surface is smooth at, in cyclic order: the edge to one's
+/// previous corner is the edge to the following one's next corner.
+#[derive(Clone, Debug)]
+pub struct SeamRing {
+    /// Patches and which of their corners, (0, 0), (1, 0), (1, 1), (0, 1) in that order.
+    pub corners: Vec<(usize, usize)>,
+    /// At a regular vertex the cage points at the far end of each corner's edge to its next
+    /// corner and across each corner's quad. None at a star point.
+    pub regular: Option<[[Vec3; 4]; 2]>,
+}
+
+/// The kernel's [`form_seams::tied_patches`]: each seam is the patch corner it leaves towards its
+/// next corner, then the one it leaves towards its previous one.
+pub fn tied_patches(
+    parameters: &[f64],
+    samples: &[Vec<Vec3>],
+    fixed: &[bool],
+    rings: &[SeamRing],
+    seams: &[[(usize, usize); 2]],
+) -> solidcore::Result<Vec<Interpolated<3>>> {
+    let samples = samples
+        .iter()
+        .map(|grid| grid.iter().copied().map(vec3).collect())
+        .collect::<Vec<Vec<_>>>();
+    let rings = rings
+        .iter()
+        .map(|ring| form_seams::Ring {
+            corners: ring.corners.clone(),
+            vertex: match ring.regular {
+                Some([edges, across]) => form_seams::Vertex::Regular {
+                    edges: edges.map(vec3),
+                    across: across.map(vec3),
+                },
+                None => form_seams::Vertex::Star,
+            },
+        })
+        .collect::<Vec<_>>();
+    let seams = seams
+        .iter()
+        .map(|&[next, previous]| form_seams::Seam { next, previous })
+        .collect::<Vec<_>>();
+    let tied = form_seams::tied_patches(parameters, &samples, fixed, &rings, &seams)?;
+    let patch = |controls: Vec<solidcore::Vec3>| Interpolated {
+        knots: tied.knots.clone(),
+        controls: controls.into_iter().map(|p| p.to_array()).collect(),
+    };
+    Ok(tied.controls.into_iter().map(patch).collect())
 }
 
 /// Whether a semi-sharp corner's successive values have converged.
