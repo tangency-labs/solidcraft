@@ -2638,6 +2638,7 @@ mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spindle_torus_flag_saved;
+mod barrel_axis_off_its_circles_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
