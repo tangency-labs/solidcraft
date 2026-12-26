@@ -1367,6 +1367,35 @@ fn a_full_round_the_kernel_kept_is_never_listed_as_followed() {
     }
 }
 
+/// The rib of [`a_full_round_the_draft_can_t_carry_is_listed_as_one_that_can_t_follow`], parted
+/// halfway up (z = 15), Shrink, 5° above and 3° below (#36394's two angles): the round on the
+/// upper side can't be carried, and it's listed as a round that can't follow at that side's 5°,
+/// the words naming the side as the sides' own refusals do where the angles differ.
+#[test]
+fn a_full_round_one_side_can_t_carry_is_listed_at_that_side_s_angle() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new", "body_name": "Rib"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join", "name": "Round"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [-9, 22, 28.838_700_477_890_015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"}),
+    );
+    let before = measure(&mut s).0;
+    let e = s
+        .execute(
+            "solid.parting_draft",
+            &json!({"plane": {"origin": [0, 0, 15], "normal": [0, 0, 1]}, "angle": "5 deg", "angle2": "3 deg", "method": "shrink", "exclude": [[0, 22, 31.648_700_477_890_014]]}),
+        )
+        .expect_err("refused");
+    let group = group_of(&e, RefusedWhy::TooLittle);
+    assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("Round")), "{group:?}");
+    let words = e.to_string();
+    assert!(words.contains("pos side:") && words.contains("can't follow the drafted walls yet"), "{words}");
+    assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+}
+
 /// A plate drawn as one sketch, `outline` (closed line points, with an arc from `arc[0]` to
 /// `arc[1]` about `arc[2]` counter-clockwise after the first lines), extruded 10 from XY.
 fn plate_with_arc(lines_before: Value, arc: [[f64; 2]; 3], lines_after: Value) -> Session {
