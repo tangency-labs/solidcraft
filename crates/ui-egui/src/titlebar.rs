@@ -167,6 +167,36 @@ mod tests {
         assert!(name.right() < home.left());
     }
 
+    /// The brand name and the File label use the same cap-height ink centring as the other bar
+    /// text (`crate::text::centred_in`), so they share one baseline and keep their left edges.
+    #[test]
+    fn brand_and_file_labels_share_the_bars_cap_height_baseline() {
+        let mut w = Win::new(1600.0);
+        w.app.home.open = false;
+        w.app.preferences.language = "zh".into();
+        // Chinese selects a CJK leading face with different metrics from Latin: this is the
+        // session where the brand name and File label used to sit above the icons (#22947).
+        crate::fonts::setup_fonts_for(&w.ctx, "zh", "");
+        let _language = solidcraft_ui_text::scope("zh");
+        w.frame(vec![]);
+        let out = w.frame(vec![]);
+        let bar_centre_y = crate::app_bar::HEIGHT / 2.0;
+        let t = Tokens::get();
+        let painter = w.ctx.debug_painter();
+        let shapes = texts(&out);
+        let named = |label: &str| shapes.iter().find(|(text, _)| text == label).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("{label} is drawn"));
+        let brand = named("SolidCraft");
+        let file = named(tr!("ui.file"));
+        let brand_galley = painter.layout_no_wrap("SolidCraft".to_owned(), crate::ui_kit::type_face::semibold(t.font_heading), t.app_bar_text);
+        let file_galley = painter.layout_no_wrap(tr!("ui.file").to_owned(), egui::FontId::proportional(t.font_button), t.app_bar_text);
+        let expected_brand_top = bar_centre_y - brand_galley.size().y / 2.0 - egui::galley_cap_ink_rise(&painter, &brand_galley);
+        let expected_file_top = bar_centre_y - file_galley.size().y / 2.0 - egui::galley_cap_ink_rise(&painter, &file_galley);
+        assert!((brand.top() - expected_brand_top).abs() <= 0.25, "brand top {} != {expected_brand_top}", brand.top());
+        assert!((file.top() - expected_file_top).abs() <= 0.25, "File top {} != {expected_file_top}", file.top());
+        let tab = named(tr!("ui.untitled"));
+        assert!((file.top() - tab.top()).abs() <= 0.25, "File and the tab title share a baseline: {file:?} {tab:?}");
+    }
+
     /// Report a bug and the link pills are not in this list: they are flat brand-coloured capsules
     /// whose hover is a slightly lighter fill of their own colour, not the bar's translucent chrome.
     #[test]
