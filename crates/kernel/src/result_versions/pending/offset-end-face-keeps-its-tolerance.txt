@@ -1,0 +1,1 @@
+offset: A face move that makes an inside corner's round again leaves the end faces their own tolerance; one of the two had the round's, four times wider.

@@ -138,6 +138,7 @@ use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::error::blend::BlendFailure;
 use crate::error::EntityRef;
 use crate::error::{Result, SolidError};
+use crate::geom::attribute::ids;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::solution_array::SolutionObject;
 use crate::intersect::point_class::ClassObject;
@@ -147,8 +148,8 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::surface::surface::Surface;
 use crate::topology::brep::{p4 as brep_p4, p5 as brep_p5};
 use crate::topology::edge as topo_edge;
-use crate::topology::face::{p1 as face_p1, p2 as face_p2};
-use crate::topology::{loopuse, vertex, Brep, EdgeId};
+use crate::topology::face::{p1 as face_p1, p2 as face_p2, p3 as face_p3};
+use crate::topology::{loopuse, vertex, Brep, EdgeId, FaceId};
 
 const OP_NOTE: &str = "blend::fillet_executive::p1::FilletExecutive::note_fillet_error";
 
@@ -1458,6 +1459,34 @@ pub fn remove_topo_edges(k: &mut Kernel, b: &mut Brep, edges: &[Option<EdgeId>])
     remove_topo_edges_with_notifications(k, b, edges, None)
 }
 
+/// Not upstream (tangency-labs/solidcore#3771): the tolerance the face made of `faces` has,
+/// where one of the two is a face of the blended body and the other the cap that carries it on
+/// past an inside corner: that body's face's own. The cap lies on the same surface, extended.
+/// Its tolerance is only the one the whole blend is fitted at (`TOL_FACTOR` times the edge's),
+/// which bounds the blend's own surfaces, and it stays on the blend's edges, the cap's among
+/// them. Left on the merged face it would widen every edge of the end face, however far from
+/// the blend. `None` for any other pair: the merged face keeps the tolerance it has.
+fn continued_face_tolerance(
+    b: &Brep,
+    faces: &[FaceId],
+    env: &topo_edge::NotifyEnv<'_>,
+) -> Result<Option<f64>> {
+    let of_body = |f: FaceId| {
+        let key = (env.key_of)(EntityRef::Face(f)).key;
+        env.attributes
+            .find_attribute(key, ids::FILLET_TARGET_FACE)
+            .is_some()
+    };
+    let [f0, f1] = *faces else {
+        return Ok(None);
+    };
+    Ok(match (of_body(f0), of_body(f1)) {
+        (true, false) => Some(b.face(f0)?.tolerance),
+        (false, true) => Some(b.face(f1)?.tolerance),
+        _ => None,
+    })
+}
+
 /// [`remove_topo_edges`] with the caller's notification state: the face merges of
 /// `DeleteEdge` and the edge merges of `DeleteVertex` / `DeleteTopologicalVertex`
 /// notify through `notifications` (its records, attributes and identities), so the
@@ -1515,12 +1544,26 @@ pub(crate) fn remove_topo_edges_with_notifications(
             }
         }
 
+        let end_face_tolerance = match notifications.as_deref() {
+            Some(env) => continued_face_tolerance(b, &faces, env)?,
+            None => None,
+        };
+
         // Now delete the edge
         match notifications.as_deref_mut() {
             Some(env) => {
                 brep_p4::delete_edge(k, b, &mut brep_p4::DeleteEnv::from_notify(env), edge, None)?;
             }
             None => brep_p4::with_local_env(|d| brep_p4::delete_edge(k, b, d, edge, None))?,
+        }
+
+        // Not upstream (tangency-labs/solidcore#3771): the one face left is the end face
+        // carried on, whichever of the two ids it kept
+        if let Some(tolerance) = end_face_tolerance {
+            let mut left = faces.iter().copied().filter(|&f| b.face(f).is_ok());
+            if let (Some(merged), None) = (left.next(), left.next()) {
+                face_p3::set_tolerance(b, merged, tolerance, false, false)?;
+            }
         }
 
         // Delete topological vertex and combine two adjacent edges
