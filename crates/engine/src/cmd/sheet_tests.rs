@@ -13522,7 +13522,7 @@ fn an_edge_picked_twice_for_two_different_bends_says_so() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let said = s.model.results.last().and_then(|r| r.warning.clone()).unwrap_or_default();
     assert!(said.contains("edges 1 and 2") && said.contains("are one edge of the sheet"), "{said}");
-    assert_eq!(s.model.state().surface_sheets.iter().next().unwrap().sheet.panels.len(), 3, "both flanges are still built");
+    assert_eq!(s.model.state().surface_sheets.first().unwrap().sheet.panels.len(), 3, "both flanges are still built");
 }
 
 /// The two stretches a notch leaves of an edge lie on one line and are two edges: one feature
@@ -13541,7 +13541,7 @@ fn both_stretches_beside_a_notch_take_a_flange_or_a_hem_each() {
         run(&mut s, "solid.extrude", json!({"sketch": "Notch", "distance": 10, "operation": "cut", "direction": "symmetric"}));
         run(&mut s, id, p);
         assert!(no_errors_or_warnings(&s), "{id}: {:?}", s.model.results);
-        assert_eq!(s.model.state().surface_sheets.iter().next().unwrap().sheet.panels.len(), 3, "{id}: the plate and one on each stretch");
+        assert_eq!(s.model.state().surface_sheets.first().unwrap().sheet.panels.len(), 3, "{id}: the plate and one on each stretch");
     }
 }
 
