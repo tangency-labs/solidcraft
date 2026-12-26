@@ -496,12 +496,8 @@ impl FilletCorner {
         // of revolution whose generator is not a circle arc, `extended_sides` leaves the
         // sides around the axis untouched (`SideExtension::AroundAxis`), so widen its
         // angular sweep around the axis before extending along the generator.
-        let new_analytic_surface = extend_concave_side_surface(
-            k,
-            side_surface,
-            [pnt_l, pnt_s],
-            GAP_SIDE_REACH * gap_dist,
-        )?;
+        let new_analytic_surface =
+            extend_concave_side_surface(k, side_surface, [pnt_l, pnt_s], 10.0 * gap_dist)?;
 
         // pAdjustVert comes in with two mates, in the common face: the other ends of its
         // SM_FE_CROSS_SECTION FilletEdges. Each cross section's fillet geometry (its edge
@@ -708,8 +704,9 @@ impl FilletCorner {
     }
 }
 
-/// How far a concave corner's side face is extended past its sides, in lengths of the gap
-/// between the two rails on the side edge (upstream's factor).
+/// How far [`FilletCorner::straight_gap_side`] extends the side face past its sides, in lengths
+/// of the gap between the two rails on the side edge: as far as
+/// [`FilletCorner::adjust_concave_corner_topology`] does.
 const GAP_SIDE_REACH: f64 = 10.0;
 
 /// The start and end vertices of fillet edge `e`.
