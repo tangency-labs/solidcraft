@@ -1028,7 +1028,7 @@ fn sewn_along(body: &Body, out: &Body, along: &[Along], grow: &BTreeMap<usize, B
 }
 
 /// The faces of `r` in the groups that shared edges connect, each in face order.
-fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
+pub(crate) fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
     let mut group: Vec<usize> = (0..r.faces.len()).collect();
     for e in &r.edges {
         let mut uses = e.uses.iter().map(|u| u.face as usize);
@@ -2360,7 +2360,7 @@ fn stops_off_the_body() -> KernelError {
 
 /// How near a point must be to an edge to lie on it: ten times the larger tolerance of `a` and
 /// `b`, and at least a ten-millionth of `a`'s size.
-fn on_tolerance(a: &Body, b: &Body) -> f64 {
+pub(crate) fn on_tolerance(a: &Body, b: &Body) -> f64 {
     (10.0 * a.tolerance().max(b.tolerance())).max(1e-7 * a.size())
 }
 

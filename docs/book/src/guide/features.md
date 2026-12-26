@@ -480,7 +480,7 @@ with a flat face through the ends of the chamfers. A chamfered corner is made fo
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
-**Between faces**. The faces must be adjacent on one solid. By default Fillet rounds eligible
+**Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
 can still have its hole rim rounded on its own. **Between faces** keeps only the shared edges and stops at their
 ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
@@ -491,6 +491,23 @@ For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces s
 ```json
 {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
 ```
+
+If a straight chamfer separates the two flat faces, the same picks replace that bevel
+with a round. Use **Constant radius** and **Exact radius**. For example, on a fresh box
+of the same size, bevel the top front edge first and then round between the same faces.
+
+```json
+[
+  {"command":"solid.chamfer","params":{"edges":[[20,0,10]],"distance":1}},
+  {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
+]
+```
+
+The earlier Chamfer stays in the timeline. Fillet remembers both faces and the
+single four-sided bevel made by that Chamfer. Editing the fillet shows the two
+faces. Suppressing it restores the bevel. Fillet refuses other gaps, including
+an imported bevel with no Chamfer feature. You cannot pattern or mirror this
+fillet as a feature.
 
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
