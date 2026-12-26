@@ -524,6 +524,9 @@ pub struct ViewportState {
     /// window (`focused == false`), modifiers may arrive on the focus-gaining frame (#20352),
     /// so the mode is resolved again once the window has focus.
     pub(crate) button_nav: Option<ButtonNav>,
+    /// The current CATIA two-button turn has entered the orbit circle. Moving back
+    /// outside it keeps orbiting until a new turn starts.
+    pub(crate) catia_entered: bool,
     /// A chord's second button has been held during the middle drag under way, so letting it go
     /// switches the drag to the preset's release mode (CATIA: zoom, #14589) until it is pressed
     /// again. Cleared when the middle button is let go.
@@ -6849,7 +6852,7 @@ pub(crate) fn round_pick_feedback(app: &SolveApp) -> (Vec<(Vec3, Vec3)>, Vec<Vec
         Some(c) => (solidcraft_engine::doc::apply_point(&c, p), solidcraft_engine::doc::apply_vector(&c, dir)),
         None => (p, dir),
     };
-    if inp.accept == crate::selection::AXIS_PICKS {
+    if inp.is_axis() {
         let bb = view_bounds(app);
         for sel in hovered.iter().chain(inp.items.iter()) {
             let body = match sel {
@@ -8290,7 +8293,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                         let wants_c = bestc.wants((tier, dd));
                         let wants_s = wants_straight_line && straight && best_straight.wants((tier, dd));
                         if wants_c || wants_s {
-                            let point = ray_segment_closest(o, d, w[0].1, w[1].1);
+                            let mut point = ray_segment_closest(o, d, w[0].1, w[1].1);
+                            // On the circle or arc itself, not on the chord it is drawn with.
+                            if !straight && let Some(shape) = ss.sketch.shape(i) {
+                                point = ss.plane.to_world(shape.project(ss.plane.to_local(point)));
+                            }
                             let hit = Hit::SketchCurve { sketch: sid, id: c.id.clone(), straight, point, ink_frame: None };
                             if wants_c {
                                 bestc.offer((tier, dd), hit.clone());

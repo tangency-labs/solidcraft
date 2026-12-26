@@ -2112,7 +2112,129 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric);
         }
     }
-    imp::thicken(body, thickness, symmetric)
+    imp::thicken(body, thickness, symmetric).or_else(|refused| {
+        // SMLib may still build with the proofs what it refused without them (a symmetric wall
+        // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
+        // too is built face by face. Its answer isn't this refusal, so this one isn't final.
+        if crate::rigor::certified_retry_follows() {
+            crate::rigor::worded_by_rigor();
+            return Err(refused);
+        }
+        flat_walls(body, thickness, symmetric).ok_or(refused)
+    })
+}
+
+/// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
+/// [`cad_geom::sheet_walls::thickened_sheet`] works it out (#38581: where a crease leans against
+/// the rims, SMLib leaves the two rim walls open there). `None` for any other sheet, and where the
+/// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it.
+fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
+    use cad_geom::sheet_walls::{SheetFace, runs_along_segment, thickened_sheet};
+    use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+    if !body.is_surface() {
+        return None;
+    }
+    let sheet = body.kernel_record();
+    // A straight edge by where its curve goes: a loft's edges are B-splines even between two
+    // corners, which [`Body::edge_line`] takes for no line.
+    let straight = |e: &b::Edge| {
+        let [start, end] = e.vertices.map(|v| sheet.vertices.get(v as usize).map(|v| v.point));
+        start.zip(end).is_some_and(|(start, end)| {
+            crate::point_path::curve_path(e.parameters(), e.interval).is_ok_and(|spans| runs_along_segment(&spans, [start, end]))
+        })
+    };
+    if !sheet.edges.iter().all(straight) {
+        return None;
+    }
+    let mut faces = Vec::new();
+    for (index, face) in sheet.faces.iter().enumerate() {
+        let [b::Loop::Edges { edges }] = face.loops.as_slice() else { return None };
+        let normal = body.planar_face(index)?.normal();
+        let corners = edges
+            .iter()
+            .map(|u| {
+                let [start, end] = sheet.edges.get(u.edge as usize)?.vertices;
+                Some(if u.forward { start } else { end } as usize)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        faces.push(SheetFace { corners, normal: [normal.x, normal.y, normal.z] });
+    }
+    let points: Vec<[f64; 3]> = sheet.vertices.iter().map(|v| v.point).collect();
+    let mut sides = Vec::new();
+    let walls = thickened_sheet(&points, &faces, thickness, symmetric)?;
+    for wall in &walls {
+        let loops: Vec<ProfileCurve> = wall
+            .corners
+            .iter()
+            .zip(wall.corners.iter().cycle().skip(1))
+            .map(|(start, end)| ProfileCurve::Line { start: *start, end: *end })
+            .collect();
+        sides.push(crate::backend::Solidcore.planar_faces(&loops).ok()?);
+    }
+    let made = stitch(&sides.iter().collect::<Vec<_>>(), 0.0).ok()?;
+    let solid = !made.is_surface() && made.shell_count() == 1 && made.material_region_count() == 1;
+    if !solid {
+        return None;
+    }
+    let history = wall_history(sheet, &made, &walls, symmetric);
+    Some(made.with_checked_history(history, &record::counts(&[body])))
+}
+
+/// The history over the sheet of `made`, sewn by [`stitch`] from `walls` one body each: each skin
+/// its face (on the sheet: kept, or moved half way where the wall is symmetric) or that face's
+/// offset, each rim wall made from its rim edge, and a closing triangle new, from nothing. On one
+/// side only, the skin on the sheet keeps the sheet's edges. `None` where the sewing does not say
+/// which wall each face is.
+fn wall_history(sheet: &Brep, made: &Body, walls: &[cad_geom::sheet_walls::SheetWall], symmetric: bool) -> Option<History> {
+    use cad_geom::sheet_walls::{WallFrom, same_ends};
+
+    // The sheet's edge between two of its points.
+    let edge_between = |face: usize, [a, b]: [usize; 2]| -> Option<usize> {
+        let [b::Loop::Edges { edges }] = sheet.faces.get(face)?.loops.as_slice() else { return None };
+        edges.iter().map(|u| u.edge as usize).find(|&e| {
+            sheet.edges.get(e).is_some_and(|edge| {
+                let [x, y] = edge.vertices.map(|v| v as usize);
+                [x, y] == [a, b] || [x, y] == [b, a]
+            })
+        })
+    };
+    let sewn = made.history()?;
+    if sewn.faces.len() != walls.len() {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let faces = sewn
+        .faces
+        .iter()
+        .map(|f| {
+            let [FaceOrigin::Face { operand, .. }] = f.origins[..] else { return None };
+            if !seen.insert(operand) {
+                return None;
+            }
+            Some(match walls.get(operand)?.from {
+                WallFrom::Skin { face, far: true } => record::generated(vec![FaceOrigin::Offset { operand: 0, face }]),
+                WallFrom::Skin { face, far: false } => record::from_face(0, face, if symmetric { Change::Modified } else { Change::Kept }),
+                WallFrom::Rim { face, ends } => record::generated(vec![FaceOrigin::Edge { operand: 0, edge: edge_between(face, ends)? }]),
+                WallFrom::Closing => record::generated(Vec::new()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ends = |r: &Brep, e: &b::Edge| -> Option<[[f64; 3]; 2]> {
+        let [a, z] = e.vertices;
+        Some([r.vertices.get(a as usize)?.point, r.vertices.get(z as usize)?.point])
+    };
+    let result = made.kernel_record();
+    let edges: Vec<Vec<EdgeOrigin>> = result
+        .edges
+        .iter()
+        .map(|e| {
+            let on = (!symmetric).then(|| ends(result, e)).flatten();
+            let kept = on.and_then(|on| sheet.edges.iter().position(|s| ends(sheet, s).is_some_and(|s| same_ends(s, on))));
+            kept.map(|edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect()
+        })
+        .collect();
+    Some(record::of_faces(result, 1, faces, &edges))
 }
 
 /// A place where more than two sheets of a surface body meet.
@@ -2926,7 +3048,8 @@ fn pieces_joined(pieces: &[(Brep, Vec<FaceProv>)], unchecked: &[Vec<usize>]) -> 
 }
 
 /// The joined record `r` sewn where its faces share edges, each sewn face with the history of
-/// the face of `r` it was (from `faces`; `None` where that can't be told).
+/// the face of `r` it was (from `faces`; `None` where that can't be told). The gap solidcore keeps
+/// between a tube's edges round a turn (`trim_extend::turn`) is worked out from this distance.
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
     let (body, h) = imp::stitched(r, &[], r.tolerance * 10.0, Sew::Plain, None)?;
     // A stitched face keeps the tag of the joined record's face it was.
@@ -3525,7 +3648,7 @@ pub fn loft_sheet_square_ends(
     }
     let shape = LoftShape::default();
     let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), &[], &shape)?;
-    let lofted = sheet_rows(&matched, all_closed, &[], crate::RailFit::default())?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, &[], crate::RailFit::default())?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let [a, b] = ends;
     let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] }, homogeneous_spacing)?;
@@ -3723,10 +3846,11 @@ fn sheet_matched(
 fn sheet_rows(
     matched: &[crate::loft_rails::Section],
     all_closed: bool,
+    reversed: bool,
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
 ) -> Result<Vec<Vec<solidcraft_geom::bspline::CurveN<4>>>> {
-    let lofted = crate::loft_rails::railed(matched, all_closed, rails, fit)?;
+    let lofted = crate::loft_rails::railed(matched, all_closed, reversed, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(invalid(format!(
@@ -3750,7 +3874,7 @@ pub fn loft_sheet_end_frames(
     if rails.len() > 2 {
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
-    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
     Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted, shape.homogeneous_spacing)?, reversed))
 }
 
@@ -3771,7 +3895,7 @@ fn lofted_sheet(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, shape.homogeneous_spacing)?)?, &[]);
     }
-    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed, shape.homogeneous_spacing)?;
     named_sheet(r, sources, &matched, all_closed, faced)
@@ -3842,7 +3966,7 @@ fn lofted_sheet_space(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[]);
     }
-    let lofted = crate::loft_rails::railed(&matched, all_closed, rails, fit)?;
+    let lofted = crate::loft_rails::railed(&matched, all_closed, reversed, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
@@ -5002,7 +5126,7 @@ pub fn loft_sheet_space_connected(
             crate::loft_rails::Section { plane: None, curves, numbers, segs: Vec::new(), pieces }
         })
         .collect();
-    let lofted = crate::loft_rails::railed(&lofted_sections, false, &[], crate::RailFit::default())?;
+    let lofted = crate::loft_rails::railed(&lofted_sections, false, false, &[], crate::RailFit::default())?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
@@ -7819,6 +7943,114 @@ mod tests {
         assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
     }
 
+    /// The walls built face by face say what each came from (#38581): the two walls of a tapered
+    /// loft, y = 0 and x = 40 + 0.8 z, thickened 0.6 one way give each face kept and offset
+    /// once, a wall on each of the six rim edges, and a new triangle at each end of the crease.
+    #[test]
+    fn walls_built_face_by_face_keep_their_history() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let a = face([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [56.0, 0.0, 20.0], [0.0, 0.0, 20.0]]);
+        let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [56.0, 42.0, 20.0], [56.0, 0.0, 20.0]]);
+        let sheet = stitch(&[&a, &b], 0.0).unwrap();
+        let wall = flat_walls(&sheet, 0.6, false).unwrap();
+        let history = wall.history().unwrap();
+        let count = |wanted: fn(&[FaceOrigin]) -> bool| history.faces.iter().filter(|f| wanted(&f.origins)).count();
+        assert_eq!(history.faces.len(), 12);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Face { operand: 0, .. }])), 2);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Offset { operand: 0, .. }])), 2);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Edge { operand: 0, .. }])), 6);
+        assert_eq!(count(<[FaceOrigin]>::is_empty), 2);
+        let kept = history.edges.iter().filter(|e| matches!(e.origins.as_slice(), [EdgeOrigin::Edge { operand: 0, .. }])).count();
+        assert_eq!(kept, sheet.edge_count());
+    }
+
+    /// The wall is built face by face only once SMLib has refused it for good: in a fast run whose
+    /// failure is run again with the proofs, [`thicken`] passes SMLib's refusal on and says that it
+    /// isn't final; the certified run, and a fast run nothing follows, build the wall.
+    /// The sheet has an outside and an inside corner, and is thickened half each way.
+    #[test]
+    fn walls_are_built_face_by_face_only_after_the_certified_run() {
+        use crate::rigor::{CertifiedRetry, Rigor};
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let a = face([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [48.0, 0.0, 20.0], [0.0, 0.0, 20.0]]);
+        let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [48.0, 30.0, 20.0], [48.0, 0.0, 20.0]]);
+        let c = face([[40.0, 30.0, 0.0], [70.0, 30.0, 0.0], [70.0, 30.0, 20.0], [48.0, 30.0, 20.0]]);
+        let sheet = stitch(&[&a, &b, &c], 0.0).unwrap();
+        let run = |rigor, retried| {
+            let scope = CertifiedRetry::follows(retried);
+            let built = crate::with_rigor(rigor, || thicken(&sheet, 0.6, true)).is_ok();
+            (built, scope.worded_by_rigor())
+        };
+        assert_eq!(run(Rigor::Fast, true), (false, true));
+        assert_eq!(run(Rigor::Certified, true), (true, false));
+        assert_eq!(run(Rigor::Fast, false), (true, false));
+    }
+
+    /// The sheets a loft makes thicken face by face (#38581): (0,0)-(40,0)-(40,30) at z = 0 to
+    /// (0,0)-(56,0)-(56,42) at z = 20, through 3D paths, through sketch segments, and through a
+    /// third section half way, (0,0)-(48,0)-(48,36) at z = 10, which lies on the same two planes
+    /// and makes the edges up the loft splines of degree 2. No edge of them is held as a line.
+    /// The volume is the thickness times the two walls' areas half way through it: 960 and 36 L,
+    /// L = sqrt(16² + 20²), each longer by o L at offset o out from the corner. Which side a
+    /// loft's sheet faces is the loft's to say, so the outward sign is read from the wall y = 0.
+    /// One way, [`thicken`] gives the same; half each way SMLib thickens some of these itself,
+    /// with a corner of its own, so only the construction is held to the closed form there.
+    #[test]
+    fn a_lofts_own_sheet_thickens_face_by_face() {
+        use crate::{PointPath, PointPiece};
+
+        let space = |x: f64, y: f64, z: f64| {
+            let (start, corner, end) = (Vec3::new(0.0, 0.0, z), Vec3::new(x, 0.0, z), Vec3::new(x, y, z));
+            SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![start, corner]), PointPiece::Polyline(vec![corner, end])] })
+        };
+        let flat = |x: f64, y: f64, z: f64| {
+            let (start, corner, end) = (Vec2::ZERO, Vec2::new(x, 0.0), Vec2::new(x, y));
+            (Plane::XY.offset(z), vec![Seg2::Line { a: start, b: corner }, Seg2::Line { a: corner, b: end }])
+        };
+        let (low, middle, high) = ((40.0, 30.0, 0.0), (48.0, 36.0, 10.0), (56.0, 42.0, 20.0));
+        let at = |(x, y, z): (f64, f64, f64)| flat(x, y, z);
+        let sheets = [
+            (
+                "3D paths",
+                loft_sheet_space_with_rails(&[space(low.0, low.1, low.2), space(high.0, high.1, high.2)], &[], crate::RailFit::default()).unwrap(),
+            ),
+            ("two sketches", loft_sheet(&[at(low), at(high)]).unwrap()),
+            ("three sketches", loft_sheet(&[at(low), at(middle), at(high)]).unwrap()),
+        ];
+        let l = cad_geom::det::sqrt(656.0);
+        for (what, sheet) in &sheets {
+            assert_eq!((sheet.face_count(), sheet.edge_count()), (2, 7), "{what}");
+            assert!((0..7).all(|e| sheet.edge_line(e).is_none()), "{what}: a loft's edges are splines");
+            let normals = [0, 1].map(|f| sheet.planar_face(f).unwrap().normal());
+            let out = if normals.iter().any(|n| n.y < -0.5) { 0.6 } else { -0.6 };
+            for (thickness, symmetric, half_way, faces) in [(out, false, 36.6, 12), (-out, false, 35.4, 12), (0.6, true, 36.0, 14)] {
+                let volume = 0.6 * (960.0 + half_way * l);
+                let mut walls = vec![flat_walls(sheet, thickness, symmetric).unwrap()];
+                if !symmetric {
+                    walls.push(thicken(sheet, thickness, symmetric).unwrap());
+                }
+                for wall in &walls {
+                    let got = measure(wall).unwrap().volume;
+                    assert!(!wall.is_surface(), "{what} {thickness} {symmetric}");
+                    assert!(rel(got, volume) < 1e-9, "{what} {thickness} {symmetric}: {got} vs {volume}");
+                    assert_eq!(wall.face_count(), faces, "{what} {thickness} {symmetric}");
+                }
+            }
+        }
+    }
+
     /// Three faces of a box meeting at a corner (sharp edges), thickened out by 1: each face's
     /// offset extended until the offsets meet, as SMLib thickens across a convex sharp edge (and
     /// other CAD does): three slabs, a 1 × 1 × 10 block along each sharp edge and a unit cube at
@@ -8808,10 +9040,44 @@ mod tests {
         let seam = vec![vec![Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)]];
         for (along, want) in [(Vec3::new(1.0, 0.0, 0.0), None), (Vec3::new(1.0, 1.0, 2.0), Some(0)), (Vec3::new(1.0, -2.0, 2.0), None)] {
             for flip in [false, true] {
-                let first = solidcraft_kernel_api::FirstFace { along: Some(along), flip };
+                let first = solidcraft_kernel_api::FirstFace { along: Some(along), flip, sewn_from: None };
                 assert_eq!(crate::sewn_seam_changing_chamfer_side(&sewn, &seam, first).unwrap(), want, "{first:?}");
             }
         }
+    }
+
+    /// A chamfer's first distance along the surface it names (#32436): the box's top and front, one
+    /// surface, sewn to its right face, 2 and 1. Along the first surface the top and the front end 2
+    /// short of the right edge, their crease at (8, 0, 10), and the right face, square at the corner,
+    /// 1 in from its two edges at (10, 1, 9); along the second (9, 0, 10) and (10, 2, 8). `flip`
+    /// gives the other, and a direction beside it changes nothing: along (1, 1, 2) the seam would
+    /// change sides. Without the stitch's history it is refused, not chosen by up.
+    #[test]
+    fn a_chamfers_first_distance_is_along_the_surface_it_names() {
+        use solidcraft_kernel_api::FirstFace;
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (top, front, right) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0));
+        let sewn = stitch(&[&sewn_box_faces(&b, &[top, front]), &sewn_box_faces(&b, &[right])], 0.0).unwrap();
+        let seam = [Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)];
+        let two = crate::ChamferSide::Distance(1.0);
+        for along in [None, Some(Vec3::new(1.0, 0.0, 0.0)), Some(Vec3::new(1.0, 1.0, 2.0)), Some(Vec3::new(1.0, -2.0, 2.0))] {
+            for (surface, flip) in [(0, false), (0, true), (1, false), (1, true)] {
+                let first = FirstFace { along, flip, sewn_from: Some(surface) };
+                let made = crate::chamfer_sides_carrying_face(&sewn, &seam, 2.0, two, first).unwrap_or_else(|e| panic!("{first:?}: {e}"));
+                let want = if (surface == 0) != flip {
+                    [Vec3::new(8.0, 0.0, 10.0), Vec3::new(10.0, 1.0, 9.0)]
+                } else {
+                    [Vec3::new(9.0, 0.0, 10.0), Vec3::new(10.0, 2.0, 8.0)]
+                };
+                for p in want {
+                    let there = made.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) < 1e-6);
+                    assert!(there, "{first:?}: no corner at {p:?}");
+                }
+            }
+        }
+        let first = FirstFace { sewn_from: Some(0), ..FirstFace::default() };
+        let err = crate::chamfer_sides_carrying_face(&sewn.without_history(), &seam, 2.0, two, first).unwrap_err().to_string();
+        assert!(err.contains("which surface the chamfer's first distance is along"), "{err}");
     }
 
     /// The parts of a body rounded between two surfaces of any number of faces (#32028): the box's
