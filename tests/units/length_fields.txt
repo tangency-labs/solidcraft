@@ -1394,6 +1394,7 @@ solid.fillet .edges<EdgeRefs>[]<EdgeRef>.point Point3
 solid.fillet .faces<FaceRefs>[]<FaceRef> Point3
 solid.fillet .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.fillet .mid[] LengthExpr
+solid.fillet .mid[]<FilletPositionParam>.distance LengthExpr
 solid.fillet .radii[] LengthExpr
 solid.fillet .radius LengthExpr
 solid.fillet .radius2 LengthExpr

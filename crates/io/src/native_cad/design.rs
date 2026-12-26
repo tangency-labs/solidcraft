@@ -966,6 +966,7 @@ impl Builder {
                     return Err(format!("{name}: a variable radius fillet is not rebuilt yet"));
                 }
                 FeatureKind::Fillet {
+                    continuity: None,
                     faces: Vec::new(),
                     edge_radii: Vec::new(),
                     edges,

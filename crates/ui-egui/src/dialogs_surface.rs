@@ -107,15 +107,19 @@ crate::dialog_descriptor::dialog_descriptors! {
         // point on each, which also says which side of the other surface stays. An optional hold
         // line (#30367), sketch curves on the first surface, takes the radius's place.
         Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false), ("ui.surface_fillet_hold_line", CURVES, true)],
-            FeatureKind::SurfaceFillet { radius, trim, extend, section, .. }) {
+            FeatureKind::SurfaceFillet { radius, trim, extend, section, continuity, .. }) {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
-            ftype: usize = 0 => SURFACE_FILLET_TYPES.iter().position(|(_, t)| t == section).unwrap_or(0),
+            ftype: usize = 0 => usize::from(*section==SurfaceFilletType::Chord),
+            order: Continuity = Continuity::G1 => continuity.unwrap_or(if *section==SurfaceFilletType::Curvature {Continuity::G2} else {Continuity::G1}),
         } => {
             let mut p = json!({"radius": radius, "extend": extend});
-            if let Some((_, t)) = SURFACE_FILLET_TYPES.get(*ftype).filter(|_| *ftype > 0) {
-                p["type"] = json!(surface_fillet_type_word(*t));
+            if *ftype==1 {p["type"]=json!("chord");}
+            if *ftype==0 && *order==Continuity::G2 {
+                p["type"]=json!("curvature");
+            } else if *order!=Continuity::G1 {
+                p["continuity"]=json!(order);
             }
             trim_params(p, *trim)
         };
@@ -595,22 +599,6 @@ const CHAMFER_REFERENCES: [(&str, &str, ChamferReference); 3] = [
     ("ui.surface_fillet_second", "second", ChamferReference::Second),
 ];
 
-/// The cross-sections Surface Fillet's Type row offers, as Fillet names them (#32435).
-const SURFACE_FILLET_TYPES: [(&str, SurfaceFilletType); 3] = [
-    ("Constant radius", SurfaceFilletType::Constant),
-    ("Chord length", SurfaceFilletType::Chord),
-    ("ui.fillet_type_curvature", SurfaceFilletType::Curvature),
-];
-
-/// The word `surface.fillet`'s `type` takes for `t`.
-fn surface_fillet_type_word(t: SurfaceFilletType) -> &'static str {
-    match t {
-        SurfaceFilletType::Constant => "constant",
-        SurfaceFilletType::Chord => "chord",
-        SurfaceFilletType::Curvature => "curvature",
-    }
-}
-
 /// `p` with the trim at `index`; the default (both) is left out, as the feature saves it.
 fn trim_params(mut p: Value, index: usize) -> Value {
     if let Some((_, word)) = FILLET_TRIMS.get(index).filter(|_| index > 0) {
@@ -862,12 +850,12 @@ pub(crate) fn rows(
         Surf::Match { order } => {
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
-        Surf::Fillet { radius, trim, extend, ftype } => {
+        Surf::Fillet { radius, trim, extend, ftype, order } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
             if items(inputs, FILLET_HOLD).is_empty() {
-                let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
-                render(host, [Field::choice("fillet_type", "Type", ftype, &labels)]);
-                let chord = SURFACE_FILLET_TYPES.get(*ftype).is_some_and(|(_, t)| *t == SurfaceFilletType::Chord);
+                render(host, [Field::choice("fillet_type", "Type", ftype, &["Constant radius", "Chord length"])]);
+                continuity_row(host, "Continuity", "fillet_order", order, &Construction::Fillet.offered());
+                let chord = *ftype == 1;
                 enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
             }
             enter |= fillet_trim_rows(host, trim, extend);
@@ -2244,9 +2232,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         && p.get("hold").is_some()
         && let Value::Object(m) = &mut p
     {
-        // Radius and Type are not shown beside a hold line. The radius is kept for when the line is
+        // Radius, Type and Continuity are not shown beside a hold line. The radius is kept for when the line is
         // taken away, but one that is no length is left out: it cannot be seen to be put right.
         m.remove("type");
+        m.remove("continuity");
         if app.session.doc.eval(radius, ValueKind::Length).is_err() {
             m.remove("radius");
         }

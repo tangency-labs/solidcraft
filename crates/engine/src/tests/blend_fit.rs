@@ -13,6 +13,40 @@ use solidcraft_kernel::api::DisplayPlan as _;
 use super::{rel, run, volume};
 use crate::Session;
 
+#[test]
+fn fillet_continuity_preserves_each_patterned_posts_section() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":20,"height":2}));
+    let plate = volume(&mut s);
+    run(&mut s, "solid.box", json!({"length":14,"width":6,"height":10,"corner":[2,7,2],"operation":"join","name":"Post"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges":[[2,7,7],[16,7,7]],"radius":1,"edge_radii":[1,2],"continuity":"g3","tangent_chain":false,"name":"Round"}),
+    );
+    let post = volume(&mut s) - plate;
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Post","Round"],"dir1":[1,0,0],"count1":3,"spacing1":20}));
+    let total = volume(&mut s);
+    assert!(rel(total, plate + 3. * post) < 1e-6, "{total} for three posts of {post}");
+}
+
+#[test]
+fn fillet_continuity_keeps_legacy_commands_and_normalizes_edits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    for kind in ["constant", "curvature"] {
+        let p = json!({"edges":[[5,0,10]],"radius":1,"type":kind,"turn":"swept","continuity":"g2"});
+        let error = s.execute("solid.fillet", &p).unwrap_err();
+        assert!(error.to_string().contains("swept turn"), "{error}");
+    }
+    run(&mut s, "solid.fillet", json!({"edges":[[5,0,10]],"radius":1,"type":"curvature","turn":"swept","continuity":null}));
+    run(&mut s, "solid.fillet", json!({"edges":[[5,10,10]],"radius":1,"name":"Tangent"}));
+    let invalid = json!({"feature":"Tangent","set":{"style":{"type":"curvature"},"continuity":"g1"}});
+    assert!(s.execute("timeline.edit", &invalid).unwrap_err().to_string().contains("at least G2"));
+    run(&mut s, "timeline.edit", json!({"feature":"Tangent","set":{"continuity":"g1"}}));
+    assert!(matches!(s.doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::Fillet { continuity: None, .. }));
+}
+
 fn open_fixture() -> Session {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cubeish-chamfer-too-large.sc");
     let mut s = Session::default();
@@ -1306,6 +1340,8 @@ fn full_round_tracks_the_spacing_of_the_picked_walls() {
     let expected = |width: f64| (40.0 * width - 2.0 * (1.0 - PI / 4.0) * (width / 2.0).det_powi(2)) * 10.0;
     assert_eq!(out["radius_applied"], 3.0, "{out}");
     assert!(rel(volume(&mut s), expected(6.0)) < 1e-8);
+    let invalid = json!({"feature":"End","set":{"continuity":"g3"}});
+    assert!(s.execute("timeline.edit", &invalid).unwrap_err().to_string().contains("a full round is always tangent"));
     let feature = s.doc.find_feature("End").unwrap();
     assert_eq!(feature.face_names.len(), 3);
     assert!(feature.kind.inputs().is_empty(), "the walls set the radius");
@@ -1357,6 +1393,7 @@ fn full_round_refuses_ambiguous_faces_or_a_manual_size_without_changing_the_bar(
         json!({"type":"full_round","faces":[faces[0],faces[1],faces[0]]}),
         json!({"type":"full_round","faces":[faces[0],faces[1],[20,3,10]]}),
         json!({"type":"full_round","faces":faces,"radius":3}),
+        json!({"type":"full_round","faces":faces,"continuity":"g4"}),
         json!({"type":"full_round","faces":faces,"edges":[[40,0,5]]}),
         json!({"type":"full_round","faces":faces,"fit":"reduce"}),
     ] {
@@ -1418,32 +1455,6 @@ fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate()
     assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
 }
 
-/// What a round of radius `r` along the foot of a square-walled boss adds, the walls `perimeter`
-/// long and meeting at `corners` equal turns: at a distance x from the wall it stands
-/// `h = r - sqrt(r² - (r - x)²)` high along `perimeter + 2 x corners tan(turn / 2)`, so
-/// `(1 - π/4) r² perimeter + 2 corners tan(turn / 2) (5/6 - π/4) r³`.
-fn round_at_a_boss_foot(r: f64, perimeter: f64, corners: f64) -> f64 {
-    let turn = 2.0 * PI / corners;
-    (1.0 - PI / 4.0) * r * r * perimeter + 2.0 * corners * (turn / 2.0).det_tan() * (5.0 / 6.0 - PI / 4.0) * r * r * r
-}
-
-/// A chord round goes round the outside corners of a square boss on a plate at any size: the
-/// walls stand square to the plate, so a chord of `r` sqrt 2 is the round of radius `r`.
-#[test]
-fn a_chord_round_goes_round_the_foot_of_a_square_boss() {
-    for r in [0.2, 0.5, 1.0, 2.0, 2.5, 5.0] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10, "body_name": "Plate"}));
-        run(&mut s, "solid.box", json!({"corner": [-10, -10, 10], "length": 20, "width": 20, "height": 10, "operation": "join"}));
-        let before = volume(&mut s);
-        assert!((before - 40_000.0).abs() < 1e-6, "{before}");
-        let foot = [[10, 0, 10], [0, 10, 10], [-10, 0, 10], [0, -10, 10]];
-        run(&mut s, "solid.fillet", json!({"edges": foot, "radius": r * 2f64.sqrt(), "type": "chord"}));
-        let (added, want) = (volume(&mut s) - before, round_at_a_boss_foot(r, 80.0, 4.0));
-        assert!((added - want).abs() < 1e-4 * want, "radius {r}: {added} against {want}");
-    }
-}
-
 /// `chord-round-hexagon-boss-0.69.0.sc` was saved by SolidCraft 0.69.0 (`solidcraft-cli run --save
 /// --allow-errors`): a hexagonal boss, 10 on a side and 10 high, on a 60 x 60 x 10 plate, with a
 /// chord round ("Base round") round its foot whose width is a parameter. At 2 sqrt 2 the release
@@ -1464,7 +1475,9 @@ fn a_chord_round_saved_refused_by_0_69_0_builds_when_opened() {
     assert_eq!(feature_error(&s, "Base round"), None, "the round builds now");
     assert!(rel(volume(&mut s), bare) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
-    let (added, want) = (volume(&mut s) - bare, round_at_a_boss_foot(0.5, 60.0, 6.0));
+    // The hexagon's six turns add the corner term derived in solidcore's boss-foot test.
+    let want = (1.0 - PI / 4.0) * 0.25 * 60.0 + 12.0 / 3f64.sqrt() * (5.0 / 6.0 - PI / 4.0) * 0.125;
+    let added = volume(&mut s) - bare;
     assert!((added - want).abs() < 1e-3 * want, "{added} against {want}");
 }
 

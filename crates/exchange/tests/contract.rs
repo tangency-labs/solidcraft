@@ -21,6 +21,30 @@ fn face_names(s: &Snapshot) -> BTreeSet<FaceName> {
 }
 
 #[test]
+fn snapshot_requires_all_feature_fields_even_if_the_feature_builds() {
+    let mut doc = box_doc("20 mm");
+    let mut other = doc.features[0].kind.clone();
+    if let FeatureKind::Box { corner, .. } = &mut other {
+        *corner = point_expr(Vec3::new(30., 0., 0.));
+    }
+    doc.add_feature(other, None).unwrap();
+    let mut file: serde_json::Value = serde_json::from_slice(&bytes(&doc)).unwrap();
+    file["format_pending"] = serde_json::json!(["future-section"]);
+    file["future_metadata"] = serde_json::json!(true);
+    file["features"][0]["component"] = serde_json::json!(0);
+    let design = |v: &serde_json::Value| open(&serde_json::to_vec(v).unwrap()).unwrap();
+    design(&file).snapshot(&Options::default()).unwrap();
+    file["features"][1]["future_section"] = serde_json::json!("smoother");
+    let e = design(&file).snapshot(&Options::default()).unwrap_err();
+    assert!(matches!(e, Error::NotSupported(ref why) if why.contains("feature fields")), "{e}");
+    let id = solidcraft_exchange::FeatureId(file["features"][1]["id"].as_u64().unwrap());
+    let options = Options::default().with_edits(vec![solidcraft_exchange::Edit::Suppress(id)]).with_bodies(vec!["Body1".into()]);
+    let snapshot = design(&file).snapshot(&options).unwrap();
+    assert_eq!(snapshot.bodies.len(), 1);
+    assert_eq!(snapshot.bodies[0].name, *"Body1");
+}
+
+#[test]
 fn a_box_is_six_named_outward_planes_closed_with_its_volume() {
     let s = snap(&box_doc("20 mm"));
     assert_eq!((s.schema, s.design.as_str()), (1, "block"));

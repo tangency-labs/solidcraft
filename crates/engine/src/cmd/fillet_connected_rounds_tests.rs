@@ -122,6 +122,8 @@ fn between_faces_rejects_wrong_supports_and_overflow_without_losing_the_bevel() 
         json!({"between_faces":["F1:-x","F1:+x"],"radius":2}),
         json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"type":"chord"}),
         json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"fit":"reduce"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"continuity":"g2"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"continuity":"g3"}),
         json!({"between_faces":["F1:+z","F1:-y"],"radius":0}),
         json!({"between_faces":["F1:+z","F1:-y"],"radius":10}),
         json!({"between_faces":["F1:+z","F1:-y"],"radius":10.1,"overflow":"roll_past"}),
