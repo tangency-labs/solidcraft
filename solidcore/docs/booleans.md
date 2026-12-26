@@ -1213,7 +1213,11 @@ What the port does today:
   the remaining faces before the edge points. A union drops both strips and joins the walls
   along the crossing lines: two cylinders of radius 5, or two pins of radius 0.95 under a half
   torus, overlapping by 1.01e-5 to 1.99e-5, unite in either order into one valid solid of the
-  two less their lens (`solidcore-ops` `boolean.rs`). Open: a cylinder whose seam lies on the
+  two less their lens (`solidcore-ops` `boolean.rs`). Where a cylinder's seam lies just outside a
+  crossing line, on the other wall within the tolerance, it is imprinted there and leaves two
+  slivers past the crossing, one of each wall, with the same edges. A union or an intersection
+  classifies them together, as the coincident pair they are (#37662, `classify_outside_slivers`, `merge/p4.rs`), where each
+  is proved within the tolerance of the other wall by the same window. Open: a cylinder whose seam lies on the
   line the walls touch along (solidcore's `make_cylinder`; SolidCraft's seam lies 0.6131 rad
   off it) still fails in the intersection before the strips are classified for most of the
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
