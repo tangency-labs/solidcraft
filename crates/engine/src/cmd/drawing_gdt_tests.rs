@@ -1391,14 +1391,16 @@ fn drawn_annotations_of_a_step_file_are_listed_and_are_never_tolerances() {
     assert_eq!((framed.min, framed.max), (without.min, without.max));
 
     // A file may write the names of its records small, or as ISO's short names.
-    for (name, text) in [
-        (
-            "small.step",
-            text.replace("TESSELLATED_ANNOTATION_OCCURRENCE", "tessellated_annotation_occurrence")
-                .replace("ANNOTATION_PLACEHOLDER", "annotation_placeholder"),
-        ),
-        ("short.step", text.replace("TESSELLATED_ANNOTATION_OCCURRENCE", "TSANOC").replace("ANNOTATION_PLACEHOLDER_OCCURRENCE", "ANPLOC")),
-    ] {
+    let names = [
+        ("TESSELLATED_ANNOTATION_OCCURRENCE", "TSANOC"),
+        ("ANNOTATION_PLACEHOLDER_OCCURRENCE", "ANPLOC"),
+        ("ANNOTATION_PLANE", "ANNPLN"),
+        (".ANNOTATION_TEXT.", "$"),
+    ];
+    let small = names.iter().fold(text.clone(), |text, (long, _)| text.replace(long, &long.to_lowercase()));
+    let short = names.iter().fold(text.clone(), |text, (long, short)| text.replace(long, short));
+    for (name, text) in [("small.step", small), ("short.step", short)] {
+        assert!(!text.contains("ANNOTATION_"));
         let mut s = Session::default();
         run(&mut s, "file.insert_step", file(name, &text));
         assert_eq!(s.drawn_imports().len(), 1, "{name}");
