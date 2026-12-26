@@ -1,1 +1,0 @@
-exchange: a spline face whose surface turns at a crease only beyond the face, at the knots its loops end on, is read on the piece of its surface between those creases, so it passes the kernel's check and its body offsets (a block with cubic corners written that way shells)

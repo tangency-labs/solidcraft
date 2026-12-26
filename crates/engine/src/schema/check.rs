@@ -303,6 +303,16 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     format!("{}…", s.get(..end).unwrap_or_default())
 }
 
+/// A refusal, cut where it quotes the caller, whose value or key may be long. When it refuses a
+/// name (`unknown`), the names the parser expected after that are the command's own and are what
+/// the caller needs, so they stay whole (the paper sizes, the settings a drawing view takes).
+/// Any other message is cut as one: the caller's own text may hold the same words.
+fn truncate_refusal(message: &str, unknown: bool) -> String {
+    let split = unknown.then(|| message.rsplit_once(", expected ")).flatten();
+    let Some((quoted, expected)) = split else { return truncate(message, MAX_MESSAGE_LEN) };
+    truncate(&format!("{}, expected {expected}", truncate(quoted, MAX_MESSAGE_LEN)), MAX_WHOLE_LEN)
+}
+
 /// The allowed key closest to `key`, when it is close enough to be a likely typo. Keys are
 /// short, so short keys may be one edit away at most (`x` is not a typo of `to`).
 fn nearest(key: &str, allowed: &BTreeSet<String>) -> Option<String> {
@@ -367,6 +377,8 @@ pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> 
         // cap, since the contract also checks keys the handler ignores (`side` without `thin`).
         return Issue { path, message: truncate(complete, MAX_WHOLE_LEN), suggestion: None };
     }
+    // serde's two refusals of a name, which end in the names it knows.
+    let unknown = inner.starts_with("unknown field `") || inner.starts_with("unknown variant `");
     let message = if let Some(field) = inner.strip_prefix("missing field `").and_then(|r| r.split('`').next()) {
         let at = if path.is_empty() { field.to_string() } else { format!("{path}.{field}") };
         return Issue { path: at.clone(), message: truncate(&format!("`{at}` is required"), MAX_MESSAGE_LEN), suggestion: None };
@@ -377,19 +389,102 @@ pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> 
         inner
     } else if inner.starts_with("must ") {
         format!("`{path}` {inner}")
-    } else if let Some((_, expected)) = inner.strip_prefix("invalid type: ").and_then(|r| r.rsplit_once(", expected ")) {
+    } else if let Some((_, expected)) =
+        inner.strip_prefix("invalid type: ").or_else(|| inner.strip_prefix("invalid value: ")).and_then(|r| r.rsplit_once(", expected "))
+    {
         // serde's wording for the plain types, in the engine's (`thin` must be true or false).
-        let expected = match expected {
-            "a boolean" => "true or false",
-            "a string" => "text",
-            other => other,
-        };
-        format!("`{path}` must be {expected}")
+        format!("`{path}` must be {}", type_words(expected))
+    } else if let Some(words) = raw_in_words(&path, &inner).filter(|_| inner.starts_with("invalid length ")) {
+        words
     } else {
         format!("`{path}`: {inner}")
     };
-    // serde quotes the caller's value, which may be long.
-    Issue { path, message: truncate(&message, MAX_MESSAGE_LEN), suggestion: None }
+    Issue { path, message: truncate_refusal(&message, unknown), suggestion: None }
+}
+
+/// serde's name for what it expected, in the words a user of the command reads (`f64` is "a number").
+fn type_words(expected: &str) -> String {
+    match expected {
+        "a boolean" => "true or false".into(),
+        "a string" => "text".into(),
+        "f64" | "f32" => "a number".into(),
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => "a whole number, 0 or more".into(),
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => "a whole number".into(),
+        "a sequence" => "a list".into(),
+        "a map" => "an object".into(),
+        "string or map" => "text or an object".into(),
+        other => match other.strip_prefix("an array of length ") {
+            Some(n) => format!("a list of {n} values"),
+            None => other.to_string(),
+        },
+    }
+}
+
+/// The prefix some handlers put before serde's own text.
+const HANDLER_PREFIX: &str = "invalid parameters: ";
+
+/// Whether a handler's refusal is serde's own text, which names no parameter
+/// ("missing field `x`", "invalid type: string \"a\", expected f64").
+pub(crate) fn is_raw_serde(msg: &str) -> bool {
+    let msg = msg.strip_prefix(HANDLER_PREFIX).unwrap_or(msg);
+    // A handler's own "invalid value: `a.ttf` is a file" is not serde's, which always says what it expected.
+    msg.starts_with("invalid type: ")
+        || (msg.starts_with("invalid value: ") && msg.contains(", expected "))
+        || msg.starts_with("missing field `")
+        || msg.starts_with("invalid length ")
+}
+
+/// serde's text `raw` about the parameter at `path`, in the engine's words; `None` when it names
+/// no parameter to put them to.
+fn raw_in_words(path: &str, raw: &str) -> Option<String> {
+    if let Some(field) = raw.strip_prefix("missing field `").and_then(|r| r.split('`').next()) {
+        let at = if path.is_empty() { field.to_string() } else { format!("{path}.{field}") };
+        return Some(format!("`{at}` is required"));
+    }
+    if path.is_empty() {
+        return None;
+    }
+    if raw.starts_with("invalid length ") {
+        return Some(format!("`{path}` has the wrong number of values"));
+    }
+    let (_, expected) = raw.strip_prefix("invalid type: ").or_else(|| raw.strip_prefix("invalid value: "))?.rsplit_once(", expected ")?;
+    Some(format!("`{path}` must be {}", type_words(expected)))
+}
+
+/// A handler's raw serde refusal `msg` in the words of the command's contract check (`angle`
+/// must be a number (got "x")): the parameter and the value the caller gave. `msg` itself when
+/// the contract finds nothing wrong and the text names no key, since then the handler reads the
+/// parameters in some way the contract does not describe.
+pub(crate) fn reword_raw_serde(contract: Option<&dyn Contract>, p: &Value, msg: String) -> String {
+    if !is_raw_serde(&msg) {
+        return msg;
+    }
+    let mut issues = contract.map(|c| c.check(p)).unwrap_or_default();
+    // A required key the handler names is the issue to put in words, not an unknown key that the
+    // contract lists before it: the caller would fix the typo and meet the missing key next.
+    let missing = msg.strip_prefix(HANDLER_PREFIX).unwrap_or(&msg).strip_prefix("missing field `").and_then(|r| r.split('`').next());
+    let at = missing.and_then(|f| issues.iter().position(|i| i.path == f || i.message.contains(&format!("missing field `{f}`")))).unwrap_or(0);
+    let Some(issue) = (at < issues.len()).then(|| issues.swap_remove(at)) else {
+        // The contract has no quarrel (it leaves a required key to the handler): at least say which key.
+        return raw_in_words("", msg.strip_prefix(HANDLER_PREFIX).unwrap_or(&msg)).unwrap_or(msg);
+    };
+    let message = if is_raw_serde(&issue.message) { raw_in_words(&issue.path, &issue.message).unwrap_or(issue.message) } else { issue.message };
+    // A contract's own sentence ("expected look, light or frame") keeps no path: the parameter is named first.
+    // A path cut at 64 bytes ends in `…` and is not a key of `p`, so no value is read from it.
+    let truncated = issue.path.ends_with('…');
+    let message = if !issue.path.is_empty() && !truncated && !message.contains(issue.path.as_str()) && !message.ends_with("is required") {
+        format!("`{}`: {message}", issue.path)
+    } else {
+        message
+    };
+    let given = (!issue.path.is_empty() && !truncated && !issue.path.contains(['.', '[']))
+        .then(|| p.get(&issue.path))
+        .flatten()
+        .filter(|_| !message.ends_with("is required"));
+    match given {
+        Some(v) => format!("{message} (got {})", truncate(&v.to_string(), 40)),
+        None => message,
+    }
 }
 
 /// What is wrong with `params` for the command `id` by its typed contract: the issues a call gets

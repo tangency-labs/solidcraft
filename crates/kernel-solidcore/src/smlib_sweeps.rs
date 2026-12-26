@@ -83,9 +83,12 @@ pub(crate) use imp::{
     at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
     face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
     loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
-    project_onto_face, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections,
-    sphere, sweep, sweep_controlled, torus,
+    project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
+    sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
+
+pub(crate) use imp::extrude_box;
+
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
     cylinder_circle, extrusion_curves, loft_curves_of, name_extrusion, name_loft, name_loft_to_point, name_revolution, revolution_curves,
@@ -145,6 +148,21 @@ mod imp {
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
         crate::smlib_error(format!("SMLib {what}"), e)
+    }
+
+    /// A failed drafted extrusion that starts `from` along itself from its profile's plane, before
+    /// any foot: where a wall closes is said from the profile, which a caller's distance runs from
+    /// ([`solidcraft_smlib::sweeps::WallClosing::from_profile`]). With a foot, whose slope is
+    /// steeper than the taper asked for, it is not said.
+    fn draft_failed(e: solidcraft_smlib::Error, from: f64, d: Draft) -> KernelError {
+        let e = match e {
+            solidcraft_smlib::Error::Corner { why, at, closing } => {
+                let closing = closing.filter(|_| !(d.foot > 0.0)).and_then(|c| c.from_profile(from, d.taper));
+                solidcraft_smlib::Error::Corner { why, at, closing }
+            }
+            e => e,
+        };
+        failed("extrude", e)
     }
 
     fn corner(c: crate::DraftCorner) -> DraftCorner {
@@ -414,6 +432,25 @@ mod imp {
         record_curves(out, "curve projection")
     }
 
+    /// [`project_onto_face`], each curve with the parameters where it turns back at the face's
+    /// outline seen along `direction` (smlib_project_curves_with_turns).
+    pub(crate) fn project_onto_face_with_turns(
+        body: &Body,
+        face_at: Vec3,
+        plane: &Plane,
+        segs: &[Seg2],
+        direction: Vec3,
+    ) -> Result<Vec<crate::Turning>> {
+        let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+        let out = body
+            .smlib()?
+            .project_curves_with_turns(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .map_err(|e| curves_error("curve projection", e))?;
+        let (curves, turns): (Vec<_>, Vec<_>) = out.into_iter().map(|(c, interval, turns)| ((c, interval), turns)).unzip();
+        let curves = record_curves(curves, "curve projection")?;
+        Ok(curves.into_iter().zip(turns).map(|((curve, interval), turns)| crate::Turning { curve, interval, turns }).collect())
+    }
+
     /// [`project_onto_face`] with each piece on the face continued past the face's edges on the
     /// face's surface extended (smlib_project_curves_past_face): per piece, the face's curves,
     /// their continuation (`None` where there is none) and whether it stops short of the curve's
@@ -594,10 +631,14 @@ mod imp {
     struct Seed {
         at: Vec3,
         piece: usize,
+        /// The point lies on its own edges but for rounding, and a neighbour closer than the usual
+        /// nearness is not its own (a box's sides). Extrusions keep the usual nearness: designs
+        /// have saved the names it gives the walls beside a very short side.
+        exact: bool,
     }
 
     fn seeds(plane: &Plane, pieces: &[Piece], to: impl Fn(Vec3) -> Vec3) -> Vec<Seed> {
-        pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece }).collect()
+        pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece, exact: false }).collect()
     }
 
     /// What a face of a swept body is.
@@ -701,7 +742,8 @@ mod imp {
                 })
                 .collect();
             let nearest = ds.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
-            matched.extend(ds.iter().filter(|(_, d, reach)| *d <= *reach && *d <= nearest + tol).map(|(i, ..)| (*i, s.piece)));
+            let tie = if s.exact { ((size + s.at.len()) * 1e-12).min(tol) } else { tol };
+            matched.extend(ds.iter().filter(|(_, d, reach)| *d <= *reach && *d <= nearest + tie).map(|(i, ..)| (*i, s.piece)));
         }
         let faces_on = |e: usize| r.edges.get(e).into_iter().flat_map(|e| e.uses.iter().map(|u| u.face as usize));
         let touched: BTreeSet<usize> = matched.iter().flat_map(|(e, _)| faces_on(*e)).collect();
@@ -844,6 +886,26 @@ mod imp {
         sign: f64,
         draft: Option<Draft>,
     ) -> Result<Body> {
+        extrude_seeded(plane, pieces, region, from, distance, sign, draft, false)
+    }
+
+    /// [`extrude`] of a box's rectangle, straight along the plane's normal, with each wall named by
+    /// its own side alone however thin the box is ([`Seed::exact`]).
+    pub(crate) fn extrude_box(plane: &Plane, pieces: &[Piece], region: &Region2, from: f64, distance: f64) -> Result<Body> {
+        extrude_seeded(plane, pieces, Some(region), from, distance, 1.0, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extrude_seeded(
+        plane: &Plane,
+        pieces: &[Piece],
+        region: Option<&Region2>,
+        from: f64,
+        distance: f64,
+        sign: f64,
+        draft: Option<Draft>,
+        exact: bool,
+    ) -> Result<Body> {
         let base = plane.offset(from);
         let n = profile_normal(plane)?;
         let dir = n * sign.signum();
@@ -851,7 +913,7 @@ mod imp {
         let pieces = &broken_at_seams(&base, pieces)?;
         let c = curves(&base, pieces)?;
         let top = plane.offset(from + sign.signum() * distance);
-        let edges = seeds(&base, pieces, |q| q);
+        let edges: Vec<Seed> = seeds(&base, pieces, |q| q).into_iter().map(|x| Seed { exact, ..x }).collect();
         let foot = draft.map_or(0.0, |d| d.foot);
         if let Some(d) = draft.filter(|d| d.foot > 0.0) {
             // A straight foot, then the walls sloping from its top to the far end the taper gives
@@ -862,8 +924,8 @@ mod imp {
             let knee = plane.offset(from + sign.signum() * foot);
             let lean = -(distance * d.taper.det_tan() / (distance - foot)).det_atan();
             let prism = Brep::extrude(&c, p(dir), foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
-            let slope =
-                Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true).map_err(|e| failed("extrude", e))?;
+            let slope = Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true)
+                .map_err(|e| draft_failed(e, from, d))?;
             let brep = prism.boolean(&slope, solidcraft_smlib::BooleanOp::Union).map_err(|e| failed("extrude", e))?;
             let brep = brep.ok_or_else(|| failed("extrude", "nothing is left"))?;
             let body = body_of(brep, "extrude")?;
@@ -888,7 +950,10 @@ mod imp {
         // SMLib's draft is positive inward; the kernel's taper grows the profile.
         let lean = draft.map_or(0.0, |d| -d.taper);
         let rule = draft.map_or(DraftCorner::default(), |d| corner(d.corner));
-        let brep = Brep::extrude(&c, p(dir), distance, lean, rule, true).map_err(|e| failed("extrude", e))?;
+        let brep = Brep::extrude(&c, p(dir), distance, lean, rule, true).map_err(|e| match draft {
+            Some(d) => draft_failed(e, from * sign.signum(), d),
+            None => failed("extrude", e),
+        })?;
         // A straight prism over a region proven simple is a valid solid by construction.
         let certified = draft.is_none() && region.is_some_and(|r| cad_geom::simple_region::prism_proven(r, distance));
         let body = if certified { body_of_certified(brep, "extrude")? } else { body_of(brep, "extrude")? };
@@ -998,12 +1063,13 @@ mod imp {
             let lean = -(distance * d.taper.det_tan() / (distance - d.foot)).det_atan();
             let prism =
                 Brep::extrude(&curves(&base, pieces)?, p(dir), d.foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
-            let slope =
-                Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - d.foot, lean, corner(d.corner), true).map_err(|e| failed("extrude", e))?;
+            let slope = Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - d.foot, lean, corner(d.corner), true)
+                .map_err(|e| draft_failed(e, from, d))?;
             let brep = prism.boolean(&slope, solidcraft_smlib::BooleanOp::Union).map_err(|e| failed("extrude", e))?;
             return brep.ok_or_else(|| failed("extrude", "nothing is left"));
         }
-        Brep::extrude(&curves(&base, pieces)?, p(dir), distance, -d.taper, corner(d.corner), true).map_err(|e| failed("extrude", e))
+        Brep::extrude(&curves(&base, pieces)?, p(dir), distance, -d.taper, corner(d.corner), true)
+            .map_err(|e| draft_failed(e, from * sign.signum(), d))
     }
 
     /// A drafted extrusion of a region with holes: SMLib's draft extrusion takes one loop, so the
@@ -1946,7 +2012,7 @@ mod imp {
                     let q = from.to_world(x.seg.point_at(0.5));
                     let ahead = (q - origin).dot(t0);
                     let at = carried_along(&route, pre + 0.5 * run_length - ahead).map_or_else(|| apply(&middle, q), |m| apply(&m, q));
-                    Seed { at, piece }
+                    Seed { at, piece, exact: false }
                 }));
                 let lead = usize::from(pre > 0.0);
                 inside.extend(segment_seeds(&from, pieces, &route, lead..lead + segs.len(), false));
@@ -2002,7 +2068,7 @@ mod imp {
                 } else {
                     carried_along(route, middle - solidcore_ops::affine::distance_along(origin.into(), t0.into(), q.into()))
                 };
-                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece }));
+                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece, exact: false }));
             }
         }
         out
@@ -2608,7 +2674,7 @@ mod imp {
                 let ahead = (affine_apply(&first_map, q) - a0).dot(t0);
                 let share = if translate || !(length > 0.0) { 0.5 } else { (0.5 - ahead / length).clamp(0.0, 1.0) };
                 let station = ((share * last_station as f64).round() as usize).min(last_station);
-                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece }
+                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece, exact: false }
             }));
             let mut piece = Brep::sweep_stations(&c, &maps, Ends::Capped).map_err(|e| failed("sweep", e))?;
             let next = match runs.get(ri + 1).and_then(|r| path.get(r.start)) {
@@ -3190,13 +3256,20 @@ mod imp {
     /// law [`crate::loft_rails::railed`] gives a loft's rails: between each two sections they are
     /// the plain loft there moved so that the points the rails guide land on the rails. The
     /// sections' curves are brought to one form there, so a line pairs with an arc (#12512).
-    pub(crate) fn rail_curves(sections: &[(Plane, Vec<Piece>)], rails: &[Vec<Vec3>], fit: crate::RailFit, runs: bool) -> Result<Vec<Vec<Curve>>> {
+    /// `reversed` as [`crate::loft_rails::railed`] takes it.
+    pub(crate) fn rail_curves(
+        sections: &[(Plane, Vec<Piece>)],
+        reversed: bool,
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        runs: bool,
+    ) -> Result<Vec<Vec<Curve>>> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
         let secs = rail_sections(sections, runs)?;
         let all: Vec<Vec<Curve>> =
-            crate::loft_rails::railed(&secs, true, rails, fit)?.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
+            crate::loft_rails::railed(&secs, true, reversed, rails, fit)?.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
         Ok(all)
     }
 

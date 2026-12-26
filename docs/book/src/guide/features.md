@@ -67,6 +67,28 @@ and click **Apply**. The window stays open with the selection cleared, ready for
 To move the same part again, select it again. **Done** applies the last move and closes the
 window. **Cancel** discards the current preview and keeps moves and copies already applied.
 
+**Identification Color** lets you mark machining steps. Right-click the stock body in the
+Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
+right-click the feature that cut the pocket and give it a red colour. Setting a colour turns on
+**Component Colors** (Solid › Inspect). After later edits, only faces that the model still
+traces back to the pocket cut keep its red colour.
+
+You can also colour a component or the design root. A feature's colour takes priority over
+the body's, and a body's over its component's. For a single colour across a body or component,
+select **Show one color** after choosing the colour. Clear the checkbox to see individual colours again.
+
+The design saves these colours. Turn off **Component Colors** to see the usual appearances.
+Identification colours leave physical materials, renders and exports unchanged.
+
+**Extract to File** saves the marks on the bodies, features and subcomponents that move
+to the new file. The assembly's root colour stays in the assembly. After extraction or
+**Insert Design**, open the linked part itself to see its saved marks. In the assembly,
+you can give the linked component or its bodies their own identification colours.
+
+Scripts use `appearance.identification_color` with either a `body` name, a `feature` id or a `component`
+id (0 for the design root). Set `color` to `[255, 0, 0]` or `"#ff0000"` for red, or omit it
+to clear the colour. For a body or component, add `"uniform": true` to show one colour.
+
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
 torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
@@ -239,7 +261,11 @@ spline and conic sides the slope is approximate: the moved outline is a curve of
 within 2 % of the taper's offset (or 10 µm) of the true one, a curve that turns too much for
 that being cut into pieces first; where a curve bends tighter than the offset, the offset folds
 and is smoothed over. A taper steeper than the profile's details (a stroke, a curve or a gap
-narrower than it) is refused with that reason; a smaller taper or distance builds. A taper
+narrower than it) is refused. The refusal says as much as is known of how wide that part is, how
+far from the start it closes, a distance that builds and a taper that builds; with two sides,
+several profiles or a profile with holes it also says which part those are for. When an inward
+taper closes the whole profile before the far end, the body ends there and the feature's warning
+says how far it reached. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
@@ -570,23 +596,33 @@ and a round that can't follow the drafted walls. The refusal, shown in the dialo
 and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.
 
+**Angle** applies to both sides unless you enter a second angle in **Other side**.
+The first angle then applies on the side the plane normal points to. The second applies
+on the opposite side. Both angles must be greater than 0° and less than 45°.
+Clear **Other side** to use one angle again. Use **Parting Draft** when the two mold halves
+need different angles. For different angles on faces on the same side of the plane, use
+**Draft** on each set of faces separately.
+
 **Method** sets where the walls keep the size you designed. **Enlarge at parting line** (the
-default) adds material: both sides grow to one outline at the parting line, H × tan(angle)
-larger, where H is the height of the taller side. The far end of the taller side keeps its size,
-and the far end of a shorter side comes out larger by (H − its height) × tan(angle). **Shrink at
-far ends** removes material: the walls keep their size at the parting line and get smaller
-toward the far ends. Holes go the other way, since a hole is where there is no material. With
-**Enlarge at parting line**, a hole keeps its drawn size at the far end of the taller side and gets
-smaller toward the parting plane: an R2 hole through the taller side, 30 mm tall, drafted 1.62°,
+default) adds material. Each side needs its height × tan(its angle) of growth per wall at the
+parting plane to keep its far end at full size. Both sides grow by the larger amount so they
+meet without a step. The side that needs less growth keeps the extra material at its far end.
+With one angle, the taller side sets the growth. **Shrink at far ends** keeps the outline at the
+parting plane and removes material toward the far ends.
+
+Holes go the other way. With **Enlarge at parting line**, a hole keeps its drawn size at the far
+end of the side that sets the growth and gets smaller toward the parting plane. For example,
+with one angle of 1.62°, an R2 hole through the taller side, 30 mm tall,
 is R1.152 at the parting plane. With **Shrink at far ends**, a hole keeps its size at the parting
 plane and gets larger toward the far ends. **Split body** splits the part into two bodies at the
 parting plane, one for each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
 parting plane lies on a face of the part (a flat-back pattern), since there is only one side to
 draft.
 
-Scripts and MCP use `solid.parting_draft`, for example a block parted on XY at 1°:
+Scripts and MCP use `solid.parting_draft`. This example drafts a block crossing XY at 3° above
+the plane and 12° below it. Omit `angle2` to use `angle` on both sides.
 ```json
-{"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 1}}
+{"command": "solid.parting_draft", "params": {"plane": "XY", "angle": 3, "angle2": 12}}
 ```
 The reply lists the body's faces by what was done with each: `kept`, `drafted`, `kept_taper`,
 `natural_draft` and `left_alone`.
@@ -759,6 +795,13 @@ plane ids, `folder: false` and `folder: true` hide and show the Analysis folder,
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
 
+`inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
+from the exact faces, without showing a section or changing the one on show. For each body it
+lists the area, the perimeter and the number of separate regions, and each region's area,
+perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
+body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
+are listed in `unmeasured` with the reason, and are not part of the total.
+
 A design can keep several named sections and switch between them. In the Section Analysis
 dialog, **Saved sections** lists them: click one to show it in place of the section on show,
 type a name and press **Save as…** to keep the section on show, **Rename** or **×** to rename or
@@ -881,7 +924,7 @@ still be added through `set`. The fields of the common features:
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body`, `tangent` (fill undercuts from the reflect lines) |
-| Parting Draft | `plane`, `angle`, `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
+| Parting Draft | `plane`, `angle`, `angle2` (optional opposite angle), `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
 | Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |
 | Pattern | `pattern` (its kind and counts/spacing), `features`, `bodies` |
