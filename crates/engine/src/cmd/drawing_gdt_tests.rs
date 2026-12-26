@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -2314,12 +2315,16 @@ fn tolerance_on(s: &mut Session, plane: u64, controls: Value, characteristic: &s
     run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
 }
 
-/// `annotation.zone` with `params`, which leaves the design and its undo steps as they were.
-fn zone(s: &mut Session, params: Value) -> Value {
+/// `command` with `params`, which leaves the design and its undo steps as they were.
+fn read_only(s: &mut Session, command: &str, params: Value) -> Value {
     let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
-    let reply = run(s, "annotation.zone", params);
-    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before, "the zone is only read");
+    let reply = run(s, command, params);
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before, "{command} only reads");
     reply
+}
+
+fn zone(s: &mut Session, params: Value) -> Value {
+    read_only(s, "annotation.zone", params)
 }
 
 /// The zone's middle plane goes through `point` with the normal `normal`.
@@ -2553,6 +2558,297 @@ fn a_tolerance_that_gives_no_zone_says_whether_it_is_wrong_or_not_described_yet(
 
     assert!(refused(&mut s, "annotation.zone", json!({"frame": 99999})).contains("no feature control frame"));
     assert!(refused(&mut s, "annotation.zone", json!({"frame": id, "sheet": 1})).contains("sheet"));
+}
+
+/// `annotation.zone.check` (#36630) of `points` against the frame `id`.
+fn check_points(s: &mut Session, id: u64, points: &[[f64; 3]]) -> Value {
+    read_only(s, "annotation.zone.check", json!({"frame": id, "points": points}))
+}
+
+/// `n` by `n` points at the shares `(s, t)` of a face's sides, from 0 to 1.
+fn grid(n: usize, at: impl Fn(f64, f64) -> [f64; 3]) -> Vec<[f64; 3]> {
+    let share = |i: usize| i as f64 / (n - 1) as f64;
+    (0..n * n).map(|i| at(share(i % n), share(i / n))).collect()
+}
+
+/// The verdict, and the width of the narrowest zone to a billionth of a mm.
+fn assert_width(checked: &Value, verdict: &str, width: f64) {
+    assert_eq!(checked["verdict"], verdict, "{checked}");
+    let got = checked["width_mm"].as_f64().unwrap();
+    assert!((got - width).abs() < 1e-9, "{got}, not {width}: {checked}");
+    assert!(checked.get("width_at_least_mm").is_none(), "the search is done: {checked}");
+    assert_eq!(checked.get("reason").is_some(), verdict == "undecided", "{checked}");
+}
+
+/// No verdict, for `reason`, with `why` in its words, and no width that means nothing.
+fn assert_undecided(checked: &Value, reason: &str, why: &str) {
+    assert_eq!((checked["verdict"].as_str(), checked["reason"].as_str()), (Some("undecided"), Some(reason)), "{checked}");
+    assert!(checked["why"].as_str().is_some_and(|w| w.contains(why)), "{checked}");
+    for key in ["width_mm", "middle"] {
+        assert!(checked.get(key).is_none(), "{key} is a guess: {checked}");
+    }
+    assert_eq!(checked["worst"], json!([]), "{checked}");
+}
+
+/// The box's top, 80 by 40 at z 30, twisted: 0.08 s t up at the shares s and t of its sides. Its
+/// corners are at 0, 0, 0 and 0.08. Level with A, the bottom, they need 0.08. Free to lean by 0.04
+/// along each side, the zone leaves 0.08 (s - 1/2)(t - 1/2) of the twist, ±0.02 at the most, times
+/// 1/√(1 + (0.04/80)² + (0.04/40)²) for the lean.
+#[test]
+fn measured_points_fit_when_the_narrowest_zone_the_datums_allow_is_within_the_tolerance() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    let top = json!({"face": [40, 20, 30]});
+    let twisted = |s: f64, t: f64| [80.0 * s, 40.0 * t, 30.0 + 0.08 * s * t];
+    let (all, corners) = (grid(5, twisted), grid(2, twisted));
+    let leaning = 0.04 / 1.000_001_25_f64.sqrt();
+
+    // The limit itself is within the tolerance.
+    let level = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.08, &["A"]);
+    let checked = check_points(&mut s, level, &all);
+    assert_width(&checked, "fits", 0.08);
+    assert_eq!((&checked["datums"], &checked["held"], &checked["free"]), (&json!(["A"]), &json!(["direction"]), &json!(["position"])));
+    assert_eq!((&checked["tolerance_mm"], &checked["points"]), (&json!(0.08), &json!(25)));
+    assert_eq!(checked["coverage"], json!({"parts": 9, "measured": 9, "empty": []}));
+    let middle: Vec<f64> = serde_json::from_value(checked["middle"]["point"].clone()).unwrap();
+    assert!((middle[0] - 40.0).abs() + (middle[1] - 20.0).abs() + (middle[2] - 30.04).abs() < 1e-9, "{checked}");
+    assert_eq!(checked["middle"]["normal"], json!([0.0, 0.0, 1.0]));
+    // Point 24, the far corner, is as far above the middle as the nine at s = 0 or t = 0 are below.
+    let worst = checked["worst"].as_array().unwrap();
+    assert_eq!(worst.len(), 10);
+    for point in worst {
+        let expected = if point["index"] == 24 { 0.04 } else { -0.04 };
+        assert!((point["deviation_mm"].as_f64().unwrap() - expected).abs() < 1e-9, "{checked}");
+    }
+    assert!(worst.iter().any(|p| p["index"] == 24 && p["point"] == json!([80.0, 40.0, 30.08])), "{checked}");
+    let tighter = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.079, &["A"]);
+    assert_width(&check_points(&mut s, tighter, &all), "does_not_fit", 0.08);
+
+    let flat = tolerance_on(&mut s, plane, top.clone(), "flatness", 0.04, &[]);
+    let checked = check_points(&mut s, flat, &all);
+    assert_width(&checked, "fits", leaning);
+    assert_eq!((&checked["held"], &checked["free"]), (&json!([]), &json!(["direction", "position"])));
+    let tighter = tolerance_on(&mut s, plane, top.clone(), "flatness", 0.039, &[]);
+    assert_width(&check_points(&mut s, tighter, &all), "does_not_fit", leaning);
+
+    // The four corners alone need the same, but say nothing about the five other parts, whether
+    // they are within the tolerance or not.
+    for (id, width) in [(level, 0.08), (flat, leaning), (tighter, leaning)] {
+        let checked = check_points(&mut s, id, &corners);
+        assert_width(&checked, "undecided", width);
+        assert_eq!(checked["reason"], "missing_sector");
+        assert_eq!((&checked["coverage"]["parts"], &checked["coverage"]["measured"]), (&json!(9), &json!(4)));
+        let empty: Vec<[f64; 3]> = serde_json::from_value(checked["coverage"]["empty"].clone()).unwrap();
+        assert_eq!(empty.len(), 5);
+        // Measured there too, nothing is missing.
+        let places = corners.iter().copied().chain(empty.iter().map(|p| twisted(p[0] / 80.0, p[1] / 40.0))).collect::<Vec<_>>();
+        assert_eq!(check_points(&mut s, id, &places)["coverage"]["measured"], json!(9));
+    }
+
+    // Points up to u off can make the width wrong by 2 u: 0.04 is 0.032 to 0.048 with 0.004, and
+    // 0.028 to 0.052 with 0.006.
+    let (wide, narrow) = (tolerance_on(&mut s, plane, top.clone(), "flatness", 0.05, &[]), tolerance_on(&mut s, plane, top, "flatness", 0.03, &[]));
+    for (id, uncertainty, verdict) in
+        [(wide, 0.004, "fits"), (wide, 0.006, "undecided"), (narrow, 0.004, "does_not_fit"), (narrow, 0.006, "undecided")]
+    {
+        let checked = read_only(&mut s, "annotation.zone.check", json!({"frame": id, "points": all, "point_uncertainty_mm": uncertainty}));
+        assert_width(&checked, verdict, leaning);
+        assert_eq!(checked["point_uncertainty_mm"], json!(uncertainty));
+        if verdict == "undecided" {
+            assert_eq!(checked["reason"], "uncertainty", "{checked}");
+        }
+    }
+}
+
+/// The front, 80 by 30 with the hole in it, leans by 0.06 up its height and is turned by 0.1 along
+/// its length. A alone, the bottom, leaves the turn free, and what is left of the lean is seen from
+/// above between two lines that rise 0.1 in 80. With B, the left side, neither is free.
+#[test]
+fn measured_points_are_checked_with_what_the_datums_hold_and_no_more() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [0.0, 20.0, 15.0]); // B, the left side
+    let front = json!({"face": [5, 0, 5]});
+    let points = grid(6, |s, t| [80.0 * s, 0.1 * s + 0.06 * t, 30.0 * t]);
+    let turning = 0.06 * 80.0 / (80.0_f64 * 80.0 + 0.1 * 0.1).sqrt();
+    for (characteristic, datums, width) in
+        [("flatness", &[][..], 0.0), ("perpendicularity", &["A"][..], turning), ("perpendicularity", &["A", "B"][..], 0.16)]
+    {
+        let id = tolerance_on(&mut s, plane, front.clone(), characteristic, 0.1, datums);
+        let checked = check_points(&mut s, id, &points);
+        assert_width(&checked, if width > 0.1 { "does_not_fit" } else { "fits" }, width);
+        // The hole is inside the middle part, which the face still reaches around it.
+        assert_eq!(checked["coverage"]["parts"], json!(9));
+        let around: Vec<[f64; 3]> = points.iter().copied().filter(|p| (p[0] - 40.0).abs() > 10.0 || (p[2] - 15.0).abs() > 4.0).collect();
+        let checked = check_points(&mut s, id, &around);
+        assert_eq!((checked["reason"].as_str(), &checked["coverage"]["measured"]), (Some("missing_sector"), &json!(8)), "{checked}");
+        let empty: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+        assert!((empty[0] - 40.0).det_hypot(empty[2] - 15.0) > 6.0 && empty[1].abs() < 1e-9, "a place on the face, not in the hole: {checked}");
+        // A point in the hole's middle is 6 from the face.
+        let in_hole: Vec<[f64; 3]> = points.iter().copied().chain([[40.0, 0.0, 15.0]]).collect();
+        assert_undecided(&check_points(&mut s, id, &in_hole), "off_the_face", "farther than 1 mm from the face: 1 of 37 points, point 36");
+    }
+
+    // A chamfer from (70, y, 30) to (80, y, 10), 0.05 out at its top and 0.05 in at its foot: flat,
+    // and at the wrong angle to A, which no turn about A's normal takes out.
+    run(&mut s, "solid.chamfer", json!({"edges": [[80, 20, 30]], "distance": 10, "distance2": 20}));
+    let fifth = 5.0_f64.sqrt().recip();
+    let slope = grid(6, |s, t| {
+        let out = 0.05 - 0.1 * s;
+        [70.0 + 10.0 * s + 2.0 * fifth * out, 40.0 * t, 30.0 - 20.0 * s + fifth * out]
+    });
+    for (characteristic, datums, width) in [("flatness", &[][..], 0.0), ("angularity", &["A"][..], 0.1), ("angularity", &["A", "B"][..], 0.1)] {
+        let id = tolerance_on(&mut s, plane, json!({"face": [75, 20, 20]}), characteristic, 0.08, datums);
+        let checked = check_points(&mut s, id, &slope);
+        assert_width(&checked, if width > 0.0 { "does_not_fit" } else { "fits" }, width);
+    }
+}
+
+/// The same part and points in two placements: a copy turned a third about (1, 1, 1), which takes
+/// (x, y, z) to (z, x, y), and moved.
+#[test]
+fn measured_points_are_checked_on_the_placement_they_were_measured_on() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Plate"}));
+    let (plate, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": plate, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [20.0, 10.0, 0.0]); // A, the bottom
+    let side = json!({"face": [40, 10, 5]});
+    let square = tolerance_on(&mut s, plane, side.clone(), "perpendicularity", 0.05, &["A"]);
+    let flat = tolerance_on(&mut s, plane, side, "flatness", 0.02, &[]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": plate}))["occurrence"].as_u64().unwrap();
+    let to = json!({"position": [100, 200, 30], "axis": [1, 1, 1], "angle": "120 deg"});
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "to": to, "capture": true}));
+
+    // The right side, x = 40, a little rough, leaning and turned.
+    let here = grid(7, |s, t| [40.0 + 0.03 * s + 0.02 * t + 0.01 * (7.0 * s * t).fract(), 20.0 * s, 10.0 * t]);
+    let there: Vec<[f64; 3]> = here.iter().map(|p| [p[2] + 100.0, p[0] + 200.0, p[1] + 30.0]).collect();
+    for id in [square, flat] {
+        let mut on = |occurrence: u64, points: &[[f64; 3]]| {
+            read_only(&mut s, "annotation.zone.check", json!({"frame": id, "occurrence": [occurrence], "points": points}))
+        };
+        let (at_first, at_copy) = (on(first, &here), on(copy, &there));
+        assert!(at_first["width_mm"].as_f64().unwrap() > 0.005, "{at_first}");
+        assert_width(&at_copy, at_first["verdict"].as_str().unwrap(), at_first["width_mm"].as_f64().unwrap());
+        assert_eq!(at_copy["coverage"]["measured"], json!(9));
+        // Each set is nowhere near the other placement's face.
+        assert_undecided(&on(first, &there), "off_the_face", "49 of 49");
+        assert_undecided(&on(copy, &here), "off_the_face", "49 of 49");
+        assert_eq!(check_points(&mut s, id, &here), at_first, "the frame's own placement when none is asked for");
+    }
+}
+
+/// The end of a tube, a rim 0.5 wide and 100 across. It runs through all the parts of its box but
+/// the middle one: the four at its sides, up to 19.5° each way, and the four at the corners.
+#[test]
+fn a_thin_rim_needs_measured_points_all_the_way_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 49.5, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Tube"]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [49.75, 0, 10]}), "flatness", 0.05, &[]);
+    let round: Vec<[f64; 3]> = (0..24)
+        .map(|i| f64::from(i) * 15.0_f64.to_radians())
+        .map(|turn| [49.75 * turn.det_cos(), 49.75 * turn.det_sin(), 10.0 + 0.01 * (2.0 * turn).det_cos()])
+        .collect();
+    let checked = check_points(&mut s, id, &round);
+    assert_width(&checked, "fits", 0.02);
+    assert_eq!(checked["coverage"], json!({"parts": 8, "measured": 8, "empty": []}));
+    // Without 30° to 60°, the one corner has none.
+    let gap: Vec<[f64; 3]> = round.iter().enumerate().filter(|(i, _)| !(2..=4).contains(i)).map(|(_, p)| *p).collect();
+    let checked = check_points(&mut s, id, &gap);
+    assert_eq!((checked["reason"].as_str(), &checked["coverage"]["measured"]), (Some("missing_sector"), &json!(7)), "{checked}");
+    let [x, y, z]: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+    assert!(
+        (49.6..49.9).contains(&x.det_hypot(y)) && x > 17.0 && y > 17.0 && (z - 10.0).abs() < 1e-9,
+        "on the rim there, clear of its edges: {checked}"
+    );
+}
+
+/// A 90 by 90 plate cut open in the middle, with a peg 3 by 3 left in one corner of its middle part,
+/// 30 to 60 each way. That part's own middle is nearer to the edge of the part above it, at y 60.
+#[test]
+fn a_face_that_only_pokes_into_a_part_needs_a_measured_point_there() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 90, "width": 90, "height": 10, "body_name": "Plate"}));
+    for (corner, length, width) in [([25, 25, -1], 40, 32), ([25, 56, -1], 32, 4)] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": 12, "operation": "cut"}));
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let id = tolerance_on(&mut s, plane, json!({"face": [10, 10, 10]}), "flatness", 0.05, &[]);
+    let opened = |c: f64| (25.0..60.0).contains(&c);
+    let mut points: Vec<[f64; 3]> = grid(6, |s, t| [90.0 * s, 90.0 * t, 10.0]).into_iter().filter(|p| !(opened(p[0]) && opened(p[1]))).collect();
+    let checked = check_points(&mut s, id, &points);
+    assert_width(&checked, "undecided", 0.0);
+    assert_eq!((&checked["points"], &checked["reason"]), (&json!(32), &json!("missing_sector")));
+    assert_eq!((&checked["coverage"]["parts"], &checked["coverage"]["measured"]), (&json!(9), &json!(8)));
+    let place: [f64; 3] = serde_json::from_value(checked["coverage"]["empty"][0].clone()).unwrap();
+    assert!(place[..2].iter().all(|c| (57.0..60.0).contains(c)), "on the peg: {checked}");
+    points.push(place);
+    assert_width(&check_points(&mut s, id, &points), "fits", 0.0);
+}
+
+#[test]
+fn measured_points_that_decide_nothing_say_why() {
+    let mut s = model_fixture();
+    run(&mut s, "solid.box", json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut", "name": "Notch"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40.0, 20.0, 0.0]); // A, the bottom
+    datum_on(&mut s, plane, [60.0, 20.0, 25.0]); // B, the notch's wall
+    // The top is 60 by 40 beside the notch.
+    let top = json!({"face": [30, 20, 30]});
+    let flat = tolerance_on(&mut s, plane, top.clone(), "flatness", 0.05, &[]);
+    let level = tolerance_on(&mut s, plane, top.clone(), "parallelism", 0.05, &["A"]);
+    let square = tolerance_on(&mut s, plane, top.clone(), "perpendicularity", 0.05, &["B"]);
+    let profile = tolerance_on(&mut s, plane, top, "surface_profile", 0.05, &["A"]);
+    let good = grid(5, |s, t| [60.0 * s, 40.0 * t, 30.0]);
+    for id in [flat, level, square] {
+        assert_width(&check_points(&mut s, id, &good), "fits", 0.0);
+        for few in 0..4 {
+            assert_undecided(&check_points(&mut s, id, &good[..few]), "too_few_points", "at least 4 points");
+        }
+        // In inches, and one point 1.5 up. The limit is 1 mm, more than ten times the tolerance.
+        let inches: Vec<[f64; 3]> = good.iter().map(|p| p.map(|c| c / 25.4)).collect();
+        assert_undecided(&check_points(&mut s, id, &inches), "off_the_face", "25 of 25 points");
+        let mut one_up = good.clone();
+        one_up[7][2] += 1.5;
+        assert_undecided(&check_points(&mut s, id, &one_up), "off_the_face", "point 7 the farthest at 1.5 mm");
+    }
+    // Points on a line fix no plane, and a strip 0.01 wide with points 0.5 up and down is narrowest
+    // on its side.
+    let line: Vec<[f64; 3]> = (0..9).map(|i| [6.0 * f64::from(i), 20.0, 30.0]).collect();
+    assert_undecided(&check_points(&mut s, flat, &line), "too_few_points", "on one line");
+    let strip: Vec<[f64; 3]> = (0..9).map(|i| [6.0 * f64::from(i), 20.0 + 0.01 * f64::from(i % 2), 30.0 + 0.5 * f64::from(i % 3 - 1)]).collect();
+    assert_undecided(&check_points(&mut s, flat, &strip), "not_along_the_face", "too narrow a strip");
+
+    // No zone to check against: the reason `annotation.zone` gives.
+    assert_undecided(&check_points(&mut s, profile, &good), "not_yet", "of this type");
+    run(&mut s, "timeline.suppress", json!({"feature": "Notch", "suppressed": true}));
+    assert_undecided(&check_points(&mut s, square, &good), "suppressed", "datum B");
+    run(&mut s, "timeline.delete", json!({"feature": "Notch"}));
+    assert_undecided(&check_points(&mut s, square, &good), "lost", "datum B");
+
+    for (params, why) in [
+        (json!({"frame": 99999, "points": good}), "no feature control frame"),
+        (json!({"frame": flat}), "points"),
+        (json!({"frame": flat, "points": [[1, 2]]}), "point 0"),
+        (json!({"frame": flat, "points": [[1, 2, 3], [1, 2, 2e6]]}), "point 1"),
+        (json!({"frame": flat, "points": good, "point_uncertainty_mm": -0.1}), "from 0 to 1000"),
+        (json!({"frame": flat, "points": good, "occurrence": [99999]}), "not in the design"),
+        (json!({"frame": flat, "points": good, "tolerance": 1}), "tolerance"),
+    ] {
+        let refusal = refused(&mut s, "annotation.zone.check", params);
+        assert!(refusal.contains(why), "{refusal}");
+    }
+    // Stopped, it gives no answer at all.
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| s.execute("annotation.zone.check", &json!({"frame": flat, "points": good})));
+    assert!(matches!(stopped, Err(crate::EngineError::Cancelled(_))), "{stopped:?}");
 }
 
 #[test]

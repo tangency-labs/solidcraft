@@ -1861,6 +1861,7 @@ impl Document {
             middle: apply_point(&frame, plane.to_world(plane.to_local(centroid))),
             normal: apply_vector(&frame, plane.normal()),
             part: (body, face.path.clone(), index),
+            own: (plane, frame),
         }))
     }
 
@@ -2454,7 +2455,9 @@ pub struct FlatFace {
     /// Its unit normal, out of the material.
     pub normal: Vec3,
     /// Which face it is: its body, the occurrences that place it, and its index.
-    part: (usize, Vec<u64>, usize),
+    pub(crate) part: (usize, Vec<u64>, usize),
+    /// Its plane in the body's own frame, and where that frame is in the design's.
+    pub(crate) own: (Plane, Mat),
 }
 
 impl FlatFace {
