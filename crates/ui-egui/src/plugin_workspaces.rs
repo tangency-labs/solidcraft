@@ -92,13 +92,29 @@ pub(crate) fn builtin_available(app: &SolveApp, panel: &str) -> bool {
     app.plugin_workspaces.active.as_ref().is_none_or(|workspace| workspace.spec.builtin_panels.iter().any(|id| id == panel))
 }
 
-/// Whether the plugin panel may open in the current layout. A plugin workspace shows exactly the
-/// panels it places; built-in workspaces open every declared panel as usual.
-pub(crate) fn panel_allowed(app: &SolveApp, plugin: &str, panel: &str) -> bool {
-    app.plugin_workspaces
-        .active
-        .as_ref()
-        .is_none_or(|workspace| workspace.plugin.id == plugin && workspace.spec.panels.iter().any(|(_, ids)| ids.iter().any(|id| id == panel)))
+/// How a plugin panel participates in the current workspace layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelAccess {
+    /// Built-in workspace, or placed in the active plugin workspace: opens when initially visible
+    /// and follows `show-panel` requests.
+    Placed,
+    /// Belongs to the active plugin workspace's plugin, but is not in its `panels` placements:
+    /// stays closed on entry and opens or closes only when the plugin calls `show-panel`.
+    OnDemand,
+    /// Belongs to another plugin while a plugin workspace is active: stays out of this workspace.
+    Hidden,
+}
+
+/// How `panel` of `plugin` participates in the current layout. A plugin workspace seeds only the
+/// panels it places, opens its own unplaced panels when `show-panel` asks for them, and keeps
+/// other plugins' panels out until a built-in workspace is active.
+pub(crate) fn panel_access(app: &SolveApp, plugin: &str, panel: &str) -> PanelAccess {
+    match &app.plugin_workspaces.active {
+        None => PanelAccess::Placed,
+        Some(workspace) if workspace.plugin.id != plugin => PanelAccess::Hidden,
+        Some(workspace) if workspace.spec.panels.iter().any(|(_, ids)| ids.iter().any(|id| id == panel)) => PanelAccess::Placed,
+        Some(_) => PanelAccess::OnDemand,
+    }
 }
 
 /// The identity the shared panel runtime gives one of a plugin's declared panels.
