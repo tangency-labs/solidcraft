@@ -21,8 +21,8 @@
 //!    small an angle that rounding fixes its course along them no better than several tolerances,
 //!    the smooth fits of 3 may lie as far from the old curve as that angle leaves open
 //!    (`crossing_reach`). Every other certificate of 3 holds: on both faces, at both vertices and
-//!    for the UV trims. Only [`heal_crossing_cusps`] does this, for crossings that a boolean has
-//!    just traced: an edge that came with a body keeps its course.
+//!    for the UV trims. Only [`heal_crossing_cusps`] does this, for the result of a boolean that is
+//!    refused as it is; every other heal keeps to 3.
 //!
 //! ## 2D UV trim curves (`SmBSplineCurve::Test #13`)
 //! When a 2D UV trim fails `Test #13` (for example due to a spurious drop spike, micro-oscillation,
