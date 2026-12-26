@@ -2785,6 +2785,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *face_as_drawn = false;
     }
+    // And a modelled Thread so edited sets its face to the thread's size however far off it is, as
+    // `solid.thread` and `timeline.redefine` make it, unless the edit gives `fit_face` itself. A
+    // cosmetic one changes no face and keeps none.
+    if nf.kind != f.kind
+        && let FeatureKind::Thread { modeled, fit_face, .. } = &mut nf.kind
+    {
+        *fit_face = *modeled && (*fit_face || !sets_path(set, "fit_face"));
+    }
     // A tapped hole's half-turn flank faces stay through an edit, and so does an older one's drill
     // before its wall is set to the thread's size.
     if let (
@@ -7186,6 +7194,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         note,
         // The ends an Endplate Connector's constructor left out, and why.
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
+        resized: r.get("resized").and_then(|v| serde_json::from_value(v.clone()).ok()),
         param_warnings: Vec::new(),
         error: failure,
     };

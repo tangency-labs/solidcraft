@@ -9591,7 +9591,8 @@ fn naming_bounds(f: &Feature, before_body: Option<&ModelBody>, after: &ModelBody
 }
 
 /// The box [`naming_bounds`] gives a Thread on the body `prev` (as it is before the thread): the
-/// body's exact box grown as far as the thread may build it up. `None` when the body has none.
+/// body's exact box grown as far as the thread may build it up. `None` when the body has none, or
+/// when how far can't be told.
 fn thread_naming_box(f: &Feature, prev: &ModelBody) -> Option<solidcraft_geom::Aabb3> {
     let bb = prev.exact_box()?;
     // A shaft takes a thread whose span (its root to its major radius) it lies in, or the size of
@@ -9603,7 +9604,15 @@ fn thread_naming_box(f: &Feature, prev: &ModelBody) -> Option<solidcraft_geom::A
         FeatureKind::Thread { designation: Some(d), .. } if resized => thread_depth(d),
         _ => 0.0,
     };
-    let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth) } else { 0.0 };
+    // One that fits its face (`fit_face`) sets it to the thread's size however far off it is: a shaft
+    // grows by at most the thread's major radius (a taper thread's, its pipe's), so the box grows by that.
+    // A size this can't read as it stands (a text parameter's) has no box: how far it grows is not known.
+    let fits_face = matches!(f.kind, FeatureKind::Thread { modeled: true, face_as_drawn: false, fit_face: true, .. });
+    let major = match &f.kind {
+        FeatureKind::Thread { designation: Some(d), .. } if fits_face => (crate::read_thread(d).ok()?.major_diameter / 2.0).max(0.0),
+        _ => 0.0,
+    };
+    let grown = if resized { (0.1 * bb.diagonal().max(0.0)).max(depth).max(major) } else { 0.0 };
     let tol = (prev.body.size().max(1e-6) * 1e-4).max(1e-6) + 1.0 + grown;
     Some(bb.inflated(tol))
 }

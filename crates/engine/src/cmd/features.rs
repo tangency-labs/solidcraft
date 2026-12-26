@@ -25,7 +25,7 @@ use crate::schema::features::{
     SphereParams, TorusParams, WedgeParams,
 };
 use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
-use crate::schema::features::{ThreadFeatureResult, ThreadParams};
+use crate::schema::features::{ThreadFeatureResult, ThreadParams, ThreadResized};
 use crate::schema::hole::HoleParams;
 use crate::schema::inspect::ModelThread;
 use crate::schema::split::{SplitBodyParams, SplitFaceParams, TrimPieceParams};
@@ -483,9 +483,10 @@ pub static COMMANDS: &[CommandSpec] = &[
             "length?: expr (from where the thread starts: the end it starts at, or `offset` in from it); ",
             "offset?: length expr (default 0: how far in from the end it starts at (`from`) the thread starts, leaving that much of the face plain, a lead-in on a bolt or a plain stretch below a hole's mouth; `length` and `up_to` are measured from there, a length past the face's far end stops there, and the runout stays at the inner end; 0 or more and shorter than the face; not with `tip: start`, whose chamfer needs a free end, and not on a taper pipe thread, whose standard diameter is set at the pipe's end or the hole's mouth); ",
             "up_to?: [x,y,z] (a point, such as on a shoulder face: the thread runs to its place along the axis) | plane name or {origin, normal} (to where the plane crosses the axis); ",
-            "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
+            "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike takes the nearer end on a modelled thread, and is refused on a cosmetic one); ",
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
+            "fit_face?: bool (modelled threads, default true: with a designation the face is set to the thread's size however far off it is, a 10 mm shaft threaded M8 turned down to 8 mm, a 14 mm shaft threaded 1/2-14 NPT grown to its 21.336 mm pipe, a hole to the thread's minor diameter or a taper thread's tap drill, and the reply's `resized` gives the face's diameter before and after; with no `from`, where the face doesn't settle the end to start at, the thread starts at the end nearer the `face` point; a face the kernel can't move there, a shaft grown past a narrower shoulder, is refused, saying why; false refuses a face the series gives another size, and a pick in the middle of a face whose ends are alike, as threads of designs saved before do); ",
             "clearance?: length expr (modelled threads, default 0: the whole thread profile moves this far away from the material, radially, so a printed bolt and nut fit: a hole's thread grows by it, a shaft's shrinks by it, pitch and flanks unchanged; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
             "start_on_face?: bool (default true: a modelled groove on the side of a Cylinder or of an extruded sketch circle starts on the frame that cylinder was built on, round the axis on its y axis and along it at the end its axis starts from, so it turns with the part; any other face, such as an imported one, keeps the start on the world axes; false keeps the start older designs have, on the world axes); ",
@@ -10858,11 +10859,18 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let designation_is_none = designation.is_none();
+    let fit_face = match p.get("fit_face") {
+        None => true,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(bad(cmd, "`fit_face` must be a boolean")),
+    };
     let continuous_flanks = match p.get("continuous_flanks") {
         None => true,
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`continuous_flanks` must be a boolean")),
     };
+    // The model before the thread, for the reply's `resized`: the face's size there.
+    let before = (fit_face && modeled).then(|| s.model.state());
     let cone_tip = match p.get("cone_tip") {
         None => true,
         Some(Value::Bool(value)) => *value,
@@ -10900,6 +10908,8 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         // Never given: a thread made or redefined now sets its face to the thread's size. Only the
         // format note keeps an older design's modelled thread's face as drawn.
         face_as_drawn: false,
+        // A cosmetic thread changes no face, so only a modelled one keeps it.
+        fit_face: fit_face && modeled,
         // Never given either: a thread made or redefined now saves its series. Only the format note
         // has an older design's Thread take its series from its designation's words.
         series_from_designation: false,
@@ -10912,11 +10922,19 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let feature = v.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no id".into()))?;
     let name = v.get("name").and_then(Value::as_str).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no name".into()))?;
     let threads: Vec<ModelThread> = st.threads.iter().filter(|t| t.feature == feature).map(ModelThread::from).collect();
+    // The face the thread was cut on, found again on its own body as the thread found it.
+    let resized = st.modelled_threads.get(&feature).and_then(|made| made.first()).and_then(|t| {
+        let body = before.as_ref()?.body(&t.body)?;
+        let from_mm = 2.0 * solidcraft_doc::kernel::cylinder_face_at(&body.body, *face)?.radius;
+        let to_mm = 2.0 * t.radius;
+        ((to_mm - from_mm).abs() > 1e-6).then_some(ThreadResized { from_mm, to_mm, hole: t.internal })
+    });
     let reply = ThreadFeatureResult {
         feature,
         name: name.to_string(),
         thread: st.threads.iter().find(|t| t.feature == feature).map(ModelThread::from),
         threads: grouped.then_some(threads),
+        resized,
         // A groove that could not be run down to a shoulder says so.
         warning: v.get("warning").and_then(Value::as_str).map(str::to_string),
         param_warnings: Vec::new(),

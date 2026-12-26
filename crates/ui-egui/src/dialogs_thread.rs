@@ -1709,6 +1709,26 @@ pub(crate) fn suggested(s: &Session, picks: &[Sel], o: &Options) -> Option<Strin
     })
 }
 
+/// The one line that says a modelled thread resized its face, from the preview's reply
+/// (`resized`, [`crate::preview::Built::report`]).
+pub(crate) fn resized_note(app: &crate::SolveApp, d: &Dialog, ui: &mut egui::Ui) {
+    if !matches!(d.kind, Kind::Thread { .. }) || app.preview.error.is_some() {
+        return;
+    }
+    let Some(reply) = &app.preview.report else { return };
+    let size = |name: &str| reply.get("resized").and_then(|r| r.get(name)).and_then(Value::as_f64);
+    let (Some(from), Some(to)) = (size("from_mm"), size("to_mm")) else { return };
+    let from = crate::length_input::shown(&app.session.doc, from);
+    let to = crate::length_input::shown(&app.session.doc, to);
+    let hole = reply.get("resized").and_then(|r| r.get("hole")).and_then(Value::as_bool).unwrap_or(false);
+    let note = if hole {
+        tr!("thread.resized_hole", from = &from, to = &to).to_string()
+    } else {
+        tr!("thread.resized_shaft", from = &from, to = &to).to_string()
+    };
+    crate::tool_form::render_region(ui, [crate::tool_form::Field::hint("thread_resized", &note).target("dialog:thread_resized")]);
+}
+
 /// A saved thread's dialog: every option as saved, with its picks.
 pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
     let kind = &feature.kind;
@@ -1739,6 +1759,8 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         // Not a dialog option either, and dropped by the edit: the edited thread is made at the
         // thread's size.
         face_as_drawn: _,
+        // Nor this: an edited modelled thread is made at the thread's size, as a new one is.
+        fit_face: _,
         // Dropped by the edit too, which saves the series the Series row shows.
         series_from_designation,
         additional_faces,
@@ -2274,7 +2296,8 @@ mod contribution_tests {
         let before = app.session.doc.to_json();
         for designation in ["G 1/4", "Rp 1/4"] {
             for modeled in [false, true] {
-                assert!(app.run("solid.thread", json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled})).is_err());
+                let ask = json!({"face":[13.4,10,5],"designation":designation,"modeled":modeled,"fit_face":false});
+                assert!(app.run("solid.thread", ask).is_err());
                 assert_eq!(app.session.doc.to_json(), before);
             }
         }

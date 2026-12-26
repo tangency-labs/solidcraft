@@ -1855,6 +1855,164 @@ fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_comm
     }
 }
 
+/// The Thread window builds every series of the thread service's catalogue on each kind of face it
+/// takes, with nothing but the window's own parameters (no `from`): a free shaft (both ends free,
+/// where a taper thread was refused, asking for `from`), a shaft standing on a block, and a hole
+/// through a plate. Each face is 14 mm and the size the one of the series nearest a 10 mm shaft or
+/// an 18 mm hole, so most faces are not the size chosen. Modelled, except the knuckle thread, whose
+/// round form is cosmetic only (it takes the size nearest the face); Custom has no sizes to pick.
+#[test]
+fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_hole() {
+    let open = |shape: usize| {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1600,"height":1400}));
+        h.app.home.open = false;
+        let run = |h: &mut Harness, cmd: &str, p: serde_json::Value| h.app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        match shape {
+            0 => run(&mut h, "solid.cylinder", json!({"radius":7,"height":20,"body_name":"Body1"})),
+            1 => {
+                run(&mut h, "solid.box", json!({"corner":[-20,-20,0],"length":40,"width":40,"height":10,"body_name":"Body1"}));
+                run(&mut h, "solid.cylinder", json!({"base":[0,0,10],"radius":7,"height":20,"operation":"join","targets":["Body1"]}))
+            }
+            _ => {
+                run(&mut h, "solid.box", json!({"corner":[-20,-20,0],"length":40,"width":40,"height":20,"body_name":"Body1"}));
+                run(&mut h, "solid.cylinder", json!({"base":[0,0,-1],"radius":7,"height":22,"body_name":"Bore"}));
+                run(&mut h, "solid.combine", json!({"target":"Body1","tools":["Bore"],"operation":"cut"}))
+            }
+        };
+        h.app.session.selection = vec![thread_face(&h.app, "Body1")];
+        h.step(&json!({"start":"solid.thread"})).unwrap();
+        h.frames(2);
+        h
+    };
+    let mut failed = Vec::new();
+    let mut built = 0;
+    for c in catalogue().iter().filter(|c| c.item != ThreadItem::Custom) {
+        let key = serde_json::to_value(c.item).unwrap().as_str().unwrap().to_string();
+        for (shape, place) in ["a free shaft", "a shaft on a block", "a hole"].into_iter().enumerate() {
+            let internal = shape == 2;
+            if !(if internal { c.sides.internal } else { c.sides.external }) {
+                continue;
+            }
+            // A cosmetic thread changes no face, so it keeps the size check: the size nearest the face.
+            let modeled = c.profile != ThreadProfile::Round;
+            let want = match (modeled, internal) {
+                (false, _) => 14.0,
+                (true, true) => 18.0,
+                (true, false) => 10.0,
+            };
+            let Some(size) = sizes(c.item, internal)
+                .iter()
+                .filter_map(|d| threads::read_thread(d).ok().map(|t| (d.clone(), (t.major_diameter - want).abs())))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(d, _)| d)
+            else {
+                failed.push(format!("{key} on {place}: the window lists no size"));
+                continue;
+            };
+            let mut h = open(shape);
+            choose_listed(&mut h, "thread.series", &format!("thread.series.{key}"));
+            if modeled {
+                click(&mut h, &["dialog:Modeled"]);
+            }
+            let d = h.app.dialog.as_mut().unwrap();
+            if let Kind::Thread { designation, .. } = &mut d.kind {
+                *designation = size.clone();
+            }
+            let made = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).map_err(|e| format!("{e:?}")).and_then(|mut commands| {
+                let (cmd, p) = commands.remove(0);
+                assert_eq!(p.get("modeled").and_then(serde_json::Value::as_bool).unwrap_or(false), modeled, "{key} {size}: {p}");
+                h.app.session.execute(&cmd, &p).map_err(|e| format!("{e} ({p})"))
+            });
+            match made {
+                Ok(_) => built += 1,
+                Err(e) => failed.push(format!("{key} {size} on {place}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} built, {} failed:\n{}", built, failed.len(), failed.join("\n"));
+    assert!(built >= 40, "{built}");
+}
+
+/// Wait for the preview to be done and `done` to hold of the window.
+fn wait_preview(h: &mut Harness, done: &dyn Fn(&Harness) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline && !done(h) {
+        h.frames(2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(done(h), "preview: active={} busy={} error={:?}", h.app.preview.active, h.app.preview.busy, h.app.preview.error);
+}
+
+fn built(h: &Harness) -> bool {
+    !h.app.preview.busy && h.app.preview.active && h.app.preview.error.is_none() && h.app.preview.report.is_some()
+}
+
+/// A Thread window on a 10 mm shaft 30 mm long, picked `z` along it, Modeled, with `designation`.
+fn shaft_window(designation: &str, z: f64) -> Harness {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"radius":5,"height":30})).unwrap();
+    let mut pick = thread_face(&h.app, "Body1");
+    if let Sel::Face { point, .. } = &mut pick {
+        point.z = z;
+    }
+    h.app.session.selection = vec![pick];
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    click(&mut h, &["dialog:Modeled"]);
+    if let Kind::Thread { designation: d, suggested, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *d = designation.into();
+        *suggested = None;
+    }
+    h
+}
+
+/// A modelled thread on a face of another size just builds: no refusal and no button, and one line
+/// in the window says the face was resized. Picked midway up a free shaft, a 1/2 NPT starts at
+/// the nearer end by itself.
+#[test]
+fn a_modelled_thread_on_the_wrong_size_builds_and_the_window_says_it_resized() {
+    for designation in ["M8", "1/2 NPT"] {
+        let mut h = shaft_window(designation, 16.0);
+        wait_preview(&mut h, &built);
+        h.frames(2);
+        assert!(scenario::rect_of("dialog:thread_resized").is_some(), "{designation}: no note");
+        let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("{designation}: {e}"));
+        assert!(matches!(h.app.session.doc.features.last().map(|f| &f.kind), Some(FeatureKind::Thread { fit_face: true, .. })));
+    }
+    // A face already at the thread's size has nothing to say.
+    let mut h = shaft_window("M10", 16.0);
+    wait_preview(&mut h, &built);
+    h.frames(2);
+    assert!(scenario::rect_of("dialog:thread_resized").is_none());
+}
+
+/// A saved thread edited to another size builds the same way, and says so.
+#[test]
+fn editing_a_modelled_thread_to_another_size_resizes_and_says_so() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"radius":5,"height":10})).unwrap();
+    h.app.run("solid.thread", json!({"face":[5,0,5],"designation":"M8","modeled":true})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    h.settle();
+    h.frames(30);
+    if let Some(Kind::Thread { designation, suggested, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *designation = "M12".into();
+        *suggested = None;
+    }
+    wait_preview(&mut h, &built);
+    h.frames(2);
+    assert!(scenario::rect_of("dialog:thread_resized").is_some(), "{:?}", h.app.preview.report);
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(cmd, "timeline.redefine");
+    h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("{e}"));
+}
+
 /// Regression for #29900: entering a length parameter (`ScrewDiameter`) in the Custom Diameter
 /// field of a custom tapped hole must keep the parameter expression on apply, recompute the
 /// designation, tap drill and modeled thread when `ScrewDiameter` changes, survive parameter

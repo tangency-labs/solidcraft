@@ -1947,6 +1947,9 @@ pub struct TimelineRedefined {
     /// An Endplate Connector's picked ends that don't fit it (by their place in `faces`), and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<super::end_plate::LeftOut>,
+    /// A redefined modelled Thread that resized its face, as `solid.thread`'s reply gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resized: Option<super::features::ThreadResized>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

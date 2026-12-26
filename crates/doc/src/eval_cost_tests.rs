@@ -4699,6 +4699,7 @@ fn marking(p: Vec3) -> FeatureKind {
         start_on_face: false,
         old_auto_size: false,
         face_as_drawn: false,
+        fit_face: false,
         series_from_designation: false,
         additional_faces: Vec::new(),
         target_bodies: Vec::new(),
@@ -22110,6 +22111,41 @@ fn a_modelled_threads_result_stays_inside_the_box_its_naming_is_read_in() {
         checked += 1;
     }
     assert!(checked >= 6, "{checked} threads built");
+}
+
+/// A thread that fits its face grows a 4 mm shaft to M20: the box of one named `M20` holds the
+/// 10 mm radius, and one whose size is a parameter, which the box can't read, gives no box
+/// rather than one too small for the result.
+#[test]
+fn a_fitted_thread_sized_by_a_parameter_gives_no_naming_box() {
+    use super::thread_naming_box;
+    let mut doc = Document::new("thread box by parameter");
+    doc.set_text_param("threadSize", "M20", None).unwrap();
+    let shaft = FeatureKind::Cylinder {
+        base: point_expr(Vec3::ZERO),
+        axis: crate::dir_expr(Vec3::Z),
+        radius: "2".into(),
+        height: "8".into(),
+        operation: Operation::NewBody,
+        references: Vec::new(),
+    };
+    doc.add_feature(shaft, Some("Shaft")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state().bodies[0].clone();
+    let mut boxed = |size: &str| {
+        let mut kind = marking(Vec3::new(2.0, 0.0, 4.0));
+        if let FeatureKind::Thread { modeled, fit_face, designation, .. } = &mut kind {
+            *modeled = true;
+            *fit_face = true;
+            *designation = Some(size.into());
+        }
+        let thread = doc.add_feature(kind, Some("Thread")).unwrap();
+        thread_naming_box(doc.feature(thread).unwrap(), &before)
+    };
+    let named = boxed("M20").unwrap();
+    assert!(named.contains(Vec3::new(10.0, 0.0, 4.0)), "{named:?}");
+    assert!(boxed("threadSize").is_none());
 }
 
 // ---- twin screws: neighbours that take part in a thread's face naming ----

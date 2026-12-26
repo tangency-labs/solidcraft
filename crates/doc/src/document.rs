@@ -2290,6 +2290,14 @@ pub enum FeatureKind {
         /// has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         face_as_drawn: bool,
+        /// A modelled thread with a designation sets its face to that thread's size however far
+        /// off it the face is (a 14 mm shaft threaded 1/2 NPT grows to the pipe's 21.336 mm),
+        /// instead of refusing a face its series would give another size; and with no `from`, it
+        /// starts at the end nearer its pick rather than asking. Every modelled thread made or
+        /// redefined now has it (unless given `fit_face: false`); threads of older designs don't,
+        /// and rebuild as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fit_face: bool,
         /// A Thread of a design saved before threads saved their series, with no form and a
         /// designation that is a text parameter or expression, takes its series on each rebuild
         /// from the words its designation comes to then, as the last release read its thread from

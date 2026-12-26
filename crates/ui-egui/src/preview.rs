@@ -2014,12 +2014,19 @@ fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace"];
+const REPORTS: &[&str] =
+    &["solid.tab_slot", "solid.thread", "frame.end_plate.inspect", "solid.living_hinge", "surface.tspline.fill", "surface.tspline.replace"];
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
 fn report(cmds: &[(String, Value)], replies: &[Value]) -> Option<Value> {
-    let mut r = cmds.iter().zip(replies).find(|((c, _), _)| REPORTS.contains(&c.as_str())).map(|(_, r)| r.clone())?;
+    // An edit of a Thread reports as the Thread it redefines. Only that: another redefine's reply
+    // has not its command's fields (Tab and Slot's summary would read it as no joints, no tabs).
+    let ran = |c: &str, p: &Value| {
+        let redefines_thread = c == "timeline.redefine" && p.get("command").and_then(Value::as_str) == Some("solid.thread");
+        redefines_thread || REPORTS.contains(&c)
+    };
+    let mut r = cmds.iter().zip(replies).find(|((c, p), _)| ran(c, p)).map(|(_, r)| r.clone())?;
     if let (Some(o), Some(left_out)) = (r.as_object_mut(), replies.first().and_then(|f| f.get("left_out"))) {
         o.insert("left_out".into(), left_out.clone());
     }
@@ -3247,6 +3254,16 @@ pub(crate) fn paint_sketch(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A redefine's reply is reported for a Thread only: Tab and Slot's redefine reply has none of
+    /// its command's fields, so its dialog's summary must get no reply rather than that one.
+    #[test]
+    fn only_a_redefined_thread_reports_as_its_command() {
+        let redefine = |command: &str| [("timeline.redefine".to_string(), json!({"command": command}))];
+        let replies = [json!({"feature": 1})];
+        assert_eq!(report(&redefine("solid.tab_slot"), &replies), None);
+        assert_eq!(report(&redefine("solid.thread"), &replies), replies.first().cloned());
+    }
 
     #[test]
     fn split_body_plane_trim_offers_current_pieces_and_commits_the_selected_one() {
