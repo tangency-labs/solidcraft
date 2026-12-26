@@ -339,12 +339,12 @@ pub fn loft_paired_points(
     point: LoftPoint,
 ) -> Result<Option<Vec<LoftPoint>>> {
     let closed = sections.iter().all(|(_, chain)| crate::surfaces::loft_section_closed(chain));
-    let loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
-    let reversed = closed && crate::build::loft_reversed(&loops)?;
+    let mut loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
+    let reversed = closed && crate::build::sheet_loft_reversed(&mut loops)?;
     let guides = if closed { crate::build::rail_guides(&loops, rails) } else { Vec::new() };
     let (connectors, guides) = Pins { connectors: &shape.connectors, guides: &guides }.ops(reversed);
     let mut given: Vec<solidcore_ops::sweep::LoftSection> =
-        sections.iter().map(|(plane, chain)| solidcore_ops::sweep::LoftSection { plane: *plane, segs: chain.clone() }).collect();
+        loops.into_iter().map(|(plane, l)| solidcore_ops::sweep::LoftSection { plane, segs: l.segs }).collect();
     let mut flags: Vec<Vec<bool>> = sections
         .iter()
         .enumerate()
