@@ -296,7 +296,7 @@ fn a_saved_spline_pick_requires_the_original_span_counts() {
     run(&mut s, "solid.extrude", cut_at([11.727632000631534, 0.4581114642577448]));
     let id = s.doc.features.last().unwrap().id;
     // The span counts saved by 0.69.0 for the larger of the two regions.
-    let saved = |count| ProfileSel::Curves { loops: vec![lens_spans(count)], sides: vec![] };
+    let saved = |count| ProfileSel::Curves { loops: vec![lens_spans(count)], sides: vec![], holes: vec![] };
     let ss = &s.model.state().sketches[0];
     assert!(solidcraft_doc::profile_selection_indices(ss, &saved(60)).is_err());
     let FeatureKind::Extrude { profiles, .. } = &mut s.doc_mut().feature_mut(id).unwrap().kind else { panic!("an extrude") };
@@ -318,7 +318,7 @@ fn a_saved_spline_pick_keeps_an_interior_circle_as_a_hole() {
     sk.add_circle(cad_values::Vec2::new(11.727632, 0.458111), 0.01, None, None).unwrap();
     s.refresh();
     let ss = &s.model.state().sketches[0];
-    let saved = ProfileSel::Curves { loops: vec![lens_spans(60)], sides: vec![] };
+    let saved = ProfileSel::Curves { loops: vec![lens_spans(60)], sides: vec![], holes: vec![] };
     let (found, _) = solidcraft_doc::profile_selection_indices_lenient(ss, &saved).unwrap();
     assert_eq!(found.len(), 1);
     let region = &ss.profiles[found[0]];
@@ -341,6 +341,7 @@ fn a_saved_lens_keeps_both_parts_and_the_sides_of_an_independent_disc() {
     let ss = &s.model.state().sketches[0];
     let saved = ProfileSel::Curves {
         loops: vec![lens_spans(60), vec!["c1".into()]],
+        holes: vec![],
         sides: vec![vec![], vec![SidedCurve { curve: "c1".into(), side: CurveSide::Inside }]],
     };
     let (found, _) = solidcraft_doc::profile_selection_indices_lenient(ss, &saved).unwrap();
@@ -1247,7 +1248,7 @@ fn a_saved_spline_pick_keeps_its_spans_when_the_corrected_boundary_passes_the_ol
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", cut_at([195.19632679498096, -0.8754086218667202]));
     let FeatureKind::Extrude { profiles, .. } = &mut s.doc_mut().features.last_mut().unwrap().kind else { panic!("extrude") };
-    *profiles = ProfileSel::Curves { loops: vec![vec!["s1".into(), "s2".into()]], sides: vec![] };
+    *profiles = ProfileSel::Curves { loops: vec![vec!["s1".into(), "s2".into()]], sides: vec![], holes: vec![] };
     s.refresh();
     // Integrate s1 minus s2 from their crossing at x = 189.78629860
     // to the common end at x = 200. The old probe lies above s1.
@@ -1938,6 +1939,40 @@ fn start_curved_lens(s: &mut Session, heights: [f64; 2]) {
 }
 
 #[test]
+fn a_curve_pick_keeps_the_pieces_of_a_spline_hole_out() {
+    // The thin lens can be the saved hole itself, or part of a larger hole
+    // when the second spline is drawn later. Each cubic adds 3/4 of its height.
+    for (second_added, hole_area) in [(false, 0.75 * (0.002525 - 0.0025)), (true, 3. + 0.75 * 0.002525)] {
+        let mut s = crate::session();
+        if second_added {
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[4,4]}));
+            run(&mut s, "sketch.spline.control_point", json!({"points":[[0,0],[1,0.002525],[2,0],[3,0]]}));
+            run(&mut s, "sketch.line", json!({"points":[[3,0],[3,-1],[0,-1],[0,0]]}));
+        } else {
+            start_curved_lens(&mut s, [0.0025, 0.002525]);
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let ss = &s.model.state().sketches[0];
+        let square = ss.profiles.iter().position(|p| p.area > 60.).unwrap();
+        let outline = ss.profiles[square].outer_curves.clone();
+        let pick = solidcraft_doc::capture_curve_loops(ss, &[square], vec![outline], &[false]).unwrap();
+        assert!(matches!(&pick, ProfileSel::Curves { holes, .. } if holes.len() == 1 && holes[0].len() == 1));
+        run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+        if second_added {
+            run(&mut s, "sketch.spline.control_point", json!({"points":[[0,0],[1,0.0025],[2,0],[3,0]]}));
+        }
+        run(&mut s, "sketch.line", json!({"points":[[0.84,-4],[0.84,4]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let ss = &s.model.state().sketches[0];
+        let (pieces, _) = solidcraft_doc::profile_selection_for_edit(ss, &pick).unwrap();
+        assert_eq!(pieces.len(), 2, "second spline added later: {second_added}");
+        let area: f64 = pieces.iter().map(|&i| ss.profiles[i].area).sum();
+        assert!((area - (64. - hole_area)).abs() < 1e-8, "{area}");
+    }
+}
+
+#[test]
 fn drawn_material_can_locate_a_curved_lens_when_its_chords_miss_it() {
     let mut s = crate::session();
     start_curved_lens(&mut s, [0.023, 0.0231]);
@@ -2286,7 +2321,7 @@ fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
     if let Some(f) = s.doc_mut().feature_mut(id)
         && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
     {
-        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new() };
+        *profiles = ProfileSel::Curves { loops: vec![spans_saved], sides: Vec::new(), holes: Vec::new() };
     }
     s.refresh();
     assert_eq!(last_error(&s), None, "as saved, the spans still name the region");
@@ -2323,7 +2358,7 @@ fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
         if let Some(f) = s.doc_mut().feature_mut(id)
             && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
         {
-            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
         }
         s.refresh();
     };
@@ -2652,7 +2687,7 @@ fn a_profiles_list_can_mix_an_index_with_curves_and_points() {
     let mut s = two_squares();
     let first = solidcraft_doc::profile_selection_indices(
         s.model.state().sketch(s.doc.features.last().map(|f| f.id).unwrap_or(0)).unwrap(),
-        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new() },
+        &ProfileSel::Curves { loops: vec![vec!["a1".into(), "a2".into(), "a3".into(), "a4".into()]], sides: Vec::new(), holes: Vec::new() },
     )
     .unwrap()[0];
     run(&mut s, "solid.extrude", json!({"sketch": "Pair", "profiles": [first, {"point": [25, 5]}], "distance": 5}));

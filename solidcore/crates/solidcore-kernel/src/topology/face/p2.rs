@@ -182,6 +182,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::nurbs::knots::Side;
+use crate::nurbs::srf_nurb::IsoUSpan;
 use crate::query::face::p2::{
     curve_on_classify_cached, curve_on_classify_mut, CurveOnClassifyBrep, CurveOnClassifyCache,
     CurveOnClassifyObjects, FaceBrep,
@@ -2279,6 +2280,9 @@ pub struct OdeIsoCurveLength<'a> {
     /// The piece of the iso curve being integrated, where it is known to be straight
     /// ([`Self::with_straight_piece`]): read instead of the surface.
     straight: Option<StraightPiece>,
+    /// The knot span of the surface the piece lies in, read once for all its points
+    /// ([`Self::with_knot_span`]).
+    span: Option<&'a IsoUSpan>,
 }
 
 /// A piece of an iso-u curve that is linear in v, as is the surface's `S_u` along it: what
@@ -2336,6 +2340,7 @@ impl<'a> OdeIsoCurveLength<'a> {
             layout,
             v_from_below: None,
             straight: None,
+            span: None,
         }
     }
 
@@ -2372,6 +2377,7 @@ impl<'a> OdeIsoCurveLength<'a> {
             let mut flags = simple_flags();
             flags.v_side = v_side;
             let uv = Point2::new(self.u_iso_value, v);
+            self.kernel.work_counters.add_mass_iso_surface_read();
             self.surface
                 .evaluate_simple_first_into(self.kernel, uv, flags, &mut pv)?;
             Ok(pv)
@@ -2387,6 +2393,31 @@ impl<'a> OdeIsoCurveLength<'a> {
             du_change: end[1][0] - start[1][0],
         });
         Ok(self)
+    }
+
+    /// Not upstream: what every point of this line between the two v knots of the surface
+    /// around `v` shares, for [`Self::with_knot_span`]. `None` for a straight piece (already
+    /// read), a thick face (its integrand reads the offset surfaces) and a surface that has no
+    /// such line ([`Surface::iso_u_span`]).
+    #[must_use]
+    pub fn knot_span(&self, v: f64) -> Option<IsoUSpan> {
+        if self.straight.is_none() && self.face_thickness < EFF_ZERO {
+            let uv = Point2::new(self.u_iso_value, v);
+            let span = self.surface.iso_u_span(self.kernel, uv)?;
+            self.kernel.work_counters.add_mass_iso_surface_read();
+            return Some(span);
+        }
+        None
+    }
+
+    /// Not upstream: the same integrand, bit for bit, with `span` (this integrand's own
+    /// [`Self::knot_span`]) read at every point between its two v knots: the spans the point
+    /// lies in, the u basis functions and the control points are not read again at each. A
+    /// point outside those knots, or on one, is evaluated on the surface as without this.
+    #[must_use]
+    pub const fn with_knot_span(mut self, span: Option<&'a IsoUSpan>) -> Self {
+        self.span = span;
+        self
     }
 
     /// Not upstream: whether this integrand is, to rounding, a polynomial of degree 4 at most
@@ -2437,10 +2468,14 @@ impl<'a> OdeIsoCurveLength<'a> {
 
             if let Some(piece) = &self.straight {
                 pv = piece.at(t);
+            } else if let Some(block) = self.span.and_then(|s| s.first_derivs(t)) {
+                pv = block;
             } else if self.face_thickness < EFF_ZERO {
+                self.kernel.work_counters.add_mass_iso_surface_read();
                 self.surface
                     .evaluate_simple_first_into(self.kernel, uv, flags, &mut pv)?;
             } else if i == 0 {
+                self.kernel.work_counters.add_mass_iso_surface_read();
                 let r = offset_evaluate_simple(
                     self.kernel,
                     self.surface,
@@ -2453,6 +2488,7 @@ impl<'a> OdeIsoCurveLength<'a> {
                 pv2[0][0] = pv[0][0];
                 pv2[1][0] = pv[1][0];
                 pv2[0][1] = pv[0][1];
+                self.kernel.work_counters.add_mass_iso_surface_read();
                 let r = offset_evaluate_simple(
                     self.kernel,
                     self.surface,
