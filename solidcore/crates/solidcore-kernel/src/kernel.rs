@@ -182,6 +182,63 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// What [`ContactReadings`] can have noted, each by a bit of its own. Two notes with one number do
+/// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
+/// one operation and are saved nowhere.
+///
+/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+enum Note {
+    /// A contact was measured as a region where the surfaces coincide.
+    Coincident = 1 << 0,
+    /// A contact was measured as a line along which the surfaces touch.
+    Touching = 1 << 1,
+    /// A contact was given its exact helix ([`ContactReading::Exact`]).
+    Exact = 1 << 2,
+    /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
+    PairTurned = 1 << 3,
+    /// A curve that leaves an edge both operands have and returns to it was kept, or would have been by
+    /// [`DoubtfulCurves::Measured`].
+    SharedRunKept = 1 << 4,
+    /// A curve joined to nothing was dropped, or would have been by [`DoubtfulCurves::Measured`].
+    LooseEndDropped = 1 << 5,
+    /// A curve joined to nothing was kept, or would have been by [`DoubtfulCurves::Measured`].
+    LooseEndKept = 1 << 6,
+    /// An edge was split at a vertex exactly the tolerance off it
+    /// ([`ContactReadings::strict`]).
+    SplitAtTolerance = 1 << 7,
+    /// The two [`HookTurns`] turned an end differently.
+    HookInDoubt = 1 << 8,
+}
+
+impl Note {
+    /// Every note, for the check below: a new one is listed here too.
+    const ALL: [Self; 9] = [
+        Self::Coincident,
+        Self::Touching,
+        Self::Exact,
+        Self::PairTurned,
+        Self::SharedRunKept,
+        Self::LooseEndDropped,
+        Self::LooseEndKept,
+        Self::SplitAtTolerance,
+        Self::HookInDoubt,
+    ];
+}
+
+const _: () = {
+    let mut rest: &[Note] = &Note::ALL;
+    let mut taken = 0;
+    while let [note, others @ ..] = rest {
+        let bit = *note as u32;
+        assert!(bit.is_power_of_two(), "a note is a single bit");
+        assert!(taken & bit == 0, "two notes share a bit");
+        taken |= bit;
+        rest = others;
+    }
+};
+
 /// Whether a trace that stops just short of the boundary point it was to end on is closed onto
 /// it (not upstream, tangency-labs/solidcraft#36057), and whether one was left short that could
 /// be. A clone notes into the same record, so what an operation's worker threads trace is known
@@ -434,12 +491,6 @@ impl AddedCrossings {
 }
 
 impl ContactReadings {
-    const COINCIDENT: u32 = 1;
-    const TOUCHING: u32 = 2;
-    const EXACT: u32 = 4;
-    const PAIR_TURNED: u32 = 8;
-    const HOOK_IN_DOUBT: u32 = 1 << 8;
-
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
@@ -515,19 +566,29 @@ impl ContactReadings {
 
     /// Notes that the two [`HookTurns`] turn an end differently.
     pub(crate) fn note_hook_in_doubt(&self) {
-        self.given.fetch_or(Self::HOOK_IN_DOUBT, Ordering::Relaxed);
+        self.keep(Note::HookInDoubt);
     }
 
     /// Whether the two [`HookTurns`] turned some end differently, so an operation that failed
     /// with these may succeed with the other.
     #[must_use]
     pub fn hook_in_doubt(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::HOOK_IN_DOUBT != 0
+        self.has(Note::HookInDoubt)
     }
 
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
-        self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
+        self.keep(Note::PairTurned);
+    }
+
+    /// Keeps `note`.
+    fn keep(&self, note: Note) {
+        self.given.fetch_or(note as u32, Ordering::Relaxed);
+    }
+
+    /// Whether `note` was kept.
+    fn has(&self, note: Note) -> bool {
+        self.given.load(Ordering::Relaxed) & note as u32 != 0
     }
 
     /// How contacts are read.
@@ -538,12 +599,11 @@ impl ContactReadings {
 
     /// Notes that a contact was measured as a touching line (`touching`) or a coincident region.
     pub(crate) fn note(&self, touching: bool) {
-        let given = if touching {
-            Self::TOUCHING
+        self.keep(if touching {
+            Note::Touching
         } else {
-            Self::COINCIDENT
-        };
-        self.given.fetch_or(given, Ordering::Relaxed);
+            Note::Coincident
+        });
     }
 
     /// Whether a screw-swept wall that only touches a cylinder is to be given its exact helix.
@@ -553,42 +613,38 @@ impl ContactReadings {
 
     /// Notes that a contact was given its exact helix ([`ContactReading::Exact`]).
     pub(crate) fn note_exact(&self) {
-        self.given.fetch_or(Self::EXACT, Ordering::Relaxed);
+        self.keep(Note::Exact);
     }
 
     /// Whether some contact was given its exact helix ([`ContactReading::Exact`]).
     #[must_use]
     pub fn gave_exact(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::EXACT != 0
+        self.has(Note::Exact)
     }
 
     /// The readings that would have read some contact otherwise than it was measured: none where
     /// no contact was in doubt.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
-        let given = self.given.load(Ordering::Relaxed);
         [
-            (Self::TOUCHING, ContactReading::Coincident),
-            (Self::COINCIDENT, ContactReading::Touching),
+            (Note::Touching, ContactReading::Coincident),
+            (Note::Coincident, ContactReading::Touching),
         ]
+        .map(|(note, other)| self.has(note).then_some(other))
         .into_iter()
-        .filter(move |(bit, _)| given & bit != 0)
-        .map(|(_, other)| other)
+        .flatten()
     }
 
     /// Whether an end was drawn straight that [`NodeEnds::Paired`] leaves as traced, so an
     /// operation that failed with these may succeed with that drawing.
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
+        self.has(Note::PairTurned)
     }
 }
 
 /// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
 /// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
 impl ContactReadings {
-    /// (a bit of the record, clear of the contacts' and nodes' above)
-    const SPLIT_AT_TOLERANCE: u32 = 1 << 7;
-
     /// These readings with an edge split only at a vertex of the other body strictly within
     /// the tolerance of it, never at one exactly the tolerance off. They note into the same
     /// record.
@@ -610,14 +666,13 @@ impl ContactReadings {
     /// Notes that an edge was split at a vertex exactly the tolerance off it, which
     /// [`Self::strict`] readings would have left whole.
     pub(crate) fn note_split_at_tolerance(&self) {
-        self.given
-            .fetch_or(Self::SPLIT_AT_TOLERANCE, Ordering::Relaxed);
+        self.keep(Note::SplitAtTolerance);
     }
 
     /// Whether an edge was split at a vertex exactly the tolerance off it.
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+        self.has(Note::SplitAtTolerance)
     }
 }
 
@@ -641,10 +696,6 @@ pub enum DoubtfulCurves {
 
 /// How curves in doubt are read ([`DoubtfulCurves`]), and which there were.
 impl ContactReadings {
-    const SHARED_RUN_KEPT: u32 = 1 << 4;
-    const LOOSE_END_DROPPED: u32 = 1 << 5;
-    const LOOSE_END_KEPT: u32 = 1 << 6;
-
     /// These readings with the curves in doubt dropped by `curves`. They note into the same
     /// record.
     #[must_use]
@@ -664,31 +715,31 @@ impl ContactReadings {
     /// Notes that a shared run was kept, or would have been by [`DoubtfulCurves::Measured`].
     pub fn note_shared_run_kept(&self) {
         self.doubts
-            .fetch_or(Self::SHARED_RUN_KEPT, Ordering::Relaxed);
+            .fetch_or(Note::SharedRunKept as u32, Ordering::Relaxed);
     }
 
     /// Notes that a loose end was dropped (`dropped`) or kept, or would have been by
     /// [`DoubtfulCurves::Measured`].
     pub(crate) fn note_loose_end(&self, dropped: bool) {
         let given = if dropped {
-            Self::LOOSE_END_DROPPED
+            Note::LooseEndDropped
         } else {
-            Self::LOOSE_END_KEPT
+            Note::LooseEndKept
         };
-        self.doubts.fetch_or(given, Ordering::Relaxed);
+        self.doubts.fetch_or(given as u32, Ordering::Relaxed);
     }
 
     /// The choices that would have dropped other curves than [`DoubtfulCurves::Measured`] did, so
     /// an operation that failed may succeed by one: none where no curve was in doubt.
     pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
         let doubts = self.doubts.load(Ordering::Relaxed);
-        let has = |bit: u32| doubts & bit != 0;
-        let (kept, dropped) = (has(Self::SHARED_RUN_KEPT), has(Self::LOOSE_END_DROPPED));
+        let has = |note: Note| doubts & note as u32 != 0;
+        let (kept, dropped) = (has(Note::SharedRunKept), has(Note::LooseEndDropped));
         [
             (kept || dropped, DoubtfulCurves::SharedRuns),
             // (with no loose end, both choices drop the same)
             (
-                has(Self::LOOSE_END_KEPT) || (kept && dropped),
+                has(Note::LooseEndKept) || (kept && dropped),
                 DoubtfulCurves::All,
             ),
         ]
@@ -4058,26 +4109,6 @@ impl Kernel {
 mod tests {
     use super::*;
 
-    /// Each thing [`ContactReadings`] notes has a bit of the record to itself: one that two shared
-    /// would have an operation tried again for what the other noted.
-    #[test]
-    fn what_contact_readings_note_shares_no_bit() {
-        type R = ContactReadings;
-        let bits = [
-            R::COINCIDENT,
-            R::TOUCHING,
-            R::EXACT,
-            R::PAIR_TURNED,
-            R::SHARED_RUN_KEPT,
-            R::LOOSE_END_DROPPED,
-            R::LOOSE_END_KEPT,
-            R::SPLIT_AT_TOLERANCE,
-            R::HOOK_IN_DOUBT,
-        ];
-        assert!(bits.iter().all(|b: &u32| b.is_power_of_two()));
-        assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones(), 9);
-    }
-
     #[test]
     fn all_turns_every_flag_on_and_default_none() {
         assert!(UpstreamFixes::all().flags().all(|(_, on)| on));
@@ -4154,6 +4185,46 @@ mod tests {
         assert_eq!(ways(&|r| r.note_loose_end(false)), (false, vec![all_alone]));
         assert!(!ContactReadings::choosing_as_before().choose_otherwise());
         assert!(ContactReadings::default().choose_otherwise());
+    }
+
+    /// Each note is read back as itself alone, and a clone keeps into the same record.
+    #[test]
+    fn a_note_is_read_as_no_other() {
+        type Take = fn(&ContactReadings);
+        let read = |take: Take| {
+            let readings = ContactReadings::default();
+            take(&readings.clone());
+            (
+                readings.others().collect::<Vec<_>>(),
+                [
+                    readings.gave_exact(),
+                    readings.turned_a_pair(),
+                    readings.hook_in_doubt(),
+                    readings.split_at_tolerance(),
+                ],
+            )
+        };
+        let none = [false; 4];
+        assert_eq!(read(|_| ()), (vec![], none));
+        assert_eq!(
+            read(|r| r.note(true)),
+            (vec![ContactReading::Coincident], none)
+        );
+        assert_eq!(
+            read(|r| r.note(false)),
+            (vec![ContactReading::Touching], none)
+        );
+        let taken: [Take; 4] = [
+            ContactReadings::note_exact,
+            ContactReadings::note_pair_turned,
+            ContactReadings::note_hook_in_doubt,
+            ContactReadings::note_split_at_tolerance,
+        ];
+        for (at, take) in taken.into_iter().enumerate() {
+            let mut alone = none;
+            alone[at] = true;
+            assert_eq!(read(take), (vec![], alone));
+        }
     }
 
     #[test]
