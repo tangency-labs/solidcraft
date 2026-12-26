@@ -357,7 +357,8 @@ pub fn loft_paired_points(
         k = sections.len().saturating_sub(1).saturating_sub(section);
     }
     let asked = LoftSectionPoint { piece: point.piece, fraction: point.fraction };
-    let paired = solidcore_ops::sweep::loft_paired_points(&given, &flags, &connectors, &guides, k, asked, crate::build::MAX_SEGS)
+    let by_rounding = !shape.steady_halves;
+    let paired = solidcore_ops::sweep::loft_paired_points(&given, &flags, &connectors, &guides, k, asked, crate::build::MAX_SEGS, by_rounding)
         .map_err(|e| query_error("loft pairing", e))?;
     Ok(paired.map(|mut points| {
         if reversed {

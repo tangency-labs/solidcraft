@@ -4316,7 +4316,7 @@
   "prefs.browser_hover_shows_origin": "Mostrar el elemento Origen bajo el puntero en el explorador",
   "prefs.browser_hover_shows_origin_help": "Al pasar el puntero por un plano, eje o punto del origen en el explorador, se muestra en la vista aunque esté oculto. Desactivado: solo se ilumina un plano de origen que ya esté visible.",
   "prefs.browser_reveal_on_hover": "Mostrar al pasar el puntero",
-  "prefs.browser_scroll_wheel": "Rueda del ratón en el navegador",
+  "prefs.browser_scroll_wheel": "Rueda del ratón",
   "prefs.browser_scroll_wheel.always_pan": "Desplazar siempre",
   "prefs.browser_scroll_wheel.always_zoom": "Zoom siempre",
   "prefs.browser_scroll_wheel.automatic": "Automático",

@@ -1,0 +1,1 @@
+blend: a later round at the mitre of earlier rounds on a moved or mirrored copy blends them again as on the original, where it was made on the copy alone; where that blend fails, it is still made on the copy alone (#34473)
