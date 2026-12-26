@@ -38,8 +38,8 @@ impl Sketch {
     /// An arc tangent to two lines scales about the point where they meet, so each end of a line
     /// moves along it in proportion to the radius: the length left is linear in the radius.
     pub fn round_without_room(&self, asked: &Sketch) -> Option<TightRound> {
-        // Per line end at a growing arc: the arc and how far the end moves per mm of radius.
-        let mut ends: BTreeMap<usize, (usize, f64, Vec2)> = BTreeMap::new();
+        // Per line end at a growing arc: the arc, the point its lines meet at and its radius.
+        let mut ends: BTreeMap<usize, (usize, Vec2, f64)> = BTreeMap::new();
         let mut lines = std::collections::BTreeSet::new();
         let mut radius: Option<f64> = None;
         for (arc, wanted) in asked.dimensioned_radii() {
@@ -55,8 +55,7 @@ impl Sketch {
             }
             radius = Some(wanted);
             for p in [a, b] {
-                let per_mm = (self.point(p)? - corner) * (1.0 / now);
-                ends.insert(p, (arc, now, per_mm));
+                ends.insert(p, (arc, corner, now));
             }
             lines.extend([first, second]);
         }
@@ -64,21 +63,11 @@ impl Sketch {
         let mut tight: Option<(usize, f64)> = None;
         for line in lines {
             let (a, b) = self.line_points(line)?;
-            let (from, to) = (self.point(a)?, self.point(b)?);
-            let Some(along) = (to - from).normalized() else { continue };
-            // The length left at radius r is `left - r * used`.
-            let (mut left, mut used, mut arc) = (from.dist(to), 0.0, None);
-            for (p, outward) in [(a, -1.0), (b, 1.0)] {
-                if let Some(&(at, now, per_mm)) = ends.get(&p) {
-                    let shorter = -outward * per_mm.dot(along);
-                    left += now * shorter;
-                    used += shorter;
-                    arc = arc.or(Some(at));
-                }
-            }
-            let (Some(arc), true) = (arc, used > 0.0) else { continue };
-            let limit = left / used;
-            if limit.is_finite() && limit > 0.0 && limit < radius && tight.is_none_or(|(_, l)| limit < l) {
+            let rounds = [a, b].map(|p| ends.get(&p));
+            let Some(&(arc, ..)) = rounds.into_iter().flatten().next() else { continue };
+            let line = [self.point(a)?, self.point(b)?];
+            let limit = cad_geom::sketch::radius_using_up_line(line, rounds.map(|r| r.map(|&(_, corner, now)| (corner, now))));
+            if let Some(limit) = limit.filter(|l| *l < radius && tight.is_none_or(|(_, least)| *l < least)) {
                 tight = Some((arc, limit));
             }
         }

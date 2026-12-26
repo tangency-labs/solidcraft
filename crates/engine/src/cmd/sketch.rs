@@ -1012,7 +1012,8 @@ fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
 
 /// Why a value edit that turns the solved sketch `before` over is refused, when a rounded corner
 /// has no room for the radius `asked` gives it (#41698): the corner and the radius it must stay
-/// below. `None` when the edit changes anything but radii, since the lines then move too.
+/// below. `None` when the edit changes anything but radii or moves what the sketch projects, since
+/// the lines then move too.
 pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, asked: &Sketch) -> Option<String> {
     let was = before.driving_values();
     let only_radii = asked
@@ -1020,7 +1021,13 @@ pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, a
         .iter()
         .filter(|c| !c.driven)
         .all(|c| matches!(c.kind, ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. }) || was.get(&c.id).copied() == c.kind.value());
-    if !only_radii {
+    // Each projected point, and each projected curve with the numbers it has besides its points.
+    let projected = |sk: &Sketch| -> (Vec<_>, Vec<_>) {
+        let points = sk.points.iter().filter(|p| p.link.is_some()).map(|p| (p.id.clone(), p.pos.x, p.pos.y));
+        let curves = sk.curves.iter().filter(|c| c.link.is_some()).map(|c| (c.id.clone(), c.kind.clone()));
+        (points.collect(), curves.collect())
+    };
+    if !only_radii || projected(before) != projected(asked) {
         return None;
     }
     let round = before.round_without_room(asked)?;

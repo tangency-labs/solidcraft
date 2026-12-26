@@ -3547,6 +3547,35 @@ fn a_corner_radius_past_what_fits_names_the_corner_and_the_limit() {
     assert!(why.contains("the values were not changed") && !why.contains("smaller than"), "{why}");
 }
 
+/// #41698: the outline is tied to a projected rectangle that the same edit makes shorter, 30 to 20
+/// mm, as the radii grow from 3 to 16 mm. There is room up to 10 mm then, and not the 15 mm the
+/// outline had room for before the edit, so no limit is named.
+#[test]
+fn no_radius_limit_is_named_when_the_projected_outline_moves_too() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "3 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": "h"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    let refs: Vec<Value> = ["l1", "l2", "l3", "l4"].iter().map(|c| json!({"sketch": "Source", "curve": c})).collect();
+    run(&mut s, "sketch.project", json!({"refs": refs}));
+    let outline = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true}));
+    let lines: Vec<String> = curve_ids(&outline);
+    let corners: Vec<String> = lines.iter().map(|l| format!("{l}.start")).collect();
+    run(&mut s, "sketch.fillet", json!({"points": corners, "radius": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let alone = s.execute("parameters.change", &json!({"name": "r", "expression": "16 mm"})).unwrap_err().to_string();
+    assert!(alone.contains("smaller than 15 mm"), "{alone}");
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "30 mm - (r - 3 mm) * 10 / 13"}));
+    let both = s.execute("parameters.change", &json!({"name": "r", "expression": "16 mm"})).unwrap_err().to_string();
+    assert!(both.contains("the values were not changed") && !both.contains("smaller than"), "{both}");
+}
+
 /// #7912: a dimension can measure a model edge: the edge is projected into the sketch and the
 /// dimension measures the distance from the sketch's point to it.
 #[test]
