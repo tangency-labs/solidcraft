@@ -377,6 +377,7 @@ pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
+pub use eval::trusted_edge_name;
 pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
