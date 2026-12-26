@@ -3557,7 +3557,7 @@ fn a_hole_that_takes_a_flanges_tab_whole_keeps_the_holes_beside_it() {
         [(&[a, b, c], 16549.940), (&[c, b, a], 16549.940), (&[b, a, c], 16549.940), (&[a, b, d, c], 16250.640), (&[e, f, g], 16503.443)];
     for (cuts, want) in cases {
         let mut s = bend_of(2.0, 0.33, 2.0);
-        for [x, y, r] in cuts {
+        for &[x, y, r] in cuts {
             run(&mut s, "solid.cylinder", json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": [0, 0, 1], "operation": "cut"}));
         }
         let got = exact_volume(&s);

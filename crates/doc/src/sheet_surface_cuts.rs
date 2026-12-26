@@ -3278,57 +3278,12 @@ fn held(
     k: usize,
     tol: f64,
 ) -> std::result::Result<bool, String> {
-    let Some(&p) = zone.panels.get(k) else { return Ok(false) };
+    let (Some(&p), Some(&[a, b]), Some(&[c, _])) = (zone.panels.get(k), [zone.near, zone.far].get(k), [zone.far, zone.near].get(k)) else {
+        return Ok(false);
+    };
     let taken = gone.iter().find(|(i, _)| *i == p).map(|(_, g)| g);
     let (Some(taken), Some(at)) = (taken, dev.placements.get(p).copied().flatten()) else { return Ok(true) };
     let own: Vec<Region2> = pieces.iter().filter(|(piece, _)| *piece == Piece::Panel(p)).map(|(_, r)| r.clone()).collect();
-    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).collect();
-    shares_line(zone, zr, own, taken, k, tol)
-}
-
-/// Whether one of `parted`, pieces of panel `p` (in its chart) that a cut parted from it, hangs on
-/// a stretch of one of the panel's bends that the cut leaves: of the flat's `pieces`, less what the
-/// cut took `across` them (see [`shares_line`]).
-fn hangs(
-    dev: &Development,
-    pieces: &[(Piece, Region2)],
-    across: &[Region2],
-    p: usize,
-    parted: &[Region2],
-    tol: f64,
-) -> std::result::Result<bool, String> {
-    let (false, Some(at)) = (parted.is_empty(), dev.placements.get(p).copied().flatten()) else { return Ok(false) };
-    let parted: Vec<Region2> = parted.iter().map(|r| at.region(r)).collect();
-    for (piece, region) in pieces {
-        let Piece::Zone(z) = *piece else { continue };
-        let Some(zone) = dev.zones.get(z) else { continue };
-        for k in (0..zone.panels.len()).filter(|k| zone.panels.get(*k) == Some(&p)) {
-            if !shares_line(zone, region, parted.clone(), Vec::new(), k, tol)? {
-                continue;
-            }
-            for left in planar_regions_boolean(std::slice::from_ref(region), across, BoolOp::Cut, tol).map_err(|e| e.to_string())? {
-                if shares_line(zone, &left, parted.clone(), Vec::new(), k, tol)? {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether what `taken` leaves of `own`, material of the panel on side `k` of a bend's `zone`,
-/// shares a stretch of that side's tangent line with the zone's piece `zr` (all as laid out flat).
-fn shares_line(
-    zone: &solidcraft_feature_sheet_metal::Zone,
-    zr: &Region2,
-    own: Vec<Region2>,
-    taken: Vec<Region2>,
-    k: usize,
-    tol: f64,
-) -> std::result::Result<bool, String> {
-    let (Some(&[a, b]), Some(&[c, _])) = ([zone.near, zone.far].get(k), [zone.far, zone.near].get(k)) else {
-        return Ok(false);
-    };
     let Some(d) = (b - a).normalized() else { return Ok(false) };
     // The panel's side of its tangent line: away from the zone's other line. What lies past the
     // line, beyond the zone's end, is no hold of the bend's.
@@ -3362,7 +3317,7 @@ fn shares_line(
     if own.is_empty() {
         return Ok(false);
     }
-    let taken: Vec<Region2> = taken.into_iter().filter(|r| reaches(&r.outer)).collect();
+    let taken: Vec<Region2> = taken.iter().map(|r| at.region(r)).filter(|r| reaches(&r.outer)).collect();
     let kept = planar_regions_boolean(&own, &taken, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
     let kept = planar_regions_boolean(&kept, std::slice::from_ref(&strip), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
     if kept.is_empty() {
@@ -3372,6 +3327,37 @@ fn shares_line(
     let shared = (perimeter(std::slice::from_ref(zr)) + perimeter(&kept) - perimeter(&joined)) / 2.0;
     // A zero test on a computed length, not a geometric tolerance.
     Ok(shared > tol * 10.0)
+}
+
+/// Whether one of `parted`, pieces of panel `p` (in its chart) that a cut parted from it, hangs on
+/// a stretch of one of the panel's bends that the cut leaves: of the flat's `pieces`, less what the
+/// cut took `across` them. Read as [`held`] reads a panel's own pieces, with nothing taken.
+fn hangs(
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    across: &[Region2],
+    p: usize,
+    parted: &[Region2],
+    tol: f64,
+) -> std::result::Result<bool, String> {
+    let (false, Some(at)) = (parted.is_empty(), dev.placements.get(p).copied().flatten()) else { return Ok(false) };
+    let parted: Vec<(Piece, Region2)> = parted.iter().map(|r| (Piece::Panel(p), at.region(r))).collect();
+    let untouched = [(p, Vec::new())];
+    for (piece, region) in pieces {
+        let Piece::Zone(z) = *piece else { continue };
+        let Some(zone) = dev.zones.get(z) else { continue };
+        for k in (0..zone.panels.len()).filter(|k| zone.panels.get(*k) == Some(&p)) {
+            if !held(dev, zone, region, &parted, &untouched, k, tol)? {
+                continue;
+            }
+            for left in planar_regions_boolean(std::slice::from_ref(region), across, BoolOp::Cut, tol).map_err(|e| e.to_string())? {
+                if held(dev, zone, &left, &parted, &untouched, k, tol)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether region `g` of the flat takes material from a bend's zone (or a tab of one) or from more
