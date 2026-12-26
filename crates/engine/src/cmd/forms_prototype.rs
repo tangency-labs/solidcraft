@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 mod blend;
+#[cfg(test)]
+mod cage_check_tests;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
@@ -170,6 +172,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
         .noundo().contract(&VALIDATE).output(output_schema_for::<params::ValidationReply>)
         .params("tolerance?: active/saved Finish tolerance, 0.05 mm by default (the app's Forms CAD tolerance). Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
+    CommandSpec::new("form.prototype.cage_check", "Check Form Cage", crate::checked!("form.prototype.cage_check", cage_check)).icon("inspect")
+        .noundo().read_only().doc_only().contract(&EMPTY).output(output_schema_for::<params::CageCheckReply>)
+        .params("No parameters. Changes nothing. Where the active Form's cage is irregular, which is where its surface tends to ripple, for the whole Form (both sides of a mirror): star_points (point IDs where, in the cage the subdivision runs on, other than four edges meet, or more than three on an open rim, with valence and rim; one inside a dissolved region is listed though no face names it), n_gons (faces with other than four sides; a refined Form, or one with a dissolved edge, has none), t_points (points on the side of a refined Form's face where an edge of a finer neighbour ends), free_edges ([a,b], edges of one face) and open_rims (how many rims they make). The IDs are the ones the selection and the other Form commands take."),
     CommandSpec::new("form.prototype.finish_options","Form Finish Options",crate::checked!("form.prototype.finish_options",finish_options)).icon("edit")
         .noundo().doc_only().contract(&FINISH_OPTIONS).output(output_schema_for::<params::FinishOptions>)
         .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect|new_component; result?: solid|surface, what Finish makes. Stages output settings in the active Form without committing it."),
@@ -835,6 +840,30 @@ fn interpolate(s: &mut Session, p: &Value) -> Result<Value> {
 fn validate(s: &mut Session, p: &Value) -> Result<Value> {
     let args: params::Validate = parse(p)?;
     Ok(json!(crate::forms_prototype::validation::Input::capture(s)?.check(&args)?))
+}
+/// Where the active Form's cage is irregular: star points and n-gons of the cage the subdivision
+/// runs on, T-points and free edges of the logical cage the user selects on (a point's edges for
+/// a T-point counted before dissolved seams or a boundary collapse merged faces). Changes nothing.
+fn cage_check(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: params::Empty = parse(p)?;
+    let form = raw_form(s)?;
+    let failed = |e: solidcraft_feature_forms::SubdivisionError| EngineError::Other(format!("cage check: {e}"));
+    let layout = form.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(failed)?;
+    let unmerged = form.hierarchy.as_ref().map(|h| h.unmerged_faces()).transpose().map_err(failed)?.flatten();
+    let found =
+        solidcraft_feature_forms::cage_check::check(&form.cage, &form.logical, layout.as_ref().map(|l| l.owners.as_slice()), unmerged.as_deref())
+            .map_err(failed)?;
+    Ok(json!(params::CageCheckReply {
+        star_points: found
+            .star_points
+            .into_iter()
+            .map(|star| params::CageStarPoint { vertex: star.vertex, valence: star.valence, rim: star.rim })
+            .collect(),
+        n_gons: found.n_gons.into_iter().map(|n| params::CageNGon { face: n.face, sides: n.sides }).collect(),
+        t_points: found.t_points,
+        free_edges: found.free_edges,
+        open_rims: found.open_rims,
+    }))
 }
 
 fn finish_options(s: &mut Session, p: &Value) -> Result<Value> {
