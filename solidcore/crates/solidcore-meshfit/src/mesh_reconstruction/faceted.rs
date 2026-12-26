@@ -128,6 +128,7 @@ pub(super) fn numbers(
 }
 
 /// Retain the original triangle shell, sharing the source's exact edge topology.
+#[cfg(test)]
 pub(super) fn build(
     k: &mut Kernel,
     mesh: &TriMesh,

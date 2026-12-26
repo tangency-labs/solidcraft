@@ -5,10 +5,10 @@
 //! kernel's.
 
 use solidcore::mesh_reconstruction::{
-    reconstruct_leaving_strips_open, reconstruct_with_diagnostics,
-    MeshReconstruction as KernelReconstruction, PlacesIn, ReconstructionError, MAX_TRIANGLES,
+    convert, MeshReconstruction as KernelReconstruction, PlacesIn, ReconstructionError, Strips,
+    MAX_TRIANGLES,
 };
-pub use solidcore::mesh_reconstruction::{ReconstructionKind, FACE_ORDER_VERSION};
+pub use solidcore::mesh_reconstruction::{Overlaps, ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
 use solidcore_convert::vec3;
 use solidcore_record::{brep::Brep, Vec3};
@@ -49,6 +49,8 @@ pub struct MeshReconstruction {
 pub struct UnitedPlaces {
     /// The representation of that solid.
     pub kind: ReconstructionKind,
+    /// 0.72.0 left the parts as shells of their own, their shared volume counted for each.
+    pub apart: bool,
     /// The numbers of each face of [`MeshReconstruction::body`], in ascending order; none for a
     /// face that solid had not.
     pub places: Vec<Vec<u32>>,
@@ -76,11 +78,29 @@ pub fn reconstruct_mesh(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> Result<MeshReconstruction> {
+    reconstruct_mesh_with(positions, triangles, tolerance, Overlaps::Unite)
+}
+
+/// [`reconstruct_mesh`], with what becomes of parts of the mesh that run through each other.
+///
+/// # Errors
+/// As [`reconstruct_mesh`].
+pub fn reconstruct_mesh_with(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    overlaps: Overlaps,
+) -> Result<MeshReconstruction> {
     check_size((positions, triangles))?;
     let native = native_points(positions);
     let fitted = run("reconstruct mesh", |k| {
-        answered(reconstruct_with_diagnostics(
-            k, &native, triangles, tolerance,
+        answered(convert(
+            k,
+            &native,
+            triangles,
+            tolerance,
+            Strips::Close,
+            overlaps,
         ))
     })??;
     exported(fitted)
@@ -100,10 +120,31 @@ pub fn reconstruct_repaired_mesh(
     given: SourceMesh<'_>,
     tolerance: f64,
 ) -> Result<(MeshReconstruction, ConvertedMesh)> {
+    reconstruct_repaired_mesh_with(repaired, given, tolerance, Overlaps::Unite)
+}
+
+/// [`reconstruct_repaired_mesh`], with what becomes of parts of the mesh that run through each
+/// other.
+///
+/// # Errors
+/// As [`reconstruct_repaired_mesh`].
+pub fn reconstruct_repaired_mesh_with(
+    repaired: SourceMesh<'_>,
+    given: SourceMesh<'_>,
+    tolerance: f64,
+    overlaps: Overlaps,
+) -> Result<(MeshReconstruction, ConvertedMesh)> {
     check_size(repaired)?;
     let native = native_points(repaired.0);
     let (fitted, converted) = run("reconstruct mesh", |k| {
-        let refusal = match reconstruct_leaving_strips_open(k, &native, repaired.1, tolerance) {
+        let refusal = match convert(
+            k,
+            &native,
+            repaired.1,
+            tolerance,
+            Strips::LeaveOpen,
+            overlaps,
+        ) {
             Err(ReconstructionError::Kernel(
                 refusal @ SolidError::MeshTopology { open: 1.., .. },
             )) => refusal,
@@ -118,7 +159,7 @@ pub fn reconstruct_repaired_mesh(
             return Err(refusal);
         }
         let native = native_points(given.0);
-        match reconstruct_with_diagnostics(k, &native, given.1, tolerance) {
+        match convert(k, &native, given.1, tolerance, Strips::Close, overlaps) {
             Ok(fitted) => Ok(Ok((fitted, ConvertedMesh::Given))),
             Err(ReconstructionError::Kernel(stopped @ SolidError::Cancelled { .. })) => {
                 Err(stopped)
@@ -204,10 +245,12 @@ fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
         None => None,
         Some(PlacesIn::Body) => Some(UnitedPlaces {
             kind,
+            apart: false,
             places: (0..).take(body.faces.len()).map(|n| vec![n]).collect(),
         }),
         Some(PlacesIn::Facets) => Some(UnitedPlaces {
             kind: ReconstructionKind::Faceted,
+            apart: true,
             places: face_numbers.clone(),
         }),
         Some(PlacesIn::Unfolded { body: was, faces }) => {
@@ -230,6 +273,7 @@ fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
             }
             Some(UnitedPlaces {
                 kind,
+                apart: false,
                 places: numbers,
             })
         }
@@ -598,6 +642,7 @@ mod tests {
                 assert_eq!(found, wanted.concat(), "{what}");
                 let united = made.united.unwrap();
                 assert_eq!(united.kind, made.kind, "{what}");
+                assert!(!united.apart, "{what}");
                 let mut places = united.places.concat();
                 assert!(united.places.iter().all(|p| p.len() == 1), "{what}");
                 if !folded {
@@ -610,6 +655,57 @@ mod tests {
                 assert!((places[places.len() - 1] as usize) < past, "{what}");
             }
         }
+    }
+
+    /// A 20 x 20 x 2 plate whose top and bottom are fans of four triangles about (-60, -40), far outside
+    /// it, with a twelve-sided post through it. On the top those on the sides x = 10 and y = 10 face up and
+    /// cover the plate and all from there to (-60, -40), and the other two face down over what lies past the
+    /// plate: `700 + 500 - 300 - 500 = 400` = 20 x 20. The middles of the two facing up, (-13.3, -13.3) and
+    /// (-20, -6.7), lie off the plate, yet its top has the number of the facet they are, and its bottom too.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the test's own post, not ops geometry
+    fn a_face_whose_triangles_reach_far_past_it_keeps_its_number() {
+        let square = |z: f64| {
+            [[-10., -10.], [10., -10.], [10., 10.], [-10., 10.]].map(|[x, y]| Vec3::new(x, y, z))
+        };
+        let mut positions = [square(0.), square(2.)].concat();
+        positions.push(Vec3::new(-60., -40., 2.));
+        positions.push(Vec3::new(-60., -40., 0.));
+        let mut triangles = Vec::new();
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            triangles.extend([[i, j, 4 + j], [i, 4 + j, 4 + i]]);
+            triangles.extend([[8, 4 + i, 4 + j], [9, j, i]]);
+        }
+        // Radius 6 from z = -1 to 7: the ends, then the walls.
+        let h = 27f64.sqrt();
+        let quarter = [[6., 0.], [h, 3.], [3., h]];
+        let half = [quarter, quarter.map(|[x, y]| [-y, x])].concat();
+        for z in [-1., 7.] {
+            positions.extend(half.iter().map(|&[x, y]| Vec3::new(x, y, z)));
+            positions.extend(half.iter().map(|&[x, y]| Vec3::new(-x, -y, z)));
+        }
+        triangles.extend((2..12).map(|i| [10, 10 + i, 9 + i]));
+        triangles.extend((2..12).map(|i| [22, 21 + i, 22 + i]));
+        for i in 0..12 {
+            let j = (i + 1) % 12;
+            triangles.extend([[10 + i, 10 + j, 22 + j], [10 + i, 22 + j, 22 + i]]);
+        }
+        let made = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
+        assert!(!made.overlapping);
+        assert!(made.united.is_some());
+        assert_eq!(made.kind, ReconstructionKind::Analytic);
+        assert_eq!(made.numbered, ReconstructionKind::Faceted);
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        // 800, and 6 mm of the post, whose section is 12 / 2 x 6 x 6 x sin 30 = 108.
+        assert!((body.mass_properties(1e-7).unwrap().volume - 1448.).abs() < 1e-6);
+        // The facets: on the plate its four walls and on each end one up and one down, 8, and the post's 14.
+        // A face that is none of them gets a number past them.
+        assert!(
+            made.face_numbers.iter().flatten().all(|&n| n < 22),
+            "{:?}",
+            made.face_numbers
+        );
     }
 
     /// An axis box from the origin to `size`: 12 triangles.

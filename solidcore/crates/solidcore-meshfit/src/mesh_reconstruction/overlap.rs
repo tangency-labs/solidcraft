@@ -33,8 +33,8 @@ use solidcore_kernel::{Brep, FaceId, Result, SolidError};
 use super::faceted::{Folds, TriangleFaces};
 use super::geometry::normalize;
 use super::{
-    MAX_WALL_WORK, MeshReconstruction, PlacesIn, ReconstructionError, ReconstructionKind, TriMesh,
-    analytic, faceted, invalid, native, parts,
+    MAX_WALL_WORK, MeshReconstruction, Overlaps, PlacesIn, ReconstructionError, ReconstructionKind,
+    TriMesh, analytic, faceted, invalid, native, parts,
 };
 
 /// The most parts joined one Boolean at a time.
@@ -50,7 +50,7 @@ pub(super) enum Shells {
     Overlapping,
 }
 
-/// Unite the parts of `mesh` that share material.
+/// Unite the parts of `mesh` that share material, or with [`Overlaps::Keep`] only say whether any do.
 ///
 /// # Errors
 /// Cancellation, and a kernel stop that no refusal stands for.
@@ -58,6 +58,7 @@ pub(super) fn resolve(
     k: &mut Kernel,
     mesh: &TriMesh,
     tolerance: f64,
+    overlaps: Overlaps,
 ) -> std::result::Result<Shells, ReconstructionError> {
     let Some(solids) = solids(k, mesh)? else {
         return Ok(Shells::Apart);
@@ -71,7 +72,7 @@ pub(super) fn resolve(
     if order.is_empty() {
         return Ok(Shells::Apart);
     }
-    if solids.len() > MAX_UNITED {
+    if overlaps == Overlaps::Keep || solids.len() > MAX_UNITED {
         return Ok(Shells::Overlapping);
     }
     let parts = Parts {
@@ -407,10 +408,20 @@ fn number(
                 planes.push((f, outward_plane(k, part, f)?));
             }
         }
+        let mut unplaced = BTreeSet::new();
         for (number, (_, corners)) in largest {
-            if let Some(face) = flat_face(k, part, &planes, corners, tolerance)? {
-                on.entry(face).or_default().insert(number);
+            match flat_face(k, part, &planes, corners, tolerance)? {
+                Some(face) => {
+                    on.entry(face).or_default().insert(number);
+                }
+                None => {
+                    unplaced.insert(number);
+                }
             }
+        }
+        for (number, face) in folded_faces(k, part, &planes, solid, numbers, &unplaced, tolerance)?
+        {
+            on.entry(face).or_default().insert(number);
         }
     }
     for (face, numbers) in on {
@@ -442,6 +453,52 @@ fn flat_face(
         }
     }
     Ok(None)
+}
+
+/// The flat faces of those of `unplaced` that have one. The triangles of a facet can reach past the
+/// outline they leave, where others fold back over them, and the middle of each can lie out there. A
+/// point inside the face still lies in one of them, on its plane and facing its way.
+fn folded_faces(
+    k: &Kernel,
+    part: &mut Brep,
+    planes: &[(FaceId, (Vec3, Vec3))],
+    solid: &TriMesh,
+    numbers: &BTreeMap<Key, u32>,
+    unplaced: &BTreeSet<u32>,
+    tolerance: f64,
+) -> Result<Vec<(u32, FaceId)>> {
+    let mut out = Vec::new();
+    if unplaced.is_empty() {
+        return Ok(out);
+    }
+    let triangles: Vec<(u32, [Vec3; 3])> = corners(solid)
+        .filter_map(|corners| Some((*numbers.get(&key(corners))?, corners)))
+        .filter(|(number, _)| unplaced.contains(number))
+        .collect();
+    for &(face, (origin, outward)) in planes {
+        k.check_cancelled("reconstruct mesh")?;
+        let flat = |&&(_, [a, b, c]): &&(u32, [Vec3; 3])| {
+            let height = |p: Vec3| outward.dot(p - origin).abs();
+            outward.dot((b - a).cross(c - a)) > 0.
+                && [a, b, c].into_iter().all(|p| height(p) <= tolerance)
+        };
+        let over: Vec<_> = triangles.iter().filter(flat).collect();
+        if over.is_empty() {
+            continue;
+        }
+        let points = interior_line_samples(k, part, face, 0.5)?;
+        for &&(number, [a, b, c]) in &over {
+            let within = |p: &Vec3| {
+                [(a, b), (b, c), (c, a)]
+                    .into_iter()
+                    .all(|(from, to)| (to - from).cross(*p - from).dot(outward) >= 0.)
+            };
+            if points.iter().any(within) {
+                out.push((number, face));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The faces of the united solid with the numbers they carry, which are taken off them. A face

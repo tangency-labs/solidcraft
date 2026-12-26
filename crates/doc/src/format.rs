@@ -1037,15 +1037,17 @@ const UNITED_FACES_NAMED: &str = "mesh-united-facet-numbers";
 const PARTS_UNITED: u32 = 101;
 
 /// Tell each mesh conversion of an older design what its names count where parts are united now:
-/// a step cannot, as it does not see which format the design had.
+/// a step cannot, as it does not see which format the design had. One the step of that change marked
+/// says it already. Whether its parts can be united is looked at once it is open ([`crate::mesh_parts`]).
 fn mark_united_faces(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if !DESIGN.predates_change(version, applied, UNITED_FACES_NAMED) {
         return;
     }
     let saved = if version < PARTS_UNITED { UnitedFaces::Facets } else { UnitedFaces::Places };
     for f in &mut d.features {
-        if let crate::FeatureKind::MeshConvert { united_faces, .. } = &mut f.kind {
-            *united_faces = Some(saved);
+        if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, united_faces, parts_unsettled, .. } = &mut f.kind {
+            united_faces.get_or_insert(saved);
+            *parts_unsettled = true;
         }
     }
 }
