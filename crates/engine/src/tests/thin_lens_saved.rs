@@ -114,14 +114,14 @@ fn cylinders_overlapping_a_hair_far_out_refused_by_0_69_0_intersect_on_open() {
     assert!(rebuilt.len() == 1 && rel(rebuilt[0], lens) < 2e-5, "{rebuilt:?} against {lens}");
 }
 
-/// #34987: `leaning-cone-tip-join-refused-0.71.0.sc`, saved by the 0.71.0 release CLI: a cone of
-/// base radius 15 whose axis leans 5 degrees (`Cone1`), its height `Tall`, and a 60 x 40 x 25 block
-/// (`Block`) joined to it. `Tall` was changed from 21 to 20, which puts the apex at (30, 20, 20),
-/// 2e-5 inside the block's underside. 0.71.0 refused the join there ("UVEdge/UVEdge Gap") and saved
-/// the design with `Block` failing and `Cone` the cone alone. This build joins them: opened, the
-/// saved cone is shown, the rebuild says it came out differently and keeps it, and after Undo
-/// `Cone` is one solid of the block's 60000 and the cone's 1500 pi, less the tip they share, which
-/// at under 1e-14 is beyond the measure: the block's 6 faces, the cone's base and its side.
+/// #34987: `leaning-cone-tip-join-refused-0.71.0.sc`, saved by the 0.71.0 release CLI: a cone of base
+/// radius 15 whose axis leans 5 degrees (`Cone1`), its height `Tall`, and a 60 x 40 x 25 block
+/// (`Block`) joined to it. `Tall` was changed from 21 to 20, which puts the apex at (30, 20, 20), 2e-5
+/// inside the block's underside. 0.71.0 refused the join there ("UVEdge/UVEdge Gap") and saved the
+/// design with `Block` failing and `Cone` the cone alone. This build joins them: opened, the saved cone
+/// is shown, then, the note naming the step that builds now, `Cone` is one solid of the block's 60000
+/// and the cone's 1500 pi, less the tip they share, which at under 1e-14 is beyond the measure: the
+/// block's 6 faces, the cone's base and its side. Undo shows the cone as saved.
 #[test]
 fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_joins_on_open() {
     let cone = 1500.0 * PI;
@@ -132,9 +132,9 @@ fn a_leaning_cone_tip_in_a_block_refused_by_0_71_0_joins_on_open() {
     let refused = opened.model.results.iter().find(|r| r.name == "Block").unwrap();
     assert!(refused.error.is_some(), "0.71.0 refused it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Cone came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Cone");
     assert!(rel(volume(&mut opened), cone) < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     let (counts, _) = notch(&mut opened);
     assert_eq!(counts[0], json!(8), "the block's 6 faces, the cone's base and side: {counts:?}");

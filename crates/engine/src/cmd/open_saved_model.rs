@@ -1305,7 +1305,8 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
 struct NowBuilt {
     steps: Vec<String>,
     bodies: BTreeSet<String>,
-    /// The bodies only those steps make: the open says nothing more of them ([`shown_new`]).
+    /// The bodies only those steps make, where the open names those steps: it says nothing more of
+    /// them ([`shown_new`]).
     made: BTreeSet<String>,
 }
 
@@ -1349,8 +1350,15 @@ impl NowBuilt {
             (None, after) => after.is_some(),
         };
         let steps = s.doc.features.iter().filter(|f| failed.contains(&f.id)).map(|f| f.name.clone()).collect();
-        let made = with.bodies.iter().filter(|body| without.body(&body.name).is_none()).map(|body| body.name.clone()).collect();
-        NowBuilt { steps, bodies: differing.into_iter().filter(lacks).collect(), made }
+        let bodies: BTreeSet<String> = differing.into_iter().filter(lacks).collect();
+        // Only where the open names those steps, which it does for a body that lacks them: a body they
+        // only add is otherwise said to be new, as any other.
+        let made = if bodies.is_empty() {
+            BTreeSet::new()
+        } else {
+            with.bodies.iter().filter(|body| without.body(&body.name).is_none()).map(|body| body.name.clone()).collect()
+        };
+        NowBuilt { steps, bodies, made }
     }
 
     /// What is said of `left`, the bodies shown as rebuilt; Undo gives `back` as they were saved.

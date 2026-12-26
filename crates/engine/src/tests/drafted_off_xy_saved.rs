@@ -224,8 +224,8 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
 /// back, 0.70.0 refused it because the side already leans, and saved the cube with Lean alone.
 ///
 /// A side leaning `a` about z = 0 takes a wedge 20 wide, 20 high and `20 tan a` deep off the cube:
-/// `4000 tan a`. The design opens as saved (5°), says that Block came out differently and keeps it,
-/// and Undo shows the side at 5° + 3° = 8° with no step failing.
+/// `4000 tan a`. The design opens as saved (5°), then shows the side at 5° + 3° = 8° with no step
+/// failing, the note naming the draft, and Undo shows it as saved.
 #[test]
 fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
     let leaning = |degrees: f64| 8000.0 - 4000.0 * degrees.to_radians().det_tan();
@@ -238,9 +238,9 @@ fn a_draft_of_a_leaning_side_refused_by_0_70_0_builds_when_opened() {
     };
     holds(&mut s, "shown as saved", 5.0);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     holds(&mut s, "kept as saved", 5.0);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", 8.0);
 }

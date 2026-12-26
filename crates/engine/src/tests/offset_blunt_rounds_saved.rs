@@ -208,10 +208,9 @@ fn an_end_of_a_prism_of_bluntly_meeting_arcs_is_offset_both_ways() {
     }
 }
 
-/// `offset-prism-blunt-arcs-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism with its end moved
-/// out 1, which 0.69.0 refused, so the file holds the prism 12 high and the step's error. Opened, it
-/// is shown as saved, the rebuild says the body came out differently and keeps it, and Undo shows
-/// it 13 high.
+/// `offset-prism-blunt-arcs-0.69.0.sc`, saved by SolidCraft 0.69.0: that prism with its end moved out
+/// 1, which 0.69.0 refused, so the file holds the prism 12 high and the step's error. Opened, it is
+/// shown as saved, then 13 high, the note naming the offset, and Undo shows it as saved.
 #[test]
 fn a_blunt_arc_prism_offset_that_0_69_0_refused_builds_after_undo() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-prism-blunt-arcs-0.69.0.sc");
@@ -220,10 +219,10 @@ fn a_blunt_arc_prism_offset_that_0_69_0_refused_builds_after_undo() {
     let (volume, _) = prism(&mut s);
     assert!(rel(volume, BLUNT_AREA * 12.0) < 1e-6, "shown as saved: {volume}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1") && said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
     let (volume, _) = prism(&mut s);
     assert!(rel(volume, BLUNT_AREA * 12.0) < 1e-6, "kept as saved: {volume}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     let (volume, faces) = prism(&mut s);
     assert!(rel(volume, BLUNT_AREA * 13.0) < 1e-6 && faces == 5, "rebuilt: {volume} with {faces} faces");
 }

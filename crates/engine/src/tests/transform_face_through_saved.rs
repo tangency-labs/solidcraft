@@ -224,10 +224,10 @@ fn a_freeform_top_flat_within_the_tolerance_is_offset_like_a_plane() {
 }
 
 /// `offset-face-flat-freeform-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
-/// --save --allow-errors`): the box above with its corner 1e-7 up, and the Offset Face "Taller" by
-/// 2, which 0.69.0 refused. It opens as saved, the box still 8 tall: 1600, and 1e-7 / 4 * 200 =
-/// 5e-6 under the raised corner. The rebuild makes it 10 tall, says it came out differently and
-/// keeps the saved one, and Undo shows the 2000 mm³ box.
+/// --save --allow-errors`): the box above with its corner 1e-7 up, and the Offset Face "Taller" by 2,
+/// which 0.69.0 refused. It opens as saved, the box still 8 tall: 1600, and 1e-7 / 4 * 200 = 5e-6 under
+/// the raised corner. The rebuild makes it 10 tall, the 2000 mm³ box, and shows it, the note naming the
+/// step that builds now; Undo shows it as saved.
 #[test]
 fn a_flat_freeform_face_0_69_0_refused_to_offset_moves_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-flat-freeform-refused-0.69.0.sc");
@@ -238,9 +238,9 @@ fn a_flat_freeform_face_0_69_0_refused_to_offset_moves_when_opened() {
     let saved = 1_600.000_005;
     assert!((volume(&mut s) - saved).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "P");
     assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!((volume(&mut s) - 2000.0).abs() <= 2.1e-5, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }

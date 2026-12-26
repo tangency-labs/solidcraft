@@ -16405,8 +16405,9 @@ fn a_pattern_over_a_skipped_instance_saved_by_0_69_0_says_it_came_out_differentl
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(rel(volume(&mut s), 3000.0) < 1e-9, "shown as 0.69.0 saved it at first");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Post came out differently"), "{said}");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains("Post (2) is shown as rebuilt") && said.contains("Post (4) is no longer a body of its own"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Post");
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(centres(&mut s).len(), 3);
     assert!(rel(volume(&mut s), 4800.0) < 1e-9, "rebuilt: {}", volume(&mut s));
 }

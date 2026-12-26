@@ -2892,14 +2892,14 @@ fn tangent_hole_volumes() -> (f64, f64) {
 /// and a circle of radius 1 cut through it (`Hole`). The circle's centre was at y = 3.99, which
 /// 0.69.0 cut, and then at y = 4, where it touches the bend line at y = 5 and 0.69.0 refused it.
 ///
-/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and
-/// 60 pi/4 (5^2 - 2.5^2) in the bend. The cut is square through the thickness: every fibre that
-/// meets the cylinder goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle
-/// u from the bend line, and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the
-/// cylinder spans 4 - c .. 4 + c, c = cos a, so the fibres with 5 sin u >= 1 - c and
-/// 2.5 sin u <= 1 + c meet it. A radian of the bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of
-/// x, and dx = c da (Simpson). Nothing past the bend line is cut. The design opens as saved, the
-/// note says that it came out differently, and Undo shows it cut.
+/// The bend takes 5 mm of each leg, so the sheet holds 60 (25 + 15) 2.5 mm^3 flat and 60 pi/4 (5^2 -
+/// 2.5^2) in the bend. The cut is square through the thickness: every fibre that meets the cylinder
+/// goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle u from the bend line,
+/// and hold the points y = 5 - r sin u, r in [2.5, 5]. At x = 30 + sin a the cylinder spans 4 - c .. 4
+/// + c, c = cos a, so the fibres with 5 sin u >= 1 - c and 2.5 sin u <= 1 + c meet it. A radian of the
+/// bend holds (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of x, and dx = c da (Simpson). Nothing past the
+/// bend line is cut. The design opens as saved, then shows it cut, the note naming the step that builds
+/// now, and Undo shows it as saved.
 #[test]
 fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
     let (whole, cut) = tangent_hole_volumes();
@@ -2910,9 +2910,9 @@ fn a_cut_tangent_to_the_bend_line_refused_by_0_69_0_goes_through_when_opened() {
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {whole}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.69.0 refused the cut");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     // The outline's curves in the bend are fitted through points, not held exactly.
     assert!((volume(&mut opened) - cut).abs() < 5e-3, "rebuilt: {} vs {cut}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
@@ -3037,11 +3037,12 @@ fn a_slanted_hole_never_takes_the_bend_with_it() {
     }
 }
 
-/// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet
-/// of the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then
-/// a circle of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter
-/// set to 4 mm. 0.70.0 refused `Hole` there and still built `Hole2`: the sheet less pi 9 2.5. The
-/// design opens as saved, the note says that it came out differently, and Undo shows both holes.
+/// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet of
+/// the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then a circle
+/// of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter set to 4 mm.
+/// 0.70.0 refused `Hole` there and still built `Hole2`: the sheet less pi 9 2.5. The design opens as
+/// saved, then shows both holes, the note naming the step that builds now, and Undo shows them as
+/// saved.
 #[test]
 fn a_hole_after_a_cut_tangent_to_the_bend_line_is_kept_when_a_0_70_0_design_is_opened() {
     let (whole, cut) = tangent_hole_volumes();
@@ -3054,9 +3055,9 @@ fn a_hole_after_a_cut_tangent_to_the_bend_line_is_kept_when_a_0_70_0_design_is_o
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.70.0 saved it: {} vs {saved}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "Hole" && r.error.is_some()), "0.70.0 refused the cut");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     // The outline's curves in the bend are fitted through points, not held exactly.
     let both = cut - hole;
     assert!((volume(&mut opened) - both).abs() < 5e-3, "rebuilt: {} vs {both}", volume(&mut opened));

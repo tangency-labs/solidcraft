@@ -3167,11 +3167,11 @@ fn a_reduced_chain_round_saved_by_0_69_0_keeps_its_size() {
     assert!(warning(&opened, "F").contains("as it was saved"), "{}", warning(&opened, "F"));
 }
 
-/// `chain-round-refused-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`stand_in`]
-/// with a round along its top chain whose radius is the parameter `r`, built at 1 and then set to
-/// 2, which 0.69.0 refused, so it saved the plate without the round. The 2 mm round builds now.
-/// Opened, the plate is shown as saved, the rebuild says it came out differently and keeps it, and
-/// Undo shows it rounded (#20018).
+/// `chain-round-refused-0.69.0.sc` was saved by SolidCraft 0.69.0: the plate of [`stand_in`] with a
+/// round along its top chain whose radius is the parameter `r`, built at 1 and then set to 2, which
+/// 0.69.0 refused, so it saved the plate without the round. The 2 mm round builds now. Opened, the
+/// plate is shown as saved, then rounded (#20018), the note naming the round, and Undo shows it as
+/// saved.
 #[test]
 fn a_chain_round_saved_refused_by_0_69_0_now_builds() {
     let sharp = volume(&mut stand_in(None));
@@ -3181,9 +3181,9 @@ fn a_chain_round_saved_refused_by_0_69_0_now_builds() {
     assert!((volume(&mut opened) - sharp).abs() < 1e-6, "shown as 0.69.0 saved it: {} vs {sharp}", volume(&mut opened));
     assert!(opened.rechecking(), "the saved refusal must be rechecked");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Plate");
     assert!((volume(&mut opened) - sharp).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert_one_sound_chain_round(&opened, "Plate", 18);
     let (removed, expected) = (sharp - volume(&mut opened), chain_round_removes(2.0));
     assert!((removed - expected).abs() < 1e-6, "{removed} != {expected}");
@@ -3337,10 +3337,10 @@ fn a_chamfer_that_ends_on_the_tops_of_lugs_in_its_bore_builds() {
 }
 
 /// `chamfer-touching-lugs-refused-0.69.0.sc`, saved by 0.69.0: [`tube_with_lugs`] with three lugs, its
-/// rim's chamfer set by a parameter to 2.4 and the parameter then changed to 2.5, which 0.69.0
-/// refused, so the tube was saved with its rim sharp. This build makes the chamfer
-/// (`blend-chamfer-touching-a-lug.txt`). Opened, the tube is shown as saved, the rebuild says it came
-/// out differently and keeps it, and Undo shows it chamfered.
+/// rim's chamfer set by a parameter to 2.4 and the parameter then changed to 2.5, which 0.69.0 refused,
+/// so the tube was saved with its rim sharp. This build makes the chamfer
+/// (`blend-chamfer-touching-a-lug.txt`). Opened, the tube is shown as saved, then chamfered, the note
+/// naming the chamfer, and Undo shows it as saved.
 #[test]
 fn a_chamfer_touching_lugs_refused_by_0_69_0_builds_when_opened() {
     let sharp = sharp_tube_with_lugs(3);
@@ -3349,9 +3349,9 @@ fn a_chamfer_touching_lugs_refused_by_0_69_0_builds_when_opened() {
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!((volume(&mut opened) - sharp).abs() < 1e-3, "as 0.69.0 saved it: {} against {sharp}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Tube came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Tube");
     assert!((volume(&mut opened) - sharp).abs() < 1e-3, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let want = sharp - mouth_chamfer(2.5);
     assert!((volume(&mut opened) - want).abs() < 1e-3, "chamfered: {} against {want}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
