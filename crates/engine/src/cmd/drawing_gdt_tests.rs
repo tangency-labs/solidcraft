@@ -1317,7 +1317,9 @@ fn a_surface_texture_symbol_holds_its_lettering_and_its_tip_never_moves() {
             }
         }
     }
-    let one: Indication = serde_json::from_value(at_most("Ra", 0.8)).unwrap();
+    let mut one = at_most("Ra", 0.8);
+    one["all_round"] = json!(false);
+    let one: Indication = serde_json::from_value(one).unwrap();
     // A noncharacter: no font has a glyph for it.
     let unset = lettered(&one, &["\u{10ffff}".to_owned()], &fonts).unwrap();
     assert!(unset.refused.is_some());

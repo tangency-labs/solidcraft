@@ -1759,7 +1759,7 @@ fn a_surface_texture_moves_opens_hides_and_goes_as_a_frame_does() {
     let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
     let line = json!({"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"});
     let indication = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "removal_required", "process": "ground"});
-    let params = json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [40, 40], "indication": indication});
+    let params = json!({"plane": plane, "controls": {"face": [40, 0, 15]}, "at": [40, -25], "indication": indication});
     let id = h.app.run("annotation.texture.add", params).unwrap()["id"].as_u64().unwrap();
     h.step(&json!({"camera": {"yaw": 0.0, "pitch": 0.0}})).unwrap();
     h.frames(3);
@@ -1773,11 +1773,11 @@ fn a_surface_texture_moves_opens_hides_and_goes_as_a_frame_does() {
     let steps = h.app.session.undo.len();
     h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();
     h.frames(2);
-    assert!(at(&h)[0] > 45.0 && (at(&h)[1] - 40.0).abs() < 1e-6, "moved along the plane's x only: {:?}", at(&h));
+    assert!(at(&h)[0] > 45.0 && (at(&h)[1] + 25.0).abs() < 1e-6, "moved along the plane's x only: {:?}", at(&h));
     assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the whole drag");
     assert!(h.app.dialog.is_none(), "a drag opens no tool");
     h.app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(at(&h), [40.0, 40.0]);
+    assert_eq!(at(&h), [40.0, -25.0]);
     h.frames(2);
     h.step(&json!({"click": [from.x, from.y]})).unwrap();
     h.frames(2);

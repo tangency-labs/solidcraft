@@ -1189,7 +1189,7 @@ mod tests {
         h.frames(2);
     }
 
-    /// Chooses `option` in the list `handle`, whose label is `row`.
+    /// Chooses `option` in the list `handle`, whose row is `row`, both as the form names them.
     fn choose(h: &mut Harness, handle: &str, row: &str, option: &str) {
         h.step(&json!({"click": {"handle": handle}})).unwrap();
         h.frames(2);
@@ -1222,8 +1222,8 @@ mod tests {
         h.frames(2);
         assert!(h.app.dialog.as_ref().is_some_and(|d| d.error.is_none()) && !h.app.viewport.corner_ok, "OK waits for the rule");
         assert!(texture(&h).symbol("en").is_some(), "the symbol can be placed before it is complete");
-        choose(&mut h, "texture:rule:0", "Acceptance", "ui.surface_texture.rule_maximum");
-        choose(&mut h, "texture:removal", "Material removal", "ui.surface_texture.removal_required");
+        choose(&mut h, "texture:rule:0", "ui.surface_texture.rule", "ui.surface_texture.rule_maximum");
+        choose(&mut h, "texture:removal", "ui.surface_texture.removal", "ui.surface_texture.removal_required");
         assert!(h.app.viewport.corner_ok, "nothing is missing: {:?}", texture(&h).indication());
         let steps = h.app.session.undo.len();
         crate::dialogs::confirm(&mut h.app);
@@ -1233,7 +1233,7 @@ mod tests {
         assert_eq!((plane.name.as_str(), placed.at), ("Front", [90.0, 40.0]));
         assert_eq!(placed.indication.text().unwrap(), {
             let line = json!({"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"});
-            let same = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "removal_required"});
+            let same = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "removal_required", "all_round": false});
             serde_json::from_value::<solidcraft_engine::geom::surface_texture::Indication>(same).unwrap().text().unwrap()
         });
         assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
@@ -1252,7 +1252,7 @@ mod tests {
             {"parameter": "Pt", "tolerance": "upper", "limit_um": 0.0000001, "acceptance": "median"}]},
             "kind": "removal_prohibited", "lay": "radial", "process": "cast", "all_round": true});
         let asme = json!({"specification": {"standard": "asme_y14_36_2018", "unit": "microinch", "lines": [
-            {"parameter": "Ra", "maximum": 32, "minimum": 16}, {"parameter": "Rz", "maximum": 125}]}, "kind": "any_process"});
+            {"parameter": "Ra", "maximum": 32, "minimum": 16}, {"parameter": "Rz", "maximum": 125}]}, "kind": "any_process", "all_round": false});
         let record = |v: &Value| serde_json::from_value::<Indication>(v.clone()).unwrap();
         for units in ["mm", "in"] {
             for v in [&iso, &asme] {
@@ -1270,9 +1270,9 @@ mod tests {
         let id = h.app.run(TEXTURE, params).unwrap()["id"].as_u64().unwrap();
         edit(&mut h.app, id);
         h.frames(3);
-        choose(&mut h, "texture:standard", "Standard", "ISO 21920-1:2021");
+        choose(&mut h, "texture:standard", "ui.drawing_gdt.standard", "ISO 21920-1:2021");
         assert!(texture(&h).indication().is_err_and(|p| p.missing), "no ASME value is read as an ISO one");
-        choose(&mut h, "texture:standard", "Standard", "ASME Y14.36-2018");
+        choose(&mut h, "texture:standard", "ui.drawing_gdt.standard", "ASME Y14.36-2018");
         assert_eq!(texture(&h).indication(), Ok(record(&asme)));
         fill(&mut h, "texture:minimum:0", "40");
         let problem = texture(&h).indication().unwrap_err();
