@@ -44832,28 +44832,21 @@ fn ordinary_unequal_three_edge_corner_keeps_setback_fill_beside_distant_overflow
     // Adding a distant overflowing upright (r = 21 at x=20, y=40) must NOT strip the
     // certified setback fill from the fitting [1, 2, 3] origin corner via plan_overlapping_rounds.
     let with_far = base.copy().unwrap();
-    let built = blend(
+    blend(
         &with_far,
         Blend::Round,
         &[e_x, e_y, e_z, e_far],
         &[1.0, 2.0, 3.0, 21.0],
         &[],
         Corners::Filled,
+    )
+    .unwrap();
+    let check = with_far.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{}", check.text);
+    // The origin corner must still have its setback fill face (not a sharp triple point).
+    assert!(
+        setback_faces(&with_far) >= corner_setbacks,
+        "origin [1, 2, 3] corner lost its setback fill patch"
     );
-    match built {
-        Ok(_) => {
-            let check = with_far.check(CheckLevel::All).unwrap();
-            assert!(check.is_valid(), "{}", check.text);
-            // If it builds, the origin corner must still have its setback fill face (not a sharp triple point).
-            assert!(
-                setback_faces(&with_far) >= corner_setbacks,
-                "origin [1, 2, 3] corner lost its setback fill patch"
-            );
-            assert!(volume(&with_far) < 20.0 * 40.0 * 40.0 - corner_removed);
-        }
-        Err(_) => {
-            // A clean refusal leaving the body untouched is also acceptable, never a silent sharp-corner swap.
-            assert!((volume(&with_far) - 20.0 * 40.0 * 40.0).abs() < 1e-9);
-        }
-    }
+    assert!(volume(&with_far) < 20.0 * 40.0 * 40.0 - corner_removed);
 }
