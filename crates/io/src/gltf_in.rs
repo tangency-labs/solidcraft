@@ -981,6 +981,7 @@ impl<'d> Reader<'d, '_, '_> {
                 return Err("sparse zero-initialized accessors exceed the memory limit".into());
             }
             self.sparse_zero_bytes = self.sparse_zero_bytes.saturating_add(zero_bytes);
+            self.buffers.total = self.buffers.total.saturating_add(zero_bytes);
             out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
             out.resize(total_scalars, 0.0);
         } else {
