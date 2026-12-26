@@ -79,6 +79,7 @@ mod compare_picture;
 mod compare_picture_tests;
 mod component;
 pub(crate) use clipboard_foreign::length_with_unit;
+pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
