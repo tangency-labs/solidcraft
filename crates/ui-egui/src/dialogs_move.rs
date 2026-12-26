@@ -133,6 +133,12 @@ fn face_dialog(app: &SolveApp, pick: Option<Sel>) -> Option<Dialog> {
 /// and Z Distance Translate and an unturned Free Move share, which stay as typed. Constrained
 /// components lock Move Type to Free Move so joint-frame handles stay active.
 pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if stale_pivot(app, d) {
+        // The captured transform and both points belonged to the previous selection.
+        d.extra.remove("chain");
+        switch_type(app, d, FREE);
+        d.error = Some(tr!("move.from_pivot_invalid").into());
+    }
     let move_constraint = constraint(app, d);
     if matches!(move_constraint, MoveConstraint::SingleJoint(_))
         && let Kind::Move { mode, .. } = d.kind
@@ -146,7 +152,82 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES).enabled(enabled)]);
     if enabled && m != mode {
         switch_type(app, d, m);
+    } else if enabled && mode == FREE && d.editing.is_none() && !bodies_empty(d) {
+        let mut clicked = false;
+        let ready = can_start_from_pivot(d);
+        let tip = if ready { tr!("move.from_pivot_tip") } else { tr!("move.from_pivot_parameters") };
+        host.show([Field::action(FROM_PIVOT, tr!("move.from_pivot"), ready, &mut clicked).with_help(tip)]);
+        if clicked {
+            if let Err(error) = start_from_pivot(app, d) {
+                d.error = Some(error);
+            } else {
+                host.clear_focus();
+            }
+        }
     }
+}
+
+pub(crate) const FROM_PIVOT: &str = "move_from_pivot";
+
+fn pivot_selection(app: &SolveApp, d: &Dialog) -> Value {
+    json!([app.session.model_revision(), items(d, 0)])
+}
+
+fn stale_pivot(app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get(FROM_PIVOT).is_some_and(|saved| *saved != pivot_selection(app, d))
+}
+
+// Switching types folds the current step into a numeric matrix. Never freeze a parameter this way.
+fn can_start_from_pivot(d: &Dialog) -> bool {
+    let Kind::Move { mode: FREE, x, y, z, rx, ry, rz, .. } = &d.kind else { return false };
+    d.editing.is_none()
+        && !bodies_empty(d)
+        && !d.extra.contains_key("drag0")
+        && [x, y, z, rx, ry, rz].into_iter().all(|s| {
+            !s.contains('=') && solidcraft_engine::doc::expr::references(s).is_empty() && solidcraft_engine::doc::expr::point_members(s).is_empty()
+        })
+}
+
+fn live_point(app: &SolveApp, d: &Dialog, pick: &Sel) -> bool {
+    let world = crate::open_meshing::session_world(&app.session);
+    let valid = match pick {
+        Sel::Vertex { body, .. } => body.is_empty() || world.body(body).is_some(),
+        Sel::Face { body, index, .. } => world.body(body).is_some_and(|b| *index < b.body.face_count()),
+        Sel::Edge { body, index, point } => point.is_finite() && world.body(body).is_some_and(|b| *index < b.body.edge_count()),
+        _ => true,
+    };
+    valid && sel_point(app, d, Some(pick)).is_some_and(|p| p.is_finite())
+}
+
+fn start_from_pivot(app: &SolveApp, d: &mut Dialog) -> Result<(), String> {
+    if !can_start_from_pivot(d) || !matches!(constraint(app, d), MoveConstraint::Free) {
+        return Err(tr!("move.from_pivot_parameters").into());
+    }
+    // The triad tolerates incomplete input while typing. Only capture a fully evaluated preview.
+    let world = crate::open_meshing::session_world(&app.session);
+    let bodies = bodies_of(app, d);
+    if bodies.is_empty()
+        || bodies.iter().any(|name| world.body(name).is_none())
+        || items(d, 1).iter().any(|pick| !live_point(app, d, pick))
+        || made(app, d).is_none()
+    {
+        return Err(tr!("move.from_pivot_invalid").into());
+    }
+    let point = triad(app, d).map(|t| t.center).filter(|p| p.is_finite()).ok_or(tr!("move.from_pivot_invalid"))?;
+    let selection = pivot_selection(app, d);
+    switch_type(app, d, POINT_TO_POINT);
+    // A bodyless snap point is already in the preview frame, even when the pivot is in empty space.
+    if let [_, from, to] = d.inputs.as_mut_slice() {
+        from.items = vec![Sel::Vertex { body: String::new(), point }];
+        to.multi = false;
+    }
+    d.extra.insert(FROM_PIVOT.into(), selection);
+    d.active = 2;
+    d.focus = false;
+    d.awaiting_pick = true;
+    d.pick_refused = None;
+    d.error = None;
+    Ok(())
 }
 
 /// Change the Move Type to `m`, keeping the move made so far.
@@ -179,6 +260,10 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.insert("chain".into(), json!(total));
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    if d.extra.remove(FROM_PIVOT).is_some() {
+        d.awaiting_pick = false;
+        d.pick_refused = None;
+    }
     d.kind = kind(m, &app.session.doc);
     if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
         (*x, *y, *z) = (cx, cy, cz);
@@ -367,6 +452,9 @@ pub(crate) fn chained(app: &SolveApp) -> Option<(Vec<String>, Mat)> {
         return crate::dialogs_align::cumulative::shown(app, d);
     }
     let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Move { .. }))?;
+    if stale_pivot(app, d) {
+        return None;
+    }
     let m = match (made(app, d), chain(d)) {
         (Some(s), Some(c)) => mat_mul(&s, &c),
         (Some(s), None) => s,
@@ -903,6 +991,24 @@ fn single_joint_world_transform(app: &SolveApp, d: &Dialog, j: &SingleJointConst
 /// picked (or, with Create Copy, the bodies and components) move by solid.move. Empty when only
 /// components are picked, nothing moved them and nothing is left to capture: OK then just closes.
 pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    commands_for(app, d, false)
+}
+
+pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    if d.extra.contains_key(FROM_PIVOT) {
+        if stale_pivot(app, d) || items(d, 1).len() > 1 || items(d, 2).len() > 1 {
+            return Err(tr!("move.from_pivot_invalid").into());
+        }
+        // Only the preview may fall back to the previous chain while a point is missing.
+        if items(d, 1).is_empty() || items(d, 2).is_empty() {
+            if !preview {
+                return Err(tr!("move.from_pivot_missing").into());
+            }
+            if chain(d).is_none() {
+                return Ok(Vec::new());
+            }
+        }
+    }
     if several_destinations(d) {
         // One copy at each To point, each moved from From to it; the original stays (#22900).
         let mut out = Vec::new();
@@ -1746,7 +1852,13 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
         (Step::Needs(e), None) => return Err(e),
         (Step::Made(p), Some(c)) => {
             let made = transform(app, &p)?;
-            with_transform(p, &mat_mul(&made, &c))
+            let total = mat_mul(&made, &c);
+            let mut result = with_transform(p, &total);
+            if d.extra.contains_key(FROM_PIVOT) {
+                // Keep picked coordinates at the same precision as an unchained point move.
+                result["translate"] = json!([0, 1, 2].map(|i| format!("{} mm", total[3][i])));
+            }
+            result
         }
         (Step::Needs(_), Some(c)) => with_transform(targets_json(app, d), &c),
     };
@@ -1980,6 +2092,11 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
             }
         }
         POINT_TO_POINT => {
+            if d.extra.contains_key(FROM_PIVOT)
+                && (stale_pivot(app, d) || items(d, 1).iter().chain(items(d, 2)).any(|pick| !live_point(app, d, pick)))
+            {
+                return Err(tr!("move.from_pivot_invalid").into());
+            }
             let (from, to) = match (need_point(1, "the point to move from"), need_point(2, "the point to move to")) {
                 (Ok(from), Ok(to)) => (from, to),
                 (Err(e), _) | (_, Err(e)) => return Ok(Step::Needs(e)),
