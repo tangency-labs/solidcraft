@@ -5,6 +5,7 @@ Uses a small synthetic workspace, then the real one (`cargo metadata --no-deps`)
 """
 import copy
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -236,6 +237,53 @@ class RealWorkspace(unittest.TestCase):
     def test_docs_only_selects_nothing(self):
         self.assertEqual(affected.select(self.meta, ["docs/book/src/dev/testing.md", "CONTRIBUTING.md"]), (False, []))
 
+    def test_docs_and_packaging_a_crate_reads_select_its_package(self):
+        # #39370: these selected nothing, so a change that broke the crate's test landed green.
+        for path, pkg in [("docs/mcp.md", "solidcraft-mcp"), ("docs/3d-mouse.md", "solidcraft"),
+                          ("docs/book/src/guide/parameters.md", "solidcraft-engine"),
+                          ("docs/formats/dxf-profiles.md", "solidcraft-io"),
+                          ("docs/formats/samples/pmi-block.step", "solidcraft-kernel-solidcore"),
+                          ("docs/plugin-examples/dusk/plugin.json", "solidcraft-engine"),
+                          ("docs/plugin-examples/frost/frost.wgsl", "solidcraft-ui-egui"),
+                          ("packaging/linux/AppRun", "solidcraft-engine"),
+                          ("packaging/linux/policies/policy.json", "solidcraft-ui-egui")]:
+            full, pk = affected.select(self.meta, [path])
+            self.assertFalse(full, path)
+            self.assertIn(pkg, pk, path)
+        # Their neighbours still select nothing.
+        for path in ["docs/mcp.md.bak", "docs/plugins.md", "docs/book/src/guide/sketch.md", "packaging/linux/package.sh"]:
+            self.assertEqual(affected.select(self.meta, [path]), (False, []), path)
+
+    def test_every_docs_or_packaging_file_a_crate_reads_is_mapped(self):
+        # A path built from the crate's folder or the source file ("../../docs/..."), or staged by its
+        # package-inputs.txt. xtask is left out: see affected.DOC_READERS.
+        named = re.compile(r'"/?(?:\.\./)+((?:docs|packaging)/[^"]+)"')
+        root, pkgs = affected.package_dirs(self.meta)
+        found, missing = set(), []
+        for name, rel in pkgs.items():
+            if name == "xtask":
+                continue
+            for d, subdirs, files in os.walk(os.path.join(root, rel)):
+                subdirs[:] = [x for x in subdirs if x != "target"]
+                for f in files:
+                    if not f.endswith(".rs") and f != "package-inputs.txt":
+                        continue
+                    with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                    if f.endswith(".rs"):
+                        reads = named.findall(text)
+                    else:
+                        reads = [p for p in text.splitlines() if p.startswith(("docs/", "packaging/"))]
+                    for path in reads:
+                        # A folder is named without its last "/".
+                        if os.path.isdir(os.path.join(root, path)):
+                            path = path.rstrip("/") + "/"
+                        found.add(path)
+                        if name not in affected.doc_readers(path):
+                            missing.append(f"{path}, read by {name} ({f})")
+        self.assertIn("docs/mcp.md", found)
+        self.assertEqual(missing, [], "add these to DOC_READERS in scripts/ci/affected.py")
+
     def test_engine_test_data_selects_the_engine_and_its_dependents_not_the_kernel(self):
         full, pk = affected.select(self.meta, ["tests/hole_matrix/known_failures.txt"])
         self.assertFalse(full)
@@ -254,6 +302,8 @@ class RealWorkspace(unittest.TestCase):
         for path, pkg in [("ATTRIBUTION.md", "solidcraft-ui-egui"), ("LICENSE-MIT", "solidcraft-engine"),
                           ("NOTICE", "solidcraft-engine"), ("THIRD-PARTY-LICENSES.txt", "solidcraft-engine"),
                           ("skills/solidcraft-modeling/SKILL.md", "solidcraft-mcp"),
+                          ("skills/solidcraft-sheetmetal/reference.md", "solidcraft-ui-egui"),
+                          ("skills/solidcraft-sheetmetal/reference.md", "solidcraft-mcp"),
                           (".agents/skills/solidcraft-tests/SKILL.md", "xtask"), (".claude/skills", "xtask")]:
             full, pk = affected.select(self.meta, [path])
             self.assertFalse(full, path)
