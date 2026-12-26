@@ -198,10 +198,11 @@ impl AppPanelRuntime {
             .map(|_| ())
     }
 
-    /// The design `document_id` closed: its panel content is released (#25366).
-    pub(crate) fn release_document(&mut self, document_id: &str) -> PanelResult<()> {
-        let document = DocumentId::new(document_id.to_string())?;
-        self.with_adapters(|runtime, _native, services| runtime.release_document(&document, services.local))
+    /// Only the designs `open` (by document id) are still open: the panel content of every other
+    /// one is released (#25366).
+    pub(crate) fn release_closed_documents(&mut self, open: &[String]) -> PanelResult<()> {
+        let open = open.iter().map(|id| DocumentId::new(id.clone())).collect::<PanelResult<std::collections::BTreeSet<_>>>()?;
+        self.with_adapters(|runtime, _native, services| runtime.release_closed_documents(&open, services.local))
     }
 
     pub fn last_error(&self) -> Option<&PanelError> {
@@ -2039,9 +2040,14 @@ impl AppPanelRuntime {
                     .iter()
                     .find(|declared| declared.id == *panel)
                     .ok_or_else(|| error(Rule::MissingTarget, "workspace places an undeclared panel"))?;
-                let instance = self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
+                let instance = plugin::instance_for(&workspace.plugin.id, declared)?;
                 placed.push((crate::plugin_workspaces::zone(*dock), instance, declared.initially_visible, declared.default_height.is_some()));
             }
+        }
+        // Register all declared panels of this plugin so saved workspace layouts that opened an
+        // unplaced panel via `show-panel` restore cleanly on restart.
+        for declared in &workspace.plugin.declarations.panels {
+            self.plugins.ensure_registered(&mut self.runtime, &workspace.plugin.id, declared)?;
         }
         if registered {
             return Ok(());
@@ -2106,6 +2112,8 @@ impl AppPanelRuntime {
                     preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
+                // The declared height is the plugin's, not the user's: a later one may replace it.
+                default_extent: preferred_extent.filter(|_| shown),
             });
             if !shown {
                 continue;
