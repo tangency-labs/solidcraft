@@ -33745,6 +33745,58 @@ fn a_round_run_on_across_a_pocket_stays_inside_the_outer_wall() {
     }
 }
 
+/// A disc of radius 40 and height 12 with a boss of radius 20 and height 30 on it.
+fn disc_with_boss() -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let disc = make_cylinder([0.0; 3], 40.0, 12.0).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 12.0], 20.0, 30.0).unwrap();
+    boolean(disc, boss, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The foot of [`disc_with_boss`] rounded `radius` with `tool` cut from the part before the
+/// round and after it: the two bodies, the first checked valid and one solid. The tool lies on
+/// the side x > 0 and the foot is picked opposite it.
+fn boss_foot_round_beside_a_cut(tool: &Body, radius: f64) -> [Body; 2] {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let cut = |b: Body| {
+        boolean(b, tool.copy().unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let round = |b: &Body| {
+        let foot = nearest_edge(b, [-20.0, 0.0, 12.0]);
+        blend(b, Blend::Round, &[foot], &[radius], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R{radius}: {e:?}"));
+    };
+    let first_cut = cut(disc_with_boss());
+    round(&first_cut);
+    first_cut.check_solid().unwrap();
+    assert!(
+        first_cut.check(CheckLevel::All).unwrap().is_valid(),
+        "R{radius}"
+    );
+    assert_eq!(first_cut.solid_count().unwrap(), 1, "R{radius}");
+    let first_rounded = disc_with_boss();
+    round(&first_rounded);
+    [first_cut, cut(first_rounded)]
+}
+
+/// tangency-labs/solidcraft#41244: a window let into a boss's foot, its top 3 above the disc,
+/// has two faces its walls stand on, its back and its sill. A round of the foot higher than the
+/// window was refused; it runs on across the window, as at R3, where it was built already.
+/// Expected: the foot rounded before the window is cut (by hand, without the step under test).
+#[test]
+fn a_boss_foot_round_higher_than_a_window_beside_it_runs_on_across_it() {
+    let window = make_box([0.0, -3.0, 7.0], [60.0, 6.0, 8.0]).unwrap();
+    for radius in [3.0, 3.01, 4.0] {
+        let [b, hand] = boss_foot_round_beside_a_cut(&window, radius);
+        let (v, e) = (volume(&b), volume(&hand));
+        assert!((v - e).abs() < 1e-5, "R{radius}: {v} vs {e}");
+    }
+}
+
 /// The ring of [`ring_with_step_and_pocket`] with a rib joined across the step's floor edge
 /// between the bore and the pocket (x 1 to 4, y 7 to 7.5, z -10 to -3: into the step's wall
 /// and floor, standing 3 or more above the floor): the edge is cut in two spans between the

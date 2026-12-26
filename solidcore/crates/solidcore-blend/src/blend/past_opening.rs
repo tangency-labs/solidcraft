@@ -678,7 +678,8 @@ fn plan_at(
     let Ok(onward) = (end - at(k, b, t_back)?).unitize() else {
         return Ok(None);
     };
-    let mut found: Option<PastOpening> = None;
+    // the plan found, its floor's faces and walls, and whether a ceiling bounds its fill
+    let mut found: Option<(PastOpening, Vec<FaceId>, Vec<FaceId>, bool)> = None;
     // the faces of the floors met so far: a floor split in several faces is one floor
     let mut met: Vec<FaceId> = Vec::new();
     for floor in neighbours(b, wall)? {
@@ -788,6 +789,7 @@ fn plan_at(
                 own.push(i);
             }
         }
+        let mut under_ceiling = false;
         let mut lid_faces: Vec<FaceId> = Vec::new();
         let mut lids = Vec::new();
         for &g in &walls {
@@ -819,6 +821,7 @@ fn plan_at(
                     // round's faces) bounds the fill from above: its own material lies over it
                     let (_, out) = outward(k, b, hu, t)?;
                     let ceiling = out.dot(d) < -crate::blend::fill_past_rim::SQUARE;
+                    under_ceiling |= ceiling;
                     match support(k, b, h, hu, t, &corners, reach)? {
                         Some(sp) => lids.push(if ceiling { sp.turned_over() } else { sp }),
                         None => return Ok(None),
@@ -867,13 +870,23 @@ fn plan_at(
             beyond,
             tolerance: near,
         };
-        if found.is_some() {
-            // two floors: which opening the round runs into is not decided
-            return Ok(None);
+        if let Some((_, floors0, walls0, ceiling0)) = &found {
+            // two floors, each among the other's walls, are one opening seen along two
+            // directions (a window let into a boss's side: its back and its sill): the one its
+            // walls run out of freely, not the one with a ceiling over it (#41244)
+            let one_opening = floors0.iter().any(|f| walls.contains(f))
+                && floors.iter().any(|f| walls0.contains(f));
+            if !one_opening || *ceiling0 == under_ceiling {
+                // which opening the round runs into is not decided
+                return Ok(None);
+            }
+            if under_ceiling {
+                continue;
+            }
         }
-        found = Some(plan);
+        found = Some((plan, floors, walls, under_ceiling));
     }
-    Ok(found)
+    Ok(found.map(|(plan, ..)| plan))
 }
 
 /// Not upstream (T-7369): whether the chain `edges` runs on straight through `v` where an
