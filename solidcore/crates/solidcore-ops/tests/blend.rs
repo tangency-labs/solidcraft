@@ -38689,6 +38689,116 @@ mod round_into_wall {
         assert!(rel(got, want) < 1e-9, "took {got} for {want}");
     }
 
+    /// The part of the ball about `center` of radius `r` above Z 0, standing on the disc of
+    /// radius `rim` and height `h` whose top is on Z 0.
+    fn ball_on_a_disc(rim: f64, h: f64, center: [f64; 3], r: f64) -> Body {
+        let disc = make_cylinder([0.0, 0.0, -h], rim, h).unwrap();
+        let above = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+        let ball = make_sphere(center, r).unwrap();
+        let cap = boolean(ball, above, BooleanOp::Intersect).unwrap().unwrap();
+        boolean(disc, cap, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// What a chamfer of `d` takes from the rim of a disc of radius `rim`: Pappus' ring of the
+    /// triangle of legs `d`.
+    fn rim_chamfer(rim: f64, d: f64) -> f64 {
+        PI * d * d * (rim - d / 3.0)
+    }
+
+    /// #40884, the issue's part: a dome near the rim of a disc, its ball's centre 2.07519 below
+    /// the top, so it stands on a circle of radius `f`. The chamfer of 0.9631 leaves the cylinder
+    /// under that circle: at `s` from the disc's axis it takes the depth `s - a`, `a` the rim less
+    /// 0.9631, and the circle holds the arc `2 s acos((s^2 + c^2 - f^2) / (2 s c))`, `c` the
+    /// circle's own distance from the axis. The integral over `s` from `a` to the circle's far
+    /// side, by Simpson's rule in the root of what is left, where it is smooth.
+    #[test]
+    fn a_rim_chamfer_under_a_dome_keeps_what_it_stands_on() {
+        all_fixes();
+        let (rim, h, r, d) = (8.0882_f64, 10.5376, 2.6754_f64, 0.9631);
+        let center = [-4.67673_f64, 4.28557, -2.07519];
+        let f = (r * r - center[2] * center[2]).sqrt();
+        let c = center[0].hypot(center[1]);
+        let (a, far) = (rim - d, c + f);
+        let at = |t: f64| {
+            let s = far - (far - a) * t * t;
+            let cos = (s * s + c * c - f * f) / (2.0 * s * c);
+            (s - a) * 2.0 * s * cos.min(1.0).acos() * 2.0 * (far - a) * t
+        };
+        let n = 2000;
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let weight = match i {
+                    0 => 1.0,
+                    _ if i == n => 1.0,
+                    _ if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * at(f64::from(i) / f64::from(n))
+            })
+            .sum();
+        let kept = sum / f64::from(3 * n);
+        let up = r + center[2];
+        let dome = PI * up * up * (r - up / 3.0);
+        let want = PI * rim * rim * h + dome - rim_chamfer(rim, d) + kept;
+        assert!((want - 2146.6464).abs() < 1e-3, "{want}");
+        let b = ball_on_a_disc(rim, h, center, r);
+        chamfer_stops_at_the_walls(&b, [0.0, -rim, 0.0], d, want, 6);
+    }
+
+    /// #40884: a ball whose centre is above the top, and a post leaning 0.3 rad towards the rim
+    /// and away from it. The chamfer stops at the ball and at the post's own cylinder: what it
+    /// takes is what it takes from the disc alone, less what of them lies under the top in what it
+    /// takes there, found by cutting them down to that ring.
+    #[test]
+    fn a_rim_chamfer_stops_at_a_ball_and_at_a_tilted_post() {
+        use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+        all_fixes();
+        let (rim, h, d) = (8.0, 10.0, 1.0);
+        let post = |lean: f64| {
+            let (s, c) = lean.sin_cos();
+            // 1.6 thick, its axis through the top at 6.1 from the disc's
+            let foot = Curve::Arc {
+                center: [6.1 - 6.0 * s, 0.0, -6.0 * c],
+                axis: [s, 0.0, c],
+                reference: [c, 0.0, -s],
+                radius: 1.6,
+                start: 0.0,
+                end: 2.0 * PI,
+            };
+            extrude(
+                &[foot],
+                [s, 0.0, c],
+                14.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let ball = make_sphere([6.1, 0.0, 1.2], 2.0).unwrap();
+        for (what, stands, faces) in [
+            ("ball", ball, 5),
+            ("out", post(0.3), 6),
+            ("in", post(-0.3), 6),
+        ] {
+            let disc = || make_cylinder([0.0, 0.0, -h], rim, h).unwrap();
+            let above = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+            let cap = boolean(stands.copy().unwrap(), above, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let b = boolean(disc(), cap, BooleanOp::Union).unwrap().unwrap();
+            let bare = disc();
+            past_the_far_edge(&bare, &[edge_at(&bare, [0.0, rim, 0.0])], d).unwrap();
+            let ring = boolean(disc(), bare, BooleanOp::Subtract).unwrap().unwrap();
+            assert!(rel(volume(&ring), rim_chamfer(rim, d)) < 1e-9, "{what}");
+            let kept = boolean(ring, stands, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let want = volume(&b) - rim_chamfer(rim, d) + volume(&kept);
+            chamfer_stops_at_the_walls(&b, [0.0, rim, 0.0], d, want, faces);
+        }
+    }
+
     /// #41106: stopped anywhere, between the chamfer and what it is given back too, the body is
     /// as it was.
     #[test]

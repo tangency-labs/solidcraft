@@ -1,22 +1,26 @@
 //! Not upstream (tangency-labs/solidcraft#41106): a chamfer wider than the strip of a flat face in
 //! front of a wall standing on it is carried straight on under the wall by the chamfer
 //! executive, and leaves the wall hanging. Where a wall on that face runs on to the end of the
-//! part, the chamfer is given back the material the walls stand on, so it stops at their sides,
-//! as the chamfer of the part before the walls were added does.
+//! part, or one is not square to the face (a ball, a dome or a tilted post, #40884), the chamfer
+//! is given back the material the walls stand on, so it stops at their sides, as the chamfer of
+//! the part before the walls were added does.
 //!
-//! The kernel finds the faces ([`walls_to_the_end`]). Here, once the chamfer is made: what stands
+//! The kernel finds the faces ([`walls_to_stop_at`]). Here, once the chamfer is made: what stands
 //! on the face's plane is taken as a body of its own, its undersides in that plane are moved down
 //! past the chamfer (an offset, which carries the walls on along their own surfaces), and
-//! what of that the chamfer took is joined back on. The undersides are read from the chamfered
-//! body, so a wall chamfered in the same step stands on what is left of it. The chamfer stays as
-//! it was made where it took nothing from under a wall, or where one of these steps is refused.
+//! what of that the chamfer took is joined back on. For a round post and for a ball the solid of
+//! that wall alone is taken instead ([`Underside`]): a ball ends before that depth where it
+//! narrows below the plane, and what is under a dome is no wider than the circle it stands on.
+//! The undersides are read from the chamfered body, so a wall chamfered in the same step stands
+//! on what is left of it. The chamfer stays as it was made where it took nothing from under a
+//! wall, or where one of these steps is refused.
 
 use solidcore::blend::round_into_wall::{
-    is_a_piece, larger_setback, undersides, walls_to_the_end, StandingWalls,
+    is_a_piece, larger_setback, undersides, walls_to_stop_at, StandingWalls, Underside,
 };
 use solidcore::topology::EdgeId;
 
-use super::round_into_wall::{mark_made, rectangle, swept, take_marks};
+use super::round_into_wall::{a3, curve, mark_made, rectangle, swept, take_marks};
 use super::{blend_expect, done, BlendOptions, ChamferSecond};
 use crate::body::Expect;
 use crate::session::with_body;
@@ -38,7 +42,7 @@ struct Before {
 
 /// The chamfer `chamfer` of the edges of `body` at `edges` (through `order`), `distance` back
 /// along one face of each and by `second` on the other, given back what it took from under the
-/// walls that run on to the end of the part and what else stands on their faces. `made`: the
+/// walls that run on to the end of the part or lean and what else stands on their faces. `made`: the
 /// faces its answer says it made, by index in the face list, where it says so; they are named
 /// again on the body given back. Built on a copy that `body` takes at the end, so an error, a
 /// cancellation between the two too, leaves `body` as it was: `chamfer` gets the body to
@@ -138,7 +142,7 @@ fn before(
             ChamferSecond::Distance(d) => distance.max(d),
             ChamferSecond::Angle(a) => larger_setback(k, b, &picked, distance, a)?,
         };
-        let walls = walls_to_the_end(k, b, &picked, setback)?;
+        let walls = walls_to_stop_at(k, b, &picked, setback)?;
         if walls.is_empty() {
             return Ok(Ok(None));
         }
@@ -176,11 +180,12 @@ fn give_back(
     let all = taken.volume(MEASURED)?;
     let mut back = Vec::new();
     for walls in &before.walls {
-        let Some(carried) = carried_down(&chamfered, walls)? else {
-            continue;
-        };
-        if let Some(under) = crate::boolean::boolean(taken.copy()?, carried, BooleanOp::Intersect)?
-        {
+        for carried in carried_down(&chamfered, walls)? {
+            let Some(under) =
+                crate::boolean::boolean(taken.copy()?, carried, BooleanOp::Intersect)?
+            else {
+                continue;
+            };
             if !is_a_piece(under.volume(MEASURED)?, all) {
                 continue;
             }
@@ -224,29 +229,47 @@ fn give_back(
     }
 }
 
-/// What stands on the plane of `walls` in `chamfered`, carried on down through the plane.
-fn carried_down(chamfered: &Body, walls: &StandingWalls) -> Result<Option<Body>> {
+/// What stands on the plane of `walls` in `chamfered`, carried on down through the plane: all that
+/// goes on along its own walls as one body, then each ball and each column.
+fn carried_down(chamfered: &Body, walls: &StandingWalls) -> Result<Vec<Body>> {
     let outer = swept(&rectangle(walls.outline), walls.up, walls.height)?;
     let Some(standing) = crate::boolean::boolean(chamfered.copy()?, outer, BooleanOp::Intersect)?
     else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let (_, order) = standing.to_record()?;
-    let under = with_body("walls_kept", &standing, |k, b| {
-        let under = undersides(k, b, walls)?;
-        Ok(Ok::<_, Error>(
-            order
-                .faces
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| under.contains(f))
-                .map(|(i, _)| i)
-                .collect::<Vec<usize>>(),
-        ))
+    let found = with_body("walls_kept", &standing, |k, b| {
+        Ok(Ok::<_, Error>(undersides(k, b, walls)?))
     })??;
-    if under.is_empty() {
-        return Ok(None);
+    let (mut moved, mut carried) = (Vec::new(), Vec::new());
+    for under in found {
+        match under {
+            Underside::OwnWalls(f) => moved.extend(order.faces.iter().position(|g| *g == f)),
+            Underside::Post(circle, along, far) => {
+                carried.push(swept(&[curve(&circle)], along, far)?);
+            }
+            Underside::Ball {
+                ball: (center, radius),
+                foot,
+                within,
+            } => {
+                let column = foot
+                    .map(|foot| swept(&[curve(&foot)], -walls.up, walls.depth))
+                    .transpose()?;
+                carried.extend(match column {
+                    Some(column) if within => Some(column),
+                    Some(column) => {
+                        let ball = crate::make_sphere(a3(center), radius)?;
+                        crate::boolean::boolean(column, ball, BooleanOp::Intersect)?
+                    }
+                    None => Some(crate::make_sphere(a3(center), radius)?),
+                });
+            }
+        }
     }
-    crate::offset::offset_faces(&standing, &order, &under, walls.depth)?;
-    Ok(Some(standing))
+    if !moved.is_empty() {
+        crate::offset::offset_faces(&standing, &order, &moved, walls.depth)?;
+        carried.insert(0, standing);
+    }
+    Ok(carried)
 }

@@ -90,8 +90,8 @@
 //! |---------------|----------------------------------------------------------------------|
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
 //! | [`turns`]     | the picked edges blended without the walls, and those blended after  |
-//! | [`walls_to_the_end`] | the faces with a wall running to the end of the part, that a chamfer is cut in under |
-//! | [`undersides`] | what stands on such a face, read from the part above its plane      |
+//! | [`walls_to_stop_at`] | the faces with walls a chamfer is cut in under: running to the end of the part, or not square to the face |
+//! | [`undersides`] | what stands on such a face, read from the part above its plane, and how each is carried on |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 //! | [`HalfSpace`] | one planar wall of an open run, carried on along its slope           |
@@ -1589,8 +1589,7 @@ pub fn plan(
     Ok(columns)
 }
 
-/// Walls standing on a flat face beside a chamfered edge, some of them running on to the end of
-/// the part ([`walls_to_the_end`]).
+/// Walls standing on a flat face beside a chamfered edge ([`walls_to_stop_at`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StandingWalls {
     /// The face's outward normal: from the face towards the walls (unit).
@@ -1629,19 +1628,20 @@ impl StandingWalls {
 /// more keeps the end of what is carried on off the chamfer's own edge.
 const PAST_THE_CHAMFER: f64 = 1.25;
 
-/// (tangency-labs/solidcraft#41106) The flat faces beside the edges `picked` on which a wall
-/// stands within reach of a chamfer (`setback` its larger setback) while a wall on the same face
-/// runs on to the end of the part, so its feet close no loop: the chamfer takes the material such
-/// walls stand on, and leaves them hanging. Empty for a concave edge, whose chamfer adds
-/// material. Two kinds of face are left out, whose chamfer is meant to be cut on as if the face
-/// went on (`docs/generic-blend.md`, section 3.4): one with a wall along the whole of a picked
-/// edge ([`walled_along`]), a low step seen from its side, and one with a wall at the end of a
-/// picked edge ([`ends_at_a_wall`]), a window's ceiling between its sides.
+/// The flat faces beside the edges `picked` on which a wall stands within reach of a chamfer
+/// (`setback` its larger setback) that takes the material it stands on, and leaves it hanging:
+/// where a wall on the face runs on to the end of the part, so its feet close no loop
+/// (tangency-labs/solidcraft#41106), or where the feet all close and a wall is not square to the
+/// face, as a ball's, a dome's or a tilted post's is (#40884). Empty for a concave edge, whose
+/// chamfer adds material. Two kinds of face are left out, whose chamfer is meant to be cut on as
+/// if the face went on (`docs/generic-blend.md`, section 3.4): one with a wall along the whole of
+/// a picked edge ([`walled_along`]), a low step seen from its side, and one with a wall at the
+/// end of a picked edge ([`ends_at_a_wall`]), a window's ceiling between its sides.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for no edges or a setback not finite and positive; the kernel's
 /// errors reading the faces, edges and surfaces.
-pub fn walls_to_the_end(
+pub fn walls_to_stop_at(
     k: &Kernel,
     b: &mut Brep,
     picked: &[EdgeId],
@@ -1661,20 +1661,24 @@ pub fn walls_to_the_end(
             let Ok((origin, up)) = outward_plane(k, b, f) else {
                 continue;
             };
-            let mut feet = Vec::new();
+            let (mut feet, mut square) = (Vec::new(), Vec::new());
             for g in face4::edges(b, f, None, false, None)? {
                 if picked.contains(&g) || !is_concave_edge(k, b, g)? {
                     continue;
                 }
-                let mut square = false;
+                feet.push(g);
                 for w in edge::faces(b, g, None)? {
-                    square |= w != f && wall_of(k, b, w, up)?.is_some();
-                }
-                if square {
-                    feet.push(g);
+                    if w != f && wall_of(k, b, w, up)?.is_some() {
+                        square.push(g);
+                        break;
+                    }
                 }
             }
-            if feet.is_empty() || chains(b, &feet)?.is_some_and(|(_, open)| open.is_empty()) {
+            let closed = |b: &Brep, feet: &[EdgeId]| -> Result<bool> {
+                Ok(chains(b, feet)?.is_some_and(|(_, open)| open.is_empty()))
+            };
+            let to_the_end = !square.is_empty() && !closed(b, &square)?;
+            if !to_the_end && (feet.len() == square.len() || !closed(b, &feet)?) {
                 continue;
             }
             if ends_at_a_wall(b, f, picked, &feet)?
@@ -1875,23 +1879,153 @@ pub fn is_a_piece(under: f64, all: f64) -> bool {
     under > 1e-9 * all
 }
 
+/// How what stands on a flat face is carried on into its material ([`undersides`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Underside {
+    /// Along its own walls: this face, moved.
+    OwnWalls(FaceId),
+    /// A post whose one wall is a cylinder, tilted or not: that cylinder, as a circle of it above
+    /// the face, the direction it is swept in from there (unit) and how far: past the depth its
+    /// underside would be moved to.
+    Post(WallPiece, Vec3, f64),
+    /// What stands on a circle on a ball. It is never wider below than that circle, where the
+    /// ball is (a dome), so that what is under it is kept and no more.
+    Ball {
+        /// The ball's centre and radius.
+        ball: (Point3, f64),
+        /// The circle, to be swept into the material, where the ball is wider below it.
+        foot: Option<WallPiece>,
+        /// Whether what is swept from [`Self::Ball::foot`] lies within the ball.
+        within: bool,
+    },
+}
+
 /// The faces of `b`, the body on the outer side of the plane of `walls` alone, that lie in that
-/// plane: the undersides of what stands on it.
+/// plane, the undersides of what stands on it, as each is carried on.
 ///
 /// # Errors
 /// The kernel's errors reading the faces.
-pub fn undersides(k: &Kernel, b: &mut Brep, walls: &StandingWalls) -> Result<Vec<FaceId>> {
+pub fn undersides(k: &Kernel, b: &mut Brep, walls: &StandingWalls) -> Result<Vec<Underside>> {
     let [on, ..] = walls.outline;
     let level = vertex::corner::xsect_tol_3d_of_brep(k, b);
     let mut under = Vec::new();
     for f in b.face_list().to_vec() {
         if let Ok((origin, out)) = outward_plane(k, b, f) {
             if out.dot(walls.up) <= LEANS - 1.0 && (origin - on).dot(walls.up).abs() <= level {
-                under.push(f);
+                let round = match round_wall(k, b, f, level)? {
+                    Some(wall) => round_underside(&wall, walls, level)?,
+                    None => None,
+                };
+                under.push(round.unwrap_or(Underside::OwnWalls(f)));
             }
         }
     }
     Ok(under)
+}
+
+/// The one sphere or cylinder all the walls round face `f` lie on exactly; `None` where there is
+/// another wall.
+fn round_wall(k: &Kernel, b: &mut Brep, f: FaceId, level: f64) -> Result<Option<Implicit>> {
+    let mut found: Option<Implicit> = None;
+    for e in face4::edges(b, f, None, false, None)? {
+        for w in edge::faces(b, e, None)? {
+            if w == f {
+                continue;
+            }
+            let Some(wall) = exact_implicit_of(k, b, w)? else {
+                return Ok(None);
+            };
+            let same = match (&found, &wall) {
+                (None, Implicit::Sphere { .. }) => true,
+                (None, Implicit::Cone { tan_angle, .. }) => *tan_angle == 0.0,
+                (
+                    Some(Implicit::Sphere { centre, radius }),
+                    Implicit::Sphere {
+                        centre: c,
+                        radius: r,
+                    },
+                ) => (*centre - *c).length() <= level && (radius - r).abs() <= level,
+                // the pieces of one cylinder cut at its seams keep its record
+                (Some(known @ Implicit::Cone { .. }), Implicit::Cone { .. }) => *known == wall,
+                _ => false,
+            };
+            if !same {
+                return Ok(None);
+            }
+            found = Some(wall);
+        }
+    }
+    Ok(found)
+}
+
+/// How what stands on the plane of `walls`, its one wall `wall` all round, is carried on where
+/// that is read from the wall itself.
+fn round_underside(
+    wall: &Implicit,
+    walls: &StandingWalls,
+    level: f64,
+) -> Result<Option<Underside>> {
+    let [on, beside, ..] = walls.outline;
+    let up = walls.up;
+    let whole = |center: Point3, axis: Vec3, reference: Vec3, radius: f64| WallPiece::Arc {
+        center,
+        axis,
+        reference,
+        radius,
+        sweep: std::f64::consts::TAU,
+    };
+    match *wall {
+        Implicit::Sphere { centre, radius } => {
+            let ball = (centre, radius);
+            let above = (centre - on).dot(up);
+            if above >= -level {
+                return Ok(Some(Underside::Ball {
+                    ball,
+                    foot: None,
+                    within: false,
+                }));
+            }
+            let foot = (radius * radius - above * above).sqrt();
+            if !(foot.is_finite() && foot > 0.0) {
+                return Ok(None);
+            }
+            let reference = (beside - on).unitize()?;
+            Ok(Some(Underside::Ball {
+                ball,
+                foot: Some(whole(centre - up * above, up, reference, foot)),
+                // the ball is as wide as the circle again twice as deep as its centre
+                within: walls.depth <= -2.0 * above,
+            }))
+        }
+        Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            ..
+        } => {
+            let axis = if axis.dot(up) < 0.0 { -axis } else { axis };
+            let rise = axis.dot(up);
+            // along the plane, or so nearly that the post lies on it
+            if rise <= SQUARE.sqrt() {
+                return Ok(None);
+            }
+            let side = (up - axis * rise).length();
+            // the foot's highest and lowest points on the cylinder, seen along its axis
+            let over = radius * side / rise + radius;
+            let top = origin + axis * ((on - origin).dot(up) / rise + over);
+            let reference = if side > LEANS {
+                axis.cross(up).unitize()?
+            } else {
+                axis.cross(axis.cross(beside - on)).unitize()?
+            };
+            Ok(Some(Underside::Post(
+                whole(top, axis, reference, radius),
+                -axis,
+                2.0 * over + walls.depth / rise,
+            )))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The order the application blends the picked edges in ([`turns`]), each edge by its place in

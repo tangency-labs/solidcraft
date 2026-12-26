@@ -168,12 +168,12 @@ struct IntoWallMade {
 
 impl AttributeHandlers for IntoWallMade {}
 
-fn a3(v: Vec3) -> [f64; 3] {
+pub(super) fn a3(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
 /// A planned piece as the sweep's curve.
-fn curve(piece: &WallPiece) -> Curve {
+pub(super) fn curve(piece: &WallPiece) -> Curve {
     match piece {
         WallPiece::Line { a, b } => Curve::Line {
             start: a3(*a),

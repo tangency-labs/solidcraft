@@ -979,10 +979,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
 - **A chamfer that reaches in under a wall.** The chamfer executive carries a chamfer wider than
   the strip of a flat face in front of a wall on under the wall, and takes what the wall stands
   on. Where a wall on that face runs on to the end of the part, so that its foot closes no loop
-  (#41106), the application gives that back (`solidcore-ops/src/blend/walls_kept.rs`, planned by
-  `solidcore-blend` `round_into_wall::walls_to_the_end`): what stands on the face's plane, posts
+  (#41106), or is not square to the face (a ball, a dome, a tilted post, #40884), the application gives that back (`solidcore-ops/src/blend/walls_kept.rs`, planned by
+  `solidcore-blend` `round_into_wall::walls_to_stop_at`): what stands on the face's plane, posts
   beside the wall too, is carried on down past the chamfer by an offset of its undersides, and
-  what of that the chamfer took is joined back on. It stops at the walls' sides then. It stays
+  what of that the chamfer took is joined back on. It stops at the walls' sides then: a tilted
+  post's own cylinder, a ball's own sphere, but no wider under a dome than the circle it stands on. It stays
   as the executive makes it where that would undo the chamfer of another edge, or a step of it
   is refused. Two shapes are cut on past the wall as section 3.4 says: walls along the whole of
   the edge (a low step seen from its side, its chamfer rolled past), and an edge that ends at a
