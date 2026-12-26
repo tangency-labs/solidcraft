@@ -126,6 +126,20 @@ fn unjudged_warning(faces: &[UnjudgedFace]) -> Option<String> {
     ))
 }
 
+/// The caution for shown bodies the call did not check, not being solids; none when there are none.
+fn unchecked_warning(left_out: &[&solidcraft_doc::ModelBody]) -> Option<String> {
+    const NAMED: usize = 10;
+    if left_out.is_empty() {
+        return None;
+    }
+    let kind = |b: &solidcraft_doc::ModelBody| if b.body.is_mesh() { "mesh" } else { "surface" };
+    let mut list: Vec<String> = left_out.iter().take(NAMED).map(|b| format!("`{}` ({})", b.name, kind(b))).collect();
+    if left_out.len() > NAMED {
+        list.push(format!("{} more", left_out.len() - NAMED));
+    }
+    Some(format!("not checked, as only solid bodies are: {}", list.join(", ")))
+}
+
 /// The inside radii of one size, as they are gathered.
 struct Group {
     radius: f64,
@@ -171,8 +185,13 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let mut picked: Vec<&solidcraft_doc::ModelBody> = Vec::new();
+    // Shown bodies that are not solids, when none is named: the reply says they are not checked.
+    let mut left_out: Vec<&solidcraft_doc::ModelBody> = Vec::new();
     if names.is_empty() {
-        picked.extend(st.bodies.iter().filter(|b| s.body_visible(&b.name) && !b.body.is_mesh() && !b.is_surface()));
+        let shown = st.bodies.iter().filter(|b| s.body_visible(&b.name));
+        let (solids, others): (Vec<_>, Vec<_>) = shown.partition(|b| !b.body.is_mesh() && !b.is_surface());
+        picked = solids;
+        left_out = others;
         if picked.len() > MAX_BODIES {
             return Err(bad(cmd, format!("more than {MAX_BODIES} solid bodies are shown: name the `bodies` to check")));
         }
@@ -459,7 +478,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         machinable_in_setups: count(IssueKind::Undercut) == 0,
         unjudged_faces: unjudged_faces.len(),
     };
-    let warnings = unjudged_warning(&unjudged_faces).into_iter().collect();
+    let warnings = unchecked_warning(&left_out).into_iter().chain(unjudged_warning(&unjudged_faces)).collect();
     serde_json::to_value(Machinability {
         machine,
         setups_used: used,
