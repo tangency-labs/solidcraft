@@ -39,6 +39,17 @@ fn arrow_id(field: usize) -> Id {
     Id::unique("sc_size_arrow").with(field)
 }
 
+/// A click on an arrow is the view's (`view` is its response), which picks what lies under it: only
+/// a pull is the arrow's. egui gives no click to what is under a widget that takes drags.
+pub(crate) fn pass_click(app: &SolveApp, view: &mut egui::Response) {
+    let Some(Kind::Primitive { fields, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { return };
+    let Some(id) = view.ctx.drag_stopped_id() else { return };
+    let ours = (0..fields.len()).any(|field| arrow_id(field) == id);
+    if ours && view.contains_pointer() && view.ctx.input(|i| i.pointer.primary_clicked()) {
+        view.flags.insert(egui::response::Flags::CLICKED);
+    }
+}
+
 /// The name an arrow is published under for scenarios and the control channel.
 fn handle_name(key: &str) -> &'static str {
     match key {

@@ -9064,7 +9064,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         apply_again = false;
                     }
                     crate::ui_kit::Action::Cancel => {
-                        if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        let by_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                        let ours = !app.esc_handled && escape_routed_here;
+                        // A size arrow being pulled goes back to where it was pressed first; its
+                        // value box has the keyboard meanwhile (#41195).
+                        if by_key && ours && app.applying.is_none() && crate::dialog_drag_undo::cancel_pull(&mut d) {
+                            app.esc_handled = true;
+                        } else if ours || !by_key {
                             cancel = true;
                         }
                     }

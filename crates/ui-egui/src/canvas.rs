@@ -21,7 +21,7 @@ use crate::dialogs::{Dialog, Kind};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
 
-mod size_arrows;
+pub(crate) mod size_arrows;
 
 /// The offset handle's exact normal, kept for the one face and model currently drawn.
 struct OffsetHandleNormal {
@@ -3617,7 +3617,8 @@ struct ArrowLine {
 }
 
 /// The wall a size arrow stands on: `share` of the value from the arrow's base. The wall follows
-/// the pointer from wherever the arrow is pressed.
+/// the pointer from wherever the arrow is pressed, once the press is no click any more: a click
+/// is the view's ([`size_arrows::pass_click`]).
 #[derive(Clone, Copy, Debug)]
 struct Wall {
     share: f64,
@@ -3780,7 +3781,8 @@ fn drag_arrow_to(
     if r.dragged()
         && !rests
         && let Some(p) = r.interact_pointer_pos()
-        && (ui.input(|i| i.pointer.press_origin() != Some(p)) || ui.data(|d| d.get_temp::<bool>(moved)).unwrap_or(false))
+        && (ui.input(|i| i.pointer.press_origin() != Some(p) && (wall.is_none() || i.pointer.is_decidedly_dragging()))
+            || ui.data(|d| d.get_temp::<bool>(moved)).unwrap_or(false))
         && let Some(v) = along(proj, p, base, n)
     {
         ui.data_mut(|d| d.insert_temp(moved, true));

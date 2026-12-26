@@ -843,6 +843,8 @@ fn arrows(h: &mut Harness) -> Vec<String> {
 /// The arrow `key` and the screen point that pulls its wall from `wall` to `to` (world points).
 fn pull_points(h: &mut Harness, key: &str, wall: [f64; 3], to: [f64; 3]) -> ([f64; 2], [f64; 2]) {
     let tip = h.at(&json!({"handle": format!("size:{key}")})).unwrap_or_else(|e| panic!("the {key} arrow: {e}"));
+    let window = h.app.viewport.dialog_rect.expect("the command's window");
+    assert!(!window.contains(egui::pos2(tip[0] as f32, tip[1] as f32)), "the {key} arrow is under the window: {tip:?} {window:?}");
     let (from, to) = (h.at(&json!({"world": wall})).unwrap(), h.at(&json!({"world": to})).unwrap());
     (tip, [tip[0] + to[0] - from[0], tip[1] + to[1] - from[1]])
 }
@@ -1114,11 +1116,11 @@ fn the_arrows_of_a_tilted_cylinder_and_a_turned_box_follow_the_shape() {
     assert!(near(point(&h, base), [5.0, 0.0, 0.0], 1e-9));
     assert!(near(point(&h, axis), [0.6, 0.0, 0.8], 1e-12));
 
-    // The component takes its point (x, y, z) to (60 - y, 10 + x, z).
+    // The component takes its point (x, y, z) to (20 - y, x, z).
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
-    h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [0, -1, 0, 60, 1, 0, 0, 10, 0, 0, 1, 0]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [0, -1, 0, 20, 1, 0, 0, 0, 0, 0, 1, 0]})).unwrap();
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
     let (name, kind) = last(&h);
     let FeatureKind::Box { corner, turn, .. } = &kind else { panic!("a Box: {kind:?}") };
