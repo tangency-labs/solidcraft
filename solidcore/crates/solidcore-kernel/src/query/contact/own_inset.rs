@@ -39,6 +39,7 @@ use crate::offset::construction::bernstein::{
     deriv_u3_bounded, deriv_v3_bounded, dot_bounded, mul3_bounded, Binomials, Bounded, Bounded3,
 };
 use crate::query::distance_bound::Piece;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::Result;
 use cad_geom::interval::{round_down, round_up};
 use std::rc::Rc;
@@ -313,6 +314,40 @@ pub(super) fn keeps_off(
     Ok(true)
 }
 
+/// Whether `base` is a plane, or a part of one: by its kind, or by a net all of whose points lie in one
+/// plane beyond doubt, three points at most or a coordinate they share to the last digit. A net with a
+/// side drawn to a point has no normal there, so nothing else tells that of a flat triangle.
+///
+/// Pinned by `a_plane_is_told_by_its_points_and_a_nearly_flat_net_is_none`.
+pub(super) fn is_plane(base: &Surface, net: Option<&crate::nurbs::srf_basic::Surface>) -> bool {
+    if matches!(base.kind(), SurfaceKind::Plane(_)) {
+        return true;
+    }
+    let Some(net) = net else {
+        return false;
+    };
+    // (homogeneous, `X / W`: those of one weight are told by `X`)
+    let mut points = net.rows().flatten();
+    let Some(first) = points.next() else {
+        return false;
+    };
+    let mut shared = [true; 3];
+    let mut others: Vec<[f64; 3]> = Vec::new();
+    for p in points {
+        if p.w != first.w {
+            return false;
+        }
+        let (at, from) = ([p.x, p.y, p.z], [first.x, first.y, first.z]);
+        for (same, (a, b)) in shared.iter_mut().zip(at.iter().zip(from)) {
+            *same &= *a == b;
+        }
+        if others.len() < 3 && at != from && !others.contains(&at) {
+            others.push(at);
+        }
+    }
+    others.len() < 3 || shared.contains(&true)
+}
+
 /// Whether the inset over the piece `leaf`, alone in the part `a`, `above` it on its `side`, is told to
 /// be regular: at each of its points it has a tangent plane, the one of the base below.
 ///
@@ -323,10 +358,10 @@ pub(super) fn keeps_off(
 /// definite the inset runs on as the base does. It is the matrix of the module docs at the one point
 /// `S`, so [`Bends::is_convex`] over the piece itself tells it.
 ///
-/// A plane's inset is a plane. That is told by its points only where a side of its net is drawn to a
-/// point, as the matrix is 0 there. Flat points alone say little of how a surface bends: one that
-/// hardly moves along `u` at a place can turn there within a millionth of a millionth of a millimetre
-/// (#39522 review, `a_flat_piece_that_all_but_stops_is_not_told_to_have_a_regular_inset`).
+/// It is not asked of a plane, whose inset is a plane ([`is_plane`]). That a net is nearly flat says
+/// little of how it bends: one that hardly moves along `u` at a place can turn there within a
+/// millionth of a millionth of a millimetre (#39522 review,
+/// `a_flat_piece_that_all_but_stops_is_not_told_to_have_a_regular_inset`).
 ///
 /// Pinned by `a_face_that_bends_more_than_its_wall_is_not_told_clear_of_its_inset`: without it a cusp
 /// 5.76 from its face passes for one farther than 5.93.
@@ -335,17 +370,6 @@ pub(super) fn is_regular(
     (above, side): (f64, f64),
     binomials: &Binomials,
 ) -> Result<bool> {
-    let (least, most) = a.extent_along(a.up());
-    let [(_, long), (_, wide)] = a.spans;
-    let across = long.min(wide);
-    // (a small piece of any surface is nearly flat: it must be so for its size too, 16 times flatter
-    // than one that bends with the radius `above`)
-    if leaf.is_drawn_to_a_point()
-        && leaf.hull.is_flat(a.up())
-        && 128.0 * above * (most - least) <= across * across
-    {
-        return Ok(true);
-    }
     let Some(cone) = a.cone(binomials)?.filter(|c| c.cos > 0.5) else {
         return Ok(false);
     };

@@ -1069,13 +1069,22 @@ fn knots_of(patch: &crate::nurbs::srf_basic::Surface) -> Result<[f64; 4]> {
 }
 
 /// The rectangle in the surface's parameters of `part` (`[a0, a1, b0, b1]` of `[0, 1]^2`) of the
-/// patch over `knots` (`[u0, u1, v0, v1]`).
+/// patch over `knots` (`[u0, u1, v0, v1]`). At the patch's own ends these are the knots, to the last
+/// digit: `u0 + (u1 - u0)` need not be `u1`, and two patches of a line are told to meet at it by its
+/// parameter (#39522 review, `a_crease_is_seen_wherever_its_parameters_start`).
 fn rectangle([u0, u1, v0, v1]: [f64; 4], [a0, a1, b0, b1]: [f64; 4]) -> [f64; 4] {
+    let at = |from: f64, to: f64, part: f64| {
+        if part >= 1.0 {
+            to
+        } else {
+            from + part * (to - from)
+        }
+    };
     [
-        u0 + a0 * (u1 - u0),
-        u0 + a1 * (u1 - u0),
-        v0 + b0 * (v1 - v0),
-        v0 + b1 * (v1 - v0),
+        at(u0, u1, a0),
+        at(u0, u1, a1),
+        at(v0, v1, b0),
+        at(v0, v1, b1),
     ]
 }
 

@@ -60,7 +60,7 @@
 //! are tested in groups ([`super::parts`]). No recursion: the pairs wait on a stack, and at most
 //! [`MAX_PAIRS`] of them are cut.
 
-use super::own_inset::{apart_at_most, keeps_off, Lines};
+use super::own_inset::{apart_at_most, is_plane, keeps_off, Lines};
 use super::parts::{cos_of_sum, Cone, Hull, Leaf, Part};
 use super::{
     boxes_apart, gap_along, surface_of, trim_segments, uv_classified, FacePieces, PiecesFor,
@@ -79,9 +79,10 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edgeuse::p1 as eu1, loopuse, Brep, FaceId};
 use crate::Result;
 use cad_geom::interval::{round_down, round_up};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-const OP: &str = "query::contact::FaceClearance";
+pub(super) const OP: &str = "query::contact::FaceClearance";
 
 /// What is proved of a face and another one ([`FaceClearance::proves_inside`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +223,8 @@ pub struct FaceInside {
     above: f64,
     /// On which side of it, along `S_u x S_v`: 1 or -1.
     side: f64,
+    /// Whether that one is a plane, whose inset is a plane.
+    flat: bool,
     creases: Creases,
     /// Where the base's first derivatives may jump; `None` where that is not known of the surface the
     /// inset is made from.
@@ -245,7 +248,7 @@ impl FaceInside {
         let creases = if is_smooth(k, &base)? {
             Creases::default()
         } else {
-            Creases::of(&of.face.pieces)
+            Creases::of(k, &of.face.pieces)?
         };
         // (a net fitted to the base has other normals than the base)
         let form = if of.face.slack > 0.0 {
@@ -253,8 +256,10 @@ impl FaceInside {
         } else {
             as_b_spline(k, &base)?
         };
-        let lines = form.as_ref().and_then(|f| f.gw_nurb()).and_then(Lines::of);
+        let net = form.as_ref().and_then(|f| f.gw_nurb());
+        let lines = net.and_then(Lines::of);
         Ok(Self {
+            flat: is_plane(&base, net),
             surface,
             of,
             above,
@@ -379,6 +384,7 @@ impl FaceClearance {
             of,
             above,
             side,
+            flat,
             creases,
             lines,
         } = inside;
@@ -459,7 +465,9 @@ impl FaceClearance {
                     inner = tangents.ahead(leaf, (&s, own.slack), (jumps, gap), binomials)?
                         || deep > 0.0 && tangents.level((leaf, *side), &s, deep);
                     inner = inner
-                        && (*above <= 0.0 || leaf.has_regular_inset((*above, *side), binomials)?);
+                        && (*above <= 0.0
+                            || *flat
+                            || leaf.has_regular_inset((*above, *side), binomials)?);
                     if !inner {
                         break;
                     }
@@ -587,53 +595,92 @@ fn beyond(
 /// taken from it, a coordinate of the homogeneous form.
 #[derive(Debug, Default)]
 struct Creases {
-    /// Those across `u`, then those across `v`: each line's parameter and what is left.
+    /// Those across `u`, then those across `v`, in order: each line's parameter and what is left.
     lines: [Vec<(f64, f64)>; 2],
 }
 
-/// How far two parameters near `t` may lie apart by rounding alone: a few of their own last places.
-/// With a millionth of a millionth of `t`, two knots at 1e12 passed for one, and the crease between
-/// them was not seen (#39522 review).
+/// The parameters at which pieces start and end along one way, in order, each once. They are the
+/// knots themselves, so two that differ are two, however little: with any room for rounding, two
+/// knots at 1e12 passed for one, and the crease between them was not seen (#39522 review).
 ///
 /// Pinned by `a_crease_is_seen_wherever_its_parameters_start`.
-fn parameter_room(t: f64) -> f64 {
-    4.0 * f64::EPSILON * t.abs()
+struct Places(Vec<f64>);
+
+impl Places {
+    fn of(ends: impl Iterator<Item = f64>) -> Self {
+        let mut all: Vec<f64> = ends.collect();
+        all.sort_by(f64::total_cmp);
+        all.dedup();
+        Self(all)
+    }
+
+    /// Which of them `t` is.
+    fn place(&self, t: f64) -> usize {
+        self.0.partition_point(|&p| p < t)
+    }
 }
 
 impl Creases {
-    fn of(pieces: &[Piece]) -> Self {
-        let near = |a: f64, b: f64| (a - b).abs() <= parameter_room(a.abs().max(b.abs()));
-        let lines = [true, false].map(|along_u| {
+    /// Those of a face's pieces. The piece beyond a side, and the line the side lies on, are looked up
+    /// by their places: a search through all pieces for each of them took a million comparisons at a
+    /// thousand spans (#39522 review).
+    ///
+    /// Pinned by `the_creases_of_many_pieces_are_those_of_a_search_through_all`.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    fn of(k: &Kernel, pieces: &[Piece]) -> Result<Self> {
+        let by_u = Places::of(pieces.iter().flat_map(|p| {
+            let [u0, u1, ..] = p.uv;
+            [u0, u1]
+        }));
+        let by_v = Places::of(pieces.iter().flat_map(|p| {
+            let [.., v0, v1] = p.uv;
+            [v0, v1]
+        }));
+        let mut both = [Vec::new(), Vec::new()];
+        for (lines, along_u) in both.iter_mut().zip([true, false]) {
+            let (on, side) = if along_u {
+                (&by_u, &by_v)
+            } else {
+                (&by_v, &by_u)
+            };
+            // where a piece starts and ends along the way, and the side it has there
             let of = |p: &Piece| {
                 let [u0, u1, v0, v1] = p.uv;
-                if along_u {
+                let ([a0, a1], [c0, c1]) = if along_u {
                     ([u0, u1], [v0, v1])
                 } else {
                     ([v0, v1], [u0, u1])
-                }
+                };
+                (on.place(a0), on.place(a1), [side.place(c0), side.place(c1)])
             };
-            let end = pieces
-                .iter()
-                .fold(f64::NEG_INFINITY, |m, p| m.max(of(p).0[1]));
-            let mut lines: Vec<(f64, f64)> = Vec::new();
+            let mut starts: BTreeMap<(usize, [usize; 2]), &Piece> = BTreeMap::new();
+            for p in pieces {
+                k.check_cancelled(OP)?;
+                let (start, _, across) = of(p);
+                starts.entry((start, across)).or_insert(p);
+            }
+            let mut most: BTreeMap<usize, f64> = BTreeMap::new();
             for a in pieces {
-                let ([_, a1], [c0, c1]) = of(a);
-                if near(a1, end) {
+                k.check_cancelled(OP)?;
+                let (_, end, across) = of(a);
+                if end + 1 >= on.0.len() {
                     continue;
                 }
-                let next = pieces.iter().find(|b| {
-                    let ([b0, _], [d0, d1]) = of(b);
-                    near(b0, a1) && near(c0, d0) && near(c1, d1)
-                });
+                let next = starts.get(&(end, across));
                 let left = next.map_or(f64::INFINITY, |b| turn(a, b, along_u));
-                match lines.iter_mut().find(|(t, _)| near(*t, a1)) {
-                    Some((_, most)) => *most = most.max(left),
-                    None => lines.push((a1, left)),
-                }
+                most.entry(end)
+                    .and_modify(|m| *m = m.max(left))
+                    .or_insert(left);
             }
-            lines
-        });
-        Self { lines }
+            *lines = most
+                .into_iter()
+                .filter_map(|(at, left)| on.0.get(at).map(|&t| (t, left)))
+                .collect();
+        }
+        Ok(Self { lines: both })
     }
 
     /// The most the tangent along `u` and along `v` turns on a line that meets the piece.
@@ -641,10 +688,9 @@ impl Creases {
         let [u0, u1, v0, v1] = p.uv;
         let [across_u, across_v] = &self.lines;
         [(across_u, u0, u1), (across_v, v0, v1)].map(|(lines, from, to)| {
-            let room = parameter_room(from.abs().max(to.abs()));
-            let meets = lines
-                .iter()
-                .filter(|(t, _)| (from - room..=to + room).contains(t));
+            let first = lines.partition_point(|&(t, _)| t < from);
+            let meets = lines.iter().skip(first);
+            let meets = meets.take_while(|&&(t, _)| t <= to);
             meets.fold(0.0_f64, |m, (_, left)| m.max(*left))
         })
     }
@@ -1378,8 +1424,9 @@ mod tests {
     /// #39522 (review): flat points do not say that a surface bends little. `x = 4 t^3 + 1e-15 t`,
     /// `z = 1e-12 t` for `t` from -0.5 to 0.5, 1000 wide: flat to 1e-12, but at `t = 0` it stops all
     /// but moving along `x` and turns by nearly a right angle, on a radius far below the inset's 0.1.
-    /// Neither it nor its halves have an inset told to be regular; it was, by its height alone. A
-    /// triangle, a flat net with one side drawn to a point, still has one.
+    /// Neither it nor its halves have an inset told to be regular; it was, by its height alone. Nor has
+    /// `x = 4 (u - 0.5)^3 + 0.5 + 1e-15 u`, `y = 1000 u v`, `z = 1e-12 u`, which does the same with one
+    /// side drawn to a point.
     #[test]
     fn a_flat_piece_that_all_but_stops_is_not_told_to_have_a_regular_inset() {
         let binomials = Binomials::new();
@@ -1405,10 +1452,57 @@ mod tests {
         for half in all.halves(true).unwrap().unwrap() {
             assert_eq!(regular(&half), [false], "a half");
         }
-        let triangle = [[[0.0; 3]; 2], [[10.0, -5.0, 0.0], [10.0, 5.0, 0.0]]];
-        let pieces = pieces_of(&triangle, 1, vec![0.0, 0.0, 1.0, 1.0]);
-        let flat = Part::of(&pieces, 0.0).unwrap().unwrap();
-        assert_eq!(regular(&flat), [true], "a triangle");
+        let knots = [vec![0.0; 4], vec![1.0; 4]].concat();
+        let drawn = Part::of(&pieces_of(&nearly_flat(), 3, knots), 0.0);
+        let drawn = drawn.unwrap().unwrap();
+        assert_eq!(regular(&drawn), [false], "one side drawn to a point");
+        for half in drawn.halves(true).unwrap().unwrap() {
+            assert_eq!(regular(&half), [false], "a half of it");
+        }
+    }
+
+    /// The control points of `x = 4 (u - 0.5)^3 + 0.5 + 1e-15 u`, `y = 1000 u v`, `z = 1e-12 u`.
+    fn nearly_flat() -> [[[f64; 3]; 2]; 4] {
+        let third = 1.0 / 3.0;
+        [(0.0, 0.0), (1.0, third), (0.0, 2.0 * third), (1.0, 1.0)].map(|(x, u)| {
+            let (x, z) = (x + 1e-15 * u, 1e-12 * u);
+            [[x, 0.0, z], [x, 1000.0 * u, z]]
+        })
+    }
+
+    /// #39522 (review): a plane is told by its kind or by points that lie in one beyond doubt: a tilted
+    /// triangle, a net at one height. A net that is flat but for 1e-12 is none, with one side drawn to
+    /// a point or without, nor is one whose weights differ.
+    #[test]
+    fn a_plane_is_told_by_its_points_and_a_nearly_flat_net_is_none() {
+        use crate::nurbs::math::CPoint;
+        let told = |rows: &[[[f64; 3]; 2]], w: f64| {
+            let last = rows.len() - 1;
+            let row = |(i, row): (usize, &[[f64; 3]; 2])| {
+                let w = if i == last { w } else { 1.0 };
+                row.map(|[x, y, z]| CPoint::new(w * x, w * y, w * z, w))
+                    .to_vec()
+            };
+            let net = rows.iter().enumerate().map(row).collect();
+            let ends = |n: usize| [vec![0.0; n], vec![1.0; n]].concat();
+            let net = crate::nurbs::srf_basic::Surface::new(net, last, 1, ends(last + 1), ends(2));
+            let net = net.unwrap();
+            let base =
+                crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(net.clone(), false);
+            is_plane(&Surface::from(base), Some(&net))
+        };
+        let triangle = [[[0.1, 0.2, 0.3]; 2], [[10.7, -5.3, 1.9], [9.1, 5.9, -3.7]]];
+        assert!(told(&triangle, 1.0), "a tilted triangle");
+        let level = [0.0, 3.0, 7.0].map(|x| [[x, 0.0, 0.3], [2.0 * x, 5.0, 0.3]]);
+        assert!(told(&level, 1.0), "a net at one height");
+        assert!(!told(&nearly_flat(), 1.0), "flat but for 1e-12");
+        let twisted = [[[0.0, 0.0, 0.3]; 2], [[9.0, 0.0, 0.3], [9.0, 5.0, 0.4]]];
+        assert!(told(&twisted, 1.0), "three points");
+        assert!(!told(&twisted, 2.0), "not read where the weights differ");
+        let plane = create_box(&mut Kernel::default(), Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        for &f in plane.face_list() {
+            assert!(is_plane(&surface_of(&plane, f).unwrap(), None), "a box");
+        }
     }
 
     /// The two sides of the gutter `y = |x|`, 10 long, their parameters from `from` on, each `span`.
@@ -1424,21 +1518,110 @@ mod tests {
         pieces
     }
 
+    /// #39522 (review): the rectangle of a patch ends at its knots, to the last digit. From 0.2 to 0.9
+    /// the sum `0.2 + (0.9 - 0.2)` is the double before 0.9, so the patch beyond did not start where
+    /// this one ends.
+    #[test]
+    fn neighbouring_pieces_share_their_knot_to_the_last_digit() {
+        let (a, b, c) = (0.2, 0.9, 1.6);
+        assert!(a + (b - a) != b, "a sum that misses the knot");
+        let rows = [0.0, 1.0, 2.0].map(|x| [[x, 0.0, 0.0], [x, 1.0, 0.0]]);
+        let pieces = pieces_of(&rows, 1, vec![a, a, b, c, c]);
+        let ends: Vec<[f64; 2]> = pieces.iter().map(|p| [p.uv[0], p.uv[1]]).collect();
+        assert_eq!(ends, [[a, b], [b, c]]);
+    }
+
     /// #39522 (review): the crease of a gutter is seen wherever its parameters start. From 1e12 on its
-    /// knots passed for one another, and neither side was told of the crease.
+    /// knots passed for one another, and neither side was told of the crease; so they did where they
+    /// are three neighbouring doubles.
     #[test]
     fn a_crease_is_seen_wherever_its_parameters_start() {
-        for from in [0.0, 1e12] {
-            let pieces = two_sides(from, 1.0);
-            let creases = Creases::of(&pieces);
+        let next = 1e12_f64.next_up() - 1e12;
+        for (from, span) in [(0.0, 1.0), (1e12, 1.0), (1e12, next)] {
+            let pieces = two_sides(from, span);
+            let creases = Creases::of(&Kernel::default(), &pieces).unwrap();
             for p in &pieces {
                 let [along_u, along_v] = creases.within(p);
                 assert!(
                     along_u > 1.0 && along_v <= 0.0,
-                    "from {from}: {along_u} {along_v}"
+                    "from {from} by {span}: {along_u} {along_v}"
                 );
             }
         }
+    }
+
+    /// #39522 (review): the creases of a net of 60 x 12 pieces, each point at a height of its own, and
+    /// of the same pieces in another order and without a few of them, are those that a search through
+    /// all pieces finds for each. A cancellation is seen while they are made ready.
+    #[test]
+    fn the_creases_of_many_pieces_are_those_of_a_search_through_all() {
+        let (across, along) = (60_usize, 12_usize);
+        let height = |i: usize, j: usize| ((i * 7 + j * 13) % 11) as f64 * 0.3;
+        let mut pieces = Vec::new();
+        for j in 0..along {
+            // strips side by side, each a net of its own, moved to its place along `v`
+            let at = |i: usize, j: usize| [i as f64, j as f64, height(i, j)];
+            let rows: Vec<_> = (0..=across).map(|i| [at(i, j), at(i, j + 1)]).collect();
+            let mut u: Vec<f64> = (0..=across).map(|i| 1e6 + 0.1 * i as f64).collect();
+            u.insert(0, 1e6);
+            u.push(1e6 + 0.1 * across as f64);
+            let mut strip = pieces_of(&rows, 1, u);
+            assert_eq!(strip.len(), across);
+            for p in &mut strip {
+                let [_, _, v0, v1] = &mut p.uv;
+                [*v0, *v1] = [j as f64 / 3.0, (j + 1) as f64 / 3.0];
+            }
+            pieces.extend(strip);
+        }
+        let k = Kernel::default();
+        for leave_out in [None, Some(17)] {
+            if let Some(every) = leave_out {
+                pieces.reverse();
+                let mut n = 0;
+                pieces.retain(|_| {
+                    n += 1;
+                    n % every != 0
+                });
+            }
+            let made = Creases::of(&k, &pieces).unwrap();
+            for (lines, along_u) in made.lines.iter().zip([true, false]) {
+                let of = |p: &Piece| {
+                    let [u0, u1, v0, v1] = p.uv;
+                    if along_u {
+                        [u0, u1, v0, v1]
+                    } else {
+                        [v0, v1, u0, u1]
+                    }
+                };
+                let end = pieces.iter().map(|p| of(p)[1]).fold(0.0, f64::max);
+                assert_eq!(lines.len(), if along_u { across - 1 } else { along - 1 });
+                for &(t, left) in lines {
+                    let on = pieces.iter().filter(|p| of(p)[1] == t);
+                    let want = on.fold(0.0_f64, |most, a| {
+                        let [_, a1, c0, c1] = of(a);
+                        assert!(a1 < end, "the last line has nothing beyond it");
+                        let next = pieces.iter().find(|b| {
+                            let [b0, _, d0, d1] = of(b);
+                            b0 == a1 && [c0, c1] == [d0, d1]
+                        });
+                        most.max(next.map_or(f64::INFINITY, |b| turn(a, b, along_u)))
+                    });
+                    assert_eq!(left.to_bits(), want.to_bits(), "along u {along_u}, at {t}");
+                }
+            }
+            for p in &pieces {
+                let [u0, u1, v0, v1] = p.uv;
+                let want = [(0, u0, u1), (1, v0, v1)].map(|(way, from, to)| {
+                    let on = |t: f64| t == from || t == to;
+                    let met = made.lines[way].iter().filter(|&&(t, _)| on(t));
+                    met.fold(0.0_f64, |m, &(_, left)| m.max(left))
+                });
+                assert_eq!(made.within(p), want);
+            }
+        }
+        let mut stopped = Kernel::default();
+        stopped.set_cancel_token(crate::kernel::CancelToken::after_polls(100));
+        assert!(Creases::of(&stopped, &pieces).unwrap_err().is_cancelled());
     }
 
     /// #39522 (review): a group of two pieces is cut at the line between them, however short their
@@ -1446,8 +1629,9 @@ mod tests {
     /// again. A piece between two neighbouring doubles has no halves.
     #[test]
     fn a_group_is_cut_at_its_lines_however_short_its_spans() {
-        for span in [1.0, 5e-13] {
-            let all = Part::of(&two_sides(0.0, span), 0.0).unwrap().unwrap();
+        let next = 1e12_f64.next_up() - 1e12;
+        for (from, span) in [(0.0, 1.0), (0.0, 5e-13), (1e12, next)] {
+            let all = Part::of(&two_sides(from, span), 0.0).unwrap().unwrap();
             let halves = all.halves(true).unwrap().unwrap();
             assert_eq!(halves.map(|h| h.leaves.len()), [1, 1], "spans of {span}");
         }

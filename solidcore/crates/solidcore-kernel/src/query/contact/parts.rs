@@ -80,16 +80,6 @@ impl Hull {
         let slack = (self.error + gamma(4) * self.largest) * norm1 * (1.0 + gamma(4));
         (round_down(least - slack), round_up(most + slack))
     }
-
-    /// Whether its points lie in one plane square to the unit vector `up`, as far as doubles tell.
-    pub(super) fn is_flat(&self, up: Vec3) -> bool {
-        let heights = self.points.iter();
-        let heights = heights.map(|&[x, y, z]| x * up.x + y * up.y + z * up.z);
-        let (least, most) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
-            (lo.min(h), hi.max(h))
-        });
-        most - least <= 16.0 * (self.error + gamma(4) * self.largest)
-    }
 }
 
 /// A piece, with what is worked out of it once.
@@ -177,25 +167,6 @@ impl Leaf {
             err: self.weight_err,
         };
         [x, y, z, w]
-    }
-
-    /// Whether one side of its net is drawn to a point, as far as doubles tell.
-    pub(super) fn is_drawn_to_a_point(&self) -> bool {
-        let [_, _, _, w] = &self.piece.h;
-        let across = w.degrees().1 + 1;
-        let room = 4.0 * (self.hull.error + gamma(4) * self.hull.largest);
-        // from the point `from`, every `by`-th of the next ones
-        let is_point = |from: usize, by: usize, count: usize| {
-            let mut side = (0..count).map_while(|k| self.hull.points.get(from + k * by));
-            side.next().is_some_and(|first| {
-                side.all(|p| p.iter().zip(first).all(|(a, b)| (a - b).abs() <= room))
-            })
-        };
-        let rows = w.degrees().0 + 1;
-        is_point(0, 1, across)
-            || is_point((rows - 1) * across, 1, across)
-            || is_point(0, across, rows)
-            || is_point(across - 1, across, rows)
     }
 
     /// Whether the middle of it along `u` or along `v` lies between its ends: where they are two
@@ -390,9 +361,9 @@ impl Part {
     /// nearest to its middle, or of each of its pieces where there is none. `None` where that leaves
     /// nothing on one side, or a piece has no middle.
     ///
-    /// Two lines are told apart by the rounding of their own parameters, however short the knot spans
-    /// between them are: a line passed over left a group whose halves were the group again (#39522
-    /// review, `a_group_is_cut_at_its_lines_however_short_its_spans`).
+    /// Two lines are two where their parameters differ, however short the knot spans between them are:
+    /// a line passed over left a group whose halves were the group again (#39522 review,
+    /// `a_group_is_cut_at_its_lines_however_short_its_spans`).
     pub(super) fn halves(&self, along_u: bool) -> Result<Option<[Rc<Self>; 2]>> {
         let [by_v, by_u] = &self.halves;
         let known = if along_u { by_u } else { by_v };
@@ -402,14 +373,11 @@ impl Part {
         let [u0, u1, v0, v1] = self.uv;
         let (from, to) = if along_u { (u0, u1) } else { (v0, v1) };
         let middle = 0.5 * (from + to);
-        let room = 4.0 * f64::EPSILON * from.abs().max(to.abs());
         let starts = self.leaves.iter().map(|l| {
             let [start, _] = l.rect_along(along_u);
             start
         });
-        let mut lines: Vec<f64> = starts
-            .filter(|t| t - from > room && to - t > room)
-            .collect();
+        let mut lines: Vec<f64> = starts.filter(|&t| from < t && t < to).collect();
         lines.sort_by(|a, b| {
             let off = |t: f64| (t - middle).abs();
             off(*a)
@@ -420,18 +388,14 @@ impl Part {
         let whole = |t: &f64| {
             self.leaves.iter().all(|l| {
                 let [start, end] = l.rect_along(along_u);
-                end - t <= room || t - start <= room
+                end <= *t || *t <= start
             })
         };
         let (mut low, mut high) = (Vec::new(), Vec::new());
         if let Some(line) = lines.into_iter().find(whole) {
             for leaf in &self.leaves {
                 let [_, end] = leaf.rect_along(along_u);
-                let side = if end - line <= room {
-                    &mut low
-                } else {
-                    &mut high
-                };
+                let side = if end <= line { &mut low } else { &mut high };
                 side.push(Rc::clone(leaf));
             }
         } else {

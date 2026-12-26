@@ -386,7 +386,8 @@ fn own_curve(curve: &Curve) -> Option<&BSplineCurve> {
     }
 }
 
-/// The trims of `e`; `None` where one fails a test other than the turn's.
+/// The trims of `e`; `None` where one fails a test other than the turn's. One on a surface held as a
+/// net fitted to what it is stays as it is: a bridge would be proved near the net alone.
 fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<Trims>> {
     let mut trims = Trims {
         of_splines: Vec::new(),
@@ -411,6 +412,11 @@ fn trims_of(k: &Kernel, b: &Brep, e: EdgeId, ends: &EdgeEnds) -> Result<Option<T
         let Some(surface) = surface.map(Surface::clone_for_evaluation).transpose()? else {
             return Ok(None);
         };
+        // a gap to a net fitted to the surface is not the gap to the surface (#39522 review)
+        if surface.net_is_fitted() {
+            trims.all = false;
+            continue;
+        }
         let Some(places) = sharp_places(k, curve, holder.index(), Some(&surface), ends)? else {
             return Ok(None);
         };

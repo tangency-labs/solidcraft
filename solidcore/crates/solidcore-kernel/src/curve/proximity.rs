@@ -96,6 +96,7 @@ use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::gamma;
+use crate::nurbs::nurbs_crv::MAX_DEGREE;
 use std::cell::OnceCell;
 
 const OP: &str = "curve::proximity::proved_near";
@@ -828,8 +829,9 @@ type Piece = (Vec<Vec3>, f64);
 /// The control points of `form` over `[a, b]` (`a < b`), one hull for each piece within a knot
 /// span, in the curve's order, each with the rounding of its points' coordinates. `None` where a
 /// piece has no hull. For a proof with an allowance of its own (`within` its kernel) also `None`
-/// where there are more than [`MAX_PIECES`] of them, found before the first is read; and each asks
-/// that kernel whether to stop.
+/// where there are more than [`MAX_PIECES`] of them, found before the first is read, or where they are
+/// of a degree no evaluation takes ([`MAX_DEGREE`]): the points of one piece cost the cube of it
+/// (#39522 review). And each asks that kernel whether to stop.
 ///
 /// The span of a piece is found by bisection where the knots allow it ([`searchable_knots`]): a pass
 /// over all of them for each made one question cost their square (#34749 review).
@@ -861,7 +863,8 @@ fn control_pieces(
                 Some(_) => 1,
                 None => c.nurb_ref()?.knots().len(),
             };
-            if within.is_some() && (cuts.len() - 1).saturating_mul(each) > MAX_PIECES {
+            let too_many = (cuts.len() - 1).saturating_mul(each) > MAX_PIECES;
+            if within.is_some() && (too_many || c.degree()? >= MAX_DEGREE) {
                 return Ok(None);
             }
             for w in cuts.windows(2) {
@@ -2689,6 +2692,31 @@ mod tests {
         assert!(!circle
             .proved_together(&k, &ic, &other, &io, 2e-6, &[])
             .unwrap());
+    }
+
+    /// #39522 (review): a file may hold a single span of any degree, and the points of one cost the
+    /// cube of it. A degree no evaluation takes is told before they are read, for a proof with an
+    /// allowance of its own.
+    #[test]
+    fn a_span_of_a_degree_no_evaluation_takes_is_told_before_its_points_are_read() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let k = Kernel::default();
+        let pieces = |degree: usize| {
+            let points = (0..=degree)
+                .map(|i| CPoint::new(i as f64 / degree as f64, 0.0, 0.0, NOW))
+                .collect();
+            let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
+            let nurb = Nurb::new(points, degree, knots).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(nurb, 3, true));
+            let form = form(&curve).unwrap();
+            let found = control_pieces(&form, 0.0, 1.0, Some(&k)).unwrap();
+            found.map(|p| p.len())
+        };
+        assert_eq!(pieces(5), Some(1));
+        assert_eq!(pieces(MAX_DEGREE), None);
+        assert_eq!(pieces(1024), None);
     }
 
     #[test]
