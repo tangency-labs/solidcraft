@@ -524,6 +524,42 @@ fn layout_file_matches_inline_for_install_and_package_reads() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `plugin.json` and its layout files saved with a byte order mark install and load. What the user
+/// approves still covers the files as they are, layout files included.
+#[test]
+fn a_package_saved_with_a_byte_order_mark_loads_and_keeps_its_approval_rules() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-bom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("sample");
+    std::fs::create_dir_all(dir.join("layouts")).unwrap();
+    let marked = |bytes: Vec<u8>| [b"\xEF\xBB\xBF".to_vec(), bytes].concat();
+    let mut m = panel_manifest();
+    let layout = marked(serde_json::to_vec(&m["runtime"]["ui"]["panels"][0]["layout"]).unwrap());
+    m["runtime"]["ui"]["panels"][0]["layout"] = json!({"file":"layouts/operations.json"});
+    let text = marked(serde_json::to_vec(&m).unwrap());
+    std::fs::write(dir.join("plugin.json"), &text).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), b"\0asm").unwrap();
+    std::fs::write(dir.join("layouts/operations.json"), &layout).unwrap();
+    let package = read_package(&dir.to_string_lossy()).unwrap();
+    assert_eq!(package.requested_limits.as_ref(), Some(&m["runtime"]["limits"]));
+    let session = Session::default();
+    assert_eq!(messages::format_limits(&session, &dir.to_string_lossy()), package.requested_limits);
+    let zip = solidcraft_io::safe_zip::write(&[
+        ("plugin.json", text.as_slice()),
+        ("plugin.wasm", b"\0asm"),
+        ("layouts/operations.json", layout.as_slice()),
+    ])
+    .unwrap();
+    let unpacked = install::unpack(&zip).unwrap();
+    assert_eq!((unpacked.manifest.id.as_str(), &unpacked.approval), ("sample", &package.approval));
+    let published = install::with_repository(unpacked, "maker/sample").unwrap();
+    assert_eq!(published.manifest.updates.unwrap().github, "maker/sample");
+    let changed = json!({"root":0,"nodes":[{"widget":{"text":"Changed"}}]});
+    std::fs::write(dir.join("layouts/operations.json"), changed.to_string()).unwrap();
+    assert_ne!(package.approval, read_package(&dir.to_string_lossy()).unwrap().approval);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn layout_file_refuses_missing_unreadable_invalid_oversized_and_escaping_paths() {
     let root = solidcraft_io::vfs::temp_dir().join(format!("sc-layout-file-refusals-{}", std::process::id()));
@@ -1082,6 +1118,27 @@ fn panel_actions_resolve_only_the_declared_entry_and_binding() {
     assert!(panels::event_for(&ordinary, "make", None).unwrap().is_none());
     let refused = panels::event_for(&ordinary, "make", Some(&typed_event)).unwrap_err();
     assert!(matches!(refused.host_error(), Some(HostError::InvalidInput { field, .. }) if field == "ui_event"));
+}
+
+#[test]
+fn named_calls_refuse_a_key_outside_the_call_envelope() {
+    let mut session = Session::default();
+    session.plugin_state.packages.insert("sample".into(), "sample-folder".into());
+    // An entry's parameter written beside `approval` never reached the plugin: it ran on defaults.
+    let refused = session.execute("sample.make", &json!({"approval":"reviewed","width":5})).unwrap_err().to_string();
+    assert!(refused.contains("`width`") && refused.contains("`params`"), "{refused}");
+    // Nor do plugin.run's other keys: `preview` here would have run the entry for real.
+    for key in ["param", "preview", "path", "entry", "named"] {
+        let mut call = json!({"approval":"reviewed","params":{}});
+        call[key] = json!(true);
+        let refused = resolve_call(&session, "sample.make", &call).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{key}`")), "{refused}");
+    }
+    let design = json!({"document_id":"d","revision":"r"});
+    let call = json!({"approval":"reviewed","params":{"width":5},"ui_event":null,"expected_design":design});
+    let call = resolve_call(&session, "sample.make", &call).unwrap().unwrap();
+    assert_eq!(call["params"], json!({"width":5}));
+    assert_eq!(call["expected_design"], design);
 }
 
 #[test]
@@ -6159,6 +6216,38 @@ mod importers {
         let refused = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
         assert!(refused.contains("Sample Importer"), "{refused}");
         assert!((total_volume(&mut s) - 1000.0).abs() < 1e-6);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two links of one file through two importers: each is read again by its own importer. What
+    /// the other one gave is not taken for it, even where it is what this link holds now.
+    #[test]
+    fn update_links_reads_a_changed_file_again_through_each_links_own_importer() {
+        let (mut s, root) = installed("two-importers", &[("smp", &["smp"], true), ("alt", &["smp"], true)]);
+        // The second importer reads another file beside the one it is given.
+        let (package, version) = API.split_once('@').unwrap();
+        let other = include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+        assert!(other.contains("\"part.bin\""));
+        std::fs::write(root.join("plugins/alt/importer.wasm"), wat::parse_str(other.replace("\"part.bin\"", "\"more.bin\"")).unwrap()).unwrap();
+        for plugin in ["smp", "alt"] {
+            let package = read_package(&root.join("plugins").join(plugin).to_string_lossy()).unwrap();
+            let grants = Grants { package_hash: Some(package.approval.clone()), input_folder: true, ..Default::default() };
+            s.plugin_state.grants.insert(plugin.into(), grants);
+        }
+        let file = put(&root, "bracket.smp", b"S1");
+        put(&root, "part.bin", &sized_design(10.0));
+        put(&root, "more.bin", &sized_design(20.0));
+        let first = s.execute("component.insert_design", &json!({"path": file, "format": "smp.convert", "name": "First"})).unwrap();
+        let second = s.execute("component.insert_design", &json!({"path": file, "format": "alt.convert", "name": "Second"})).unwrap();
+        assert!(first["component"] != second["component"]);
+        assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6, "{}", total_volume(&mut s));
+        // The new file gives the first link what the second one holds, and the second what the first held.
+        put(&root, "bracket.smp", b"S2");
+        put(&root, "part.bin", &sized_design(20.0));
+        put(&root, "more.bin", &sized_design(10.0));
+        let updated = s.execute("component.update_links", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!(["First", "Second"]), "{updated}");
+        assert!((total_volume(&mut s) - 3000.0).abs() < 1e-6, "{}", total_volume(&mut s));
         std::fs::remove_dir_all(root).unwrap();
     }
 

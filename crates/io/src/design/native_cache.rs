@@ -4,8 +4,8 @@
 //! cache to the exact document, and to the source, platform and geometry kernel that computed it
 //! (docs/design-container.md).
 use super::*;
-use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel, SavedModelRoom};
+use solidcraft_format::container::sha256;
 
 const FORMAT: &str = "solidcraft-model-cache/10";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
@@ -81,7 +81,7 @@ fn build() -> String {
 /// computes the same numbers, so only caches of that source are its results. An update that left
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
-fn evaluation() -> String {
+pub(super) fn evaluation() -> String {
     format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
 }
 
@@ -175,7 +175,10 @@ impl std::io::Write for ByteCount {
 /// Checks cancellation in 1 MiB chunks so a cancelled save does not stall here.
 pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
     use std::io::Write as _;
-    let level = u32::try_from(part_level(entry, bytes.len()).clamp(0, 9)).unwrap_or(1);
+    let level = deflate_level(entry, bytes.len());
+    if deflate::in_pieces(bytes.len()) {
+        return Ok(deflate::deflated(bytes, level)?.iter().fold(0, |n, piece| n.saturating_add(piece.len())));
+    }
     let mut encoder = flate2::write::DeflateEncoder::new(ByteCount(0), flate2::Compression::new(level));
     for piece in bytes.chunks(1 << 20) {
         if crate::safe_write::cancelled() {
@@ -711,7 +714,7 @@ impl Encoded {
             let detail = match res {
                 Some(Ok(bytes)) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(sha256(&bytes)).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -1112,6 +1115,39 @@ pub fn import_store_identity() -> Option<String> {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestIdentity {
+    app: Option<String>,
+    build: Option<String>,
+    evaluation: Option<String>,
+    format: Option<String>,
+    kernel: Option<String>,
+    producer: Option<String>,
+}
+
+/// Whether a model cache manifest stream (`cache/model.json`) matches this running build's
+/// import-cache identity (format, producer, app version, build commit/target, evaluation source,
+/// and persistent kernel). Deserializes only the small identity fields so large `bodies`/`model`
+/// sections are skipped without allocating a full JSON tree. Returns `None` when persistent
+/// kernel caching is disabled or reading hits a transient I/O error (indeterminate), and
+/// `Some(false)` on confirmed corruption or mismatched identity.
+pub(super) fn manifest_matches_import_build(reader: impl std::io::Read) -> Option<bool> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
+    let manifest = match serde_json::from_reader::<_, ManifestIdentity>(std::io::BufReader::new(reader)) {
+        Ok(manifest) => manifest,
+        Err(e) if e.is_io() => return None,
+        Err(_) => return Some(false),
+    };
+    Some(
+        manifest.format.as_deref() == Some(FORMAT)
+            && manifest.producer.as_deref() == Some(PRODUCER)
+            && manifest.app.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && manifest.build.as_deref() == Some(build().as_str())
+            && manifest.evaluation.as_deref() == Some(evaluation().as_str())
+            && manifest.kernel.as_deref() == Some(kernel.as_str()),
+    )
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,
