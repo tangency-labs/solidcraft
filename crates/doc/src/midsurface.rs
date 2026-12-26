@@ -1385,10 +1385,10 @@ fn round_pair(
         ));
     }
     let confidence = if notes.is_empty() { Confidence::High } else { Confidence::Review };
-    // A wall cut where it ends is named by the kernel's point well inside each face: an end cut
-    // straight across has an edge along the axis, and a point on it is the end face's as much.
+    // A wall that ends round its axis is named by the kernel's point well inside each face: an end
+    // cut straight across has an edge along the axis, and a point on it is the end face's as much.
     let point = |f: usize, axis: Vec3| {
-        let well_inside = cut.as_ref().and_then(|_| body.point_inside_face(f).ok()).map(array);
+        let well_inside = if full { None } else { body.point_inside_face(f).ok().map(array) };
         well_inside.or_else(|| inside_point(body, q, f, None, Some(axis), tol))
     };
     let (pa, pb) = (point(faces[0], a.axis), point(faces[1], b.axis));
@@ -7081,6 +7081,44 @@ mod tests {
             ],
         };
         extrude(on, &[Region2 { outer: section, holes: vec![] }], 0.0, len).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn a_curved_plate_whose_ends_point_at_its_axis_is_found_again_whatever_edge_its_section_starts_on() {
+        // Radii 200 and 204, 0.4 rad, 90 long, the wall of the test below across it or not. A face
+        // whose first edge was an end's was named by a point on that edge.
+        let (h, at) = (0.2, |r: f64, a: f64| Vec2::new(r * a.det_cos(), r * a.det_sin()));
+        let (right, left) = (FRAC_PI_2 - h, FRAC_PI_2 + h);
+        let arc = |r: f64, start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: r, start, sweep };
+        let mut segs = vec![
+            arc(204.0, right, 2.0 * h),
+            Seg2::Line { a: at(204.0, left), b: at(200.0, left) },
+            arc(200.0, left, -2.0 * h),
+            Seg2::Line { a: at(200.0, right), b: at(204.0, right) },
+        ];
+        let wall = vec![
+            arc(202.0, right, 2.0 * h),
+            Seg2::Line { a: at(202.0, left), b: at(230.0, left) },
+            Seg2::Line { a: at(230.0, left), b: at(230.0, right) },
+            Seg2::Line { a: at(230.0, right), b: at(202.0, right) },
+        ];
+        let solid = |segs: Vec<Seg2>, z: [f64; 2]| {
+            extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], z[0], z[1]).unwrap().pop().unwrap()
+        };
+        for _ in 0..4 {
+            segs.rotate_left(1);
+            let plate = solid(segs.clone(), [0.0, 90.0]);
+            let across = union(&plate, &solid(wall.clone(), [43.0, 47.0]));
+            // The plate's halfway arc; and the wall's sheet, the chord's triangle less the sector.
+            let arc = 90.0 * 202.0 * 2.0 * h;
+            let standing = 0.5 * (230.0 * 230.0 * (2.0 * h).det_sin() - 202.0 * 202.0 * 2.0 * h);
+            for (part, expected) in [(plate, arc), (across, arc + standing)] {
+                let a = analyze(&part, &opts(5.0)).unwrap();
+                named_by_its_points(&part, &a);
+                let m = solidcraft_kernel::measure(&surface_body(&sheets(&part, &confident(&a)).unwrap()).unwrap()).unwrap();
+                assert!((m.area - expected).abs() < 1e-3, "{} against {expected}", m.area);
+            }
+        }
     }
 
     /// The angles round from x at which the arc of radius `r` about the origin meets x = -`half`
