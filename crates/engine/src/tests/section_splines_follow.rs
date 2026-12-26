@@ -335,3 +335,31 @@ fn a_region_does_not_go_to_a_pin_that_comes_back_for_its_own() {
         plate_is(&mut s, pin_plate(radius), &format!("pin {picked}, radius {radius}"));
     }
 }
+
+/// Two pins trade places, or the row moves one place on while its first pin goes and a hidden one
+/// comes back at its end. Every pin then stands where one stood, but with another's radius: the
+/// step says that its region is gone. The regions of pins that stay put are kept.
+#[test]
+fn a_region_does_not_go_to_a_pin_that_takes_its_place() {
+    let radii = [3.0, 3.2, 3.4, 3.6];
+    let place = |s: &mut Session, pin: usize, at: f64| set(s, pin as u64 + 2, json!({"base": [16.0 * at, 0, -28]}));
+    for (one, other, picked) in [(1, 2, 1), (1, 2, 2), (0, 3, 0), (1, 2, 0), (1, 2, 3)] {
+        let mut s = row_of_pins(&radii, 16.0, None, picked);
+        place(&mut s, one, other as f64);
+        place(&mut s, other, one as f64);
+        if picked == one || picked == other {
+            assert!(s.model.results.iter().any(|r| r.error.is_some()), "pins {one} and {other} traded places, pin {picked}");
+        } else {
+            plate_is(&mut s, pin_plate(radii[picked]), &format!("pin {picked}, pins {one} and {other} traded places"));
+        }
+    }
+    for picked in 0..3 {
+        let mut s = row_of_pins(&radii, 16.0, Some(3), picked);
+        run(&mut s, "timeline.suppress", json!({"feature": 2, "suppressed": true}));
+        for pin in 1..4 {
+            place(&mut s, pin, pin as f64 - 1.0);
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": 5, "suppressed": false}));
+        assert!(s.model.results.iter().any(|r| r.error.is_some()), "pin {picked}, every place taken by the next pin");
+    }
+}

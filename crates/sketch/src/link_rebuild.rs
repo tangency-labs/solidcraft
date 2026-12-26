@@ -551,6 +551,10 @@ fn outlines(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<(BTreeSet<usize>, Aab
 ///    went, a pin was exchanged or moved by itself, and only those that stand as they stood are
 ///    paired.
 ///
+/// Whichever holds, pins that traded places fit it too. So none of its pairs counts, but those of
+/// outlines that stand as they stood, when an outline changed to a size that was another's, or
+/// left its own to another.
+///
 /// A pair is one only when each is clearly the nearest to the other, by the rule for points in
 /// [`match_points`]; else the spline has no match, and what used it says so. Past
 /// [`MAX_MATCH_WORK`] none is paired. An open spline whose direction is not clear has none
@@ -616,14 +620,30 @@ fn section_splines_by_place(
         std::cmp::Ordering::Equal => held.len().max(fresh.len()),
         std::cmp::Ordering::Greater => fresh.len(),
     };
-    if found.len() == all {
-        return found;
-    }
     let outline = |all: &[(BTreeSet<usize>, Aabb2)], k: usize| all.iter().find(|(of, _)| of.contains(&k)).map(|(_, about)| *about);
     let stood = |k: usize, j: usize| {
         outline(&before, k).zip(outline(&after, j)).is_some_and(|(a, b)| a.min.dist(b.min).max(a.max.dist(b.max)) <= STOOD * a.diagonal())
     };
-    let still: BTreeMap<usize, (usize, Option<bool>)> = found.into_iter().filter(|(k, (j, _))| stood(*k, *j)).collect();
+    let still: BTreeMap<usize, (usize, Option<bool>)> = found.clone().into_iter().filter(|(k, (j, _))| stood(*k, *j)).collect();
+    // Pins that trade places stand where outlines stood, so every place fits. Their sizes tell: the
+    // old size of an outline that changed is another's now, or its new size was another's.
+    let settle = |pairs: BTreeMap<usize, (usize, Option<bool>)>| {
+        let at = |all: &[(BTreeSet<usize>, Aabb2)], k: usize| all.iter().position(|(of, _)| of.contains(&k));
+        let made: BTreeSet<(usize, usize)> =
+            pairs.iter().map(|(k, (j, _))| (*k, *j)).chain(taken.iter().copied()).filter_map(|(k, j)| at(&before, k).zip(at(&after, j))).collect();
+        let sizes = |all: &[(BTreeSet<usize>, Aabb2)]| -> Vec<Vec2> { all.iter().map(|(_, about)| about.size()).collect() };
+        let (was, now) = (sizes(&before), sizes(&after));
+        let same = |i: usize, j: usize| was.get(i).zip(now.get(j)).is_some_and(|(a, b)| a.dist(*b) <= STOOD * a.len());
+        let (kept, changed): (Vec<(usize, usize)>, Vec<(usize, usize)>) = made.iter().copied().partition(|(i, j)| same(*i, *j));
+        let traded = changed.iter().any(|&(i, j)| {
+            (0..now.len()).any(|other| other != j && same(i, other) && kept.iter().all(|(_, j)| *j != other))
+                || (0..was.len()).any(|other| other != i && same(other, j) && kept.iter().all(|(i, _)| *i != other))
+        });
+        if traded { still.clone() } else { pairs }
+    };
+    if found.len() == all {
+        return settle(found);
+    }
     if before.len() != after.len() {
         return still;
     }
@@ -643,23 +663,23 @@ fn section_splines_by_place(
         && still.iter().all(|(k, (j, _))| whole.get(k).is_some_and(|(to, _)| to == j))
         && known.iter().all(|(k, j)| keeps_its_place(*k, *j));
     if standing == 0 || (2 * standing < before.len() && explained) {
-        return whole;
+        return settle(whole);
     }
-    let left = |all: Vec<(BTreeSet<usize>, Aabb2)>, over: &[(usize, Vec<Vec2>)]| -> Vec<(BTreeSet<usize>, Aabb2)> {
-        all.into_iter().filter(|(of, _)| over.iter().any(|(k, _)| of.contains(k))).collect()
+    let left = |all: &[(BTreeSet<usize>, Aabb2)], over: &[(usize, Vec<Vec2>)]| -> Vec<(BTreeSet<usize>, Aabb2)> {
+        all.iter().filter(|(of, _)| over.iter().any(|(k, _)| of.contains(k))).cloned().collect()
     };
-    let (before, after) = (left(before, &held), left(after, &fresh));
+    let (changed, fits) = (left(&before, &held), left(&after, &fresh));
     let lies_on = |a: &Aabb2, b: &Aabb2| a.contains(b.center()) && b.contains(a.center());
     let mut out = BTreeMap::new();
-    for (of, about) in &before {
-        let on: Vec<_> = after.iter().filter(|(_, b)| lies_on(about, b)).collect();
+    for (of, about) in &changed {
+        let on: Vec<_> = fits.iter().filter(|(_, b)| lies_on(about, b)).collect();
         let [(new, now)] = on.as_slice() else { return still };
-        if before.iter().filter(|(_, a)| lies_on(a, now)).count() != 1 {
+        if changed.iter().filter(|(_, a)| lies_on(a, now)).count() != 1 {
             return still;
         }
         out.extend(pair(&within(&held, Some(of), about), &within(&fresh, Some(new), now), false));
     }
-    out
+    settle(out)
 }
 
 /// The curves of a section that exact face names pair with held ones, wherever the faces moved to:
