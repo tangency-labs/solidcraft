@@ -1332,6 +1332,239 @@ fn boundary_counts(ex: &p21::Exchange) -> [usize; 4] {
     ["VERTEX_LOOP", "EDGE_CURVE", "FACE_BOUND", "FACE_OUTER_BOUND"].map(|n| ex.entities.values().filter(|e| e.name() == n).count())
 }
 
+/// A radius-10 ball cut at x=1. The spherical rim has radius sqrt(99),
+/// approaches both poles and crosses the angular seam. The file must
+/// supply its angular trim even though the body holds rational forms.
+#[test]
+fn an_oblique_circular_rim_keeps_its_spherical_pcurve() {
+    use crate::geom::{Associated, PreferredRep, Surface};
+    use crate::read::Units;
+    use crate::write::product::{ExportBody, Header, bodies};
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    let check = |ex: &p21::Exchange, offset: f64, limit: f64| {
+        let mut reader = Reader::new(ex, Units { len: 1.0, ang: 1.0 });
+        let mut angle = 0.0;
+        let mut spans = 0;
+        for (&id, entity) in &ex.entities {
+            if entity.name() != "SURFACE_CURVE" {
+                continue;
+            }
+            let curve = reader.curve(id).unwrap();
+            let Curve::SurfaceCurve { curve_3d, associated, master, .. } = &*curve else { panic!() };
+            assert_eq!(*master, PreferredRep::Curve3d);
+            for a in associated {
+                let Associated::Pcurve(pc) = a else { continue };
+                if !matches!(*pc.surface, Surface::Sphere { .. }) {
+                    continue;
+                }
+                assert!(matches!(**curve_3d, Curve::Circle { .. }));
+                assert_eq!(associated.len(), 2, "keep the plane's pcurve too");
+                let Curve::BSpline(b) = &*pc.curve else { panic!() };
+                let (lo, hi) = b.domain().unwrap();
+                angle += hi - lo;
+                let sample = |t| {
+                    let [u, v, _] = b.point(t).unwrap();
+                    let p = pc.surface.point(u, v).unwrap();
+                    assert!(len3(sub3(p, curve_3d.point(t).unwrap())) < limit);
+                    assert!((p[0] - offset).abs() < limit);
+                };
+                for i in 0..=64 {
+                    sample(if i == 64 { hi } else { lo + (hi - lo) * f64::from(i) / 64.0 });
+                }
+                for k in b.knots.windows(2).filter(|k| k[0] < k[1]) {
+                    spans += 1;
+                    sample((k[0] + k[1]) / 2.0);
+                }
+            }
+        }
+        assert!((angle - 2.0 * PI).abs() < 1e-10, "spherical coverage {angle}");
+        spans
+    };
+    // x=-1 puts the opposite side of the circle on atan2's branch cut.
+    for offset in [1.0, -1.0] {
+        let ball = make_sphere([0.0; 3], 10.0).unwrap();
+        let tool = make_box([offset, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+        let (mut loose, _) = tool.to_record().unwrap();
+        loose.edges[0].tolerance = 0.3;
+        let part = boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let (mut record, _) = part.to_record().unwrap();
+        let mut out = Writer::new();
+        crate::write::topology::brep(&mut GeomWriter::new(&mut out), &record, "cap").unwrap();
+        let data = out.data();
+        let ex = parse(&data);
+        // Without a STEP context keep the original, tighter check.
+        check(&ex, offset, 1e-7);
+
+        // The cap states 2e-5 mm. The other body's 0.3 mm must not
+        // change the fit. Count all nonempty spans across the full rim.
+        let write = |records: &[&Brep]| {
+            let list = records
+                .iter()
+                .map(|record| ExportBody { name: String::new(), record, color: None, faces: Vec::new(), layer: String::new(), material: None })
+                .collect();
+            p21::parse(&bodies(list, &Header::default()).unwrap()).unwrap()
+        };
+        let single = write(&[&record]);
+        let rep = single.entities.values().find(|e| e.name() == "ADVANCED_BREP_SHAPE_REPRESENTATION").unwrap();
+        let uncertainty = crate::units::context(&single, rep.params()[2].as_ref_id().unwrap()).uncertainty.unwrap();
+        let spans = check(&single, offset, uncertainty / 2.0);
+        assert_eq!(check(&write(&[&record, &loose]), offset, uncertainty / 2.0), spans);
+        // At x=1 this took 1,088 spans at the kernel minimum, now 372.
+        assert!(spans <= 384, "{spans} spherical spans at x={offset}");
+
+        // A vertex can set the body's accuracy even on an otherwise precise record.
+        record.vertices[0].tolerance = 10.0 * uncertainty;
+        assert!(check(&write(&[&record]), offset, 5.0 * uncertainty) < spans);
+    }
+}
+
+/// Of the circular edges on a ball, the ones that carry a sphere pcurve.
+fn trimmed_rim_edges(b: &Brep) -> Vec<usize> {
+    use crate::geom::{Associated, Surface};
+    use crate::read::Units;
+    let written = written_keeping(b, |_| false);
+    let ex = p21::parse(&written.text).unwrap();
+    let mut reader = Reader::new(&ex, Units { len: 1.0, ang: 1.0 });
+    let mut trimmed = Vec::new();
+    for (i, &id) in written.edge_ids[0][0].iter().enumerate() {
+        if id == 0 {
+            continue;
+        }
+        let geometry = ex.get(id).unwrap().params()[3].as_ref_id().unwrap();
+        let curve = reader.curve(geometry).unwrap();
+        if let Curve::SurfaceCurve { associated, .. } = &*curve
+            && associated.iter().any(|a| matches!(a, Associated::Pcurve(pc) if matches!(*pc.surface, Surface::Sphere { .. })))
+        {
+            trimmed.push(i);
+        }
+    }
+    trimmed
+}
+
+/// The near rim of the bore has one arc from longitude zero back to zero.
+/// Giving the reader angular curves there can turn the hole inside out.
+/// The far rim and the boss are separate loops and must keep their curves.
+#[test]
+fn a_bore_crossing_zero_longitude_leaves_only_that_rim_untrimmed() {
+    use solidcore_ops::affine::{directed_unit, rotation};
+    use solidcore_ops::body::make_sphere;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::sweep::{Curve as Profile, DraftCorner, extrude};
+    use solidcore_record::brep::Surface as Carrier;
+
+    let cylinder = |center, direction, radius, height| {
+        let axis = directed_unit(direction).unwrap();
+        let reference = directed_unit([-axis[1], axis[0], 0.0]).unwrap();
+        let start = 0.6131; // the cylinder sketch's seam
+        let circle = Profile::Arc { center, axis, reference, radius, start, end: start + 2.0 * PI };
+        extrude(&[circle], axis, height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let ball = make_sphere([0.0; 3], 17.923).unwrap();
+    let boss = cylinder([0.0; 3], [-0.0913, 0.7329, -0.6742], 6.6194, 53.769);
+    let drill = cylinder([-24.657778, -2.656115, 47.707907], [0.4586, 0.0494, -0.8873], 3.70715, 107.538);
+    let joined = boolean(ball, boss, BooleanOp::Union).unwrap().unwrap();
+    let part = boolean(joined, drill, BooleanOp::Subtract).unwrap().unwrap();
+    part.transform(&rotation([0.0; 3], [1.0, 0.3, 0.2], 137.502_f64.to_radians()).unwrap()).unwrap();
+    let (b, _) = part.to_record().unwrap();
+    let sphere = b.faces.iter().find(|f| matches!(f.surface, Carrier::Sphere { .. })).unwrap();
+    let mut other = Vec::new();
+    let mut crossing = 0;
+    for l in &sphere.loops {
+        let Loop::Edges { edges } = l else { panic!() };
+        if let [u] = edges.as_slice() {
+            other.push(u.edge as usize);
+        } else {
+            for u in edges {
+                if matches!(b.edges[u.edge as usize].uses.as_slice(), [a, b] if a.face != b.face) {
+                    crossing += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((crossing, other.len()), (3, 2));
+    other.sort_unstable();
+    assert_eq!(trimmed_rim_edges(&b), other);
+}
+
+/// A horizontal cut stays at one latitude when the entire part turns.
+/// The displaced centre makes the recovered axes differ by a few ulps.
+#[test]
+fn a_turned_dome_keeps_both_arcs_of_its_parallel_untrimmed() {
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    let ball = make_sphere([-67.433, 28.105, -25.751], 5.0).unwrap();
+    let block = make_box([-77.433, 18.105, -35.751], [20.0, 20.0, 12.430051869780808]).unwrap();
+    let part = boolean(ball, block, BooleanOp::Union).unwrap().unwrap();
+    // The command exporter has a vertex a quarter of the way around the rim.
+    use solidcore_ops::trim::{CutAt, EdgeCut, split_edges};
+    let (record, order) = part.to_record().unwrap();
+    let (edge, rim) = record
+        .edges
+        .iter()
+        .enumerate()
+        .find(|(_, e)| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. }) && matches!(e.uses.as_slice(), [a,b] if a.face != b.face))
+        .unwrap();
+    let at = CutAt::Parameter(rim.interval[0] + (rim.interval[1] - rim.interval[0]) / 4.0);
+    let (part, _) = split_edges(&part, &order, &[EdgeCut { edge, at }]).unwrap().split.unwrap();
+    part.transform(&solidcore_ops::affine::rotation([0.0; 3], [1.0, 0.3, 0.2], 59.344_f64.to_radians()).unwrap()).unwrap();
+    let (b, _) = part.to_record().unwrap();
+    assert_eq!(
+        b.edges
+            .iter()
+            .filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. }) && matches!(e.uses.as_slice(), [a,b] if a.face != b.face))
+            .count(),
+        2
+    );
+    // When the two frames are recovered independently the reported tilt
+    // is about 5e-15 radians. Also exercise a resolvable small slope.
+    let tilted = |slope| {
+        use crate::geom::{add, cross, scale};
+        let mut record = b.clone();
+        for face in &mut record.faces {
+            if let solidcore_record::brep::Surface::Sphere { frame, .. } = &mut face.surface {
+                let pole = cross(frame.x_axis, frame.y_axis);
+                frame.y_axis = add(frame.y_axis, scale(pole, slope));
+            }
+        }
+        trimmed_rim_edges(&record)
+    };
+    assert!(tilted(0.0).is_empty());
+    assert!(tilted(5e-15).is_empty());
+    assert_eq!(tilted(1e-9).len(), 2);
+}
+
+/// Longitude is singular where a rim runs through a pole. A skew
+/// frame also invalidates the projection by dot products.
+#[test]
+fn a_spherical_trim_requires_clear_poles_and_unit_axes() {
+    use crate::write::topology::spherical_pcurve;
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_record::brep::{Curve as RecordCurve, Surface as RecordSurface};
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    let tool = make_box([1.0, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+    let part = boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let (b, _) = part.to_record().unwrap();
+    let face = b.faces.iter().find(|f| matches!(f.surface, RecordSurface::Sphere { .. })).unwrap();
+    let mut edge = b.edges.iter().find(|e| matches!(e.uses.as_slice(), [a,b] if a.face != b.face)).unwrap().clone();
+    let fit = |edge: &solidcore_record::brep::Edge| spherical_pcurve(edge, face, [0.0, 2.0 * PI], b.tolerance);
+    assert!(fit(&edge).is_some());
+    let RecordCurve::Circle { frame, .. } = &mut edge.curve else { panic!() };
+    frame.x_axis = frame.x_axis.map(|v| 2.0 * v);
+    assert!(fit(&edge).is_none());
+    let RecordCurve::Circle { frame, radius } = &mut edge.curve else { panic!() };
+    frame.x_axis = frame.x_axis.map(|v| 0.5 * v);
+    // The circle clears the poles by 1e-8 mm, but no span through
+    // the closest point can meet the bound within the work budget.
+    frame.origin = [1e-8, 0.0, 0.0];
+    *radius = 10.0;
+    assert!(fit(&edge).is_none());
+    let RecordCurve::Circle { frame, .. } = &mut edge.curve else { panic!() };
+    frame.origin = [0.0; 3];
+    assert!(fit(&edge).is_none());
+}
+
 /// #36258: a whole sphere's seam is no edge of the ball, and a reader that finds no face inside a
 /// boundary running along one edge and back takes the file for empty. The face is written with
 /// one point as its bound, the pole along its axis, and reads back as the ball it was.

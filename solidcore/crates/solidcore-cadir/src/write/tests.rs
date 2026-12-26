@@ -2500,3 +2500,119 @@ fn the_comparison_tells_an_arc_from_the_rest_of_its_circle() {
     );
     assert_eq!(other_arcs(&holding(short), &holding(rest)).len(), 1);
 }
+
+/// An off-centre cut shares each rim arc between the plane and sphere.
+/// The sphere's pole seams are separate and have no unique longitude.
+#[test]
+fn an_oblique_circular_rim_has_both_trims() {
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+
+    for offset in [1.0, -1.0] {
+        let ball = make_sphere([0.0; 3], 10.0).unwrap();
+        let tool = make_box([offset, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+        let part = boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let (record, _) = part.to_record().unwrap();
+        let (ir, written) = document(&record);
+        assert_eq!(errors(&ir), Vec::<String>::new());
+        let mut total = 0.0;
+        for (i, edge) in record.edges.iter().enumerate() {
+            if !matches!(edge.uses.as_slice(), [a,b] if a.face != b.face) {
+                continue;
+            }
+            let id = written.edges[i].as_ref().unwrap();
+            let rim = ir.geometry.edges.iter().find(|e| e.id == *id).unwrap();
+            let [start, stop] = rim.param_range().unwrap().get();
+            total += stop - start;
+            let uses: Vec<_> = ir
+                .geometry
+                .coedges
+                .iter()
+                .filter(|c| c.edge == *id)
+                .collect();
+            assert_eq!(uses.len(), 2);
+            for c in uses {
+                let [trim] = &c.pcurves[..] else {
+                    panic!("missing rim trim at {offset}")
+                };
+                let [a, b] = trim.parameter_range.unwrap().endpoints();
+                assert_eq!(a < b, c.sense == Sense::Forward);
+                // The plane's affine chart may use its own parameter range.
+                let owner = ir
+                    .geometry
+                    .loops
+                    .iter()
+                    .find(|l| l.id == c.owner_loop)
+                    .unwrap();
+                let face = written
+                    .faces
+                    .iter()
+                    .position(|f| f.as_ref() == Some(&owner.face))
+                    .unwrap();
+                if matches!(
+                    record.faces[face].surface,
+                    solidcore_record::brep::Surface::Sphere { .. }
+                ) {
+                    assert_eq!([a.min(b), a.max(b)], [start, stop]);
+                }
+            }
+        }
+        assert!((total - std::f64::consts::TAU).abs() < 1e-10);
+    }
+}
+
+/// At the +X end of this through hole the rim crosses longitude zero,
+/// at the -X end it crosses the opposite meridian. Only the first loop
+/// must be left to the reader.
+#[test]
+fn only_the_bore_rim_at_zero_longitude_is_untrimmed() {
+    use solidcore_ops::body::{make_cylinder, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_record::brep::Surface as Carrier;
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    let drill = make_cylinder([0.0, 0.0, -20.0], 2.0, 40.0).unwrap();
+    drill
+        .transform(
+            &solidcore_ops::affine::rotation(
+                [0.0; 3],
+                [0.0, 1.0, 0.0],
+                std::f64::consts::FRAC_PI_2,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let part = boolean(ball, drill, BooleanOp::Subtract).unwrap().unwrap();
+    let (b, _) = part.to_record().unwrap();
+    let (ir, written) = document(&b);
+    assert_eq!(errors(&ir), Vec::<String>::new());
+    let mut seen = [false; 2];
+    for (i, edge) in b.edges.iter().enumerate() {
+        let [a, z] = &edge.uses[..] else { panic!() };
+        if a.face == z.face {
+            continue;
+        }
+        let sphere = [a, z]
+            .into_iter()
+            .find(|u| matches!(b.faces[u.face as usize].surface, Carrier::Sphere { .. }))
+            .unwrap();
+        let face = written.faces[sphere.face as usize].as_ref().unwrap();
+        let id = written.edges[i].as_ref().unwrap();
+        let c = ir
+            .geometry
+            .coedges
+            .iter()
+            .find(|c| {
+                c.edge == *id
+                    && ir
+                        .geometry
+                        .loops
+                        .iter()
+                        .any(|l| l.id == c.owner_loop && l.face == *face)
+            })
+            .unwrap();
+        let near = b.vertices[edge.vertices[0] as usize].point[0] > 0.0;
+        assert_eq!(c.pcurves.is_empty(), near);
+        seen[usize::from(near)] = true;
+    }
+    assert_eq!(seen, [true, true]);
+}
