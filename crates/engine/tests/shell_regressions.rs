@@ -167,6 +167,30 @@ fn a_shell_that_opens_no_face_seals_its_void() {
     }
 }
 
+/// Integrate the box-clipped discs along z, subtracting the corresponding discs
+/// of the inset sphere clipped by the six inset planes.
+#[test]
+fn closed_shell_of_a_ball_clipped_by_a_box() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({
+            "corner": [-1893.0418779257495, -2116.467750780661, -757.4199074107249],
+            "length": 2975.059852995001, "width": 4289.25299997716, "height": 1836.8515199769586
+        }),
+    );
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 2410.5082781520036, "operation": "intersect"}));
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 49.76109898738206}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert_eq!(body.shell_count(), 2);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let got = volume(&s);
+    assert!((got - 2_325_999_385.733).abs() < 0.001, "shell volume {got}");
+}
+
 /// #29727: a cone from R2 down to R1, 3 mm tall, with a variable round (0.14 to 0.28 mm) on its
 /// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
 /// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused

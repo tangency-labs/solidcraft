@@ -3381,6 +3381,7 @@ impl OffsetExecutive {
             // MakeManifold exists in p5, but its remaining metadata/topology
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
+            let before_extraction = bp1::num_faces(&result);
             let left_out = self.dropped_pieces(kernel, &mut result)?;
             let manifold_ok = if has_winding {
                 // On the breakthrough winding path, propagate every `make_manifold` error
@@ -3447,13 +3448,19 @@ impl OffsetExecutive {
             // holes (`shell_trying_clearances`). `merge::leaves_doubled_edge` is not asked there:
             // it reads the merge before `make_manifold` drops the loose pieces, and could refuse a
             // sound cavity.
+            // A closed inset can also lose its open main skin while small regions
+            // between crossing walls close. A nonempty result alone cannot tell.
             //
             // A pocket the merge did not close leaves its pieces with one region on both sides,
             // and they are dropped: any shell that drops a piece looks behind it.
+            let lost_faces = self.shell_cavity
+                && self.shell_faces().is_empty()
+                && bp1::num_faces(&result) < before_extraction;
             let along_walls = self.rebuilt_with_seam
                 || self.outer_loop_cut
                 || self.inset()
-                    && (self.rebuilt_beside_seam
+                    && (lost_faces
+                        || self.rebuilt_beside_seam
                         || !self.round_ends.faces.is_empty()
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok

@@ -1,0 +1,1 @@
+offset: closed shells keep the cavity where inset walls cross on a spherical face
