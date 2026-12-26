@@ -445,7 +445,7 @@ struct Mask { u: vec4<f32>, v: vec4<f32>, clip: array<vec4<f32>, CLIP_PLANES>, m
 struct M { @builtin(position) pos: vec4<f32>, @location(0) wp: vec3<f32>, @location(1) a:f32 };
 fn projected(p: vec3<f32>, c: u32, placement: u32) -> M {
     let entry = textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).xy;
-    let slot = select(entry.y >> 8u, placement, placement != 0u);
+    let slot = select((entry.y >> 8u) & 0xffffu, placement, placement != 0u);
     var moved = p;
     if (f32(slot) >= mask.motion_range.x && f32(slot) < mask.motion_range.y) {
         let at = vec2<i32>(i32(slot & 511u) * 3, i32(slot >> 9u));

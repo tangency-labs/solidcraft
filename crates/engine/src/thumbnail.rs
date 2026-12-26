@@ -218,6 +218,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
                     width: EDGE_WIDTH,
                     on_top: false,
                     motion_slot: 0,
+                    sides: None,
                 });
             }
         }
