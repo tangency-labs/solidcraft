@@ -1071,7 +1071,16 @@ fn run_script_noting(s: &mut Session, path: &str, script: &Value, lost: &mut Vec
 /// The warnings of a `component.update_links` result that updated something, added to `lost`.
 /// Such a result says which timeline features the update left failing, each as
 /// `<feature>: <error>`; any other result adds nothing.
+/// Each link the result could not update is named on stderr, since the step itself succeeds.
 fn note_lost_references(r: &Value, lost: &mut Vec<String>) {
+    // Said whatever --quiet says: the design keeps that component's old bodies.
+    for f in r.get("failed").and_then(Value::as_array).into_iter().flatten() {
+        if let (Some(name), Some(error)) = (f.get("name").and_then(Value::as_str), f.get("error").and_then(Value::as_str))
+            && r.get("unchanged").is_some_and(Value::is_array)
+        {
+            solidcraft_engine::note!("warning: component.update_links: {name} keeps its bodies: {error}");
+        }
+    }
     let updated = r.get("updated").and_then(Value::as_array).is_some_and(|u| !u.is_empty());
     if updated && r.get("unchanged").is_some_and(Value::is_array) {
         lost.extend(r.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
