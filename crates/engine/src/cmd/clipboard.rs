@@ -548,10 +548,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         let doc = s.doc_mut();
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
             // Each dimension of the copy gets its own parameter, with the same expression.
+            let mut d_names = doc.new_d_names();
             for param in sketch.dimension_params_mut() {
                 if let Some(pn) = param.clone() {
                     let (e, u) = doc.param(&pn).map(|x| (x.expr.clone(), x.unit.clone())).unwrap_or_else(|| (pn.clone(), "mm".into()));
-                    let fresh = doc.new_model_param(&e, &u)?;
+                    let fresh = doc.new_model_param_from(&mut d_names, &e, &u)?;
                     parameters.insert(pn, fresh.clone());
                     fresh_params.insert(fresh.clone());
                     *param = Some(fresh);

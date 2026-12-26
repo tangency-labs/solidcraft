@@ -1088,13 +1088,14 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
         kind.remap_refs(&sketches, &names);
         kind.remap_bodies(&bodies);
         if let FeatureKind::Sketch { sketch, .. } = &mut kind {
+            let mut d_names = s.doc.new_d_names();
             for c in &mut sketch.constraints {
                 if let Some(pn) = c.param.clone() {
                     let (e, u) = source
                         .param(&pn)
                         .map(|x| (x.expr.clone(), x.unit.clone()))
                         .ok_or_else(|| EngineError::Other(format!("import: no parameter {pn}")))?;
-                    c.param = Some(s.doc_mut().new_model_param(&e, &u)?);
+                    c.param = Some(s.doc_mut().new_model_param_from(&mut d_names, &e, &u)?);
                 }
             }
         }

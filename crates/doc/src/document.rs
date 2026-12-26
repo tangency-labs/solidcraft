@@ -11453,12 +11453,21 @@ impl Document {
         Ok(())
     }
 
-    /// Create the next free model parameter `dN` with the given expression and unit.
+    /// Create the next free model parameter `dN` with the given expression and unit. A loop that
+    /// makes many uses [`Self::new_model_param_from`].
     pub fn new_model_param(&mut self, expr_s: &str, unit: &str) -> Result<String> {
+        let mut names = self.new_d_names();
+        self.new_model_param_from(&mut names, expr_s, unit)
+    }
+
+    /// [`Self::new_model_param`] for each of many, with the same names: `names`, gathered once from
+    /// this design ([`Self::new_d_names`]), saves reading every expression again for each. Only
+    /// this may add parameters while `names` is in use.
+    pub fn new_model_param_from(&mut self, names: &mut crate::NewDNames, expr_s: &str, unit: &str) -> Result<String> {
         if self.params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
-        let name = self.next_d_name();
+        let name = names.take(expr_s);
         self.params.push(Param { name: name.clone(), expr: expr_s.into(), unit: unit.into(), comment: String::new(), model: true });
         Ok(name)
     }
