@@ -1416,7 +1416,7 @@
   "cmd.drawing.dimension.from_model.planned": "Коте модела",
   "cmd.drawing.dimension.suggest": "Предложи",
   "cmd.drawing.dimension.tidy": "Среди",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Геометријска толеранција",
   "cmd.drawing.hatch": "Шрафура",
   "cmd.drawing.note.chamfer": "Напомена о скошењу",
   "cmd.drawing.parts_list.renumber": "Пренумериши",

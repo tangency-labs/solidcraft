@@ -2,7 +2,7 @@
 
 `file.export_step` with `pmi: true` writes the model annotations' datums, geometric tolerances and dimensions into the STEP file as AP242 semantic PMI, on the faces and edges they control. Without `pmi` the file is the same as before.
 
-In the app, tick **Include GD&T and dimensions** under **File > Export > CAD & 2D > STEP options**. It starts off for each export, and is greyed out when the model has no GD&T or dimensions. The status line says how many were written, and Messages lists each one that was not, with the reason. An export without the tick says on the status line that they were left out.
+In the app, tick **Include PMI** under **File > Export > CAD & 2D > STEP options**. It starts off for each export, and is greyed out when the model has no datums, geometric tolerances or dimensions. The status line says how many were written, and Messages lists each one that was not, with the reason. An export without the tick says on the status line that they were left out.
 
 ```json
 {
@@ -46,7 +46,7 @@ The export is flat: for a design with components, list the bodies in `bodies`, o
 
 ## Reading it back
 
-`file.insert_step` or `doc.open` with `pmi: true` (in the app, **Include GD&T and dimensions** in the options asked when a STEP file is opened or inserted) reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made, on a new annotation plane named `STEP PMI`, square to the front view. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane, how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
+`file.insert_step` or `doc.open` with `pmi: true` (in the app, **Include PMI** in the options asked when a STEP file is opened or inserted) reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made, on a new annotation plane named `STEP PMI`, square to the front view. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane, how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
 
 The kernel reads every record in the table above (`solidcraft_kernel::step_read_pmi`). It finds a face by the `ADVANCED_FACE` the imported face came from (every piece of a face the import cut), a `VERTEX_POINT` by the one imported vertex at its point (within that vertex's tolerance), and an `EDGE_CURVE` by the imported edge whose faces came from the file faces it bounds, or, when several edges bound the same two faces (a D-cut shaft's flat), by the one that runs between its ends' vertices. What that does not decide is listed, never guessed. Lengths are read in the file's length unit and angles in its plane angle unit, SI or conversion based.
 

@@ -1,0 +1,42 @@
+{
+  "en": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "Product and Manufacturing Information (PMI)"
+  },
+  "ar": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "معلومات المنتج والتصنيع (PMI)"
+  },
+  "de": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "Produkt- und Fertigungsinformationen (PMI)"
+  },
+  "he": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "מידע על המוצר והייצור (PMI)"
+  },
+  "ja": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "製品製造情報（PMI）"
+  },
+  "ko": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "제품 및 제조 정보(PMI)"
+  },
+  "vi": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "Thông tin sản phẩm và sản xuất (PMI)"
+  },
+  "zh": {
+    "PMI": "PMI",
+    "Pmi": "PMI",
+    "ui.pmi_panel_tip": "产品与制造信息（PMI）"
+  }
+}

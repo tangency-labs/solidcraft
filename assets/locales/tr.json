@@ -1537,7 +1537,7 @@
   "cmd.drawing.dimension.from_model.planned": "Model Ölçüleri",
   "cmd.drawing.dimension.suggest": "Öner",
   "cmd.drawing.dimension.tidy": "Düzenle",
-  "cmd.drawing.gdt": "GD&T",
+  "cmd.drawing.gdt": "Özellik Kontrol Çerçevesi",
   "cmd.drawing.hatch": "Tarama",
   "cmd.drawing.note.chamfer": "Pah Notu",
   "cmd.drawing.parts_list.renumber": "Yeniden Numaralandır",

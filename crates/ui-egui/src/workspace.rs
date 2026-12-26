@@ -715,8 +715,8 @@ pub fn ungrouped(tab: &str, panel: &str, commands: &[&CommandSpec]) -> Vec<&'sta
 }
 
 pub use solidcraft_engine::ribbon::{
-    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panels,
-    ribbon_button_label,
+    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panel_label,
+    panels, ribbon_button_label,
 };
 
 /// Families keep their full menu title while using the first command's compact ribbon name.
@@ -1756,7 +1756,7 @@ mod tests {
         );
     }
 
-    /// The model's Annotate tab mirrors the drawing's (its GD&T group, then Notes) and ends with
+    /// The model's Annotate tab mirrors the drawing's (its PMI group, then Notes) and ends with
     /// Finish and Cancel; Inspect has no Annotate group. A tool on the tab enters Annotate mode on
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
@@ -1768,13 +1768,16 @@ mod tests {
         assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
         let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
         let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
-        assert_eq!(drawing, model, "the same GD&T tools, in the same order");
-        let labels: Vec<_> =
-            ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
-        assert_eq!(labels, [Some("GD&T"), Some("Datum")], "the drawing's names");
+        assert_eq!(drawing, model, "the same PMI tools, in the same order");
+        let labels = |ids: [&str; 2]| ids.map(|id| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l));
+        assert_eq!(labels(["annotation.frame.add", "annotation.datum.add"]), [Some("Tolerance"), Some("Datum")]);
+        assert_eq!(labels(["drawing.gdt", "drawing.datum"]), [Some("Tolerance"), Some("Datum")], "the model's names");
         let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
         assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");
         let mut h = crate::scenario::Harness::new();
+        for tab in ["ANNOTATE", "DRAWING ANNOTATE"] {
+            assert_eq!(tab_name(panel_label(tab, "GD&T")), "PMI", "{tab}");
+        }
         h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64();
         let steps = h.app.session.undo.len();

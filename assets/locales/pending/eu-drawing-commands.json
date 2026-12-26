@@ -137,8 +137,8 @@
     "cmd.drawing.gdt.datum.edit": "Editatu erreferentzia-elementua",
     "cmd.drawing.gdt.datum.inspect": "Aztertu erreferentzia-elementua",
     "cmd.drawing.gdt.datum.remove": "Kendu erreferentzia-elementua",
-    "cmd.drawing.gdt.standard": "Ezarri GD&T araua",
-    "cmd.drawing.gdt.choices": "GD&T aukerak",
+    "cmd.drawing.gdt.standard": "Ezarri PMI araua",
+    "cmd.drawing.gdt.choices": "PMI aukerak",
     "cmd.drawing_open_file": "Ireki marrazki-fitxategia",
     "cmd.drawing_save_file": "Gorde marrazkia fitxategian"
   }

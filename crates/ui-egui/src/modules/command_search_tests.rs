@@ -32,6 +32,38 @@ fn fresh(query: &str, setup: impl Fn(&mut SolveApp)) -> Vec<super::command_searc
     rows
 }
 
+/// Every term someone may know the tools by finds both `tools`.
+fn found_by_pmi_and_tolerancing_terms(app: &SolveApp, tools: [&str; 2]) {
+    for query in ["PMI", "GD&T", "GDT", "ISO GPS", "product manufacturing information"] {
+        let rows = search(app, query);
+        for id in tools {
+            assert!(rows.iter().any(|row| row.0 == id), "{query} should find {id}");
+        }
+    }
+}
+
+#[test]
+fn model_annotations_are_searchable_by_pmi_and_tolerancing_terms() {
+    found_by_pmi_and_tolerancing_terms(&app(), ["annotation.frame.add", "annotation.datum.add"]);
+}
+
+#[test]
+fn drawing_annotations_are_searchable_by_pmi_and_tolerancing_terms() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+    h.call("ui.workspace", json!({"workspace": "drawing"}));
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.frames(3);
+    // In German too, where the tools have other names. The search reads this thread's language.
+    for language in ["en", "de"] {
+        h.app.preferences.language = language.into();
+        let _language = solidcraft_ui_text::scope(language);
+        let named = search(&h.app, "PMI").iter().any(|row| row.0 == "drawing.datum" && row.1 == "Datum Feature");
+        assert_eq!(named, language == "en", "{language}: the tool has its {language} name");
+        found_by_pmi_and_tolerancing_terms(&h.app, ["drawing.gdt", "drawing.datum"]);
+    }
+}
+
 #[test]
 fn quick_measurement_is_searchable_by_name_and_task() {
     let app = app();

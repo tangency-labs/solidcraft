@@ -1,5 +1,5 @@
-//! The Drawing workspace's GD&T tools (#26059): Feature Control Frame and Datum Feature, one tool
-//! each, in the Annotate tab's GD&T group.
+//! The Drawing workspace's PMI tools (#26059): Feature Control Frame and Datum Feature, one tool
+//! each, in the Annotate tab's PMI group.
 //!
 //! A new one is made in three steps, as the owner's spec has it: pick what it controls (a line of a
 //! view: an edge, or a curved face's outline; or a size dimension), place it on the sheet, then fill
@@ -955,11 +955,16 @@ fn datum_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
 fn standard_field(ui: &mut egui::Ui, standard: Standard, again: bool) -> Option<&'static str> {
     ui.separator();
     let rows = [
-        ui_kit::SearchChoice { value: "asme", label: tr!("ui.drawing_gdt.standard_asme"), aliases: &["ansi", "y14.5", "us"], ..Default::default() },
+        ui_kit::SearchChoice {
+            value: "asme",
+            label: tr!("ui.drawing_gdt.standard_asme"),
+            aliases: &["ansi", "y14.5", "us", "gd&t", "gdt"],
+            ..Default::default()
+        },
         ui_kit::SearchChoice {
             value: "iso",
             label: tr!("ui.drawing_gdt.standard_iso"),
-            aliases: &["1101", "5459", "en", "din"],
+            aliases: &["1101", "5459", "en", "din", "gps", "iso gps"],
             ..Default::default()
         },
     ];

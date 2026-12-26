@@ -899,7 +899,7 @@
   },
   {
     "id": 50,
-    "case": "Notes, GD&T and weld symbols",
+    "case": "Notes, tolerance frames, datums and weld symbols",
     "route": "annotation",
     "commands": [
       "note.add",
