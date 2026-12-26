@@ -2636,6 +2636,7 @@ mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
+mod sphere_pieces_join_refused_saved;
 mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
