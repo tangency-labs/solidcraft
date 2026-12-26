@@ -413,3 +413,136 @@ fn a_step_level_with_a_step_across_the_corner_moves() {
     let list = [wrong.join("\n"), refused.join("\n")].join("\n");
     assert!(wrong.is_empty() && right >= 232, "{sums}\n{list}");
 }
+
+/// Moves the wall `wall` of `start` (0: y = 0, 1: the leaning one) by `d` and gives the volume, or
+/// what is wrong.
+fn moved(start: &Body, slope: f64, z: f64, wall: usize, d: f64) -> Result<f64, String> {
+    let b = start.copy().unwrap();
+    let order = b.to_record().unwrap().1;
+    let at = [[10.0, 0.0, z], [30.0, 10.0 * slope, z]][wall];
+    let f = b.face_at(&order, at, 1e-3).unwrap().expect("a wall");
+    offset_faces(&b, &order, &[f], d).map_err(|e| e.to_string())?;
+    let report = b.check(CheckLevel::All).unwrap();
+    if !report.is_valid() {
+        return Err(report.text);
+    }
+    Ok(b.volume(1e-10).unwrap())
+}
+
+/// The part of tangency-labs/solidcraft#41176: 40 + 1.5 |x - 20| high, its first wall moved out 3.
+/// The walls then meet at x = 26. The part is 33 deep up to there and 30 + (x - 20) / 2 beyond:
+/// `33 (20 * 55 + 6 * 44.5) + 30576 = 36300 + 8811 + 30576 = 75687`. Its two halves are cut at
+/// equal distances from the old corner, 9 above and 9 below, and the lower cut left 54 mm3 out.
+#[test]
+fn a_steep_fold_stays_when_a_wall_beside_it_moves_out() {
+    let (flat, upper) = ([0.0, 0.0], [-1.5, 1.5]);
+    let got = moved(&part(-0.5, flat, upper), -0.5, 20.0, 0, 3.0).unwrap();
+    assert!((got - 75_687.0).abs() < 1e-4, "{got}");
+    let want = by_hand(-0.5, flat, upper, [3.0, 0.0]);
+    assert!((want - 75_687.0).abs() < 1e-9, "{want}");
+}
+
+/// Folds from 35 to 70 degrees each way beside walls that turn by 15 to 60 degrees, on one side of
+/// the corner, on both or falling through it, on a solid and as a pocket's, each wall moved both
+/// ways.
+#[test]
+fn a_steep_fold_beside_a_corner_stays_whichever_wall_moves() {
+    let tan = |degrees: f64| degrees.to_radians().tan();
+    let (top, flat) = (40.0, [0.0, 0.0]);
+    let folds = [
+        [-35.0, 35.0],
+        [-56.0, 56.0],
+        [-70.0, 70.0],
+        [0.0, 68.0],
+        [-68.0, 0.0],
+        [20.0, 60.0],
+        [-60.0, -20.0],
+    ];
+    let whole = 60.0 * 130.0 * 500.0;
+    let mut wrong = Vec::new();
+    for turn in [15.0, 26.565, 45.0, 60.0] {
+        let slope = -tan(turn);
+        for fold in folds {
+            let upper = fold.map(tan);
+            let solid = part_to(top, slope, flat, upper);
+            let plan = [[-10.0, -100.0], [50.0, -100.0], [50.0, BACK], [-10.0, BACK]];
+            let block = prism(&Plane::XY, &plan, -200.0, 300.0);
+            let pocket = boolean(block, solid.copy().unwrap(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            for d in [-2.0, -0.3, 0.3, 2.0] {
+                for (wall, side) in [[1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
+                    let what = format!("turn {turn}, fold {fold:?}, wall {wall} by {d}");
+                    let want = by_hand_to(top, slope, flat, upper, side.map(|s| s * d));
+                    match moved(&solid, slope, 20.0, wall, d) {
+                        Ok(got) if (got - want).abs() < 1e-8 * want => {}
+                        other => wrong.push(format!("{what}: {other:?}, not {want}")),
+                    }
+                    let want = whole - by_hand_to(top, slope, flat, upper, side.map(|s| -s * d));
+                    match moved(&pocket, slope, 20.0, wall, d) {
+                        Ok(got) if (got - want).abs() < 1e-8 * want => {}
+                        other => wrong.push(format!("pocket, {what}: {other:?}, not {want}")),
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Two steps of one block, up and down, that meet in a corner: x < 0 below a tread that rises
+/// towards the block's middle by `lean` degrees along x and y, and y < 0 above z = 0. The corner
+/// has two inside and two outside edges by turns too, and a fold as steep looks much like it. The
+/// tread is a prism's end, its walls upright, so moving it by `d` adds its area times `d`.
+#[test]
+fn a_leaning_step_is_no_fold() {
+    let mut wrong = Vec::new();
+    for lean in [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [0.0, 35.0],
+        [35.0, 15.0],
+        [45.0, 0.0],
+        [60.0, 0.0],
+        [0.0, 60.0],
+        [60.0, 30.0],
+        [30.0, 60.0],
+    ] {
+        let [p, q] = lean.map(|a: f64| a.to_radians().tan());
+        let long = (1.0 + p * p).sqrt();
+        let area = (1.0 + p * p + q * q).sqrt();
+        // x along the tread, y = normal x x
+        let tread = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(1.0 / long, 0.0, -p / long),
+            y: Vec3::new(-p * q / long / area, long / area, -q / long / area),
+        };
+        let plan =
+            |x: [f64; 2], y: [f64; 2]| [[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]];
+        let below = prism(&tread, &plan([-200.0, 200.0], [-200.0, 200.0]), -300.0, 0.0);
+        let low = prism(&Plane::XY, &plan([-10.0, 0.0], [-10.0, 10.0]), -60.0, 60.0);
+        let low = boolean(low, below, BooleanOp::Intersect).unwrap().unwrap();
+        let high = prism(&Plane::XY, &plan([-10.0, 10.0], [-10.0, 0.0]), 0.0, 60.0);
+        let steps = boolean(low, high, BooleanOp::Union).unwrap().unwrap();
+        // the tread's prism over y > 0 is 60 + 5 p - 5 q high in the middle
+        let was = 12_000.0 + 6_000.0 + 100.0 * (60.0 + 5.0 * p - 5.0 * q);
+        let got = steps.volume(1e-10).unwrap();
+        assert!((got - was).abs() < 1e-8 * was, "{lean:?}: {got}, not {was}");
+        for d in [-1.0, -0.2, 0.2, 1.0] {
+            let b = steps.copy().unwrap();
+            let order = b.to_record().unwrap().1;
+            let at = [-5.0, 5.0, 5.0 * p - 5.0 * q];
+            let f = b.face_at(&order, at, 1e-3).unwrap().expect("the tread");
+            let done = offset_faces(&b, &order, &[f], d);
+            let want = was + 100.0 * area * d;
+            let got = b.volume(1e-10).unwrap();
+            if done.is_err()
+                || !b.check(CheckLevel::All).unwrap().is_valid()
+                || (got - want).abs() > 1e-8 * want
+            {
+                wrong.push(format!("{lean:?} by {d}: {got}, not {want}, {done:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
