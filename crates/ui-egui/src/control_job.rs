@@ -228,6 +228,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Reads the whole text of every STEP file imported.
+    "annotation.graphics.list",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.

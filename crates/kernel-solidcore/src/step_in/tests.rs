@@ -4480,6 +4480,55 @@ fn ap242_tessellation_stands_in_for_an_exact_solid_that_cannot_be_read() {
     }
 }
 
+/// #36564: the annotations a saved view draws are no parts of the model. The import says how many
+/// there are in one line, not one line each, and lists no missing part for them. They keep their
+/// places in the reader's order, so a body index a design saved still finds the same body.
+#[test]
+fn ap242_drawn_annotations_are_counted_in_one_line_and_are_no_missing_parts() {
+    let frame = |id: u64, line: &str| {
+        let [call, set, lines] = [id, id + 1, id + 2];
+        format!(
+            "#{call}=TESSELLATED_ANNOTATION_OCCURRENCE('Flatness.{call}',(),#{set});\n#{set}=TESSELLATED_GEOMETRIC_SET('flatness',(#{lines}));\n\
+             #{lines}=TESSELLATED_CURVE_SET('',#780,({line}));\n"
+        )
+    };
+    let view = "#800=(CHARACTERIZED_OBJECT('','')CHARACTERIZED_REPRESENTATION()DRAUGHTING_MODEL()REPRESENTATION('Front',(#801,#810,#820,#830),#20));\n\
+        #801=CAMERA_MODEL_D3('Front',$,$);\n";
+    let loose = "#900=TESSELLATED_SHAPE_REPRESENTATION('',(#901),#20);\n#901=TESSELLATED_SHELL('Tray',(#781,#782),$);\n";
+    let plain = tessellated_plate(MILLIMETRES, BOX_SOLID);
+    let drawn = [view, &frame(810, "(1,2)"), &frame(820, "(2,3)"), &frame(830, "(3,4)")].concat();
+
+    let imp = step_import(&plain.replace(TAIL, &format!("{drawn}{TAIL}"))).unwrap();
+    let [warning] = imp.warnings.as_slice() else { panic!("{:?}", imp.warnings) };
+    assert!(warning.starts_with("the file draws 3 annotations") && warning.contains("no value or other data for 3 of them"), "{warning}");
+    let without = step_import(&plain).unwrap();
+    assert_eq!((imp.report.parts, imp.report.solids), (without.report.parts, without.report.solids));
+    assert_eq!(format!("{:?}", imp.tree), format!("{:?}", without.tree), "no node for them, and nothing left out");
+
+    // One that cannot be read is named in the same line.
+    let broken = step_import(&plain.replace(TAIL, &format!("{}{TAIL}", drawn.replace("((3,4))", "((3,99))")))).unwrap();
+    let [warning] = broken.warnings.as_slice() else { panic!("{:?}", broken.warnings) };
+    assert!(warning.starts_with("the file draws 2 annotations") && warning.contains("`Flatness.830` (#830): #832: tessellated index"), "{warning}");
+
+    // The part is body 0, the drawings 1 to 3, and the shell no product holds is body 4.
+    let text = plain.replace(TAIL, &format!("{drawn}{loose}{TAIL}"));
+    assert_eq!(step_import(&text).unwrap().bodies.len(), 2);
+    let tray = step_import_selection_shared(&text, Some(4)).unwrap();
+    assert_eq!((tray.bodies.len(), tray.bodies[0].name.as_str(), tray.warnings.len()), (1, "Tray", 0));
+    let error = step_import_selection_shared(&text, Some(2)).expect_err("a drawing is no body").to_string();
+    assert!(error.contains("body_index 2") && error.contains("the file draws"), "{error}");
+
+    // A product that lists a drawing, a solid that cannot be read and one that can: the solid left
+    // out is the first of the product's two. Its place says which stored body each one is, so the
+    // drawing takes none.
+    let broken = "#771=TESSELLATED_SOLID('',(#784),$);\n#784=COMPLEX_TRIANGULATED_FACE('',#780,4,(),$,(),(),((1,2,99)),());\n";
+    let text = plain.replace("'',(#770),#20)", "'',(#810,#771,#770),#20)").replace(TAIL, &format!("{drawn}{broken}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    let [node] = imp.tree.as_slice() else { panic!("{:?}", imp.tree) };
+    assert_eq!((node.bodies.as_slice(), node.items.as_slice()), (&[0][..], &[770][..]), "{:?}", imp.warnings);
+    assert_eq!(node.left_out, [LeftOut { at: 0, item: 771 }]);
+}
+
 #[test]
 fn hand_written_assembly() {
     let t = two_instance_assembly();

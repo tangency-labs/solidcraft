@@ -485,7 +485,12 @@ pub struct PmiRead {
     pub datums: usize,
     /// Feature control frames added.
     pub tolerances: usize,
-    /// Each datum, tolerance or dimension of the file not brought in, with why.
+    /// The annotations the file draws as lines and triangles, which are not brought in:
+    /// `annotation.graphics.list` says what each one is. Left out when it draws none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawings: Option<super::annotation_graphics::DrawingsCount>,
+    /// Each datum, tolerance or dimension of the file not brought in, and each drawing that cannot
+    /// be read, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_read: Vec<String>,
 }

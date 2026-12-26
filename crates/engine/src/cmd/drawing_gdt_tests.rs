@@ -2532,6 +2532,87 @@ fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
     assert!(refused(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true"));
 }
 
+/// #36564: the annotations a STEP file only draws are listed from the text the design keeps, with
+/// what each is linked to, and none of them counts as a tolerance. The sample block gets a view
+/// that shows a drawing of its flatness tolerance F1, a drawing the file holds no data for, a place
+/// without a drawing and a drawing with a wrong index.
+#[test]
+fn drawn_annotations_of_a_step_file_are_listed_and_are_never_tolerances() {
+    let sample = include_str!("../../../../docs/formats/samples/pmi-block.step");
+    let drawn = |id: u64, name: &str, lines: &str| {
+        let [set, curves] = [id + 1, id + 2];
+        format!(
+            "#{id}=TESSELLATED_ANNOTATION_OCCURRENCE('{name}',(),#{set});\n#{set}=TESSELLATED_GEOMETRIC_SET('flatness',(#{curves}));\n\
+             #{curves}=TESSELLATED_CURVE_SET('',#9000,({lines}));\n"
+        )
+    };
+    let entities = [
+        "#9000=COORDINATES_LIST('',3,((0.,0.,20.),(8.,0.,20.),(8.,0.,24.)));\n",
+        &drawn(9010, "Drawn F1", "(1,2),(2,3)"),
+        &drawn(9020, "Drawn only", "(1,2)"),
+        &drawn(9030, "Broken", "(1,4)"),
+        "#9040=ANNOTATION_PLACEHOLDER_OCCURRENCE('Placed',(),#9041,.ANNOTATION_TEXT.,1.);\n#9041=GEOMETRIC_SET('flatness',(#13));\n",
+        "#9050=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#225,#9060,#9010);\n#9051=DRAUGHTING_MODEL_ITEM_ASSOCIATION('','',#232,#9060,#9020);\n",
+        "#9060=(CHARACTERIZED_OBJECT('','')CHARACTERIZED_REPRESENTATION()DRAUGHTING_MODEL()REPRESENTATION('Top',(#9061,#9010,#9020,#9030,#9040),#9));\n\
+         #9061=CAMERA_MODEL_D3('Top',#13,$);\n#9070=ANNOTATION_PLANE('',(),#9071,(#9010));\n#9071=PLANE('',#9072);\n\
+         #9072=AXIS2_PLACEMENT_3D('',#9073,#9074,#9075);\n#9073=CARTESIAN_POINT('',(0.,0.,0.));\n#9074=DIRECTION('',(0.,-1.,0.));\n#9075=DIRECTION('',(1.,0.,0.));\n",
+    ]
+    .concat();
+    let end = "ENDSEC;\nEND-ISO-10303-21;";
+    let text = sample.replace(end, &format!("{entities}{end}"));
+    assert_ne!(text, sample);
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        json!({"path": path, "pmi": true})
+    };
+
+    let mut s = Session::default();
+    let before = run(&mut s, "file.insert_step", file("plain.step", sample));
+    assert!(before["pmi"].get("drawings").is_none(), "{before}");
+    let none = run(&mut s, "annotation.graphics.list", json!({}));
+    assert_eq!(none, json!({"drawings": [], "counts": {"drawn": 0, "without_data": 0, "place_only": 0}, "not_read": []}));
+
+    let mut s = Session::default();
+    let reply = run(&mut s, "file.insert_step", file("drawn.step", &text));
+    let pmi = &reply["pmi"];
+    assert_eq!((&pmi["datums"], &pmi["tolerances"]), (&before["pmi"]["datums"], &before["pmi"]["tolerances"]), "drawings add none: {reply}");
+    assert_eq!(pmi["drawings"], json!({"drawn": 2, "without_data": 1, "place_only": 1}), "{reply}");
+    let broken = "drawing `Broken` (#9030): #9032: tessellated index refers to a missing vertex";
+    assert_eq!(pmi["not_read"].as_array().unwrap().iter().filter(|l| *l == broken).count(), 1, "{reply}");
+    assert_eq!(reply["warnings"].as_array().map(Vec::len), Some(1), "{reply}");
+
+    // Saved and opened again, the design still has the text they are read from.
+    let saved = dir.path().join("drawn.sc");
+    run(&mut s, "file.save", json!({"path": saved}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": saved}));
+    let listed = run(&mut s, "annotation.list", json!({}))["items"].clone();
+    let list = run(&mut s, "annotation.graphics.list", json!({}));
+    assert_eq!(run(&mut s, "annotation.list", json!({}))["items"], listed);
+    assert_eq!(list["counts"], pmi["drawings"], "{list}");
+    assert_eq!(list["not_read"], json!([format!("import `pmi-block`: {broken}")]), "{list}");
+    let [f1, only, placed] = list["drawings"].as_array().unwrap().as_slice() else { panic!("{list}") };
+    assert_eq!((&f1["item"], &f1["name"], &f1["kind"], &f1["views"]), (&json!(9010), &json!("Drawn F1"), &json!("flatness"), &json!(["Top"])));
+    assert_eq!(f1["data"], json!([{"kind": "tolerance", "record": 225}]));
+    assert_eq!(f1["plane"], json!({"origin": [0.0, 0.0, 0.0], "normal": [0.0, -1.0, 0.0], "x": [1.0, 0.0, 0.0]}));
+    let size = json!({"points": 3, "min": [0.0, 0.0, 20.0], "max": [8.0, 0.0, 24.0], "size_mm": [8.0, 4.0]});
+    assert_eq!(f1["drawn"], size);
+    // Its face is the one the frame of the same tolerance is on.
+    let frame = listed.as_array().unwrap().iter().find(|i| i["kind"] == "frame" && i["text"].as_str().is_some_and(|t| t.starts_with('⏥'))).unwrap();
+    let [face] = f1["faces"].as_array().unwrap().as_slice() else { panic!("{f1}") };
+    let on = &frame["references"][0];
+    assert_eq!((&face["record"], &face["body"], &face["face"]), (&json!(208), &on["body"], &on["name"]), "{frame}");
+    assert_eq!((&only["name"], &only["data"], &only["faces"][0]["record"]), (&json!("Drawn only"), &json!([]), &json!(98)));
+    assert!(only["drawn"].get("size_mm").is_none(), "it is on no plane: {only}");
+    assert!(placed["name"] == "Placed" && placed.get("drawn").is_none() && placed["plane"].is_object(), "{placed}");
+
+    let import = f1["feature"].clone();
+    assert_eq!(run(&mut s, "annotation.graphics.list", json!({"feature": import})), list);
+    assert!(refused(&mut s, "annotation.graphics.list", json!({"feature": 987_654})).contains("must be the id of an Import feature"));
+}
+
 /// RFC 0025 S3: a datum and a frame on model edges are written on those edges: datum A's
 /// feature and the straightness frame's toleranced feature each have one usage, of an
 /// `EDGE_CURVE`, the frame's a different one from the datum's.
