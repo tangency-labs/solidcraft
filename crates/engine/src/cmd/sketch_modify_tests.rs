@@ -12,8 +12,8 @@ use solidcraft_kernel::api::{Vec3, curves::Curve as ExactCurve};
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, LinkSource, Shape, Sketch};
 
 use super::{
-    CHAIN_MEETS, CLOSING_TRIES, END_CELL, ENDPOINT_JOIN, TOL, chain, coincident_points, copy_through, find_point, involved_points, offset_leaves_out,
-    offset_pool, union_points,
+    BREAK_NEEDS_A_PLACE, BREAK_NEEDS_TWO_PLACES, BREAK_OR_POINTS, CHAIN_MEETS, CLOSING_TRIES, END_CELL, ENDPOINT_JOIN, TOL, chain, coincident_points,
+    copy_through, find_point, involved_points, offset_leaves_out, offset_pool, union_points,
 };
 use crate::{Result, Session};
 
@@ -11481,6 +11481,42 @@ fn break_cuts_a_3d_arc_a_hair_from_its_start() {
     }
     let cut = sk.wires.iter().find(|w| w.id == pieces[0]).unwrap().arc.unwrap().end;
     assert!((cut.x - 200.0).abs() < 1e-9 && (cut.y - 2e-6).abs() < 1e-7 && cut.z.abs() < 1e-12, "{cut:?}");
+}
+
+/// #38073: Break on a curve that nothing crosses said only "nothing to break at there". It says
+/// what the curve needs, and with that done the same pick splits it.
+#[test]
+fn break_on_a_curve_that_nothing_crosses_says_what_it_needs() {
+    let mut s = new_sketch();
+    let spline = ids(&run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 12], [25, 3], [40, 15]]}))["curves"])[0].clone();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points": [[0, -20], [40, -20]]}))["curves"])[0].clone();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "diameter": 20}))["curves"])[0].clone();
+    let refuse = |s: &mut Session, curve: &str, at: [f64; 2]| {
+        let before = s.doc.to_json();
+        let error = s.execute("sketch.break", &json!({"curve": curve, "at": at})).unwrap_err().to_string();
+        assert_eq!(s.doc.to_json(), before);
+        error
+    };
+    for (curve, at) in [(&spline, [20.0, 8.0]), (&line, [20.0, -20.0])] {
+        let error = refuse(&mut s, curve, at);
+        assert!(error.contains(BREAK_NEEDS_A_PLACE) && error.ends_with(BREAK_OR_POINTS), "{error}");
+    }
+    assert!(refuse(&mut s, &circle, [90.0, 0.0]).contains(BREAK_NEEDS_TWO_PLACES));
+    // One place is enough for an open curve; a closed one needs a second.
+    for on in [format!("on:{spline}:20,8"), format!("on:{line}:20,-20"), format!("on:{circle}:90,0")] {
+        run(&mut s, "sketch.point", json!({"point": on}));
+    }
+    assert!(refuse(&mut s, &circle, [80.0, 10.0]).contains(BREAK_NEEDS_TWO_PLACES));
+    run(&mut s, "sketch.point", json!({"point": format!("on:{circle}:70,0")}));
+    // No points given is another mistake: these curves have places to break at.
+    for curve in [&spline, &line, &circle] {
+        let error = s.execute("sketch.break", &json!({"curve": curve, "points": []})).unwrap_err().to_string();
+        assert!(!error.contains(BREAK_NEEDS_A_PLACE) && !error.contains(BREAK_NEEDS_TWO_PLACES), "{curve}: {error}");
+    }
+    for (curve, at) in [(spline, [30.0, 8.0]), (line, [30.0, -20.0]), (circle, [80.0, 10.0])] {
+        let result = run(&mut s, "sketch.break", json!({"curve": curve, "at": at}));
+        assert_eq!(ids(&result["curves"]).len(), 2, "{curve}: {result}");
+    }
 }
 
 /// What Break still refuses on a drawn 3D curve, each leaving the design and the undo history

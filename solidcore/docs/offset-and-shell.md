@@ -686,10 +686,6 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
   times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
   the offset's tolerances). A lost pocket that no point reaches still passes.
-  An inset asks this also for a body with a ball's zone in a round, and where it keeps a face for
-  fewer than half of the walls (`cavity::keeps_few_walls`): a merge can close only a sliver of the
-  hollow where a corner of a round's radius stands beside the hollow's end wall
-  (`a_shell_with_a_bulge_beside_the_hollows_end_wall_is_not_left_solid`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -719,8 +715,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
   a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
   thickened sheet's rim the segments are closed through the corner, where the two side walls end on
-  the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
-  faces whose surfaces face opposite ways chain into one polygon.
+  the straight lines to their offset edges' ends. Where one of the two faces' offsets ends short of
+  the other along their crease there, its edge was trimmed back and it has no segment: the stretch
+  cut off, which the other face's edge still runs along, bounds the same triangle
+  (`flat_walls_that_lean_differently_at_a_corner_thicken`, `solidcore-ops/src/offset/tests.rs`).
+  A face's segments are oriented by the input's face use, so faces whose surfaces face opposite ways chain into one polygon.
   In a local operation a flat face at most the tolerance wide, to rounding, closes to nothing here
   (`closes_to_nothing`): its short sides are squeezed out and the face is deleted. Where its two long
   sides are straight and do not coincide, the faces next to it are made to meet on its middle line
