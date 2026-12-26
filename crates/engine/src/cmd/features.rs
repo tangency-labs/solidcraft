@@ -2154,6 +2154,34 @@ fn show_volume(v: f64) -> String {
 
 type FaceProfile = (u64, Option<ProfileSel>, Option<String>);
 
+/// A piece an edit splits off later (a step moved, a value changed) is made of what its body was,
+/// as a piece of the step that first split it is: it takes the body's physical material and
+/// appearance, unless it has its own. `before` is the model and `doc` the design before the edit;
+/// a step the edit itself added has given its pieces theirs already. True when something was given.
+pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_doc::ModelState, doc: &solidcraft_doc::Document) -> bool {
+    let state = s.model.state();
+    let count = |st: &solidcraft_doc::ModelState| {
+        let mut n = std::collections::HashMap::<String, usize>::new();
+        for from in st.bodies.iter().filter_map(|b| b.split_from.clone()) {
+            *n.entry(from).or_default() += 1;
+        }
+        n
+    };
+    let had = count(before);
+    let now = count(&state);
+    let pieces: Vec<(String, String)> = state
+        .bodies
+        .iter()
+        .filter(|b| before.body(&b.name).is_none() && doc.feature(b.feature).is_some())
+        .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
+        // A renamed piece is new by name only: the body has no more pieces than it had.
+        .filter(|(_, from)| now.get(from) > had.get(from))
+        .collect();
+    let design = s.doc.clone();
+    carry_looks(s, &pieces);
+    !std::sync::Arc::ptr_eq(&design, &s.doc)
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
 /// already has its own (kept under its name from before) keeps it.

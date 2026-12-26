@@ -1554,6 +1554,39 @@ fn pieces_of_a_split_body_keep_its_material_and_appearance() {
     assert!(!s.doc.materials.contains_key("blk (1)") && !s.doc.appearances.bodies.contains_key("blk (1)"));
 }
 
+/// A cut that first splits its body when it is edited, after it was added, leaves pieces made of
+/// what the body was too: each takes the body's physical material and appearance. Before, the
+/// piece that appeared had neither, and was weighed as the default material.
+#[test]
+fn a_piece_an_edit_splits_off_later_keeps_the_bodys_material_and_appearance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+    run(&mut s, "material.assign", json!({"bodies": ["blk"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["blk"], "color": "#d01c1c"}));
+    // Above the block at first: the cut takes nothing and splits nothing.
+    let r = run(&mut s, "solid.box", json!({"corner": [-1, -15, 20], "length": 2, "width": 30, "height": 30, "body_name": "gap"}));
+    run(&mut s, "solid.combine", json!({"target": "blk", "tools": ["gap"], "operation": "cut"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let gap = r["feature"].clone();
+    run(&mut s, "timeline.edit", json!({"feature": gap, "set": {"corner": [-1, -15, -10]}}));
+    let check = |s: &Session, when: &str| {
+        let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(pieces, ["blk", "blk (1)"], "{when}");
+        assert_eq!(s.doc.materials.get("blk (1)").map(String::as_str), Some("Steel"), "{when}");
+        assert_eq!(s.doc.appearances.bodies.get("blk (1)"), s.doc.appearances.bodies.get("blk"), "{when}");
+    };
+    check(&s, "edited");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.doc.materials.contains_key("blk (1)") && !s.doc.appearances.bodies.contains_key("blk (1)"), "undone");
+    run(&mut s, "edit.redo", json!({}));
+    check(&s, "redone");
+    let path = std::env::temp_dir().join(format!("solidcraft-late-piece-{}.scraft", std::process::id()));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    let _ = std::fs::remove_file(&path);
+    check(&s, "reopened");
+}
+
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
 /// one that keeps the body's name first: the largest, at either end (the issue's bar and slot, here
 /// notched: the 95 × 20 × 10 − 80 = 18,920 mm³ part and a 3 × 20 × 10 = 600 mm³ offcut). A cut that
