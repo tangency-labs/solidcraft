@@ -6136,8 +6136,9 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
 
 /// #35904: the same operands union and intersect. The tube's side and the ball meet in two
 /// great circles (the cap's circle and its mirror image in the plane square to the path), taken
-/// exactly, so neither operation is refused: the union is the closed form of
-/// [`tilted_tube_and_ball`], and the intersection the two volumes less the union.
+/// exactly where the general way is refused or gives an impossible volume, so neither operation is
+/// refused: the union is the closed form of [`tilted_tube_and_ball`], and the intersection the two
+/// volumes less the union.
 #[test]
 fn a_ball_on_the_end_of_a_slightly_tilted_tube_unions_and_intersects() {
     all_fixes();
@@ -6153,7 +6154,17 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_unions_and_intersects() {
             (BooleanOp::Intersect, tube + 4.0 * PI / 3.0 - union),
         ] {
             let made = || boolean(body(key), body("ball"), op);
-            let r = session::settling_tilted_tubes(made, made, Result::is_ok);
+            // (as the app asks: the general way can give the tube alone as what the two share)
+            let ball = 4.0 * PI / 3.0;
+            let possible = |v: f64| match op {
+                BooleanOp::Union => v >= tube.max(ball) * (1.0 - 1e-4),
+                _ => v <= tube.min(ball) * (1.0 + 1e-4),
+            };
+            let r = session::settling_tilted_tubes(
+                made,
+                made,
+                |r| matches!(r, Ok(Some(b)) if possible(volume(b))),
+            );
             let r = match r {
                 Ok(Some(r)) => r,
                 Ok(None) => panic!("{deg}° {op:?}: empty"),
