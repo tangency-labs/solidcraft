@@ -19,7 +19,8 @@
 //!
 //! **Other faces inside the root** (solidcraft#21873: a socket, slots or a bore in a rod's
 //! end). Every face that is not beside a flank must lie inside the root land's cylinder,
-//! proved on its control hulls ([`within_cylinder`]). Such faces meet the thread's faces
+//! proved on its control hulls ([`within_cylinder`]). (A piece of a land that a loop splits
+//! off, with no flank beside it, stays a land.) Such faces meet the thread's faces
 //! nowhere, so the rod is its core, with those faces, and the ridge standing on the core's
 //! side between the caps. The ridge's inset is empty whatever the core holds, since only its
 //! own flanks bound it, and the core's inset lies inside the root's. So the cavity is again
@@ -44,6 +45,7 @@ use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
 use crate::offset::offset_faces::outward_normal;
 use crate::primitive::api_primitives::create_cylinder_on;
 use crate::query::api_queries::{brep_is_manifold_solid, face_bounding_box};
+use crate::surface::cone::Cone;
 use crate::surface::procedural_sweep::section_order::{parallel_cylinder_band, screw_meridian};
 use crate::sweep::screw::moved_screw_source;
 use crate::topology::brep::p5::{
@@ -105,7 +107,8 @@ pub(in crate::offset) fn rod_core(
         return Ok(None);
     }
     if rod.holds_faces {
-        return cut_core(k, body, &rod, open);
+        // A cut that fails shows no core: the ordinary offset runs, as for a failed reading.
+        return Ok(crate::error::ignored(cut_core(k, body, &rod, open))?.flatten());
     }
     let frame = Axis2Placement::new(
         rod.origin + rod.axis * rod.low.height,
@@ -133,17 +136,20 @@ pub(in crate::offset) fn rod_core(
 }
 
 /// The core of the rod `rod` of `body`, which has other faces inside its root (module docs):
-/// `body` cut by the root land's cylinder, run past the body both ways along the axis so that
-/// its ends meet nothing, and the pieces of the root's cylinder joined. So are the pieces of
-/// its rim on each cap, a circle of the root land's own arcs and the cut's between them, each
-/// held by its own curve: the core has no vertex where the thread's outline met the root.
-/// `open` (caps) is found again by each cap's plane. `None`, which leaves the body to the
-/// ordinary offset, where the cut fails, leaves no manifold solid or leaves a screw face, or
-/// where a cap's plane holds another face.
+/// `body` cut by the root land's cylinder, of the body's tolerance and run past the body both
+/// ways along the axis so that its ends meet nothing. Only the pieces of the root's cylinder
+/// are joined: every edge with another face beside it stays, and every vertex off those
+/// pieces, so the other faces are as they were. The pieces of the cylinder's rim on each cap,
+/// a circle of the root land's own arcs and the cut's between them, each held by its own
+/// curve, are joined where that grows no tolerance. `open` (caps) is found again by each
+/// cap's plane. `None`, which leaves the body to the ordinary offset, where the cut leaves
+/// another tolerance, no manifold solid or a screw face, or where an opened cap's plane holds
+/// another face.
 ///
 /// # Errors
 ///
-/// A cancellation or an unported step of the cut.
+/// Those of the cut, which [`rod_core`] takes as no core but for a cancellation or an
+/// unported step.
 fn cut_core(
     k: &mut Kernel,
     body: &Brep,
@@ -176,36 +182,76 @@ fn cut_core(
         rod.radial,
         rod.axis.cross(rod.radial),
     );
-    let cut = privately(k, |k| {
-        let cylinder = create_cylinder_on(k, &frame, rod.radius, 3.0 * length)?;
+    let tolerance = body.tolerance();
+    // a piece of the root's cylinder: the other faces lie inside it, so none has its radius
+    let on_root = |b: &Brep, f: FaceId| -> Result<bool> {
+        Ok(b.face(f)?.surface.as_ref().is_some_and(|surface| {
+            matches!(
+                surface.kind(),
+                SurfaceKind::Cone(cone)
+                    if cone.is_cylinder() && cone.canonical().radius == rod.radius
+            )
+        }))
+    };
+    let mut core = privately(k, |k| {
+        let mut cylinder = create_cylinder_on(k, &frame, rod.radius, 3.0 * length)?;
+        bp2::set_tolerance(k, &mut cylinder, tolerance, false, true)?;
         let source = body.clone_standing_for_self_keeping_definitions()?;
         let mut core = boolean_intersection(k, source, cylinder)?;
-        remove_topological_edges_and_vertices(k, &mut core, None, None)?;
-        let mut rims = Vec::new();
-        for v in bp1::vertices(&core, None)? {
+        let mut keep_edges = Vec::new();
+        let mut beside_root = BTreeSet::new();
+        for e in bp1::edges(&core, None)? {
             k.check_cancelled(OP)?;
-            let vertex = core.vertex(v)?;
-            let from = vertex.point - rod.origin;
-            let height = rod.axis.dot(from);
-            let across = (from - rod.axis * height).length();
-            let near = body.tolerance() + vertex.tolerance;
-            let on_cap =
-                (height - rod.low.height).abs() <= near || (height - rod.high.height).abs() <= near;
-            if on_cap && (across - rod.radius).abs() <= near {
-                rims.push(v);
+            let (mut any, mut all) = (false, true);
+            for f in edge::faces(&core, e, None)? {
+                if on_root(&core, f)? {
+                    any = true;
+                } else {
+                    all = false;
+                }
+            }
+            if !all {
+                keep_edges.push(e);
+            }
+            if any {
+                beside_root.extend(edge::vertices(&core, e, None)?.into_iter().flatten());
             }
         }
+        let mut keep_vertices = bp1::vertices(&core, None)?;
+        keep_vertices.retain(|v| !beside_root.contains(v));
+        remove_topological_edges_and_vertices(
+            k,
+            &mut core,
+            Some(&keep_edges),
+            Some(&keep_vertices),
+        )?;
+        let mut rims = BTreeSet::new();
+        for cap in [rod.low.face, rod.high.face] {
+            let Some(found) = plane(body, cap)?.map(|p| match_plane(&core, p)) else {
+                continue;
+            };
+            let Some(face) = found? else {
+                continue;
+            };
+            for e in face_edges(&core, face)? {
+                k.check_cancelled(OP)?;
+                for other in edge::faces(&core, e, None)? {
+                    if other != face && on_root(&core, other)? {
+                        rims.extend(edge::vertices(&core, e, None)?.into_iter().flatten());
+                    }
+                }
+            }
+        }
+        let rims: Vec<_> = rims.into_iter().collect();
         remove_topological_joins_between_curves(k, &mut core, &rims)?;
         Ok(core)
-    });
-    let Some(mut core) = crate::error::ignored(cut)? else {
-        return Ok(None);
-    };
+    })?;
     core.refresh_cached_topology();
-    if !brep_is_manifold_solid(&core)? {
+    if core.tolerance() != tolerance || !brep_is_manifold_solid(&core)? {
         return Ok(None);
     }
     for f in bp1::faces(&core, None)? {
+        k.check_cancelled(OP)?;
         let screw = core.face(f)?.surface.as_ref().map(Surface::kept_sweep);
         if !matches!(screw, Some(None)) {
             return Ok(None);
@@ -225,6 +271,55 @@ fn cut_core(
         openings.push(found);
     }
     Ok(Some((core, openings)))
+}
+
+/// Face `id` of `body` as a land of the rod about `origin` along `axis`, inset by `t`: a
+/// cylinder about the screw axis that faces away from it. `None` for any other cylinder or
+/// cone: one that faces the axis bounds a bore or the inside of a coil.
+fn land(
+    k: &Kernel,
+    body: &Brep,
+    id: FaceId,
+    cone: &Cone,
+    (origin, axis): (Point3, Vec3),
+    t: f64,
+) -> Result<Option<Land>> {
+    let budget = body.tolerance() * 1e-3;
+    let Some(band) = parallel_cylinder_band(cone, origin, axis, budget)? else {
+        return Ok(None);
+    };
+    let Some((at, normal)) = outward_normal(k, body, id)? else {
+        return Ok(None);
+    };
+    let out = at - origin;
+    if normal.dot(out - axis * axis.dot(out)) <= 0.0 {
+        return Ok(None);
+    }
+    let radius = cone.canonical().radius;
+    if !(band.circle_radius.lo <= radius && radius <= band.circle_radius.hi) {
+        return Ok(None);
+    }
+    // The radius along a fixed ray moves with the circle's by R / sqrt(R^2 - e^2)
+    // at most, e the distance between the two axes: the most at the least R.
+    let e = (Ivl::from(band.radius.hi) - Ivl::from(band.circle_radius.lo))
+        .hi
+        .max(0.0);
+    let least = Ivl::from((band.circle_radius - Ivl::from(t)).lo);
+    if least.lo <= e {
+        return Ok(None);
+    }
+    let root = (least * least - Ivl::from(e) * Ivl::from(e)).sqrt();
+    let gain = Ivl::new(1.0, (least / root).hi.max(1.0));
+    Ok(Some(Land {
+        face: id,
+        nominal: [radius, radius - t],
+        radius: Affine {
+            origin: band.radius,
+            rate: Ivl::from(-t) * gain,
+        },
+        radius_by_angle: band.radius_by_angle,
+        radius_by_height: 0.0,
+    }))
 }
 
 /// Reads `body` as a threaded rod (module docs) and proves that its inset by `t` keeps nothing
@@ -250,8 +345,9 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
     let mut walls: Vec<(FaceId, Surface)> = Vec::new();
     let mut lands = Vec::new();
     let mut caps = Vec::new();
-    let mut inside = Vec::new();
+    let mut others = Vec::new();
     for &id in &faces {
+        k.check_cancelled(OP)?;
         let Some(surface) = body.face(id)?.surface.as_ref() else {
             return Ok(None);
         };
@@ -260,7 +356,7 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
             continue;
         }
         if !beside.contains(&id) {
-            inside.push(id);
+            others.push(id);
             continue;
         }
         match surface.kind_with_nurb(k)? {
@@ -275,47 +371,32 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
                 caps.push((cap.normal.dot(axis) > 0.0, Cap { face: id, height }));
             }
             SurfaceKind::Cone(cone) => {
-                let budget = body.tolerance() * 1e-3;
-                let Some(band) = parallel_cylinder_band(cone, origin, axis, budget)? else {
+                let Some(piece) = land(k, body, id, cone, (origin, axis), t)? else {
                     return Ok(None);
                 };
-                // a land of the rod faces away from its axis; one that faces it bounds a bore
-                // or the inside of a coil
-                let Some((at, normal)) = outward_normal(k, body, id)? else {
-                    return Ok(None);
-                };
-                let out = at - origin;
-                if normal.dot(out - axis * axis.dot(out)) <= 0.0 {
-                    return Ok(None);
-                }
-                let radius = cone.canonical().radius;
-                if !(band.circle_radius.lo <= radius && radius <= band.circle_radius.hi) {
-                    return Ok(None);
-                }
-                // The radius along a fixed ray moves with the circle's by R / sqrt(R^2 - e^2)
-                // at most, e the distance between the two axes: the most at the least R.
-                let e = (Ivl::from(band.radius.hi) - Ivl::from(band.circle_radius.lo))
-                    .hi
-                    .max(0.0);
-                let least = Ivl::from((band.circle_radius - Ivl::from(t)).lo);
-                if least.lo <= e {
-                    return Ok(None);
-                }
-                let root = (least * least - Ivl::from(e) * Ivl::from(e)).sqrt();
-                let gain = Ivl::new(1.0, (least / root).hi.max(1.0));
-                lands.push(Land {
-                    face: id,
-                    nominal: [radius, radius - t],
-                    radius: Affine {
-                        origin: band.radius,
-                        rate: Ivl::from(-t) * gain,
-                    },
-                    radius_by_angle: band.radius_by_angle,
-                    radius_by_height: 0.0,
-                });
+                lands.push(piece);
             }
             _ => return Ok(None),
         }
+    }
+    // A piece of a land with no flank beside it (a land that a loop splits) is a land as
+    // before: a cylinder that reads as one at the radius of a land beside a flank. Every
+    // other face must lie inside the root.
+    let mut inside = Vec::new();
+    for id in others {
+        k.check_cancelled(OP)?;
+        let Some(surface) = body.face(id)?.surface.as_ref() else {
+            return Ok(None);
+        };
+        if let SurfaceKind::Cone(cone) = surface.kind_with_nurb(k)? {
+            if let Some(piece) = land(k, body, id, cone, (origin, axis), t)? {
+                if lands.iter().any(|known| known.nominal == piece.nominal) {
+                    lands.push(piece);
+                    continue;
+                }
+            }
+        }
+        inside.push(id);
     }
     let (low, high) = match caps.as_slice() {
         [(false, low), (true, high)] | [(true, high), (false, low)] => (*low, *high),
@@ -336,10 +417,9 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
         return Ok(None);
     };
     // the other faces lie inside the root land's least radius about the screw axis, clear of
-    // it by the body's tolerance, so none touches a face of the thread
-    let within = inner.radius.origin.lo - body.tolerance();
+    // it by their tolerances, so none touches a face of the thread
     for &id in &inside {
-        if !within_cylinder(k, body, id, origin, axis, within)? {
+        if !within_cylinder(k, body, id, origin, axis, inner.radius.origin.lo)? {
             return Ok(None);
         }
     }
@@ -398,4 +478,115 @@ fn consumed_rod(k: &Kernel, body: &Brep, t: f64) -> Result<Option<Core>> {
         high,
         holds_faces: !inside.is_empty(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boolean::api_brep::boolean_difference;
+    use crate::curve::curve::Curve;
+    use crate::kernel::CancelToken;
+    use crate::mass::integrator::properties::brep_volume_default;
+    use crate::primitive::api_curves::create_line_segment;
+    use crate::primitive::api_primitives::create_cylinder;
+    use crate::sweep::screw::screw_sweep;
+    use std::f64::consts::PI;
+
+    const PITCH: f64 = 1.25;
+    const WALL: f64 = 0.875;
+
+    /// The root radius of the basic M8 x 1.25 profile (ISO 68-1): `4 - 5 sqrt(3) / 16 P`.
+    fn root() -> f64 {
+        4.0 - 5.0 * 3f64.sqrt() / 16.0 * PITCH
+    }
+
+    /// An M8 x 1.25 rod, 10 long up the z axis from the origin, grooved as the Thread feature
+    /// cuts it (the basic profile, `P / 4` wide at the root, its flanks 30 degrees off the
+    /// radial, from a pitch before the rod to a pitch past it), with a hole of radius 1, three
+    /// deep, in its top.
+    fn bored_rod(k: &mut Kernel) -> Brep {
+        let (root, outer) = (root(), 4.05);
+        let half = |r: f64| PITCH / 8.0 + (r - root) / 3f64.sqrt();
+        let at = |r: f64, z: f64| Point3::new(r, 0.0, z - PITCH);
+        let c = [
+            at(root, -half(root)),
+            at(outer, -half(outer)),
+            at(outer, half(outer)),
+            at(root, half(root)),
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::from(create_line_segment(c[i], c[(i + 1) % 4]).unwrap()))
+            .collect();
+        let start = Point3::new(0.0, 0.0, -PITCH);
+        let groove = screw_sweep(k, &profile, start, Vec3::Z, PITCH, 10.0, 1e-4).unwrap();
+        let rod = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 4.0, 10.0).unwrap();
+        let threaded = boolean_difference(k, rod, groove).unwrap();
+        let hole = create_cylinder(k, Point3::new(0.0, 0.0, 7.0), 1.0, 4.0).unwrap();
+        boolean_difference(k, threaded, hole).unwrap()
+    }
+
+    /// The face of `b` on the plane at `height` up the z axis, facing `up` or down.
+    fn flat(b: &Brep, height: f64, up: bool) -> FaceId {
+        let found: Vec<FaceId> = bp1::faces(b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                plane(b, f)
+                    .unwrap()
+                    .is_some_and(|p| (p.origin.z - height).abs() < 1e-9 && (p.normal.z > 0.0) == up)
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "one face at height {height}");
+        found[0]
+    }
+
+    /// solidcraft#21873: the core of the bored rod is the cylinder of the root radius with the
+    /// same hole. It has five faces (its side, two caps, the hole's wall and floor), six edges
+    /// (a seam and two circles for each of the two cylinders; the hole's upper circle lies in
+    /// the top cap) and four vertices (the seams' ends), and its volume is
+    /// `pi R^2 10 - pi 1^2 3`. An opened cap is found again on the core. The hole's floor is
+    /// no cap: opened, it leaves the rod to the ordinary offset.
+    #[test]
+    fn a_bored_rods_core_is_cut_by_its_root() {
+        let mut k = Kernel::default();
+        let rod = bored_rod(&mut k);
+        let (bottom, top, floor) = (
+            flat(&rod, 0.0, false),
+            flat(&rod, 10.0, true),
+            flat(&rod, 7.0, true),
+        );
+        let (mut core, openings) = rod_core(&mut k, &rod, &[], WALL).unwrap().unwrap();
+        assert!(openings.is_empty());
+        assert_eq!(bp1::faces(&core, None).unwrap().len(), 5);
+        assert_eq!(bp1::edges(&core, None).unwrap().len(), 6);
+        assert_eq!(bp1::vertices(&core, None).unwrap().len(), 4);
+        let want = PI * root() * root() * 10.0 - PI * 3.0;
+        let volume = brep_volume_default(&k, &mut core, 1e-10).unwrap();
+        assert!((volume - want).abs() < 1e-9 * want, "{volume}, {want}");
+        for (cap, height, up) in [(bottom, 0.0, false), (top, 10.0, true)] {
+            let (core, openings) = rod_core(&mut k, &rod, &[cap], WALL).unwrap().unwrap();
+            assert_eq!(openings, [flat(&core, height, up)]);
+        }
+        assert!(rod_core(&mut k, &rod, &[floor], WALL).unwrap().is_none());
+        // a wall that leaves some of the ridge (0.9375 wide at the root, used up from 0.812)
+        assert!(rod_core(&mut k, &rod, &[], 0.5).unwrap().is_none());
+    }
+
+    /// solidcraft#21873: the reading and the cut poll the cancel token for each face. The
+    /// reading alone polls it twice for each face of the rod, so a token that cancels at the
+    /// first poll, past one round of the faces and past two all stop the work.
+    #[test]
+    fn a_cancelled_kernel_stops_the_core_of_a_bored_rod() {
+        let mut k = Kernel::default();
+        let rod = bored_rod(&mut k);
+        let faces = bp1::faces(&rod, None).unwrap().len() as u64;
+        for polls in [0, faces + 1, 2 * faces + 1] {
+            k.set_cancel_token(CancelToken::after_polls(polls));
+            let stopped = rod_core(&mut k, &rod, &[], WALL);
+            assert!(
+                stopped.is_err_and(|e| e.is_cancelled()),
+                "after {polls} polls"
+            );
+        }
+    }
 }
