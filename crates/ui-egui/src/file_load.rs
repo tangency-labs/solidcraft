@@ -5570,9 +5570,9 @@ M30
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn provisional_picture_renders_without_adopting_cached_meshes() {
-        if !crate::gpu::test_picture_renderer() {
+        let Some(_renderer) = crate::gpu::test_picture_renderer() else {
             return;
-        }
+        };
         let preview = solidcraft_engine::io::DesignPreview {
             meshes: vec![solidcraft_engine::doc::MeshData {
                 name: "Saved triangle".into(),

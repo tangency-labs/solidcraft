@@ -2682,12 +2682,10 @@ mod tests {
     fn export_animation_saves_the_dialogs_study_as_a_gif() {
         // Drawn as the CLI draws (the headless device), as scenario shots are.
         #[cfg(not(target_arch = "wasm32"))]
-        if solidcraft_engine::capture::installed().is_none() {
-            solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
-                let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
-                Ok(solidcraft_engine::capture::Picture { rgba, renderer })
-            }));
-        }
+        let _renderer = solidcraft_engine::capture::TestRenderer::install(std::sync::Arc::new(|scene, cam, w, h| {
+            let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
+            Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+        }));
         let mut h = crate::scenario::Harness::new();
         for (name, x) in [("A", 0), ("B", 30)] {
             h.app.run("component.activate", json!({"component": "root"})).unwrap();
@@ -2787,20 +2785,11 @@ mod tests {
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("cut.gif").to_string_lossy().into_owned())))));
         h.frames(2);
-        // Other tests install their renderers for the whole process without a lock
-        // (`test_picture_renderer`), so one may replace this one during the export; then the
-        // export runs again. A frame this renderer saw is still the export's own scene.
-        let mut drawn = Vec::new();
-        for _ in 0..5 {
-            solidcraft_engine::capture::install(Arc::clone(&mine));
-            h.step(&json!({"widget": "Export Animation…"})).unwrap();
-            h.frames(3);
-            assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
-            drawn = std::mem::take(&mut *seen.lock().unwrap());
-            if !drawn.is_empty() && solidcraft_engine::capture::installed().is_some_and(|r| Arc::ptr_eq(&r, &mine)) {
-                break;
-            }
-        }
+        let _renderer = solidcraft_engine::capture::TestRenderer::install(mine);
+        h.step(&json!({"widget": "Export Animation…"})).unwrap();
+        h.frames(3);
+        assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
+        let drawn = std::mem::take(&mut *seen.lock().unwrap());
         assert!(!drawn.is_empty(), "no frame drawn");
         assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
     }

@@ -7408,7 +7408,7 @@ mod tests {
     /// #9449: a 3MF export carries a picture of the part as its package thumbnail.
     #[test]
     fn a_3mf_export_carries_the_design_thumbnail() {
-        crate::capture::install_test_renderer();
+        let _renderer = crate::capture::install_test_renderer();
         let mut s = Session::default();
         // Headless, as from the CLI: nothing has drawn the bodies, so their display meshes are cold.
         s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
@@ -12642,7 +12642,7 @@ Shape { geometry Box { size 2 2 2 } }",
     #[test]
     fn save_and_save_as_keep_the_model_unless_opted_out() {
         // Thumbnails are drawn by the renderer the host installs.
-        crate::capture::install_test_renderer();
+        let _renderer = crate::capture::install_test_renderer();
         let mut session = Session::new(Document::new("Cache opt-in"));
         session.execute("solid.box", &json!({"length":10,"width":20,"height":30})).unwrap();
         let world = session.world_state().unwrap();

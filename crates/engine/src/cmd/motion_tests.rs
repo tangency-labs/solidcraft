@@ -2167,7 +2167,7 @@ fn an_animation_has_the_frames_and_the_size_asked_for() {
     assert_eq!(names, ["frame-0001.png", "frame-0002.png", "notes.txt"]);
     assert_eq!(*s.doc, *before, "the design is not changed");
     // Through the registry, with the renderer the host installed.
-    crate::capture::install_test_renderer();
+    let _renderer = crate::capture::install_test_renderer();
     let r = run(&mut s, "motion.export_animation", json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 2, "width": 16, "height": 16}));
     assert_eq!(r["frames"], 2, "{r}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -2298,7 +2298,7 @@ fn an_exploded_view_animates_apart_and_back_without_moving_the_design() {
     // The design keeps its placements, the view shown, its history and its saved state.
     assert_eq!((&*s.doc, &s.pending_moves, s.undo.len()), (&*doc, &pending, undo));
     // Through the registry too.
-    crate::capture::install_test_renderer();
+    let _renderer = crate::capture::install_test_renderer();
     let r = run(
         &mut s,
         "motion.export_animation",

@@ -2442,6 +2442,8 @@ mod tests {
     /// entries, document, echo and status line.
     #[test]
     fn an_agents_save_is_written_on_the_save_worker_and_answered_as_on_the_window_thread() {
+        // The two files' thumbnails are compared: one renderer draws both (#41068).
+        let _renderer = solidcraft_engine::capture::TestRenderer::hold();
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();

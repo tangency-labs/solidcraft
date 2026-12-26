@@ -82,6 +82,7 @@ fn save_frame(h: &mut Harness, textures: &mut HashMap<TextureId, ColorImage>, mu
 fn joint_move_has_readable_rotation_and_translation_in_both_themes() {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/joint-move-review");
     std::fs::create_dir_all(&dir).unwrap();
+    let _renderer = solidcraft_engine::capture::TestRenderer::hold();
     solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
     for dark in [false, true] {
         for (kind, name) in [("revolute", "rotation"), ("slider", "translation"), ("cylindrical", "combined")] {
