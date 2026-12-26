@@ -4272,16 +4272,82 @@ fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
     let top_riser = world(25.0, 0.0, 10.0);
     let foot = world(25.0, 0.0, 5.0);
 
-    let has_triangular_plane = |b: &Body| {
+    let has_facet_through = |b: &Body, expected: [[f64; 3]; 3]| {
         let (record, _) = b.to_record().unwrap();
         record.faces.iter().any(|face| {
             let [Loop::Edges { edges }] = face.loops.as_slice() else {
                 return false;
             };
-            matches!(face.surface, Surface::Plane { .. }) && edges.len() == 3
+            if !matches!(face.surface, Surface::Plane { .. }) || edges.len() != 3 {
+                return false;
+            }
+            let starts = edges.iter().map(|edge| {
+                let [start, end] = record.edges[edge.edge as usize].vertices;
+                let vertex = if edge.forward { start } else { end };
+                record.vertices[vertex as usize].point
+            });
+            expected.iter().all(|p| {
+                starts
+                    .clone()
+                    .any(|q| q.iter().zip(p).all(|(q, p)| (q - p).abs() < 1e-6))
+            })
+        })
+    };
+    // On the horizontal plane (facing +Z), both horizontal edges set back by `d1`, crossing at
+    // `r = 20 + d1`, `|t| = d1`. On the vertical walls they set back by `d2` (for `Angle`,
+    // `d2 = d1 * tan(angle)` since the horizontal plane and vertical wall meet at 90°).
+    // On the vertical edge between the cylinder `r = 20` and the riser `t = 0`, both faces are
+    // vertical, so either face may be first: for `Distance`, the two setbacks are `(d1, d2)` in
+    // either order; for `Angle`, the ray leaves the first face at `angle` from its tangent at
+    // distance `d1` and meets the second face.
+    let crossings = |d1: f64,
+                     second: ChamferSecond,
+                     z_horiz: f64,
+                     t_sign: f64,
+                     z_cyl_sign: f64,
+                     z_riser_sign: f64| {
+        let x_horiz = (400.0 + 40.0 * d1).sqrt();
+        let d2 = match second {
+            ChamferSecond::Distance(d) => d,
+            ChamferSecond::Angle(a) => d1 * a.tan(),
+        };
+        let z_cyl = z_horiz + z_cyl_sign * d2;
+        let z_riser = z_horiz + z_riser_sign * d2;
+        let pairs: [([f64; 2], f64); 2] = match second {
+            ChamferSecond::Distance(d) => [(d1, d), (d, d1)].map(|(u_cyl, u_riser)| {
+                let inset = (u_cyl * u_cyl) / 40.0;
+                (
+                    [20.0 - inset, (u_cyl * u_cyl - inset * inset).sqrt()],
+                    20.0 + u_riser,
+                )
+            }),
+            ChamferSecond::Angle(a) => {
+                // Riser first: ray from (20 + d1, 0) at angle `a` meets cylinder `x^2 + t^2 = 400`.
+                let x0 = 20.0 + d1;
+                let (sa, ca) = a.sin_cos();
+                let disc = (x0 * ca).powi(2) - (x0 * x0 - 400.0);
+                let s = x0 * ca - disc.sqrt();
+                let riser_first = ([x0 - s * ca, s * sa], x0);
+                // Cylinder first: ray from chord `d1` on cylinder at `a` from tangent meets `t = 0`.
+                let inset = (d1 * d1) / 40.0;
+                let cx = 20.0 - inset;
+                let ct = (d1 * d1 - inset * inset).sqrt();
+                let phi = ct.atan2(cx);
+                let rx = cx + ct * (phi + a).tan();
+                let cyl_first = ([cx, ct], rx);
+                [riser_first, cyl_first]
+            }
+        };
+        pairs.map(|([cx, ct], rx)| {
+            [
+                world(x_horiz, t_sign * d1, z_horiz),
+                world(cx, ct, z_cyl),
+                world(rx, 0.0, z_riser),
+            ]
         })
     };
 
+    let d1 = 1.5_f64;
     for second in [
         ChamferSecond::Distance(0.75),
         ChamferSecond::Angle(30.0_f64.to_radians()),
@@ -4298,7 +4364,7 @@ fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
         chamfer_sides_facing_with_corner(
             &top,
             &top_edges,
-            1.5,
+            d1,
             second,
             up,
             Contract::Proved,
@@ -4307,9 +4373,10 @@ fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
         .unwrap();
         let report = top.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "top {second:?}: {}", report.text);
+        let top_expected = crossings(d1, second, 10.0, 1.0, -1.0, -1.0);
         assert!(
-            has_triangular_plane(&top),
-            "top {second:?}: no triangular facet"
+            top_expected.iter().any(|&pts| has_facet_through(&top, pts)),
+            "top {second:?}: no planar facet through {top_expected:?}"
         );
 
         // Step foot (2 convex edges on cylinder + 1 concave edge between planes)
@@ -4324,7 +4391,7 @@ fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
         chamfer_sides_facing_with_corner(
             &step,
             &foot_edges,
-            1.5,
+            d1,
             second,
             up,
             Contract::Proved,
@@ -4333,9 +4400,12 @@ fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
         .unwrap();
         let report = step.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "foot {second:?}: {}", report.text);
+        let foot_expected = crossings(d1, second, 5.0, -1.0, -1.0, 1.0);
         assert!(
-            has_triangular_plane(&step),
-            "foot {second:?}: no triangular facet"
+            foot_expected
+                .iter()
+                .any(|&pts| has_facet_through(&step, pts)),
+            "foot {second:?}: no planar facet through {foot_expected:?}"
         );
     }
 
@@ -4351,7 +4421,7 @@ fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
     chamfer_sides_facing_with_corner(
         &joined,
         &foot_edges,
-        1.5,
+        d1,
         ChamferSecond::Distance(0.75),
         up,
         Contract::Proved,
@@ -4360,8 +4430,11 @@ fn cylindrical_step_top_and_foot_asymmetric_chamfers_take_the_facet() {
     .unwrap();
     let report = joined.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "joined foot: {}", report.text);
+    let joined_expected = crossings(d1, ChamferSecond::Distance(0.75), 5.0, -1.0, -1.0, 1.0);
     assert!(
-        has_triangular_plane(&joined),
-        "joined foot: no triangular facet"
+        joined_expected
+            .iter()
+            .any(|&pts| has_facet_through(&joined, pts)),
+        "joined foot: no planar facet through {joined_expected:?}"
     );
 }
