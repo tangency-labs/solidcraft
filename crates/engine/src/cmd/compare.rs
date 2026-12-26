@@ -306,7 +306,7 @@ enum CutFailure {
 
 /// Whether the work running on this thread was cancelled by whoever waits for it: the token over
 /// it (a design closing, a job's Cancel) or the watch over it (an agent's request cancelled).
-fn caller_cancelled() -> bool {
+pub(crate) fn caller_cancelled() -> bool {
     solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
 }
 
@@ -315,7 +315,7 @@ fn caller_cancelled() -> bool {
 /// as `f` does, joined before this returns. With `f`'s answer, whether the time ran out. A zero
 /// `limit` stops the work before it starts; with no thread to time it, the work runs unlimited.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+pub(crate) fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
     use std::sync::mpsc;
     let timer = solidcraft_kernel::Stop::new();
     if limit.is_zero() {
@@ -349,7 +349,7 @@ pub(super) fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool
 
 /// The browser has no threads to time the work with: only the work budget bounds it.
 #[cfg(target_arch = "wasm32")]
-pub(super) fn within_time<R>(_: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+pub(crate) fn within_time<R>(_: Duration, f: impl FnOnce() -> R) -> (R, bool) {
     (f(), false)
 }
 
