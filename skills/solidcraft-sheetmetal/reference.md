@@ -65,7 +65,8 @@ name. When you omit `name`, the command returns the last bend's feature ID and n
 
 Without `body`, a feature goes on the one sheet its pick lies on, or lies nearest to: the active
 component's own first, then a sheet of a component inside it. Where two of those fit, it is refused
-and names them: give `body`.
+and names them: give `body`. A fold or a jog whose line lies on two sheets goes on the one `fixed`
+is on, else on the one that alone holds more than half of the line.
 
 ### `sheet.unfold`, `sheet.refold`, `sheet.convert`, `sheet.perforate`
 - `sheet.unfold {"body":"..."}` unfolds every bend; `sheet.refold` folds it back.

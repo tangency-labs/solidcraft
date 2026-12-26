@@ -985,8 +985,9 @@ pub struct FoldParams {
     /// Fold the other way. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
-    /// The sheet metal body. Default: the one sheet with a flat face the line lies on. Needed where
-    /// it lies on two.
+    /// The sheet metal body. Default: the sheet with a flat face the line lies on; of several, the
+    /// one `fixed` is on, else the one that alone holds more than half of the line. Needed where
+    /// that leaves two.
     #[serde(default)]
     pub body: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1039,8 +1040,9 @@ pub struct JogParams {
     /// Step the other way. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
-    /// The sheet metal body. Default: the one sheet with a flat face the line lies on. Needed where
-    /// it lies on two.
+    /// The sheet metal body. Default: the sheet with a flat face the line lies on; of several, the
+    /// one `fixed` is on, else the one that alone holds more than half of the line. Needed where
+    /// that leaves two.
     #[serde(default)]
     pub body: Option<String>,
     #[serde(flatten, deserialize_with = "feature_common")]

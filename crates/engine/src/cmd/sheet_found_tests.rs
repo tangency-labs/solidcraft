@@ -38,8 +38,8 @@ fn changed(s: &mut Session, id: &str, p: Value) -> Value {
 fn refused_until_named(s: &mut Session, id: &str, p: Value, bodies: [&str; 2]) {
     let before = s.doc.features.len();
     let refused = s.execute(id, &p).unwrap_err().to_string();
-    let both = format!("this fits 2 sheet metal bodies, {} and {}: pick one as its `body`", bodies[0], bodies[1]);
-    assert!(refused.contains(&both), "{id}: {refused}");
+    let both = format!("this fits 2 sheet metal bodies, {} and {}: ", bodies[0], bodies[1]);
+    assert!(refused.contains(&both) && refused.ends_with("`body`"), "{id}: {refused}");
     assert_eq!(s.doc.features.len(), before, "{id}: the refused feature is not kept");
     let mut named = p;
     named["body"] = json!(bodies[0]);
@@ -86,6 +86,83 @@ fn a_fold_on_a_line_between_two_sheets_asks_for_the_body() {
     plate(&mut s, "Lower", 0.0, [0.0, 0.0], [100.0, 60.0]);
     plate(&mut s, "Upper", 2.0, [0.0, 0.0], [100.0, 60.0]);
     refused_until_named(&mut s, "sheet.fold", json!({"points": [[40, 0, 2], [40, 60, 2]]}), ["Lower", "Upper"]);
+}
+
+/// The two plates `Drawn`, 100 x 60, and `Beside`, from `x` on and made first where `beside_first`.
+fn plates_in_a_row(x: f64, beside_first: bool) -> Session {
+    let mut s = design();
+    let drawn = |s: &mut Session| plate(s, "Drawn", 0.0, [0.0, 0.0], [100.0, 60.0]);
+    if !beside_first {
+        drawn(&mut s);
+    }
+    plate(&mut s, "Beside", 0.0, [x, 0.0], [x + 100.0, 60.0]);
+    if beside_first {
+        drawn(&mut s);
+    }
+    s
+}
+
+/// The features that bend a sheet along a line.
+const ON_A_LINE: [(&str, &str); 2] = [("sheet.fold", "{}"), ("sheet.jog", r#"{"offset": 15}"#)];
+
+/// `points` as a line to bend along, with `more` parameters.
+fn along(points: [[f64; 3]; 2], more: &str) -> Value {
+    let mut p: Value = serde_json::from_str(more).unwrap();
+    p["points"] = json!(points);
+    p
+}
+
+/// A line drawn along one sheet that ends at the edge it shares with the sheet beside it, or runs
+/// on 5 mm over that one, bends the sheet it is drawn on, whichever was made first. 0.72.0 took the
+/// older one.
+#[test]
+fn a_line_that_ends_at_or_just_over_the_next_sheet_bends_its_own() {
+    for (id, more) in ON_A_LINE {
+        for (x, end) in [(100.0, 100.0), (100.0, 105.0), (101.0, 105.0)] {
+            for beside_first in [false, true] {
+                let mut s = plates_in_a_row(x, beside_first);
+                let line = along([[0.0, 30.0, 2.0], [end, 30.0, 2.0]], more);
+                assert_eq!(changed(&mut s, id, line), json!(["Drawn"]), "{id}, plates from {x}, a line to {end}, {beside_first}");
+            }
+        }
+    }
+}
+
+/// A line on a sheet's top face, part of it under a smaller cover that rests there, bends the
+/// sheet: the cover holds less than half of the line.
+#[test]
+fn a_line_that_runs_under_a_cover_bends_the_sheet_it_is_drawn_on() {
+    for (id, more) in ON_A_LINE {
+        let mut s = design();
+        plate(&mut s, "Cover", 2.0, [30.0, 10.0], [70.0, 50.0]);
+        plate(&mut s, "Drawn", 0.0, [0.0, 0.0], [100.0, 60.0]);
+        assert_eq!(changed(&mut s, id, along([[0.0, 30.0, 2.0], [100.0, 30.0, 2.0]], more)), json!(["Drawn"]), "{id}");
+    }
+}
+
+/// A line that lies on two sheets alike bends the one the fixed point is on, either of them, and
+/// the feature names that body, for it keeps the side that stays and not the point.
+#[test]
+fn a_fixed_point_says_which_of_two_sheets_a_line_bends() {
+    for (id, more) in ON_A_LINE {
+        for (body, z) in [("Lower", 0.0), ("Upper", 4.0)] {
+            let mut s = design();
+            plate(&mut s, "Lower", 0.0, [0.0, 0.0], [100.0, 60.0]);
+            plate(&mut s, "Upper", 2.0, [0.0, 0.0], [100.0, 60.0]);
+            let mut line = along([[40.0, 0.0, 2.0], [40.0, 60.0, 2.0]], more);
+            line["fixed"] = json!([20, 30, z]);
+            assert_eq!(changed(&mut s, id, line), json!([body]), "{id}");
+            let made = s.doc.features.last().unwrap().id;
+            assert_eq!(names(&s.doc, made), json!(body), "{id}");
+            assert!(evaluated(&s.doc).results.iter().all(|r| r.error.is_none()), "{id}: it builds again");
+        }
+        // One sheet alone under the line needs no name.
+        let mut s = side_by_side();
+        let mut line = along([[40.0, 0.0, 2.0], [40.0, 60.0, 2.0]], more);
+        line["fixed"] = json!([20, 30, 2]);
+        assert_eq!(changed(&mut s, id, line), json!(["Near"]), "{id}");
+        assert_eq!(names(&s.doc, s.doc.features.last().unwrap().id), Value::Null, "{id}");
+    }
 }
 
 /// A perforation and an unfold with nothing picked fit every sheet: they took the newest and the

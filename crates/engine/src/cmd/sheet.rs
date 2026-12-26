@@ -961,8 +961,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         position: position.clone(),
                         flip: own_flip.unwrap_or(flip),
                         body: body.clone().map(BodyName),
-                        corner_relief_shape: None,
-                        corner_relief: None,
+                        corner_relief_shape: corner_relief_shape.clone(),
+                        corner_relief: corner_relief.clone(),
                         height_from: height_from.clone(),
                         profile: None,
                         bend_relief_shape: bend_relief_shape.clone(),
@@ -1401,8 +1401,11 @@ fn settle_side(s: &Session, kind: &mut FeatureKind, cmd: &str) -> Result<()> {
         ));
     }
     if let Ok(Some(side)) = s.doc.fold_side_at(&st, &authored, s.active_component)
-        && let FeatureKind::SheetFold { stays, fixed, .. } | FeatureKind::SheetJog { stays, fixed, .. } = kind
+        && let FeatureKind::SheetFold { stays, fixed, body, .. } | FeatureKind::SheetJog { stays, fixed, body, .. } = kind
     {
+        if let Some(sheet) = s.doc.fold_body(&st, &authored, s.active_component) {
+            *body = Some(sheet);
+        }
         *stays = Some(side);
         *fixed = None;
     }
