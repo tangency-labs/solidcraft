@@ -31,6 +31,10 @@ use super::{
 };
 use std::f64::consts::TAU;
 
+/// The runs of an ellipse a loft matched: where each starts, how far it goes round, and whether it
+/// goes on the one before it.
+type Runs = Vec<(f64, f64, bool)>;
+
 /// A full ellipse: the point at the angle `t` is `centre + u cos t + v sin t` (`u` and `v` two
 /// conjugate half diameters, `v` a quarter turn on from `u`).
 #[derive(Clone, Copy, Debug)]
@@ -143,7 +147,7 @@ impl Ellipse {
         b: &Traced,
         joins: &[bool],
     ) -> crossing::Walls {
-        let whole = |a: &Traced| -> Option<(Vec<Seg2>, Vec<(f64, f64, bool)>)> {
+        let whole = |a: &Traced| -> Option<(Vec<Seg2>, Runs)> {
             let n = a.segs.len();
             let mut starts: Vec<usize> = (0..n)
                 .filter(|&i| i == 0 || !joins.get(i).copied().unwrap_or(false))
