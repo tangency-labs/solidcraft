@@ -4264,6 +4264,8 @@ fn blend_impl_tried(
                 && edge_turns.is_empty()
                 && options.turn != Turn::Swept
                 && size_ok(size)
+                // (another count of sizes is the executives' to refuse)
+                && (others.is_empty() || sizes.len() == edges.len())
                 && others.iter().all(|&s| s == size)
                 && !matches!(rim_chamfers(), RimChamfers::Only | RimChamfers::Asked) =>
         {
