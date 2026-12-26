@@ -521,6 +521,18 @@ fn limits_from_a_drawing_follow_the_drawing() {
     worst(&run_in(&mut s, &p), -1.0, -0.966);
 }
 
+/// A drawing in inches writes its tolerances in inches and the study answers in mm: a bore of 0.787 to
+/// 0.788 in is 19.9898 to 20.0152 mm, and a shaft of 20 mm +0/-0.0005 in is 19.9873 to 20 mm.
+#[test]
+fn a_drawing_in_inches_gives_its_limits_in_mm() {
+    let (mut s, p) = bore_and_shaft();
+    s.execute("drawing.set", &json!({"units": "in"})).unwrap();
+    worst(&run_in(&mut s, &p), 0.0, 0.034);
+    edit_dimension(&mut s, &p, 0, json!({"tolerance": {"upper": 0.788, "lower": 0.787}}));
+    edit_dimension(&mut s, &p, 1, json!({"tolerance": {"plus": 0, "minus": 0.0005}}));
+    worst(&run_in(&mut s, &p), -0.0102, 0.0279);
+}
+
 /// Typed limits replace the drawing's in the study alone. The reply marks them where they differ, and
 /// `from_dimension` is back at the drawing's present ones.
 #[test]
