@@ -14524,9 +14524,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 } else if body_row_click(app, add && allow_toggle) {
                     // A member or plate with a row in the list: the row is marked, or taken out.
                 } else if let Some(mut dialog) = app.dialog.take() {
-                    // A pick field clicked into says what it is for when the click is not one (#10428).
+                    // A pick field clicked into says why the click is not one (#39317), or what the
+                    // field is for (#10428).
                     if dialog.awaiting_pick {
-                        dialog.pick_refused = dialog.active_input().and_then(|i| i.tip);
+                        dialog.pick_refused = dialog.refusal_note(&app.session, &hits).or_else(|| dialog.active_input().and_then(|i| i.tip));
                     }
                     // A sketch clicked for a pattern's or Mirror's objects: say why it is not taken (#10057).
                     let sketch = hits.iter().find_map(|h| match h {

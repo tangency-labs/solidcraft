@@ -3663,6 +3663,47 @@ impl Dialog {
         true
     }
 
+    /// Why the active input takes nothing of `hits`, the things under a click it refused, as a
+    /// message id (#39317). Told from what the input accepts, so every axis, direction, plane and
+    /// flat face field has it. `None` over empty space (a construction plane's sheet counts as
+    /// that) and for the other inputs, which have only their own [`SelInput::tip`].
+    pub(crate) fn refusal_note(&self, s: &Session, hits: &[Hit]) -> Option<&'static str> {
+        // Plane, Axis and Point build from any pick, and a joint's alignment has its own rules.
+        if (self.auto.is_some() && !self.rows_take_picks()) || crate::dialogs_assembly::alignment_side(&self.kind, self.active).is_some() {
+            return None;
+        }
+        let clicked = hits.iter().find(|h| !matches!(h, Hit::Plane { .. }))?;
+        let accept = self.active_input()?.accept;
+        if accept == AXIS_PICKS {
+            // The Coil's Axis does take flat faces, those it can start from.
+            let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
+            let flat = !coil && matches!(clicked, Hit::Face { body, index, .. } if planar_face(s, body, *index).is_some());
+            Some(if flat { "dialog.refused_flat_face_axis" } else { "dialog.refused_axis" })
+        } else if accept == AXES | EDGES {
+            Some("dialog.refused_direction")
+        } else if accept == PLANES | PLANAR_FACES {
+            Some("dialog.refused_plane")
+        } else if accept == PLANAR_FACES {
+            Some("dialog.refused_flat_face")
+        } else {
+            None
+        }
+    }
+
+    /// Whether the note `id` can still be about the active input: a reason of
+    /// [`Dialog::refusal_note`] only while that input takes what the reason lists, any other note
+    /// always.
+    fn refusal_fits(&self, id: &str) -> bool {
+        let takes = match id {
+            "dialog.refused_flat_face_axis" | "dialog.refused_axis" => AXIS_PICKS,
+            "dialog.refused_direction" => AXES | EDGES,
+            "dialog.refused_plane" => PLANES | PLANAR_FACES,
+            "dialog.refused_flat_face" => PLANAR_FACES,
+            _ => return true,
+        };
+        self.active_input().is_some_and(|i| i.accept == takes)
+    }
+
     /// Esc on a dialog that has accumulated places (Move/Copy's point to point "To", a surface's
     /// "Keep" points): the first press empties those lists and keeps the dialog open, so the
     /// places just picked are cancellable without losing the dialog (#24375); the next press
@@ -7244,6 +7285,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     if d.error.is_none() && app.preview.error.is_none() {
         ui.data_mut(|m| m.remove::<String>(shown_id));
     }
+    // The form can make another field the active one (a pattern's type or objects): the
+    // reason a click was refused was the old field's, so it goes (#39317).
+    if d.pick_refused.is_some_and(|id| !d.refusal_fits(id)) {
+        d.pick_refused = None;
+    }
     // A click the waiting pick field does not take: what that field is for, plainly (#10428).
     // Under the fold in a short window, a new note scrolls into view once, as a refusal does.
     let note_shown_id = egui::Id::unique("sc_dialog_pick_refused_shown");
@@ -9885,6 +9931,7 @@ pub(crate) fn right_click(app: &mut SolveApp) {
                     Some(i) => {
                         d.active = i;
                         d.error = None;
+                        d.pick_refused = None;
                     }
                     None => d.confirm = true,
                 }
