@@ -3591,6 +3591,44 @@ fn a_folder_the_agent_saved_a_design_in_stays_its_folder() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A refusal of a path outside the agent's folders names the path once. Each tool put its own
+/// `<path>: ` in front of a refusal that starts with the path, so an agent read
+/// `/work/out/a.glb: /work/out/a.glb: outside the folders this agent may use (...)`.
+#[test]
+fn a_path_outside_the_agents_folders_is_named_once_in_the_refusal() {
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-named-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let at = |f: &str| base.join(f).to_string_lossy().to_string();
+    let mut session = solidcraft_engine_app::session();
+    session.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(session))).with_path_scope(Some(crate::agent_scope([])));
+    let folder = base.to_string_lossy().to_string();
+    let cases = [
+        ("export", json!({"path": at("a.glb")})),
+        ("export", json!({"path": at("a.stl")})),
+        ("screenshot", json!({"path": at("a.png"), "width": 16, "height": 16})),
+        ("batch", json!({"path": at("steps.json")})),
+        ("execute", json!({"command": "file.insert_step", "params": {"path": at("a.step")}})),
+        ("open", json!({"path": at("b.step")})),
+        ("compare_picture", json!({"reference": at("r.png")})),
+    ];
+    let mut doubled = Vec::new();
+    for (name, args) in cases {
+        let r = raw_tool(&mut s, name, args.clone());
+        let text = r["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("outside the folders this agent may use"), "{name} {args}: {r}");
+        for named in [at("a.glb"), at("a.stl"), at("a.png"), at("steps.json"), at("a.step"), at("b.step"), at("r.png"), folder.clone()] {
+            // `script file ``<path>``: <path>: ...` is the same repeat, with the path quoted the first time.
+            if text.contains(&format!("{named}: {named}")) || text.contains(&format!("`{named}`: {named}")) {
+                doubled.push(format!("{name} {args}: {text}"));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(doubled.is_empty(), "a refusal names its path twice:\n{}", doubled.join("\n"));
+}
+
 /// Tool calls reach files only inside the server's folders (#205): the usual workflow (save,
 /// export, open, screenshots) works there; a path outside, directly, through `..` or through a
 /// symlink that leads out, is refused with a clear error and nothing is written.

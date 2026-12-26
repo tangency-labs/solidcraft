@@ -3176,6 +3176,47 @@ fn the_centre_mark_tool_passes_over_a_curve_with_no_model_centre() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// A round disc, 20 across and 6 high, with its top edge filleted 2 mm, seen from above in a 1:1 top
+/// view centred at (140, 180); the Center Mark tool is on. The disc's rim is a circle of radius 10
+/// about (140, 180) on paper, which the fillet's torus face also outlines: two strokes at the same
+/// place, the outline painted later.
+fn filleted_disc_centre_marking() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 6, "base": [0, 0, 0], "axis": "Z", "body_name": "Disc"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[10, 0, 6]], "radius": 2, "tangent_chain": false})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    h
+}
+
+/// #33115: a filleted edge draws strokes almost on top of each other, and the Center Mark tool took
+/// the nearest one and gave up when that was the fillet's outline. Anywhere on the disc's rim, a
+/// click marks that circle's centre: where the rim is drawn as an edge as well as the torus's
+/// outline, the edge is taken though the outline is nearer; where only the outline is drawn, the
+/// rim the outline traces is. A click beside the rim, on neither, marks nothing.
+#[test]
+fn center_mark_tool_marks_a_circle_beside_a_fillets_outline() {
+    // The rim at 90, 135, 180 and 270 degrees about the disc's centre, in paper millimetres.
+    for (deg, (x, y)) in [(90, (140.0, 190.0)), (135, (132.93, 187.07)), (180, (130.0, 180.0)), (270, (140.0, 170.0))] {
+        let mut h = filleted_disc_centre_marking();
+        let line = h.app.run("drawing.scene.line", json!({"sheet": "Sheet 1", "point_mm": [x, y], "band_mm": 0.3})).unwrap();
+        let undo = h.app.session.undo.len();
+        click_paper(&mut h, x, y);
+        let marks = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.len();
+        assert_eq!((marks, status(&h)), (1, None), "a click at {deg} degrees marks the rim; the nearest line there is {line}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    }
+    let mut h = filleted_disc_centre_marking();
+    click_paper(&mut h, 150.0, 195.0);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty(), "paper beside the disc has no circle");
+}
+
 /// A plate 100 × 80 × 20 mm lying flat, as plates are usually drawn, with five Ø6 through holes
 /// along Z: one in the middle, at (50, 40), and four 20 mm round it, at (30, 40), (70, 40), (50, 20)
 /// and (50, 60). The 1:2 front view at (140, 180) shows no hole; the view projected above it shows

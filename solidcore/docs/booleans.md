@@ -446,9 +446,11 @@ within the tolerance, and that result is taken if it stands (`session::settling_
 wall a tolerance thin can end as a solid of its own, two faces that meet all round, which passes
 the check beside its block and not alone. The result without the split is then taken if it stands in
 one piece (`session::settling_splits`). The same retry holds for a vertex that splits an edge
-beside a seam of the other operand: it goes to the seam, and where the edge's own tolerance covers
-the seam's point (an edge read from a file up to 0.04 beside its face) a refused result is tried
-once more with the vertex left on the edge (`ContactReadings::on_loose_edges`). Two line edges whose ends then lie within
+beside a seam of the other operand: it goes to the seam, and a refused result is tried once more
+with the vertex merged as without the seam (`ContactReadings::on_loose_edges`) in two cases. Where
+the edge's own tolerance covers the seam's point (an edge read from a file up to 0.04 beside its
+face) it stays on the edge; where that point is more than a tenth of the tolerance away (a screwed
+groove cut deeper by a disc a hair narrower, whose walls run 2e-5 apart) it goes between the two. Two line edges whose ends then lie within
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;

@@ -1389,15 +1389,30 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel], kept: &[(u64, usize, Vec<String
 }
 
 /// A splitting or trimming tool: a plane by name, a planar face as its plane, or any other
-/// face as {body, point} (its surface extended).
-fn tool(app: &SolveApp, sel: Option<&Sel>) -> Result<(&'static str, Value), String> {
+/// face as {body, point} (its surface extended). The face an edited feature was made with
+/// ([`KEPT_TOOL`]) stays that face, flat or not, so the feature goes on following it (#38548).
+fn tool(app: &SolveApp, extra: &Map<String, Value>, sel: Option<&Sel>) -> Result<(&'static str, Value), String> {
     match sel {
         Some(Sel::Plane { name, feature }) => Ok(("plane", json!(Sel::pick_key(name, *feature)))),
+        Some(Sel::Face { body, point, .. }) if extra.get(KEPT_TOOL) == Some(&tool_face(body, *point)) => Ok(("tool", tool_face(body, *point))),
         Some(Sel::Face { body, index, point }) => match crate::dialogs::planar_face(&app.session, body, *index) {
             Some((_, n)) => Ok(("plane", json!({"origin": pt(*point), "normal": pt(n)}))),
-            None => Ok(("tool", json!({"body": body, "point": pt(*point)}))),
+            None => Ok(("tool", tool_face(body, *point))),
         },
         _ => Err("pick a plane or a face as the tool".into()),
+    }
+}
+
+/// A tool face as the commands take it.
+fn tool_face(body: &str, point: Vec3) -> Value {
+    json!({"body": body, "point": pt(point)})
+}
+
+/// Notes in `kept` the tool face `picks` shows for an edited feature that has one (`tool`): while it
+/// is the pick, OK sends the face itself, not the plane a flat one lies on.
+fn keep_tool_face(kept: &mut Map<String, Value>, tool: Option<&FaceAt>, picks: &[Sel]) {
+    if let (Some(_), [Sel::Face { body, point, .. }]) = (tool, picks) {
+        kept.insert(KEPT_TOOL.into(), tool_face(body, *point));
     }
 }
 
@@ -1533,6 +1548,9 @@ fn boundary_loop_shape(join: bool, inputs: &[SelInput]) -> bool {
 }
 
 pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
+/// The tool face Edit Feature showed for a Trim or a Split Face ([`keep_tool_face`]). It stays in the
+/// window: the command gets `tool` or `plane`.
+const KEPT_TOOL: &str = "_kept_tool";
 
 /// The command a surface dialog makes.
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
@@ -1999,7 +2017,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                             p.insert("tool".into(), json!({"body": name}));
                         }
                         [one @ (Sel::Plane { .. } | Sel::Face { .. })] => {
-                            let (key, t) = tool(app, Some(one))?;
+                            let (key, t) = tool(app, extra, Some(one))?;
                             p.insert(key.into(), t);
                         }
                         _ => return Err(tr!(app, "ui.trim_one_tool").to_string()),
@@ -2114,7 +2132,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     match saved {
                         Some(plane) => p["plane"] = plane.clone(),
                         None => {
-                            let (key, t) = tool(app, picks.first())?;
+                            let (key, t) = tool(app, extra, picks.first())?;
                             p[key] = t;
                         }
                     }
@@ -2135,6 +2153,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         for (k, v) in extra.iter().filter(|(k, _)| {
             !(cmd == "surface.ruled" && k.as_str() == "direction")
                 && k.as_str() != crate::dialogs_new_component::NAME
+                && k.as_str() != KEPT_TOOL
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
                 && !replaced(k)
         }) {
@@ -2197,12 +2216,28 @@ fn one_or_list(points: Vec<Value>) -> Option<Value> {
     }
 }
 
-/// A tool as a selection again: a plane, else the face at the stored point.
-fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>) -> Option<Sel> {
-    match tool {
-        Some(t) => crate::dialogs::face_sel(&app.session, t.point.0),
-        None => crate::dialogs::plane_sel(&app.session, plane),
+/// A tool as a selection again: a plane, the face the feature named (`name`), which a change
+/// before the feature may have moved off the stored point (#38548), else the face at that point, on
+/// the tool's own body when that has one there. `saved` places the stored point where it is shown.
+fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>, name: Option<&String>, saved: &Mat) -> Option<Sel> {
+    use crate::dialogs::{face_sel_shown, face_sel_shown_on, plane_sel, tool_face_refill};
+    let s = &app.session;
+    match (tool, name.filter(|name| !name.is_empty())) {
+        (Some(t), Some(name)) => tool_face_refill(s, t.body.as_ref(), name, t.point.0, Some(saved)),
+        (Some(t), None) => {
+            let at = solidcraft_engine::doc::apply_point(saved, t.point.0);
+            face_sel_shown_on(s, t.body.as_ref(), at).or_else(|| face_sel_shown(s, at))
+        }
+        (None, _) => plane_sel(s, plane),
     }
+}
+
+/// The frame body `name` is shown in, with the moves not captured yet; `frame` (the feature's
+/// component's) when no body has that name.
+fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
+    let frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
+    found.map_or(*frame, |(.., m)| *m)
 }
 
 /// The frame body `name`'s own points are kept in, to where it is shown (with moves not captured
@@ -2655,12 +2690,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
             // kept as stored.
-            let to_pick = match up_to {
-                Some(ExtendTo::Face(t)) => crate::dialogs::face_sel_on(s, Some(t.body.as_ref()), t.point.0),
+            let to_name = face_names.first().filter(|name| !name.is_empty());
+            let to_pick = match (up_to, to_name) {
+                (Some(ExtendTo::Face(t)), Some(name)) => {
+                    let saved = (!*picks_on_bodies).then_some(frame);
+                    crate::dialogs::tool_face_refill(s, t.body.as_ref(), name, t.point.0, saved)
+                }
+                (Some(ExtendTo::Face(t)), None) => crate::dialogs::face_sel_on(s, Some(t.body.as_ref()), t.point.0),
                 // A fixed plane is kept below, not swapped for the face nearest its origin.
-                Some(ExtendTo::Plane(PlaneRef::Custom { .. })) => None,
-                Some(ExtendTo::Plane(plane)) => crate::dialogs::plane_sel(s, plane),
-                Some(ExtendTo::Body(name)) => Some(Sel::Body { name: name.to_string() }),
+                (Some(ExtendTo::Plane(PlaneRef::Custom { .. })), _) => None,
+                (Some(ExtendTo::Plane(plane)), _) => crate::dialogs::plane_sel(s, plane),
+                (Some(ExtendTo::Body(name)), _) => Some(Sel::Body { name: name.to_string() }),
                 _ => None,
             };
             match up_to {
@@ -2673,6 +2713,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     extra.insert("up_to".into(), json!("each_other"));
                 }
                 _ if to_pick.is_some() => {}
+                // A named face that is gone is picked again: its old point may lie on another face.
+                Some(ExtendTo::Face(_)) if to_name.is_some() => {}
                 Some(ExtendTo::Face(t)) => {
                     let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
                     extra.insert("up_to".into(), json!({"body": t.body, "point": pt(at)}));
@@ -2729,11 +2771,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
             // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
             // and `surface.trim` takes what the dialog sends back out of this frame again.
-            let sheet_frame = || {
-                let frames = s.placed_document().body_frames_with_source(&s.model.state());
-                let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
-                sheet.map_or(*frame, |(.., m)| *m)
-            };
+            let sheet_frame = || shown_frame(s, body.as_ref(), frame);
             // The points to keep, of the trimmed sheet and of a mutual trim's other sheets, are
             // saved in the trimmed sheet's frame: they are looked up where that frame shows them,
             // a move not captured yet included. Placed by each body's saved frame instead, a point
@@ -2799,10 +2837,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&sheet_frame(), plane));
                             Vec::new()
                         }
-                        _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+                        _ => tool_sel(app, plane, tool.as_ref(), face_names.first(), frame).into_iter().collect(),
                     },
                 },
             };
+            keep_tool_face(&mut kept, tool.as_ref(), &tools);
             (
                 Surf::Trim {
                     extend: *extend,
@@ -2868,7 +2907,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 (Some(tool), _) if !face_bodies.is_empty() => {
                     let body = tool.body.as_ref();
                     match face_names.get(faces.len()).filter(|name| !name.is_empty()) {
-                        Some(name) => crate::dialogs::named_refill_on_body(s, body, name, tool.point.0),
+                        Some(name) => crate::dialogs::tool_face_refill(s, body, name, tool.point.0, None),
                         None => crate::dialogs::saved_face_sel(s, Some(body), tool.point.0),
                     }
                     .into_iter()
@@ -2878,8 +2917,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
                     Vec::new()
                 }
-                _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
+                _ => {
+                    // The tool's point is kept in the frame of the body that is split.
+                    let saved = body.as_ref().map_or(*frame, |body| shown_frame(s, body.as_ref(), frame));
+                    tool_sel(app, plane, tool.as_ref(), face_names.get(faces.len()), &saved).into_iter().collect()
+                }
             };
+            keep_tool_face(&mut kept, tool.as_ref(), &tool_items);
             // The saved direction in world axes, as a picked direction is: Edit Feature maps both
             // back into the split's component frame, so a component turned since keeps its saved
             // direction on OK. One that points along a world origin axis is that axis picked; any
