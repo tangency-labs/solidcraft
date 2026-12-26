@@ -118,7 +118,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
         "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
     ),
-    ("crates/kernel/src/body.rs:Body::classify_in_mesh", "mesh bodies: a point against an imported mesh's facets (a B-rep is classified by the kernel)"),
+    (
+        "crates/kernel/src/body.rs:Body::classify_in_mesh",
+        "mesh bodies: a point against an imported mesh's facets (a B-rep is classified by the kernel)",
+    ),
     ("crates/kernel/src/body.rs:Body::faces", "mesh bodies: its mesh-body branch (a B-rep's faces are measured exactly)"),
     ("crates/kernel/src/body.rs:Body::mesh_plan_and_mesh", "the mesher: a display plan and its mesh, for a refined display"),
     ("crates/kernel/src/body.rs:Body::mesh_untimed", "the mesher: a body's tessellation"),
