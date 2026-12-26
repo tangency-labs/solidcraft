@@ -4509,6 +4509,33 @@ fn a_chamfer_patterned_to_the_top_of_a_ridge_takes_its_edge() {
     assert!((v - want).abs() < 1e-3, "{v} {want}");
 }
 
+/// #37045: a ridge turned by 18 degrees, its top 2t = 5.796 wide between sides that lean 50 degrees,
+/// takes a chamfer of c = 0.5 patterned from a box on the edge of its top. The plate, the box, and the
+/// ridge are 36000 + 2t × 12h + (2t + h tan 50°) × 12h with h = 5.322, and the chamfers take c² / 2 and
+/// c² cos 50° / 2 off, along 12: 37142.905.
+#[test]
+fn a_chamfer_patterned_to_the_top_of_a_turned_ridge_takes_its_edge() {
+    let (t, h, c) = (2.898, 5.322, 0.5);
+    let (sin, cos) = 18.0_f64.to_radians().det_sin_cos();
+    let (lean_sin, lean_cos) = 50.0_f64.to_radians().det_sin_cos();
+    let foot = t + h * lean_sin / lean_cos;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10}));
+    run(&mut s, "solid.box", json!({"corner": [15.0 - t, -6, 10], "length": 2.0 * t, "width": 12, "height": h, "operation": "join"}));
+    let plane = json!({"origin": [-14.975 + 6.0 * sin, -6.0 * cos, 10], "x_dir": [cos, sin, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": plane}));
+    run(&mut s, "sketch.line", json!({"points": [[-foot, -0.5], [foot, -0.5], [foot, 0], [t, h], [-t, h], [-foot, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    // the plane looks away from the ridge
+    run(&mut s, "solid.extrude", json!({"distance": -12, "operation": "join"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[15.0 + t, 0, 10.0 + h]], "distance": c, "name": "Blend"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Blend"], "dir1": [1, 0, 0], "count1": 2, "spacing1": -30}));
+    let solid = 36000.0 + 24.0 * t * h + 12.0 * h * (t + foot);
+    let want = solid - 6.0 * c * c * (1.0 + lean_cos);
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-3, "{v} {want}");
+}
+
 /// #37045: a round of r = 0.5 on a boss's side that curves inward, patterned to the same boss turned by
 /// a quarter turn, takes that side there too: at the point beside the copy it runs 82 degrees from the
 /// copied edge. Each boss is 6 × 10 × 4 less the segment of its arc, chord 10 and height 1.5, so

@@ -2295,14 +2295,20 @@ fn turned_about_a_face(b: &EdgeBeside, s: &EdgeSought) -> bool {
 /// edge's own than the faces of `e` do. Where `e` runs the way sought, the line where those two would
 /// meet is also nearer to the point than `e`: over the narrow top of a ridge it is far off. Where `e`
 /// is turned, the point may lie well beside the old edge, and that face is narrower than both instead.
+/// A face that looks the way of one of the copied edge's own faces is no chamfer, however narrow: the
+/// top of a ridge.
 fn left_by_a_chamfer(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
     let turn = |[a, b]: [Vec3; 2]| solidcore_ops::measure::cosine_between(a.into(), b.into());
-    let Some(want) = s.along.and_then(|a| a.normals).map(turn) else { return Ok(false) };
+    let Some(sought) = s.along.and_then(|a| a.normals) else { return Ok(false) };
+    let want = turn(sought);
     let Some([one, two]) = crate::curvature_comb::edge_normals(body, e, s.at)? else { return Ok(false) };
     let Some(own) = crate::curvature_comb::edge_beside(body, e, s.at)? else { return Ok(false) };
     let Some(on) = crate::curvature_comb::edge_closest_point(body, e, s.at)? else { return Ok(false) };
     let off = (turn([one.1, two.1]) - want).abs();
-    for ((chamfer, _), (beside, normal)) in [(one, two), (two, one)] {
+    for ((chamfer, looks), (beside, normal)) in [(one, two), (two, one)] {
+        if sought.iter().any(|n| turn([looks, *n]) >= ALONG) {
+            continue;
+        }
         for other in edges_of_face(body, chamfer) {
             if other == e {
                 continue;
