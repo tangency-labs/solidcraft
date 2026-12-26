@@ -1978,7 +1978,7 @@ fn projected_wires(
     // of the body's size, as an intersection curve's pieces are.
     let smooth =
         |(c, interval): (solidcraft_kernel::api::record::brep::Curve, [f64; 2])| (crate::project3d::without_smooth_joints(&c, tolerance), interval);
-    let plain = |dir| -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+    let plain = |dir, back| -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
         let with_turns = |t: crate::kernel::Turning| (smooth((t.curve, t.interval)), t.turns);
         let curves = match (input, turns) {
             (SurfaceInput::Edge { edge, .. }, _) => {
@@ -2000,9 +2000,9 @@ fn projected_wires(
         };
         joined_wires(first_hits(target, face, curves, dir, input, back, turns == TurnsTold::WithTheSource)?, size * 1e-6)
     };
-    let project = |dir| -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
+    let project = |dir, back| -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
         let SurfaceInput::Sketch { plane, segs, past_edge: true, .. } = input else {
-            let (wires, exact) = plain(dir)?;
+            let (wires, exact) = plain(dir, back)?;
             return Ok((wires, exact, false));
         };
         // A continuation that fails for any reason but a stop leaves the projection as it is without
@@ -2012,21 +2012,31 @@ fn projected_wires(
             // Every part is hidden at its middle: judged whole, as without `past_edge`. A closed ring
             // round the face passes no edge; any other curve stops at the ones it meets.
             Ok(_) => {
-                let (wires, exact) = plain(dir)?;
+                let (wires, exact) = plain(dir, back)?;
                 let open = wires.iter().any(|w| matches!((w.first(), w.last()), (Some(a), Some(b)) if a.dist(*b) > size * 1e-6));
                 Ok((wires, exact, open))
             }
             Err(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_))) => Err(e),
             Err(_) => {
-                let (wires, exact) = plain(dir)?;
+                let (wires, exact) = plain(dir, back)?;
                 Ok((wires, exact, true))
             }
         }
     };
-    let made = project(toward)?;
+    // An older design keeps what the pick's own side gives: its turns do not tell the far side of a
+    // thin wall from the near one, so the other way can add that. Its version picked on the display
+    // mesh, inside the wall by a µm or more: less deep than that, it went the other way too.
+    let other_side = lies.is_some_and(|lies| (lies < 0.0) != (side < 0.0)) && touch.is_some_and(|touch| touch.past > 1e-3);
+    if turns != TurnsTold::WithTheSource && side.abs() > tolerance && other_side {
+        let made = project(-toward, Vec3::ZERO)?;
+        if !made.0.is_empty() {
+            return Ok(made);
+        }
+    }
+    let made = project(toward, back)?;
     // Where the face told no side either (a cut, a saddle), the curves can lie the other way.
     if made.0.is_empty() && near.is_some_and(|(_, off)| off.abs() <= tolerance) {
-        return project(-toward);
+        return project(-toward, back);
     }
     Ok(made)
 }

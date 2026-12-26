@@ -4384,6 +4384,95 @@ fn project_to_surface_from_a_sketch_touching_a_thin_wall_keeps_the_whole_line() 
     }
 }
 
+/// A sketch plane a little off the one that touches a wall, as at a radius that was rounded, gives
+/// the whole curve on the near wall too. Just inside, it cuts the wall in two lines, and the part
+/// between them lies on its other side than the rest. The circle (x, z) = (-5.861 + 9.813 cos a,
+/// 14.401 + 9.813 sin a) on the wall x² + y² = r² of radius r = 17.756 is
+/// ∮ 9.813 √(1 + x² sin² a / (r² − x²)) da = 66.570676 long (by Simpson's rule), and the line on
+/// the pin of radius 3 as in the test above. Picked on the touching line and beside it.
+#[test]
+fn project_to_surface_from_a_sketch_just_off_a_wall_keeps_the_whole_curve() {
+    for (wall, r, length) in [("boss", 17.756f64, 66.570676), ("bore", 17.756, 66.570676), ("pin", 3.0, 32.638654), ("thin bore", 3.0, 32.638654)] {
+        let mut s = Session::default();
+        let operation = match wall {
+            "boss" | "pin" => {
+                run(&mut s, "solid.box", json!({"corner":[-300,-300,-10], "length":600, "width":600, "height":10}));
+                "join"
+            }
+            _ => {
+                run(&mut s, "solid.box", json!({"corner":[-300,-300,0], "length":600, "width":600, "height":50}));
+                "cut"
+            }
+        };
+        run(&mut s, "solid.cylinder", json!({"radius":r, "height":50, "operation":operation}));
+        let xz = |y: f64| json!({"plane":{"origin":[0,y,0], "x_dir":[1,0,0], "y_dir":[0,0,1]}});
+        for apart in [0.0, 1e-5, 1e-4, 1e-3, 0.01, 0.05, 0.2, 0.5] {
+            // Inside the wall's circle and outside it.
+            for y in [apart - r, -apart - r] {
+                let src = run(&mut s, "sketch.create", xz(y))["sketch"].as_u64().unwrap();
+                if r > 10.0 {
+                    run(&mut s, "sketch.circle.center", json!({"center":[-5.861,14.401], "radius":9.813, "id":"s"}));
+                } else {
+                    run(&mut s, "sketch.line", json!({"points":[[-0.617,3.531],[2.787,35.878]], "ids":["s"]}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                for x in [0.0, 0.02 * r, 0.2 * r] {
+                    run(&mut s, "sketch.create", xz(57.756));
+                    let face = [x, -(r * r - x * x).sqrt(), 25.03];
+                    let r1 = run(&mut s, "sketch.project_to_surface", json!({"curves":[{"sketch":src, "curve":"s"}], "face":face}));
+                    let (pts, got) = landed_wire(&s, &r1);
+                    run(&mut s, "sketch.finish", json!({}));
+                    // The curve keeps to the wall within a millionth of the body's size.
+                    let at = format!("{wall}, sketch at y = {y}, picked at x = {x}");
+                    assert!((got - length).abs() < 3e-3, "{at}: {got} mm long, not {length}");
+                    assert!(pts.iter().all(|p| p.y < 0.0 && (p.x.det_hypot(p.y) - r).abs() < 2e-3), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// The curves of the test above as 0.70.0 (`fitted_turns`) and 0.69.0 (`whole`) saved them, from a
+/// sketch just inside the wall, projected again when the body is made taller: the near wall takes
+/// each whole. These versions do not tell the far wall of a thin pin on a wide plate from the near
+/// one by where it lies, 6 mm behind it, so there the way the curve is projected has to leave it out.
+#[test]
+fn projections_saved_from_a_sketch_just_inside_a_wall_keep_the_near_curve() {
+    for (r, curve, apart, length) in [(17.756, "circle", 1e-5, 66.570676), (17.756, "circle", 0.01, 66.570676), (3.0, "line", 0.05, 32.638654)] {
+        for mark in ["fitted_turns", "whole"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner":[-300,-300,-10], "length":600, "width":600, "height":10}));
+            run(&mut s, "solid.cylinder", json!({"radius":r, "height":50, "operation":"join"}));
+            let xz = |y: f64| json!({"plane":{"origin":[0,y,0], "x_dir":[1,0,0], "y_dir":[0,0,1]}});
+            let src = run(&mut s, "sketch.create", xz(apart - r))["sketch"].as_u64().unwrap();
+            if curve == "circle" {
+                run(&mut s, "sketch.circle.center", json!({"center":[-5.861,14.401], "radius":9.813, "id":"s"}));
+            } else {
+                run(&mut s, "sketch.line", json!({"points":[[-0.617,3.531],[2.787,35.878]], "ids":["s"]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", xz(57.756));
+            run(&mut s, "sketch.project_to_surface", json!({"curves":[{"sketch":src, "curve":"s"}], "face":[0,-r,25.03]}));
+            run(&mut s, "sketch.finish", json!({}));
+
+            let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            for f in saved["features"].as_array_mut().unwrap() {
+                for l in f.pointer_mut("/sketch/links").and_then(Value::as_array_mut).into_iter().flatten() {
+                    l["source"][mark] = json!(true);
+                }
+            }
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+            assert!(s.doc.to_json().contains(mark));
+            run(&mut s, "timeline.edit", json!({"feature":"Cylinder1", "set":{"height":"60"}}));
+            run(&mut s, "sketch.edit", json!({"sketch":"Sketch2"}));
+            let at = format!("{mark}, r = {r}, {apart} mm inside");
+            let (pts, got) = landed_wire(&s, &json!(at));
+            assert!((got - length).abs() < 3e-3, "{at}: {got} mm long, not {length}");
+            assert!(pts.iter().all(|p| p.y < 0.0), "{at}");
+        }
+    }
+}
+
 /// A sketch plane that touches a ball or a ball-shaped hollow, at its pole on Z and at its sides:
 /// a line that passes the middle at the distance d crosses it in an arc of radius ρ = √(r² − d²), so
 /// from a to b along the line, counted from its nearest point to the middle, the curve is
