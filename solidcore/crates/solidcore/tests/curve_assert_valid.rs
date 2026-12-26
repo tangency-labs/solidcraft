@@ -132,6 +132,38 @@ fn closing_a_planar_trim_keeps_the_line_and_nurbs_endpoints_aligned() {
 }
 
 #[test]
+fn closing_a_planar_trim_preserves_precision_between_exact_endpoints() {
+    let shift = 524_288.0;
+    let interval = Extent1d::from_min_max(shift, shift + 1.0);
+    let line = Line::create_line_segment(
+        2,
+        Vec3::new(-0.00001, 0.0, 0.0),
+        Vec3::new(3.0, 0.0, 0.0),
+        Some(&interval),
+    )
+    .unwrap();
+    let mut trim = Curve::from(line);
+    edit_uv_end_point(
+        &Kernel::default(),
+        &mut trim,
+        Point2::new(0.0, 0.0),
+        true,
+        None,
+    )
+    .unwrap();
+    let CurveKind::Line(line) = trim.kind() else {
+        panic!("the edited trim must remain a line");
+    };
+    assert_eq!(line.natural_interval(), interval);
+    // Both endpoints are exactly representable even with the distant origin. One ulp
+    // past the midpoint exposes the loss of interior precision in that representation.
+    let parameter = shift + 0.5 + f64::EPSILON * shift;
+    let expected = 3.0 * (parameter - shift);
+    let gap = (line.evaluate_point(parameter).x - expected).abs();
+    assert!(gap <= 4.0 * EFF_ZERO, "interior point gap {gap:e}");
+}
+
+#[test]
 fn hermite_curve() {
     let h = HermiteCurve::new(Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y, 3);
     assert_eq!(check(h.into()), (true, vec![]));
