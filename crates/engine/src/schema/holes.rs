@@ -401,13 +401,13 @@ pub struct StatedTaper {
 /// One thing wrong with a hole's description.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StatedFinding {
-    /// `no_face` (the file ties no face to it), `face_gone` (none of its faces is on the body),
-    /// `shared_face` (a face is another hole's too), `no_unit` (a size without a unit is left
-    /// out), `diameter_differs` (its cylinder is not as wide as stated), `contradiction` (two
-    /// statements exclude each other), `no_position` (the file does not say where it is),
-    /// `position_differs` (none of its cylinders is on the stated axis, so `center` and `axis` are
-    /// left out), `not_read` (something its record names cannot be read) or `scaled_part` (the
-    /// file places the part scaled, and the sizes are those before that).
+    /// `no_face` (the file ties no face to it), `face_gone` (none of its faces is on the body: cut
+    /// away, or made anew by an edit), `shared_face` (a face is another hole's too), `no_unit` (a
+    /// size without a unit is left out), `diameter_differs` (its cylinder is not as wide as
+    /// stated), `contradiction` (two statements exclude each other), `no_position` (the file does
+    /// not say where it is), `position_differs` (none of its cylinders is on the stated axis, so
+    /// `center` and `axis` are left out), `not_read` (something its record names cannot be read)
+    /// or `scaled_part` (the file places the part scaled, and the sizes are those before that).
     pub kind: String,
     /// The same, in a sentence.
     pub detail: String,

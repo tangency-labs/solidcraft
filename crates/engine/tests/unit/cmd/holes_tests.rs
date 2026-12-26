@@ -1314,6 +1314,35 @@ fn a_files_holes_follow_the_body_and_say_what_the_design_changed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Where the design moved the hole, its place in the file is not given as its place on the body;
+/// where an edit made its wall anew, the faces the file names are gone.
+#[test]
+fn a_files_hole_the_design_moved_or_remade_says_so() {
+    let (dir, path) = washer_file("moved", WASHER_HOLE);
+    let changed = |id: &str, mut params: Value| {
+        let mut s = crate::session();
+        let body = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].clone();
+        if id == "solid.scale" {
+            params["bodies"] = json!([body]);
+        }
+        run(&mut s, id, params);
+        let r = run(&mut s, "inspect.holes", json!({}));
+        let measured = (holes(&r)[0]["center"].clone(), holes(&r)[0]["diameter"].as_f64().unwrap());
+        (file_holes(&r)[0].1.clone(), measured)
+    };
+    // Twice as large about x = 10: the axis goes from x = 0 to 10 - 2 * 10, the top to z = 6.
+    let (moved, measured) = changed("solid.scale", json!({"factor": 2, "origin": [10, 0, 0]}));
+    assert_eq!(measured, (json!([-10.0, 0.0, 6.0]), 20.0));
+    assert_eq!(finding_kinds(&moved), vec!["diameter_differs", "position_differs"], "{moved}");
+    assert_eq!((moved.get("center"), moved.get("axis"), &moved["diameter"]), (None, None, &json!(10.0)), "{moved}");
+    // The wall 1 mm further out: 12 mm wide.
+    let (remade, measured) = changed("solid.offset_face", json!({"faces": [[5, 0, 1.5]], "distance": -1}));
+    assert!((measured.1 - 12.0).abs() < 1e-9, "{measured:?}");
+    assert_eq!((finding_kinds(&remade), &remade["faces"]), (vec!["face_gone".to_string()], &json!([])), "{remade}");
+    assert_eq!(remade["diameter"], 10.0, "{remade}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Split through its hole, each half has the hole with the faces it kept.
 #[test]
 fn a_split_bodys_pieces_each_keep_the_files_hole() {

@@ -118,7 +118,10 @@ fn on_body(body: &ModelBody, hole: &StatedHole, found: Option<&HashMap<u64, Vec<
     let mut findings: Vec<StatedFinding> = hole.findings.iter().map(|f| finding(f.kind, f.detail.clone())).collect();
     let said = |kind| hole.findings.iter().any(|f| f.kind == kind);
     if faces.is_empty() && !hole.faces.is_empty() {
-        findings.push(finding(HoleFindingKind::FaceGone, "none of the faces the file gives it is on the body".into()));
+        findings.push(finding(
+            HoleFindingKind::FaceGone,
+            "none of the faces the file gives it is on the body: an edit cut the hole away or made its faces anew".into(),
+        ));
     }
     let walls: Vec<([f64; 3], [f64; 3], f64)> = faces
         .iter()
