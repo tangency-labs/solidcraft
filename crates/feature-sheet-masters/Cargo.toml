@@ -1,0 +1,26 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-sheet-masters"
+description = "SolidCraft sheet metal masters: a part's panels as faces of one surface body, and what each edge between them is"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# The masters are what both the solid and the flat are built from, so they know neither (#6748).
+# `cargo xtask layers` lists every crate this one may depend on (SHEET_WALL).
+[dependencies]
+solidcraft-kernel = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+cad-values = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]

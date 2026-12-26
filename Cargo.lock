@@ -7155,6 +7155,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-feature-sheet-masters"
+version = "0.71.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-kernel",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-feature-sheet-metal"
 version = "0.73.0"
 dependencies = [
@@ -7164,6 +7173,16 @@ dependencies = [
  "serde_json",
  "solidcraft-kernel",
  "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-sheet-solid"
+version = "0.71.0"
+dependencies = [
+ "cad-values",
+ "solidcraft-feature-sheet-masters",
+ "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
 

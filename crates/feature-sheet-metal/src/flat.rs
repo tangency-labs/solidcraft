@@ -1,6 +1,10 @@
 //! Developing a sheet metal part from its surfaces into its flat pattern, and folding the flat
 //! back onto the part.
 //!
+//! The older builder makes the solid from what [`fold`] gives, which #6748 rules out. Step 59 of
+//! `docs/design/sheet-kinds.md` ends that, and [`fold`] then only links the two views. A panel with no
+//! exact flat is a panel all the same: it is this module that can't take it, not the sheet.
+//!
 //! A [`Sheet`] is a sheet metal part's surfaces, kept as the master: its panels, each drawn in its
 //! own chart (a map of the panel's surface onto the plane that keeps lengths and angles), and the
 //! joints where panels meet. A bend joint is anchored where the two panels' surfaces would meet

@@ -56,6 +56,15 @@ impl Body {
         Ok(Body::from_record(record)?.with_color(self.color()).with_paint(self.paint().cloned()).with_material(self.material().cloned()))
     }
 
+    /// [`Body::as_closed_surface`] taken back: a copy of a surface with no open edge whose inside is material.
+    pub(crate) fn as_filled_solid(&self) -> Result<Body> {
+        let mut record = self.try_record()?.clone();
+        for reg in record.regions.iter_mut().skip(1) {
+            reg.void = false;
+        }
+        Ok(Body::from_record(record)?.with_color(self.color()).with_paint(self.paint().cloned()).with_material(self.material().cloned()))
+    }
+
     /// The number of open boundary edges, read from exact topology. A face's periodic seam
     /// is used twice and is not open. Mesh bodies and topology the kernel cannot read are errors.
     pub fn open_edge_count(&self) -> Result<usize> {
@@ -8785,6 +8794,12 @@ mod tests {
         let err = thicken(&sphere_sheet, inward_too_thick, false).unwrap_err().to_string();
         assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
         assert!(thicken(&sphere_sheet, 24.0, true).is_err(), "symmetric 24 mm past R=10 must fail");
+
+        // The same ball kept as a surface, with no material inside it, thickens alike.
+        let as_surface = sphere_sheet.as_closed_surface().unwrap();
+        assert!(as_surface.is_surface());
+        check_hollow(&thicken(&as_surface, 2.0, false).unwrap(), v_pos, 2, "sphere surface +2");
+        check_hollow(&thicken(&as_surface, -2.0, false).unwrap(), v_neg, 2, "sphere surface -2");
 
         // 2. Box sheet (20 x 20 x 20, all 6 faces stitched): +2, -2, symmetric 2 (±1).
         let box_b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();

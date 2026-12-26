@@ -1,0 +1,27 @@
+[package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
+name = "solidcraft-feature-sheet-solid"
+description = "SolidCraft sheet metal solids: built from the masters in space, never from the flat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# Never the flat, in any dependency kind (#6748). `cargo xtask layers` lists every crate this one may
+# depend on (SHEET_WALL), and reads its source for a call that flattens or asks what shape a panel is.
+[dependencies]
+solidcraft-feature-sheet-masters = { workspace = true }
+solidcraft-kernel = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+cad-values = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore", "solidcraft-feature-sheet-masters/solidcore"]

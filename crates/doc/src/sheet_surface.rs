@@ -1,6 +1,9 @@
-//! The flat of a sheet made from surfaces (#6748). The sheet, its panels on their surfaces where
-//! they lie folded and the joints between them, is the master; its flat is derived from it by
-//! `solidcraft_feature_sheet_metal::develop`. Here are the pieces the development lays out (each placed panel
+//! The older sheet metal builder's flat, which its solid is folded from (`sheet_surface_fold.rs`). #6748
+//! asks for the solid from the masters instead, and step 59 of `docs/design/sheet-kinds.md` makes the
+//! switch: new work on the solid goes in `crates/feature-sheet-solid`.
+//!
+//! The sheet here is 2D outlines, each with the surface it lies on, and the joints between them; its flat
+//! is laid out by `solidcraft_feature_sheet_metal::develop`. Here are the pieces the development lays out (each placed panel
 //! less its trims, the bend zones, and the tabs cuts leave), and the planar booleans they are cut
 //! and joined by. The flat pattern is made of these pieces, and the folded solid of the same
 //! pieces carried back onto the panels' surfaces, edge for edge.

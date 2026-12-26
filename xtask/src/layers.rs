@@ -70,6 +70,10 @@ pub const TABLE: &[(&str, Class)] = &[
     // one crate a feature area: SolidCraft's own code on plain values and the shared maths, reaching the
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
     ("feature-sheet-metal", Class::Layer(1)),
+    // a sheet metal part's surfaces and what each edge between them is (#6748), and the solid built from
+    // them; feature-sheet-metal is the flat, and sheet_wall.rs keeps the three apart
+    ("feature-sheet-masters", Class::Layer(1)),
+    ("feature-sheet-solid", Class::Layer(1)),
     ("feature-cam", Class::Layer(1)),
     // Forms: editable subdivision cages, their fitting, Match and pipes, on geom alone (its kernel
     // services through geom), so the kernel adapter's tests can build Form cages
@@ -206,6 +210,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["weld-curved", "feature-weld"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
+    // never the flat (feature-sheet-metal) in this chain: sheet_wall.rs fails on it
+    &["kernel", "feature-sheet-masters", "feature-sheet-solid"],
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],

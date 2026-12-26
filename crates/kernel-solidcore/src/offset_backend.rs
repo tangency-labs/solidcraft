@@ -816,6 +816,9 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
+    // A surface with no open edge closes too, though nothing inside it is material ([`Body::as_closed_surface`]).
+    let filled = if b.is_surface() && b.open_edge_count()? == 0 { Some(b.as_filled_solid()?) } else { None };
+    let b = filled.as_ref().unwrap_or(b);
     let closed = !b.is_surface();
     let first =
         run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });

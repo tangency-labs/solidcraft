@@ -1,3 +1,7 @@
+//! The sheet metal flat (#6748, `docs/design/sheet-kinds.md`). A part's solid is not built from it: the
+//! masters are `crates/feature-sheet-masters`, the solid `crates/feature-sheet-solid`, and
+//! `xtask/src/sheet_wall.rs` keeps both off this crate.
+//!
 //! Sheet development for SolidCraft: a sheet metal part's surfaces ([`Sheet`]) laid out flat,
 //! folded back, and the motions that place panels, all computed here on plain values
 //! (`crate::flat`); curves carried into the flat go through the router's `developables`. This

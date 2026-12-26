@@ -42,6 +42,8 @@ solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
 solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
+solidcraft-feature-sheet-masters = { path = "crates/feature-sheet-masters", default-features = false }
+solidcraft-feature-sheet-solid = { path = "crates/feature-sheet-solid", default-features = false }
 solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
 # cadmpeg, doc, engine and mcp lines here), without their default `solidcore` feature: each app root
@@ -503,6 +505,10 @@ opt-level = 3
 opt-level = 3
 # The feature crates that hold geometry maths.
 [profile.web-release.package.solidcraft-feature-sheet-metal]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-sheet-masters]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-sheet-solid]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cam]
 opt-level = 3

@@ -44,6 +44,7 @@ mod raw_files;
 mod render_assets;
 mod rustfmt;
 mod shared;
+mod sheet_wall;
 mod skills;
 mod solidcore_paths;
 mod symbols;
@@ -576,6 +577,9 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     // Kernel modules inside the open maths crates (the T-spline module): only through the router.
     violations.extend(kernel_modules::check(&solidcore_paths::scan(&root(), &kernel_modules::idents(), &[])?));
+    // A sheet metal part's solid is built from its masters, never from its flat (#6748).
+    violations.extend(sheet_wall::check(&crates, &root())?);
+    violations.extend(sheet_wall::renamed(&meta));
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());
