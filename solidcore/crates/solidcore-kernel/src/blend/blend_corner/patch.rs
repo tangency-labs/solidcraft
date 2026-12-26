@@ -142,6 +142,14 @@ pub fn foot_step(
 /// not fall outward while the step `dv` goes outward. From `b du + c dv = rv` with `rv` zero or
 /// inward, `c |dv| <= |b du|`: the step is the other parameter's rounding. Both cannot be cut:
 /// `du ru + dv rv` is the equations' positive form of the step, and neither term would be.
+///
+/// A search that has not ended in 40 steps gives its iterate nearest `point` where that is
+/// within the evaluation's rounding of it (`64 EPSILON` of the coordinates), and none
+/// otherwise (#41438). A foot on a side of the domain is stepped off the side and cut back to
+/// it in turn, by the coordinates' rounding, which on a part of some 10 m is past the last
+/// test above: the two iterates followed each other for ever, both on the point. The nearest
+/// point of the surface is no further from `point` than the iterate is, so the two are within
+/// twice the rounding of each other.
 pub fn foot_on_surface(
     k: &Kernel,
     surface: &Surface,
@@ -153,6 +161,8 @@ pub fn foot_on_surface(
         uv = d.clamp_point(uv);
     }
     let mut prev_step_3d: Option<f64> = None;
+    // the iterate nearest the point, of those on it to the evaluation's rounding
+    let mut on_point: Option<(f64, Point2)> = None;
     for _ in 0..40 {
         let equations = FootEquations::at(k, surface, point, uv)?;
         let step = match &domain {
@@ -177,6 +187,11 @@ pub fn foot_on_surface(
         // the foot.
         let step_3d = (equations.su * du + equations.sv * dv).length();
         let floor_3d = 64.0 * f64::EPSILON * equations.coord_scale;
+        if equations.residual_3d <= floor_3d
+            && on_point.is_none_or(|(nearest, _)| equations.residual_3d < nearest)
+        {
+            on_point = Some((equations.residual_3d, uv));
+        }
         if next == free
             && equations.residual_3d <= floor_3d
             && step_3d <= floor_3d
@@ -192,7 +207,7 @@ pub fn foot_on_surface(
         }
         prev_step_3d = if next == free { Some(step_3d) } else { None };
     }
-    Ok(None)
+    Ok(on_point.map(|(_, uv)| uv))
 }
 
 /// `sm_BernsteinProduct21`: the product of two polynomials in Bernstein form on [0, 1], of
@@ -427,6 +442,56 @@ mod tests {
                 (got - exact).length()
             );
         }
+    }
+
+    /// #41438: the points of a round's end arc, on the side `u = 0` of its domain, on a round of
+    /// 15 m that is 89 m up. The step to the foot leaves the side by the coordinates' rounding,
+    /// about 1e-11 mm, and the next is cut back to it, so some of these points had no foot in 40
+    /// steps although the search stood on them. Each has one, within twice the rounding the search
+    /// allows (64 EPSILON of the height).
+    #[test]
+    fn points_along_the_side_of_a_large_round_all_have_their_feet() {
+        let k = Kernel::default();
+        let (r, z, height) = (15_000.0, 89_000.0, 6327.7);
+        let w = 0.5;
+        let half = 3.0_f64.sqrt() / 2.0;
+        // 120 degrees in one span: the middle point is at the tangents' crossing, `r / w` out
+        let arc = [
+            (r, 0.0, 1.0),
+            (r, 2.0 * r * half, w),
+            (-r / 2.0, r * half, 1.0),
+        ];
+        let rows = [z, z - height]
+            .iter()
+            .map(|&z| {
+                arc.iter()
+                    .map(|&(x, y, w)| CPoint::new(x * w, y * w, z * w, w))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            1,
+            2,
+            vec![0.0, 0.0, height, height],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let round = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut guess = Point2::new(0.0, 0.0);
+        let mut without = Vec::new();
+        for i in 0..=512 {
+            let angle = f64::from(i) / 512.0 * 2.0 * std::f64::consts::FRAC_PI_3;
+            let point = Point3::new(r * angle.cos(), r * angle.sin(), z);
+            let Some(foot) = foot_on_surface(&k, &round, point, guess).unwrap() else {
+                without.push(i);
+                continue;
+            };
+            let gap = round.evaluate_point(&k, foot).unwrap().distance(point);
+            assert!(gap <= 128.0 * f64::EPSILON * z, "{gap:e} at {i}");
+            guess = foot;
+        }
+        assert!(without.is_empty(), "no foot at {without:?}");
     }
 
     /// A query near a translated cylinder's axis (`d = 1e-9` from the axis, far off the
