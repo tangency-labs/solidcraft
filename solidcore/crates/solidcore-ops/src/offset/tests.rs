@@ -24690,7 +24690,7 @@ mod full_round_follow {
         all_fixes();
         let b = half_pad();
         let round = |d: f64| FollowedRound {
-            origin: solidcore::geom::vector3d::Point3::new(9.0 - d, 0.0, 0.0),
+            origin: Point3::new(9.0 - d, 0.0, 0.0),
             axis: Vec3::Z,
             radius: 6.0,
             walls: [(Vec3::Y, Vec3::X * -1.0), (Vec3::Y * -1.0, Vec3::X * -1.0)],
