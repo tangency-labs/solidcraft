@@ -189,6 +189,7 @@ crates/engine/src/tests.rs::fillet_fit_reduce_keeps_the_radius_where_it_fits D39
 crates/engine/src/tests.rs::fillet_fit_reduce_uses_the_largest_radius_that_fits D39 the edges too large were the 14 x 6 x 10 box's four uprights at 3.5, reduced to 3, the box then widened to 8
 crates/engine/src/tests.rs::fillet_fit_taper_follows_the_room_along_the_edge PF5378+PF5401 against the wall R3 was asserted refused and tapered down to 1.8 mm
 crates/engine/src/tests.rs::renaming_a_split_body_evaluates_nothing D34 the split's other piece kept its name (Caisson (1))
+crates/engine/src/tests/balls_off_their_seam_saved.rs::a_ball_with_a_hole_edge_beside_its_pole_saved_by_0_71_0_comes_out_whole unknown scx cannot read the wrong saved ball and says so; the ball is rebuilt whole at once, its volume integrated from the sizes
 crates/engine/src/tests/blend_fit.rs::a_bar_s_round_reduced_to_fit_meets_in_a_ridge_and_one_0_69_0_reduced_keeps_its_size D39+PF3326 main reduced the new bar to 4.95, half its height; on scx 5 fits, the rounds meeting in a ridge
 crates/engine/src/tests/blend_fit.rs::a_chamfer_0_69_0_refused_under_a_post_or_across_a_slot_stays_refused_when_opened D125+D154+PF7468 both rebuild: the post on its column, the edge past the slot whole, at the derived volumes
 crates/engine/src/tests/blend_fit.rs::a_chamfer_that_would_free_a_pin_or_cut_past_a_slot_is_refused D125+D154+PF7468 both are built: the pin keeps its column (a test of its own), the chamfer stops flat where the picked edge ends
@@ -218,13 +219,18 @@ crates/engine/src/tests/chord_g2_band_features.rs::rounds_0_69_0_lost_a_pin_and_
 crates/engine/src/tests/chord_g2_band_features.rs::rounds_keep_the_piece_of_a_short_pin_that_stands_out D125+PF7468 the rounds keep the pin, at the derived volume
 crates/engine/src/tests/drafted_off_xy_saved.rs::a_feature_refused_at_a_narrow_bump_names_it D181 a refusal names a size that builds, not the largest that fits
 crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_round_run_out_onto_cone_frusta_saved_by_0_67_1_opens_rebuilt_on_the_cones D97 the round's ends capped by the cones and not by spline faces on them: the same solid, opened as rebuilt
+crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_shell_over_a_slight_dip_saved_by_0_70_0_rebuilds unknown the saved round is measured with its dip, so the saved body has the balls' volume within tolerance
+crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_variable_round_with_a_slight_law_corner_saved_by_0_69_0_is_rebuilt_split_there D97 the saved round is measured as the balls' surface it holds, the volume integrated from the sizes; the rebuild is said to be unverified
 crates/engine/src/tests/fillet_inside_out_saved.rs::a_fillet_0_69_0_ran_through_itself_is_refused_when_its_design_is_opened D39+PF3326 the two rounds were refused; they meet in a ridge and leave the derived 276.822
 crates/engine/src/tests/fillet_inside_out_saved.rs::a_fillet_0_69_0_turned_inside_out_is_refused_when_its_design_is_opened D39+PF3326 scx's reason is the true one (ruling 2026-12-23): the body is turned inside out; the two rounds were refused, and now leave the derived 4062.799
 crates/engine/src/tests/flush_side_that_dips.rs::boolean_refused unknown scx names its own boolean at the start of its refusal, SMLib's words were asked
 crates/engine/src/tests/flush_side_that_dips.rs::combined unknown the overlap lies in pieces that do not touch, and scx gives each as a body: their volumes are added up
+crates/engine/src/tests/imported_ball_pocket_saved.rs::an_import_whose_ball_pocket_was_the_rest_of_the_ball_is_said unknown scx cannot read the wrong saved body and says so; the pocket is rebuilt right at once, by the block, ball and cap
 crates/engine/src/tests/join_copies_saved.rs::a_pattern_0_71_0_split_two_bodies_with_opens_with_nothing_to_check unknown the port says of a design saved on solidcore that it is rebuilt on scx; nothing else may be said
 crates/engine/src/tests/nudge_slivers.rs::rounds_that_overlap_are_still_refused D39 the rounds were the slab's two long top edges at 2, over half its 3.5 mm thickness, which rule B now...
 crates/engine/src/tests/offset_over_a_piece_saved.rs::a_block_turned_over_by_its_move_is_not_dropped D172 the move is made and names the faces it used up; what is left is a plain block
+crates/engine/src/tests/offset_over_a_piece_saved.rs::faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again unknown the record marks all three pieces of P as material, so P is whole at once: 6000 + 5000 + 500
+crates/engine/src/tests/offset_over_a_piece_saved.rs::faces_0_71_0_moved_beside_a_touching_piece_keep_it_when_the_step_runs_again unknown the record marks both cubes as material, so both are there at once and the rebuild is the same
 crates/engine/src/tests/offset_over_features.rs::a_move_that_would_lose_a_pin_is_refused_and_names_it D125+PF7468 the move keeps the pin, at the derived volume
 crates/engine/src/tests/offset_over_features.rs::a_round_refused_for_a_hole_is_not_made_on_another_face_instead D170 the round is made with the hole open; held to the same round made before the hole
 crates/engine/src/tests/offset_over_features.rs::a_square_boss_keeps_its_rounded_edge_past_the_moved_face D172 a round whose corner is gone after the move is used up, and said
@@ -236,6 +242,8 @@ crates/engine/src/tests/rim_blend_past_the_side_saved.rs::a_refused_rim_blend_bu
 crates/engine/src/tests/robustness.rs::rounds_wider_than_half_the_wall_meet_in_a_mitre_and_never_open_the_surface D39 radius 1 was refused, as the pin refuses it
 crates/engine/src/tests/shell_lost_top_saved.rs::a_shell_that_loses_a_pocket_of_its_hollow_is_refused unknown the volume integrated again from the sizes; the old number was 0.0023 low
 crates/engine/src/tests/short_pin_under_a_blend.rs::a_blend_beside_a_hole_keeps_a_tube_s_bore_open D170 a blind bore stays open through the chamfer; its circle taken from 10.5 to the flat
+crates/engine/src/tests/step_ball_blind_hole_saved.rs::a_ball_with_openings_imported_by_0_70_0_says_it_came_out_differently unknown the wrong saved ball can't be kept and that is said; the whole ball is shown at once
+crates/engine/src/tests/step_ball_blind_hole_saved.rs::an_elliptic_ring_imported_by_0_69_0_with_its_seam_half_way_round_gets_its_volume D97 the saved ring is read whole, 3.6 pi^2; the rebuild is said to be unverified
 crates/engine/src/tests/transform_face_through_saved.rs::a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again unknown main looks for solidcore's words of the refusal; scx refuses the same step in its own, and the test now names the step
 crates/engine/src/tests/tube_under_a_fillet.rs::a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened D160+PF8899 the rebuilt chamfer was refused; it covers the tube and leaves the bore open, at the derived volume
 crates/engine/src/thread_tests.rs::a_modelled_thread_keeps_each_flank_as_one_face D58 the saved pick is a point of the exact flank (the face's spot projected onto it, as a named face's point...

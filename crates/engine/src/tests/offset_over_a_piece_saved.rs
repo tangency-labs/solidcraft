@@ -73,6 +73,10 @@ fn faces_0_70_0_moved_exactly_onto_a_piece_leave_no_hollow_when_the_step_runs_ag
 /// side goes 35 over a bar that sticks out of its wall by 5. 0.70.0 took the plate and the bar away
 /// from the volume. Opened, both are shown as saved, and the rebuild keeps them so and says it; Undo
 /// shows them with all their pieces, with no step failed.
+///
+/// Test change (scx port, r45): `P`'s record marks each of its three pieces as material, and scx reads
+/// it so: the block, the plate and the third piece, 6000 + 5000 + 500, are all there at once, where
+/// 0.70.0 took the plate away. `N`'s record marks the bar as a hollow, so `N` is still shown as saved.
 #[test]
 fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
     let holds = |s: &mut Session, want: [f64; 2], when: &str| {
@@ -86,7 +90,7 @@ fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
     run(&mut s, "doc.open", json!({"path": path}));
     let (block, plate, small) = (6000.0, 5000.0, 500.0);
     let (grown, bar) = (65.0 * 625.0, 1250.0);
-    let saved = [block - plate + small, grown - bar];
+    let saved = [block + plate + small, grown - bar];
     holds(&mut s, saved, "shown as 0.70.0 saved them");
     let said = s.settle_recheck(true).join(" ");
     assert!(["P came out differently", "N came out differently"].iter().all(|m| said.contains(m)), "{said}");
@@ -103,6 +107,10 @@ fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
 /// out, in `N` the lower one's end 1 in; 0.71.0 made the lower cube a hollow of the upper one, so
 /// 1100 less 1000 and 1000 less 900. Opened, both are shown as saved, and the rebuild keeps them so and says it;
 /// Undo shows both with their two cubes, with no step failed.
+///
+/// Test change (scx port, r45): the record marks both cubes as material, and scx reads it so: 1100 + 1000
+/// and 1000 + 900 at once, where 0.71.0 took the lower cube away. The rebuild is the same, so nothing is
+/// said and there is nothing to undo; the steps are run again instead.
 #[test]
 fn faces_0_71_0_moved_beside_a_touching_piece_keep_it_when_the_step_runs_again() {
     let holds = |s: &mut Session, want: [f64; 2], when: &str| {
@@ -114,13 +122,13 @@ fn faces_0_71_0_moved_beside_a_touching_piece_keep_it_when_the_step_runs_again()
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-beside-a-touching-piece-0.71.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let saved = [100.0, 100.0];
-    holds(&mut s, saved, "shown as 0.71.0 saved them");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(["P came out differently", "N came out differently"].iter().all(|m| said.contains(m)), "{said}");
-    holds(&mut s, saved, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
-    holds(&mut s, [2100.0, 1900.0], "rebuilt");
+    let both = [1100.0 + 1000.0, 1000.0 + 900.0];
+    holds(&mut s, both, "shown at first");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    holds(&mut s, both, "settled");
+    run(&mut s, "timeline.compute_all", json!({}));
+    holds(&mut s, both, "rebuilt");
     assert_areas(&mut s, [1200.0 + 40.0, 1200.0 - 40.0]);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }

@@ -71,6 +71,14 @@ fn a_round_run_out_onto_cone_frusta_saved_by_0_67_1_opens_rebuilt_on_the_cones()
 /// there (the blend family's pending result version, `blend-slight-law-corner.txt`): the balls'
 /// 59953.78539 mm³ with 8 faces. Opened, the design is shown as saved, the rebuild says the body
 /// came out differently and keeps it, and Undo shows it rebuilt.
+///
+/// Test change (scx port, r45): the record holds the round as the balls' surface with its radius law,
+/// 1.5 -> 2.31 -> 3 with the corner in it, and scx measures that surface, so the saved body has the balls'
+/// volume at once and not 0.69.0's number. That volume, worked out from the sizes alone: at a place `s0`
+/// along the edge and `x` in from the side, the round lies under the top by the least over `s` of
+/// `r(s) - √(r(s)² - (x - r(s))² - (s - s0)²)`; that depth integrated over `x` and `s0` and taken from
+/// 60000 leaves 59953.784954 mm³. scx cannot decide whether the faces turn across one of the edges, so the
+/// message says "could not be verified" for "came out differently" (D97), and still gives both face counts.
 #[test]
 fn a_variable_round_with_a_slight_law_corner_saved_by_0_69_0_is_rebuilt_split_there() {
     let measured = |s: &mut Session| {
@@ -82,9 +90,10 @@ fn a_variable_round_with_a_slight_law_corner_saved_by_0_69_0_is_rebuilt_split_th
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     let (saved, faces) = measured(&mut opened);
-    assert!((saved - 59953.89382).abs() < 1e-4 && faces == 7, "shown as 0.69.0 saved it at first: {saved} with {faces} faces");
+    let slack = volume_slack(&mut opened);
+    assert!((saved - 59953.784954).abs() < slack && faces == 7, "shown as saved at first: {saved} with {faces} faces");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    assert!(said.contains("could not be verified against the saved body") && said.contains("7 faces saved, 8 rebuilt"), "{said}");
     let (kept, faces) = measured(&mut opened);
     assert!((kept - saved).abs() < 1e-9 && faces == 7, "kept as saved: {kept} with {faces} faces");
     run(&mut opened, "edit.undo", json!({}));
@@ -129,6 +138,9 @@ fn a_variable_round_is_split_at_a_slight_law_corner_or_built_as_0_69_0_built_it(
 /// dip over, 0.0152 mm³ off. Split at it, the shell met the ball's face between the round's two
 /// sides and was refused. It builds with the balls' volume, 7077.83597 mm³ (derived at the same
 /// row in `solidcore-ops`, `tests/blend.rs`).
+///
+/// Test change (scx port, r45): the record holds the round with its dip, and scx measures it so. The
+/// saved body thus has the balls' volume within the design tolerance at once, not 0.70.0's number.
 #[test]
 fn a_shell_over_a_slight_dip_saved_by_0_70_0_rebuilds() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-dip-shelled-0.70.0.sc");
@@ -136,7 +148,8 @@ fn a_shell_over_a_slight_dip_saved_by_0_70_0_rebuilds() {
     run(&mut s, "doc.open", json!({"path": path}));
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
     let saved = volume(&mut s);
-    assert!((saved - 7077.82074).abs() < 1e-4, "as saved: {saved}");
+    let slack = volume_slack(&mut s);
+    assert!((saved - 7077.83597).abs() < slack, "as saved: {saved}");
     let said = s.settle_recheck(true).join(" ");
     let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
     assert!(errors.is_empty(), "{errors:?}");
