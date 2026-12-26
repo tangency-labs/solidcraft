@@ -1077,3 +1077,15 @@ rebuilds without the tool file. Editing that file leaves existing placements alo
 Tools with New bodies are refused for now. Sheet metal targets are refused before
 placement to preserve their flat patterns: make the hole with Hole or Extrude instead.
 A sheet body elsewhere in the design does not prevent placement on ordinary solids.
+
+### Tool sizes
+
+`parameters` on `solid.amalgamate` supplies tool-design parameter names and expressions
+(or numbers in the tool's design units). These override its selected configuration row
+and must satisfy the tool's own rules. Unknown names and values outside a rule's limits
+are refused. Each placement keeps its values and exact geometry independently.
+
+Use `timeline.edit {feature, set: {parameters: {Depth: "6 mm"}}}` to change the values.
+This reads the tool again and refuses the edit if the file is missing or invalid. An empty
+map or `null` clears the overrides and uses the configuration row again. Other edits and
+ordinary rebuilds use the embedded tool records without rereading its source.

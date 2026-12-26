@@ -2454,17 +2454,41 @@ fn configuration_id(bytes: &[u8], key: Option<RowKey<'_>>, expected: Option<Opti
 /// Open a tool through the same bounded source and configuration evaluation as Insert Design.
 pub(super) fn open_amalgam_tool(s: &Session, p: &Value, given: &str, cmd: &str) -> Result<(Session, solidcraft_doc::amalgam::AmalgamSource)> {
     let selection = configuration_key(p, None, cmd)?;
+    let values = link_parameters(p, &std::collections::BTreeMap::new(), cmd)?;
+    let expected = expected_configuration_identity(p, cmd)?;
     link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
     let file = absolute(Path::new(given));
     let bytes = read_link(&file, s.path.as_deref(), false)?;
     if !check_link_candidate(&file, s.path.as_deref(), &bytes)? {
         return Err(bad(cmd, "the tool link graph exceeds the cycle-check limits; simplify its links before placing it"));
     }
-    let configuration = configuration_id(&bytes, selection, None).map_err(|e| bad(cmd, e.to_string()))?;
+    let configuration = configuration_id(&bytes, selection, expected).map_err(|e| bad(cmd, e.to_string()))?;
+    let configuration = with_parameters(configuration, &values);
     let source = Source::File(file.clone());
     let (doc, saved) = parse_design_bytes(&source, &bytes)?;
+    let restrictions: Vec<(String, String)> = doc
+        .configs
+        .rules
+        .iter()
+        .filter_map(|rule| {
+            use solidcraft_doc::config::RuleEffect;
+            match &rule.effect {
+                RuleEffect::ParameterRange { parameter, .. } | RuleEffect::AllowParameterValues { parameter, .. } => {
+                    Some((rule.name.clone(), parameter.clone()))
+                }
+                _ => None,
+            }
+        })
+        .collect();
     let _opening = Opening::enter(s.path.as_deref(), LinkedRead::All);
-    let (part, warnings, _) = open_parsed_design(&source, &bytes, doc, saved, configuration, s.validation(), false, None)?;
+    let (part, warnings, _) = open_parsed_design(&source, &bytes, doc, saved, configuration, s.validation(), false, None).map_err(|error| {
+        let message = error.to_string();
+        if let Some((_, parameter)) = restrictions.iter().find(|(rule, _)| message.contains(&format!("`{rule}`"))) {
+            bad(cmd, format!("tool parameter `{parameter}`: {message}"))
+        } else {
+            error
+        }
+    })?;
     if let Some(error) = part.model.results.iter().find_map(|r| r.error.as_ref()) {
         return Err(bad(cmd, format!("{}: the tool design has a feature that fails ({error}); fix it first", file.display())));
     }
@@ -2478,6 +2502,7 @@ pub(super) fn open_amalgam_tool(s: &Session, p: &Value, given: &str, cmd: &str) 
             configuration: configuration.and_then(|c| c.row),
             configuration_identity: configuration.and_then(|c| c.identity),
             file_sha256: Some(DesignLink::file_digest(&bytes)),
+            parameters: parameters_map(configuration),
         },
     ))
 }

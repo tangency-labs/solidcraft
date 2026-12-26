@@ -669,3 +669,128 @@ fn inserting_an_earlier_seed_keeps_a_later_fillet_on_the_second_copy() {
     assert!(reopened.model.result(round).unwrap().error.is_none());
     assert!((volume(&reopened, "Plate") - (100_000.0 - 128.0 + 4.0 - PI)).abs() < 1e-3);
 }
+
+/// One cutter with a 7 x 5 footprint and a configurable depth, constrained to 2..9 mm.
+/// The saved row is 3 mm deep and the other row is 7 mm, so explicit values must override
+/// the selected row rather than being overwritten when that row is activated.
+fn sized_amalgam_tool(path: &str) -> Session {
+    let mut tool = Session::default();
+    run(&mut tool, "parameters.add", json!({"name": "Depth", "expression": "3 mm"}));
+    run(
+        &mut tool,
+        "solid.box",
+        json!({"length": 7, "width": 5, "height": "Depth", "corner": [-3.5, -2.5, "-Depth"], "body_name": "Cutter", "name": "Cutter blank"}),
+    );
+    run(&mut tool, "solid.amalgam_tag", json!({"remove": "Cutter", "name": "Sized cutter"}));
+    run(&mut tool, "config.configure", json!({"params": ["Depth"]}));
+    run(&mut tool, "config.row", json!({"name": "Default", "rename": "Shallow"}));
+    run(&mut tool, "config.row", json!({"name": "Deep", "values": {"Depth": "7 mm"}}));
+    run(
+        &mut tool,
+        "config.rule",
+        json!({"rule": {"id": "depth-range", "name": "Cutter depth range", "condition": {"type": "always"}, "effect": {"type": "parameter_range", "parameter": "Depth", "minimum": "2 mm", "maximum": "9 mm"}}}),
+    );
+    run(&mut tool, "config.activate", json!({"row": "Shallow"}));
+    run(&mut tool, "file.save", json!({"path": path}));
+    tool
+}
+
+fn saved_amalgam_parameters(s: &Session, id: u64) -> std::collections::BTreeMap<String, String> {
+    match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Amalgamate { tool, .. } => tool.source.parameters.clone(),
+        _ => panic!("not an Amalgamate"),
+    }
+}
+
+/// The two non-overlapping cutters remove 7*5*4=140 and 7*5*6=210 mm³ from a
+/// 100,000 mm³ plate. Both override the selected 7 mm row, keep their distinct values,
+/// and rebuild to the same 99,650 mm³ after saving and opening without the source file.
+#[test]
+fn amalgamates_keep_distinct_parameter_values_on_top_of_a_configuration_after_reopening() {
+    let dir = crate::tests::Folder::new("amalgamate-two-sizes");
+    let file = dir.path("tool.sc");
+    let tool = sized_amalgam_tool(&file);
+    let row = tool.doc.configs.rows.iter().find(|row| row.name == "Deep").unwrap().id;
+    let mut s = target();
+    let first = run(
+        &mut s,
+        "solid.amalgamate",
+        json!({"path": file, "configuration": "Deep", "parameters": {"Depth": 4}, "seeds": [seed("a")], "remove_from": "Plate"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let second = run(
+        &mut s,
+        "solid.amalgamate",
+        json!({"path": file, "configuration": row, "parameters": {"Depth": "6 mm"}, "seeds": [seed("b")], "remove_from": "Plate"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    assert!((volume(&s, "Plate") - 99_650.0).abs() < 1e-6);
+    assert_eq!(saved_amalgam_parameters(&s, first).get("Depth").map(String::as_str), Some("4"));
+    assert_eq!(saved_amalgam_parameters(&s, second).get("Depth").map(String::as_str), Some("6 mm"));
+    let bytes = solidcraft_io::write_design(&s.doc).unwrap();
+    drop(dir);
+    let opened = Session::opened(solidcraft_io::read_design(&bytes).unwrap(), None);
+    assert!((volume(&opened, "Plate") - 99_650.0).abs() < 1e-6);
+    assert_eq!(saved_amalgam_parameters(&opened, first), saved_amalgam_parameters(&s, first));
+    assert_eq!(saved_amalgam_parameters(&opened, second), saved_amalgam_parameters(&s, second));
+    assert!(opened.model.results.iter().all(|result| result.error.is_none()));
+}
+
+/// Unknown names and values outside the tool's own 2..9 mm rule are refused before
+/// either a new placement or an edit changes the timeline or the embedded tool records.
+#[test]
+fn amalgamate_parameter_errors_name_the_value_and_leave_the_design_unchanged() {
+    let dir = crate::tests::Folder::new("amalgamate-parameter-errors");
+    let file = dir.path("tool.sc");
+    sized_amalgam_tool(&file);
+    let mut s = target();
+    let id = run(&mut s, "solid.amalgamate", json!({"path": file, "parameters": {"Depth": "4 mm"}, "seeds": [seed("a")], "remove_from": "Plate"}))["feature"].as_u64().unwrap();
+    for (values, parameter) in [(json!({"Unknown": "4 mm"}), "Unknown"), (json!({"Depth": "1 mm"}), "Depth"), (json!({"Depth": "11 mm"}), "Depth")] {
+        for (command, params) in [
+            ("solid.amalgamate", json!({"path": file, "parameters": values, "seeds": [seed("b")], "remove_from": "Plate"})),
+            ("timeline.edit", json!({"feature": id, "set": {"parameters": values}})),
+        ] {
+            let before = s.doc.to_json();
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains(parameter), "{command}: {error}");
+            if parameter == "Depth" {
+                assert!(error.contains("Cutter depth range"), "{error}");
+            }
+            assert_eq!(s.doc.to_json(), before, "{command}: {params}");
+        }
+    }
+}
+
+/// Editing values reads the source again. First the 7 x 5 cutter removes 7*5*4=140 mm³,
+/// then 7*5*5=175. Making its source 9 mm wide does not change that placement on rebuild;
+/// the next edit takes the new footprint, removing 9*5*6=270 mm³. Stored-map and dotted
+/// edits also read the source, taking 180 and 90 mm³ at depths 4 and 2 respectively.
+#[test]
+fn editing_amalgamate_parameters_rereads_the_tool_and_refuses_a_missing_file() {
+    let dir = crate::tests::Folder::new("amalgamate-edit-size");
+    let file = dir.path("tool.sc");
+    let mut tool = sized_amalgam_tool(&file);
+    let mut s = target();
+    let id = run(&mut s, "solid.amalgamate", json!({"path": file, "parameters": {"Depth": "4 mm"}, "seeds": [seed("a")], "remove_from": "Plate"}))["feature"].as_u64().unwrap();
+    assert!((volume(&s, "Plate") - (100_000.0 - 140.0)).abs() < 1e-6);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"parameters": {"Depth": "5 mm"}}}));
+    assert!((volume(&s, "Plate") - (100_000.0 - 175.0)).abs() < 1e-6);
+    run(&mut tool, "timeline.edit", json!({"feature": "Cutter blank", "set": {"length": "9 mm"}}));
+    run(&mut tool, "file.save", json!({"path": file}));
+    s.refresh();
+    assert!((volume(&s, "Plate") - (100_000.0 - 175.0)).abs() < 1e-6);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"parameters": {"Depth": "6 mm"}}}));
+    assert!((volume(&s, "Plate") - (100_000.0 - 270.0)).abs() < 1e-6);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tool": {"source": {"parameters": {"Depth": "4 mm"}}}}}));
+    assert!((volume(&s, "Plate") - (100_000.0 - 180.0)).abs() < 1e-6);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tool.source.parameters.Depth": "2 mm"}}));
+    assert!((volume(&s, "Plate") - (100_000.0 - 90.0)).abs() < 1e-6);
+    drop(dir);
+    let before = s.doc.to_json();
+    let error = s.execute("timeline.edit", &json!({"feature": id, "set": {"parameters": {"Depth": "3 mm"}}})).unwrap_err().to_string();
+    assert!(!error.is_empty() && error.contains("tool.sc"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!((volume(&s, "Plate") - (100_000.0 - 90.0)).abs() < 1e-6);
+}

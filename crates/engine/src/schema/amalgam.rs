@@ -50,6 +50,9 @@ pub struct AmalgamateParams {
     /// The tool design's configuration row, by name or stable id. Omitted or null: its saved state.
     #[serde(default, deserialize_with = "configuration")]
     pub configuration: Option<RowRef>,
+    /// Tool parameter values on top of the configuration row, checked by the tool's rules.
+    #[serde(default)]
+    pub parameters: Option<serde_json::Map<String, Value>>,
     /// The tag to place, by its feature's name in the tool design. Default: the last tag there.
     #[serde(default)]
     #[schemars(length(min = 1, max = 256))]

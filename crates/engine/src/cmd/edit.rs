@@ -2673,6 +2673,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.flush_deferred_edits();
     }
     let unbuilt_before = s.doc.marker.is_some_and(|m| s.doc.features.get(m..idx).is_some_and(|between| between.iter().any(|feat| !feat.suppressed)));
+    let mut set = set.clone();
+    let reread_amalgam = super::amalgam::edit_parameters(s, &f, &mut set, cmd)?;
+    let set = &set;
     let before = serde_json::to_value(&f).map_err(|e| EngineError::Other(e.to_string()))?;
     let set = expand_dotted(set, Some(&before), cmd, 0)?;
     refuse_numbers_beyond_the_file(&set, Some(&before), &f.name, &mut Vec::new(), cmd)?;
@@ -2781,6 +2784,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let FeatureKind::Amalgamate { tool: old_tool, .. } = &f.kind
             && tool != old_tool
+            && !reread_amalgam
         {
             return Err(bad(cmd, "an Amalgamate keeps its embedded tool; redefine it to read the source again"));
         }

@@ -16,7 +16,7 @@ fn schemas_and_the_key_check_agree() {
 fn the_amalgamate_schema_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AmalgamateParams>(),
-        &["add_to", "configuration", "flip", "name", "participants", "path", "remove_from", "seeds", "tag", "turns"],
+        &["add_to", "configuration", "flip", "name", "parameters", "participants", "path", "remove_from", "seeds", "tag", "turns"],
     );
     let schema = input_schema_for::<AmalgamateParams>();
     let mut required: Vec<&str> = schema.as_value()["required"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();

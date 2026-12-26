@@ -237,3 +237,8 @@ The tool file is read when creating or redefining the feature, never by an ordin
 rebuild. New roles and Pattern/Mirror of the feature are refused for now.
 Sheet metal targets are refused before placement to keep their flat patterns intact;
 make the hole with Hole or Extrude. Unselected sheets are left alone.
+
+Amalgamate also takes `parameters: {name: expression | number}` on top of its configuration
+row, subject to the tool design's parameter rules. Values and embedded geometry are saved
+per feature. `timeline.edit {feature, set: {parameters: {...}}}` reads the tool file again;
+a missing or invalid file refuses the edit atomically. An ordinary rebuild stays frozen.

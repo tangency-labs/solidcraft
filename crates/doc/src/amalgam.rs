@@ -115,6 +115,9 @@ pub struct AmalgamSource {
     /// SHA-256 of the tool design's bytes as last read, to tell when the file changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_sha256: Option<String>,
+    /// Tool-design values applied on top of the selected configuration row.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parameters: std::collections::BTreeMap<String, String>,
 }
 
 /// What an Amalgamate took from its tool design: the tagged bodies, moved so the tag's seat is
