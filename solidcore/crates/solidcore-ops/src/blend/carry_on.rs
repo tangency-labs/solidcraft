@@ -28,6 +28,17 @@ pub enum CarryOnBool {
     Intersect,
 }
 
+/// The thin lids that close the holes in one flat face ([`CarryOnOps::closing`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lids {
+    /// The face.
+    pub face: usize,
+    /// How far along its normal they go, from and to.
+    pub depth: [f64; 2],
+    /// Their outlines, in the frame of the face's slab.
+    pub outlines: Vec<Region2>,
+}
+
 /// The operations [`carry_on`] and [`fill_past_rim`] run on an application's bodies. `body` in
 /// each step is the body the blend was asked on.
 pub trait CarryOnOps {
@@ -72,13 +83,26 @@ pub trait CarryOnOps {
         b: &Self::Body,
         op: CarryOnBool,
     ) -> Result<Option<Self::Body>, Self::Error>;
+    /// `close`: the asked body with thin `lids` under its faces, those of each face with a hole in
+    /// it. Lids that failed once fail again however the blend is made, and only after the
+    /// boolean has tried every way it has, so an application whose callers try a refused blend
+    /// more than once may keep that failure and give it again instead.
+    ///
+    /// # Errors
+    /// The application's.
+    fn closing(
+        &self,
+        lids: &[Lids],
+        close: impl FnOnce() -> Result<Option<Self::Body>, Self::Error>,
+    ) -> Result<Option<Self::Body>, Self::Error>;
     /// What stands on the asked body's face `c`, and its holes ([`super::raised_ordered`]).
     ///
     /// # Errors
     /// The application's.
     fn raised(&self, c: &CarriedFace) -> Result<Raised, Self::Error>;
-    /// The sheet of the asked body's face `c`, whole over the feet of the pins and bosses that
-    /// stand on it, as a round that covers one fills the space above it, and what stands there
+    /// The sheet of the asked body's face `c` and the faces it runs on into in its own plane
+    /// ([`Raised::faces`]), whole over the feet of the pins and bosses that stand on them, as a
+    /// round that covers one fills the space above it, and what stands there
     /// ([`super::raised_ordered`]).
     ///
     /// # Errors
@@ -354,7 +378,8 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// What became of a blend made with the holes in its faces closed ([`blend_over_holes`]).
 #[derive(Debug)]
 pub enum OverHoles<B> {
-    /// It does not apply, or the blend fails without the holes too.
+    /// It does not apply, the blend fails without the holes too, or it fills a hole in a boss beside
+    /// the edge ([`CarryOnOps::keeps_features`]).
     No,
     /// The blend builds without the holes, but they can't be cut out of it here: whatever else
     /// builds on the body with its holes is not that blend.
@@ -424,20 +449,29 @@ fn over_holes<O: CarryOnOps>(
         y: v(c.across),
     };
     let what = "closing the holes in the flat faces";
-    let mut closed: Option<O::Body> = None;
-    for (c, raised) in faces.iter().filter(|(_, r)| !r.lids.is_empty()) {
-        let [from, to] = raised.lid_depth;
-        let lids = ops
-            .extrude(&plane(c), &raised.lids, from, to)
-            .map_err(failed(what))?;
-        for lid in &lids {
-            let next = ops
-                .boolean(closed.as_ref().unwrap_or(body), lid, CarryOnBool::Union)
-                .map_err(failed(what))?;
-            closed = Some(next.ok_or_else(nothing(what))?);
+    let holed = || faces.iter().filter(|(_, r)| !r.lids.is_empty());
+    let lids: Vec<Lids> = holed()
+        .map(|(c, r)| Lids {
+            face: c.face,
+            depth: r.lid_depth,
+            outlines: r.lids.clone(),
+        })
+        .collect();
+    let closed = ops.closing(&lids, || {
+        let mut closed: Option<O::Body> = None;
+        for (c, raised) in holed() {
+            let [from, to] = raised.lid_depth;
+            for lid in &ops.extrude(&plane(c), &raised.lids, from, to)? {
+                let so_far = closed.as_ref().unwrap_or(body);
+                closed = ops.boolean(so_far, lid, CarryOnBool::Union)?;
+                if closed.is_none() {
+                    return Ok(None);
+                }
+            }
         }
-    }
-    let closed = closed.ok_or_else(nothing(what))?;
+        Ok(closed)
+    });
+    let closed = closed.map_err(failed(what))?.ok_or_else(nothing(what))?;
     let Ok(rounded) = blend(&closed) else {
         return Ok(OverHoles::No);
     };
@@ -483,6 +517,13 @@ fn over_holes<O: CarryOnOps>(
     let joined = ops
         .closed(joined)
         .map_err(failed("checking that the result is closed"))?;
+    // a hole in a boss beside the edge that the blend filled: as where the holes can't be closed
+    if !ops
+        .keeps_features(&joined)
+        .map_err(failed("checking the holes in the bosses beside the edge"))?
+    {
+        return Ok(OverHoles::No);
+    }
     let what = "measuring the result";
     if ops.volume(&joined).map_err(failed(what))? > ops.volume(body).map_err(failed(what))? {
         Ok(OverHoles::Built(Carried {
