@@ -50,7 +50,8 @@ pub(crate) fn read_usd_meshes(bytes: &[u8], file: &str, max_bytes: u64) -> Resul
     // they say nothing.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
     let (_, decoded) = crate::decode::decode(&name, &ext, bytes, &[CODEC], max_bytes).map_err(|e| e.to_string())?;
-    let (ir, report, _) = decoded.into_parts();
+    let (mut ir, report, _) = decoded.into_parts();
+    crate::usd_names::show_display_names(&mut ir);
     let y_up = crate::decode::says_y_up(&ir);
     let stem = std::path::Path::new(&name)
         .file_stem()

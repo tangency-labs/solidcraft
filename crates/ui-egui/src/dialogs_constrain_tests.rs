@@ -157,6 +157,55 @@ fn two_faces_picked_make_a_mate() {
     assert!(crate::dialogs_assembly::world_preview(&app.session, &cmds, COLORS).is_some(), "the constraint is previewed on the placed model");
 }
 
+/// The Mate has its own centre-to-centre option: it is shown for a mate between two planar faces,
+/// off by default, and what it says goes to the command and stays on the mate; no other rule and
+/// no other reference has one (#14939).
+#[test]
+fn a_mate_has_a_centre_to_centre_option() {
+    let mut app = plate_and_block();
+    picked(&mut app);
+    let (text, _) = shown(&mut app);
+    let option = tr!("constrain.center_faces");
+    assert!(text.iter().any(|t| t == option), "{text:?}");
+    let d = app.dialog.as_ref().unwrap();
+    let c = apply_commands(&app, d).unwrap();
+    assert_eq!(c[0].1["center_faces"].as_bool(), Some(false), "{}", c[0].1);
+    // On: the command is told, and the mate keeps the option.
+    form(&mut app).center_faces = true;
+    let d = app.dialog.as_ref().unwrap();
+    let c = apply_commands(&app, d).unwrap();
+    assert_eq!((c[0].0.as_str(), c[0].1["center_faces"].as_bool()), ("assembly.constraint.create", Some(true)), "{}", c[0].1);
+    for (id, p) in c {
+        app.run(&id, p).unwrap();
+    }
+    let j = app.session.doc.assembly.joints.first().unwrap();
+    assert!(j.center_faces, "the mate keeps its option: {j:?}");
+    // Another rule has no such option to show.
+    let mut app = plate_and_block();
+    picked(&mut app);
+    form(&mut app).rule = Some(Constraint::Distance);
+    let (text, _) = shown(&mut app);
+    assert!(!text.iter().any(|t| t == option), "{text:?}");
+    // Neither has a mate to a datum plane: the option is not shown, and none is sent.
+    let mut app = plate_and_block();
+    app.start("assembly.constraint.create");
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into(), feature: None });
+    d.active = 1;
+    let pick = face(&app, Vec3::new(31.0, 41.0, 50.0));
+    d.pick(&app.session, pick);
+    app.dialog = Some(d);
+    let (text, _) = shown(&mut app);
+    assert_eq!(form(&mut app).rule, Some(Constraint::Mate), "{text:?}");
+    assert!(text.iter().any(|t| t == label(Constraint::Mate)), "{text:?}");
+    assert!(!text.iter().any(|t| t == option), "{text:?}");
+    let d = app.dialog.as_ref().unwrap();
+    let c = apply_commands(&app, d).unwrap();
+    assert_eq!(c[0].1["type"], "mate", "{}", c[0].1);
+    assert!(c[0].1.get("center_faces").is_none(), "{}", c[0].1);
+}
+
 /// The status line reads the preview's reply while a rule is previewed, and the saved design
 /// otherwise; it is drawn inside the dialog.
 #[test]
@@ -197,6 +246,8 @@ fn a_listed_constraint_loads_for_editing() {
     form(&mut app).pair = Some((plate, block));
     let (text, out) = shown(&mut app);
     assert!(text.iter().any(|t| t.starts_with("A constraint with a long name")), "{text:?}");
+    // The list counts its rules.
+    assert!(text.iter().any(|t| t == "1"), "no count on the list's heading: {text:?}");
     let dialog = app.viewport.dialog_rect.expect("dialog bounds");
     let delete = crate::test_support::text_shapes(&out).find(|t| t.galley.text() == solidcraft_ui_text::tr_label("Delete")).unwrap();
     assert!(!delete.galley.elided, "Delete is cut off");
@@ -517,9 +568,9 @@ fn center_mode_accepts_a_round_face_and_restores_ordinary_picking_when_switched_
 /// wants the plane first (a point picked before the plate's face for a distance).
 #[test]
 fn the_freedom_line_follows_the_moving_part() {
-    let r = Refs { shapes: [RefShape::Point, RefShape::Plane], parts: [7, 3], params: None };
+    let r = Refs { shapes: [RefShape::Point, RefShape::Plane], faces: [false, false], parts: [7, 3], params: None };
     assert_eq!(held_and_moving(&r, Some(Constraint::Distance)), (3, 7), "swapped: the point's part moves");
-    let r = Refs { shapes: [RefShape::Plane, RefShape::Plane], parts: [3, 7], params: None };
+    let r = Refs { shapes: [RefShape::Plane, RefShape::Plane], faces: [true, true], parts: [3, 7], params: None };
     assert_eq!(held_and_moving(&r, Some(Constraint::Mate)), (3, 7));
     assert_eq!(held_and_moving(&r, None), (3, 7));
 }
@@ -838,4 +889,58 @@ fn concentric_between_blind_slot_arc_and_round_hole_succeeds_in_dialog() {
     let near_tip = Sel::Face { body: b.name.clone(), index: cone_idx, point: Vec3::new(1.0, 0.0, 18.0) };
     let snap = crate::dialogs_assembly::snap_of(&cone_s, &near_tip).expect("cone snap");
     assert!(snap.at.z.abs() < 1e-5, "pointed cone snap must lie on base rim z=0, got {:?}", snap.at);
+}
+
+/// Both picked parts grounded: the dialog says the rule would move neither, as the Joint dialog
+/// does, and Unground frees the moving part. The Type row shows each rule with its icon.
+#[test]
+fn both_parts_grounded_offers_to_unground_the_moving_one() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.run("occurrence.ground", json!({"occurrence": "Block:1", "grounded": true})).unwrap();
+    picked(&mut h.app);
+    h.frames(3);
+    let why = tr!("joint.moves_neither", joint = label(Constraint::Mate), a = "Plate:1", b = "Block:1");
+    let (text, _) = shown(&mut h.app);
+    assert!(text.contains(&why), "{why:?} not in {text:?}");
+    assert!(crate::scenario::rect_of("dialog:dropdown_icon:constraint_mate").is_some(), "the Type row has no rule icon");
+    // Under the picks, above the rule's own rows, so it shows without scrolling.
+    let line = |t: &str| text.iter().position(|x| x == t);
+    assert!(line(&why) < line(tr!("constrain.type")), "the warning is not above Type: {text:?}");
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:constrain_unground"}})).unwrap();
+    h.frames(2);
+    let block = occ(&h.app, "Block:1");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == block && !o.grounded), "the block is still grounded");
+    let (text, _) = shown(&mut h.app);
+    assert!(!text.contains(&why), "the warning stays after Unground: {text:?}");
+}
+
+/// With Center on, the dialog makes a Center rule, whatever Type was left at: the grounded warning
+/// names Center, not the Mate picked before Center was ticked.
+#[test]
+fn center_mode_names_the_center_rule() {
+    let mut f = ConstrainForm { rule: Some(Constraint::Mate), ..Default::default() };
+    assert_eq!(rule_shown(&f), Some(Constraint::Mate));
+    f.center = true;
+    assert_eq!(rule_shown(&f), Some(Constraint::Center));
+    f.rule = None;
+    assert_eq!(rule_shown(&f), Some(Constraint::Center), "Center before any Type");
+}
+
+/// How free the moving part is shows above the rules between the two parts, not after the last.
+#[test]
+fn the_freedom_line_is_above_the_rule_list() {
+    let mut app = plate_and_block();
+    let p = json!({"type": "mate", "a": {"occurrence": "Plate:1", "face": [5, 5, 10]}, "b": {"occurrence": "Block:1", "face": [31, 41, 50]}, "name": "Lid"});
+    app.run("assembly.constraint.create", p).unwrap();
+    app.start("assembly.constraint.create");
+    let pair = (occ(&app, "Plate:1"), occ(&app, "Block:1"));
+    form(&mut app).pair = Some(pair);
+    let (_, out) = shown(&mut app);
+    let top = |start: &str| crate::test_support::text_shapes(&out).find(|t| t.galley.text().starts_with(start)).map(|t| t.pos.y).unwrap();
+    let freedom = tr!("constrain.dof", part = "Block:1", count = "3");
+    // A section's heading is drawn in capitals.
+    let heading = tr!("constrain.between").to_uppercase();
+    assert!(top(&freedom) < top(&heading) && top(&heading) < top("Lid ("));
 }

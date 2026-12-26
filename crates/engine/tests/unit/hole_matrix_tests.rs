@@ -1092,7 +1092,7 @@ fn a_refused_hole_names_the_value_at_fault() {
     let blank = json!({"position": [0, 0, 10], "diameter": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": " "});
     s.execute("solid.hole", &blank).unwrap_or_else(|e| panic!("a blank cs_angle was refused: {e}"));
     let e = refused(json!({"diameter": 6, "type": "countersink", "cs_diameter": 3}));
-    assert!(e.contains("the countersink must be wider than the hole") && !e.contains("angle"), "{e}");
+    assert!(e.contains("the countersink must be at least as wide as the hole") && !e.contains("angle"), "{e}");
     // A counterbore is refused for the limit it passes, with the values: its width, its depth being
     // none, and its depth reaching the end of the hole, were one message ("must be wider than the
     // hole and shallower than it"). A hole too small to make is refused with the floor, not as
@@ -1110,8 +1110,6 @@ fn a_refused_hole_names_the_value_at_fault() {
     assert!(e.contains("the counterbore depth must be more than 0 mm, not 0 mm") && !e.contains("wider"), "{e}");
     let e = cbore(11.0, 7.0, Some(5.0));
     assert!(e.contains("must be shallower than the hole's 5 mm depth: its 7 mm depth") && !e.contains("wider"), "{e}");
-    let e = cbore(11.0, 10.0, None);
-    assert!(e.contains("must be shallower than the hole, which comes out 10 mm from its entry: 10 mm is not shallower than it"), "{e}");
     for (d, shown) in [(json!(0), "0"), (json!(-3), "-3"), (json!(1e-9), "0.000000001")] {
         let e = refused(json!({"diameter": d}));
         assert!(e.contains("the hole diameter must be more than 0.000002 mm") && e.contains(&format!("not {shown} mm")), "{d}: {e}");
@@ -1331,6 +1329,61 @@ fn a_hole_to_its_exit_face_takes_a_far_counterbore() {
         assert!(close(before - after, want, want), "to {to:?}: {} taken, want {want}", before - after);
         assert!(!solid_at(&s, Vec3::new(25.0, 20.0, 2.9)), "to {to:?}: the far counterbore");
         assert!(solid_at(&s, Vec3::new(25.0, 20.0, 3.1)), "to {to:?}: the counterbore's floor");
+    }
+}
+
+/// A hole that ends where its axis meets a slanted exit face (To Object on that face, or a depth of
+/// the material there) goes right through it: the whole bore is taken out, with no wedge left across
+/// the exit, and a body standing beyond the face is not cut.
+#[test]
+fn a_hole_to_a_slanted_exit_face_leaves_no_wedge_across_it() {
+    // The exit face is y = 15 + slope * (x - 20); the hole drills +Y at x = 20.
+    for slope in [0.25, 1.0] {
+        for extent in [json!({"to": [20, 15, 15]}), json!({"depth": 15}), json!({"depth": 15, "tip_angle": "118 deg"})] {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"})).unwrap();
+            let outline = json!([[10, 0], [30, 0], [30, 15.0 + 10.0 * slope], [10, 15.0 - 10.0 * slope]]);
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true})).unwrap();
+            run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 30, "operation": "new"})).unwrap();
+            // A block the axis reaches 1 mm past the whole bore's exit.
+            let near = 15.0 + 3.0 * slope + 1.0;
+            run(&mut s, "solid.box", json!({"length": 10, "width": 5, "height": 10, "corner": [15, near, 10], "operation": "new"})).unwrap();
+            let (before, _) = measure(&mut s).unwrap();
+            let mut p = json!({"position": [20, 0, 15], "diameter": 6});
+            for (key, value) in extent.as_object().unwrap() {
+                p[key.as_str()] = value.clone();
+            }
+            run(&mut s, "solid.hole", p).unwrap();
+            let (after, _) = measure(&mut s).unwrap();
+            // A cylinder cut off by a slanted plane holds its axis's length times its section.
+            let want = cyl(3.0, 15.0);
+            assert!((before - after - want).abs() < 1e-3, "slope {slope}, {extent}: {} taken, want {want}", before - after);
+            assert!(!solid_at(&s, Vec3::new(22.5, 15.0 + 2.0 * slope, 15.0)), "slope {slope}, {extent}: a wedge across the exit");
+        }
+    }
+}
+
+/// A flange just past a slanted exit face, nearer than the face rises across the bore, is not the
+/// hole's to cut: the longer run past the face is not taken there.
+#[test]
+fn a_hole_to_a_slanted_exit_face_keeps_a_flange_just_past_it() {
+    for (extent, flange) in [(json!({"to": [20, 15, 15]}), "join"), (json!({"depth": 15}), "join"), (json!({"depth": 15}), "new")] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"})).unwrap();
+        // The exit face is y = x - 5; the hole drills +Y at x = 20.
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [30, 0], [30, 25], [10, 5]], "closed": true})).unwrap();
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 30, "operation": "new"})).unwrap();
+        // A flange 1 mm past the exit at the axis: joined to the part beside the bore, or a body of its own.
+        if flange == "join" {
+            run(&mut s, "solid.box", json!({"length": 3, "width": 9, "height": 3, "corner": [14, 8, 5], "operation": "join"})).unwrap();
+        }
+        run(&mut s, "solid.box", json!({"length": 12, "width": 1, "height": 20, "corner": [14, 16, 5], "operation": flange})).unwrap();
+        let mut p = json!({"position": [20, 0, 15], "diameter": 6});
+        for (key, value) in extent.as_object().unwrap() {
+            p[key.as_str()] = value.clone();
+        }
+        run(&mut s, "solid.hole", p).unwrap();
+        assert!(solid_at(&s, Vec3::new(18.0, 16.5, 15.0)), "{extent}, {flange}: the flange past the exit is drilled");
     }
 }
 

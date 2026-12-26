@@ -144,6 +144,14 @@ pub fn sweep_face_count(b: &Body) -> usize {
     b.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count()
 }
 
+/// The axes, each a point on it and its direction, of the cylinders, cones, spheres and tori
+/// Offset Face extended beside the faces it moved to make `b`. Known only on the body it returned,
+/// not on one read from a file or changed since.
+#[must_use]
+pub fn extended_rounds(b: &Body) -> &[([f64; 3], [f64; 3])] {
+    b.rounds_extended.as_deref().map_or(&[], Vec::as_slice)
+}
+
 /// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
 /// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
 /// refuses (a number that is not finite, an empty box) is not one surface with any.
@@ -301,6 +309,10 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
     if !(major.is_finite() && minor.is_finite() && major > 0.0 && minor > 0.0) {
         return None;
     }
+    // Each point is the tube's radius from the ring on its own side of the axis, or, on a tube
+    // wider than its ring (a turned barrel's lemon-shaped side, #34092), from the ring across the
+    // axis: one or the other for every point of the face.
+    let mut across: Option<bool> = None;
     for i in 0..=3 {
         let s = s0 + (s1 - s0) * (i as f64) / 3.0;
         for j in 0..=3 {
@@ -310,12 +322,28 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
             let h = to_axis.dot(axis);
             let radial = to_axis - axis * h;
             let d = radial.len();
-            let dist = ((d - major).det_powi(2) + h.det_powi(2)).sqrt();
-            if (dist - minor).abs() > tol * 5.0 {
+            let near = ((d - major).det_powi(2) + h.det_powi(2)).sqrt();
+            let far = ((d + major).det_powi(2) + h.det_powi(2)).sqrt();
+            let on = |dist: f64| (dist - minor).abs() <= tol * 5.0;
+            let this = match (on(near), on(far)) {
+                (true, false) => false,
+                (false, true) => true,
+                (true, true) => continue,
+                (false, false) => return None,
+            };
+            if *across.get_or_insert(this) != this {
                 return None;
             }
         }
     }
+    if across == Some(true) && minor <= major {
+        return None;
+    }
+    // The ring radius is negative on the lemon, as a STEP file's torus and the exchange schema
+    // give it: the tube's circle through each point is about the ring point across the axis, so
+    // every consumer's ring point `center + out * major` (its nearest point, its normal, a hole's
+    // direction) is that one, never the one on the point's own side.
+    let major = if across == Some(true) { -major } else { major };
     Some(FaceSurface::Torus { center, axis, major, minor })
 }
 
@@ -506,10 +534,43 @@ pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
         .into_iter()
         .map(|g| {
             g.into_iter()
-                .map(|f| RoundFeature { faces: f.faces, origin: f.origin, axis: f.axis, radius: f.radius, length: f.length, inward: f.inward })
+                .map(|f| RoundFeature {
+                    faces: f.faces,
+                    rims: f.rims,
+                    origin: f.origin,
+                    axis: f.axis,
+                    radius: f.radius,
+                    length: f.length,
+                    inward: f.inward,
+                })
                 .collect()
         })
         .collect())
+}
+
+/// A terminal face of a body (#32651): solidcore's [`solidcore_ops::terminals::Terminal`], its
+/// face the body's face index.
+pub use solidcore_ops::terminals::{Terminal, TerminalKind};
+
+/// The terminal faces of `b` no larger than `max_area` (mm²): the small plane faces bounded by
+/// convex edges only (tips: a pad's top, a pin's end) or concave edges only (floors: a socket's
+/// or a pocket's), as solidcore's [`solidcore_ops::terminals::terminals`] documents. In face
+/// order.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body, a body the kernel cannot take, a `max_area` that is
+/// negative or not finite, and the kernel's refusals.
+pub fn terminals(b: &Body, max_area: f64) -> Result<Vec<Terminal>> {
+    if b.is_mesh() {
+        return Err(KernelError::Failed("terminals: a mesh body has no exact faces".into()));
+    }
+    if !max_area.is_finite() || max_area < 0.0 {
+        return Err(KernelError::Failed(format!("terminals: the largest area must be a number of mm² from 0, not {max_area}")));
+    }
+    let form = b.ops_body_result("terminals", || KernelError::Failed("terminals: a mesh body has no exact faces".into()))?;
+    let (ops, order) = &*form;
+    solidcore_ops::terminals::terminals(ops, b.record(), order, max_area).map_err(|e| KernelError::Failed(format!("terminals: {e}")))
 }
 
 /// A face's analytic surface as ops' surface of revolution (a plane included).
@@ -956,6 +1017,47 @@ mod tests {
         assert_eq!(tori.len(), 1, "found: {tori:?}");
         assert!((tori[0].0 - 3.0).abs() < 1e-3, "major radius: {:?}", tori[0].0);
         assert!((tori[0].1 - 2.0).abs() < 1e-3, "minor radius: {:?}", tori[0].1);
+    }
+
+    /// #34092: a barrel turned from an arc of radius 24 whose centre lies 10 past the axis has a
+    /// lemon-shaped side, held as a rational surface of revolution: it is the torus of ring radius
+    /// 10 and tube radius 24 about the turning axis, read from the ring across the axis, so its
+    /// ring radius is -10 and it is a well-formed analytic surface. Its nearest points are on the
+    /// lemon: off the middle, 10 above it, the side is at x = √(24² - 10²) - 10 = 11.817 and its
+    /// outward normal is (21.817, 0, 10) / 24, from the ring point (-10, 0) across the axis; a
+    /// point 2 out along it comes back to it, as does the side's own point and its widest point
+    /// (14, 0) in the middle. From the ring point on its own side, (10, 0), they went to the
+    /// torus's outer sheet, 13.8, 14.0 and 20 away.
+    #[test]
+    fn a_turned_barrels_side_is_a_torus_wider_than_its_ring() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let (radius, centre, half) = (24.0_f64, -10.0_f64, 13.4_f64);
+        let angle = (half / radius).det_asin();
+        let end = centre + radius * angle.det_cos();
+        let segs = vec![
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(end, 0.0) },
+            Seg2::Arc { center: Vec2::new(centre, half), radius, start: -angle, sweep: 2.0 * angle },
+            Seg2::Line { a: Vec2::new(end, 2.0 * half), b: Vec2::new(0.0, 2.0 * half) },
+            Seg2::Line { a: Vec2::new(0.0, 2.0 * half), b: Vec2::ZERO },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        let plane = Plane::new(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+        let barrel = crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
+        let tori: Vec<(usize, FaceSurface)> = (0..barrel.face_count())
+            .filter_map(|f| face_surface(&barrel, f).map(|s| (f, s)))
+            .filter(|(_, s)| matches!(s, FaceSurface::Torus { .. }))
+            .collect();
+        let [(face, side @ FaceSurface::Torus { center, axis, major, minor })] = tori[..] else { panic!("{tori:?}") };
+        assert!((major + 10.0).abs() < 1e-6 && (minor - 24.0).abs() < 1e-6, "{major} {minor}");
+        assert!(center.dist(Vec3::new(0.0, 0.0, half)) < 1e-6 && axis.vec().dot(Vec3::new(0.0, 0.0, 1.0)).abs() > 1.0 - 1e-9, "{center:?} {axis:?}");
+        assert_eq!(face_surface_kind(&barrel, face), FaceSurfaceKind::Analytic(side));
+        let off_middle = Vec3::new((radius * radius - 100.0).sqrt() + centre, 0.0, half + 10.0);
+        let out = Vec3::new((radius * radius - 100.0).sqrt() / radius, 0.0, 10.0 / radius);
+        let widest = Vec3::new(radius + centre, 0.0, half);
+        for (from, to) in [(off_middle, off_middle), (off_middle + out * 2.0, off_middle), (widest, widest)] {
+            let got = side.nearest(from);
+            assert!(got.is_some_and(|got| got.dist(to) < 1e-5), "nearest {from:?}: {got:?}, want {to:?}");
+        }
     }
 
     /// #24340: a cylinder's faces are one cylinder of its radius and two planes; a face past the

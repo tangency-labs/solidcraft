@@ -30,6 +30,9 @@
 //! distance bound); an edge whose box misses the face's box narrowed to what the face holds
 //! ([`crate::query::face::p1::proved_bounding_box`]: a curved face's loose box is its surface's
 //! whole control net).
+//!
+//! [`faces_through_others`] asks the same of a few faces, sheets included: it intersects them with
+//! the rest of the body face by face, so it also finds a crossing that no edge runs through.
 
 use std::cell::Cell;
 
@@ -54,7 +57,7 @@ const OP: &str = "topology::brep::validation::crossing";
 pub const MIN_CROSSING_ANGLE_DEG: f64 = 2.0;
 
 /// The sine of [`MIN_CROSSING_ANGLE_DEG`].
-fn min_crossing_sin() -> f64 {
+pub(super) fn min_crossing_sin() -> f64 {
     crate::math::det::sin(MIN_CROSSING_ANGLE_DEG.to_radians())
 }
 
@@ -102,7 +105,7 @@ fn solid_faces(b: &Brep) -> Result<Vec<FaceId>> {
 }
 
 /// The plane of face `f`'s surface when it is a plane: a point on it and its unit normal.
-fn face_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+pub(crate) fn face_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let Some(surface) = fp2::surface(b, f)? else {
         return Ok(None);
     };
@@ -156,7 +159,7 @@ fn edge_facts(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EdgeFacts>> {
 /// # Errors
 ///
 /// A cancellation.
-fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+pub(crate) fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
     let loose = match crate::query::face::p1::calculate_bounding_box(k, b, f, false) {
         Ok(x) if !x.has_negative_volume() => x,
         Err(e) if e.is_cancelled() => return Err(e),
@@ -421,9 +424,167 @@ fn crosses_at(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId, at: Point3) -> Res
     Ok(sin > min_crossing_sin())
 }
 
+/// A face that passes through another face of its body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceCrossing {
+    /// The face asked about.
+    pub face: FaceId,
+    /// The face it passes through.
+    pub through: FaceId,
+    /// A point of the curve in which they cross, inside both.
+    pub at: Point3,
+}
+
+/// What [`faces_through_others`] finds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FacesThrough {
+    /// Where the faces cross others: one for each curve in which two of them do.
+    pub crossings: Vec<FaceCrossing>,
+    /// The pairs of faces whose intersection could not be computed: nothing is known of them.
+    pub unread: Vec<(FaceId, FaceId)>,
+}
+
+/// Where along a curve in which two faces meet they are tested for crossing, as fractions of its
+/// interval.
+const CURVE_POINTS: [f64; 3] = [0.5, 0.21, 0.83];
+
+/// Where each of `faces` passes through another face of `b`, sheets included: the two are
+/// intersected as faces ([`crate::intersect::api_intersectors::intersect_faces`]), and a curve in
+/// which they meet is a crossing where a point of it lies inside both faces, not on an edge or
+/// vertex of either, with their tangent planes more than [`MIN_CROSSING_ANGLE_DEG`] apart. So
+/// faces that share an edge, touch, lie on one another, or end on one another do not cross.
+/// Unlike [`first_crossing`] this needs no edge that runs through the inside of a face (two walls
+/// of one height crossed over their whole height have none), and it costs a surface/surface solve
+/// for each pair not settled without one: faces whose boxes miss each other, and a planar face
+/// and one whose box stays on one side of its plane. Nothing is written on `b`.
+///
+/// # Errors
+///
+/// A cancellation; those of reading the topology and of copying the body; a face not of `b`.
+pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<FacesThrough> {
+    let mut out = FacesThrough::default();
+    let mut all = Vec::new();
+    for &f in b.face_list() {
+        k.check_cancelled(OP)?;
+        let reach = 4.0 * fp2::tolerance(b, f)?;
+        all.push((f, face_box(k, b, f)?, face_plane(b, f)?, reach));
+    }
+    let mut copy: Option<Brep> = None;
+    for (n, &f) in faces.iter().enumerate() {
+        let tol = fp2::tolerance(b, f)?;
+        let Some((_, own_box, own_plane, own_reach)) = all.iter().find(|x| x.0 == f) else {
+            continue;
+        };
+        for (g, bbox, plane, reach) in &all {
+            // A pair of two of the faces asked about is read once.
+            if *g == f || faces.iter().take(n).any(|x| x == g) {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let reach = reach.max(*own_reach);
+            if let (Some(x), Some(y)) = (own_box, bbox) {
+                if x.are_disjoint(y, reach)
+                    || on_one_side(own_plane.as_ref(), y, reach)
+                    || on_one_side(plane.as_ref(), x, reach)
+                {
+                    continue;
+                }
+            }
+            let copy = match &mut copy {
+                Some(c) => c,
+                None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            let tol = tol.max(fp2::tolerance(b, *g)?);
+            match pair_crossings(k, copy, [f, *g], tol) {
+                Ok(points) => out
+                    .crossings
+                    .extend(points.into_iter().map(|at| FaceCrossing {
+                        face: f,
+                        through: *g,
+                        at,
+                    })),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => out.unread.push((f, *g)),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether box `x` stays on one side of `plane`, but for `reach`: what it holds may touch a face
+/// in the plane, and does not pass through it.
+fn on_one_side(plane: Option<&(Point3, Vec3)>, x: &Extent3d, reach: f64) -> bool {
+    let Some(&(at, n)) = plane else { return false };
+    let corners = x.corners();
+    let mut side = corners.iter().map(|&c| (c - at).dot(n));
+    side.clone().all(|d| d >= -reach) || side.all(|d| d <= reach)
+}
+
+/// A point of each curve in which faces `pair` of `b` cross.
+fn pair_crossings(k: &Kernel, b: &mut Brep, pair: [FaceId; 2], tol: f64) -> Result<Vec<Point3>> {
+    use crate::intersect::api_intersectors::{intersect_faces, FaceBodies};
+    let [f, g] = pair;
+    let curves = match intersect_faces(k, FaceBodies::One(b), f, g, false) {
+        Ok(met) => met.curves,
+        Err(e)
+            if matches!(
+                e.intersect_failure(),
+                Some(IntersectFailure::NoIntersection)
+            ) =>
+        {
+            return Ok(Vec::new())
+        }
+        Err(e) => return Err(e),
+    };
+    let mut points = Vec::new();
+    for curve in curves {
+        let along = curve.natural_interval();
+        for part in CURVE_POINTS {
+            let t = along.min() + (along.max() - along.min()) * part;
+            let Some(&p) = curve.evaluate(k, t, 0, false, false)?.first() else {
+                continue;
+            };
+            let (Some(n), Some(m)) = (
+                normal_inside(k, b, f, p, tol)?,
+                normal_inside(k, b, g, p, tol)?,
+            ) else {
+                continue;
+            };
+            if n.cross(m).length() > min_crossing_sin() {
+                points.push(p);
+                break;
+            }
+        }
+    }
+    Ok(points)
+}
+
+/// The unit normal of face `f`'s surface at `at`, where that lies inside the face within `tol`,
+/// not on its edges or vertices.
+fn normal_inside(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    at: Point3,
+    tol: f64,
+) -> Result<Option<Vec3>> {
+    let mut pc = PointClassification::<EntityRef>::new(tol);
+    let options = Point3dClassifyOptions::default();
+    let uv = point_3d_classify_at(k, b, f, at, tol, true, &mut pc, options)?;
+    let (Some(uv), PointClassType::Face) = (uv, pc.point_class()) else {
+        return Ok(None);
+    };
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let n = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let len = n.length();
+    Ok((len > 0.0 && len.is_finite()).then(|| n / len))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::first_crossing;
+    use super::{faces_through_others, first_crossing};
     use crate::boolean::apart::finish_side_by_side_tail;
     use crate::boolean::merge::p3::combine_brep;
     use crate::kernel::Kernel;
@@ -519,5 +680,44 @@ mod tests {
         combine_brep(&mut k, &mut a, &b, None, None, true).unwrap();
         finish_side_by_side_tail(&mut k, &mut a).unwrap();
         assert_eq!(first_crossing(&k, &a).unwrap(), None);
+    }
+
+    /// Two boxes of one height, one moved by (5, 5): their walls cross over the whole height, at
+    /// (10, 5) and (5, 10), and their caps lie on one another, so no edge runs through the inside
+    /// of a face and `first_crossing` has none. With the second box 5 higher too, three walls of
+    /// each pass through two of the other's. Faces of one box only meet, and boxes apart do not.
+    #[test]
+    fn faces_that_cross_over_their_whole_height_pass_through_each_other() {
+        let mut k = Kernel::default();
+        let mut pair = |at: Vec3| {
+            let mut a = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let b = create_box(&mut k, at, 10.0, 10.0, 10.0).unwrap();
+            combine_brep(&mut k, &mut a, &b, None, None, true).unwrap();
+            finish_side_by_side_tail(&mut k, &mut a).unwrap();
+            let faces = a.face_list().to_vec();
+            let mut met: Vec<[f64; 3]> = faces_through_others(&k, &a, &faces)
+                .unwrap()
+                .crossings
+                .iter()
+                .map(|c| c.at.to_array())
+                .collect();
+            met.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            (first_crossing(&k, &a).unwrap().is_some(), met)
+        };
+        let (edge, met) = pair(Vec3::new(5.0, 5.0, 0.0));
+        assert!(!edge, "no edge runs through a face");
+        assert_eq!(met.len(), 2, "{met:?}");
+        for (at, want) in met.iter().zip([[5.0, 10.0], [10.0, 5.0]]) {
+            assert!((at[0] - want[0]).abs() < 1e-9 && (at[1] - want[1]).abs() < 1e-9);
+            assert!(at[2] > 0.0 && at[2] < 10.0, "{met:?}");
+        }
+        let (edge, met) = pair(Vec3::new(5.0, 5.0, 5.0));
+        assert!(edge);
+        assert_eq!(met.len(), 6, "{met:?}");
+        assert!(met
+            .iter()
+            .flatten()
+            .all(|x| (5.0 - 1e-9..=10.0 + 1e-9).contains(x)));
+        assert_eq!(pair(Vec3::new(20.0, 0.0, 0.0)), (false, Vec::new()));
     }
 }

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.end_cap.offset": "Edge Offset"
+  },
+  "ar": {
+    "ui.end_cap.offset": "إزاحة الحافة"
+  },
+  "he": {
+    "ui.end_cap.offset": "היסט קצה"
+  },
+  "ja": {
+    "ui.end_cap.offset": "エッジオフセット"
+  },
+  "vi": {
+    "ui.end_cap.offset": "Độ lệch cạnh"
+  },
+  "zh": {
+    "ui.end_cap.offset": "边缘偏移"
+  },
+  "de": {
+    "ui.end_cap.offset": "Randabstand"
+  },
+  "ko": {
+    "ui.end_cap.offset": "모서리 오프셋"
+  }
+}

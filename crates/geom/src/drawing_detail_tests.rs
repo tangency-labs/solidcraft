@@ -191,6 +191,21 @@ fn hostile_boundaries_are_refused() {
     assert!(Boundary::circle(Vec2::new(-1e12, 1e12), 1e12).is_ok());
 }
 
+/// A region past the limit says the limit, not only that the number is finite or above 0.
+#[test]
+fn a_boundary_past_the_limit_names_the_limit() {
+    fn why(made: Result<Boundary>) -> String {
+        made.err().map(|e| e.to_string()).unwrap_or_default()
+    }
+    let radius = why(Boundary::circle(Vec2::ZERO, 2e12));
+    assert!(radius.contains("above 0") && radius.contains("1e12"), "{radius}");
+    let centre = why(Boundary::circle(Vec2::new(2e12, 0.0), 1.0));
+    assert!(centre.contains("1e12"), "{centre}");
+    let corners = why(Boundary::rectangle(Vec2::new(0.0, 2e12), Vec2::new(1.0, 1.0)));
+    assert!(corners.contains("1e12"), "{corners}");
+    assert!(why(Boundary::circle(Vec2::ZERO, f64::NAN)).contains("above 0"));
+}
+
 #[test]
 fn details_that_do_not_fit_on_paper_are_refused() {
     let parent = parent();

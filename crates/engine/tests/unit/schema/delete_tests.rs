@@ -136,7 +136,13 @@ fn the_schema_takes_every_selection_item() {
         assert!(conforms(schema, schema, &json!({"items": [item]})), "{item}");
         assert!(serde_json::from_value::<SelectionItems>(json!([item])).is_ok(), "{item}");
     }
+    for raw in [json!({"type": "sketch_point", "id": "p1", "sketch": 2}), json!({"type": "sketch_point", "id": "p1", "sketch": null})] {
+        assert!(conforms(schema, schema, &json!({"items": [raw]})), "{raw}");
+        assert!(serde_json::from_value::<SelectionItems>(json!([raw])).is_ok(), "{raw}");
+    }
     let takes = |p: Value, takes: bool| assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    takes(json!({"items": [{"type": "sketch_point", "id": "p1", "sketch": -1}]}), false);
+    takes(json!({"items": [{"type": "sketch_point", "id": "p1", "sketch": "a"}]}), false);
     takes(json!({}), true);
     takes(
         json!({"items": [], "components": ["A", 2], "occurrences": [1], "canvases": ["C"], "point_clouds": [3], "joints": ["J", 4], "dry_run": true}),

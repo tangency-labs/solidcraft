@@ -5,13 +5,16 @@
 //! read through [`BlendQuadric::from_surface`], and meets at least two faces that are not rounds
 //! of its radius tangentially (the removal's 2 degrees): its supports. The picks grow along
 //! tangent edges into the faces of the same radius beside them, so a round picked in the middle
-//! of a tangent chain takes the chain.
+//! of a tangent chain takes the chain. They grow only across an edge that crosses both rounds
+//! (their cross sections meet there). Across an edge along a round, a round of the same radius
+//! is a face it rolls on (a round on a round): a support.
 
 use std::collections::{BTreeSet, HashMap};
 
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::math::{Point3, Vec3};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::{edge, face, Brep, EdgeId, FaceId};
 
@@ -86,6 +89,64 @@ pub fn round_radius(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<f64>> {
     })
 }
 
+/// The sine of the most an edge between two rounds of one radius may lean off their cross
+/// section and still join them into one chain: 2 degrees, the removal's tangency.
+const SECTION_SINE: f64 = 0.034_899_496_702_500_97;
+
+/// Whether an edge of face `f` of `b`, through `at` with unit tangent `t`, runs across the round
+/// `f` is (along its cross section, where a chain of rounds goes on into the next round) rather
+/// than along it (a rail, where the round rolls on a face). A cylinder's cross section is square
+/// to its axis, a torus's tube's lies in a plane through its axis; a sphere or a ball's patch is
+/// all cross section.
+///
+/// # Errors
+/// Those of the face's surface, tolerance and domain.
+fn crosses_round(k: &Kernel, b: &Brep, f: FaceId, at: Point3, t: Vec3) -> Result<bool> {
+    let Some(s) = face::p2::surface(b, f)? else {
+        return Ok(false);
+    };
+    if let SurfaceKind::BallPatch(_) = s.kind() {
+        return Ok(true);
+    }
+    let tol = face::p2::tolerance(b, f)?.max(1e-9);
+    let Ok(q) = BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
+    else {
+        return Ok(false);
+    };
+    Ok(match q.kind {
+        QuadricKind::Sphere => true,
+        QuadricKind::Cylinder => t.dot(q.dir).abs() <= SECTION_SINE,
+        QuadricKind::Torus => match q.dir.cross(at - q.point).unitize() {
+            // along the tube is round the axis, on the circle through `at` about it
+            Ok(round) => t.dot(round).abs() <= SECTION_SINE,
+            // on the axis: no way round it, so no rail through it
+            Err(_) => true,
+        },
+        _ => false,
+    })
+}
+
+/// Whether edge `e` between faces `f` and `g` of `b`, both rounds of one radius, joins them into
+/// one chain: it crosses both rounds (their cross sections meet along it). Along either one it
+/// is a rail, and the other round is a face it rolls on (a round on a round): a support, not the
+/// chain. Read at the edge's middle.
+///
+/// # Errors
+/// Those of the edge's curve and the faces' surfaces.
+fn joins_chain(k: &Kernel, b: &Brep, e: EdgeId, f: FaceId, g: FaceId) -> Result<bool> {
+    let Some(curve) = b.edge(e)?.curve.as_ref() else {
+        return Ok(false);
+    };
+    let d = curve.evaluate(k, edge::interval(b, e)?.mid(), 1, false, true)?;
+    let (Some(&at), Some(&dt)) = (d.first(), d.get(1)) else {
+        return Ok(false);
+    };
+    let Ok(t) = dt.unitize() else {
+        return Ok(false);
+    };
+    Ok(crosses_round(k, b, f, at, t)? && crosses_round(k, b, g, at, t)?)
+}
+
 /// Whether two radii are one.
 #[must_use]
 pub fn same_radius(a: f64, b: f64) -> bool {
@@ -145,7 +206,9 @@ pub fn round_chain(
             if !is_tangent {
                 continue;
             }
-            if round_radius(k, b, g)?.is_some_and(|r| same_radius(r, radius)) {
+            if round_radius(k, b, g)?.is_some_and(|r| same_radius(r, radius))
+                && joins_chain(k, b, e, f, g)?
+            {
                 chain.insert(g);
                 supports.remove(&g);
                 visit.push(g);

@@ -72,8 +72,8 @@ pub(crate) fn holds_body(session: &solidcraft_engine::Session, body: &str) -> bo
     })
 }
 
-/// Two distinct point intents for the alignment command, without creating sketch points.
-pub(crate) fn alignment_points(selection: &[Sel]) -> Option<[serde_json::Value; 2]> {
+/// Distinct point intents for the alignment command, without creating sketch points.
+pub(crate) fn alignment_points(selection: &[Sel]) -> Option<Vec<serde_json::Value>> {
     solidcraft_engine::sketch_selection::alignment_points(selection)
 }
 
@@ -132,16 +132,34 @@ pub const SNAP_POINTS: Accept = 65536;
 pub const OCCURRENCES: Accept = 131072;
 /// Sampled points of a visible point cloud (#8933).
 pub const CLOUD_POINTS: Accept = 262144;
+/// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
+pub const CURVE_PLACES: Accept = 524288;
+/// Cut faces of the section on show (#6620): no faces of a body, so only what measures takes them.
+pub const CUT_FACES: Accept = 1_048_576;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
 
+/// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
+/// the view and how its chips read, so every field of one purpose behaves the same (#39314).
+/// Never guess it from [`SelInput::accept`]: ask the purpose ([`SelInput::is_axis`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purpose {
+    /// No shared purpose: the field goes by the kinds it accepts alone.
+    #[default]
+    Other,
+    /// One axis in space ([`SelInput::axis`]).
+    Axis,
+}
+
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelInput {
     pub label: &'static str,
+    /// What the pick is for. Set by the purpose's constructor, with the kinds it takes.
+    pub purpose: Purpose,
     pub accept: Accept,
     /// Many items (clicks toggle them), or one (a click replaces it).
     pub multi: bool,
@@ -161,15 +179,21 @@ pub struct SelInput {
     /// outward normal and the edge. A joint origin there lies on the face and follows it by name.
     pub from_face: Vec<(Sel, solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)>,
     /// Whether the input offers Tangent Chain, and whether it is on: `None` for no switch. On,
-    /// an edge picked into it brings every edge that continues it smoothly as a curve (a path,
+    /// a picked edge or sketch curve brings its smooth continuations (a path,
     /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]).
     pub chain: Option<bool>,
-    /// While Tangent Chain is on: each pick, with the edges its chain brought in. `None` for a
+    /// While Tangent Chain is on: each pick, with the items its chain brought in. `None` for a
     /// pick that lies in an earlier pick's chain: its own chain lies in that one too, so it is
     /// walked only when that earlier pick goes ([`crate::dialogs::Dialog::sync_input_chains`]).
     pub(crate) chain_seeds: Vec<(Sel, Option<Vec<Sel>>)>,
     /// The items as the chains last wrote them: a difference is a pick or a removal to follow.
     pub(crate) chain_written: Vec<Sel>,
+    /// The open-loop chain: an edge picked that bounds one
+    /// face (a sheet's boundary, or a hole's in it) brings the whole loop of such edges it lies on,
+    /// when that loop closes ([`crate::dialogs::Dialog::sync_input_chains`]). An edge of two faces,
+    /// or one on open edges that branch or end, stays the edge alone (and its Tangent Chain, when
+    /// that is on). Kept in the chains' own `chain_seeds`, so taking out a pick takes its loop out.
+    pub open_loops: bool,
     /// The input takes geometry from outside the sketch being edited, never that sketch's own
     /// curves and points (Project and Intersect: the command refuses them, "a sketch cannot
     /// project its own geometry"). A click on one falls through to what lies under it, such as
@@ -179,12 +203,17 @@ pub struct SelInput {
     /// that control draws it right under itself, not the pick list at the top of the dialog
     /// ([`crate::dialogs::PickSlots`]).
     pub follows_control: bool,
+    /// Points are taken as vertices only: a component's origin, which an input with snap points
+    /// otherwise takes as a construction point, is not taken. A plugin's `vertex` field, whose
+    /// plugin receives a vertex or nothing.
+    pub vertices_only: bool,
 }
 
 impl SelInput {
     pub fn new(label: &'static str, accept: Accept, multi: bool) -> SelInput {
         SelInput {
             label,
+            purpose: Purpose::Other,
             accept,
             multi,
             places: false,
@@ -195,9 +224,23 @@ impl SelInput {
             chain: None,
             chain_seeds: Vec::new(),
             chain_written: Vec::new(),
+            open_loops: false,
             other_sketches: false,
             follows_control: false,
+            vertices_only: false,
         }
+    }
+
+    /// A field for one axis: it takes [`AXIS_PICKS`], an edge or face only where that has an axis
+    /// (`dialogs::takes_as_axis`), says so in its hint, draws the axis a round pick stands for and
+    /// names it on the chip.
+    pub fn axis(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
+    }
+
+    /// Is this a field for an axis ([`SelInput::axis`])?
+    pub fn is_axis(&self) -> bool {
+        self.purpose == Purpose::Axis
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -223,6 +266,18 @@ impl SelInput {
     pub fn chains(mut self) -> SelInput {
         self.chain = Some(false);
         self
+    }
+
+    /// This input with the open-loop chain (see [`SelInput::open_loops`]): a click on an open edge
+    /// takes its whole loop.
+    pub fn open_loops(mut self) -> SelInput {
+        self.open_loops = true;
+        self
+    }
+
+    /// Whether the chains rewrite this input's picks: Tangent Chain on, or the open-loop chain.
+    pub(crate) fn chained(&self) -> bool {
+        self.chain == Some(true) || self.open_loops
     }
 
     /// This input with a tooltip saying what it is for (see [`SelInput::tip`]).
@@ -278,7 +333,9 @@ impl SelInput {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::ConstructionPoint { name, feature }
-                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O") && a & (ORIGIN | SNAP_POINTS) != 0 =>
+                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O")
+                    && a & (ORIGIN | SNAP_POINTS) != 0
+                    && !self.vertices_only =>
             {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
@@ -288,6 +345,7 @@ impl SelInput {
             Hit::SketchCurve { sketch, id, straight: true, .. } if a & AXES != 0 && a & CURVES == 0 => Some(curve_pick(id, *sketch, active)),
             Hit::SketchCurve { sketch, id, .. } if a & SKETCH_LINES != 0 => Some(Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }),
             Hit::SketchCurve { sketch, id, .. } if a & CURVES != 0 => Some(curve_pick(id, *sketch, active)),
+            Hit::SketchCurve { point, .. } if a & CURVE_PLACES != 0 => Some(Sel::Vertex { body: String::new(), point: *point }),
             Hit::SketchPoint { sketch, id, .. } if a & EXTERNAL_POINTS != 0 => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: id.clone() }),
             Hit::SketchPoint { id, .. } if a & SKETCH_POINTS != 0 => Some(Sel::SketchPoint { id: id.clone() }),
             Hit::SketchPoint { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
@@ -302,6 +360,7 @@ impl SelInput {
             Hit::PointCloudPoint { cloud, index, point, .. } if a & CLOUD_POINTS != 0 => {
                 Some(Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point })
             }
+            Hit::CutFace { body, plane, point, .. } if a & CUT_FACES != 0 => Some(Sel::CutFace { body: body.clone(), plane: *plane, point: *point }),
             _ => None,
         }
     }
@@ -349,6 +408,15 @@ pub(crate) fn same_pick(places: bool, a: &Sel, b: &Sel) -> bool {
 /// point or a construction point.
 pub(crate) fn is_point(sel: &Sel) -> bool {
     matches!(sel, Sel::Vertex { .. } | Sel::SketchPoint { .. } | Sel::ConstructionPoint { .. })
+}
+
+/// Only visible curve geometry belongs in a path. A 3D point and a brush stroke are also
+/// stored as wires. Included curves follow the sketch's Show Projected and link visibility.
+pub(crate) fn path_wire(sk: &solidcraft_engine::sketch::Sketch, w: &solidcraft_engine::sketch::Wire) -> bool {
+    w.pts.len() >= 2
+        && w.ink_diameter.is_none()
+        && (!w.fit.is_empty() || !sk.view.hide_projected)
+        && !w.link.as_deref().and_then(|id| sk.link(id)).is_some_and(|link| link.hidden)
 }
 
 /// A sketch curve as a dialog's pick. A curve of another sketch than the `active` one names its
@@ -680,6 +748,8 @@ mod shared_geometry_baseline_tests {
             EXTERNAL_POINTS,
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
+            CURVE_PLACES,
+            CUT_FACES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());

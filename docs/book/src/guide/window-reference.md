@@ -127,6 +127,8 @@ The design as a tree: document settings and units, named views, the
 origin, bodies, sketches, construction planes, canvases, joints and components. A component's
 radio button makes it the active component, and right-clicking any row gives that item's menu.
 Rows drag into groups and other components.
+**Move/Copy** in a body group's menu opens the command with every body in the group already picked,
+the groups inside it included.
 
 ### Showing and hiding
 
@@ -138,10 +140,10 @@ its own eye is on: its row is faded, and the eye's tooltip names the folder to s
 
 Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside
 it included. When all of it already shows, the same click hides it all. **Show Group Contents** and
-**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies or Sketches
-folder to show every body or sketch in it, or to hide them all when all of them show; **Show All
-Bodies** / **Hide All Bodies** and **Show All Sketches** / **Hide All Sketches** in the folder's menu
-do the same.
+**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies, Sketches
+or Canvases folder to show every body, sketch or canvas in it, or to hide them all when all of them
+show; **Show All Bodies** / **Hide All Bodies**, **Show All Sketches** / **Hide All Sketches** and
+**Show All Canvases** / **Hide All Canvases** in the folder's menu do the same.
 
 ### Opening and closing rows
 
@@ -281,8 +283,15 @@ to panning, even during the same gesture. Shift does not snap this gesture to st
 orbit gestures do nothing on flat 2D pages. Other presets keep their existing scroll behaviour.
 Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Inventor (Middle pan, Ctrl zoom)**.
 
-With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face and choose
-**Normal to Selection** to use Look At (also Ctrl+8); repeat to flip the side, preserving scale and projection.
+Select a straight model edge and press **Ctrl+8** (**Look At**) to look along it at the
+picked point. A circle or arc faces you with its centre in view, or with the arc alone
+where the centre is too far away for your zoom. Other planar edges face you at the pick.
+A finished sketch curve uses its sketch plane, even for an open line. In its right-click menu, **Normal to Selection** keeps your zoom and **Look At**
+frames the whole sketch. A spatial curve without a known plane has no single viewing direction.
+Repeat to flip sides while keeping scale and projection.
+
+With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face, supported
+edge or finished sketch curve and choose **Normal to Selection** to use Look At.
 Picking **SolidWorks (Middle orbit, Shift zoom)** turns **Right drag orbits** off and sets
 Middle double-click to Fit. Both can be changed back afterwards.
 
@@ -290,6 +299,12 @@ Picking **Onshape (Right-drag orbit)** turns **Right drag orbits** on, including
 preset turned it off.
 With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
 pans, and the wheel zooms. **Free orbit** remains a separate preference.
+
+With the **CATIA** mouse preset, you can turn on **Roll at the edge of the view** in
+**Preferences → Navigation**. Start a two-button turn near the edge. Move around the
+center to roll the view like a dial. Moving inside the center circle switches to your
+usual orbit style for the rest of the turn, even if you move outside again. The circle
+spans 80% of the shorter side of the view. Start inside to orbit immediately.
 
 **CATIA (Middle pan, two-button orbit)** navigation holds the middle button for everything: on
 its own it pans; with the left or right button held too it turns the view; letting that button
@@ -307,6 +322,12 @@ Vertical two-finger scrolling zooms in this preset, regardless of the saved two-
 setting; switching presets restores that setting. Release the modifier to stop navigating.
 Shift+click and Shift+left-drag still select. Combined Shift+Alt or Ctrl/Cmd modifiers do not
 start pointer-only navigation.
+
+**FreeCAD Gesture (Left orbit, Right pan)** orbits with a left drag and pans with a right drag.
+Hold both buttons and drag sideways to tilt the view. The wheel and two-finger scroll zoom; a
+middle click sets the point under the pointer as the rotation centre. A left click still selects.
+While editing a sketch or using a tool, hold Alt while left dragging to orbit; an ordinary left
+drag remains available for editing.
 
 Navigation › **Alias** uses Alias's camera keys: Shift+Alt+left drag orbits, Shift+Alt+middle
 drag pans and Shift+Alt+right drag zooms (drag down to move away, up to move closer). Without

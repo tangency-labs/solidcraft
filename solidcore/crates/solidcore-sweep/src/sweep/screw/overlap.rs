@@ -72,6 +72,13 @@ pub(super) struct Section {
     arcs: Vec<Arc>,
     /// Each arc's start and end in section coordinates `(z, r)`.
     ends: Vec<[Point2; 2]>,
+    /// Each arc's span in section coordinates: max of chord length and start-to-midpoint distance
+    /// (so a closed arc keeps its diameter rather than zero).
+    spans: Vec<f64>,
+    /// Whether the section is tall enough to meet copies more turns away than the sweep makes.
+    /// The cuts those copies would make are missing, so the stretches the first and last turn
+    /// share at the cap half-plane may be cut at different points.
+    fewer_turns: bool,
 }
 
 /// Section coordinates: `z` along the axis and `r` along `e` from the axis.
@@ -311,7 +318,8 @@ pub(super) fn arrange(
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), f| {
             (l.min(f.0), h.max(f.1))
         });
-    let by_pitch = ((hi - lo + tol) / pitch.abs()).floor().min(turns.floor());
+    let by_height = ((hi - lo + tol) / pitch.abs()).floor();
+    let by_pitch = by_height.min(turns.floor());
     if !(by_pitch >= 1.0) {
         return Ok(None);
     }
@@ -438,6 +446,7 @@ pub(super) fn arrange(
     let reach_i = reach as i64;
     let mut arcs = Vec::new();
     let mut ends = Vec::new();
+    let mut spans = Vec::new();
     for (curve, from, to) in raw {
         let mid = 0.5 * (from + to);
         let mid_pt = frame.zr(item(&curves, curve)?.evaluate_point(k, mid)?);
@@ -468,10 +477,10 @@ pub(super) fn arrange(
             to,
             class,
         });
-        ends.push([
-            frame.zr(item(&curves, curve)?.evaluate_point(k, from)?),
-            frame.zr(item(&curves, curve)?.evaluate_point(k, to)?),
-        ]);
+        let p0 = frame.zr(item(&curves, curve)?.evaluate_point(k, from)?);
+        let p1 = frame.zr(item(&curves, curve)?.evaluate_point(k, to)?);
+        spans.push((p1 - p0).length().max((mid_pt - p0).length()));
+        ends.push([p0, p1]);
     }
     Ok(Some(Section {
         reach,
@@ -479,6 +488,8 @@ pub(super) fn arrange(
         tol,
         arcs,
         ends,
+        spans,
+        fewer_turns: by_height > turns.floor(),
     }))
 }
 
@@ -580,6 +591,17 @@ impl Section {
         Ok(out)
     }
 
+    /// Whether the stitch has to split edges at vertices: the sweep makes fewer turns than the
+    /// section's height spans, so two walls on one stretch may end at different points.
+    pub(super) fn needs_edge_splits(&self) -> bool {
+        self.fewer_turns
+    }
+
+    /// The shortest span among the section's arcs in `(z, r)` space.
+    pub(super) fn min_arc_span(&self) -> f64 {
+        self.spans.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+
     /// Whether the turns, with `earlier` before and `later` after the section, meet only where
     /// two arcs meet: every point where arcs of the sheets meet has 0 or 2 exposed arcs. A
     /// point where 4 exposed arcs meet is turns touching along a line, not a solid.
@@ -589,8 +611,7 @@ impl Section {
         for ends in &self.ends {
             for end in ends {
                 for m in -before..=after {
-                    let v = Point2::new(end.x + m as f64 * self.pitch, end.y);
-                    let count = self.count_at(v, earlier, later)?;
+                    let count = self.count_at(*end, m, earlier, later)?;
                     if count != 0 && count != 2 {
                         return Err(bad(
                             "neighbouring turns touch along a line without overlapping: the result would not be a solid",
@@ -602,8 +623,16 @@ impl Section {
         Ok(())
     }
 
-    /// The exposed arcs with an end at `v`, each (arc, sheet) pair counted once.
-    fn count_at(&self, v: Point2, earlier: usize, later: usize) -> Result<usize> {
+    /// The exposed arcs with an end at `base` shifted by `base_sheet` pitches, each (arc, sheet)
+    /// pair counted once. Computing the relative shift `dm = sheet - base_sheet` avoids
+    /// `base_sheet * pitch` cancellation across turns near the tolerance boundary.
+    fn count_at(
+        &self,
+        base: Point2,
+        base_sheet: i64,
+        earlier: usize,
+        later: usize,
+    ) -> Result<usize> {
         let before = i64::try_from(earlier).map_err(|_| bad("the turns are too many"))?;
         let after = i64::try_from(later).map_err(|_| bad("the turns are too many"))?;
         let mut count = 0;
@@ -611,12 +640,12 @@ impl Section {
             // the sheets on which this arc has an end at `v`: one arc may meet `v` on two sheets
             let mut sheets: Vec<i64> = Vec::new();
             for end in ends {
-                let m = ((v.x - end.x) / self.pitch).round();
-                let at = Point2::new(end.x + m * self.pitch, end.y);
-                if (at - v).length() > self.tol {
+                let dm = ((base.x - end.x) / self.pitch).round();
+                let diff = Point2::new((end.x - base.x) + dm * self.pitch, end.y - base.y);
+                if diff.length() > self.tol {
                     continue;
                 }
-                let sheet = m as i64;
+                let sheet = base_sheet + dm as i64;
                 if sheet >= -before && sheet <= after && !sheets.contains(&sheet) {
                     sheets.push(sheet);
                 }
@@ -878,5 +907,28 @@ mod tests {
         assert_eq!(section.reach(), 4);
         assert!(section.closes(4, 1).is_ok());
         assert!(section.closes(2, 3).is_ok());
+    }
+
+    #[test]
+    fn closes_uses_relative_shift_across_turns_near_tolerance() {
+        // H = 0.5, pitch = 0.49999 at tol = 1e-5: 0.5 - 0.49999 rounds to slightly over 1e-5, so
+        // the overlap cut is kept. Shifting both ends independently by m * pitch before subtracting
+        // cancels across turns and misclassifies the kept corner as a line touch.
+        let profile = polygon(&[(0.0, 6.0), (0.0, 9.0), (0.5, 9.0), (0.5, 6.0)]);
+        let section = arrange(
+            &Kernel::default(),
+            &profile,
+            Point3::ZERO,
+            Vec3::Z,
+            Vec3::X,
+            0.49999,
+            3.0,
+            1e-5,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(section.reach(), 1);
+        assert!(section.min_arc_span() > 1e-5);
+        assert!(section.closes(2, 2).is_ok());
     }
 }

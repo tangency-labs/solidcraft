@@ -299,6 +299,39 @@ fn a_list_of_a_linked_design_is_never_filled_from_this_one() {
     assert_eq!((reply["status"].as_str(), reply["listed"].as_u64()), (Some("failed"), Some(0)), "{reply}");
 }
 
+/// An override may name its row by the part number the row shows: it is saved under that row's key,
+/// so it holds when the list's order changes. One that names no row is kept as given, and said
+/// (#29787).
+#[test]
+fn an_override_names_its_row_by_part_number() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let overrides = json!([{"row": "B-200", "column": "name", "text": "Bolt, M10"}, {"row": "Z-999", "column": "name", "text": "Lost"}]);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"overrides": overrides}}));
+    let id = id_of(&reply);
+    let d = s.drawing("test").unwrap();
+    let record = d.tables.by_id(id).unwrap();
+    let rows = crate::drawing_table_paper::rows_of(&s, d, record).unwrap();
+    let bolt = rows.iter().find(|row| row.fields.get("part_number").is_some_and(|number| number == "B-200")).unwrap();
+    let saved: Vec<(&str, &str)> = record.table.overrides.iter().map(|o| (o.row.as_str(), o.text.as_str())).collect();
+    assert_eq!(saved, [(bolt.key.as_str(), "Bolt, M10"), ("Z-999", "Lost")], "{reply}");
+    let said = |reply: &Value| reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let warnings = said(&reply);
+    assert_eq!(warnings.iter().filter(|w| w.contains("`Z-999` names no row")).count(), 1, "{reply}");
+    assert!(!warnings.iter().any(|w| w.contains("B-200")), "{reply}");
+
+    // Edit says the same; an override by key, or none given, says nothing.
+    let key = bolt.key.clone();
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": "P-100", "column": "name", "text": "Plate"}]}}));
+    let saved = &s.drawing("test").unwrap().tables.by_id(id).unwrap().table.overrides;
+    assert!(saved.len() == 1 && saved[0].row != "P-100" && saved[0].row != key, "{edited}");
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": key, "column": "name", "text": "Bolt"}]}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"heading": "bottom"}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+}
+
 /// Inspect gives what a placed table shows: its outline (the scene's box round it), each row with its
 /// key and rectangle, a cell an override changed with the value it replaced, named by its column even
 /// past a column that isn't printed, a filter that leaves nothing, and a word wider than its column.
@@ -1633,6 +1666,39 @@ fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
     assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {b1:?} vs {b2:?}");
     assert!((b1.min.x - b2.max.x - TABLE_GAP_MM).abs() < 1e-6, "second shifted left by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
     assert!((b1.max.y - b2.max.y).abs() < 1e-6, "second stays aligned with the top margin: {b1:?} vs {b2:?}");
+}
+
+/// #26831: on a sheet whose zones move the drawing border in (an explicit ASME standard), tables
+/// added with no `place` are kept clear of one another, of the title block and of the zone strip
+/// in the sheet as it is drawn, not in its stored border.
+#[test]
+fn default_placed_tables_keep_clear_in_an_asme_sheets_drawing_space() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    s.execute("drawing.gdt.standard", &json!({"standard": "asme"})).unwrap();
+    let d = s.drawing("test").unwrap().clone();
+    let resolved = d.resolved_sheet(&d.sheets[0]).unwrap();
+    let drawn = d.sheet_drawing_space(&d.sheets[0]).unwrap();
+    assert_ne!(drawn, crate::drawing_table_paper::drawing_space(&d.sheets[0]), "the ASME zones move the drawing border in");
+    let room = Room::on(&resolved, "test").unwrap();
+    let mut placed = Vec::new();
+    for (kind, set) in [
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("parts_list", json!({"row_height_mm": 70.0})),
+        ("revision", json!({})),
+        ("revision", json!({})),
+    ] {
+        let id = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": kind, "set": set})));
+        let b = on_sheet(&s, id).1.expect("table bounds");
+        assert!(room.holds(&b), "{kind} stays inside the drawn drawing space and off the title block: {b:?} in {drawn:?}");
+        placed.push(b);
+    }
+    for (i, a) in placed.iter().enumerate() {
+        for b in &placed[i + 1..] {
+            let shared = a.intersection(b).size();
+            assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {a:?} vs {b:?}");
+        }
+    }
 }
 
 /// The ribbon's Revision Table puts the drawing's revision table on the sheet it names, at its

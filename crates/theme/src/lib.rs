@@ -51,6 +51,8 @@ thread_local! {
     /// The 3D view's background when Preferences give it one (#7688, #9230), per thread like the
     /// rest. `None`: the theme's gradient.
     static VIEWPORT_BACKGROUND: Cell<Option<ViewBackground>> = const { Cell::new(None) };
+    /// The 3D view is in its classic look ([`set_classic_view`]).
+    static CLASSIC_VIEW: Cell<bool> = const { Cell::new(false) };
     /// The last published frame, guarded by every palette input so another app/context cannot
     /// reuse it after changing the thread's theme. Resolution/fade state lives in that context.
     static PUBLISHED: Cell<Option<PublishedTab>> = const { Cell::new(None) };
@@ -65,6 +67,7 @@ pub struct Environment {
     pub logo: bool,
     pub viewport: Option<bool>,
     pub background: Option<ViewBackground>,
+    pub classic: bool,
 }
 
 impl Environment {
@@ -77,6 +80,7 @@ impl Environment {
             logo: LOGO_ACCENT.get(),
             viewport: VIEWPORT_DARK.get(),
             background: viewport_background(),
+            classic: CLASSIC_VIEW.get(),
         }
     }
 
@@ -668,6 +672,35 @@ pub fn panel_fallback_tokens(mut authored: Tokens) -> Tokens {
     authored
 }
 
+/// `ink` while it reads at 4.5:1 on every one of `fills`, taken as opaque; a translucent ink also
+/// stays as authored. Otherwise the first colour that does read on the way from `ink` to
+/// `primary`, so it keeps the theme's hue, or to white or black (trying both) when `primary` is
+/// not readable either. A pair that can't be made to read keeps `ink`.
+pub fn readable_ink(ink: Color32, primary: Color32, fills: &[Color32]) -> Color32 {
+    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, fill.to_opaque()) >= 4.5);
+    let Some(first) = fills.first() else {
+        return ink;
+    };
+    if ink.a() != 255 || passes(ink) {
+        return ink;
+    }
+    // The nearer pole first; fills of different lightness may need the other one.
+    let (pole, other) = if panel_luminance(first.to_opaque()) < 0.18 { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
+    let primary = if primary.a() == 255 && passes(primary) { primary } else { pole };
+    // Walk toward the primary ink, then toward each pole, in small steps,
+    // and keep the first colour that reads on every fill.
+    for target in [primary, pole, other] {
+        for step in 1..=64_u16 {
+            let mix = |a: u8, b: u8| ((u16::from(a) * (64 - step) + u16::from(b) * step + 32) / 64) as u8;
+            let candidate = Color32::from_rgb(mix(ink.r(), target.r()), mix(ink.g(), target.g()), mix(ink.b(), target.b()));
+            if passes(candidate) {
+                return candidate;
+            }
+        }
+    }
+    ink
+}
+
 /// Keep a theme's panel colours and lift only the canonical panel inks that miss
 /// 4.5:1 on any of the given opaque `fills`. A failing ink moves toward the
 /// theme's own primary text first, so it keeps the theme's hue, and toward
@@ -675,31 +708,8 @@ pub fn panel_fallback_tokens(mut authored: Tokens) -> Tokens {
 /// that already pass, and translucent inks, stay as authored; a pair that
 /// still fails is left for [`panel_fallback_tokens`].
 pub fn panel_readable_inks(mut tokens: Tokens, fills: &[Color32]) -> Tokens {
-    let fills: Vec<Color32> = fills.iter().map(|fill| fill.to_opaque()).collect();
-    let Some(first) = fills.first().copied() else {
-        return tokens;
-    };
-    let passes = |ink: Color32| fills.iter().all(|fill| contrast_ratio(ink, *fill) >= 4.5);
-    // The nearer pole first; fills of different lightness may need the other one.
-    let (pole, other) = if panel_luminance(first) < 0.18 { (Color32::WHITE, Color32::BLACK) } else { (Color32::BLACK, Color32::WHITE) };
-    let primary = if tokens.text.a() == 255 && passes(tokens.text) { tokens.text } else { pole };
-    let lift = |ink: Color32| -> Color32 {
-        if ink.a() != 255 || passes(ink) {
-            return ink;
-        }
-        // Walk toward the primary ink, then toward each pole, in small steps,
-        // and keep the first colour that reads on every fill.
-        for target in [primary, pole, other] {
-            for step in 1..=64_u16 {
-                let mix = |a: u8, b: u8| ((u16::from(a) * (64 - step) + u16::from(b) * step + 32) / 64) as u8;
-                let candidate = Color32::from_rgb(mix(ink.r(), target.r()), mix(ink.g(), target.g()), mix(ink.b(), target.b()));
-                if passes(candidate) {
-                    return candidate;
-                }
-            }
-        }
-        ink
-    };
+    let primary = tokens.text;
+    let lift = |ink: Color32| readable_ink(ink, primary, fills);
     tokens.text = lift(tokens.text);
     tokens.text_dim = lift(tokens.text_dim);
     tokens.form_ink = lift(tokens.form_ink);
@@ -1206,6 +1216,8 @@ pub struct Tokens {
     pub sketch_mode_tint: f32,
     /// Footer navigation icon size.
     pub sketch_footer_icon_size: f32,
+    /// A T-spline cage point's weight ring radius at weight 1, on screen: weight 8 doubles it.
+    pub weight_ring_radius: f32,
     /// Extra section heading letter spacing as a fraction of font size.
     pub font_section_tracking: f32,
     pub app_bar: Color32,
@@ -1512,6 +1524,27 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// The ink for error text and symbols on `form_error_fill`: `form_error` where it reads there
+    /// at 4.5:1, else that red moved toward the form's ink until it does (#30991).
+    pub fn error_ink(&self) -> Color32 {
+        self.error_ink_over(self.dialog_body)
+    }
+
+    /// Ink for the tinted error box over the surface that backs it.
+    pub fn error_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[composite(self.form_error_fill, background.to_opaque())])
+    }
+
+    /// Error reports sit directly on the dialog body, without the tinted box.
+    pub fn error_report_ink(&self) -> Color32 {
+        self.error_report_ink_over(self.dialog_body)
+    }
+
+    /// [`Self::error_report_ink`] for error text painted straight on `background` instead.
+    pub fn error_report_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[background])
+    }
+
     /// Default for theme files that omit card_fill; built-in palettes retain their glass overlays.
     pub fn derived_card_fill(&self) -> Color32 {
         let [r, g, b, _] = self.form_ink.to_srgba_unmultiplied();
@@ -1788,17 +1821,36 @@ impl Tokens {
     /// the built-in Dark view. `None`: the view is drawn with the window's own tokens.
     pub fn viewport_own(mode: ColorVision) -> Option<Tokens> {
         VIEWPORT_DARK.get().map(|dark| {
-            let t = if dark { Tokens::dark() } else { Tokens::light() };
+            let t = if dark { Tokens::dark() } else { Tokens::light() }.with_classic_view(dark);
             let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
             t.with_vision(dark, mode)
         })
+    }
+
+    /// The body and sketch colours the dark theme had before the clean studio look, where the view is
+    /// in its classic look ([`set_classic_view`]). A theme file's own colours stay.
+    fn with_classic_view(mut self, dark: bool) -> Tokens {
+        if dark && CLASSIC_VIEW.get() {
+            let now = Tokens::dark();
+            let sketch = Color32::from_rgb(92, 150, 255);
+            for (colour, own, classic) in [
+                (&mut self.body, now.body, Color32::from_rgb(152, 156, 162)),
+                (&mut self.sketch, now.sketch, sketch),
+                (&mut self.sketch_point_free, now.sketch_point_free, sketch),
+            ] {
+                if *colour == own {
+                    *colour = classic;
+                }
+            }
+        }
+        self
     }
 
     /// The tokens of a theme and colour vision mode: a theme file's palette when one is on for
     /// that base ([`set_custom`]), else the built-in one; the colour vision mode on top.
     pub fn themed(dark: bool, mode: ColorVision) -> Tokens {
         let custom = CUSTOM.get().filter(|c| c.dark == dark).map(|c| c.tokens);
-        let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() });
+        let t = custom.unwrap_or(if dark { Tokens::dark() } else { Tokens::light() }).with_classic_view(dark);
         let t = if LOGO_ACCENT.get() { t.with_accent_logo() } else { t };
         t.with_vision(dark, mode)
     }
@@ -1934,6 +1986,11 @@ pub fn set_viewport_background(background: Option<ViewBackground>) {
     VIEWPORT_BACKGROUND.set(background);
 }
 
+/// Give the 3D view the dark theme's body and sketch colours of its classic look.
+pub fn set_classic_view(classic: bool) {
+    CLASSIC_VIEW.set(classic);
+}
+
 fn visuals(dark: bool) -> egui::Visuals {
     let t = Tokens::themed(dark, vision());
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -2005,6 +2062,23 @@ pub fn panel_motion_ease(progress: f32) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_classic_view_has_the_dark_themes_earlier_colours_only() {
+        use super::{ColorVision, Tokens, set_classic_view};
+        let (dark, light) = (Tokens::themed(true, ColorVision::Off), Tokens::themed(false, ColorVision::Off));
+        set_classic_view(true);
+        let classic = Tokens::themed(true, ColorVision::Off);
+        assert_eq!(classic.body, egui::Color32::from_rgb(152, 156, 162));
+        assert_eq!([classic.sketch, classic.sketch_point_free], [egui::Color32::from_rgb(92, 150, 255); 2]);
+        let back = Tokens { body: dark.body, sketch: dark.sketch, sketch_point_free: dark.sketch_point_free, ..classic };
+        assert_eq!(back, dark, "nothing else differs");
+        assert_eq!(Tokens::themed(false, ColorVision::Off), light, "the light theme never changed");
+        let own = Tokens { body: egui::Color32::RED, ..Tokens::dark() }.with_classic_view(true);
+        assert_eq!(own.body, egui::Color32::RED, "a theme's own colour stays");
+        set_classic_view(false);
+        assert_eq!(Tokens::themed(true, ColorVision::Off), dark);
+    }
+
     /// A surface's isoparms show on its faces less than its edges do, and stay visible against the
     /// view's background (seen at the sheet's silhouette), on both bases.
     #[test]
@@ -2041,6 +2115,22 @@ mod tests {
             }
         }
         assert_eq!(PaperLine::ALL.map(PaperLine::index), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn translucent_error_fill_keeps_readable_red_on_a_dark_editor_popup() {
+        let mut t = Tokens::light();
+        t.dialog_body = Color32::WHITE;
+        t.control_fill = Color32::BLACK;
+        t.form_ink = Color32::BLACK;
+        t.form_error = Color32::from_rgb(255, 128, 128);
+        t.form_error_fill = Color32::from_black_alpha(64);
+
+        let popup = composite(t.form_error_fill, t.control_fill);
+        assert!(contrast_ratio(t.error_ink(), composite(t.form_error_fill, t.dialog_body)) >= 4.5);
+        let ink = t.error_ink_over(t.control_fill);
+        assert_eq!(ink, t.form_error);
+        assert!(contrast_ratio(ink, popup) >= 4.5);
     }
 
     #[test]

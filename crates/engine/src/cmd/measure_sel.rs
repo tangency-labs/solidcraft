@@ -12,9 +12,11 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
+use crate::cut_face::StandIns;
 use crate::params::bad;
 use crate::schema::inspect::{
-    MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
+    EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
+    SpacingPattern,
 };
 use crate::{Result, Sel, Session};
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -77,13 +79,15 @@ struct Item {
 }
 
 /// A picked item's record edges or faces, whole body, point, bounded sketch line, sketch arc
-/// (where a sketch ellipse is measured against it), or sketch ellipse (as an ellipse record).
+/// (where a sketch ellipse is measured against it), sketch ellipse (as an ellipse record), or axis,
+/// which runs on for ever.
 enum Exact {
     Edges { body: String, edges: Vec<usize> },
     Faces { body: String, faces: Vec<usize> },
     Body { body: String },
     Point(Vec3),
     Segment { start: Vec3, end: Vec3 },
+    Axis { origin: Vec3, dir: Vec3 },
     Arc { center: Vec3, axis: Vec3, start: Vec3, radius: f64, angle: f64 },
     Ellipse(Curve),
 }
@@ -203,9 +207,20 @@ pub(super) fn sketch_of<'a>(
     st.sketches.iter().rev().map(|ss| &**ss).find(|ss| has(&ss.sketch))
 }
 
-/// The kind of a picked sketch curve that Measure doesn't read (the picks it does read are line,
-/// circle and arc), so the refusal can name it.
-fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
+/// Why a point named in a given sketch (`<sketch id>:<point id>`) isn't there: that sketch is
+/// missing or has no point of that id. A point of the same id in another sketch never stands in.
+fn missing_point(st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<String> {
+    let Sel::SketchPoint { id } = sel else { return None };
+    let (sketch, point) = Sel::point_sketch(id)?;
+    match st.sketch(sketch) {
+        None => Some(format!("no sketch {sketch}")),
+        Some(ss) if ss.sketch.point_index(point).is_none() => Some(format!("sketch {sketch} has no point `{point}`")),
+        Some(_) => None,
+    }
+}
+
+/// The kind of a picked free-form sketch curve, so a refusal can name it.
+fn freeform_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
     use solidcraft_sketch::CurveKind;
     let (ss, id) = match sel {
         Sel::SketchCurve { id, sketch } => (sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some())?, id),
@@ -220,7 +235,9 @@ fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> 
     }
 }
 
-fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
+/// A sketch curve. A spline or a conic is described only when `measure`: its length is all that is
+/// known of it, and a hover ([`shape_of`]) has no use for that.
+fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> Option<Item> {
     use solidcraft_sketch::CurveKind;
     let sk = &ss.sketch;
     let Some(index) = sk.curve_index(id) else { return sketch_wire(sk, id) };
@@ -262,6 +279,13 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
                 Exact::Ellipse(Curve::Ellipse { frame: Frame { origin: center.into(), x_axis, y_axis }, radii: [major, r] })
             });
             return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact });
+        }
+        // The length of the curve itself, not of the polyline drawn for it (#30971).
+        CurveKind::Spline { .. } | CurveKind::Conic { .. } if measure => {
+            let length = super::sketch::exact_curve_length(sk, index)?;
+            let pts: Vec<Vec3> = sk.polyline(index).into_iter().map(|p| ss.plane.to_world(p)).collect();
+            let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});
+            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact: None });
         }
         _ => return None,
     };
@@ -460,7 +484,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 json: json!({"type": "axis", "origin": origin, "direction": dir}),
                 shape: Shape::Line { a, b },
                 slot: None,
-                exact: None,
+                exact: Some(Exact::Axis { origin, dir }),
             })
         }
         Sel::ConstructionPoint { name, feature } => {
@@ -471,7 +495,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 json: json!({"type": "point", "position": p}),
                 shape: Shape::Point(p),
                 slot: None,
-                exact: None,
+                exact: Some(Exact::Point(p)),
             })
         }
         Sel::Vertex { point, .. } => Some(Item {
@@ -597,9 +621,9 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
             })
         }
         Sel::SketchCurve { id, sketch } => {
-            sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id)
+            sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id, measure)
         }
-        Sel::ExternalSketchCurve { sketch, id } => sketch_curve(sketch_of(s, st, Some(*sketch), |_| true)?, id),
+        Sel::ExternalSketchCurve { sketch, id } => sketch_curve(sketch_of(s, st, Some(*sketch), |_| true)?, id, measure),
         Sel::SketchPoint { id } | Sel::ExternalSketchPoint { id, .. } => {
             let given = match sel {
                 Sel::ExternalSketchPoint { sketch, .. } => Some(*sketch),
@@ -660,7 +684,12 @@ pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>
 /// `inspect.measure` gives it (length, area, volume, radius…), its direction where it has one
 /// (a planar face's normal, a straight edge's direction) and, for an edge, whether it is a line,
 /// a circle, an arc or another curve.
-pub(super) fn resolve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelState>, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+    if matches!(sel, Sel::CutFace { .. }) {
+        let mut cuts = StandIns::new(st.clone());
+        let face = cuts.stand_in(s, sel.clone()).ok()?;
+        return resolve(s, &cuts.world(), &face);
+    }
     let item = describe(s, st, sel)?;
     let mut json = item.json;
     if matches!(sel, Sel::Edge { .. }) {
@@ -903,6 +932,50 @@ fn triangle_set(item: &Item) -> TriangleSet {
     TriangleSet::new(&Mesh { positions, triangles, ..Mesh::default() })
 }
 
+/// A point of the axis item `axis` and its direction. Its shape is a segment, but it has no ends.
+fn axis_line(axis: &Item) -> Option<(Vec3, UnitVec3)> {
+    let Geo::Points(p) = &axis.geo else { return None };
+    Some((*p.first()?, UnitVec3::new(axis.dir?)?))
+}
+
+/// Every point an item is drawn with.
+fn points_of(geo: &Geo) -> Vec<Vec3> {
+    match geo {
+        Geo::Points(p) => p.clone(),
+        Geo::Tris(t) => t.iter().flatten().copied().collect(),
+    }
+}
+
+/// An axis has no ends, but it is measured as a segment: the one beside `other`, reaching past
+/// both ends of it. The axis comes nearest any point at that point's own height along it, so
+/// nothing of the axis outside this segment is nearer (#37731). It reaches the centre of a round
+/// item too, which can lie far from the points an arc is drawn with.
+fn segment_beside(axis: &Item, other: &Item) -> Option<Shape> {
+    let (origin, dir) = axis_line(axis)?;
+    let dir = dir.vec();
+    let mut points = points_of(&other.geo);
+    if let Shape::Round { center, .. } = other.shape {
+        points.push(center);
+    }
+    let [lo, hi] = cad_geom::axis_geom::span_along_axis(&points, origin, dir)?;
+    let past = 1.0 + (hi - lo);
+    let (a, b) = (origin + dir * (lo - past), origin + dir * (hi + past));
+    (a.is_finite() && b.is_finite()).then_some(Shape::Line { a, b })
+}
+
+/// How far another item reaches from an axis, which runs on for ever: its point farthest out from
+/// the axis, square to it. Returns the distance, the point on the axis and the point on the item,
+/// read off the display mesh.
+fn farthest_from_axis(axis: &Item, other: &Item) -> Option<(f64, Vec3, Vec3)> {
+    let (origin, dir) = axis_line(axis)?;
+    let dir = dir.vec();
+    let out = points_of(&other.geo).into_iter().map(|p| {
+        let foot = origin + dir * cad_geom::cylinder::station(p.into(), origin.into(), dir.into());
+        (p.dist(foot), foot, p)
+    });
+    out.filter(|(d, foot, _)| d.is_finite() && foot.is_finite()).max_by(|a, b| a.0.total_cmp(&b.0))
+}
+
 /// Closest pair of points between two items: triangles against triangles, so faces that cross
 /// meet and an edge of one face can come nearest an edge of the other.
 fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
@@ -910,8 +983,8 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 }
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
-/// vertices against one another, bounded sketch lines against trimmed body faces, and two whole
-/// bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
+/// vertices against one another, bounded sketch lines and axes against trimmed body faces, edges and
+/// whole bodies, points against whole bodies, and two whole bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
 /// triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
     use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
@@ -924,7 +997,18 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
     if forced_failure {
         return Err("the kernel's solve was made to fail for a test".into());
     }
-    let found = match (&a.exact, &b.exact) {
+    // An axis against a body is measured as a segment of it that runs past the body's exact box.
+    let cut = |x: &Item, other: &Item| -> std::result::Result<Option<Exact>, String> {
+        let (Some(Exact::Axis { origin, dir }), Some(Exact::Faces { body: name, .. } | Exact::Edges { body: name, .. } | Exact::Body { body: name })) =
+            (&x.exact, &other.exact)
+        else {
+            return Ok(None);
+        };
+        let bounds = body(name)?.exact_bounds().map_err(|e| e.to_string())?;
+        Ok(cad_geom::axis_geom::segment_past_box(*origin, *dir, bounds.min, bounds.max).map(|(start, end)| Exact::Segment { start, end }))
+    };
+    let (cut_a, cut_b) = (cut(a, b)?, cut(b, a)?);
+    let found = match (cut_a.as_ref().or(a.exact.as_ref()), cut_b.as_ref().or(b.exact.as_ref())) {
         (Some(Exact::Faces { body: x, faces }), Some(Exact::Faces { body: y, faces: to })) => faces_closest(body(x)?, faces, body(y)?, to),
         (Some(Exact::Edges { body: x, edges }), Some(Exact::Edges { body: y, edges: to })) => {
             edges_closest(body(x)?, edges, body(y)?, Members::Edges(to))
@@ -945,6 +1029,35 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
         }
         (Some(Exact::Faces { body: x, faces }), Some(Exact::Segment { start, end })) => {
             segment_closest(*start, *end, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        (Some(Exact::Segment { start, end }), Some(Exact::Edges { body: y, edges })) => {
+            segment_closest(*start, *end, body(y)?, Members::Edges(edges))
+        }
+        (Some(Exact::Edges { body: x, edges }), Some(Exact::Segment { start, end })) => {
+            segment_closest(*start, *end, body(x)?, Members::Edges(edges)).map(swap)
+        }
+        // A sketch line or axis and a whole body: the nearest of all its exact faces.
+        (Some(Exact::Segment { start, end }), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let faces: Vec<usize> = (0..y.face_count()).collect();
+            segment_closest(*start, *end, y, Members::Faces(&faces))
+        }
+        (Some(Exact::Body { body: x }), Some(Exact::Segment { start, end })) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            segment_closest(*start, *end, x, Members::Faces(&faces)).map(swap)
+        }
+        // A point and a whole body: the nearest of all its exact faces (#34560). A mesh body gives
+        // `None`, as below.
+        (Some(Exact::Body { body: x }), Some(Exact::Point(p))) => {
+            let x = body(x)?;
+            let faces: Vec<usize> = (0..x.face_count()).collect();
+            point_closest(*p, x, Members::Faces(&faces)).map(swap)
+        }
+        (Some(Exact::Point(p)), Some(Exact::Body { body: y })) => {
+            let y = body(y)?;
+            let faces: Vec<usize> = (0..y.face_count()).collect();
+            point_closest(*p, y, Members::Faces(&faces))
         }
         // Two whole bodies: the kernel's own minimum distance between their exact faces, edges
         // and vertices (#28236). A mesh body gives `None`, and keeps the display mesh's answer.
@@ -1076,8 +1189,8 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
     })
 }
 
-/// `inspect.measure` with `items`: one or two selections, or three or more round ones for
-/// their spacing.
+/// `inspect.measure` with `items`: one or two selections, three or more round ones for their
+/// spacing, or the edges of a closed flat loop for the area inside.
 pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
@@ -1089,10 +1202,15 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let st = s.world_state()?;
     let mut sels = Vec::new();
+    // A section's cut face is measured as the flat sheet it is.
+    let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {
             Some(kind @ ("face" | "edge")) => resolve_pick(&st, kind == "face", value).map_err(|e| bad(cmd, e))?,
-            _ => serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?,
+            _ => {
+                let sel = serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+                cuts.stand_in(s, sel).map_err(|e| bad(cmd, e))?
+            }
         };
         let duplicate = sels.iter().any(|x| match (x, &sel) {
             (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. })
@@ -1103,8 +1221,8 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             sels.push(sel);
         }
     }
-    // Three or more measure only as round items: one that cannot be round (a body, a vertex, a
-    // plane) is refused before anything is measured, as the third item always was.
+    // Three or more measure only as round items or as a loop of edges: one that can be neither (a
+    // body, a vertex, a plane) is refused before anything is measured, as the third item always was.
     if sels.len() > 2
         && !sels.iter().all(|x| {
             matches!(x, Sel::Edge { .. } | Sel::Face { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } | Sel::Profile { .. })
@@ -1112,19 +1230,65 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, MEASURE_ITEM_COUNT));
     }
-    let world = s.world_state()?;
+    let world = cuts.world();
     let mut described = Vec::new();
     for x in &sels {
-        described.push(describe(s, &world, x).ok_or_else(|| match unmeasured_curve(s, &world, x) {
-            Some(kind) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
-            None => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+        // Nothing finds the exact distance from a spline or a conic to another item yet.
+        if sels.len() > 1
+            && let Some(kind @ ("spline" | "conic")) = freeform_curve(s, &world, x)
+        {
+            return Err(bad(
+                cmd,
+                format!("a sketch {kind} can only be measured on its own: Measure gives its length, but not yet its distance to another item"),
+            ));
+        }
+        described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), freeform_curve(s, &world, x)) {
+            (Some(why), _) => bad(cmd, why),
+            (None, Some(kind)) => bad(cmd, format!("this sketch {kind} can't be measured: its exact length can't be found")),
+            (None, None) => match x {
+                Sel::Body { name } if world.body(name).is_none() => bad(cmd, format!("no body named '{name}'")),
+                _ => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            },
         })?);
+    }
+    let is_axis = |i: usize| matches!(sels.get(i), Some(Sel::Axis { .. }));
+    let unbounded = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. } | Sel::Axis { .. }));
+    if let [a, b] = described.as_mut_slice() {
+        if is_axis(0) && !unbounded(1) {
+            a.shape = segment_beside(a, b).unwrap_or(a.shape);
+        } else if is_axis(1) && !unbounded(0) {
+            b.shape = segment_beside(b, a).unwrap_or(b.shape);
+        }
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };
-    if described.len() > 2 {
-        out.spacing = Some(spacing(cmd, &described)?);
+    if described.len() > 1 {
+        match super::measure_loop::area(&world, &sels) {
+            Some(Ok(area_mm2)) => {
+                let length = |item: &Item| ["length_mm", "circumference", "arc_length"].iter().find_map(|key| item.json[*key].as_f64());
+                out.enclosed = Some(EnclosedArea { area_mm2, perimeter_mm: described.iter().filter_map(length).sum() });
+                // Arcs that close a loop can be holes in a row too: their spacing stays.
+                if described.len() > 2 && described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) {
+                    out.spacing = spacing(cmd, &described).ok();
+                }
+            }
+            // Round edges that make no loop are holes in a row or round a bolt circle.
+            Some(Err(why)) if described.len() > 2 && !described.iter().all(|item| matches!(item.shape, Shape::Round { .. })) => {
+                return Err(bad(cmd, why));
+            }
+            _ if described.len() > 2 => out.spacing = Some(spacing(cmd, &described)?),
+            _ => {}
+        }
     }
+    let moments = |face: &Item, along: Option<Vec3>| match (&face.exact, face.shape) {
+        (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) => super::measure_moments::of_face(world.body(body)?, faces, along),
+        _ => None,
+    };
+    out.area_moments = match described.as_slice() {
+        [face] => moments(face, None),
+        [face, Item { shape: Shape::Line { a, b }, .. }] | [Item { shape: Shape::Line { a, b }, .. }, face] => moments(face, Some(*b - *a)),
+        _ => None,
+    };
     if let [one] = described.as_slice() {
         let copy = |k: &str| one.json.get(k).cloned();
         out.diameter = copy("diameter");
@@ -1140,7 +1304,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         }
     }
     if let [a, b] = described.as_slice() {
-        let near = closest(a, b);
+        let near = match (axis_line(a).filter(|_| is_axis(0)), axis_line(b).filter(|_| is_axis(1))) {
+            (Some((p, d)), Some((q, e))) => Some(super::measure_shape::line_line(p, d, q, e)),
+            _ => closest(a, b),
+        };
         let far = farthest(&a.geo, &b.geo);
         let c = centre(&a.shape, &b.shape);
         // An exact closest or farthest distance stands only where the mesh agrees with it to
@@ -1177,7 +1344,6 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
                 out.closest_note = Some(format!("approximate, from the display mesh: {e}"));
             }
         }
-        let unbounded = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. } | Sel::Axis { .. }));
         // A datum plane runs on for ever: against anything its drawn point can't stand for (a
         // body, a cylinder or sphere face, a circle), the other item's nearest point.
         let datum = |plane: &Item, other: &Item| match sels.get(if std::ptr::eq(plane, a) { 0 } else { 1 }) {
@@ -1238,15 +1404,19 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             _ => {}
         }
         // Against a datum plane the farthest point is the one highest off the plane, not the one
-        // farthest from where the plane is drawn.
+        // farthest from where the plane is drawn, and against an axis the one farthest out from
+        // it. An axis and another axis or a datum plane have no farthest points.
         let is_plane = |i: usize| matches!(sels.get(i), Some(Sel::Plane { .. }));
-        let off_plane = match (unbounded(0), unbounded(1)) {
+        let off_datum = match (unbounded(0), unbounded(1)) {
             (false, true) if is_plane(1) => farthest_from_datum_plane(&world, b, a).map(|(d, p, q)| (d, q, p)),
             (true, false) if is_plane(0) => farthest_from_datum_plane(&world, a, b),
+            (false, true) => farthest_from_axis(b, a).map(|(d, p, q)| (d, q, p)),
+            (true, false) => farthest_from_axis(a, b),
             _ => None,
         };
-        let (far, max) = match off_plane {
+        let (far, max) = match off_datum {
             Some((d, p, q)) => (Some((p, q)), Some(d)),
+            None if is_axis(0) || is_axis(1) => (None, None),
             None => (far, max),
         };
         if let (Some((p, q)), Some(d)) = (far, max) {

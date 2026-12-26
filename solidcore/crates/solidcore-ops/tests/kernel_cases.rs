@@ -5,9 +5,12 @@
 //! Each case is one of:
 //! - **pass**: every operation refused or ran as the rig's trace says, and the final bodies'
 //!   count is the rig's, their face, edge and vertex counts are the records' (`outcome.raw_counts`:
-//!   the rig's own merge faces across analytic surfaces), and their volume is within the case's
+//!   the rig's own merge faces across analytic surfaces), their volume is within the case's
 //!   tolerance (`expected.tolerance`, else the rig's relative 1e-3) and, where
-//!   `expected.volume_mm3` is an interval `[lo, hi]`, inside it, ends included and unwidened;
+//!   `expected.volume_mm3` is an interval `[lo, hi]`, inside it, ends included and unwidened,
+//!   and their area meets the case's derived area (`expected.area_mm2`), else the rig's, by
+//!   SolidCraft's rule ([`ExpectedMeasure::admits`]: within `expected.tolerance.rel`, else 1e-3,
+//!   and the 1e-8 the area is measured to; or in a range);
 //! - **fail**: otherwise, with what differs;
 //! - **unsupported**: the kernel alone does not account for the result (`operation_expressible`
 //!   false), the rig itself rated it unsupported, or the conversion does not carry a record yet;
@@ -15,7 +18,8 @@
 //! - **known-failing**: listed in `kernel_cases_known_failing/` beside the corpus, the one list:
 //!   `<area>/<case>.json` per listed case, with its reason and issue. A listed case is steady while it reproduces the rig's result,
 //!   or, when its entry records `fails` (solidcore fails it differently from the rig), while it
-//!   fails exactly so. A listed case that moves from that (it passes, or fails otherwise) is
+//!   fails exactly so, its decimals to the accuracy a volume is measured at ([`fails_as_listed`]).
+//!   A listed case that moves from that (it passes, or fails otherwise) is
 //!   reported, so the list can shrink.
 //!
 //! The corpus's rules: `transform` is a copy, then the copy moved in place; `tagged` changes no
@@ -75,6 +79,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use cad_geom::expected_measure::ExpectedMeasure;
+use serde::Deserialize as _;
 use serde_json::Value;
 use solidcore_ops::blend::{
     blend_ordered, chamfer_sides_ordered, edge_faces_along_ordered, fillet_variable_ordered, Blend,
@@ -83,10 +89,10 @@ use solidcore_ops::blend::{
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
 use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
-use solidcore_ops::stitch::{merge_faces, stitch};
+use solidcore_ops::stitch::{merge_faces, stitch, stitch_imported};
 use solidcore_ops::sweep::{
-    extrude, loft, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve, DraftCorner,
-    Ends, SweepFrame,
+    extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
+    DraftCorner, Ends, LoftOptions, SweepFrame,
 };
 use solidcore_ops::untrim::{untrim_face, Holes};
 use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
@@ -103,6 +109,7 @@ const PORTED: &[&str] = &[
     "tagged",
     "transform",
     "make_sphere",
+    "sheet_from_net",
     "shell",
     "offset_faces",
     "offset_sheet",
@@ -133,10 +140,15 @@ const PORTED: &[&str] = &[
 ];
 
 /// The relative tolerance the rig grades volume and area with when a case states none.
-const DEFAULT_REL: f64 = 1e-3;
+const DEFAULT_REL: f64 = cad_geom::expected_measure::DEFAULT_REL;
 
 /// The volume's relative accuracy asked of the kernel.
 const VOLUME_ACCURACY: f64 = 1e-9;
+
+/// The relative accuracy an area is measured at: SolidCraft's kernel rig's (its `measure`, the
+/// kernel's mass properties at the finest accuracy the kernel takes), so the replay measures the
+/// rig's quantity as the rig does.
+const AREA_ACCURACY: f64 = cad_geom::expected_measure::MEASURE_ACCURACY;
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -200,8 +212,8 @@ struct Listed {
     issue: String,
     reason: String,
     /// For a case solidcore fails differently from the rig's recorded result: the failure it
-    /// was listed for, as the run reports it. The case is steady while it fails exactly so,
-    /// and moved when it passes or fails otherwise. Without it, a listed case is steady while
+    /// was listed for, as the run reports it. The case is steady while it fails exactly so
+    /// ([`fails_as_listed`]), and moved when it passes or fails otherwise. Without it, a listed case is steady while
     /// it reproduces the rig's result.
     #[serde(default)]
     fails: Option<String>,
@@ -594,6 +606,26 @@ fn call_with_copy(
             let r = out.body.transform(&matrix);
             in_place(out, r)
         }
+        "sheet_from_net" => {
+            let degree: [usize; 2] =
+                serde_json::from_value(p["degree"].clone()).map_err(|_| bad("degree"))?;
+            let knots: Option<[Vec<f64>; 2]> =
+                serde_json::from_value(p["knots"].clone()).map_err(|_| bad("knots"))?;
+            let points: Vec<Vec<[f64; 3]>> =
+                serde_json::from_value(p["points"].clone()).map_err(|_| bad("points"))?;
+            let weights: Option<Vec<Vec<f64>>> =
+                serde_json::from_value(p["weights"].clone()).map_err(|_| bad("weights"))?;
+            // as SMLib's wrapper takes it: the record as a body, in the kernel's own order
+            match solidcore_ops::net_sheet::sheet_from_net(
+                degree,
+                knots,
+                &points,
+                weights.as_deref(),
+            ) {
+                Ok((record, _)) => made(Body::from_record(&record, true).map(|(b, _)| b)),
+                Err(why) => Err(why.to_string()),
+            }
+        }
         "make_sphere" => {
             let center = f64s::<3>(&p["center"]).ok_or_else(|| bad("center"))?;
             let radius = p["radius"].as_f64().ok_or_else(|| bad("radius"))?;
@@ -830,7 +862,11 @@ fn call_with_copy(
         }
         "untrim_face" => {
             let holes = p.get("holes").ok_or_else(|| bad("holes"))?;
-            let outer = p["outer"].as_bool().ok_or_else(|| bad("outer"))?;
+            // `true` / `false`, or `"full"` (#34053)
+            let outer = match &p["outer"] {
+                Value::String(full) if full == "full" => solidcore_ops::untrim::Outer::Full,
+                o => o.as_bool().ok_or_else(|| bad("outer"))?.into(),
+            };
             let in_place = p["in_place"].as_bool().ok_or_else(|| bad("in_place"))?;
             let pick = p.get("face").ok_or_else(|| bad("face"))?;
             let mut s = first()?;
@@ -974,7 +1010,12 @@ fn call_with_copy(
                 .and_then(|d| u32::try_from(d).ok())
                 .ok_or_else(|| bad("degree"))?;
             let cap = p["cap"].as_bool().ok_or_else(|| bad("cap"))?;
-            made(loft(&sections, degree, cap))
+            // As recorded: a loft of an older design is spaced as it was then.
+            let options = LoftOptions {
+                homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
+                ..LoftOptions::default()
+            };
+            made(loft_with(&sections, degree, cap, options))
         }
         "extrude" => {
             let curves = profile(&p["profile"]).ok_or_else(|| bad("profile"))?;
@@ -1186,8 +1227,18 @@ fn call_with_copy(
             let t = p["tolerance"].as_f64().ok_or_else(|| bad("tolerance"))?;
             let body = Arc::try_unwrap(s.body)
                 .map_err(|_| Stop::Fail("copy before stitch: the copy is shared".to_owned()))?;
+            // a file import's sewing, whose very long edges are held to their trims another way
+            let imported = match &p["imported"] {
+                Value::Null => false,
+                given => given.as_bool().ok_or_else(|| bad("imported"))?,
+            };
+            let sewn = if imported {
+                stitch_imported(body, t)
+            } else {
+                stitch(body, t)
+            };
             // whether the result closed into a solid is not traced: the body is the output
-            made(stitch(body, t).map(|(b, _closed)| b))
+            made(sewn.map(|(b, _closed)| b))
         }
         other => {
             return Err(Stop::Fail(format!(
@@ -1287,7 +1338,19 @@ fn measure(
     Ok(m)
 }
 
-/// The case's tolerance on a volume: relative, or absolute.
+/// The result bodies' area as SolidCraft's kernel rig measures it: each body's mass-properties
+/// area (`Body::mass_properties`: a sheet's faces counted, a partition between two material
+/// regions not) at [`AREA_ACCURACY`], summed over the bodies as their volume is ([`measure`]).
+fn measured_area(result: &[Slot]) -> Result<f64, String> {
+    result.iter().try_fold(0.0, |sum, s| {
+        s.body
+            .mass_properties(AREA_ACCURACY)
+            .map(|m| sum + m.area)
+            .map_err(|x| x.to_string())
+    })
+}
+
+/// The case's tolerance on a volume: relative, or absolute (mm³).
 fn within(got: f64, want: f64, tol: &Value) -> bool {
     let d = (got - want).abs();
     if let Some(a) = tol["abs_mm"].as_f64() {
@@ -1579,7 +1642,27 @@ fn run_case_with_records(
         let record: Record = serde_json::from_value(recs[name].clone())
             .map_err(|x| Stop::Fail(format!("{name}: record: {x}")))?;
         let trusted = how["trusted"].as_bool().unwrap_or(true);
-        match Body::from_record(&record, trusted) {
+        // `unchecked`: the record faces (sorted indices) built with "Certify geometry" off,
+        // read as SolidCraft reads them ([`Body::from_record_unchecked`])
+        let unchecked = match how.get("unchecked") {
+            None => None,
+            Some(v) => Some(
+                v.as_array()
+                    .and_then(|a| {
+                        a.iter()
+                            .map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()))
+                            .collect::<Option<Vec<usize>>>()
+                    })
+                    .ok_or_else(|| {
+                        Stop::Fail(format!("{name}: unchecked must be record face indices"))
+                    })?,
+            ),
+        };
+        let made = match &unchecked {
+            Some(faces) => Body::from_record_unchecked(&record, trusted, faces),
+            None => Body::from_record(&record, trusted),
+        };
+        match made {
             Ok((b, order)) => {
                 bodies.insert(
                     name.clone(),
@@ -1737,6 +1820,29 @@ fn run_case_with_records(
             None => diffs.push(format!("volume not measured (rig {v})")),
         }
     }
+    // A sheet's volume is 0 whatever its size: its area is what grades its geometry. The area
+    // graded is the case's own, derived (`expected.area_mm2`, as SolidCraft's rig grades it),
+    // else the rig's; by SolidCraft's rule, at `tolerance.rel` (an `abs_mm` is a length, or here
+    // a volume, never an area).
+    let area = match e["expected"].get("area_mm2").filter(|a| !a.is_null()) {
+        Some(a) => Some((a, "expected")),
+        None => want
+            .get("area_mm2")
+            .filter(|a| !a.is_null())
+            .map(|a| (a, "rig")),
+    };
+    if let Some((a, from)) = area {
+        let rel = tol["rel"].as_f64().unwrap_or(DEFAULT_REL);
+        match (ExpectedMeasure::deserialize(a), measured_area(&result)) {
+            (Err(x), _) => diffs.push(format!("{from} area {a} is no value or range: {x}")),
+            (Ok(_), Err(x)) => diffs.push(format!("area not measured ({from} {a}): {x}")),
+            (Ok(w), Ok(g)) => {
+                if !w.admits(g, rel, AREA_ACCURACY) {
+                    diffs.push(format!("area {g} ({from} {a})"));
+                }
+            }
+        }
+    }
     // a closed-form interval holds the volume too, with or without the rig's (#33796)
     let expected = &e["expected"];
     if let Some(interval) = volume_interval(&expected["volume_mm3"]).map_err(Stop::Fail)? {
@@ -1746,7 +1852,14 @@ fn run_case_with_records(
         expected.get("volume_increase_over"),
         expected.get("volume_increase_upper_mm3"),
     ) {
-        (None, None) => {}
+        (None, None) => {
+            if expected.get("volume_increase_lower_mm3").is_some() {
+                return Err(Stop::Fail(
+                    "volume_increase_lower_mm3 needs volume_increase_over and volume_increase_upper_mm3"
+                        .into(),
+                ));
+            }
+        }
         (Some(Value::String(baseline_name)), Some(Value::Number(upper))) => {
             let upper = upper.as_f64().ok_or_else(|| {
                 Stop::Fail("volume_increase_upper_mm3 must be finite and positive".into())
@@ -1756,6 +1869,21 @@ fn run_case_with_records(
                     "volume_increase_upper_mm3 must be finite and positive".into(),
                 ));
             }
+            // an optional lower bound, derived as the upper one is: the increase must reach it
+            let lower = match expected.get("volume_increase_lower_mm3") {
+                None => None,
+                Some(v) => match v.as_f64() {
+                    Some(lower) if lower.is_finite() && lower >= 0.0 && lower <= upper => {
+                        Some(lower)
+                    }
+                    _ => {
+                        return Err(Stop::Fail(
+                            "volume_increase_lower_mm3 must be finite, not negative and at most the upper bound"
+                                .into(),
+                        ))
+                    }
+                },
+            };
             let baseline = bodies
                 .get(baseline_name)
                 .ok_or_else(|| Stop::Fail(format!("no volume baseline body {baseline_name}")))?;
@@ -1770,6 +1898,10 @@ fn run_case_with_records(
                         diffs.push(format!(
                         "volume increase {increase} over {baseline_name} must be positive and at most {upper} mm³"
                     ));
+                    } else if let Some(lower) = lower.filter(|&lower| increase < lower) {
+                        diffs.push(format!(
+                            "volume increase {increase} over {baseline_name} must be at least {lower} mm³"
+                        ));
                     }
                 }
                 None => diffs.push("volume increase not measured".into()),
@@ -2297,6 +2429,28 @@ fn relative_volume_expectation_requires_a_positive_bounded_increase() {
         matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 100") && why.contains("at most 99"))
     );
 
+    // the box grows by 100 mm³: a lower bound at or under it passes, one above it fails, and one
+    // above the upper bound or negative is refused as a malformed case
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(100.0);
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(99.0);
+    assert!(run(&e).unwrap().is_none());
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(100.0);
+    assert!(run(&e).unwrap().is_none());
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(102.0);
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(101.0);
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 100") && why.contains("at least 101"))
+    );
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(103.0);
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("at most the upper bound")));
+    e["expected"]["volume_increase_lower_mm3"] = serde_json::json!(-1.0);
+    assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("not negative")));
+    e["expected"]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume_increase_lower_mm3");
+    e["expected"]["volume_increase_upper_mm3"] = serde_json::json!(100.0);
+
     e["result"] = serde_json::json!([{"made": "baseline"}]);
     assert!(
         matches!(run(&e), Err(Stop::Fail(why)) if why.contains("volume increase 0") && why.contains("must be positive"))
@@ -2307,6 +2461,87 @@ fn relative_volume_expectation_requires_a_positive_bounded_increase() {
         .unwrap()
         .remove("volume_increase_upper_mm3");
     assert!(matches!(run(&e), Err(Stop::Fail(why)) if why.contains("must be provided together")));
+}
+
+/// A sheet's volume is 0 whatever its size, so a wrong size with the right topology shows only
+/// in its area: an L sheet of walls 50 and 80 long and 40 high, (50 + 80) 40 = 5200 mm². It is
+/// graded against the case's derived area where the case states one, else the rig's, by the rule
+/// SolidCraft's rig grades with: within `tolerance.rel` (1e-3 by default, of 5200: 5.2 mm²) and
+/// the 1e-8 the area is measured to, never an `abs_mm`, or in a range.
+#[test]
+fn a_sheet_of_the_right_topology_and_the_wrong_area_fails() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let line = |a: [f64; 3], b: [f64; 3]| serde_json::json!({"line": {"start": a, "end": b}});
+    let mut e = serde_json::json!({
+        "bodies": {},
+        "calls": [{"op": "extrude", "inputs": [], "outputs": ["b1"], "params": {
+            "cap": false, "corner": "curvature", "direction": [0.0, 0.0, 1.0],
+            "distance": 40.0, "draft": 0.0,
+            "profile": [line([0.0, 80.0, 0.0], [0.0; 3]), line([0.0; 3], [50.0, 0.0, 0.0])]
+        }}],
+        "result": [{"made": "b1"}],
+        "outcome": {"raw_counts": {"faces": 2, "edges": 7, "vertices": 6}},
+        "expected": {},
+        "rig": {"status": "pass", "measured":
+            {"body_count": 1, "volume_mm3": 0.0, "area_mm2": 5200.0}}
+    });
+    let run = |e: &Value| run_case_with_records(e, serde_json::Map::new);
+    let fails_with = |e: &Value, end: &str| matches!(run(e), Err(Stop::Fail(why)) if why.starts_with("area 5") && why.ends_with(end));
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+
+    // the rig's walls 44 high: 5720, the counts and the volume the same
+    e["rig"]["measured"]["area_mm2"] = serde_json::json!(5720.0);
+    assert!(fails_with(&e, "(rig 5720.0)"), "{:?}", run(&e));
+    // an `abs_mm` (a length, or a volume) does not loosen an area
+    e["expected"]["tolerance"] = serde_json::json!({"abs_mm": 1000.0});
+    assert!(fails_with(&e, "(rig 5720.0)"), "{:?}", run(&e));
+
+    // the case's derived area is graded where it states one, not the rig's
+    e["expected"]["area_mm2"] = serde_json::json!(5200.0);
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+    // 5210 is 10 off: past 1e-3 (5.21), within 2e-3 (10.42)
+    e["expected"]["area_mm2"] = serde_json::json!(5210.0);
+    assert!(fails_with(&e, "(expected 5210.0)"), "{:?}", run(&e));
+    e["expected"]["tolerance"] = serde_json::json!({"rel": 2e-3});
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+    // a range holds its ends, and is not widened by the tolerance
+    e["expected"]["area_mm2"] = serde_json::json!([5200.0, 5300.0]);
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+    e["expected"]["area_mm2"] = serde_json::json!([5201.0, 5300.0]);
+    assert!(
+        fails_with(&e, "(expected [5201.0,5300.0])"),
+        "{:?}",
+        run(&e)
+    );
+    e["expected"]["area_mm2"] = serde_json::json!("5200");
+    assert!(
+        matches!(run(&e), Err(Stop::Fail(why)) if why.contains("expected area \"5200\" is no value or range")),
+        "{:?}",
+        run(&e)
+    );
+
+    // a hand-written case, with no rig, grades its own expected values
+    e.as_object_mut().unwrap().remove("rig");
+    e["expected"] = serde_json::json!({"body_count": 1, "area_mm2": 5210.0});
+    assert!(fails_with(&e, "(expected 5210.0)"), "{:?}", run(&e));
+    e["expected"]["tolerance"] = serde_json::json!({"rel": 2e-3});
+    assert!(run(&e).is_ok(), "{:?}", run(&e));
+
+    // two result bodies: their areas summed, as their volumes are, 2 x 5200 = 10400
+    let mut two = e.clone();
+    let mut second = two["calls"][0].clone();
+    second["outputs"] = serde_json::json!(["b2"]);
+    two["calls"].as_array_mut().unwrap().push(second);
+    two["result"] = serde_json::json!([{"made": "b1"}, {"made": "b2"}]);
+    two["outcome"]["raw_counts"] = serde_json::json!({"faces": 4, "edges": 14, "vertices": 12});
+    two["expected"] = serde_json::json!({"body_count": 2, "area_mm2": 10400.0});
+    assert!(run(&two).is_ok(), "{:?}", run(&two));
+    two["expected"]["area_mm2"] = serde_json::json!(5200.0);
+    assert!(
+        matches!(run(&two), Err(Stop::Fail(why)) if why.starts_with("area 10") && why.ends_with("(expected 5200.0)")),
+        "{:?}",
+        run(&two)
+    );
 }
 
 #[test]
@@ -3971,6 +4206,22 @@ fn a_stitch_sews_a_copy_at_the_traced_tolerance() {
     run_case(&entry, &e).unwrap();
 }
 
+/// A file import's sewing says so in its trace. It replays, and an `imported` that is neither true
+/// nor false is bad replay data.
+#[test]
+fn an_import_s_stitch_is_replayed_as_one() {
+    let (_, _, input) = two_squares();
+    let step = |imported: Value| serde_json::json!({"op": "stitch", "params": {"tolerance": 1e-5, "imported": imported}});
+    for imported in [true, false] {
+        let out = call(&step(imported.into()), &mut [input.clone()]);
+        assert_eq!(out.unwrap().unwrap().body.counts().unwrap(), [2, 7, 6]);
+    }
+    assert!(matches!(
+        call(&step("yes".into()), &mut [input]),
+        Err(Stop::Fail(why)) if why.contains("imported")
+    ));
+}
+
 /// A tolerance the operation refuses is its refusal; a call without one is bad replay data.
 #[test]
 fn a_stitch_refusal_is_the_operations_and_a_missing_tolerance_is_not() {
@@ -4114,6 +4365,106 @@ fn draft_replay_keeps_malformed_picks_and_parameters_out_of_refusals() {
     ));
 }
 
+/// Whether a failure's text `got` is the one its entry lists: the same words, counts, indices and
+/// codes, and each decimal within [`VOLUME_ACCURACY`] of the listed one, relative to it. The last
+/// digits of a volume are the build's, not the body's: two builds that make the same body can
+/// differ in the 13th.
+fn fails_as_listed(listed: &str, got: &str) -> bool {
+    let (listed, got) = (text_pieces(listed), text_pieces(got));
+    listed.len() == got.len()
+        && listed
+            .iter()
+            .zip(&got)
+            .all(|(l, g)| l == g || same_decimal(l, g).unwrap_or(false))
+}
+
+/// Whether two numbers with a decimal point are one to [`VOLUME_ACCURACY`]; `None` when either is
+/// a whole number (a count, an index, a code) or no number.
+fn same_decimal(listed: &str, got: &str) -> Option<bool> {
+    let number = |s: &str| {
+        s.parse::<f64>()
+            .ok()
+            .filter(|x| s.contains('.') && x.is_finite())
+    };
+    let (listed, got) = (number(listed)?, number(got)?);
+    Some((listed - got).abs() <= VOLUME_ACCURACY * listed.abs())
+}
+
+/// `text` cut before and after each number in it: digits with their sign, point and exponent. A
+/// digit in a word (`d2`) belongs to the word.
+fn text_pieces(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let digits = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    };
+    let in_word =
+        |i: usize| i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    let (mut pieces, mut from, mut i) = (Vec::new(), 0, 0);
+    while i < bytes.len() {
+        let first = i + usize::from(bytes[i] == b'-');
+        let mut end = digits(first);
+        if end == first || in_word(i) {
+            i += 1;
+            continue;
+        }
+        if bytes.get(end) == Some(&b'.') && digits(end + 1) > end + 1 {
+            end = digits(end + 1);
+        }
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let power = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'-' | b'+')));
+            if digits(power) > power {
+                end = digits(power);
+            }
+        }
+        pieces.extend([&text[from..i], &text[i..end]]);
+        (from, i) = (end, end);
+    }
+    pieces.push(&text[from..]);
+    pieces
+}
+
+/// A listed failure is the same one when only a decimal's last digits differ, and another one when
+/// a volume, a count, a word or the number of numbers does.
+#[test]
+fn a_listed_failure_is_compared_to_the_volume_s_accuracy() {
+    let listed =
+        "faces 9 (rig 11), edges 21 (rig 26), volume 9374.14283268815 (rig 9383.4506602363)";
+    let with = |from: &str, to: &str| {
+        assert!(listed.contains(from));
+        fails_as_listed(listed, &listed.replace(from, to))
+    };
+    assert!(fails_as_listed(listed, listed));
+    // the 13th digit, as two builds that make the same body give it
+    assert!(with("9374.14283268815", "9374.142832688152"));
+    // to 1e-9 of the volume, on both sides of it
+    assert!(with("9374.14283268815", "9374.142841"));
+    assert!(!with("9374.14283268815", "9374.142843"));
+    assert!(!with("9374.14283268815", "9374.142926"));
+    assert!(!with("9374.14283268815", "-9374.14283268815"));
+    // counts, words, and numbers that are missing or not numbers
+    assert!(!with("faces 9", "faces 10"));
+    assert!(!with("faces 9", "faces 9.0000000001"));
+    assert!(!with("volume", "area"));
+    assert!(!with(" (rig 9383.4506602363)", ""));
+    assert!(!with("volume 9374.14283268815", "volume"));
+    assert!(!with("9374.14283268815", "NaN"));
+    assert!(!with("9374.14283268815", "inf"));
+    assert!(fails_as_listed("volume NaN", "volume NaN"));
+    // whole numbers are exact at any size, codes and exponents too
+    assert!(!fails_as_listed("code 100000000001", "code 100000000002"));
+    assert!(!fails_as_listed("gap 1e-9", "gap 1.1e-9"));
+    assert!(fails_as_listed("gap 1.5e-9", "gap 1.5000000000001e-9"));
+    // a digit in a word is the word's, and a point's coordinates keep their order
+    assert!(!fails_as_listed("case d2.5", "case d2.5000000000001"));
+    assert!(!fails_as_listed(
+        "at (-2.568, 64.326)",
+        "at (64.326, -2.568)"
+    ));
+}
+
 fn grade(entry: &Path, listed: &BTreeMap<String, Listed>, timeout: Duration) -> Graded {
     let e: Value = serde_json::from_str(&std::fs::read_to_string(entry).unwrap()).unwrap();
     let area = e["area"].as_str().unwrap().to_owned();
@@ -4216,7 +4567,7 @@ fn grade(entry: &Path, listed: &BTreeMap<String, Listed>, timeout: Duration) -> 
                 Kind::Fail
             };
             // steady only when it fails exactly as it was listed for
-            g.moved = is_listed && fails.as_deref() != Some(w.as_str());
+            g.moved = is_listed && !fails.is_some_and(|f| fails_as_listed(&f, &w));
             g.note = w;
         }
     }

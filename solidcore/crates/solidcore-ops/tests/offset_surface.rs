@@ -11,6 +11,58 @@
 
 use std::f64::consts::PI;
 
+#[test]
+fn parabolic_sheet_opposite_offsets_cancel_the_curvature_term() {
+    use solidcore_ops::history::recorded;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{loft_sheet, Curve};
+    let sections: Vec<_> = (0..50)
+        .map(|i| {
+            let z = 120.0 * f64::from(i) / 49.0;
+            vec![Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [-20.0, 0.0, z, 1.0],
+                    [0.0, 4.0, z, 1.0],
+                    [20.0, 0.0, z, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }]
+        })
+        .collect();
+    // y = 2 - x^2/200. The loft runs along +Z and the section along +X,
+    // so their cross product points toward +Y, away from the curvature centre.
+    // The tangent turns from atan(0.2) to -atan(0.2), so at signed distance d
+    // the section length is L + 2*d*atan(0.2).
+    let length = 20.0 * 1.04_f64.sqrt() + 100.0 * 0.2_f64.asinh();
+    let mut volume = 0.0;
+    for t in [-3.0, 3.0] {
+        let (rib, _) = loft_sheet(&sections, 3).unwrap();
+        let (_, order) = rib.to_record().unwrap();
+        let history = recorded(&rib, &order, Made::Offset, || thicken(&rib, t, false)).unwrap();
+        let mut origins: Vec<_> = history
+            .faces
+            .iter()
+            .flat_map(|face| face.origins.iter().copied())
+            .collect();
+        origins.sort_unstable();
+        let mut expected = vec![FaceOrigin::Face(0), FaceOrigin::OffsetOf(0)];
+        expected.extend((0..4).map(FaceOrigin::AlongEdge));
+        expected.sort_unstable();
+        assert_eq!(origins, expected);
+        assert_eq!(rib.counts().unwrap(), [6, 12, 8]);
+        let actual = rib.volume(1e-8).unwrap();
+        let expected = 120.0 * t.abs() * (length + t * 0.2_f64.atan());
+        assert!(
+            rel(actual, expected) < 1e-6,
+            "t={t}: {actual} vs {expected}"
+        );
+        volume += actual;
+    }
+    // Integrating over [-3,3] cancels the curvature term.
+    assert!(rel(volume, 6.0 * 120.0 * length) < 1e-6, "{volume}");
+}
+
 use solidcore_ops::history::{recorded_into, Change, FaceOrigin, Made};
 use solidcore_ops::{make_box, make_cylinder, make_sphere, offset_surface, session, Body, Order};
 use solidcore_record::brep::{
@@ -692,6 +744,52 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// The 60 x 40 x 25 block of [`issue_32235_shell_fully_rounded_block_far_from_origin`], round 5
+/// wall 3, hollowed far from the origin at `(100000, -200000, 50000)`, at full size and at a
+/// hundredth: the rows that test leaves out. The volumes are its hand values,
+/// `16200 + 2151 pi` and a millionth of it, each met to 1e-9 of itself.
+///
+/// The integrals are asked to 1e-8, as the applications ask them. The small block's did not
+/// converge there while its cavity's rounds were kept on their extension for trims that pass
+/// their surface by up to 7e-10 of a parameter, which is the rounding of a coordinate at 2e5.
+#[test]
+fn issue_32235_shell_rounded_oblong_block_far_from_origin() {
+    use solidcore_ops::{blend, pick, shell, Blend, CheckLevel, Corners};
+    all_fixes();
+    let rt = |b: &Body| -> Body {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    };
+    let [x, y, z] = [100_000.0, -200_000.0, 50_000.0];
+    for s in [1.0, 0.01] {
+        let [a, b, c] = [60.0 * s, 40.0 * s, 25.0 * s];
+        let (r, t, want) = (5.0 * s, 3.0 * s, (16200.0 + 2151.0 * PI) * s * s * s);
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        // the middle of each edge: along x, y and z, at each corner of the other two
+        let mut middles = Vec::new();
+        for (i, j) in [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+            middles.push([x + 0.5 * a, y + i * b, z + j * c]);
+            middles.push([x + i * a, y + 0.5 * b, z + j * c]);
+            middles.push([x + i * a, y + j * b, z + 0.5 * c]);
+        }
+        let edges = pick::edges(&body, &middles, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &edges, &[r; 12], &[], Corners::Filled).unwrap();
+        let body = rt(&body);
+        let order = body.own_order();
+        let hollowed = shell(&body, &order, &[], -t);
+        assert!(hollowed.is_ok(), "{a} x {b} x {c}: {hollowed:?}");
+        let body = rt(&body);
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{a} x {b} x {c}: {}", report.text);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{a} x {b} x {c}: vol={got:.12} vs want={want:.12}"
+        );
+    }
 }
 
 /// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
@@ -1420,7 +1518,7 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
             circle_section(origin, r0),
             circle_section([origin[0], origin[1], origin[2] + h], r1),
         ];
-        let runs = loft_runs(&given, true, true).unwrap();
+        let runs = loft_runs(&given, true, true, true).unwrap();
         let sections: Vec<Vec<Curve>> = runs
             .into_iter()
             .map(|sec| {
@@ -1787,6 +1885,183 @@ fn issue_32412_offset_face_ball_pocket_and_cavity_breakthrough() {
     );
 }
 
+/// #33018: a 60000 x 40000 x 25000 block with a radius-5000 through-hole drafted inward by
+/// atan(0.2) about its bottom face so the drafted end face cuts shallowly (<= 0.02 mm) into
+/// the hole at the top must build identically regardless of translation along Y (and at the
+/// origin, X-shift, and Z-shift).
+#[test]
+fn issue_33018_draft_cutting_shallowly_into_hole_shifted_along_y() {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::{draft, pick, BooleanOp, CheckLevel};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    let angle = 11.309932474020215_f64.to_radians();
+    // Analytic volume ignoring the tiny (< 400 mm^3 for cut <= 1.0 mm) wedge where the drafted
+    // face overlaps the hole: 60000*40000*25000 - 0.5*5000*25000*40000 - pi*5000^2*25000.
+    let base_vol = 60_000.0 * 40_000.0 * 25_000.0
+        - 0.5 * 5_000.0 * 25_000.0 * 40_000.0
+        - PI * 5_000.0 * 5_000.0 * 25_000.0;
+
+    let cases: &[(&str, [f64; 3], f64, bool)] = &[
+        ("(0,0,0) cut 0.01", [0.0, 0.0, 0.0], 0.01, false),
+        (
+            "issue (100k,-200k,50k) cut 0.01",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.01,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.001",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.001,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.005",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.005,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.02",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.02,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 0.1",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.1,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut 1.0",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            false,
+        ),
+        (
+            "(100k,-200k,50k) cut -0.01",
+            [100_000.0, -200_000.0, 50_000.0],
+            -0.01,
+            false,
+        ),
+        ("(0,-200k,0) cut 0.01", [0.0, -200_000.0, 0.0], 0.01, false),
+        ("(100k,0,0) cut 0.01", [100_000.0, 0.0, 0.0], 0.01, false),
+        ("(0,0,50k) cut 0.01", [0.0, 0.0, 50_000.0], 0.01, false),
+        (
+            "(100k,-200k,50k) planar-prism hole cut 0.1",
+            [100_000.0, -200_000.0, 50_000.0],
+            0.1,
+            true,
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    let mut origin_cut_001_vol: Option<f64> = None;
+    for &(label, corner, cut, planar_hole) in cases {
+        let [ox, oy, oz] = corner;
+        let rect = Loop2::polygon(&[
+            Vec2::new(ox, oy),
+            Vec2::new(ox + 60_000.0, oy),
+            Vec2::new(ox + 60_000.0, oy + 40_000.0),
+            Vec2::new(ox, oy + 40_000.0),
+        ]);
+        let block = extrude_planar_regions(
+            &Plane::XY,
+            &[Region2 {
+                outer: rect,
+                holes: vec![],
+            }],
+            oz,
+            oz + 25_000.0,
+        )
+        .unwrap();
+        let hole = if planar_hole {
+            let hole_plane = Plane {
+                origin: solidcore_record::Vec3::new(ox + 50_000.0 + cut, oy + 20_000.0, oz),
+                x: solidcore_record::Vec3::X,
+                y: solidcore_record::Vec3::Y,
+            };
+            extrude_planar_regions(
+                &hole_plane,
+                &[Region2 {
+                    outer: Loop2::circle_from(Vec2::new(0.0, 0.0), 5_000.0, 0.6131),
+                    holes: vec![],
+                }],
+                0.0,
+                25_000.0,
+            )
+            .unwrap()
+        } else {
+            let circle = SweepCurve::Arc {
+                center: [ox + 50_000.0 + cut, oy + 20_000.0, oz],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 5_000.0,
+                start: 0.6131,
+                end: 0.6131 + std::f64::consts::TAU,
+            };
+            sweep_extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                25_000.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let body = solidcore_ops::boolean::boolean(block, hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let face_pt = [ox + 60_000.0, oy + 20_000.0, oz + 12_500.0];
+        let face = pick::faces(&body, &[face_pt], 1.0).unwrap().unwrap()[0];
+        let order = body.own_order();
+        match draft(
+            &body,
+            &order,
+            &[face],
+            corner,
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            angle,
+        ) {
+            Ok(()) => {
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let vol = body.volume(1e-7).unwrap();
+                    if !vol.is_finite() || (vol - base_vol).abs() > 1e-8 * base_vol {
+                        failures.push(format!("{label}: vol={vol:.4} vs base={base_vol:.4}"));
+                    }
+                    if !planar_hole && (cut - 0.01).abs() < 1e-12 {
+                        if let Some(ref_vol) = origin_cut_001_vol {
+                            if (vol - ref_vol).abs() > 1e-9 * base_vol {
+                                failures.push(format!(
+                                    "{label}: vol={vol:.4} drifted from origin vol={ref_vol:.4}"
+                                ));
+                            }
+                        } else {
+                            origin_cut_001_vol = Some(vol);
+                        }
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: draft refused: {e:?}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#33018 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// `n` equal rational quadratic arcs of the unit circle from angle `a0` to `a1`: the
 /// `2n + 1` homogeneous-free points `(cos, sin)` with their weights (1 at the arcs' ends,
 /// `cos(h/2)` at each middle, which sits at `1 / cos(h/2)`), and the knots, doubled between
@@ -2146,6 +2421,134 @@ fn a_fuselage_loft_whose_offset_net_is_past_the_old_cap_thickens_inward_by_its_e
     fuselage_thickens_inward_by_its_exact_offset(300, 240);
 }
 
+/// solidcraft#36969: a quarter turn of a cone reaching its tip on the sheet's rim thickens,
+/// one face ruled from the arc the tip opens into closing the wall there. The slant from the
+/// origin to (5, 5√3) about y has length L = 10 and half angle h = 30°. By Pappus the volume
+/// is L × t × r × π/2, with r the distance from the axis of the middle of the L × t section,
+/// (L/2) sin h + (t/2) cos h = 2.5 + √3/4 for t = 1: 5π (2.5 + √3/4) = 46.0716. The faces
+/// are the two skins, the walls on the two straight rim edges and on the rim arc, and the
+/// face at the tip: 6.
+#[test]
+fn a_quarter_cone_with_its_tip_on_the_rim_thickens() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    use solidcore_ops::sweep::{revolve, Curve};
+    all_fixes();
+    let slant = Curve::Line {
+        start: [0.0; 3],
+        end: [5.0, 5.0 * 3.0_f64.sqrt(), 0.0],
+    };
+    let sheet = revolve(&[slant], [0.0; 3], [0.0, 1.0, 0.0], PI / 2.0, false).unwrap();
+    // thicken away from the axis, where the apex moves off the face: that side's normal
+    // has -sin h along y
+    let at = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let normal = sheet
+        .face_normal_at_point(&sheet.own_order(), 0, [at, 2.5 * 3.0_f64.sqrt(), -at])
+        .unwrap()
+        .unwrap()
+        .value;
+    let t = if normal[1] < 0.0 { 1.0 } else { -1.0 };
+    thicken(&sheet, t, false).unwrap();
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(sheet.to_record().unwrap().0.faces.len(), 6);
+    let want = 5.0 * PI * (2.5 + 3.0_f64.sqrt() / 4.0);
+    let got = sheet.volume(1e-8).unwrap();
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
+/// #34632: a block with its four upright edges rounded `d = 0.0001` larger than the shell wall
+/// must shell to 19 faces (keeping the four `d`-radius inner rounds) at large scale (60 m at the
+/// origin) and far from the origin (60 mm at `(100000, -200000, 50000)`), just as it does at
+/// 60 mm at the origin.
+#[test]
+fn a_block_with_upright_rounds_just_over_wall_shells_at_large_scale_and_far_from_origin() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pick;
+
+    all_fixes();
+
+    let cases: &[(&str, [f64; 3], f64, f64, usize)] = &[
+        ("60 mm at origin d=1e-4", [0.0, 0.0, 0.0], 1.0, 1e-4, 19),
+        ("60 m at origin d=1e-4", [0.0, 0.0, 0.0], 1000.0, 1e-4, 19),
+        (
+            "60 mm far from origin d=1e-4",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            1e-4,
+            19,
+        ),
+        ("60 m at origin d=1", [0.0, 0.0, 0.0], 1000.0, 1.0, 19),
+        (
+            "60 mm far from origin d=1e-3",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            1e-3,
+            19,
+        ),
+        ("60 m at origin d=0", [0.0, 0.0, 0.0], 1000.0, 0.0, 15),
+        (
+            "60 mm far from origin d=0",
+            [100_000.0, -200_000.0, 50_000.0],
+            1.0,
+            0.0,
+            15,
+        ),
+    ];
+
+    for &(label, corner, scale, d, want_faces) in cases {
+        let [cx, cy, cz] = corner;
+        let lx = 60.0 * scale;
+        let ly = 40.0 * scale;
+        let lz = 25.0 * scale;
+        let wall = 3.0 * scale;
+        let radius = wall + d;
+
+        let body = make_box(corner, [lx, ly, lz]).unwrap();
+        let edge_picks = [
+            [cx, cy, cz + lz * 0.5],
+            [cx + lx, cy, cz + lz * 0.5],
+            [cx, cy + ly, cz + lz * 0.5],
+            [cx + lx, cy + ly, cz + lz * 0.5],
+        ];
+        let edges = pick::edges(&body, &edge_picks, 1e-2 * scale)
+            .unwrap()
+            .unwrap();
+        let radii = vec![radius; edges.len()];
+        blend(&body, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: fillet failed: {e:?}"));
+
+        let top = pick::faces(
+            &body,
+            &[[cx + 52.5 * scale, cy + 20.0 * scale, cz + lz]],
+            1e-2 * scale,
+        )
+        .unwrap()
+        .unwrap();
+        let order = body.own_order();
+        shell(&body, &order, &top, -wall)
+            .unwrap_or_else(|e| panic!("{label}: shell failed: {e:?}"));
+
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
+        let [faces, _, _] = body.counts().unwrap();
+        assert_eq!(faces, want_faces, "{label}: unexpected face count");
+
+        let outer = lx * ly * lz - 4.0 * (1.0 - PI / 4.0) * radius * radius * lz;
+        let inner = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - wall)
+            - 4.0 * (1.0 - PI / 4.0) * d * d * (lz - wall);
+        let want = outer - inner;
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            rel(got, want) < 1e-7,
+            "{label}: volume {got} vs expected {want} (rel {})",
+            rel(got, want)
+        );
+    }
+}
+
 /// A loft through five elliptical sections, as an imported fuselage skin is often held: one
 /// face of degree 12 round the section and 4 along the length, on 13 × 5 points (one span each
 /// way), the half ellipse from its keel to its crown, 1.2 m long, its sections swelling and
@@ -2226,5 +2629,155 @@ fn an_elliptical_loft_of_degree_12_thickens_inward_with_a_compact_offset() {
     assert!(
         (least - t).abs() <= 1e-3 && (largest - t).abs() <= 1e-3,
         "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
+    );
+}
+
+/// A lemon, the segment of a circle of radius 10 above a chord of 10 turned about the chord
+/// (solidcraft#37281): one face with a sharp point at each end, grown by `d` with rounded
+/// corners.
+///
+/// By hand: the circle's centre lies `h = 5√3` past the axis. Grown, the face is the arc of
+/// radius `r = 10 + d` over `|x| <= r/2` turned at distance `√(r² - x²) - h` from the axis, and
+/// each point carries the cap of a ball of radius `d` past `x = 5 + d/2`, of height `d/2`. So
+/// `V = π ∫ (√(r² - x²) - h)² dx + 2 · 5πd³/24
+///    = π (11r³/12 + 75r - 2 h r² (π/6 + √3/4)) + 5πd³/12`
+/// and `A = 2πr ∫ (10 + d) sin θ - h over θ from 60° to 120°, + 2 · πd²
+///    = 2πr (r - hπ/3) + 2πd²`.
+#[test]
+fn a_pointed_solid_of_revolution_grows_with_rounded_points() {
+    use solidcore_ops::sweep::{revolve, Curve};
+    all_fixes();
+    let h = 5.0 * 3.0_f64.sqrt();
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 5.0],
+            end: [0.0, 0.0, -5.0],
+        },
+        Curve::Arc {
+            center: [-h, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: -PI / 6.0,
+            end: PI / 6.0,
+        },
+    ];
+    for d in [0.1, 1.0, 3.0] {
+        let body = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        solidcore_ops::offset::offset_solid(&body, d, true)
+            .unwrap_or_else(|e| panic!("grown by {d}: {e}"));
+        body.check_solid().unwrap();
+        let r = 10.0 + d;
+        let volume = PI
+            * (11.0 * r * r * r / 12.0 + 75.0 * r
+                - 2.0 * h * r * r * (PI / 6.0 + 3.0_f64.sqrt() / 4.0))
+            + 5.0 * PI * d * d * d / 12.0;
+        let area = 2.0 * PI * r * (r - h * PI / 3.0) + 2.0 * PI * d * d;
+        let got = body.volume(1e-8).unwrap();
+        assert!(rel(got, volume) < 1e-5, "d {d}: volume {got} vs {volume}");
+        let got = body.area(1e-8).unwrap();
+        assert!(rel(got, area) < 1e-5, "d {d}: area {got} vs {area}");
+    }
+}
+
+/// #3758: a radius-2 through-hole cut by a long tool (z = -20..40) through a 60×40×10 plate
+/// (z = -10..0) and a slotted rib (z = -5..30) is drafted about z = -30 (pull = -Z). The
+/// tool's unused end at z = 40 would close past atan(2/70) ≈ 1.637°, whereas the hole face
+/// ends at z = 30 and closes only past atan(2/60) ≈ 1.909°. At 1.64° and 1.80° it builds
+/// and passes `CheckLevel::All`; at 1.95° it is refused.
+#[test]
+fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::{draft, make_box, make_cylinder, pick, CheckLevel};
+
+    let part_at = || {
+        let plate = make_box([-30.0, -20.0, -10.0], [60.0, 40.0, 10.0]).unwrap();
+        let profile = [
+            SweepCurve::Line {
+                start: [-20.0, 5.0, -5.0],
+                end: [-20.0, 5.0, 25.0],
+            },
+            SweepCurve::Arc {
+                center: [-20.0, 0.0, 25.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+            SweepCurve::Line {
+                start: [-20.0, -5.0, 25.0],
+                end: [-20.0, -5.0, -5.0],
+            },
+            SweepCurve::Arc {
+                center: [-20.0, 0.0, -5.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+        ];
+        let rib = sweep_extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            40.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let with_rib = boolean(plate, rib, BooleanOp::Union).unwrap().unwrap();
+        let tool = make_cylinder([0.0, 0.0, -20.0], 2.0, 60.0).unwrap();
+        boolean(with_rib, tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+
+    for deg in [1.64_f64, 1.80_f64] {
+        let body = part_at();
+        let Ok(picked) = pick::faces(&body, &[[0.0, 2.0, -5.0]], 1e-2).unwrap() else {
+            panic!("hole face not found");
+        };
+        let order = body.own_order();
+        draft(
+            &body,
+            &order,
+            &[picked[0]],
+            [0.0, 0.0, -30.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            deg.to_radians(),
+        )
+        .unwrap_or_else(|e| panic!("{deg}° failed: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{deg}°: {}", report.text);
+    }
+
+    let body = part_at();
+    let Ok(picked) = pick::faces(&body, &[[0.0, 2.0, -5.0]], 1e-2).unwrap() else {
+        panic!("hole face not found");
+    };
+    let order = body.own_order();
+    let err = draft(
+        &body,
+        &order,
+        &[picked[0]],
+        [0.0, 0.0, -30.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        1.95_f64.to_radians(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            solidcore_ops::Error::OffsetRefused {
+                why: solidcore_ops::OffsetRefusal::DraftConeCloses,
+                ..
+            }
+        ),
+        "expected DraftConeCloses refusal at 1.95°, got {err:?}"
     );
 }

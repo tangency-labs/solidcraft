@@ -618,7 +618,7 @@
         "body_count": 1,
         "edges": 1096,
         "faces": 388,
-        "vertices": 584,
+        "vertices": 712,
         "volume_mm3": 44443.490940549775
       },
       "seconds": 2.5890755690000002,
@@ -2001,5 +2001,5 @@
       "status": "pass"
     }
   },
-  "reason": "Holes (#14424): a countersink's bore circle now starts on the cone's seam, so in 05-holes-and-taps/005-countersink the circle where the cone meets the bore is one closed edge with one vertex, where it was two edges and two vertices: 17 edges and 11 vertices (18 and 12 before). Faces (8), volume and area are unchanged"
+  "reason": "Measure (#35280): merged_topology now uses the body's own tolerance instead of size * 1e-6, stopping over-welding of 128 distinct vertices in 04-spline-profiles/011-crossing-pleated-loft-skins-joined (genus-1 ring solid with F=388 faces, E=1096 edges, H=4 annular face holes: Euler-Poincare gives V = E - F + H + (2 - 2g) = 1096 - 388 + 4 + 0 = 712, where the old golden 584 implied g=65). Faces (388), edges (1096), volume and area are unchanged"
 }
