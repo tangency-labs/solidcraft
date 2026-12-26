@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 
 use crate::blend::chamfer_side::wedge_at_middle;
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::CurveKind;
 use crate::error::{EntityRef, Result};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::point_class::PointClassType;
@@ -449,7 +450,7 @@ fn below(
         return Ok(Vec::new());
     };
     let on_other = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
-    let Some(out) = drilled_along(k, b, island, rim, face)? else {
+    let Some(out) = drilled_along(k, b, island, rim, (face, normal))? else {
         return Ok(Vec::new());
     };
     let fall = out.dot(normal);
@@ -468,12 +469,22 @@ fn below(
             continue;
         };
         let span = edge::interval(b, r)?;
-        for i in 0..=BELOW_SAMPLES {
+        let straight = b
+            .edge(r)?
+            .curve
+            .as_ref()
+            .is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
+        let samples = if straight {
+            BELOW_SAMPLES
+        } else {
+            BELOW_BENT_SAMPLES
+        };
+        for i in 0..=samples {
             let Some(curve) = b.edge(r)?.curve.as_ref() else {
                 break;
             };
             #[allow(clippy::cast_precision_loss)]
-            let p = curve.evaluate_point(k, span.evaluate(i as f64 / BELOW_SAMPLES as f64))?;
+            let p = curve.evaluate_point(k, span.evaluate(i as f64 / samples as f64))?;
             let Some(void) = face_normal_at_point(k, b, wall, p, b.tolerance(), fu)? else {
                 continue;
             };
@@ -560,7 +571,8 @@ fn before_the_mouth(k: &Kernel, b: &mut Brep, rim: &[EdgeId], face: FaceId) -> R
 
 /// The direction out of the flat-bottomed cut `island` is, along its walls: the normal of the flat
 /// face of it that most of the walls at its `rim` run along, toward the rim and out of `face`, which
-/// the rim is on. `None` where it has no flat face, or no wall runs so.
+/// the rim is on. Of two such faces the one that faces more along `toward_other`, the normal of the other
+/// face of the blend's edge. `None` where it has no flat face, or no wall runs so.
 ///
 /// # Errors
 /// A failed read, and a cancellation.
@@ -569,7 +581,7 @@ fn drilled_along(
     b: &mut Brep,
     island: &BandIsland,
     rim: &[EdgeId],
-    face: FaceId,
+    (face, toward_other): (FaceId, Vec3),
 ) -> Result<Option<Vec3>> {
     let mut walls = Vec::new();
     let mut leaves = None;
@@ -595,7 +607,7 @@ fn drilled_along(
             leaves = face_normal_at_point(k, b, face, p, b.tolerance(), on)?.map(|n| n.value);
         }
     }
-    let mut best: Option<(usize, Vec3)> = None;
+    let mut best: Option<(usize, f64, Vec3)> = None;
     for &f in &island.faces {
         let Some(normal) = super::carried_face::plane_normal(k, b, f, b.tolerance())? else {
             continue;
@@ -604,7 +616,12 @@ fn drilled_along(
             .iter()
             .filter(|w| w.dot(normal).abs() <= ALONG_WALL)
             .count();
-        if along == 0 || best.is_some_and(|(most, _)| along <= most) {
+        // (a square nick is open on two sides, and as many walls run along either: the one toward the
+        // other face is the run's)
+        let fall = normal.dot(toward_other).abs();
+        if along == 0
+            || best.is_some_and(|(most, by, _)| along < most || (along == most && fall <= by))
+        {
             continue;
         }
         let toward = (island.at - face_internal_point(k, b, f)?).dot(normal);
@@ -612,10 +629,10 @@ fn drilled_along(
             let out = normal * toward.signum();
             // (a ledge the cut starts at, above the lower side of its mouth, faces its other end)
             let inward = leaves.is_some_and(|leaves| out.dot(leaves) < 0.0);
-            best = Some((along, if inward { -out } else { out }));
+            best = Some((along, fall, if inward { -out } else { out }));
         }
     }
-    Ok(best.map(|(_, out)| out))
+    Ok(best.map(|(_, _, out)| out))
 }
 
 /// How far from square a cut's wall may be to its flat end, as the cosine of the angle between
@@ -631,6 +648,10 @@ const SQUARE_TO: f64 = 1.0 - 1e-9;
 
 /// How many steps along each edge of a hole's rim [`below`] reads.
 const BELOW_SAMPLES: usize = 4;
+
+/// How many it reads along one that isn't straight: between two of them a round hole reaches past both
+/// by less than a fiftieth of its radius.
+const BELOW_BENT_SAMPLES: usize = 16;
 
 /// How many points along each edge of a hole's rim [`before_the_mouth`] reads: on a round hole the
 /// blend covers less than a two-hundredth of its radius before it reaches one.
