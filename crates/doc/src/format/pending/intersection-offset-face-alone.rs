@@ -4,8 +4,11 @@
 //! left the rest of the curve out. This step marks every saved `intersection` sketch link
 //! `offset_face_alone`, which takes a face that keeps its offset as 0.73.0 did, so the curve and
 //! what was built on it stay as saved; on any other face the mark says nothing. A link made from
-//! now on saves none. The last release warns about the newer format number and opens the design; it
-//! does not know the mark and takes every such face alone, the way the mark asks for.
+//! now on saves none. An offset that keeps its definition only since (made again where the saved
+//! one was) is left out by the mark as well, so a marked curve that leaves faces out says so
+//! (`Resolved::offset_faces_left_out`), whichever offset it is on. The last release warns about the
+//! newer format number and opens the design; it does not know the mark and takes every such face
+//! alone, the way the mark asks for.
 use serde_json::Value;
 
 pub const EACH_FEATURE: &[&str] = &["intersection"];

@@ -269,6 +269,10 @@ pub struct Resolved {
     /// A projection onto a face continued past the face's edge stopped short of the curve's end
     /// where the face's surface could not be continued further. Computed metadata only.
     pub cut_at_edge: bool,
+    /// An intersection curve saved with `offset_face_alone` ([`LinkSource::Intersection`]) that is
+    /// part of what a new one is: the faces it leaves out meet the other side too. Computed
+    /// metadata only; the sketch says it ([`offset_face_alone_warning`]).
+    pub offset_faces_left_out: bool,
 }
 
 impl Default for Resolved {
@@ -286,6 +290,7 @@ impl Default for Resolved {
             edge_names: Vec::new(),
             scan_fit: false,
             cut_at_edge: false,
+            offset_faces_left_out: false,
         }
     }
 }
@@ -1081,6 +1086,7 @@ fn resolve_uncached(
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
     let mut cut_at_edge = false;
+    let mut offset_faces_left_out = false;
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1312,7 +1318,9 @@ fn resolve_uncached(
             // Where the bodies, faces or other sketches' curves meet, as the edges SMLib's imprint
             // of one by the other makes: each its exact record curve, its points at the display
             // tolerance.
-            for (pts, curves) in crate::project3d::meeting(st, a, b, *offset_face_alone)? {
+            let met;
+            (met, offset_faces_left_out) = crate::project3d::meeting(st, a, b, *offset_face_alone)?;
+            for (pts, curves) in met {
                 wires.push(pts);
                 exact.push(curves);
             }
@@ -1472,6 +1480,7 @@ fn resolve_uncached(
         edge_names,
         scan_fit: used_scan_fit,
         cut_at_edge,
+        offset_faces_left_out,
     })
 }
 
@@ -3607,6 +3616,7 @@ pub fn resolve_face_indices(
         edge_names,
         scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         cut_at_edge: false,
+        offset_faces_left_out: false,
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -3619,6 +3629,18 @@ fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Op
     (faces > 0).then(|| {
         format!(
             "projected {}: {faces} faces were cut from the display mesh because their exact section could not be made",
+            source.describe_with(&|id| doc.feature_label(id))
+        )
+    })
+}
+
+/// What a sketch says of an intersection curve that is only part of what a new one is
+/// ([`Resolved::offset_faces_left_out`]): it is kept as it was saved, as the sketch may be built on it.
+fn offset_face_alone_warning(left_out: bool, source: &LinkSource, doc: &Document) -> Option<String> {
+    left_out.then(|| {
+        format!(
+            "projected {}: kept as saved, it ends at the edge of an offset face and leaves out the faces joined smoothly to it; \
+             delete it and make it again to take them too",
             source.describe_with(&|id| doc.feature_label(id))
         )
     })
@@ -4488,6 +4510,7 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        warn.extend(offset_face_alone_warning(r.offset_faces_left_out, &l.source, doc));
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {

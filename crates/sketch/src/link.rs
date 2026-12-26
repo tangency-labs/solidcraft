@@ -212,7 +212,7 @@ pub enum LinkSource {
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves. A picked freeform face
     /// is taken with the faces joined smoothly to it. `offset_face_alone`: one that keeps its
     /// offset is taken alone, though its neighbours carry the curve on (a design saved by 0.73.0
-    /// or before, whose curves stay as they were made).
+    /// or before, whose curves stay as they were made); the sketch then says that faces are left out.
     Intersection {
         a: Box<LinkSource>,
         b: Box<LinkSource>,

@@ -176,8 +176,9 @@ fn span_over(plane: &Plane, n: Vec3, lo: Vec3, hi: Vec3) -> (f64, f64) {
 /// SMLib's imprint of each by the other makes, each its exact record curve, its points at the
 /// display tolerance. A sketch curve stands in for its extrusion along its sketch's normal, both
 /// ways and as far as the other side reaches: a sheet made here for this alone and never added to
-/// the model (#11048). `offset_alone` as in [`smooth_patch`].
-pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource, offset_alone: bool) -> crate::Result<Vec<(Vec<Vec3>, Vec<WireCurve>)>> {
+/// the model (#11048). `offset_alone` as in [`smooth_patch`]; with it, also whether the faces it
+/// leaves out meet the other side too ([`leaves_more_out`]), so the curve is only part of what a new one is.
+pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource, offset_alone: bool) -> crate::Result<(Vec<Joined>, bool)> {
     let lost = |s: &LinkSource| crate::DocError::Unknown(format!("{} no longer exists", s.describe()));
     let (sa, sb) = (side_of(st, a, offset_alone)?.ok_or_else(|| lost(a))?, side_of(st, b, offset_alone)?.ok_or_else(|| lost(b))?);
     let unit = |p: &Plane, s: &LinkSource| p.normal().normalized().ok_or_else(|| lost(s));
@@ -224,7 +225,32 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource, offset_al
             piece.curve = without_smooth_joints(&piece.curve, 1e-9 * size);
         }
     }
-    Ok(wires)
+    let part = offset_alone && leaves_more_out([(ba, fa), (bb, fb)], chord)?;
+    Ok((wires, part))
+}
+
+/// Whether two sides, each a body and its faces taken with `offset_alone` ([`smooth_patch`]), meet
+/// along more with the faces that left out: those joined smoothly to a side's faces, where one of
+/// them keeps its offset. A crossing the kernel cannot make counts as one, as nothing shows it is not there.
+fn leaves_more_out(sides: [(&crate::kernel::Body, Option<&[usize]>); 2], chord: f64) -> crate::Result<bool> {
+    let whole = sides.map(|(body, faces)| {
+        let first = *faces?.first()?;
+        let keeps = body.try_record().is_ok_and(|r| r.faces.iter().any(|f| f.keeps_offset()));
+        keeps.then(|| smooth_patch(body, first, false))
+    });
+    let [(ba, fa), (bb, fb)] = sides;
+    let [wa, wb] = &whole;
+    let left_out = |faces: Option<&[usize]>, whole: &Option<Vec<usize>>| -> Vec<usize> {
+        whole.iter().flatten().filter(|f| faces.is_some_and(|faces| !faces.contains(f))).copied().collect()
+    };
+    let (more_a, more_b) = (left_out(fa, wa), left_out(fb, wb));
+    let meets = |a: Option<&[usize]>, b: Option<&[usize]>| match crate::kernel::meeting_edges(ba, a, bb, b, chord) {
+        Ok(edges) => Ok(edges.iter().any(|e| !e.points.is_empty())),
+        // A stop is the user's.
+        Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => Err(crate::DocError::from(e)),
+        Err(_) => Ok(true),
+    };
+    Ok((!more_a.is_empty() && meets(Some(&more_a), wb.as_deref().or(fb))?) || (!more_b.is_empty() && meets(fa, Some(&more_b))?))
 }
 
 /// `curve` without the joints it runs through smoothly (within `tolerance`), or `curve` itself

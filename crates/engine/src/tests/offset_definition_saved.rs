@@ -504,6 +504,13 @@ fn crossed_between(s: &mut Session, name: &str, ends: &[Value; 2]) {
     assert!(either, "{name}: from {a} to {b}: {wire}");
 }
 
+/// Whether the sketch `name` says that its intersection curve leaves faces out.
+fn leaves_faces_out(s: &mut Session, name: &str) -> bool {
+    let read = run(s, "timeline.inspect", json!({"feature": name}));
+    assert!(read["error"].is_null(), "{name}: {read}");
+    read["warning"].as_str().is_some_and(|said| said.contains("leaves out the faces joined smoothly to it"))
+}
+
 /// What `model.faces` says of a new offset is what it said of the net alone: the offset by 2 of a
 /// flat net is a spline that is flat, facing as it did; that of a quarter of a torus's outer side,
 /// ring 20 and tube 5, held as a rational net, is the torus of tube 7.
@@ -545,6 +552,10 @@ fn a_new_offset_is_named_by_its_net() {
 /// Opened and rebuilt, it is what was saved, the half curve too, which the design may be built on.
 /// A crossing made in it now is whole on both, and Thick's inner face cuts a sheet as Moved cut
 /// Floor, which 0.73.0 refused.
+///
+/// The half curve is not given without a word: "On Thicken" says that it leaves faces out. "On
+/// Offset" does too once Q is deleted and made again, as it was, before it: Q keeps its offset then,
+/// and the curve, still marked as saved, stops at the joint where 0.73.0 gives the whole one.
 #[test]
 fn cuts_and_crossings_0_73_0_saved_on_offsets_stay_as_they_were() {
     following_designs(|| {
@@ -563,17 +574,99 @@ fn cuts_and_crossings_0_73_0_saved_on_offsets_stay_as_they_were() {
         builds(&fresh);
         crossed_between(&mut fresh, "On Offset", &whole);
         crossed_between(&mut fresh, "On Thicken", &half);
+        assert_eq!(["On Offset", "On Thicken"].map(|name| leaves_faces_out(&mut fresh, name)), [false, true]);
+
+        run(&mut fresh, "timeline.roll_to", json!({"feature": "OffsetSurface1"}));
+        run(&mut fresh, "timeline.delete", json!({"feature": "OffsetSurface1"}));
+        let faces = json!([[3, 4.7, 10], [-3, 4.7, 10]]);
+        run(&mut fresh, "surface.offset", json!({"body": "P", "faces": faces, "distance": 2, "body_name": "Q"}));
+        run(&mut fresh, "timeline.roll_to", json!({"position": "end"}));
+        builds(&fresh);
+        crossed_between(&mut fresh, "On Offset", &half);
+        assert!(leaves_faces_out(&mut fresh, "On Offset"));
 
         for body in ["Q", "T"] {
             let name = format!("New on {body}");
             crossing(&mut s, &name, body, json!([3, 2.7317, 10]), "H");
             crossed_between(&mut s, &name, &whole);
+            assert!(!leaves_faces_out(&mut s, &name));
         }
         Placed(false).flat(&mut s, "Second", [0.0, 0.0, -60.0], [1.0, 0.0, 0.0], [-10.0, 10.0, -5.0, 15.0]);
         let tool = json!({"body": "Thick", "point": [0, 2.5, -50]});
         run(&mut s, "solid.split_face", json!({"body": "Second", "faces": [[0, -4, -60]], "tool": tool}));
         cut_into(&mut s, "Second", cutters_areas());
         builds(&s);
+    });
+}
+
+/// The areas of `body`'s faces, the smallest first.
+fn areas(s: &mut Session, body: &str) -> Vec<f64> {
+    let mut areas: Vec<f64> = of_faces(s, body, "area").iter().map(|a| a.as_f64().unwrap()).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+/// `offset-cuts-two-faces-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
+/// [`CUTTER`]'s sheet thickened by 2 ("Thick", whose inner face that release kept as an offset), and
+/// two sheets [-10, 10] x [-5, 15], each split along y = -0.5. Thick's inner face, which ends at
+/// y = -1.109, crosses the upper face and ends inside the lower one. A Trim by it kept what is below
+/// it of "Trimmed", and a Split Face cut both faces of "Split". 0.73.0 cut only as far as the face
+/// reached: it left the lower faces whole (20 x 4.5 = 90), with 15.1759 of the upper ones under the
+/// arch. Carried on past its ends, as the same offset held as a net is, it cuts the lower faces too:
+/// 64.036 is below it ([`cutters_areas`]), and the lower corners are two pieces, a mirrored pair.
+///
+/// The open shows both as they were saved, says that they came out differently and keeps them, and
+/// Undo shows them rebuilt.
+///
+/// "Half" is one half of the offset by 0.5 of a turned face made in two halves, "Turned", the other
+/// deleted. It was a fitted net a half, each a face of its own, and stays as it was. On a new offset
+/// the two are one turned surface, as on Turned itself and on its Thicken in 0.73.0: a pick of
+/// one takes both, which Delete Face refuses, as it would leave nothing.
+#[test]
+fn cuts_through_two_faces_0_73_0_saved_on_an_offset_say_they_came_out_differently() {
+    following_designs(|| {
+        let mut s = opened("offset-cuts-two-faces-0.73.0.sc");
+        sampled(&s);
+        let same = |now: &[f64], want: &[f64]| now.len() == want.len() && now.iter().zip(want).all(|(a, b)| rel(*a, *b) < NEAR);
+        let points: Vec<[f64; 2]> = (0..=20_000).map(|i| CUTTER.moved(f64::from(i) / 20_000.0, 2.0)).collect();
+        let upper: f64 = points.windows(2).map(|w| (w[1][0] - w[0][0]) * (0.5 * (w[0][1] + w[1][1]) + 0.5).max(0.0)).sum();
+        assert!((upper - 15.1758969).abs() < 1e-6, "{upper}");
+        let [below, _] = cutters_areas();
+        let half = area(&mut s, "Half");
+        assert!((half - 126.80613).abs() < 1e-4, "{half}");
+
+        let saved = |s: &mut Session| {
+            let (trimmed, split) = (areas(s, "Trimmed"), areas(s, "Split"));
+            assert!(same(&trimmed, &[upper, 90.0]), "as saved: {trimmed:?}");
+            assert!(same(&split, &[upper, 90.0, 310.0 - upper]), "as saved: {split:?}");
+        };
+        saved(&mut s);
+        let said = s.settle_recheck(true);
+        for body in ["Trimmed", "Split"] {
+            let line = said.iter().find(|line| line.starts_with(&format!("{body} came out differently")));
+            assert!(line.is_some_and(|line| line.contains("Undo shows the rebuilt one")), "{body}: {said:?}");
+        }
+        assert_eq!(said.len(), 2, "nothing else differs: {said:?}");
+        saved(&mut s);
+
+        run(&mut s, "edit.undo", json!({}));
+        builds(&s);
+        let (trimmed, split) = (areas(&mut s, "Trimmed"), areas(&mut s, "Split"));
+        let (lower, corner) = (below - upper, 0.5 * (90.0 - (below - upper)));
+        assert!(same(&trimmed, &[upper, lower]), "rebuilt: {trimmed:?}");
+        assert!(same(&split, &[upper, corner, corner, lower, 310.0 - upper]), "rebuilt: {split:?}");
+        assert!(rel(area(&mut s, "Half"), half) < 1e-6);
+
+        let q = 5.125 * std::f64::consts::FRAC_1_SQRT_2;
+        let faces = json!([[0, q, 60.0 + q], [0, -q, 60.0 + q]]);
+        run(&mut s, "surface.offset", json!({"body": "Turned", "faces": faces, "distance": 0.5, "body_name": "New"}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let new = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!("New")).unwrap().clone();
+        assert_eq!((new["faces"].as_u64(), new["edges"].as_u64()), (Some(1), Some(1)), "one turned face: {new}");
+        assert!(rel(new["area_mm2"].as_f64().unwrap(), 2.0 * half) < NEAR, "{new}");
+        let f = 4.625 * std::f64::consts::FRAC_1_SQRT_2;
+        let refused = s.execute("face.delete", &json!({"body": "New", "faces": [[0, f, 60.0 + f]], "heal": false})).unwrap_err().to_string();
+        assert!(refused.contains("every face of the body") && refused.contains("on the same surface"), "{refused}");
     });
 }
 
