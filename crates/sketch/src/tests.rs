@@ -6339,8 +6339,8 @@ fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
     let oaxis = overflow.curve_index(&omade.axis).unwrap();
     let (oo, ox) = overflow.curves[oaxis].kind.ends().unwrap();
     let base_vec = overflow.points[ox].pos - overflow.points[oo].pos;
-    // Scale so spacing becomes ~200_000 (<= MAX_COORD = 1e6) while 9 * spacing = 1.8e6 (> MAX_COORD).
-    overflow.points[ox].pos = overflow.points[oo].pos + base_vec * 20_000.0;
+    // Scale so spacing becomes 0.25 * MAX_COORD (<= MAX_COORD) while 9 * spacing = 2.25 * MAX_COORD (> MAX_COORD).
+    overflow.points[ox].pos = overflow.points[oo].pos + base_vec * (crate::MAX_COORD * 0.25 / 10.0);
     let pats_before = overflow.patterns.clone();
     let cons_before = overflow.constraints.clone();
     assert!(!overflow.sync_group_sources(), "composed pattern displacement past MAX_COORD must reject");

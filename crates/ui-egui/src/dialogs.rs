@@ -2437,7 +2437,13 @@ impl Dialog {
                             | crate::sketch_modify_ui::Mod::Mirror,
                         ),
                         _,
-                    ) if inp.multi => crate::sketch_group_tree::whole_groups(s, crate::viewport::grouped_selection(s, sel)),
+                    ) if inp.multi => {
+                        if inp.items.iter().any(|y| selection::same_item(y, sel)) {
+                            Vec::new()
+                        } else {
+                            crate::sketch_group_tree::whole_groups(s, crate::viewport::grouped_selection(s, sel))
+                        }
+                    }
                     _ if inp.multi => crate::viewport::grouped_selection(s, sel),
                     _ => vec![sel.clone()],
                 };

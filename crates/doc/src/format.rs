@@ -1514,12 +1514,15 @@ fn finish_decode(
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
     // A drawing's sketch with a group saved open opens with it closed, as the design's do.
     for drawing in &mut d.drawings {
-        let needs_repair = drawing.sketches.iter().any(|r| r.sketch.patterns.iter().any(|p| p.patterns_groups()));
+        let needs_repair = drawing
+            .sketches
+            .iter()
+            .any(|r| r.sketch.patterns.iter().any(|p| p.patterns_groups()) || r.sketch.groups.iter().any(|b| !b.patterns.is_empty()));
         let needs_close = drawing.sketches.iter().any(|r| r.sketch.open_group_now().is_some());
         if needs_repair || needs_close {
             let drawing_name = drawing.name.clone();
             for r in &mut std::sync::Arc::make_mut(drawing).sketches {
-                if r.sketch.patterns.iter().any(|p| p.patterns_groups()) {
+                if r.sketch.patterns.iter().any(|p| p.patterns_groups()) || r.sketch.groups.iter().any(|b| !b.patterns.is_empty()) {
                     for note in repair_stale_pattern_groups(&mut std::sync::Arc::make_mut(r).sketch) {
                         d.load_warnings.push(format!("{drawing_name}: {note}"));
                     }

@@ -1306,6 +1306,38 @@ impl Sketch {
                 }
             }
         }
+        // Verify each mapped copy group's member curves and axis endpoints belong to its instance
+        // (checked after cycles so cyclic references keep their specific error).
+        if !copy_edges.is_empty() {
+            let axis_end_ids = |axis: &str| -> Option<(&str, &str)> {
+                let (a, b) = curves.get(axis)?.kind.ends()?;
+                Some((self.points.get(a)?.id.as_str(), self.points.get(b)?.id.as_str()))
+            };
+            for pattern in &self.patterns {
+                for instance in &pattern.instances {
+                    if instance.groups.is_empty() {
+                        continue;
+                    }
+                    let inst_curves: std::collections::HashSet<&str> = instance.curves.iter().map(String::as_str).collect();
+                    let inst_points: std::collections::HashSet<(&str, &str)> =
+                        instance.points.iter().map(|(s, c)| (s.as_str(), c.as_str())).collect();
+                    for (seed_g, copy_g) in &instance.groups {
+                        let (Some(seed), Some(copy)) = (groups_by_id.get(seed_g.as_str()), groups_by_id.get(copy_g.as_str())) else {
+                            return Err(SketchError::Invalid("unknown group in sketch pattern instance".into()));
+                        };
+                        if !copy.curves.iter().all(|cid| inst_curves.contains(cid.as_str())) {
+                            return Err(SketchError::Invalid("copy group curves do not belong to sketch pattern instance".into()));
+                        }
+                        let (Some((so, sx)), Some((co, cx))) = (axis_end_ids(&seed.axis), axis_end_ids(&copy.axis)) else {
+                            return Err(SketchError::Invalid("group in sketch pattern instance has no valid axis".into()));
+                        };
+                        if !inst_points.contains(&(so, co)) || !inst_points.contains(&(sx, cx)) {
+                            return Err(SketchError::Invalid("copy group axis does not map from seed group in sketch pattern instance".into()));
+                        }
+                    }
+                }
+            }
+        }
         for constraint in &self.constraints {
             if matches!(constraint.kind, crate::ConstraintKind::PatternPoint { .. } | crate::ConstraintKind::PatternRadius { .. }) {
                 self.validate(&constraint.kind)?;

@@ -507,12 +507,10 @@ pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&s
                 let free_text = sk.links.iter().any(|l| {
                     let solidcraft_sketch::LinkSource::Text { exprs, .. } = &l.source else { return false };
                     let live_words =
-                        exprs.text.as_deref().is_some_and(|t| names_param(t) || solidcraft_doc::text_params::references(t).iter().any(|r| r == name));
+                        exprs.text.as_deref().is_some_and(|t| names_param(t) || solidcraft_doc::text_params::references(t).iter().any(|r| r == name))
+                            || exprs.line_spacing.as_deref().is_some_and(names_param);
                     let live_pose = !held_texts.contains(l.id.as_str())
-                        && [&exprs.x, &exprs.y, &exprs.height, &exprs.angle, &exprs.letter_spacing, &exprs.line_spacing]
-                            .into_iter()
-                            .flatten()
-                            .any(|e| names_param(e));
+                        && [&exprs.x, &exprs.y, &exprs.height, &exprs.angle, &exprs.letter_spacing].into_iter().flatten().any(|e| names_param(e));
                     live_words || live_pose
                 });
                 let free_eq = sk.equations.iter().any(|eq| eq.list().into_iter().any(|(_, e)| names_param(e)));
