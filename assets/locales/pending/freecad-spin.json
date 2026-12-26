@@ -1,0 +1,34 @@
+{
+  "en": {
+    "nav.freecad_spin.help": "Release both buttons while moving to keep rotating. Click in the view to stop.",
+    "nav.freecad_spin.label": "Keep spinning after a turn"
+  },
+  "ar": {
+    "nav.freecad_spin.help": "أفلت الزرين أثناء التحريك لمتابعة الدوران. انقر في العرض للتوقف.",
+    "nav.freecad_spin.label": "متابعة الدوران بعد الإفلات"
+  },
+  "de": {
+    "nav.freecad_spin.help": "Lasse beide Tasten während der Bewegung los, um weiterzudrehen. Klicke zum Anhalten in die Ansicht.",
+    "nav.freecad_spin.label": "Nach dem Loslassen weiterdrehen"
+  },
+  "he": {
+    "nav.freecad_spin.help": "יש לשחרר את שני הלחצנים תוך כדי תנועה כדי להמשיך בסיבוב. לחיצה בתצוגה תעצור אותו.",
+    "nav.freecad_spin.label": "המשך סיבוב לאחר השחרור"
+  },
+  "ja": {
+    "nav.freecad_spin.help": "動かしながら両方のボタンを離すと回転が続きます。ビューをクリックすると停止します。",
+    "nav.freecad_spin.label": "ボタンを離しても回転を続ける"
+  },
+  "ko": {
+    "nav.freecad_spin.help": "움직이면서 두 버튼을 놓으면 회전이 계속됩니다. 멈추려면 뷰를 클릭하세요.",
+    "nav.freecad_spin.label": "버튼을 놓은 후에도 계속 회전"
+  },
+  "vi": {
+    "nav.freecad_spin.help": "Thả cả hai nút trong khi di chuyển để tiếp tục xoay. Nhấp vào vùng nhìn để dừng.",
+    "nav.freecad_spin.label": "Tiếp tục xoay sau khi thả nút"
+  },
+  "zh": {
+    "nav.freecad_spin.help": "移动时松开两个按钮即可继续旋转。单击视图可停止旋转。",
+    "nav.freecad_spin.label": "松开按钮后继续旋转"
+  }
+}

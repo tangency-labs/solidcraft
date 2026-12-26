@@ -436,7 +436,7 @@
     "nav.catia.help": "Orta sürükleme kaydırır; yörüngeye girmek için ortayı basılı tutup solu veya sağı basılı tutun; yakınlaştırmak için orta hâlâ basılıyken o yan düğmeye basıp bırakın; Shift+orta yörüngeye girer, Ctrl+orta yakınlaştırır; orta çift tıklama sığdırır, orta tıklama görünümü merkezler",
     "nav.chord.side": "Sol/Sağ",
     "nav.chord.tap": "dokun",
-    "nav.freecad.help": "Orta sürükleme kaydırır, orta + sol veya orta + sağ sürükleme yörüngeye girer; sağ sürükleme kamerayı bırakır",
+    "nav.freecad.help": "Orta düğmeye tıklayarak görünümü ortalayın, basılı tutup sürükleyerek kaydırın. Döndürmek için sol veya sağ düğmeyi de basılı tutun. Yakınlaştırmak veya uzaklaştırmak için orta düğmeyi bırakmadan sol veya sağ düğmeye tıklayın ve fareyi dikey hareket ettirin.",
     "nav.orbit_around_selection.help": "Bir şey seçiliyken fareyle yörünge, dokunmatik yüzeyde kıvırma ve 3B fareyi çevirme, görünümü seçimin ortası çevresinde döndürür. Hiçbir şey seçili değilken görünüm Yörünge noktası çevresinde döner.",
     "nav.orbit_around_selection.label": "Seçim çevresinde yörünge",
     "nav.orbit_keep_selection_centre.help": "Seçim temizlendikten sonra başka bir şey seçilene kadar görünüm son seçimin ortası çevresinde dönmeye devam eder.",

@@ -132,7 +132,7 @@
     "nav.orbit_around_selection.label": "Orbitatu hautapenaren inguruan",
     "nav.orbit_keep_selection_centre.help": "Hautapena garbitu ondoren, ikuspegia azken hautapenaren erdigunearen inguruan biratzen jarraitzen du beste zerbait hautatu arte.",
     "nav.orbit_keep_selection_centre.label": "Eutsi orbita-zentroari beste zerbait hautatu arte",
-    "nav.freecad.help": "Erdikoa arrastatzeak desplazatu egiten du, erdikoa + ezkerra edo erdikoa + eskuina arrastatzeak orbitatu; eskuina arrastatzeak ez du kamera ukitzen",
+    "nav.freecad.help": "Egin klik erdiko botoiaz ikuspegia zentratzeko eta arrastatu desplazatzeko. Orbitatzeko, eutsi erdiko botoiari eta ezkerrekoari edo eskuinekoari batera. Zooma egiteko, erdiko botoia askatu gabe, egin klik ezkerreko edo eskuineko botoiaz eta mugitu sagua bertikalki.",
     "nav.preset.freecad": "FreeCAD (desplazatu erdikoaz, orbitatu erdikoa+botoia)",
     "nav.arcball_orbit.label": "Arcball biribildua (FreeCAD)",
     "nav.arcball_orbit.help": "Erabili FreeCADen arcball biribildua orbita-arrastatzeetarako: erakuslea pantailaren izkina baten ondoan mugitzeak eredua balantzaka jartzen du.",

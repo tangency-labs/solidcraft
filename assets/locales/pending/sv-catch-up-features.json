@@ -1283,7 +1283,7 @@
     "nav.drag_keeps_mode.label": "Ett drag behåller den navigering det började med",
     "nav.free_orbit_key.help": "Håll ned den här tangenten när en vyrotation med drag startar så blir draget fri rotation, eller rotation med vridskiva om Fri är valt ovan. Draget behåller sin stil tills knappen släpps när \"Ett drag behåller den navigering det började med\" är på; när den är av avgör tangenten som hålls ned i varje ögonblick. En tangent som musinställningen redan använder för rotationen har ingen effekt.",
     "nav.free_orbit_key.label": "Fri rotation medan tangenten hålls ned",
-    "nav.freecad.help": "Dra med mittenknappen för att panorera, dra med mitten- och vänster- eller mitten- och högerknappen för att rotera vyn; drag med högerknappen rör inte kameran",
+    "nav.freecad.help": "Klicka med mittenknappen för att centrera vyn och dra med den för att panorera. Håll även vänster eller höger knapp nedtryckt för att rotera. För att zooma, håll mittenknappen nedtryckt, klicka med vänster eller höger knapp och flytta musen uppåt eller nedåt.",
     "nav.mark_orbit_point.help": "När vyn roterar runt origo eller punkten under markören markerar en liten prick punkten som vyn vrids runt. Av: inget ritas.",
     "nav.mark_orbit_point.label": "Markera rotationspunkten",
     "nav.maya_horizontal_zoom.help": "Alt+högerdrag: höger zoomar in, vänster zoomar ut. Stäng av för att återställa vertikal dragzoom.",

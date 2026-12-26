@@ -33,6 +33,8 @@ macro_rules! navigation_preferences {
             /// With free orbit, mouse drags turn sideways about the world's up axis (a turntable without
             /// the pole limit) instead of the screen's.
             free_orbit_upright: bool = false, PAGE_NAVIGATION => check_tr("nav.free_orbit_upright.label");
+            /// Continue a moving two-button orbit after releasing the buttons in FreeCAD.
+            freecad_spin: bool = false, PAGE_NAVIGATION => check_tr("nav.freecad_spin.label");
             /// How much of the view the model fills when Home, Fit, an opened design or a navigator
             /// view change frames it (0.1 to 1; #10091): 1, the default, fills the room between the
             /// panels, the compass and the navigation bar, as before.

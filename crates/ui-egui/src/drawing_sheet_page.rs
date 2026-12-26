@@ -819,10 +819,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let before_navigation = OnScreen::of(&page.cam, canvas);
     // As in the model, a primary drag the navigation does not take is a box selection.
     let mut box_free = true;
+    let mut right_navigation = false;
     if !owns_tools || !view_tools::owns_drag(app, &response, before_navigation, &drawing, &view.objects, &view.stale, &view.balloons, &view.centres) {
         with_sheet_camera(app, |app| {
             let input = crate::navigation::handle(app, ui, canvas, &response, crate::navigation::NavCanvas::DrawingSheet);
             box_free = input.primary_nav.is_none() && input.mode.is_none();
+            right_navigation = input.mode.is_some()
+                && (crate::navigation::freecad_right_motion(app, input.mods).is_some()
+                    || (input.middle && crate::prefs::nav_chord_release(app).is_some()));
         });
     } else {
         box_free = false;
@@ -1035,6 +1039,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // the card's Finish does, or else opens the menu on what is under the pointer.
     if owns_tools
         && response.secondary_clicked()
+        && !right_navigation
         && !crate::mouse_gesture::took_press(app)
         && let Some(point) = response.interact_pointer_pos().filter(|point| !crate::shell::covered(app, *point))
     {

@@ -451,7 +451,7 @@
     "nav.catia.help": "Przeciąganie środkowym przesuwa widok; przytrzymaj środkowy i lewy lub prawy, aby obracać; naciśnij i puść ten boczny przycisk przy wciąż trzymanym środkowym, aby powiększać; Shift+środkowy obraca, a Ctrl+środkowy powiększa; podwójne kliknięcie środkowym dopasowuje widok, pojedyncze kliknięcie środkowym wyśrodkowuje widok",
     "nav.chord.side": "Lewy/Prawy",
     "nav.chord.tap": "dotknięcie",
-    "nav.freecad.help": "Przeciąganie środkowym przesuwa widok, środkowy + lewy lub środkowy + prawy obraca; przeciąganie prawym zostawia kamerę",
+    "nav.freecad.help": "Kliknij środkowym przyciskiem, aby wyśrodkować widok, lub przeciągnij, aby go przesunąć. Aby obracać widok, przytrzymaj środkowy przycisk razem z lewym lub prawym. Aby zmienić powiększenie, nie zwalniając środkowego przycisku, kliknij lewym lub prawym i poruszaj myszą w pionie.",
     "nav.orbit_around_selection.help": "Gdy coś jest zaznaczone, obracanie myszą, skręcanie na gładziku i obracanie myszą 3D kręcą widokiem wokół środka zaznaczenia. Bez zaznaczenia widok kręci się wokół punktu obrotu.",
     "nav.orbit_around_selection.label": "Obracaj wokół zaznaczenia",
     "nav.orbit_keep_selection_centre.help": "Po wyczyszczeniu zaznaczenia widok nadal kręci się wokół środka ostatniego zaznaczenia, aż coś innego zostanie zaznaczone.",

@@ -57,7 +57,7 @@
     "nav.catia.help": "Arrossegar amb el botó central desplaça; mantén el central i l'esquerre o el dret per orbitar; prem i deixa anar aquell botó lateral amb el central encara premut per fer zoom; Maj+central orbita i Ctrl+central fa zoom; doble clic central ajusta, un clic central centra la vista",
     "nav.chord.side": "Esquerre/Dret",
     "nav.chord.tap": "toc",
-    "nav.freecad.help": "Arrossegar amb el botó central desplaça, central + esquerre o central + dret orbita; arrossegar amb el dret no mou la càmera",
+    "nav.freecad.help": "Fes clic amb el botó central per centrar la vista i arrossega'l per desplaçar-la. Mantén premut el central i també l’esquerre o el dret per orbitar. Per fer zoom, sense deixar anar el central, fes un clic amb l’esquerre o el dret i mou el ratolí verticalment.",
     "nav.orbit_around_selection.help": "Mentre hi hagi alguna cosa seleccionada, orbitar amb el ratolí, girar al panell tàctil i girar el ratolí 3D fan girar la vista al voltant del centre de la selecció. Sense res seleccionat, la vista gira al voltant del punt triat a Orbitar al voltant de.",
     "nav.orbit_around_selection.label": "Orbitar al voltant de la selecció",
     "nav.orbit_keep_selection_centre.help": "Després de buidar la selecció, la vista continua girant al voltant del centre de l'última selecció fins que se'n seleccioni una altra.",

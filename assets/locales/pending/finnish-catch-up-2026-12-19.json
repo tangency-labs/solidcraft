@@ -1372,7 +1372,7 @@
     "nav.chord.tap": "napautus",
     "nav.free_orbit_key.help": "Pidä tätä näppäintä pohjassa kiertovedon alkaessa, niin veto on vapaa kierto, tai pyöröpöytäkierto, jos yllä on valittu Vapaa. Veto säilyttää tyylinsä, kunnes painike vapautetaan, kun \"Veto säilyttää navigoinnin, jolla se alkoi\" on päällä; pois päältä ollessa kulloinkin pohjassa oleva näppäin ratkaisee. Näppäin, jota hiiren määritys jo tarvitsee kiertoon, ei tee mitään.",
     "nav.free_orbit_key.label": "Vapaa kierto pidettäessä",
-    "nav.freecad.help": "Keskipainikkeella vetäminen panoroi, keskipainike + vasen tai keskipainike + oikea veto kiertää; oikealla vetäminen ei vaikuta kameraan",
+    "nav.freecad.help": "Keskitä näkymä napsauttamalla keskipainiketta ja siirrä sitä vetämällä keskipainikkeella. Kierrä pitämällä myös vasenta tai oikeaa painiketta painettuna. Zoomaa pitämällä keskipainiketta painettuna, napsauttamalla vasenta tai oikeaa painiketta ja liikuttamalla hiirtä pystysuunnassa.",
     "nav.orbit_around_selection.help": "Kun jotain on valittuna, hiirellä kiertäminen, kosketuslevyn kiertoele ja 3D-hiiren kääntäminen kääntävät näkymää valinnan keskikohdan ympäri. Kun mitään ei ole valittuna, näkymä kääntyy kiertopisteen ympäri.",
     "nav.orbit_around_selection.label": "Kierrä valinnan ympäri",
     "nav.orbit_keep_selection_centre.help": "Kun valinta tyhjennetään, näkymä kääntyy edelleen viimeisen valinnan keskikohdan ympäri, kunnes jotain muuta valitaan.",

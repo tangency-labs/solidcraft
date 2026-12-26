@@ -99,7 +99,7 @@
     "nav.catia.help": "Arrastrar con el botón central desplaza; mantén el central y mantén el izquierdo o el derecho para orbitar; pulsa y suelta ese botón lateral con el central aún pulsado para hacer zoom; Mayús+central orbita y Ctrl+central hace zoom; doble clic central ajusta la vista, un clic central la centra",
     "nav.chord.side": "Izquierdo/Derecho",
     "nav.chord.tap": "toque",
-    "nav.freecad.help": "Arrastrar con el central desplaza, central + izquierdo o central + derecho orbita; arrastrar con el derecho deja la cámara quieta",
+    "nav.freecad.help": "Haz clic con el botón central para centrar la vista y arrastra para desplazarla. Mantén pulsados el central y el izquierdo o el derecho para orbitar. Para hacer zoom, sin soltar el central, haz clic con el izquierdo o el derecho y mueve el ratón verticalmente.",
     "nav.orbit_around_selection.help": "Mientras haya algo seleccionado, orbitar con el ratón, girar en el trackpad y mover el ratón 3D giran la vista alrededor del centro de la selección. Sin nada seleccionado, la vista gira alrededor del punto de órbita.",
     "nav.orbit_around_selection.label": "Orbitar alrededor de la selección",
     "nav.orbit_keep_selection_centre.help": "Tras borrar la selección, la vista sigue girando alrededor del centro de la última selección hasta que se seleccione otra cosa.",

@@ -2588,32 +2588,18 @@ fn reduced_display(app: &SolveApp) -> bool {
 /// The image has its own per-document orthographic camera. Shared navigation can temporarily
 /// drive it without changing the product camera, saved setup, or a pending Design view.
 pub(crate) fn with_result_camera(app: &mut SolveApp, navigate: impl FnOnce(&mut SolveApp)) {
-    let preview = std::mem::replace(&mut app.cam, app.render_workspace.view.result_camera);
-    let before = app.cam;
+    let before = app.render_workspace.view.result_camera;
+    let mut result = before;
     let draft = app.render_workspace.view.draft.clone();
     let dirty = app.render_workspace.view.dirty;
-    let perspective = std::mem::replace(&mut app.ui.perspective, false);
-    let up = app.ui.up_axis;
-    let animation = app.cam_anim.take();
-    let pending = app.pending_fit.take();
-    let request = app.session.camera.take();
-    let free = app.viewport.orbit_free.take();
-    let spin = std::mem::replace(&mut app.viewport.spin, false);
-    navigate(app);
-    app.render_workspace.view.result_camera = std::mem::replace(&mut app.cam, preview);
-    if app.render_workspace.view.result_camera != before {
+    crate::navigation::with_camera(app, &mut result, navigate);
+    app.render_workspace.view.result_camera = result;
+    if result != before {
         app.render_workspace.view.result_scale = ResultScale::Free;
         app.render_workspace.view.result_domain = None;
     }
     app.render_workspace.view.draft = draft;
     app.render_workspace.view.dirty = dirty;
-    app.ui.perspective = perspective;
-    app.ui.up_axis = up;
-    app.cam_anim = animation;
-    app.pending_fit = pending;
-    app.session.camera = request;
-    app.viewport.orbit_free = free;
-    app.viewport.spin = spin;
 }
 
 fn result_camera(size: [u32; 2], rect: egui::Rect, pixels_per_point: f32, scale: ResultScale) -> Camera {

@@ -394,7 +394,7 @@
     "nav.catia.help": "Tažení prostředním tlačítkem posouvá; podržením prostředního a levého nebo pravého se otáčí; stisknutím a uvolněním tohoto bočního tlačítka při stále drženém prostředním se přibližuje; Shift+prostřední otáčí a Ctrl+prostřední přibližuje; dvojklik prostředním přizpůsobí pohled, klik prostředním pohled vystředí",
     "nav.chord.side": "Levé/pravé",
     "nav.chord.tap": "klepnutí",
-    "nav.freecad.help": "Tažení prostředním tlačítkem posouvá, tažení prostředním + levým nebo prostředním + pravým otáčí; tažení pravým kamerou nehýbe",
+    "nav.freecad.help": "Kliknutím prostředním tlačítkem vycentrujete pohled a tažením jej posunete. Pro otáčení držte prostřední tlačítko spolu s levým nebo pravým. Pro přiblížení či oddálení držte prostřední tlačítko, klikněte levým nebo pravým a pohybujte myší svisle.",
     "nav.orbit_around_selection.help": "Když je něco vybráno, otáčení myší, kroucení na touchpadu i otáčení 3D myší točí pohledem kolem středu výběru. Když není vybráno nic, pohled se točí kolem bodu Otáčet kolem.",
     "nav.orbit_around_selection.label": "Otáčet kolem výběru",
     "nav.orbit_keep_selection_centre.help": "Po zrušení výběru se pohled dál točí kolem středu posledního výběru, dokud nevyberete něco jiného.",

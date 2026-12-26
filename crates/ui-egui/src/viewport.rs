@@ -86,6 +86,8 @@ pub(crate) struct ButtonNav {
     pub button: crate::prefs::NavButton,
     pub mode: Option<NavMode>,
     pub focused: bool,
+    /// FreeCAD allows the right button to finish a two-button orbit by itself.
+    pub continue_right: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,6 +629,8 @@ pub struct ViewportState {
     pub(crate) cursor_wrap: Option<egui::Vec2>,
     /// Continuous orbit: the view turns about the vertical until the next click or key.
     pub spin: bool,
+    /// A FreeCAD orbit still moving at release, or the spin it started.
+    pub(crate) freecad_throw: Option<crate::navigation::OrbitThrow>,
     /// The point continuous orbit turns about (Orbit around: origin, the cursor's model point, or
     /// the view's centre (`navigation::view_middle`)), chosen when it starts and kept until it
     /// stops, so the model stays in view (#1044).
@@ -14821,7 +14825,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A right click while the middle button is held is the preset's middle + right chord (NX's
         // pan, #22063), not a click of its own. Under CATIA that holds for a right press made under
         // the middle button even when the middle comes up first (`right_chord`).
-        let chord = right_chord || (ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some());
+        let chord = right_chord
+            || crate::navigation::freecad_right_motion(app, mods).is_some()
+            || (ui.input(|i| i.pointer.middle_down()) && crate::prefs::nav_chord(app, crate::prefs::NavButton::Right).is_some());
         // egui makes a finger held still a right-click; a held finger is Select Other's or a box's.
         let finger_hold = crate::select_other::holding(app);
         // A pen's right-click opens the pen wheel as it presses, so a flick can pick on release.

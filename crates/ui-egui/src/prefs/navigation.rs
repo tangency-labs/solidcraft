@@ -47,7 +47,11 @@ pub(crate) fn mapping_rows(app: &SolveApp) -> Vec<(Vec<String>, String)> {
         .iter()
         .filter(|binding| chosen(binding.button).is_none())
         .filter(|binding| !(crate::mouse_gesture::active(app) && binding.button == NavButton::Right))
-        .filter(|binding| app.preferences.right_drag_orbits || !(binding.button == NavButton::Right && binding.mode == NavMode::Orbit))
+        .filter(|binding| {
+            app.preferences.nav == FREECAD_NAV
+                || app.preferences.right_drag_orbits
+                || !(binding.button == NavButton::Right && binding.mode == NavMode::Orbit)
+        })
         .map(|binding| row(binding.button, binding.keys, binding.mode))
         .collect();
     // The preset's two-button drags (NX: middle + right pans, middle + left zooms, #22063).
@@ -140,7 +144,15 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
             let axis = setting::maya_horizontal_zoom(app, ui).backing_on_hover_text(tr!(app, "nav.maya_horizontal_zoom.help"));
             crate::scenario::publish_target("prefs:maya_horizontal_zoom", axis.rect);
         }
-        if nav_preset(&app.preferences.nav).bindings.iter().any(|b| b.button == NavButton::Right && b.mode == NavMode::Orbit) {
+        if app.preferences.nav == FREECAD_NAV {
+            let spin = setting::freecad_spin(app, ui).backing_on_hover_text(tr!(app, "nav.freecad_spin.help"));
+            crate::scenario::publish_target("prefs:freecad_spin", spin.rect);
+        }
+        if nav_preset(&app.preferences.nav)
+            .bindings
+            .iter()
+            .any(|b| b.button == NavButton::Right && b.keys == NavKeys::NONE && b.mode == NavMode::Orbit)
+        {
             let response = setting::right_drag_orbits(app, ui).backing_on_hover_text(tr!("nav.right_drag_orbits.disabled_help"));
             crate::scenario::publish_target("prefs:right_drag_orbits", response.rect);
         }

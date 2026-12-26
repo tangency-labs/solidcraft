@@ -851,6 +851,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "free_orbit",
         "free_orbit_key",
         "free_orbit_upright",
+        "freecad_spin",
         "hidden_toolbar_tabs",
         "hide_constraint_glyphs_zoomed_out",
         "history_in_browser",

@@ -69,6 +69,7 @@ pub enum GroundShadowStyle {
 pub const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
 pub const OPENSCAD_NAV: &str = "openscad";
 pub const TOUCHPAD_NAV: &str = "touchpad";
+pub const FREECAD_NAV: &str = "freecad";
 pub const FREECAD_GESTURE_NAV: &str = "freecad-gesture";
 /// A mouse button that can drag the camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,17 +495,22 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     // left or right button orbits (the wiki's two rotate methods); the right button alone stays
     // for the context menu. https://wiki.freecad.org/Mouse_navigation
     NavPreset {
-        id: "freecad",
+        id: FREECAD_NAV,
         label_id: "nav.preset.freecad",
-        help: "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
+        help: "Middle click recenters. Hold middle to pan. Also hold left or right to orbit, or tap either and move vertically to zoom.",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: Some(false),
-        bindings: &[bind(Middle, NavKeys::NONE, Pan)],
+        bindings: &[
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::SHIFT_CTRL, Zoom),
+            bind(Right, NavKeys::SHIFT, Orbit),
+            bind(Right, NavKeys::CTRL, Pan),
+        ],
         chords: &[(Left, Orbit), (Right, Orbit)],
-        chord_release: None,
-        middle_click_centres: false,
+        chord_release: Some(Zoom),
+        middle_click_centres: true,
     },
     // FreeCAD's public Gesture navigation guide describes left drag to rotate, right drag to
     // pan, wheel zoom and a middle click to choose the rotation centre. In an edit mode, Alt
@@ -574,6 +580,7 @@ impl NavPreset {
         match self.id {
             "catia" => tr!("nav.catia.help"),
             "creo" => tr!("nav.creo.help"),
+            FREECAD_NAV => tr!("nav.freecad.help"),
             FREECAD_GESTURE_NAV => tr!("nav.freecad-gesture.help"),
             "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
             _ => solidcraft_ui_text::tr_label(self.help),
@@ -2996,7 +3003,8 @@ pub fn nav_mode(app: &SolveApp, button: NavButton, mods: Modifiers) -> Option<Na
     }
     let mode = nav_preset(&app.preferences.nav).mode(button, mods);
     // "Right drag orbits" off leaves the right button to the context menu (#6492).
-    if button == NavButton::Right && mode == Some(NavMode::Orbit) && !app.preferences.right_drag_orbits {
+    // FreeCAD's Shift+right is a separate binding. A plain right drag has no binding.
+    if button == NavButton::Right && mode == Some(NavMode::Orbit) && !app.preferences.right_drag_orbits && app.preferences.nav != FREECAD_NAV {
         return None;
     }
     mode
@@ -14308,10 +14316,10 @@ mod tests {
         // The user's own middle drag wins over the preset's two-button gestures.
         app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
         assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (None, None, false));
-        // No other preset zooms on letting a button go.
+        // FreeCAD also zooms on a tap, but resumes pan after a two-button drag.
         for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
-            assert_eq!(preset.chord_release, None, "{}", preset.id);
-            assert_eq!(preset.middle_click_centres, preset.id == "freecad-gesture", "{}", preset.id);
+            assert_eq!(preset.chord_release, (preset.id == FREECAD_NAV).then_some(NavMode::Zoom), "{}", preset.id);
+            assert_eq!(preset.middle_click_centres, matches!(preset.id, FREECAD_NAV | FREECAD_GESTURE_NAV), "{}", preset.id);
         }
     }
 
@@ -14398,7 +14406,7 @@ mod tests {
                 assert!(chord(NavButton::Right, "prefs.gesture_pan") && chord(NavButton::Left, "prefs.gesture_zoom"), "{rows:?}");
             }
             // CATIA lists its two-button turns and the tap that zooms (#14589).
-            if preset.id == "catia" {
+            if matches!(preset.id, "catia" | FREECAD_NAV) {
                 let middle = navigation::button_label(NavButton::Middle);
                 let orbit = solidcraft_ui_text::tr_by_id("prefs.gesture_orbit");
                 for other in [NavButton::Left, NavButton::Right] {
