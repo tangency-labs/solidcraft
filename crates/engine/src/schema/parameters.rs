@@ -628,6 +628,10 @@ pub struct ParamChanged {
     /// The change itself is kept. Left out when every joint still holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mate_warnings: Vec<String>,
+    /// One line for each feature whose suppression expression failed to evaluate after the change.
+    /// The feature keeps its previous suppression state. Left out when every expression succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppression_warnings: Vec<String>,
     /// The sketch constraints and dimensions that were on copies a sketch pattern no longer makes
     /// after the change: they went with those copies. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1152,6 +1156,10 @@ pub struct ParamImportResult {
     /// The import itself is kept. Left out when every joint still holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mate_warnings: Vec<String>,
+    /// One line for each feature whose suppression expression failed to evaluate after the import.
+    /// The feature keeps its previous suppression state. Left out when every expression succeeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppression_warnings: Vec<String>,
 }
 
 /// What `expr.evaluate` takes, as the handler reads it: see [`ExprEvaluateParams`].

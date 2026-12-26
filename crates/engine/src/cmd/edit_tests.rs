@@ -7948,4 +7948,21 @@ fn timeline_suppress_by_expression_follows_parameters_rename_undo_and_roundtrip(
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
+
+    // Point 1: a suppression expression that stops working keeps the old state and reports a warning.
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": ""}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Rib", "expression": "1 / n"}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed);
+    let div0 = run(&mut s, "parameters.change", json!({"name": "n", "expression": "0"}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed, "failing expression leaves feature in previous state");
+    let warns = div0["suppression_warnings"].as_array().expect("suppression_warnings reported");
+    assert!(warns.iter().any(|w| w.as_str().is_some_and(|t| t.contains("Rib"))), "{div0}");
+
+    // Point 5: pasting a feature re-evaluates its suppression expression against current parameters.
+    run(&mut s, "timeline.suppress", json!({"feature": "Rib", "expression": "if(gt(plate_len, 100 mm), 1, 0)"}));
+    run(&mut s, "timeline.copy", json!({"features": ["Rib"]}));
+    run(&mut s, "parameters.change", json!({"name": "plate_len", "expression": "80 mm"}));
+    let pasted = run(&mut s, "timeline.paste", json!({}));
+    let pasted_id = pasted["pasted"][0]["id"].as_u64().unwrap();
+    assert!(s.doc.feature(pasted_id).unwrap().suppressed, "pasted feature evaluates expression against current plate_len=80 mm");
 }

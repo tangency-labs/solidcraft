@@ -206,6 +206,23 @@ thread_local! {
     pub(crate) static INPUT_NAME_TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Result of evaluating feature suppression expressions against the design's current parameters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SuppressionExprOutcome {
+    /// Features whose `suppressed` state changed: `(feature_id, suppressed)`.
+    pub switched: Vec<(u64, bool)>,
+    /// Features whose suppression expression failed to evaluate (left in their previous state):
+    /// `(feature_id, feature_name, reason)`.
+    pub warnings: Vec<(u64, String, String)>,
+}
+
+impl SuppressionExprOutcome {
+    /// Human-readable warning lines (`<feature>: <reason>`), for command replies and UI status.
+    pub fn format_warnings(&self) -> Vec<String> {
+        self.warnings.iter().map(|(_, name, reason)| format!("{name}: {reason}")).collect()
+    }
+}
+
 impl Document {
     /// Every (name, expression, kind) the expressions can refer to: stored parameters and the
     /// named feature inputs.
@@ -2311,35 +2328,42 @@ impl Document {
     /// Re-evaluate every feature's `suppress_expr` against the design's current parameters and
     /// update `suppressed` for each feature whose state changed. Features whose suppression is
     /// driven by the active configuration (`configuration_suppression_targets`) keep the
-    /// configuration's precedence. Validates all applicable expressions before mutating any
-    /// feature so a failing expression (for example division by zero) is reported instead of
-    /// silently ignored. Returns `(feature_id, suppressed)` for every feature that changed state.
-    pub fn apply_suppression_expressions(&mut self) -> Result<Vec<(u64, bool)>> {
+    /// configuration's precedence. An expression that fails to evaluate (for example division by
+    /// zero) leaves its feature in its previous state and is returned in `warnings` so callers can
+    /// report it.
+    pub fn apply_suppression_expressions(&mut self) -> SuppressionExprOutcome {
         if !self.features.iter().any(|f| f.suppress_expr.is_some()) {
-            return Ok(Vec::new());
+            return SuppressionExprOutcome::default();
         }
         let config_driven: std::collections::BTreeSet<u64> =
             if self.configs.active.is_some() { self.configuration_suppression_targets() } else { std::collections::BTreeSet::new() };
         let (values, _) = self.param_values();
-        let mut updates = Vec::new();
+        let mut switched = Vec::new();
+        let mut warnings = Vec::new();
         for f in &self.features {
             let Some(expr_str) = f.suppress_expr.as_deref() else { continue };
             if config_driven.contains(&f.id) {
                 continue;
             }
-            let want = self
-                .eval_suppress_expr_with(expr_str, &values)
-                .map_err(|e| DocError::Expr(format!("feature `{}` suppression expression: {e}", f.name)))?;
-            if f.suppressed != want {
-                updates.push((f.id, want));
+            match self.eval_suppress_expr_with(expr_str, &values) {
+                Ok(want) => {
+                    if f.suppressed != want {
+                        switched.push((f.id, want));
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let detail = msg.strip_prefix("expression: ").unwrap_or(&msg);
+                    warnings.push((f.id, f.name.clone(), format!("suppression expression `{expr_str}` failed: {detail}")));
+                }
             }
         }
-        for &(id, want) in &updates {
+        for &(id, want) in &switched {
             if let Some(f) = self.feature_mut(id) {
                 f.suppressed = want;
             }
         }
-        Ok(updates)
+        SuppressionExprOutcome { switched, warnings }
     }
 
     /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads
@@ -4743,12 +4767,14 @@ mod user_group_tests {
         assert!(d.eval_suppress_expr("").is_err());
 
         d.feature_mut(id).unwrap().suppress_expr = Some("if(gt(len, 100 mm), 1, 0)".into());
-        assert!(d.apply_suppression_expressions().unwrap().is_empty());
+        let out = d.apply_suppression_expressions();
+        assert!(out.switched.is_empty() && out.warnings.is_empty());
         assert!(!d.feature(id).unwrap().suppressed);
 
-        // Parameter users include the feature's suppression expression.
+        // Parameter users and feature_reads/features_using_param include the suppression expression.
         let users = d.param_users("len");
         assert!(users.iter().any(|u| matches!(u, ParamUser::Feature { feature, input, .. } if *feature == id && input == "Suppress by Expression")));
+        assert!(d.features_using_param("len").contains(&id));
 
         // Renaming the parameter rewrites the suppression expression.
         d.rename_param("len", "plate_len").unwrap();
@@ -4756,15 +4782,55 @@ mod user_group_tests {
 
         // Lowering plate_len below threshold suppresses the feature.
         d.change_param("plate_len", "80 mm", None, None).unwrap();
-        let switched = d.apply_suppression_expressions().unwrap();
-        assert_eq!(switched, vec![(id, true)]);
+        let out = d.apply_suppression_expressions();
+        assert_eq!(out.switched, vec![(id, true)]);
+        assert!(out.warnings.is_empty());
         assert!(d.feature(id).unwrap().suppressed);
 
-        // Division by zero in a suppression expression returns an error instead of being ignored.
+        // set_parameters_within_limits (used by design links) evaluates suppression expressions.
+        d.set_parameters_within_limits(&[("plate_len".into(), "140 mm".into())]).unwrap();
+        assert!(!d.feature(id).unwrap().suppressed);
+
+        // Point 1: division by zero leaves feature in its old state and returns a warning.
         d.change_param("n", "1", Some(""), None).unwrap();
         d.feature_mut(id).unwrap().suppress_expr = Some("1 / n".into());
-        assert_eq!(d.apply_suppression_expressions().unwrap(), vec![(id, false)]);
+        assert!(d.apply_suppression_expressions().warnings.is_empty());
+        assert!(!d.feature(id).unwrap().suppressed);
         d.change_param("n", "0", None, None).unwrap();
-        assert!(d.apply_suppression_expressions().is_err());
+        let out = d.apply_suppression_expressions();
+        assert!(out.switched.is_empty());
+        assert_eq!(out.warnings.len(), 1);
+        assert_eq!(out.warnings[0].0, id);
+        assert!(!d.feature(id).unwrap().suppressed);
+
+        // Point 2 & 3: DriveParameter rule updates suppress_expr, and active Column::Suppress wins
+        // consistently on both activation and unrelated parameter edits.
+        d.feature_mut(id).unwrap().suppress_expr = Some("if(gt(plate_len, 100 mm), 1, 0)".into());
+        d.change_param("other", "10 mm", Some("mm"), None).unwrap();
+        d.configs.columns.push(crate::config::Column::Param("plate_len".into()));
+        d.add_configuration_row("RuleDriven".into(), vec!["150 mm".into()]).unwrap();
+        d.configs.rules.push(crate::config::ConfigRule {
+            id: "r1".into(),
+            name: "Clamp len".into(),
+            enabled: true,
+            length_unit: Some("mm".into()),
+            enforce_on_edit: false,
+            condition: crate::config::RuleCondition::Always,
+            effect: crate::config::RuleEffect::DriveParameter { parameter: "plate_len".into(), expression: "80 mm".into() },
+        });
+        d.apply_configuration("RuleDriven").unwrap();
+        assert!(d.feature(id).unwrap().suppressed, "DriveParameter rule sets plate_len=80 mm, suppressing Rib");
+
+        // Now add an explicit Column::Suppress forcing Rib suppressed even with expression = "1".
+        d.configs.rules.clear();
+        d.feature_mut(id).unwrap().suppress_expr = Some("1".into());
+        d.configs.columns.push(crate::config::Column::Suppress(id));
+        std::sync::Arc::make_mut(&mut d.configs.rows[0]).cells.push("true".into());
+        d.apply_configuration("RuleDriven").unwrap();
+        assert!(d.feature(id).unwrap().suppressed, "Column::Suppress wins on activation");
+        d.change_param("other", "20 mm", None, None).unwrap();
+        let out = d.apply_suppression_expressions();
+        assert!(out.switched.is_empty());
+        assert!(d.feature(id).unwrap().suppressed, "unrelated parameter edit does not undo active configuration");
     }
 }

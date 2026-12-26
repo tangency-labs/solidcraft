@@ -1085,6 +1085,7 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
             changed_bodies,
             removed_bodies,
             param_warnings: Vec::new(),
+            suppression_warnings: out.suppression_warnings,
         },
     )
 }
@@ -1180,7 +1181,16 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
         remember(s, id, problems_now(s));
     }
     let trace = put.trace.iter().map(|t| serde_json::to_value(t).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
-    Ok(ConfigActivation { table: table(s, cmd)?, errors, trace, styles, preview: None, parameters: None, param_warnings: Vec::new() })
+    Ok(ConfigActivation {
+        table: table(s, cmd)?,
+        errors,
+        trace,
+        styles,
+        preview: None,
+        parameters: None,
+        param_warnings: Vec::new(),
+        suppression_warnings: put.suppression_warnings,
+    })
 }
 
 /// A row of the configuration table put on a session ([`put_row`]).
@@ -1189,6 +1199,8 @@ pub(crate) struct PutRow {
     pub(crate) trace: Vec<RuleTrace>,
     /// Each feature that fails now with an error it didn't have before, as `name: error`.
     pub(crate) new_errors: Vec<String>,
+    /// Features whose suppression expression failed to evaluate on this row.
+    pub(crate) suppression_warnings: Vec<String>,
 }
 
 /// Puts row `key` of `s`'s configuration table on `s`, as activating it does (#13048): its values set
@@ -1204,7 +1216,7 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Fai
     let solved_before = s.solved_sketches();
     let before_doc = s.doc.clone();
     let before_state = s.model.state();
-    let trace = s.doc_mut().apply_configuration_with_trace(key).map_err(|e| bad(cmd, e.to_string()))?;
+    let (trace, suppression_warnings) = s.doc_mut().apply_configuration_with_trace_and_warnings(key).map_err(|e| bad(cmd, e.to_string()))?;
     let joint_solution = s.settle_value_edit_as(&solved_before, failures.unsolvable())?;
     if let Some(sol) = joint_solution
         && (!sol.errors.is_empty() || !sol.conflicts.is_empty())
@@ -1246,7 +1258,7 @@ pub(crate) fn put_row(s: &mut Session, key: RowKey<'_>, cmd: &str, failures: Fai
             (failing.get(&r.id) != Some(&error)).then(|| format!("{}: {error}", r.name))
         })
         .collect();
-    Ok(PutRow { trace, new_errors })
+    Ok(PutRow { trace, new_errors, suppression_warnings })
 }
 
 /// Take the design's current values into a row (T-686): each cell becomes

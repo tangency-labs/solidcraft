@@ -5177,4 +5177,26 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn extract_keeps_parameter_used_only_by_suppress_expr() {
+        let mut s = Session::default();
+        let dir = temp_dir("extract_suppress_expr");
+        run(&mut s, "parameters.add", json!({"name": "toggle", "expression": "1", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "unused_p", "expression": "5", "unit": ""}));
+        let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": part}));
+        let rib = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Rib"}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.suppress", json!({"feature": rib, "expression": "toggle"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let extracted = dir.join("Part.scprt");
+        run(&mut s, "component.extract", json!({"component": part, "path": extracted}));
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": extracted}));
+        assert!(opened.doc.param("toggle").is_some(), "suppression-only parameter must be retained");
+        assert!(opened.doc.param("unused_p").is_none(), "unrelated unused parameter should be pruned");
+        assert_eq!(opened.doc.find_feature("Rib").unwrap().suppress_expr.as_deref(), Some("toggle"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

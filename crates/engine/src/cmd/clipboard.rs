@@ -697,7 +697,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for t in &mut turned {
         t.original.clone_expressions(&parameters);
     }
-    s.doc_mut().apply_suppression_expressions()?;
+    s.doc_mut().apply_suppression_expressions();
     s.refresh();
     keep_axes_with_profiles(s, &turned);
     let errors: Vec<PasteError> = made
