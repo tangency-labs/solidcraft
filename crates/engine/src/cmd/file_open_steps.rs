@@ -237,9 +237,9 @@ impl OpenSteps {
         if !evaluated && !self.model.stamps_hold(&self.doc) {
             self.model.evaluate_shared(&self.doc);
         }
-        let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
-            .located_with(Some(&self.path), self.checked.chain.clone());
+        let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) };
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        let opened = opened.located_with(Some(&self.path), self.checked.chain.clone());
         // The pieces a join of an older design split a body into, named as that design has them, as
         // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
         let mut opened = opened;
