@@ -3791,3 +3791,113 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
         );
     }
 }
+
+/// #41791: chamfering the upright edge of an inside corner whose two foot edges are already
+/// chamfered must extend both foot chamfers under the upright chamfer until they meet, rather
+/// than leaving a notch over one foot chamfer.
+///
+/// For an inside corner of angle `theta`, equal foot chamfers of size `c`, upright chamfer of
+/// size `d`, and height `h`: in oblique coordinates `(u, v)` along the two walls (`u, v >= 0`,
+/// `u + v <= d`, Jacobian `sin theta`), the distances to the walls are `v sin theta` and
+/// `u sin theta`, so the lower of the two 45-degree foot planes is `z = c + min(u, v) sin theta`.
+/// Integrating `h - z` over the triangle gives:
+/// `added = (h - c) * (d^2 / 2) * sin(theta) - (d^3 / 12) * sin(theta)^2`.
+#[test]
+fn upright_chamfer_in_inside_corner_between_two_foot_chamfers_meets_both() {
+    all_fixes();
+
+    // 1. The three reported square-corner cases (90 deg).
+    let l_block = |height: f64| -> Body {
+        prism(
+            &[
+                [0.0, 0.0],
+                [160.0, 0.0],
+                [160.0, -100.0],
+                [-100.0, -100.0],
+                [-100.0, 160.0],
+                [0.0, 160.0],
+            ],
+            height,
+        )
+    };
+    for (c, d, h) in [(3.0, 80.0, 160.0), (5.0, 60.0, 120.0), (4.0, 40.0, 90.0)] {
+        let b = l_block(h);
+        let feet = [edge_at(&b, [80.0, 0.0, 0.0]), edge_at(&b, [0.0, 80.0, 0.0])];
+        blend(&b, Blend::Chamfer, &feet, &[c], &[], Corners::Filled).unwrap();
+        let before = common::volume(&b);
+        let upright = edge_at(&b, [0.0, 0.0, h / 2.0]);
+        blend(&b, Blend::Chamfer, &[upright], &[d], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "c={c} d={d} h={h} invalid"
+        );
+        let added = common::volume(&b) - before;
+        let want = (h - c) * (d * d / 2.0) - (d * d * d / 12.0);
+        assert!(
+            (added - want).abs() < 1e-3,
+            "c={c} d={d} h={h}: added {added:.4}, want {want:.4}"
+        );
+    }
+
+    // 2. Non-square inside corners from 60 to 150 degrees.
+    for deg in [60.0_f64, 120.0, 150.0] {
+        let theta = deg.to_radians();
+        let (st, ct) = det::sin_cos(theta);
+        let (c, d, h) = (3.0, 30.0, 80.0);
+        let arm = 120.0;
+        let back = 80.0;
+        // Inside corner at origin: wall 1 along +x, wall 2 along (cos theta, sin theta).
+        // Outer boundary goes around the back of the two walls so the polygon stays simple.
+        let p1 = [arm, 0.0];
+        let p2 = [arm, -back];
+        let p3 = [-back, -back];
+        let p4 = [arm * ct - back * st, arm * st + back * ct];
+        let p5 = [arm * ct, arm * st];
+        let b = prism(&[[0.0, 0.0], p1, p2, p3, p4, p5], h);
+        let feet = [
+            edge_at(&b, [0.5 * arm, 0.0, 0.0]),
+            edge_at(&b, [0.5 * arm * ct, 0.5 * arm * st, 0.0]),
+        ];
+        blend(&b, Blend::Chamfer, &feet, &[c], &[], Corners::Filled).unwrap();
+        let before = common::volume(&b);
+        let upright = edge_at(&b, [0.0, 0.0, h / 2.0]);
+        blend(&b, Blend::Chamfer, &[upright], &[d], &[], Corners::Filled).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "theta={deg} deg invalid"
+        );
+        let added = common::volume(&b) - before;
+        let want = (h - c) * (d * d / 2.0) * st - (d * d * d / 12.0) * st * st;
+        assert!(
+            (added - want).abs() < 1e-2,
+            "theta={deg} deg: added {added:.4}, want {want:.4}"
+        );
+    }
+
+    // 3. Unequal two-distance upright chamfer (d1 = 50, d2 = 30) on the 90-degree corner.
+    // Over x/d1 + y/d2 <= 1, integral of min(x, y) is d1^2 * d2^2 / (6 * (d1 + d2)).
+    {
+        use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+        let (c, d1, d2, h) = (3.0, 50.0, 30.0, 160.0);
+        let b = l_block(h);
+        let feet = [edge_at(&b, [80.0, 0.0, 0.0]), edge_at(&b, [0.0, 80.0, 0.0])];
+        blend(&b, Blend::Chamfer, &feet, &[c], &[], Corners::Filled).unwrap();
+        let before = common::volume(&b);
+        let upright = edge_at(&b, [0.0, 0.0, h / 2.0]);
+        chamfer_sides_facing(
+            &b,
+            &[upright],
+            d1,
+            ChamferSecond::Distance(d2),
+            [1.0, 0.0, 0.0],
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let added = common::volume(&b) - before;
+        let want = (h - c) * (d1 * d2 / 2.0) - (d1 * d1 * d2 * d2) / (6.0 * (d1 + d2));
+        assert!(
+            (added - want).abs() < 1e-3,
+            "two-distance ({d1}, {d2}): added {added:.4}, want {want:.4}"
+        );
+    }
+}
