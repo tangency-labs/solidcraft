@@ -1,0 +1,1 @@
+boolean: a cut that joins two older cuts across a sheet metal bend, its walls in one plane with theirs, takes the bend between them too (#40909)
