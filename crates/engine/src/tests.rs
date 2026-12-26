@@ -2845,6 +2845,7 @@ mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
 mod offset_flanged_plate;
 mod offset_flat_past_round_saved;
+mod offset_opens_a_hole_at_a_corner;
 mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
