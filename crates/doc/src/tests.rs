@@ -755,7 +755,7 @@ fn a_saved_plane_keeps_its_reference_and_its_bodies() {
         let list = raw["saved_sections"]["sections"].clone();
         let plane = &list[0]["planes"][0];
         assert!(plane["attachment"].is_object() && plane["scope"].is_object(), "{raw}");
-        assert_eq!(Document::from_json(&raw.to_string()).unwrap().saved_sections, [saved.clone()], "grouped");
+        assert_eq!(Document::from_json(&raw.to_string()).unwrap().saved_sections, std::slice::from_ref(&saved), "grouped");
         raw["saved_sections"] = list;
         assert_eq!(Document::from_json(&raw.to_string()).unwrap().saved_sections, [saved], "plain");
     }
