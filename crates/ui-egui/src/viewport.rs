@@ -724,6 +724,8 @@ pub struct ViewportState {
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
     /// (#1470), kept so the choice is hysteretic near the thresholds (#1993).
     pub(crate) grid_plane: std::sync::Mutex<GridPlane>,
+    /// Last unambiguous side of the active sketch, for Slice when seen edge-on.
+    pub(crate) slice_side: std::sync::Mutex<Option<(u64, bool)>>,
     /// Pencil mode's fingers on the view (`pencil::filter`).
     pub(crate) fingers: crate::pencil::Fingers,
     /// The layer the view was drawn in last frame, and its axes: a finger elsewhere is on
@@ -9040,7 +9042,16 @@ fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
     let id = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(id).filter(|ss| ss.sketch.view.slice)?;
-    Some((ss.plane.origin, ss.plane.normal()))
+    // The positive half-space is hidden. Face only the clip normal towards the eye,
+    // leaving the sketch's frame (and thus its coordinates) alone.
+    let normal = ss.plane.normal();
+    let facing = normal.dot(app.cam.back());
+    let mut last = app.viewport.slice_side.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Looking along the plane, keep the previous side through camera round-off.
+    // looking_from can stop a microradian short of a pole.
+    let flip = if facing.abs() <= 2e-6 { *last == Some((id, true)) } else { facing < 0.0 };
+    *last = Some((id, flip));
+    Some((ss.plane.origin, if flip { -normal } else { normal }))
 }
 
 /// Whether the section [`section_planes`] shows has hatched cut faces: an open Section Analysis
@@ -27271,6 +27282,30 @@ mod tests {
         h.app.run("sketch.finish", json!({})).unwrap();
         h.frames(2);
         assert!(across_y(&h));
+    }
+
+    #[test]
+    fn sketch_slice_follows_the_eye_both_ways_for_drawing_and_picking() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":{"origin":[10,2,3],"x_dir":[0,1,0],"y_dir":[0,0,1]}})).unwrap();
+        h.app.run("sketch.options", json!({"slice":true})).unwrap();
+        h.frames(2);
+        let id = h.app.session.active_sketch.unwrap();
+        let undo = h.app.session.undo.len();
+        let on_plane = Vec3::new(10.0, 6.0, 8.0);
+        for (x, side) in [(1.0, 1.0_f32), (-1e-9, 1.0), (-1.0, -1.0), (0.0, -1.0), (1e-9, -1.0), (1.0, 1.0)] {
+            h.app.cam = h.app.cam.looking_from(Vec3::new(x, 1.0, 0.0));
+            let (clip, _) = section_clip(&h.app);
+            assert_eq!(clip[0], [side, 0.0, 0.0, 10.0 * side]);
+            let planes = section_planes(&h.app);
+            let toward_eye = Vec3::X * f64::from(side);
+            assert!(!crate::view_pick::section_keeps(&planes, on_plane + toward_eye));
+            assert!(crate::view_pick::section_keeps(&planes, on_plane - toward_eye));
+            assert!(crate::view_pick::section_keeps(&planes, on_plane));
+            let plane = h.app.session.world_state().unwrap().sketch(id).unwrap().plane;
+            assert_eq!(plane.to_world(Vec2::new(4.0, 5.0)), on_plane);
+        }
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]
