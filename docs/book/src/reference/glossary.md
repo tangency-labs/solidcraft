@@ -585,6 +585,20 @@ On a bar with parallel sides, the radius is half the distance between the sides.
 In SolidCraft, choose **Full round** in Fillet or use `solid.fillet` with `type: full_round`.
 The three face picks are a side, the end to round and the opposite side, in that order.
 
+### fullness
+
+How far a surface swells beyond the plain one: 0 is the plain surface, more is fuller, less is
+flatter.
+
+On a patch or a boundary surface it moves the middle and leaves the picked edges where they are.
+
+- **In SolidCraft:** the **Fullness** row of Patch and Boundary Surface; the `crown` parameter of
+  `surface.patch` and `surface.boundary`, from -0.9 to 3, and of `surface.loft`, one for each end.
+- **Don't use:** crown (in the window), tension, tangent weight.
+- **Elsewhere:** bulge, crown, tangent length, tangent magnitude.
+- **For translators:** how full or rounded the shape is, not how much of something is filled in, and
+  not a volume.
+
 ### gather radius
 
 Radius of the surface neighbourhood used to estimate illumination from nearby photon hits.
@@ -1254,7 +1268,8 @@ are kept, not deleted.
 A plane of a Section Analysis; the view hides what lies beyond any section plane.
 
 One section plane hides its normal's side, and the view keeps what every plane keeps: two square
-to each other keep a quarter, three an eighth. A section has at most six.
+to each other keep a quarter, three an eighth. A section has at most six. A saved plane can stay
+fixed in the world or follow a reference on a specific part or occurrence.
 
 - **In SolidCraft:** `inspect.section` (`plane`, `add`, `replace`, `remove`, `hide`, `show`, `folder`, `clear`); the
   `section_plane` of a `view.pick` hit on a cut face; the viewport menu's Section View, Edit Section View
