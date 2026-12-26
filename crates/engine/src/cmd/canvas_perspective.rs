@@ -195,16 +195,8 @@ pub fn straightened_view(canvas: &Canvas, longest: u32) -> Option<RgbaImage> {
 /// it was worked out for. Each pixel looks up its place in the photo and blends the four pixels
 /// nearest to it; outside the photo the picture is transparent.
 pub(super) fn lay_out(photo: &RgbaImage, flat: &Straightened, [w, h]: [u32; 2]) -> RgbaImage {
-    let (pw, ph) = photo.dimensions();
-    let [full_w, full_h] = flat.photo.map(f64::from);
-    let to_full = Vec2::new(f64::from(flat.pixels[0]) / f64::from(w), f64::from(flat.pixels[1]) / f64::from(h));
-    let to_photo = Vec2::new(f64::from(pw) / full_w, f64::from(ph) / full_h);
-    RgbaImage::from_fn(w, h, |x, y| {
-        let at = Vec2::new((f64::from(x) + 0.5) * to_full.x, (f64::from(y) + 0.5) * to_full.y);
-        flat.photo_point(at)
-            .filter(|p| (0.0..=full_w).contains(&p.x) && (0.0..=full_h).contains(&p.y))
-            .map_or(Rgba([0; 4]), |p| blend(photo, p.x * to_photo.x - 0.5, p.y * to_photo.y - 0.5))
-    })
+    let copy = photo.dimensions().into();
+    RgbaImage::from_fn(w, h, |x, y| flat.sample([x, y], [w, h], copy).map_or(Rgba([0; 4]), |p| blend(photo, p.x, p.y)))
 }
 
 /// The colour of `photo` at `(x, y)`, where whole numbers are its pixels' centres: the four pixels

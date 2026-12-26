@@ -86,6 +86,7 @@ pub mod projective;
 pub mod random_shapes;
 pub mod raster;
 pub mod ray_frame;
+pub mod rectify;
 pub mod retained_triangle;
 pub mod ribbon;
 pub mod rigid;
