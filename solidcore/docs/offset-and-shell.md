@@ -433,6 +433,17 @@ the inset of a common surviving rail face, with the provisional trims and interm
 or outside that plane. The merge clips the run to the intersection line of the surviving faces,
 leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
 
+Beside an open face of a shell, which does not move, a strip can also close where its corner with
+the open face is reflex: a wall that leans out over the opening
+(`eliminated_strip::beside_opening`). Its corner with the next wall can be convex, or reflex too,
+where the wall leans on more steeply. With L the strip's width, n its normal and n1, n2 those of
+the next wall and of the open face, its inset by d is
+L − d (n·n2 / |n × n2| ± |n × n1| / (1 + n·n1)) wide, + for a convex corner and − for a reflex one.
+Below zero the strip's inset runs backwards through the hollow, so the strip is left out and the
+next wall's inset meets the open face's plane
+(`a_shell_open_between_two_leaning_walls_is_hollow`). Between two reflex corners that is done only
+where the next wall's inset keeps a width between that plane and the wall after it.
+
 The third shape is a band a local operation closes, a face between two faces whose three
 surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
 the well below it): in the half-plane through the axis each is a line, a moved face's line moves
