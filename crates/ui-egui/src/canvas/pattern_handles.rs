@@ -331,7 +331,8 @@ fn turn_angle(
     let (scale, Orbit { centre, x, y, radius }) = (arc.per_end, orbit);
     // Half a turn either way of the grip: `follow` counts the whole ones.
     let range = ((arc.end - PI) * scale, (arc.end + PI) * scale);
-    let end = super::rotation_handle(ui, painter, proj, centre, x, y, turn.axis, radius, arc.end, scale, 0.0, range, ANGLE, &mut pointed)?;
+    let steps = crate::dialogs_move::Increments::Automatic;
+    let end = super::rotation_handle(ui, painter, proj, centre, x, y, turn.axis, radius, arc.end, scale, 0.0, range, ANGLE, steps, &mut pointed)?;
     let pointed = pointed.strip_suffix(" deg").and_then(|degrees| degrees.parse().ok());
     let lap = 360.0 * scale.abs();
     if let Some(reached) = follow(ui.ctx(), d, Id::unique(("sc_rotator", ANGLE)), total.to_degrees(), pointed, Some(lap)) {
