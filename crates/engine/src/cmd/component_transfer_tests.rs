@@ -1793,6 +1793,58 @@ fn a_new_box_in_a_turned_component_is_square_to_the_component() {
     );
 }
 
+/// A new primitive's point is a world point, but in a turned component the rest of it follows the
+/// component: a box's sizes (not at a quarter turn, where they follow the world axes), a wedge's,
+/// and the way a cylinder or cone stands with no `axis`. The reply says so, with the point in the
+/// component's coordinates. A component that is only moved, a primitive with no point given and
+/// one with a world `axis` say nothing.
+#[test]
+fn a_primitive_placed_by_a_world_point_in_a_turned_component_says_how_it_was_read() {
+    let reply = |angle: &str, command: &str, point: &Value| {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [0, 1, 0], "angle": angle, "translate": [100, 0, 30]}));
+        run(&mut s, "component.activate", json!({"component": part["component"]}));
+        let mut p = match command {
+            "solid.box" => json!({"length": 10, "width": 10, "height": 10}),
+            "solid.wedge" => {
+                json!({"length": 10, "width": 10, "height": 10, "top_x_min": 0, "top_x_max": 10, "top_z_min": 0, "top_z_max": 5})
+            }
+            _ => json!({"radius": 5, "height": 10}),
+        };
+        p.as_object_mut().unwrap().extend(point.as_object().unwrap().clone());
+        run(&mut s, command, p)
+    };
+    let at = json!([-20, 0, -5]);
+    // World [-20, 0, -5] less the move is [-120, 0, -35], turned back 30 or 90 degrees about Y.
+    for (angle, command, key, local) in [
+        ("30 deg", "solid.box", "corner", "[-86.423, 0, -90.311]"),
+        ("30 deg", "solid.box", "center", "[-86.423, 0, -90.311]"),
+        ("30 deg", "solid.wedge", "corner", "[-86.423, 0, -90.311]"),
+        ("90 deg", "solid.wedge", "corner", "[35, 0, -120]"),
+        ("30 deg", "solid.cylinder", "base", "[-86.423, 0, -90.311]"),
+        ("90 deg", "solid.cone", "base", "[35, 0, -120]"),
+    ] {
+        let reply = reply(angle, command, &json!({key: at}));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        let told = format!("`{key}` was read as the world point [-20, 0, -5], which is {local} in the component");
+        assert!(warning.contains(&told), "{command} {angle}: {reply}");
+    }
+    for (angle, command, point) in [
+        ("90 deg", "solid.box", json!({"corner": at})),
+        ("30 deg", "solid.box", json!({})),
+        ("30 deg", "solid.wedge", json!({})),
+        ("30 deg", "solid.cylinder", json!({})),
+        ("30 deg", "solid.cylinder", json!({"base": at, "axis": [0, 0, 1]})),
+        ("0 deg", "solid.box", json!({"corner": at})),
+        ("0 deg", "solid.wedge", json!({"corner": at})),
+        ("0 deg", "solid.cylinder", json!({"base": at})),
+    ] {
+        let reply = reply(angle, command, &point);
+        assert!(reply["warning"].is_null(), "{command} {angle} {point}: {reply}");
+    }
+}
+
 /// Editing a box that was moved into a turned component keeps its turn: lengthening the plate
 /// from 40 to 50 leaves the bore at (9, 8) in the world and the plate 50 x 30 x 6 less the bore.
 #[test]

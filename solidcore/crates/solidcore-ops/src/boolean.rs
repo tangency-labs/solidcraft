@@ -376,8 +376,9 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
-/// operands. Solid operands whose union is [`Error::NotSolid`] are united once more in reverse
-/// order, and keep that refusal unless it gives a proved solid. The inputs and the attributes
+/// operands. Solid operands whose union is [`Error::NotSolid`], or leaves one of the solids open
+/// to the outside ([`BooleanFailure::SolidLeaks`]), are united once more in reverse order, and
+/// keep that refusal unless it gives a proved solid. The inputs and the attributes
 /// that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
@@ -393,9 +394,15 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
         let first = union_pair(k, ca, cb, expect, Contract::Closed);
-        if expect.solid() && matches!(first, Ok(Done::Refused(Error::NotSolid))) {
+        let leaks =
+            |e: &SolidError| matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. }));
+        if expect.solid()
+            && (matches!(first, Ok(Done::Refused(Error::NotSolid)))
+                || first.as_ref().is_err_and(leaks))
+        {
             // A test ray along a wall that only just misses the other operand can put one piece
-            // on the wrong side in this order and on the right side in the other (#38420).
+            // on the wrong side in this order and on the right side in the other (#38420); so can
+            // a piece that ends a rounding from the other operand's face (#29354).
             let cb = read_locked(b, |b| brep_copy(k, b))?;
             let ca = read_locked(a, |a| brep_copy(k, a))?;
             return match union_pair(k, cb, ca, expect, Contract::Proved) {
