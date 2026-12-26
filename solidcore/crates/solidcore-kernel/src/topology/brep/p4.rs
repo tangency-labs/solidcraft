@@ -109,7 +109,7 @@ use crate::geom::context::{Context, MarkLock, ALL_MARKS};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D};
 use crate::heal::stitch::p1::{DefaultStitchCallback, Stitch, StitchCallback};
 use crate::heal::stitch::p2::{ClosedGap, MinGapRequest};
 use crate::kernel::Kernel;
@@ -2592,9 +2592,31 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
             }
         }
         if !near.is_empty() {
+            // An offset is asked itself: the NURBS it gives for the test below is a fit, whose
+            // points do not tell a span that has all but closed (solidcraft#40953: a round of
+            // 1.0075 inside a wall of 1).
+            let hairs: Vec<(SurfParamType, f64)> = match surface.kind() {
+                SurfaceKind::OffsetSurface(_) => {
+                    near.iter().map(|&(param, _, knot)| (param, knot)).collect()
+                }
+                _ => Vec::new(),
+            };
             // the surface trimmed as it would be, with one bound at the face's (the others
             // the surface's own) or with all of them, tested
             let poled = |domain: Extent2d| -> Result<bool> {
+                for &(param, knot) in &hairs {
+                    let v = param == SurfParamType::V;
+                    let (lo, hi) = if v {
+                        (domain.v_min(), domain.v_max())
+                    } else {
+                        (domain.u_min(), domain.u_max())
+                    };
+                    for end in [lo, hi] {
+                        if (end - knot).abs() < tol && offset_closes(k, surface, v, knot, end)? {
+                            return Ok(true);
+                        }
+                    }
+                }
                 let mut domain = surf_domain.intersect(&domain)?;
                 let mut trial = surface.copy(k)?;
                 match ignored(trial.trim_with_domain(k, &mut domain))? {
@@ -2666,6 +2688,48 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// (not upstream) Whether the strip of `surface`, an offset, between its iso line at `knot` and
+/// the one at `end` (of v if `v`, else of u) closes to a point at one of the knots along it: is no
+/// wider there than the tolerance of `SmBSplineSurface` test #2 ([`fails_internal_pole_test`]). A
+/// net of the offset has a row through each of those points, so one point there is a pole of it.
+///
+/// # Errors
+///
+/// A cancel. An offset that cannot be read or evaluated there does not close.
+fn offset_closes(k: &Kernel, surface: &Surface, v: bool, knot: f64, end: f64) -> Result<bool> {
+    if knot == end {
+        return Ok(false);
+    }
+    let mut base = surface;
+    while let SurfaceKind::OffsetSurface(o) = base.kind() {
+        base = o.base_surface();
+    }
+    let along = if v {
+        SurfParamType::U
+    } else {
+        SurfParamType::V
+    };
+    let Some((knots, _)) = ignored(base.knots_with_nurb(k, along, None))? else {
+        return Ok(false);
+    };
+    for t in knots {
+        let at = |s: f64| {
+            let uv = if v {
+                Point2::new(t, s)
+            } else {
+                Point2::new(s, t)
+            };
+            ignored(surface.evaluate_point(k, uv))
+        };
+        if let (Some(p), Some(q)) = (at(knot)?, at(end)?) {
+            if p.distance(q) < ZONE_TOL_3D / 10.0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// (not upstream) Where a surface trimmed a hair past its interior `knot` ends instead: `tol`

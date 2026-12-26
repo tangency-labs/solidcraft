@@ -2242,12 +2242,11 @@ impl VariableRadiusFs {
     /// `false` where those fail.
     #[must_use]
     pub fn is_at_radius_corner(&self, point: &TsectPnt) -> bool {
-        let Ok(corners) = self.radius_corner_parameters() else {
-            return false;
-        };
         let tol = 1.0e-9 * (1.0 + self.law_interval.min().abs() + self.law_interval.max().abs());
         let t = point.user_doubles.first().copied().unwrap_or(f64::NAN);
-        corners.iter().any(|&corner| (t - corner).abs() <= tol)
+        self.law
+            .has_corner_within(&self.law_interval, self.law_orientation, t, tol)
+            .unwrap_or(false)
     }
 
     /// `GetRadiusParameter` (the fork's 6eecf04): the point's edge parameter (its law

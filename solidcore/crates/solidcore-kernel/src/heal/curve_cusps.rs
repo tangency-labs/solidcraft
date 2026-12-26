@@ -21,6 +21,8 @@
 //! ## 2D UV trim curves (`SmBSplineCurve::Test #13`)
 //! When a 2D UV trim fails `Test #13` (for example due to a spurious drop spike, micro-oscillation,
 //! or rational parameterization that `radius_clears_on_surface` cannot clear):
+//! 0. Where the trim starts or ends in a span shorter than the edge's tolerance, take the knots of
+//!    such spans out: the span beside them is carried on to the end point, which stays.
 //! 1. Keep the exact UV endpoints `uv(t0)` and `uv(t1)` so loop closure and seam branches stay
 //!    intact.
 //! 2. Trace clean interior UV stations along `edge.interval` via damped Gauss-Newton closest-point
@@ -53,6 +55,7 @@ use crate::geom::vector2d::Point2;
 use crate::heal::stitch::bounds;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_PARAM, UNDEF_DOUBLE};
+use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::b_spline_curve::p3::EdgeEnds;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -61,6 +64,7 @@ use crate::nurbs::crv_fit::p1::approx_knots;
 use crate::nurbs::crv_fit::within::refit_within;
 use crate::nurbs::knots::KnotVector;
 use crate::nurbs::math::{CPoint, NOW};
+use crate::nurbs::planar_offset::blossom;
 use crate::query::curve_surface_gap::{
     curve_face_gap_bound, point_face_gap_bound, trim_same_parameter_gap_bound_within,
 };
@@ -169,7 +173,7 @@ pub fn heal_curve_cusps(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, env, &[13], &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13], false, &mut out)?;
     Ok(out)
 }
 
@@ -185,7 +189,7 @@ pub fn heal_fitted_curves(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, env, &[13, 7], &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13, 7], false, &mut out)?;
     Ok(out)
 }
 
@@ -2002,13 +2006,179 @@ fn try_refit_3d_cusp_edge(
     Ok(None)
 }
 
+/// The 2D half of [`heal_curve_cusps`] for the trims that start or end in a span shorter than
+/// their edge's tolerance ([`short_ends`]), the only ones it reads the check of.
+///
+/// An intersection's trace can end a hair short of the vertex it was to reach. Its last step is
+/// then far shorter than the others, and the rounding of its two points alone turns the UV curve
+/// between them more sharply than the check allows, though both lie on the edge
+/// (solidcraft#40953).
+///
+/// # Errors
+/// Cancellation and arena/geometry evaluation failures.
+pub fn heal_short_ended_trims(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+) -> Result<CurveCuspHealed> {
+    let mut out = CurveCuspHealed::default();
+    heal_2d_uv_trim_cusps(k, b, env, &[13], true, &mut out)?;
+    Ok(out)
+}
+
+/// How many of the knots inside `trim`, from its start and from its end, lie nearer that end
+/// than `tol` along the edge curve `edge` it is the trim of: the knots of its short end spans.
+/// `None` where there are none, or where the trim is not one polynomial spline over all of the
+/// edge.
+fn short_ends(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    edge: &Curve,
+    ivl: Extent1d,
+    tol: f64,
+) -> Result<Option<[usize; 2]>> {
+    let Ok((knots, _)) = trim.knots(None) else {
+        return Ok(None);
+    };
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return Ok(None);
+    };
+    let same = EFF_ZERO_PARAM * (1.0 + first.abs().max(last.abs()));
+    if (first - ivl.min()).abs() > same || (last - ivl.max()).abs() > same {
+        return Ok(None);
+    }
+    let inside = knots.get(1..knots.len() - 1).unwrap_or(&[]);
+    let near = |end: f64, t: f64| -> Result<bool> {
+        Ok(edge
+            .evaluate_point(k, end)?
+            .distance(edge.evaluate_point(k, t)?)
+            < tol)
+    };
+    let mut short = [0usize; 2];
+    for &t in inside {
+        if !near(first, t)? {
+            break;
+        }
+        short[0] += 1;
+    }
+    for &t in inside.iter().rev() {
+        if !near(last, t)? {
+            break;
+        }
+        short[1] += 1;
+    }
+    Ok((short != [0, 0] && short[0] + short[1] < inside.len()).then_some(short))
+}
+
+/// `trim` without the `short` knots next to its ends ([`short_ends`]): the span beside each run
+/// of them is carried on to the end as the polynomial it is, and only its end point, which stays
+/// where it was, leaves that polynomial. `None` for a rational trim or one whose end knots are not
+/// clamped.
+fn without_short_ends(trim: &BSplineCurve, short: [usize; 2]) -> Result<Option<BSplineCurve>> {
+    let degree = trim.degree()?;
+    let (points, weights) = trim.control_polygon()?;
+    let (values, mults) = trim.knots(None)?;
+    if !weights.is_empty() || degree == 0 {
+        return Ok(None);
+    }
+    let mut knots = Vec::new();
+    for (&t, &m) in values.iter().zip(&mults) {
+        for _ in 0..m {
+            knots.push(t);
+        }
+    }
+    let mut points: Vec<Point2> = points.iter().map(|p| Point2::new(p.x, p.y)).collect();
+    for drop in short {
+        if drop > 0 && !carry_start_on(&mut knots, &mut points, degree, drop) {
+            return Ok(None);
+        }
+        // the other end, as a start
+        knots.reverse();
+        for t in &mut knots {
+            *t = -*t;
+        }
+        points.reverse();
+    }
+    let points: Vec<Vec3> = points.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
+    let (mut values, mut mults) = (Vec::new(), Vec::new());
+    for &t in &knots {
+        match (values.last(), mults.last_mut()) {
+            (Some(&at), Some(m)) if at == t => *m += 1,
+            _ => {
+                values.push(t);
+                mults.push(1);
+            }
+        }
+    }
+    BSplineCurve::create_canonical(&CanonicalData {
+        dim: 2,
+        degree,
+        control_points: &points,
+        form: BSplineCurveForm::Unspecified,
+        knot_multiplicities: &mults,
+        knots: &values,
+        knot_type: KnotType::Unspecified,
+        weights: None,
+        trim: None,
+    })
+    .map(Some)
+}
+
+/// Takes the first `drop` distinct knots inside the clamped spline (`knots` with repeats,
+/// `points`, `degree`) out of it: the span that ends at the next knot is carried back to the
+/// start, its control points the blossoms of its polynomial there, but for the first, which stays.
+/// `false`, with nothing changed, where the start is not clamped or no such span is left.
+fn carry_start_on(
+    knots: &mut Vec<f64>,
+    points: &mut Vec<Point2>,
+    degree: usize,
+    drop: usize,
+) -> bool {
+    let made = || {
+        let start = *knots.first()?;
+        if knots.get(..=degree)?.iter().any(|&t| t != start) {
+            return None;
+        }
+        // the first knot kept: the one after `drop` distinct ones
+        let (mut kept, mut seen, mut at) = (degree + 1, 0, start);
+        loop {
+            let t = *knots.get(kept)?;
+            if t != at {
+                seen += 1;
+                at = t;
+            }
+            if seen > drop {
+                break;
+            }
+            kept += 1;
+        }
+        let span = kept - 1;
+        let mut left = vec![start; degree + 1];
+        left.extend_from_slice(knots.get(kept..)?);
+        let mut moved = vec![*points.first()?];
+        for j in 1..=degree {
+            let args = left.get(j + 1..=j + degree)?;
+            moved.push(blossom(knots, points, degree, span, args)?);
+        }
+        moved.extend_from_slice(points.get(span + 1..)?);
+        Some((left, moved))
+    };
+    let Some((left, moved)) = made() else {
+        return false;
+    };
+    *knots = left;
+    *points = moved;
+    true
+}
+
 /// Phase 2: rebuilds the UV trims of `b` that fail one of `tests` (numbers of
-/// `SmBSplineCurve`'s).
+/// `SmBSplineCurve`'s); with `short_only`, only those with a short end span ([`short_ends`]).
 fn heal_2d_uv_trim_cusps(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
     tests: &[u64],
+    short_only: bool,
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
     let faces = p1::faces(b, None)?;
@@ -2050,6 +2220,14 @@ fn heal_2d_uv_trim_cusps(
             let Some(e) = eu1::edge(b, holder)? else {
                 continue;
             };
+            let ivl = b.edge(e)?.interval;
+            let short = match b.edge(e)?.curve.as_ref() {
+                Some(c) => short_ends(k, orig_bs, c, ivl, edge::tolerance(b, e)?)?,
+                None => None,
+            };
+            if short_only && short.is_none() {
+                continue;
+            }
             let ends = edge_ends(k, b, e)?;
             let (ok, list) = check_bspline(
                 k,
@@ -2066,7 +2244,6 @@ fn heal_2d_uv_trim_cusps(
                 continue;
             }
 
-            let ivl = b.edge(e)?.interval;
             if try_reparameterize_edge_cusp(k, b, e, ivl, false, Some(holder), env)? {
                 out.trimmed_edges.push(e);
                 continue;
@@ -2093,19 +2270,41 @@ fn heal_2d_uv_trim_cusps(
                 _ => edge_tol,
             };
 
-            match rebuild_smooth_uv_trim(
-                k,
-                b,
-                holder,
-                &surface,
-                &edge_eval,
-                orig_bs,
-                ivl,
-                edge_tol,
-                allowed_gap,
-                &t_fails,
-                &ends,
-            )? {
+            // its short end spans taken out, which moves it by no more than their rounding
+            let mut mended = None;
+            if let Some(cand) = match short {
+                Some(short) => without_short_ends(orig_bs, short)?,
+                None => None,
+            } {
+                mended = validate_2d_uv_trim_candidate(
+                    k,
+                    b,
+                    holder,
+                    &surface,
+                    &edge_eval,
+                    cand,
+                    [ivl.min(), ivl.max()],
+                    &UvClamp::from_surface(k, &surface)?,
+                    allowed_gap,
+                    &ends,
+                )?;
+            }
+            if mended.is_none() {
+                mended = rebuild_smooth_uv_trim(
+                    k,
+                    b,
+                    holder,
+                    &surface,
+                    &edge_eval,
+                    orig_bs,
+                    ivl,
+                    edge_tol,
+                    allowed_gap,
+                    &t_fails,
+                    &ends,
+                )?;
+            }
+            match mended {
                 Some((rebuilt, gap)) => {
                     eu1::set_uv_trim_curve(
                         b,
@@ -2763,6 +2962,66 @@ fn fit_clamped_cubic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A trim whose first step is a millionth of the edge and whose start is off by a ten-millionth
+    /// turns there on a radius the check refuses. Without the knot of that step it starts at the
+    /// same point, is the same polynomial past the first knot kept, and moves by no more than the
+    /// start was off.
+    #[test]
+    fn a_trim_without_its_short_end_step_keeps_its_ends_and_its_other_spans() {
+        let of = |points: &[Vec3]| {
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 2,
+                degree: 3,
+                control_points: points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 1, 1, 1, 4],
+                knots: &[0.0, 1.0e-6, 0.4, 0.7, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap()
+        };
+        // the parabola (t, t^2 / 10): each control point its blossom at three knots in a row
+        let knots = [0.0, 0.0, 0.0, 1.0e-6, 0.4, 0.7, 1.0, 1.0, 1.0];
+        let smooth: Vec<Vec3> = knots
+            .windows(3)
+            .map(|w| {
+                let (a, b, c) = (w[0], w[1], w[2]);
+                Vec3::new((a + b + c) / 3.0, 0.1 * (a * b + b * c + c * a) / 3.0, 0.0)
+            })
+            .collect();
+        let mut off = smooth.clone();
+        off[0].y -= 1.0e-7;
+        for (points, moved) in [(smooth, 1.0e-12), (off, 1.01e-7)] {
+            for from_end in [false, true] {
+                let mut trim = of(&points);
+                if from_end {
+                    let domain = trim.natural_interval();
+                    trim.reverse_parameterization(&domain).unwrap();
+                }
+                let short = if from_end { [0, 1] } else { [1, 0] };
+                let made = without_short_ends(&trim, short).unwrap().unwrap();
+                let domain = trim.natural_interval();
+                assert_eq!(made.knots(None).unwrap().0.len(), 4);
+                for i in 0..=200 {
+                    let t = domain.min() + domain.length() * f64::from(i) / 200.0;
+                    let (a, b) = (
+                        trim.evaluate_point(t).unwrap(),
+                        made.evaluate_point(t).unwrap(),
+                    );
+                    let inner = if from_end { 200 - i } else { i };
+                    let most = if inner == 0 || inner > 80 {
+                        1.0e-12
+                    } else {
+                        moved
+                    };
+                    assert!(a.distance(b) <= most, "{t}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn clamp_bspline_interior_keeps_endpoints_and_bounds_non_rational_cpts() {

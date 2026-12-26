@@ -30,6 +30,7 @@ use solidcore::curve::curve::CurveKind;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
+use solidcore::heal::curve_cusps::heal_short_ended_trims;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::{
@@ -64,6 +65,7 @@ use solidcore::topology::brep::local_events::{
 };
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
@@ -743,7 +745,7 @@ fn replace_wall(
     expect: Expect,
 ) -> solidcore::Result<Result<()>> {
     // (a failed heal is no change)
-    match solidcore::topology::brep::p3::edit_brep(k, &mut made, |k, b, scope| {
+    match edit_brep(k, &mut made, |k, b, scope| {
         solidcore::heal::curve_cusps::heal_fitted_curves(k, b, scope.env)
     }) {
         Err(e) if e.is_cancelled() => return Err(e),
@@ -903,7 +905,8 @@ pub fn shell_with_walls(
                     "SmApiShellBrepFull: the closed shell came out with no cavity".into(),
                 )))
             }
-            Ok(s) => {
+            Ok(mut s) => {
+                short_ended_trims_healed(k, &mut s.made)?;
                 thick = s.walls;
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
                 let expect = if s.by_shell {
@@ -920,6 +923,20 @@ pub fn shell_with_walls(
         }
     })??;
     Ok(thick)
+}
+
+/// Heals the trims of a shell's result that turn too sharply for the check in a last step shorter
+/// than their edge's tolerance ([`heal_short_ended_trims`], solidcraft#40953): the walls cut each
+/// other along traces, and one can end a hair short of its corner. A trim that passes is left as
+/// it is, and one that cannot be healed is left to the check.
+///
+/// # Errors
+/// Cancellation.
+fn short_ended_trims_healed(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+    match edit_brep(k, b, |k, b, scope| heal_short_ended_trims(k, b, scope.env)) {
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Whether four faces or more meet at a vertex of `b`, one of them curved: where the rules of

@@ -2014,6 +2014,41 @@ fn a_round_continues_along_its_spine_by_a_span_of_its_definition() {
     assert!(again <= out.bound(), "{again} vs {}", out.bound());
 }
 
+/// solidcraft#40953: the first ask is made at the speed the net leaves its side with, so a short
+/// way on inside the round's own edge costs no span past that edge's end. The first ask was the
+/// source's whole range, which made and proved the edge once more past its end whatever the
+/// distance: a long round's shell took 19 s for 0.6 s.
+#[test]
+fn a_short_way_along_the_spine_makes_no_span_past_its_end() {
+    use crate::kernel::CancelToken;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let (mut kk, pb) = round_blend(1, true);
+    // the round up to x = 8 of its 10
+    let (left, _) = pb.split_at(&kk, 0.8, SurfParamType::U).unwrap();
+    let s = Surface::from(left.clone());
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    let source = Local::of(left.net.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+    // the straight spine runs 10 in a unit of u
+    let ask = source.ask_at_speed(1.0).unwrap();
+    assert!((ask - 0.1).abs() < 1e-9, "{ask}");
+    let mut work = |d: f64| {
+        let token = CancelToken::with_fuel(u64::MAX - 1);
+        kk.set_cancel_token(token.clone());
+        let e = s
+            .extended_by_distance(&kk, &d0, BoxSide::UMax, Continuity::Tangent, d)
+            .unwrap()
+            .expect("extended");
+        meets(&e, d);
+        token.polls().unwrap()
+    };
+    // 1 on stays inside the edge; 3 on runs 1 past its end
+    let (inside, past) = (work(1.0), work(3.0));
+    assert!(
+        3 * inside < 2 * past,
+        "{inside} polls inside, {past} past the end"
+    );
+}
+
 /// #38239: a blend proved with room and continued, past a foot or along its spine, has spans or a
 /// bound that were not, so its reader proves it again.
 #[test]
