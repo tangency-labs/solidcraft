@@ -2063,7 +2063,7 @@ fn member_cut_errors_keep_their_kind() {
             e => panic!("{e:?}"),
         }
     }
-    let error = solidcraft_kernel::api::CallError { words: "no".into(), status: Some(7), offset: None, face: None };
+    let error = solidcraft_kernel::api::CallError { words: "no".into(), operation_failed: true, offset: None, face: None };
     match crate::joint_plate::member_cut_error(what, KernelError::Wrapper { call: "cut".into(), error: error.clone(), note: String::new() }) {
         crate::DocError::Kernel(KernelError::Wrapper { call, error: kept, .. }) => assert_eq!((call, kept), (format!("{what}: cut"), error)),
         e => panic!("{e:?}"),
