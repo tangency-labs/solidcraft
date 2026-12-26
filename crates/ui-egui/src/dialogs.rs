@@ -2923,6 +2923,17 @@ impl Dialog {
         }
     }
 
+    /// The bodies selected when the dialog opened that the design still has, else those selected
+    /// since; none when every body was selected at once.
+    pub(crate) fn selected_bodies(&self, s: &Session) -> Vec<String> {
+        let held = self.preselection.as_ref().filter(|held| !held.all_bodies);
+        let Ok(world) = s.world_state() else { return Vec::new() };
+        let picked = held.map(|held| held.items.as_slice()).into_iter().flatten().chain(&s.selection);
+        let names = picked.filter_map(|sel| if let Sel::Body { name } = sel { Some(name) } else { None });
+        let here = names.filter(|name| world.body(name).is_some());
+        here.cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+    }
+
     fn restore_preselection(&mut self, s: &mut Session) {
         let Some(saved) = self.preselection.take() else { return };
         // A newer selection wins. Even an identical face index can mean another face after an edit.
@@ -11380,13 +11391,7 @@ pub(crate) fn section_triad(app: &SolveApp, d: &Dialog) -> Option<crate::gizmo::
 /// that plane nearest the point it turns about (the view's centre until the rings' centre is
 /// dragged or a ring turned), and its normal (none until a plane is picked).
 pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
-    let Kind::Section { edit, .. } = &d.kind else { return None };
-    let preview = crate::viewport::section_preview(app, d);
-    let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-    let c = match edit {
-        Some(id) => preview.iter().find(|c| c.id == *id),
-        None => preview.iter().find(|c| !before(c.id)),
-    }?;
+    let c = section_plane_of(app, d)?;
     let p = section_pivot(d)
         .or_else(|| {
             let items = sels(d, 0);
@@ -11396,6 +11401,18 @@ pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
         })
         .unwrap_or(app.cam.target);
     Some((p - c.normal * solidcraft_kernel::affine::distance_along(c.origin.into(), c.normal.into(), p.into()), c.normal))
+}
+
+/// The plane of the section that an open Section Analysis dialog edits or adds, as it is now;
+/// none until a plane is picked. A slice has the plane it is about.
+pub(crate) fn section_plane_of(app: &SolveApp, d: &Dialog) -> Option<solidcraft_engine::SectionPlane> {
+    let Kind::Section { edit, .. } = &d.kind else { return None };
+    let preview = crate::viewport::section_preview(app, d);
+    let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
+    match edit {
+        Some(id) => preview.into_iter().find(|c| c.id == *id),
+        None => preview.into_iter().find(|c| !before(c.id)),
+    }
 }
 
 /// The point the section's plane turns about, once set.

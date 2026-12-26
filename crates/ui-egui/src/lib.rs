@@ -482,6 +482,7 @@ mod sketch_drag_ui_tests;
 #[cfg(test)]
 mod sketch_edit_tests;
 mod sketch_families;
+pub(crate) mod sketch_from_section;
 mod sketch_group_canvas;
 mod sketch_group_tree;
 #[cfg(test)]
@@ -4036,6 +4037,11 @@ impl SolveApp {
         // answered "`component` must be a component id or name".
         if id == "component.break_link" {
             self.break_links_of_selected_components();
+            return;
+        }
+        // From command search or a key: computed beside the window, as from the section's menu.
+        if id == sketch_from_section::CMD {
+            sketch_from_section::run(self, json!({}));
             return;
         }
         if render_workspace::start_interactive(self, id) {

@@ -412,11 +412,11 @@ fn reply(s: &Session, made: Value) -> Value {
 /// What an `{origin, normal}` plane's `origin` and `normal` may be: three numbers, each below 1e9
 /// in size, as every other place and direction (`params::vec3`).
 const PLANE_ORIGIN: &str = "the plane's `origin` must be a point [x, y, z] of numbers (each below 1e9 in size)";
-const PLANE_NORMAL: &str = "the plane's `normal` must be a direction [x, y, z] of numbers (each below 1e9 in size)";
+const PLANE_NORMAL: &str = "the plane's `normal` must be X, Y, Z or a direction [x, y, z] of numbers (each below 1e9 in size)";
 
 /// The `plane` parameter: a point on it, its unit normal and, for a named plane, the world axis
 /// along its normal.
-fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
+pub(super) fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
     Ok(match p.get("plane") {
         Some(Value::String(n)) if Plane::named(n.trim()).is_some() => {
             // Apply the same ambiguity check as modelling commands before treating a name as an origin alias.
@@ -448,8 +448,14 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
                 Some(v) => crate::params::vec3(v).ok_or_else(|| bad(cmd, PLANE_ORIGIN))?,
             };
             // A normal that is not three numbers within the limit is not called zero.
-            let given = o.get("normal").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, PLANE_NORMAL))?;
-            let n = given.normalized().ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?;
+            // An axis by its name too, as the schema says (`AxisDir`).
+            let n = match o.get("normal") {
+                Some(axis @ Value::String(_)) => super::features::axis_dir_form(axis).map_err(|_| bad(cmd, PLANE_NORMAL))?,
+                given => {
+                    let given = given.and_then(crate::params::vec3).ok_or_else(|| bad(cmd, PLANE_NORMAL))?;
+                    given.normalized().ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?
+                }
+            };
             (origin, n, None)
         }
         _ => return Err(bad(cmd, "`plane` must be XY, XZ, YZ, a construction plane name or id, or {origin, normal}")),

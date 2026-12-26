@@ -1054,6 +1054,7 @@ sketch.extend .at[]<SketchPickPoint> Point2
 sketch.extend .at[]<SketchPickPoint> Point3
 sketch.fillet .at Point2
 sketch.fillet .radius LengthExpr
+sketch.from_section .plane<Plane>.origin Point3
 sketch.helix .end<HelixEndParam>.point Point3
 sketch.helix .face Point3
 sketch.helix .start<HelixEndParam>.point Point3

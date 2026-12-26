@@ -364,6 +364,17 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
         .map(|(_, own, component, path, frame)| WorldBody { own, component, path, frame })
 }
 
+/// Whether a link of `sk` reads the whole body `name`, at the placement that world name stands
+/// for. Of bodies with the same cut, Intersect links only the first.
+pub(super) fn links_body(s: &Session, sk: &Sketch, name: &str) -> bool {
+    let found = world_body(s, name, None);
+    sk.links.iter().any(|l| match (&l.source, &found) {
+        (LinkSource::Body { body }, Some(at)) => (*body == at.own || body == name) && l.placement.as_ref().is_none_or(|p| p.source == at.path),
+        (LinkSource::Body { body }, None) => body == name,
+        _ => false,
+    })
+}
+
 /// The world name of the further placement ("Body1 (Pack:2)") whose body has a vertex at
 /// `world`, a point picked without a body (#33715). `None` when a body as the sketch reads it
 /// without a name (a first placement, or the root's) has a vertex there, or none does: the pick

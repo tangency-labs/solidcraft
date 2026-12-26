@@ -876,6 +876,107 @@ fn each_plane_has_its_own_row() {
     assert!(h.app.session.section.is_empty() && crate::scenario::handle_at("row:Analysis").is_none());
 }
 
+/// The closed profiles of the design's one sketch, by area, smallest first.
+fn sketched_areas(h: &Harness) -> Vec<f64> {
+    let state = h.app.session.model.state();
+    let [sketch] = &state.sketches[..] else { panic!("one sketch, not {}", state.sketches.len()) };
+    let mut areas: Vec<f64> = sketch.profiles.iter().map(|p| p.area.round()).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+/// #17996: Create Sketch from Section in a cut face's menu sketches the whole cut of its plane,
+/// whatever the section's other plane hides: 40 x 20 mm and 30 x 20 mm in a 40 x 30 x 20 mm box.
+/// Only the selected bodies are in it when there are any.
+#[test]
+fn a_cut_faces_menu_makes_a_sketch_from_a_section() {
+    let mut h = box_in_view();
+    corner(&mut h);
+    h.app.run("solid.box", json!({"corner": [5, 40, 0], "length": 5, "width": 5, "height": 5, "body_name": "Aside"})).unwrap();
+    h.frames(3);
+    let steps = h.app.session.undo.len();
+    for (at, area) in [([22.0, 20.0, 10.0], 600.0), ([10.0, 10.0, 10.0], 800.0)] {
+        menu_at(&mut h, at);
+        pick(&mut h, "Create Sketch from Section");
+        assert_eq!(sketched_areas(&h), [area], "{at:?}");
+        assert!(h.app.session.active_sketch.is_none() && h.app.session.section.len() == 2, "the section stays on show");
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+    }
+    // The box misses nothing here, but only the body beside the cut is selected.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Aside"}]})).unwrap();
+    h.frames(2);
+    menu_at(&mut h, [22.0, 20.0, 10.0]);
+    pick(&mut h, "Create Sketch from Section");
+    assert!(h.app.session.model.state().sketches.is_empty(), "the plane does not cut the selected body");
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("Aside")), "{:?}", h.app.status);
+    // Every body selected at once is asked for as such: a list of more than 10,000 names is refused.
+    menu_at(&mut h, [22.0, 20.0, 10.0]);
+    let entry = |h: &Harness| {
+        let items = context_menu::items(&h.app, &Target::Viewport);
+        items.iter().find(|i| i.id == "sketch.from_section").expect("Create Sketch from Section").clone()
+    };
+    let bodies = |item: &crate::ui_kit::Item| item.params.as_ref().and_then(|p| p.get("bodies").cloned());
+    assert_eq!(bodies(&entry(&h)), Some(json!(["Aside"])));
+    h.app.session.clear_selection();
+    h.app.session.selection_all_bodies = true;
+    let item = entry(&h);
+    assert_eq!(bodies(&item), None);
+    context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+    h.frames(3);
+    assert_eq!(sketched_areas(&h), [600.0], "the cut of the box, the one body there");
+}
+
+/// #17996: the Section Analysis dialog's button sketches the plane the dialog shows, before the
+/// section is saved, with the body that was selected when it opened. The dialog stays open.
+#[test]
+fn the_dialog_makes_a_sketch_from_a_section_not_saved_yet() {
+    let mut h = box_in_view();
+    h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 10, "width": 30, "height": 5, "body_name": "Other"})).unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Other"}]})).unwrap();
+    h.step(&json!({"start": "inspect.section"})).unwrap();
+    h.frames(3);
+    click(&mut h, "dialog:action:sketch_from_section");
+    assert!(h.app.session.model.state().sketches.is_empty(), "no plane picked yet");
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.inputs[0].items = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+    }
+    set_offset(&mut h, "-12 mm");
+    h.frames(3);
+    click(&mut h, "dialog:action:sketch_from_section");
+    h.frames(2);
+    assert_eq!(sketched_areas(&h), [50.0], "the cut of the selected body, 10 x 5 mm");
+    assert!(h.app.session.section.is_empty() && h.app.dialog.is_some(), "the section is not saved, and the dialog is open");
+}
+
+/// With one of its references removed, a cut stays in view as it was, but it is no longer the one
+/// the dialog describes: no sketch is made on it until the reference is picked again.
+#[test]
+fn the_dialog_makes_no_sketch_from_a_cut_with_a_reference_missing() {
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let xy = Sel::Plane { name: "XY".into(), feature: None };
+    h.app.session.selection = vec![xy.clone(), section_point(0., 0., 0.), Sel::Axis { name: "X".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-3 mm");
+    let mut d = h.app.dialog.take().unwrap();
+    d.remove_listed(&h.app.session, 0, 0, &xy);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    assert_eq!(crate::viewport::section_planes(&h.app).len(), 1, "the last cut is still in view");
+    click(&mut h, "dialog:action:sketch_from_section");
+    h.frames(2);
+    assert!(h.app.session.model.state().sketches.is_empty(), "no sketch on it");
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, xy);
+    h.app.dialog = Some(d);
+    h.frames(3);
+    click(&mut h, "dialog:action:sketch_from_section");
+    h.frames(2);
+    assert_eq!(sketched_areas(&h), [2160.0], "60 x 36 mm, below the bores");
+}
+
 /// A cut face's menu offers Edit Section View right above Turn Off Section View: it opens the
 /// dialog on that face's plane, where it was left.
 #[test]

@@ -6636,6 +6636,10 @@ impl Session {
         let replacements = self.replacements;
         let null = Value::Object(Default::default());
         let params = if params.is_null() { &null } else { params };
+        // The section is view state, which the journal leaves out: the plane a sketch takes from it
+        // is recorded with the command, or a replay could not make the sketch.
+        let written_out = (spec.id == "sketch.from_section").then(|| cmd::section_plane_written_out(self, params)).flatten();
+        let params = written_out.as_ref().unwrap_or(params);
         let given = params;
         // Picks in the world go into their component's frame (once: commands run by commands
         // already have them there).

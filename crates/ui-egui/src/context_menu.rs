@@ -375,6 +375,8 @@ pub struct MenuState {
     /// The section plane whose cut face was under the cursor when the viewport menu opened: it
     /// offers to turn it off.
     pub section_plane: Option<u64>,
+    /// That cut face's own plane: of a slice, the wall under the cursor. A sketch is made on it.
+    pub section_cut: Option<solidcraft_engine::SectionPlane>,
     /// The face under the cursor when the viewport menu opened: Section View cuts on its plane.
     pub face: Option<Sel>,
     /// The sketch of the profile under the cursor when the viewport menu opened. With several
@@ -1526,6 +1528,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     if let Some(plane) = app.menu.section_plane.filter(|id| app.session.section.iter().any(|c| c.id == *id)) {
         v.push(act("ui.editSectionView", "Edit Section View", "section").with(json!({ "plane": plane })));
         v.push(act("ui.sectionViewOff", "Turn Off Section View", "section").with(json!({ "plane": plane })));
+        v.extend(app.menu.section_cut.and_then(|cut| crate::sketch_from_section::menu_item(app, cut)));
         v.push(Item::sep());
     }
     let curve_owner = sel.iter().find_map(|s| match s {
@@ -4015,7 +4018,8 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         }
         _ => None,
     };
-    app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
+    app.menu.section_cut = crate::view_pick::section_plane_at(app, at);
+    app.menu.section_plane = app.menu.section_cut.map(|c| c.id);
     let (hit, under) = hover.and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
     app.menu.profile_sketch = match &under {

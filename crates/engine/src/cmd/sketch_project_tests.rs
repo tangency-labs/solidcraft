@@ -9817,3 +9817,208 @@ fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
     let ring = slotted_circle(30.0) - slotted_circle(20.0) - 4.0 * std::f64::consts::PI;
     assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
 }
+
+/// The areas of a sketch's closed profiles, smallest first.
+fn profile_areas(s: &Session, sketch: u64) -> Vec<f64> {
+    let state = s.model.state();
+    let mut areas: Vec<f64> = state.sketch(sketch).unwrap().profiles.iter().map(|p| p.area).collect();
+    areas.sort_by(f64::total_cmp);
+    areas
+}
+
+fn assert_areas(got: &[f64], want: &[f64]) {
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6 * want), "{got:?} mm², not {want:?}");
+}
+
+/// #17996: a 60 × 36 × 30 mm block with a ⌀16 hole along Z and a ⌀10 × 20 mm pin in it, cut
+/// through the axis both share. The block's cut is two rectangles of (60 − 16) / 2 × 30 = 660 mm²,
+/// the pin's one of 10 × 20 = 200 mm². The sketch has them whole though a second plane hides half
+/// of them, is one undo step, and stays when the section goes.
+#[test]
+fn a_sketch_from_a_section_holds_the_whole_cut_of_every_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 36, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 18, -1], "radius": 8, "height": 32, "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 18, 5], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Aside"}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 18}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 30, "add": true}));
+    let across = s.section.iter().find(|c| c.normal.y.abs() > 0.5).unwrap().id;
+    let steps = s.undo.len();
+    let made = run(&mut s, "sketch.from_section", json!({"section": across, "name": "Cut"}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert_eq!((&made["name"], ids(&made["bodies"])), (&json!("Cut"), vec!["Block".to_string(), "Pin".to_string()]));
+    assert_eq!((made["links"].as_array().map(Vec::len), &made["skipped"]), (Some(2), &json!([])), "a body the plane misses is not told");
+    assert!(s.active_sketch.is_none(), "the sketch is finished");
+    let sketch = made["sketch"].as_u64().unwrap();
+    assert_areas(&profile_areas(&s, sketch), &[200.0, 660.0, 660.0]);
+
+    let pin = run(&mut s, "sketch.from_section", json!({"section": across, "bodies": ["Pin", "Aside"]}));
+    assert_areas(&profile_areas(&s, pin["sketch"].as_u64().unwrap()), &[200.0]);
+    assert_eq!(pin["skipped"][0]["body"], "Aside", "a body asked for by name is: {pin}");
+    run(&mut s, "edit.undo", json!({}));
+
+    run(&mut s, "inspect.section", json!({"clear": true}));
+    assert_areas(&profile_areas(&s, sketch), &[200.0, 660.0, 660.0]);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.find_feature("Cut").is_none() && s.section.len() == 2, "undo takes the sketch and leaves the section");
+}
+
+/// #17996: the sketch follows the bodies. A 2 mm gasket on the cut of a 60 × 36 mm plate through
+/// its bore measures 2 (60 × 36 − π r²) = 4162.9204 mm³ with a 5 mm bore radius and 4012.1239 mm³
+/// once that is 7 mm.
+#[test]
+fn a_sketch_from_a_section_follows_the_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "boreR", "expression": "5 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 36, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 18, -1], "radius": "boreR", "height": 32, "operation": "cut", "targets": ["Block"]}));
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10}));
+    let made = run(&mut s, "sketch.from_section", json!({"name": "Profile"}));
+    let sketch = made["sketch"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(sketch).unwrap().kind else { panic!("a sketch") };
+    assert!(matches!(plane, solidcraft_doc::PlaneRef::Offset { .. }), "on XY, moved by an offset that can be edited: {plane:?}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "profiles": [0], "distance": 2, "operation": "new", "body_name": "Gasket"}));
+    for (r, volume) in [("5 mm", 4162.9204), ("7 mm", 4012.1239)] {
+        run(&mut s, "parameters.change", json!({"name": "boreR", "expression": r}));
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Gasket"]}));
+        let got = measured["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - volume).abs() < 1e-4, "bore {r}: {got} mm³, not {volume}");
+    }
+}
+
+/// #17996: a cut at 45° through a 40 × 20 × 10 mm box is 40 × 10√2 mm. It is sketched where it is
+/// in the world, in the box's own moved component and in the design's top level.
+#[test]
+fn a_sketch_from_a_section_lies_on_a_tilted_cut_of_a_moved_part() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Bar"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part", "translate": [5, 7, 9], "capture": true}));
+    let (origin, normal) = (cad_values::Vec3::new(25.0, 17.0, 14.0), cad_values::Vec3::new(0.0, 1.0, 1.0));
+    run(&mut s, "inspect.section", json!({"plane": {"origin": [25, 17, 14], "normal": [0, 1, 1]}}));
+    for component in ["Part", "root"] {
+        run(&mut s, "component.activate", json!({"component": component}));
+        let sketch = run(&mut s, "sketch.from_section", json!({}))["sketch"].as_u64().unwrap();
+        assert_areas(&profile_areas(&s, sketch), &[400.0 * std::f64::consts::SQRT_2]);
+        let world = s.world_state().unwrap();
+        let drawn = world.sketch(sketch).unwrap();
+        for p in &drawn.sketch.points {
+            let off = (drawn.plane.to_world(p.pos) - origin).dot(normal);
+            assert!(off.abs() < 1e-9, "{component}: a point {off} mm off the cut");
+        }
+    }
+}
+
+/// #40164: bodies with the same cut share its curves, which follow only the first of them: the
+/// other is told as left out, not as followed. At z = 55, `Twin` is cut in the 30 × 20 mm
+/// rectangle of the part's second placement; its third stands aside and is followed too.
+#[test]
+fn a_sketch_from_a_section_tells_which_of_two_equal_cuts_it_follows() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 50]}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 50]}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 50], "length": 30, "width": 20, "height": 25, "operation": "new", "body_name": "Twin"}));
+    let made = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 55], "normal": [0, 0, 1]}}));
+    assert_areas(&profile_areas(&s, made["sketch"].as_u64().unwrap()), &[600.0, 600.0]);
+    let followed = ids(&made["bodies"]);
+    let [left_out] = &made["skipped"].as_array().unwrap()[..] else { panic!("one body is left out: {made}") };
+    assert_eq!((followed.len(), made["links"].as_array().map(Vec::len)), (2, Some(2)), "{made}");
+    assert!(followed.contains(&"Body1 (Part:3)".to_string()), "{made}");
+    let left_out_name = left_out["body"].as_str().unwrap();
+    assert!(["Body1 (Part:2)", "Twin"].contains(&left_out_name) && !followed.iter().any(|b| b == left_out_name), "{made}");
+    assert!(left_out["reason"].as_str().unwrap().contains("the same as another body's"), "{made}");
+
+    let alone = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 55], "normal": [0, 0, 1]}, "bodies": [left_out_name]}));
+    assert_eq!((ids(&alone["bodies"]), &alone["skipped"]), (vec![left_out_name.to_string()], &json!([])), "it is followed on its own");
+}
+
+/// #17996: a slice is sketched on the plane it is about, a plane needs no section on show, and a
+/// request that names no one plane, or nothing it cuts, is refused and leaves the design alone.
+#[test]
+fn a_sketch_from_a_section_needs_one_plane_and_something_to_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar"}));
+    let refused = |s: &mut Session, p: Value, why: &str| {
+        let before = s.doc.features.len();
+        let said = s.execute("sketch.from_section", &p).unwrap_err().to_string();
+        assert!(said.contains(why), "{p}: {said}");
+        assert!(s.doc.features.len() == before && s.active_sketch.is_none(), "{p} left something behind");
+    };
+    refused(&mut s, json!({}), "no section is on show");
+    refused(&mut s, json!({"plane": {"origin": [0, 0, 50], "normal": [0, 0, 1]}}), "cuts no visible solid body");
+    refused(&mut s, json!({"plane": {"origin": [0, 0, 50], "normal": [0, 0, 1]}, "bodies": ["Bar"]}), "Bar (the plane does not cut it)");
+    refused(&mut s, json!({"plane": "XY", "bodies": ["Nobody"]}), "unknown body name");
+
+    // A plane's normal is an axis by its name too, as the schema says.
+    for normal in [json!("Z"), json!([0, 0, 1])] {
+        let made = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 2], "normal": normal}}));
+        assert_areas(&profile_areas(&s, made["sketch"].as_u64().unwrap()), &[200.0]);
+        run(&mut s, "edit.undo", json!({}));
+    }
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 8, "slice": 2}));
+    let sketch = run(&mut s, "sketch.from_section", json!({}))["sketch"].as_u64().unwrap();
+    assert_areas(&profile_areas(&s, sketch), &[50.0]);
+    assert!((s.model.state().sketch(sketch).unwrap().plane.origin.x - 8.0).abs() < 1e-9, "the middle of the slice");
+
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 5, "add": true}));
+    refused(&mut s, json!({}), "2 planes on show");
+    refused(&mut s, json!({"section": 99}), "no plane 99");
+    refused(&mut s, json!({"section": 1, "plane": "XY"}), "not both");
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    assert!(s.execute("sketch.from_section", &json!({"section": 1})).is_err(), "a sketch being edited is left alone");
+    assert!(s.active_sketch.is_some());
+}
+
+/// #40164: an older design can have construction planes called `XY` or `Top`, as the origin plane
+/// is. A cut square to Z is still sketched where it is: on the origin plane by the name left, and
+/// on a plane of its own when both are taken. The commands refuse such names today, so the test
+/// gives them by hand.
+#[test]
+fn a_sketch_from_a_section_is_made_beside_planes_named_like_the_origin_plane() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar"}));
+    for taken in ["XY", "Top"] {
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": "3 mm", "name": "Old plane"}));
+        s.doc_mut().features.iter_mut().find(|f| f.name == "Old plane").unwrap().name = taken.into();
+        for up in [1.0, -1.0] {
+            let made = run(&mut s, "sketch.from_section", json!({"plane": {"origin": [0, 0, 2], "normal": [0, 0, up]}}));
+            let sketch = made["sketch"].as_u64().unwrap();
+            assert_areas(&profile_areas(&s, sketch), &[200.0]);
+            let plane = s.model.state().sketch(sketch).unwrap().plane;
+            let (z, normal) = (plane.origin.z, plane.normal());
+            assert!((z - 2.0).abs() < 1e-9 && normal.dist(cad_values::Vec3::Z * up) < 1e-9, "`{taken}` taken: at z = {z}, facing {normal:?}");
+            let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &s.doc.feature(sketch).unwrap().kind else { panic!("a sketch") };
+            // A cut that faces down is the same plane, flipped.
+            let offset = match plane {
+                solidcraft_doc::PlaneRef::Flipped { base, .. } => matches!(**base, solidcraft_doc::PlaneRef::Offset { .. }),
+                plane => matches!(plane, solidcraft_doc::PlaneRef::Offset { .. }),
+            };
+            assert_eq!(offset, taken == "XY", "`{taken}` taken too: {plane:?}");
+        }
+    }
+}
+
+/// #17996: a mesh body keeps Fit Curves to Mesh Section: its cut is left out, and said to be.
+#[test]
+fn a_sketch_from_a_section_leaves_a_mesh_body_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let stl = dir.path().join("scan.stl");
+    let facet = |a: &str, b: &str, c: &str| format!("facet normal 0 0 0\nouter loop\nvertex {a}\nvertex {b}\nvertex {c}\nendloop\nendfacet\n");
+    let (o, x, y, z) = ("0 0 0", "10 0 0", "0 10 0", "0 0 10");
+    std::fs::write(&stl, format!("solid t\n{}{}{}{}endsolid t\n", facet(o, y, x), facet(o, x, z), facet(o, z, y), facet(x, y, z))).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let mesh = s.model.state().bodies[0].name.clone();
+    let plane = json!({"origin": [0, 0, 2], "normal": [0, 0, 1]});
+    let said = s.execute("sketch.from_section", &json!({"plane": plane})).unwrap_err().to_string();
+    assert!(said.contains("Fit Curves to Mesh Section"), "{said}");
+    run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 20, "width": 10, "height": 5, "body_name": "Bar"}));
+    let made = run(&mut s, "sketch.from_section", json!({"plane": plane}));
+    assert_eq!((ids(&made["bodies"]), &made["skipped"][0]["body"]), (vec!["Bar".to_string()], &json!(mesh)));
+    assert_areas(&profile_areas(&s, made["sketch"].as_u64().unwrap()), &[200.0]);
+}

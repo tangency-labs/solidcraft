@@ -2815,6 +2815,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else if *add && !app.session.section.is_empty() {
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
+            crate::sketch_from_section::dialog_row(app, d, host);
             saved_section_rows(app, d, host);
             enter |= section::pivot_rows(app, d, host);
         }

@@ -987,6 +987,7 @@ sketch.arc3d                      sketch: a curve kind no case profiles yet
 sketch.auto_project               sketch from the model: curves the kernel computes from bodies
 sketch.conic                      sketch: a curve kind no case profiles yet
 sketch.fit_curves_to_section      sketch from the model: curves the kernel computes from bodies
+sketch.from_section               sketch from the model: curves the kernel computes from bodies
 sketch.helix                      sketch: tested in the engine: crates/engine/tests/unit/cmd/sketch_helix_tests.rs (the curve in cad-geom helix.rs)
 sketch.include_3d                 sketch from the model: curves the kernel computes from bodies
 sketch.intersect                  sketch from the model: curves the kernel computes from bodies

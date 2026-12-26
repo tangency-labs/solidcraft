@@ -17,7 +17,8 @@
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
-//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does.
+//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
+//! the worker of Create Sketch from Section, whose cuts of the bodies no evaluation keeps.
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -336,8 +337,8 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
-fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND
+pub(crate) fn computes_whole(id: &str) -> bool {
+    id == crate::break_links::COMMAND || id == crate::sketch_from_section::CMD
 }
 
 impl SolveApp {
@@ -603,7 +604,10 @@ impl SolveApp {
         }
     }
 
-    fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
+    fn heavy_finished(&mut self, id: &str, serial: u64, result: &Result<Value, String>) {
+        if id == crate::sketch_from_section::CMD {
+            crate::sketch_from_section::finished(self, result);
+        }
         crate::dim_view::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
         self.finish_plane_change(serial, result);
@@ -650,7 +654,7 @@ impl SolveApp {
                     // The design changed meanwhile: computed again for the design as it is now.
                     let r = self.run_heavy_as(&id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
-                        self.heavy_finished(job.serial, &r);
+                        self.heavy_finished(&id, job.serial, &r);
                     }
                 } else if !superseded {
                     // This is playback's own completed step, not a manual history edit.
@@ -667,7 +671,7 @@ impl SolveApp {
                     if let Some(params) = param_changes {
                         crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
                     }
-                    self.heavy_finished(job.serial, &r);
+                    self.heavy_finished(&id, job.serial, &r);
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
@@ -701,7 +705,7 @@ impl SolveApp {
                 crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
             }
             if !self.heavy_waiting(serial) {
-                self.heavy_finished(serial, &r);
+                self.heavy_finished(&id, serial, &r);
             }
         }
         if self.deferred.is_none()

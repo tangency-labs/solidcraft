@@ -4037,3 +4037,60 @@ fn break_links_held_by_a_sketch_keep_their_order() {
         let _ = std::fs::remove_dir_all(folder);
     }
 }
+
+/// Create Sketch from Section cuts the bodies beside the window (#40164): it draws meanwhile, and
+/// asked for again makes no second sketch. Once in, the sketch is one undo step, the section stays
+/// and the status line says what it holds. Cancel leaves the design as it was, and a plane that
+/// cuts nothing says so. At y = 10 the block, its boss and the hole through both are cut in
+/// 8 × 10 + 3 × 5 = 95 mm² left of the hole and 48 × 10 + 3 × 5 = 495 mm² right of it.
+#[test]
+fn a_sketch_from_a_section_computes_off_the_window_thread() {
+    let mut h = block_boss_hole();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 10})).unwrap();
+    h.frames(2);
+    h.app.status = None;
+    let (undo, features) = (h.app.session.undo.len(), h.app.session.doc.features.len());
+    let ask = |h: &mut Harness, y: f64| crate::sketch_from_section::run(&mut h.app, json!({"plane": {"origin": [0, y, 0], "normal": [0, -1, 0]}}));
+
+    let release = hold_work(&mut h);
+    ask(&mut h, 10.0);
+    h.frames(3);
+    assert!(h.app.computing_since().is_some(), "the window draws while it computes");
+    assert_eq!((h.app.session.doc.features.len(), status(&h)), (features, None), "the design is as it was");
+    ask(&mut h, 10.0);
+    assert!(h.app.deferred_queue.is_empty(), "asking again adds nothing");
+    drop(release);
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+    assert_eq!(window.features(), (0, 0), "nothing is evaluated on the window thread");
+    assert_eq!((h.app.session.doc.features.len(), h.app.session.undo.len()), (features + 1, undo + 1), "{:?}", status(&h));
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    assert_eq!(status(&h), Some((h.app.tr_by_id("section.sketch_made_one").replace("{sketch}", &name), false)));
+    let mut areas: Vec<f64> = h.app.session.model.state().sketches.last().unwrap().profiles.iter().map(|p| p.area.round()).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!((areas, h.app.session.section.len()), (vec![95.0, 495.0], 1));
+
+    h.app.status = None;
+    let release = hold_work(&mut h);
+    ask(&mut h, 5.0);
+    h.app.cancel_computing();
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!((h.app.session.doc.features.len(), status(&h)), (features + 1, None), "cancelled");
+    ask(&mut h, 500.0);
+    until_settled(&mut h);
+    assert!(status(&h).is_some_and(|(why, error)| error && why.contains("cuts no visible solid body")), "{:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), features + 1);
+
+    // From command search, on the section on show; with none it says so.
+    h.app.start("sketch.from_section");
+    until_settled(&mut h);
+    let mut areas: Vec<f64> = h.app.session.model.state().sketches.last().unwrap().profiles.iter().map(|p| p.area.round()).collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!((h.app.session.doc.features.len(), areas), (features + 2, vec![95.0, 495.0]), "{:?}", status(&h));
+    h.app.run("inspect.section", json!({"clear": true})).unwrap();
+    h.app.start("sketch.from_section");
+    until_settled(&mut h);
+    assert!(status(&h).is_some_and(|(why, error)| error && why.contains("no section is on show")), "{:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), features + 2);
+}

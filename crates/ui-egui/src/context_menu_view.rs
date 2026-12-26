@@ -123,6 +123,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 drop(app.run("inspect.section", json!({ "remove": id })));
             }
         }
+        "sketch.from_section" => crate::sketch_from_section::run(app, p.clone()),
         "ui.editSection" | "ui.editSectionView" => crate::dialogs::edit_section_plane(app, p.get("plane").and_then(Value::as_u64)),
         "ui.sectionVisible" => {
             if let Some(id) = p.get("plane").and_then(Value::as_u64) {

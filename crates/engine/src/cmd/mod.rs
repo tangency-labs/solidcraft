@@ -510,6 +510,8 @@ mod sketch_ends;
 mod sketch_equation;
 mod sketch_extend_freeform;
 mod sketch_freeform;
+mod sketch_from_section;
+pub use sketch_from_section::section_plane_written_out;
 mod sketch_import;
 mod sketch_inspect;
 mod sketch_links;
@@ -1120,6 +1122,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(material_properties::COMMANDS.iter());
     v.extend(libraries::COMMANDS.iter());
     v.extend(section::COMMANDS.iter());
+    v.extend(sketch_from_section::COMMANDS.iter());
     v.extend(view_navigation::COMMANDS.iter());
     v.extend(tab_layouts::COMMANDS.iter());
     v.extend(tab_views::COMMANDS.iter());

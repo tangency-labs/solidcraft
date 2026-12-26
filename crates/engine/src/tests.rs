@@ -5901,13 +5901,16 @@ fn section_analysis_names_the_origin_or_normal_it_cannot_read() {
         let why = refused(&mut s, json!({"origin": origin, "normal": [0, 0, 1]}));
         assert!(why.contains("`origin`") && why.contains("1e9"), "origin {origin}: {why}");
     }
-    for normal in [json!([1e12, 0, 0]), json!([0, 1]), json!("z")] {
+    for normal in [json!([1e12, 0, 0]), json!([0, 1]), json!("up")] {
         let why = refused(&mut s, json!({"origin": [0, 0, 0], "normal": normal}));
         assert!(why.contains("`normal`") && why.contains("1e9") && !why.contains("non-zero"), "normal {normal}: {why}");
     }
     let why = refused(&mut s, json!({"origin": [0, 0, 0], "normal": [0, 0, 0]}));
     assert!(why.contains("non-zero"), "{why}");
     assert!(s.section.is_empty(), "a refused plane leaves no section: {:?}", s.section);
+    // An axis is a normal by its name, as the schema says (`AxisDir`).
+    run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": "z"}}));
+    assert_eq!(only_cut(&s), (Vec3::new(0.0, 0.0, 5.0), Vec3::Z));
 }
 
 /// A true-or-false parameter of a Section Analysis that is not true or false is refused with its
