@@ -1708,7 +1708,10 @@ fn split_rolled_cap(
 /// its wall). S is where the round's surface meets that line: the ball's section through
 /// it, solved along the filleted edge ([`edge_section`]), with S on the section's arc between
 /// its contacts. Constant radius only; `None` wherever the geometry is not this one (the
-/// caller's picks then decide, as before).
+/// caller's picks then decide, as before). A concave round (#41234) ends the same way where N
+/// continued runs along the filleted edge, so the round crosses it within the edge's run: both
+/// end faces run on under the material it adds. Where N leaves in the vertex's normal section
+/// or away from the edge, its End keeps its one face (#3330).
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
@@ -1740,11 +1743,10 @@ fn notch_split(
     ) else {
         return Ok(None);
     };
-    // a concave round's End there keeps its cap on one face, extended: the material it adds
-    // under an overhang ends on that face, a valid closed solid (#3330)
-    if f0 == f1 || crate::blend::fillet_solver::p5::is_concave_edge(k, target, ef)? {
+    if f0 == f1 {
         return Ok(None);
     }
+    let concave = crate::blend::fillet_solver::p5::is_concave_edge(k, target, ef)?;
     // N: the one other edge at the vertex between F0 and F1
     let mut notch = None;
     for x in crate::topology::vertex::edges(target, vertex, None)? {
@@ -1782,6 +1784,19 @@ fn notch_split(
     let at = target.vertex(vertex)?.point;
     let Ok(out) = (at - target.vertex(far)?.point).unitize() else {
         return Ok(None);
+    };
+    // A concave round's End keeps its cap on one face, extended, unless N continued advances
+    // into the filleted edge's run: under an overhang it does not (#3330)
+    let into = if concave {
+        let Some(into) = tangent_leaving(k, target, ef, vertex)? else {
+            return Ok(None);
+        };
+        if out.dot(into) <= 0.0 {
+            return Ok(None);
+        }
+        Some(into)
+    } else {
+        None
     };
     // the filleted edge's parameter at the vertex
     let interval = edge::interval(target, ef)?;
@@ -1894,6 +1909,13 @@ fn notch_split(
         && split.distance(p1) > tol;
     if !(converged && u > tol && u < 4.0 * r && on_arc) {
         return Ok(None);
+    }
+    if let Some(into) = into {
+        // the crossing's section stands inside the edge's run
+        let station = curve.evaluate_point(k, t)?;
+        if (station - at).dot(into) <= tol || t <= interval.min() || t >= interval.max() {
+            return Ok(None);
+        }
     }
     Ok(Some((
         SeamEnd {
@@ -2430,19 +2452,25 @@ impl FilletCorner {
             turned_back,
         )?;
         // Not upstream (#34108): the End's side edges on two faces meeting at the vertex along
-        // a notch edge: the rib is split where it crosses the notch's line, its cap along it
+        // a notch edge: the rib is split where it crosses the notch's line, its cap along it.
+        // A concave End's one-face cap builds there too, over a notch in the other side's wall
+        // (#41234), so it is split at once, not only on the second try.
+        let split_end = seam.is_none()
+            && mixed
+            && end_face.is_none()
+            && !self.roll_over
+            && total > 3
+            && !tangent_side.contains(&true)
+            && !seam_side.contains(&true)
+            && !same.contains(&true)
+            && turned_back.iter().all(Option::is_none)
+            && (self.split_at_notch || {
+                let edge = edge_of(target, filleted)?;
+                crate::blend::fillet_solver::p5::is_concave_edge(k, target, edge)?
+            });
         let seam = match seam {
             Some(se) => Some(se),
-            None if self.split_at_notch
-                && mixed
-                && end_face.is_none()
-                && !self.roll_over
-                && total > 3
-                && !tangent_side.contains(&true)
-                && !seam_side.contains(&true)
-                && !same.contains(&true)
-                && turned_back.iter().all(Option::is_none) =>
-            {
+            None if split_end => {
                 match notch_split(
                     k,
                     target,
