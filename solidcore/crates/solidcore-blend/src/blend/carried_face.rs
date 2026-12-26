@@ -1168,6 +1168,19 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             continue;
         }
         let at = middle(&hole);
+        // A bore at an angle has moved aside this far down, out of the foot it runs through: its own
+        // way leads back to the face. (Its rim can lie along the foot's own there, where the boss
+        // runs into a leaning face, so its middle is asked.)
+        if !feet.is_empty() {
+            if let Some((d, Some(bore))) = round_bore(k, b, c, &hole, depth, tol)? {
+                let back = depth / bore.steep;
+                let on = Point2::new(at.x + d.dot(c.along) * back, at.y + d.dot(c.across) * back);
+                if let Some(foot) = feet.iter().find(|foot| foot.holds(on) == Some(true)) {
+                    out.slanted.push(slanted(foot.clone(), Some(bore))?);
+                    continue;
+                }
+            }
+        }
         if !mouths.iter().any(|m| m.holds(at) == Some(true)) {
             continue;
         }
