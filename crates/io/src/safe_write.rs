@@ -272,10 +272,12 @@ fn set_path_permissions(p: &Path, perms: &fs::Permissions) -> std::io::Result<()
     fs::set_permissions(p, perms.clone())
 }
 
+/// Rename the finished, flushed file `source` over `destination`, waiting while Windows refuses it
+/// because another program (an antivirus, an indexer) has one of them open.
 // Retrying only the already-synced atomic rename avoids rewriting a large image
 // or deleting/truncating its existing target. ACL/read-only/other permanent
 // refusals still fail. No file lock is broken and no security setting is changed.
-fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
     // A read-only target is refused for good: fail at once rather than wait for it.
     let read_only = fs::metadata(destination).is_ok_and(|m| m.permissions().readonly());
     let windows = cfg!(windows);

@@ -16,9 +16,9 @@
 //!   [`reads_ahead`]) has its readings answered ahead on a copy ([`ReadAnswers`]); the batch then
 //!   runs here as any other, but each of those steps takes its answer from there rather than
 //!   computing it on the window thread.
-//! - **Exports** (`file.export`, `file.save_mesh`) change nothing in the design: they run on a
-//!   copy of it as it was when they were asked for, and their reply comes from there. Nothing
-//!   waits behind them.
+//! - **Exports** (`file.export`, `file.save_mesh`, `motion.export_animation`) change nothing in the
+//!   design: they run on a copy of it as it was when they were asked for, and their reply comes
+//!   from there. Nothing waits behind them.
 //!
 //! Meanwhile the window goes on drawing the design as it was, `ui.*` requests and inspection are
 //! answered, and a chip says which agent command is computing, with a Stop button. A person's
@@ -165,6 +165,8 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "file.export_urdf_options",
     "file.save_mesh",
     "frame.export_cope_dxf",
+    // Draws every frame of the motion: minutes for a long study or large pictures (#33803).
+    "motion.export_animation",
 ];
 
 /// Commands that only read the design, which can take long on a large one (a measure of every
@@ -422,11 +424,17 @@ fn exporting(req: &ControlRequest) -> Option<(&'static str, Value)> {
 
 /// Whether `req` runs on a copy of `session` when an answering place is free: a reading, or an
 /// export when `exports` (the `agent_off_thread` preference).
-fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest, exports: bool) -> bool {
+pub(crate) fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest, exports: bool) -> bool {
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
-fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+    if id == "motion.export_animation" {
+        // Its pictures are the view's: with the poses the home view frames and the section's cuts.
+        let mut copy = session.drawn_copy();
+        copy.set_section_state(session.section_state());
+        return copy;
+    }
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
     if matches!(

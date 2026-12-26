@@ -1181,6 +1181,37 @@ fn an_agent_export_runs_on_a_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #33803: an agent's animation export draws beside the window, cut as the view is. With the agent
+/// cursor shown too: the camera's target is a place in the model the pointer went to, and the
+/// export then ran on the window thread, which stood still until every frame was drawn.
+#[test]
+fn an_agent_animation_export_leaves_the_window_thread_with_the_cursor_shown_too() {
+    let (mut h, _tx) = agent_harness();
+    h.app.run("inspect.section", json!({"plane": "XZ", "at": 10, "hatch": false})).unwrap();
+    let path = h.dir.join("frames").to_string_lossy().to_string();
+    let request = json!({"command": "motion.export_animation", "params": {"study": "none", "path": path, "camera": {"target": [30, 10, 5]}}});
+    for cursor in [false, true] {
+        h.app.ui.agent_cursor.show = cursor;
+        h.frames(2);
+        let (req, reply) = crate::ControlRequest::new("engine.execute", request.clone());
+        h.app.agent.pos = None;
+        assert!(!crate::agent_cursor::intercept(&mut h.app, &req), "cursor {cursor}: not acted out");
+        assert_eq!(h.app.agent.pos.is_some(), cursor, "the pointer jumps to the target");
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control(&h.ctx, req).is_none(), "cursor {cursor}: it leaves the window thread");
+        // There is no such study: the worker's answer says so.
+        let r = reply_to(&mut h, &reply);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    let copy = crate::control_job::copy_session_for_read(&h.app.session, "motion.export_animation");
+    assert_eq!(copy.section_cuts(), h.app.session.section_cuts());
+    assert_eq!((copy.section_cuts().len(), copy.section_hatch), (1, false));
+    // With the preference off it is acted out and runs here, as before.
+    h.app.preferences.agent_off_thread = false;
+    let (req, _reply) = crate::ControlRequest::new("engine.execute", request);
+    assert!(crate::agent_cursor::intercept(&mut h.app, &req));
+}
+
 #[test]
 fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
     let mut h = Harness::new();

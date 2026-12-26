@@ -11,6 +11,7 @@ crates/engine/src/cmd/file.rs installed KiCad versions, and where a path given t
 crates/engine/src/cmd/file_send.rs whether two paths are the same file
 crates/engine/src/cmd/file_split_step.rs the names already in the output folder, and whether one is a link
 crates/engine/src/cmd/link_reads_cache.rs the app's own cache of linked designs
+crates/engine/src/cmd/motion_animation.rs its own staging folder in the frames' folder, after vfs::check_write
 crates/engine/src/cmd/plugin.rs the installed plugins' folder
 crates/engine/src/cmd/split_files.rs whether a file is already there
 crates/engine/src/crash.rs the app's own crash reports and session journals, and the design open in the crash

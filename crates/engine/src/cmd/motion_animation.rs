@@ -4,6 +4,7 @@
 //! on a copy, as a trace is: the design is not changed, nor its placements.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 use cad_values::Vec3;
 use serde_json::{Map, Value};
@@ -240,7 +241,6 @@ pub(super) fn export_with_budget(
     // A destination outside an agent's folders is refused before anything is drawn.
     let io = |e: std::io::Error| bad(cmd, format!("{path}: {e}"));
     solidcraft_io::vfs::check(path).map_err(io)?;
-    let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
     let cuts = s.section_cuts();
     let mut ctx = RenderCtx {
         section: &cuts,
@@ -276,6 +276,7 @@ pub(super) fn export_with_budget(
                     t1.clear_pending_moves();
                     let mut ignored_stop = None;
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
+                        stop_if_cancelled(cmd)?;
                         advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop, &mut unmoved)?;
                         if sample {
                             let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
@@ -337,6 +338,8 @@ pub(super) fn export_with_budget(
             Some(if total == 0 { fps } else { n as f64 * 100.0 / f64::from(total) })
         }
         OutputFormat::PngDir => {
+            // Dropped before it is finished (an error, Cancel), it takes its frames along.
+            let folder = FrameFolder::begin(path).map_err(io)?;
             let mut t = frame_session(s);
             t.clear_pending_moves();
             for k in 0..n {
@@ -344,18 +347,16 @@ pub(super) fn export_with_budget(
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
-                if k == 0 {
-                    solidcraft_io::vfs::create_dir_all(path).map_err(io)?;
-                    // Remove prior frames only once frame 0 renders so a failed start leaves existing PNGs intact.
-                    for stale in (1..=MAX_FRAMES).map(frame_path).filter(|f| solidcraft_io::vfs::exists(f)) {
-                        solidcraft_io::vfs::remove(&stale).map_err(|e| bad(cmd, format!("{stale}: {e}")))?;
-                    }
-                }
                 let png = solidcraft_viewport::png(width as usize, height as usize, pic.rgba).ok_or_else(|| bad(cmd, "PNG encoding failed"))?;
-                let file = frame_path(k + 1);
+                let file = folder.unfinished(k + 1);
                 solidcraft_io::vfs::write(&file, &png).map_err(|e| bad(cmd, format!("{file}: {e}")))?;
                 bytes += png.len();
+                // A write in place (a sandbox's shared folder) ends Cancel's say: the next frame has it again.
+                if let Some(progress) = solidcraft_doc::progress::current() {
+                    progress.next_save();
+                }
             }
+            folder.finish(n).map_err(|e| if solidcraft_doc::progress::cancelled() { crate::EngineError::Cancelled(cmd.into()) } else { io(e) })?;
             None
         }
     };
@@ -386,6 +387,90 @@ pub(super) fn export_with_budget(
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// Stops an export whose watcher cancelled it (an agent's `control.cancel`), between frames.
+fn stop_if_cancelled(cmd: &str) -> Result<()> {
+    if solidcraft_doc::progress::cancelled() { Err(crate::EngineError::Cancelled(cmd.into())) } else { Ok(()) }
+}
+
+/// The folder an export writes its PNG frames to. They are written to a folder of their own inside
+/// it and take their names only once all are drawn: an export that fails or is cancelled leaves the
+/// frames of an earlier one as they were, and none of its own.
+struct FrameFolder {
+    path: String,
+    /// Where the frames wait. `None` in the browser, whose files have no folders to move between.
+    staging: Option<PathBuf>,
+    /// The folders made for this export, the deepest first: gone again if it ends unfinished.
+    made: Vec<PathBuf>,
+}
+
+impl FrameFolder {
+    fn begin(path: &str) -> std::io::Result<FrameFolder> {
+        let made = Path::new(path).ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).map(Path::to_path_buf).collect();
+        let mut folder = FrameFolder { path: path.to_string(), staging: None, made };
+        solidcraft_io::vfs::create_dir_all(path)?;
+        if !cfg!(target_arch = "wasm32") {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+            let staging = Path::new(path).join(format!("unfinished-frames-{}-{nanos}", std::process::id()));
+            solidcraft_io::vfs::check_write(&staging.to_string_lossy())?;
+            // Fails if it is there: what is removed at the end is only ever this export's own.
+            std::fs::create_dir(&staging)?;
+            folder.staging = Some(staging);
+        }
+        Ok(folder)
+    }
+
+    fn name(k: usize) -> String {
+        format!("frame-{k:04}.png")
+    }
+
+    /// Frame `k` (from 1) under its own name.
+    fn frame(&self, k: usize) -> String {
+        Path::new(&self.path).join(Self::name(k)).to_string_lossy().into_owned()
+    }
+
+    /// Where frame `k` (from 1) is written until all are drawn.
+    fn unfinished(&self, k: usize) -> String {
+        self.staging.as_ref().map_or_else(|| self.frame(k), |dir| dir.join(Self::name(k)).to_string_lossy().into_owned())
+    }
+
+    /// All `n` frames are written: they take their names, and frames of a longer export go.
+    fn finish(mut self, n: usize) -> std::io::Result<()> {
+        // One export at a time: two that end together in one folder would leave a mix of both.
+        static FINISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = FINISHING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // All are asked first: a name that is refused (a link out of an agent's folders) replaces none.
+        for k in 1..=n {
+            solidcraft_io::vfs::check_write(&self.frame(k))?;
+        }
+        // The last moment Cancel stops it: from here every frame goes in.
+        if solidcraft_kernel::watch::current().is_some_and(|watch| !watch.begin_commit()) {
+            return Err(solidcraft_io::safe_write::cancelled_error());
+        }
+        if self.staging.is_some() {
+            for k in 1..=n {
+                solidcraft_io::safe_write::replace_synced(Path::new(&self.unfinished(k)), Path::new(&self.frame(k)))?;
+            }
+        }
+        for stale in (n + 1..=MAX_FRAMES).map(|k| self.frame(k)).filter(|f| solidcraft_io::vfs::exists(f)) {
+            solidcraft_io::vfs::remove(&stale)?;
+        }
+        self.made.clear();
+        Ok(())
+    }
+}
+
+impl Drop for FrameFolder {
+    fn drop(&mut self) {
+        if let Some(staging) = &self.staging {
+            let _ = std::fs::remove_dir_all(staging);
+        }
+        // Only while empty: what somebody else put there meanwhile stays.
+        for folder in &self.made {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
 }
 
 struct ResolvedCameraKey {
@@ -541,7 +626,15 @@ impl RenderCtx<'_> {
         }
     }
 
+    /// The frame `t` shows, unless the export is cancelled before it is drawn or meanwhile.
     fn render_frame(&mut self, t: &Session, cam: &Camera) -> Result<capture::Picture> {
+        stop_if_cancelled(self.cmd)?;
+        let picture = self.draw_frame(t, cam)?;
+        stop_if_cancelled(self.cmd)?;
+        Ok(picture)
+    }
+
+    fn draw_frame(&mut self, t: &Session, cam: &Camera) -> Result<capture::Picture> {
         if self.active_seq.is_some() && !self.seq_model.as_ref().is_some_and(|k| model_state_matches(t, k)) {
             self.active_seq = None;
             self.seq_model = None;
