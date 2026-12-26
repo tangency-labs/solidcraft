@@ -10099,6 +10099,50 @@ fn a_refused_copy_of_a_scale_names_only_a_single_body_that_is_still_there() {
     }
 }
 
+/// #38964: a pattern or mirror of an import, STEP or mesh, is refused, saying that it is one and to
+/// take its body or the feature to repeat. Both work: the hole cut in an imported block, and the
+/// block itself.
+#[test]
+fn a_refused_copy_of_an_import_says_what_to_pick() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-38964-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, insert) in [("block.step", "file.insert_step"), ("block.stl", "file.insert_mesh")] {
+        let path = dir.join(file);
+        let mut made = Session::default();
+        run(&mut made, "solid.box", json!({"length": 100, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut made, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut s = Session::default();
+        run(&mut s, insert, json!({"path": path.to_string_lossy()}));
+        let import = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+        let bodies = body_names(&s);
+        let [body] = bodies.as_slice() else { panic!("{file}: {bodies:?}") };
+        for (copy, params) in three_copies(json!([import])) {
+            let e = s.execute(copy, &params).unwrap_err().to_string();
+            let refusal = format!("{import} cannot be patterned or mirrored yet: it is an import. Pattern or mirror the body `{body}` instead");
+            assert!(e.contains(&refusal) && e.contains("pick the feature to repeat"), "{file}, {copy}: {e}");
+        }
+        if insert == "file.insert_mesh" {
+            continue;
+        }
+        // The file came in as a component of its own.
+        run(&mut s, "component.activate", json!({"component": "block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 10, 0], "diameter": 6, "height": 10, "operation": "cut", "name": "Hole"}));
+        let along = |what: &str, of: &str, spacing: i64| {
+            let mut params = json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": spacing});
+            params[what] = json!([of]);
+            params
+        };
+        let r = run(&mut s, "solid.pattern.rectangular", along("features", "Hole", 20));
+        assert!(r["error"].is_null(), "{r}");
+        let (v, closed) = closed_body(&s, body);
+        assert!(closed && rel(v, 20000.0 - 3.0 * 90.0 * PI) < 1e-9, "{v}");
+        let r = run(&mut s, "solid.pattern.rectangular", along("bodies", body, 200));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(body_names(&s).len(), 3);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #13278: a mirror of a Thread repeats it on the mirrored hole, whether the hole was mirrored
 /// earlier or is mirrored together with the thread.
 #[test]
