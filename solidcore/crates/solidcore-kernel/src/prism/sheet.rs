@@ -17,6 +17,7 @@ use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::primitive::primitive_creation::Boolean2d;
 use crate::query::api_queries::{face_get_boundary_loops, get_faces};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
@@ -305,6 +306,153 @@ pub fn region_loops_with_data<T: Clone>(
         }
     }
     Ok(out)
+}
+
+/// What the areas of some regions, as simple loops, say of the area of their union.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AreaSpan {
+    /// It is no less: the largest of the regions' pieces of material less that region's holes.
+    least: f64,
+    /// It is no more: all the material, overlaps counted twice.
+    most: f64,
+    /// How far either may be off: a thousandth of a millimetre along the outlines.
+    slack: f64,
+}
+
+/// How far (mm) an outline may move in a planar boolean for [`AreaSpan`]: a hundred times the
+/// kernel's zone tolerance, so that only a face lost or kept whole tells.
+const OUTLINE_SLACK: f64 = 1e-3;
+
+impl AreaSpan {
+    /// Counts one region's loops in.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Loop2::signed_area`].
+    pub fn add<T>(&mut self, loops: &RegionLoopsWithData<T>) -> Result<()> {
+        let size = |lp: &LoopWithData<T>| Ok(lp.boundary.signed_area()?.value.abs());
+        let mut largest = 0.0_f64;
+        for lp in &loops.material {
+            let area = size(lp)?;
+            largest = largest.max(area);
+            self.most += area;
+        }
+        for lp in &loops.holes {
+            largest -= size(lp)?;
+        }
+        self.least = self.least.max(largest);
+        self.slack += loops
+            .material
+            .iter()
+            .chain(&loops.holes)
+            .flat_map(|lp| &lp.boundary.segs)
+            .map(|s| match *s {
+                Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
+                _ => s.start().distance(s.end()),
+            })
+            .sum::<f64>()
+            * OUTLINE_SLACK;
+        Ok(())
+    }
+
+    /// Whether `area` can be that of `op` on regions of the spans `a` and `b`. The boolean can
+    /// lose a face, or keep it whole, without an error, where an outline crosses another at a run
+    /// of very short segments (SolidCraft #31849: a bend of 565 mm² less a hole of 18 mm² was
+    /// nothing, and the bend went with the hole).
+    #[must_use]
+    pub fn allows(a: &Self, b: &Self, op: Boolean2d, area: f64) -> bool {
+        let (least, most) = match op {
+            Boolean2d::Union => (a.least.max(b.least), a.most + b.most),
+            Boolean2d::Difference => (a.least - b.most, a.most),
+            Boolean2d::Intersection => (0.0, a.most.min(b.most)),
+            Boolean2d::ExclusiveOr | Boolean2d::Merge => (0.0, a.most + b.most),
+        };
+        let slack = a.slack + b.slack;
+        area >= least - slack && area <= most + slack
+    }
+}
+
+/// Closes a simple loop over each step no longer than `tol`, the tolerance of the body its face is
+/// built in. Such a body takes the two ends of the step for one point but holds no edge between
+/// them, so an outline cut into another face comes apart there: it runs back on itself, bounds
+/// nothing, and the face is kept or lost whole (SolidCraft #31849). The two neighbours are made to
+/// meet instead: a free-form neighbour is carried onto a line or a conic, which stays as it is, and
+/// two of a kind meet halfway, so the loop run the other way is closed at the same point. No end
+/// moves by more than the step. A step between two arcs stays, their ends being fixed by their
+/// centres, and so do two or more short segments in a row: each is short, the run may not be.
+pub fn close_short_steps<T>(lp: &mut LoopWithData<T>, tol: f64) {
+    let n = lp.boundary.segs.len();
+    if n < 4 || lp.data.len() != n {
+        return;
+    }
+    let short: Vec<bool> = lp.boundary.segs.iter().map(|s| short_seg(s, tol)).collect();
+    let is_short = |i: usize| short.get(i).copied().unwrap_or(true);
+    let mut closed = vec![false; n];
+    for (k, done) in closed.iter_mut().enumerate() {
+        let before = if k == 0 { n - 1 } else { k - 1 };
+        let after = if k + 1 == n { 0 } else { k + 1 };
+        if !is_short(k) || is_short(before) || is_short(after) {
+            continue;
+        }
+        let (Some(&prev), Some(&next)) =
+            (lp.boundary.segs.get(before), lp.boundary.segs.get(after))
+        else {
+            continue;
+        };
+        let (from, to) = (prev.end(), next.start());
+        let at = match (looseness(&prev), looseness(&next)) {
+            (0, 0) => continue,
+            (p, q) if p > q => to,
+            (p, q) if p < q => from,
+            _ => Point2::new(0.5 * (from.x + to.x), 0.5 * (from.y + to.y)),
+        };
+        if let Some(s) = lp.boundary.segs.get_mut(before) {
+            *s = carried(&prev.reversed(), at).reversed();
+        }
+        if let Some(s) = lp.boundary.segs.get_mut(after) {
+            *s = carried(&next, at);
+        }
+        *done = true;
+    }
+    let mut kept = closed.iter().map(|c| !c);
+    lp.boundary.segs.retain(|_| kept.next().unwrap_or(true));
+    let mut kept = closed.iter().map(|c| !c);
+    lp.data.retain(|_| kept.next().unwrap_or(true));
+}
+
+/// How freely an end of `s` moves by a hair: an arc's not at all, a line's or a conic's with the
+/// whole segment, a free-form segment's with its own end of the curve only.
+fn looseness(s: &Seg2) -> u8 {
+    match s {
+        Seg2::Arc { .. } => 0,
+        Seg2::Line { .. } | Seg2::Conic { .. } => 1,
+        Seg2::Cubic { .. } | Seg2::Bezier { .. } => 2,
+    }
+}
+
+/// `s` with its start carried to `at`, a free-form segment keeping its tangent there. An arc stays
+/// as it is.
+fn carried(s: &Seg2, at: Point2) -> Seg2 {
+    let by = at - s.start();
+    let mut s = *s;
+    match &mut s {
+        Seg2::Line { a, .. } | Seg2::Conic { a, .. } => *a = at,
+        Seg2::Cubic { p0, p1, .. } => {
+            *p0 = at;
+            *p1 += by;
+        }
+        Seg2::Bezier { n, p } => {
+            let inner = *n > 2;
+            if let Some(q) = p.first_mut() {
+                *q = at;
+            }
+            if let Some(q) = p.get_mut(1).filter(|_| inner) {
+                *q += by;
+            }
+        }
+        Seg2::Arc { .. } => {}
+    }
+    s
 }
 
 /// For each segment of a closed loop, the run of short segments its start belongs to, if any
