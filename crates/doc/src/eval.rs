@@ -37004,7 +37004,9 @@ fn extrude_to_next(
     }
     let bodies: Vec<&ModelBody> = picked.iter().filter_map(|&i| st.bodies.get(i)).collect();
     let kernel_bodies: Vec<&kernel::Body> = bodies.iter().map(|b| &b.body).collect();
-    let operands: Vec<Traced> = bodies.iter().map(|b| operand(b)).collect();
+    let operands: Vec<Traced> = bodies.iter().map(|b| b.traced_in_frame(operand)).collect();
+    // As a design saved before the history of moved bodies was read took them.
+    let saved: Option<Vec<Traced>> = extent.to_next_guessed_ends.then(|| bodies.iter().map(|b| operand(b)).collect());
     // Past every body, so a part that meets none still runs out to the far end.
     let far = start + toward * through_all_distance(st, &ss.plane, start, &[])?;
     extrude_within_reach([start, far])?;
@@ -37028,7 +37030,10 @@ fn extrude_to_next(
                             "{which} starts outside the bodies, so a Cut To Next stops at the first face it meets and cuts nothing; use Through All or To Object"
                         ));
                     }
-                    let inputs: Vec<&Traced> = std::iter::once(&tool).chain(operands.iter()).collect();
+                    // Only an end on a moved body, or a new body's, was named otherwise then.
+                    let ends_on_moved = |saved: &&Vec<Traced>| hit.iter().any(|&k| saved.get(k).is_some_and(|t| t.lineage.is_none()));
+                    let as_saved = saved.as_ref().filter(|saved| operation == Operation::NewBody || ends_on_moved(saved));
+                    let inputs: Vec<&Traced> = std::iter::once(&tool).chain(as_saved.unwrap_or(&operands)).collect();
                     out.push(Traced::step(*body, &inputs));
                     if !extent.to_body_apart {
                         for b in hit.iter().filter_map(|&k| bodies.get(k)) {

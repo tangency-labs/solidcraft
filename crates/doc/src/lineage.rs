@@ -1535,6 +1535,19 @@ impl crate::ModelBody {
         Traced { body: self.body.clone(), lineage, recipe: None }
     }
 
+    /// [`Self::traced`], for a body an extrude To Next runs into. One moved into the extrude's
+    /// component frame has no lineage of its own: it is read from the body that was moved, which
+    /// its names hold, through the move's history. Without it one moved component, met or not,
+    /// left the extrude's whole result without exact history (#37227).
+    pub(crate) fn traced_in_frame(&self, operand: fn(&crate::ModelBody) -> Traced) -> Traced {
+        let mut traced = operand(self);
+        if traced.lineage.is_none() {
+            let source = self.names.copy_source().and_then(|source| source.traced().lineage);
+            traced.lineage = source.and_then(|lineage| Lineage::step(&self.body, &[&lineage]));
+        }
+        traced
+    }
+
     /// The body that actually trimmed a tool re-created from its source step. The saved
     /// predecessor is an input here, regardless of how the preceding step made it.
     pub(crate) fn historical_operand(&self) -> Traced {

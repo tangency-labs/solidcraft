@@ -941,6 +941,12 @@ pub struct Extent {
     /// design saved before it (`format/v85/extrude-to-next.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub to_next: bool,
+    /// With `to_next`, a new body, or one that ends on a body of a moved component, has its faces
+    /// named from geometry when a body of the model stands in a moved component, not from exact
+    /// history. Designs saved before that history was kept open with it set, so what they picked
+    /// on the extrude's end is still found (#37227).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub to_next_guessed_ends: bool,
 }
 
 impl Extent {
