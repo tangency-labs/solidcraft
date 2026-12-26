@@ -1,0 +1,1 @@
+make: lofts between close or coplanar sections follow their rails without snapping interior stations to rail ends. Station spacing can change on nearly flat lofts with straight rails and on curved-rail lofts. The arc loft with rails 0.0025 mm short now measures 400.00 mm² instead of 408.04 mm².

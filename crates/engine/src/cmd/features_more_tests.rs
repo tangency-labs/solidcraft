@@ -11253,6 +11253,26 @@ fn a_loft_along_a_straight_rail_between_shifted_sections_is_unchanged() {
     assert!(rel(v, 6074.2) < 2e-3, "{v}");
 }
 
+#[test]
+fn surface_loft_between_coplanar_sketch_arcs_along_two_rails() {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0), ("B", 20)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": "XY"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-10, y], "through": [0, y + 5], "end": [10, y], "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "R"}));
+    for x in [-10, 10] {
+        run(&mut s, "sketch.line3d", json!({"points": [[x, 0, 0], [x, 20, 0]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "A", "curves": ["c"]}, {"sketch": "B", "curves": ["c"]}]);
+    let rails = json!([{"sketch": "R", "curves": ["w1"]}, {"sketch": "R", "curves": ["w2"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "rails": rails, "body_name": "Sheet"}));
+    let area = measure(&mut s)["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!(rel(area, 400.0) < 1e-8, "{area}");
+}
+
 /// #38029: a line at z = 0 and the same line moved by -10 in x at z = 4, lofted as a surface along
 /// an arc between their ends. The sheet stays between the two, as before; with its stations turned
 /// about z it reached down to z = -1.13. The line at each height, sized and turned about its middle

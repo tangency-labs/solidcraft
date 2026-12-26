@@ -18,7 +18,7 @@ use super::{making, parse, Curve};
 use crate::body::{finish_closed, Body, Expect};
 use crate::error::status;
 use crate::{Error, Result};
-pub use solidcore::sweep::loft_rails::Tolerance;
+pub use solidcore::sweep::loft_rails::{shared_rail_planes, Tolerance};
 
 /// How guide rails size a station (the kernel's [`KernelRailFit`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -262,7 +262,8 @@ pub fn refine_for_rails(
 /// them, as the kernel's railed loft warps its own stations
 /// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at
 /// wire parameter `gs` (a curve's index plus the fraction of its parameter range), with its
-/// rail's point; `normal` is the station's plane's normal, `size` the loft's size and `leaning`
+/// rail's point. `normal` interpolates the section normals, using the loft direction at
+/// sections without a distinct plane. `size` is the loft's size and `leaning` is
 /// [`RailLoft::leaning_warp`].
 ///
 /// # Errors
@@ -364,6 +365,19 @@ pub fn move_rail_station(
         &planes,
     )
     .map_err(refused)
+}
+
+/// The crossing normal when neither end direction separates a rail's anchors
+/// in a span without distinct section planes ([`solidcore::sweep::loft_rails::rail_chord_normal`]).
+#[must_use]
+pub fn rail_chord_normal(
+    from: [f64; 3],
+    to: [f64; 3],
+    n0: [f64; 3],
+    n1: [f64; 3],
+) -> Option<[f64; 3]> {
+    solidcore::sweep::loft_rails::rail_chord_normal(from.into(), to.into(), n0.into(), n1.into())
+        .map(Vec3::to_array)
 }
 
 /// The unit normal along which a railed loft's span advances from one section's plane to the
