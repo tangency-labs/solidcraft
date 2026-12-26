@@ -287,6 +287,50 @@ fn errors_come_first_and_a_long_list_is_cut() {
     assert_eq!(lines[202], "'=Other\tnot_checked\t\t\t\t\t\t\t\t\t\tthe check was cancelled");
 }
 
+/// Repair Part is offered beside a part the kernel's check fails, which is what it heals, and for
+/// that part alone: not for a cube whose file left a face out, nor for notes. Nothing is repaired
+/// until it is pressed.
+#[test]
+fn repair_part_is_offered_for_what_it_heals() {
+    const REPAIR: &str = "dialog:action:check_body_repair";
+    let mut h = Harness::new();
+    padded(&mut h, "Padded", -100.0);
+    let (block, cube) = (h.dir.join("block.step"), h.dir.join("cube.step"));
+    std::fs::copy(solidcraft_engine::kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &block).unwrap();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"corner": [60, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+    s.execute("file.export_step", &json!({"path": cube})).unwrap();
+    // The file's closed shell without its first face.
+    let text = std::fs::read_to_string(&cube).unwrap();
+    let (before, shell) = text.split_once("CLOSED_SHELL").unwrap();
+    let (name, faces) = shell.split_once("(#").unwrap();
+    let faces = faces.split_once(',').unwrap().1;
+    std::fs::write(&cube, format!("{before}CLOSED_SHELL{name}({faces}")).unwrap();
+    for path in [&cube, &block] {
+        h.app.run("file.insert_step", json!({"path": path})).unwrap();
+    }
+    while h.app.session.model.checking_imports() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.app.session.settle_import_checks();
+    let features = h.app.session.doc.features.len();
+
+    open(&mut h, &["Padded", "Cube"]);
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert_eq!(report(&h).answer(), Answer::Errors(4));
+    assert!(scenario::rect_of(REPAIR).is_none(), "open edges and notes are not what it heals");
+
+    h.app.dialog = None;
+    open(&mut h, &[]);
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert!(matches!(report(&h).answer(), Answer::Errors(n) if n > 4), "{:?}", report(&h));
+    assert_eq!(report(&h).repairable, ["Bloco"]);
+    assert!(scenario::rect_of(REPAIR).is_some());
+    assert_eq!(h.app.session.doc.features.len(), features, "nothing is repaired on its own");
+}
+
 /// A limit the command would refuse is said in the window, and nothing is checked with it.
 #[test]
 fn a_limit_out_of_range_checks_nothing() {

@@ -582,6 +582,7 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
         "inspect.center_of_mass",
         "component.properties",
         "inspect.interference",
+        "inspect.check_body",
         "inspect.draft",
         "inspect.accessibility",
         "contact.check",
