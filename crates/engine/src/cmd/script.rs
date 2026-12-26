@@ -656,7 +656,7 @@ script_fields! {
         browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials,
+        bend_notes, plugin_screens, file_materials, measurements,
     ],
     other: [
         // File, load, naming and allocation state.
@@ -737,6 +737,7 @@ fn timeline_steps(
         (doc.assembly.intended_contacts.is_empty(), "intended contacts (assembly.intended_contact.add)"),
         (doc.assembly.mirrors.is_empty(), "links from mirrored parts to their sources (component.mirror)"),
         (doc.named_selections.is_empty(), "named selections"),
+        (doc.measurements.is_empty(), "kept measurements (measurement.add)"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
         (doc.collision_shapes.is_empty(), "collision shapes"),
         (doc.edgeless_bodies.is_empty() && doc.triangle_edge_bodies.is_empty(), "edge display of bodies (body.edge_lines, body.triangle_edges)"),

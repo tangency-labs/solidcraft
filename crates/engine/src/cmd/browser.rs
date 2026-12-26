@@ -4119,6 +4119,9 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
+    // The same renames with the feature that made each body: what kept measurements are found by.
+    let maker = |old: &str| st.body(old).map_or(fid, |b| b.feature);
+    let mut measured: Vec<(u64, String, String)> = pairs.iter().map(|(old, new)| (maker(old), old.clone(), new.clone())).collect();
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
@@ -4147,6 +4150,7 @@ fn apply_feature_body_renames(
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
+                    measured.push((f.id, orig.clone(), final_name.clone()));
                 }
             }
         }
@@ -4174,6 +4178,7 @@ fn apply_feature_body_renames(
     }
     d.rename_body_keys_batch(pairs);
     d.rename_body_keys_batch(&renamed_copies);
+    d.rename_measured_bodies(&measured);
     if !d.canvases.is_empty() {
         d.rename_canvas_bodies_batch(pairs, st);
     }

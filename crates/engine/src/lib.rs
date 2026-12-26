@@ -100,6 +100,7 @@ pub use cmd::CommandSpec;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
+pub use cmd::NotKept;
 pub use cmd::OpenSteps;
 pub use cmd::PlaneNow as AnnotationPlaneNow;
 pub use cmd::ThicknessJob;
@@ -2119,6 +2120,9 @@ pub struct Session {
     /// Pairs `inspect.interference` answered, by the bodies' geometry where they stood (shared
     /// with scratch copies): a pair whose bodies did not change or move is not checked again.
     interference_cache: std::sync::Arc<std::sync::Mutex<cmd::interference::PairCache>>,
+    /// Numbers `measurement.list` measured, by the bodies' geometry where they stood (shared with
+    /// scratch copies): a kept measurement whose bodies did not change or move is not measured again.
+    measured_cache: std::sync::Arc<std::sync::Mutex<cmd::measurements::MeasuredCache>>,
     /// Recent body renames: the design before and after each, and the names, so undo and redo
     /// follow them without evaluating either.
     body_renames: Vec<BodyRename>,
@@ -3250,6 +3254,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
             interference_cache: Default::default(),
+            measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -4465,7 +4470,7 @@ impl Session {
 
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
-    /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
+    /// or the clearance and interference checks and kept measurements. The fresh model keeps its results in `kept`, if
     /// given ([`Model::keep`]): a rebuild evaluated ahead on a copy keeps there what it builds,
     /// and the run that follows here takes it rather than building it all again on the window.
     pub(crate) fn rebuild_from_nothing(&mut self, kept: Option<Arc<solidcraft_doc::KeptResults>>) {
@@ -4479,6 +4484,9 @@ impl Session {
             cache.clear();
         }
         if let Ok(mut cache) = self.interference_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.measured_cache.lock() {
             cache.clear();
         }
         self.set_validation(validation);
@@ -5380,15 +5388,15 @@ impl Session {
         if restored.is_empty() {
             return;
         }
+        let mut renamed = Vec::new();
         for (id, kept, names) in restored {
             if let Some(feature) = self.doc_mut().feature_mut(id) {
-                if kept {
-                    feature.kept_names = names;
-                } else {
-                    feature.body_names = names;
-                }
+                let stored = if kept { &mut feature.kept_names } else { &mut feature.body_names };
+                renamed.extend(solidcraft_doc::measurements::renamed_in_place(id, stored, &names));
+                *stored = names;
             }
         }
+        self.doc_mut().rename_measured_bodies(&renamed);
         // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing
         // the old fingerprints, so downstream features see the restored names immediately.
         self.refresh();
@@ -5563,8 +5571,11 @@ impl Session {
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
+        // A body back from a suppression whose name another one was given meanwhile has a new name.
+        let mut taken = Vec::new();
         for (id, names) in pins {
             if let Some(f) = doc.feature_mut(id) {
+                taken.extend(solidcraft_doc::measurements::renamed_in_place(id, &f.body_names, &names));
                 f.body_names = names;
                 // Stored as the copies have them now: read source by source from here on (#12114).
                 f.pattern_names_in_order = false;
@@ -5577,9 +5588,11 @@ impl Session {
         }
         for (id, names) in kept_pins {
             if let Some(f) = doc.feature_mut(id) {
+                taken.extend(solidcraft_doc::measurements::renamed_in_place(id, &f.kept_names, &names));
                 f.kept_names = names;
             }
         }
+        doc.rename_measured_bodies(&taken);
         for (id, kept_by) in piece_pins {
             if let Some(f) = doc.feature_mut(id) {
                 // Nothing kept: the face order, as older cuts have it.
@@ -7542,6 +7555,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: self.clearance_cache.clone(),
             interference_cache: self.interference_cache.clone(),
+            measured_cache: self.measured_cache.clone(),
             body_renames: self.body_renames.clone(),
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
@@ -7837,6 +7851,7 @@ impl Session {
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
             interference_cache: Default::default(),
+            measured_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),
@@ -9048,7 +9063,7 @@ impl Session {
     /// `{"error": …}`.
     pub fn measure_items(&self, items: &[Sel]) -> Value {
         let v = serde_json::to_value(items).unwrap_or(Value::Null);
-        cmd::measure_items(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
+        cmd::measure_selections(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
     }
 
     /// Run a script: a JSON array of `{"command": id, "params": {...}}` (or an object with a
@@ -9671,6 +9686,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         browser_order,
         named_views,
         named_selections,
+        measurements,
         home_view,
         saved_sections,
         notes,
@@ -9751,6 +9767,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *browser_order == b.browser_order
         && *named_views == b.named_views
         && *named_selections == b.named_selections
+        && *measurements == b.measurements
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *notes == b.notes

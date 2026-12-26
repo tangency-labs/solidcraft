@@ -228,6 +228,9 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Every kept measurement, 1,000 at most, each a measure of two faces, edges or bodies. The
+    // copy shares what the design measured before.
+    "measurement.list",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.
@@ -353,6 +356,11 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     if matches!(id, "edit.undo" | "edit.redo") || (id == "edit.restore_checkpoint" && params.get("forget").and_then(Value::as_bool) != Some(true)) {
         return true;
     }
+    // What they measure is kept in a cache the copy shares, so the window's run finds it there.
+    // The rest of the area measures nothing, or answers from the copy ([`READ_ON_A_COPY`]).
+    if matches!(id, "measurement.add" | "measurement.edit") {
+        return true;
+    }
     let area = id.split('.').next().unwrap_or_default();
     AHEAD_AREAS.contains(&area)
         && !["export", "import", "save", "library"].iter().any(|w| id.contains(w))
@@ -426,7 +434,7 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
-fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
+pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
     if matches!(
@@ -444,6 +452,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
             | "inspect.minimum_radius"
             | "inspect.silhouette"
             | "inspect.section.measure"
+            | "measurement.list"
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
@@ -3883,7 +3892,15 @@ mod tests {
         pose[3][0] += 50.0;
         s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
         assert_ne!(placed(&s), at);
-        for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
+        for read in [
+            "model.edges",
+            "model.faces",
+            "model.select",
+            "inspect.machinability",
+            "inspect.center_of_mass",
+            "assembly.mass_properties",
+            "measurement.list",
+        ] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
         }
     }
@@ -5181,6 +5198,63 @@ mod tests {
         let error = plugin_run_error(stale.into());
         assert_eq!(error.stale, Some((token.clone(), token)));
         assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
+    }
+
+    /// Kept measurements (#39287) a batch lists are measured on the copy that answers it ahead, not
+    /// by the window's run of the batch, and the answer is the one the window gives.
+    #[test]
+    fn a_batch_lists_the_kept_measurements_from_the_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 20, "width": 10, "height": 5})).unwrap();
+        let items = json!([{"type": "face", "body": "Block", "at": [0, 5, 2]}, {"type": "face", "body": "Block", "at": [20, 5, 2]}]);
+        h.app.run("measurement.add", json!({"value": "distance", "items": items})).unwrap();
+        h.app.run("timeline.edit", json!({"feature": h.app.session.doc.features[0].id, "set": {"length": "25"}})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = json!({"commands": [{"command": "measurement.list", "params": {}}]});
+        assert!(steady("measurement.list", &json!({})) && answered_ahead("measurement.list", &json!({})));
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its reading is in");
+        assert_eq!(beside["result"]["completed"], 1, "{beside}");
+        let here = h.app.run("measurement.list", json!({})).unwrap();
+        assert_eq!(here["measurements"][0]["mm"], 25.0, "{here}");
+        assert_eq!(untimed(&beside["result"]["results"][0]["measurements"]), untimed(&here["measurements"]), "{beside}");
+    }
+
+    /// A measurement kept or picked anew is measured on a copy first, alone and in a batch: the
+    /// window only takes it into the design, and gives the number as one step to undo.
+    #[test]
+    fn a_kept_measurement_is_measured_ahead_of_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"body_name": "Block", "length": 20, "width": 10, "height": 5})).unwrap();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let face = |at: [f64; 3]| json!({"type": "face", "body": "Block", "at": at});
+        let undo = h.app.session.undo.len();
+        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| {
+            let (req, reply) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{command} leaves the window thread");
+            assert!(matches!(&h.app.control_job, Some(ControlJob { work: Work::Ahead { commands, .. }, .. }) if commands.len() == 1));
+            assert!(reply.try_recv().is_err(), "{command} is answered once it is measured");
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            reply.try_recv().expect("answered")["result"].clone()
+        };
+        let made = send(&mut h, "measurement.add", json!({"value": "distance", "items": [face([0.0, 5.0, 2.0]), face([20.0, 5.0, 2.0])]}));
+        assert_eq!((&made["state"], &made["mm"]), (&json!("ok"), &json!(20.0)), "{made}");
+        let edit = json!({"measurement": made["id"], "items": [face([10.0, 0.0, 2.0]), face([10.0, 10.0, 2.0])]});
+        let edited = send(&mut h, "measurement.edit", edit.clone());
+        assert_eq!((&edited["id"], &edited["mm"]), (&made["id"], &json!(10.0)), "{edited}");
+        assert_eq!((h.app.session.doc.measurements.len(), h.app.session.undo.len()), (1, undo + 2));
+        let batch = json!({"commands": [{"command": "measurement.edit", "params": edit}]});
+        assert_eq!(ahead_commands("engine.batch", &batch).len(), 1);
+        assert!(!computes_ahead("measurement.delete", &json!({"measurement": 1})), "it measures nothing");
     }
 
     #[test]

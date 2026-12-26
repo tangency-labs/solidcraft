@@ -193,6 +193,7 @@ pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
+mod kept_measurements;
 pub(crate) mod keyboard_profiles;
 pub mod keymap;
 #[cfg(test)]
@@ -1141,6 +1142,8 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// The kept measurements as the Measure window lists them ([`kept_measurements`]).
+    kept_measurements: kept_measurements::Kept,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
@@ -1749,6 +1752,7 @@ impl SolveApp {
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            kept_measurements: Default::default(),
             drawing_job: None,
             drawing_check: None,
             drawing_check_dropped: None,
@@ -5469,7 +5473,9 @@ impl SolveApp {
                 }
             }
         }
-        if let Some(d) = &self.dialog {
+        if let Some(lit) = kept_measurements::lit(self) {
+            v.extend(lit.iter().cloned());
+        } else if let Some(d) = &self.dialog {
             v.extend(d.highlighted(&self.session));
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
@@ -6672,6 +6678,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
