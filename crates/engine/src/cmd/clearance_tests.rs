@@ -2087,8 +2087,9 @@ pub(super) mod set_cache {
     fn step(t: &mut Session, fixed: &[String]) -> (String, usize) {
         let pairs: Vec<Value> = fixed.iter().map(|f| json!(["M", f])).collect();
         SETS_MADE.with(|c| c.set(0));
-        let mut reply = super::super::clearance(t, &json!({"pairs": pairs, "clearance": MAX_CLEARANCE})).unwrap();
+        let checked = super::super::clearance(t, &json!({"pairs": pairs, "clearance": MAX_CLEARANCE}), "inspect.clearance", None).unwrap();
         let made = SETS_MADE.with(Cell::get);
+        let mut reply = serde_json::to_value(checked.reply).unwrap();
         if let Some(o) = reply.as_object_mut() {
             o.remove("ms");
             o.remove("elapsed_ms");
