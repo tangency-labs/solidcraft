@@ -60,6 +60,17 @@
 //! Not upstream (WR-599, the fork's tangency-labs/smlib@16bf1cb): after each face merge
 //! `boolean_post_process` runs `HasSeamProblem` on the merged face and `SplitAtSeam` when a
 //! seam is crossed or missing.
+//! Not upstream (#40674): where that `HasSeamProblem` finds an edge nearly missing the merged
+//! face's seam, the edges of the face that gave up its surface are tested again once the
+//! merged face is on both their sides, and one of them stays as the face's seam only where its
+//! curve lies on the kept surface's seam (`edge::is_topological_unless_on_seam`); beside it,
+//! it is removed like any slit and the seam completed (WR-599). `IsTopological` kept it for
+//! its trims, which are made on the seam for an edge within the tolerance of it. An edge is
+//! replaced only where the seam test of the merge reports a near miss on the merged face, and
+//! then where its ends or points along it lie beside the seam by the seam test's floor at
+//! their size. A boolean that has moved its operands about the origin reads that size where
+//! the body lies in the model (`Kernel::size_in_model`); the offset construction moves its
+//! bodies itself (`arrangement_frame`, solidcore-offset) and reads it at the moved place.
 //! Not upstream (WR-586, #483): the temporary origin shift's failed boxes and translations
 //! propagate, a failed second translation restores the first operand, and inverse
 //! transforms attempt all surviving operands before returning their first error. A
@@ -1217,6 +1228,10 @@ pub fn boolean_post_process_with_notifications(
     // WR-459: the input's faces, and each face a merge below makes of one of them: the
     // merged face is that input face continued, whichever of the two ids it keeps.
     let mut kept_faces = relations.kept_faces.clone();
+    // #40674: the edges of the faces that gave up their surface in a merge below whose
+    // merged face nearly missed its seam, and how many more merges may queue such edges.
+    let mut taken_in_seams: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut seam_retests_left = brep.face_list().len();
     let mut next = 0;
     while let Some(&e) = edges.get(next) {
         next += 1;
@@ -1248,7 +1263,11 @@ pub fn boolean_post_process_with_notifications(
         // face keep theirs and lie that far off the merged face (a vertex-face gap the check
         // refuses), and the shape moves by as much (two rounds a ten-thousandth of a degree
         // apart became one cylinder, its far end 50 times the angle off).
-        let topological = edge::is_topological_without_growth(k, brep, e)?;
+        let topological = if taken_in_seams.contains(&e) {
+            edge::is_topological_unless_on_seam(k, brep, e)?
+        } else {
+            edge::is_topological_without_growth(k, brep, e)?
+        };
         if !topological.is_topological {
             continue;
         }
@@ -1290,16 +1309,23 @@ pub fn boolean_post_process_with_notifications(
         let f0 = face_of(first)?;
         let f1 = face_of(third)?;
         // Surface identity is represented by its owning face in this arena model.
+        let mut gave_up = Vec::new();
         if f0 != f1 {
             // (upstream raises the kept face's tolerance by the distance past a tenth of it:
             // the cover's gain keeps the distance within that, so nothing is raised)
-            let domain = brep
+            let kept = brep
                 .face(keep)?
                 .surface
                 .as_ref()
-                .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface))?
-                .natural_uv_domain_with_nurb(k)?;
+                .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface))?;
+            let on_plane = matches!(kept.kind(), crate::surface::surface::SurfaceKind::Plane(_));
+            let domain = kept.natural_uv_domain_with_nurb(k)?;
             crate::topology::face::p2::set_uv_domain(brep, keep, &domain)?;
+            // (#40674: the other face gives up its surface, and its seam with it; a plane
+            // has no seam to lie beside)
+            if !on_plane {
+                gave_up = face_edges(brep, if keep == f0 { f1 } else { f0 })?;
+            }
         }
         let a = edge::vertex(brep, e)?;
         let b = edge::other_vertex(brep, e, a)?;
@@ -1342,13 +1368,54 @@ pub fn boolean_post_process_with_notifications(
                 matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_))
             });
         if !is_plane {
+            // #40674: a seam taken in from beside the kept seam ended on a closed rim, at the
+            // rim's own vertex. The completion below ends the kept seam on that vertex.
+            if taken_in_seams.contains(&e) {
+                for v in [a, b].into_iter().flatten() {
+                    if brep.vertex(v).is_ok() {
+                        seat_rim_vertex_on_seam(k, brep, notifications.as_deref_mut(), keep, v)?;
+                    }
+                }
+            }
             let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
-            crate::topology::face::p1::complete_merged_face_seam(
+            let problem = crate::topology::face::p1::complete_merged_face_seam(
                 k,
                 brep,
                 notifications.as_deref_mut(),
                 keep,
             )?;
+            // Not upstream (#40674): the seam test finds an edge nearly missing the merged
+            // face's seam (the check's test 36 would refuse the face as it is). A seam edge
+            // of the face that gave up its surface is the merged face's only where it lies on
+            // the kept surface's seam. So each edge that face brought in and that has the
+            // merged face on both its sides now is checked for that, like the slits below,
+            // also where it has been checked before (as a seam of its own face, or between
+            // two faces that are one only now). So an edge is replaced only where this seam
+            // test reports a near miss. It and the test of the edge read a point's size where
+            // the body lies in the model (`Kernel::size_in_model`) while a boolean has it
+            // moved about the origin; not in the offset construction, which moves its bodies
+            // itself and sets no way back (`arrangement_frame`, solidcore-offset).
+            //
+            // What ends the loop (#26436): only a merge of two different faces queues edges
+            // here, each such merge once, and no more of them do than the body had faces when
+            // the clean-up began. A merge takes one face away, so the faces the operands
+            // brought never need more; the completion can make faces of its own (a face cut
+            // along a seam), and merges that only those keep going queue nothing more here,
+            // which leaves their seams to the check, as before #40674.
+            if !gave_up.is_empty()
+                && seam_retests_left > 0
+                && problem.near_miss != crate::nurbs::b_spline_surface::p1::SurfParamType::Neither
+            {
+                seam_retests_left -= 1;
+                for face_edge in gave_up {
+                    if brep.edge(face_edge).is_ok() && edge_has_single_face(brep, face_edge)? {
+                        taken_in_seams.insert(face_edge);
+                        queued.insert(face_edge);
+                        edges.push(face_edge);
+                        left_inside_face.insert(face_edge);
+                    }
+                }
+            }
             // #26436: the seam the completion has just put in has the merged face on both its
             // sides too, but it is the face's own seam, not an operand edge left inside it.
             // Queued, it was removed again (the loop split, its orientation walked), the
@@ -1511,6 +1578,131 @@ pub fn boolean_post_process_with_notifications(
         }
     }
     Ok(())
+}
+
+/// Not upstream (#40674): `v`, the one vertex of a closed circular edge and of nothing else,
+/// put where the seam of `face`'s surface crosses that circle, when it lies beside the seam
+/// within its tolerance: the circle is turned about its own axis until it starts there, and
+/// the UV trims of its uses are dropped, to be made again from the turned curve. The circle
+/// as a set of points stays, only where its parameter starts moves, by less than the
+/// vertex's tolerance.
+///
+/// The end of a seam taken in from the face that gave up its surface is such a vertex: that
+/// seam ran beside the kept one, and the rim it ended on starts where it ended. The kept
+/// seam, completed, ends on the nearest vertex, so it would end beside itself by that hair,
+/// and the rim's trim would start that far past the seam (a wall offset from such a face did
+/// not close). Left alone: a vertex with any other edge (moving it would move that edge's
+/// end), a rim that is no circle (no turn maps it onto itself) or does not run once round it,
+/// a vertex already on the seam, one more than half its tolerance from where it would stand
+/// (the bound [`face_corner_to_move_to`] moves a vertex within), and a rim the turn does not
+/// bring onto the seam closer than it was.
+///
+/// # Errors
+/// Those of the vertex's edge walk, of the surface's `DropPoint`, `IsOnSeam` and point, of the
+/// curve's `IsArc`, `Transform` and point, and of dropping a UV trim.
+fn seat_rim_vertex_on_seam(
+    k: &Kernel,
+    brep: &mut Brep,
+    notifications: Option<&mut edge::NotifyEnv<'_>>,
+    face: FaceId,
+    v: VertexId,
+) -> Result<()> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let [rim] = vertex::edges(brep, v, None)?[..] else {
+        return Ok(());
+    };
+    if !edge::is_closed(brep, rim)? {
+        return Ok(());
+    }
+    let (point, tolerance) = {
+        let record = brep.vertex(v)?;
+        (record.point, record.tolerance)
+    };
+    let Some(surface) = brep.face(face)?.surface.as_ref() else {
+        return Ok(());
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(());
+    }
+    let seam = surface.is_on_seam(k, dropped.result_uv, Some(tolerance))?;
+    let (true, SurfParamType::U | SurfParamType::V, Some(&across)) =
+        (seam.on_seam, seam.seam_dir, seam.cross_seam_uvs.first())
+    else {
+        return Ok(());
+    };
+    let on_seam = surface.evaluate_point(k, across)?;
+    let edge_record = brep.edge(rim)?;
+    let start = edge_record.interval.min();
+    let Some(curve) = edge_record.curve.as_ref() else {
+        return Ok(());
+    };
+    // Only a rim that runs once round its circle and ends where it starts: one that an
+    // operation left a hair short of its period starts where that left it.
+    let end = edge_record.interval.max();
+    let open = (curve.evaluate_point(k, end)? - curve.evaluate_point(k, start)?).length();
+    if open.is_nan() || open >= 1000.0 * crate::math::EFF_ZERO {
+        return Ok(());
+    }
+    let Some((frame, radius, ..)) = curve.is_arc(k, vertex::IS_LINE_SAMPLES, tolerance / 1000.0)?
+    else {
+        return Ok(());
+    };
+    // The point of the circle nearest the seam point, and the turn about the circle's axis
+    // that brings the vertex there.
+    let (centre, axis) = (frame.origin(), frame.z_axis());
+    let spoke = |p: Point3| {
+        let off = p - centre;
+        off - axis * off.dot(axis)
+    };
+    let (from, to) = (spoke(point), spoke(on_seam));
+    if from.length() < radius / 2.0 || to.length() < radius / 2.0 {
+        return Ok(());
+    }
+    let target = centre + to * (radius / to.length());
+    let before = (point - on_seam).length();
+    // Written to leave: a NaN distance moves nothing.
+    if !(before > 0.0 && (target - point).length() <= tolerance / 2.0) {
+        return Ok(());
+    }
+    let angle = crate::math::det::atan2(axis.dot(from.cross(to)), from.dot(to));
+    let mut turn = Axis2Placement::IDENTITY;
+    turn.rotate_about_axis_at_point(angle, centre, axis);
+    let mut turned = curve.clone();
+    turned.transform(k, &turn, None)?;
+    let moved = turned.evaluate_point(k, start)?;
+    let after = (moved - on_seam).length();
+    if after.is_nan() || after >= before {
+        return Ok(());
+    }
+    // The edge's own curve is turned, as the copy was: it keeps its owner and identity.
+    if let Some(own) = brep.edge_mut(rim)?.curve.as_mut() {
+        own.transform(k, &turn, None)?;
+    }
+    for edgeuse in edge::edgeuses(brep, rim, None, None)? {
+        eu::delete_uv_trim_curve(brep, edgeuse)?;
+    }
+    match notifications {
+        Some(env) => {
+            let this = (env.key_of)(EntityRef::Vertex(v));
+            vertex::set_point(
+                brep,
+                v,
+                moved,
+                env.records,
+                env.attributes,
+                env.context.as_deref_mut(),
+                this,
+                &|vu| (env.key_of)(EntityRef::Vertexuse(vu)),
+            )?;
+        }
+        None => brep.vertex_mut(v)?.point = moved,
+    }
+    reset_vertex_face_gaps(brep, v)
 }
 
 /// Not upstream (#3090, #16532): where `v` should stand when it lies more than the B-rep's

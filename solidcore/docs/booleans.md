@@ -146,6 +146,33 @@ the corner when every face holds it, and otherwise the one that minimises the la
 its tangent line); otherwise the vertex stays. It runs after the cleanup because
 the faces and edges the vertex keeps are final there.
 
+In the cleanup of step 5, the two faces across a common edge become one where one surface covers
+the other within a tenth of the smaller face tolerance (`is_topological_without_growth`,
+`topology/edge.rs`). The face that gives up its surface gives up its seam with it: its seam edge
+is the merged face's seam only where its curve lies on the kept surface's seam, within the near
+miss the seam test reads (`is_topological_unless_on_seam`). Beside that seam it is an operand edge
+left inside the face, removed like any other, and the seam is completed on the kept surface
+(`complete_merged_face_seam`, `topology/face/p1.rs`). A closed circular rim the removed edge
+ended on is first turned about its axis until it starts on the kept seam
+(`seat_rim_vertex_on_seam`, `boolean/merge/p1.rs`), so the completed seam ends on the seam and not
+on a vertex a hair beside it. That is done only where the rim runs exactly once round, its vertex
+has no other edge, and the vertex moves by at most half its tolerance; any other rim stays as it
+is. The edge's UV trims do not tell the two apart: within the tolerance of a seam they are made on
+it. Two cylinders of one radius, stacked
+with their axes 1e-7 apart, are one cylinder so; the upper one's seam edge was kept 1e-7 beside the
+merged wall's seam, and the seam test refused the union
+(`stacked_cylinders_whose_seams_are_a_hair_apart_join_into_one_cylinder`,
+`solidcore-ops/tests/boolean.rs`). The edges are looked at again only where the seam test finds a
+near miss on the merged face, and then every edge the face that gave up its surface brought in,
+also one tested before (two halves of a split cylinder, one slid along the cut, as SolidCraft
+hands them over). The near miss is the check's own floor (`seam_near_miss_floor`, `geom/tol.rs`),
+which grows with a vertex's distance from the origin, and the edge is measured at its end
+vertices, where the seam test measures it, and at points along it. Both read that distance where
+the body lies in the model while the boolean has it moved about the origin
+(`Kernel::size_in_model`). The offset construction moves its bodies itself
+(`arrangement_frame`, `solidcore-offset`) and reads it at the moved place: there a seam edge more
+than 1000 from the origin is judged by the floor near the origin.
+
 Ops never computes a geometric quantity here: `boolean` takes the operands, calls
 `api_brep::boolean`, and `finish` asks the kernel whether the result is a solid
 (`is_outward_touching_solids`, `solidcore/src/topology/brep.rs`). Which `UpstreamFixes` run is the

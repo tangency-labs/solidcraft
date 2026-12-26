@@ -22535,3 +22535,335 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// tangency-labs/solidcraft#40674: two cylinders of one radius stacked, the upper one's axis
+/// `d` beside the lower one's, as rounded coordinates leave them (each built as SolidCraft
+/// builds a cylinder, its seam at 0.6131 rad). While the upper wall is covered within a tenth
+/// of the face tolerance (#15418; `d` up to 1e-6 at radius 5, the offsets here at every
+/// radius), the walls are one cylinder to the union's clean-up, on the lower surface. The
+/// upper wall's seam edge then lay beside that surface's seam by the part of `d` across it,
+/// yet was kept as the merged wall's seam: its UV trims are made on the seam, as for any edge
+/// within the tolerance of one, and `IsTopological` reads only the trims. The check refused
+/// the union (`SmFace` test 36, "Face Near missing Seam") wherever the part of `d` across the
+/// seam reached its near miss, 1e-9: not for a `d` along the seam's own direction from the
+/// axis. The edge is removed like any operand edge left inside a face, and the seam completed
+/// on the kept surface: one wall, two caps, their two rims, one seam edge and its two
+/// vertices, the volume `2 pi r^2 h`.
+///
+/// The second cylinder turned about its own axis instead, its seam `d` along the wall from
+/// the first one's, failed the same way; from 5e-7 at radius 20 and 100 its trims were not on
+/// the seam's two sides either, and the wall's loop jumped by the period (`SmTrimmingTools`
+/// test 1).
+#[test]
+fn stacked_cylinders_whose_seams_are_a_hair_apart_join_into_one_cylinder() {
+    all_fixes();
+    let h = 20.0;
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    for r in [1.0, 5.0, 100.0] {
+        // (+x, -x, +y and 45 degrees: the seam is at 35.1 degrees)
+        for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (half, half)] {
+            for d in [1e-8, 1e-7, 7e-7] {
+                let (a, b) = (rod([0.0; 3], r, h), rod([d * x, d * y, h], r, h));
+                let what = format!("r {r}, axis {d:e} off along ({x}, {y})");
+                joined_one(r, h, a, b, &what);
+            }
+        }
+        for d in [1e-8, 1e-7, 5e-7] {
+            let (a, b) = (rod([0.0; 3], r, h), rod([0.0, 0.0, h], r, h));
+            let turn = solidcore_ops::affine::rotation([0.0, 0.0, h], [0.0, 0.0, 1.0], d / r);
+            b.transform(&turn.unwrap()).unwrap();
+            let what = format!("r {r}, seam turned {d:e} along the wall");
+            joined_one(r, h, a, b, &what);
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#40674 far from the origin: the same two cylinders (radius 5)
+/// about (b, b), the upper one's axis `d` across the lower one's seam. The check passes a
+/// vertex further beside a seam the further it lies from the origin (16 roundings of a solve
+/// at that size: 1.6e-8 at 1000), so there the kept seam edge was refused only from that gap
+/// on (test 36 at 1000 with 2e-8 and 1e-7), and 1e-8 at 1000 built, and builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle), not ops computing geometry
+fn stacked_cylinders_far_from_the_origin_a_hair_across_the_seam_join_into_one_cylinder() {
+    all_fixes();
+    let (s, c) = det::sin_cos(0.6131 + PI / 2.0);
+    for (b, d) in [(1000.0, 1e-8), (1000.0, 2e-8), (1000.0, 1e-7)] {
+        let lower = rod([b, b, 0.0], 5.0, 20.0);
+        let upper = rod([b + d * c, b + d * s, 20.0], 5.0, 20.0);
+        joined_one(
+            5.0,
+            20.0,
+            lower,
+            upper,
+            &format!("about {b}, axis {d:e} off"),
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#40674 on a long part: a cylinder of radius 5 and height 20 at the
+/// origin with one 2100 long on top, its axis `d` across the lower one's seam. The boolean
+/// moves operands whose common box's centre is more than 1000 from the origin there for its
+/// work (here by 1060 along z). Read at that place the lower wall's vertices were of size
+/// 1060 and 2e-9 or 1e-8 beside the seam within a solve's rounding, so the upper seam edge
+/// stayed; the check reads them where they lie, of size 20 at most, and refused the union
+/// (test 36). The clean-up reads the size in the model too: one wall, `pi 25 2120`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle), not ops computing geometry
+fn a_long_cylinder_on_a_short_one_a_hair_across_the_seam_joins_into_one_cylinder() {
+    all_fixes();
+    let (s, c) = det::sin_cos(0.6131 + PI / 2.0);
+    for d in [2e-9, 1e-8, 1e-7] {
+        let lower = rod([0.0; 3], 5.0, 20.0);
+        let upper = rod([d * c, d * s, 20.0], 5.0, 2100.0);
+        let out = boolean(lower, upper, BooleanOp::Union);
+        assert!(out.is_ok(), "{d:e}: {:?}", out.as_ref().err());
+        let out = out.unwrap().unwrap();
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d:e}: {}", report.text);
+        assert_eq!(out.counts().unwrap(), [3, 3, 2], "{d:e}");
+        assert!(
+            near(volume(&out), PI * 25.0 * 2120.0),
+            "{d:e}: {}",
+            volume(&out)
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#40674, with the two cylinders as SolidCraft's cylinder command
+/// hands them to the union: radius 5, the upper one's axis 1e-7 off along +x, each wall's
+/// cylinder recognised from its swept circle, so its axis and radius a rounding off the
+/// circle's (the values below are the command's). The upper seam edge lies 5.8e-8 before the
+/// kept surface's seam, and with these walls the drop of its points onto that surface ends on
+/// the seam, the end of the surface's period, not at their foot a hair inside the period's
+/// other end. Read from where the drop ends, the edge was on the seam and stayed, and the seam
+/// test refused the union as before; how far a point lies beside the seam is the part of its
+/// distance from the drop that is not along the surface's normal.
+#[test]
+fn stacked_cylinders_a_hair_before_the_seam_join_as_solidcraft_hands_them_over() {
+    all_fixes();
+    let handed_over = |base: [f64; 3], origin: [f64; 2], x_axis_y: f64, wall_radius: f64| {
+        let (mut record, _) = rod(base, 5.0, 20.0).to_record().unwrap();
+        let mut walls = 0;
+        for face in &mut record.faces {
+            if let Surface::Cylinder { frame, radius } = &mut face.surface {
+                frame.origin[0] = origin[0];
+                frame.origin[1] = origin[1];
+                frame.x_axis[1] = x_axis_y;
+                frame.y_axis[0] = -x_axis_y;
+                *radius = wall_radius;
+                walls += 1;
+            }
+        }
+        assert_eq!(walls, 1);
+        Body::from_record(&record, false).unwrap().0
+    };
+    let lower = handed_over(
+        [0.0; 3],
+        [1.776_356_839_400_250_5e-15, 2.220_446_049_250_313e-15],
+        0.575_405_612_260_173_7,
+        4.999_999_999_999_998,
+    );
+    let upper = handed_over(
+        [1e-7, 0.0, 20.0],
+        [1.000_000_011_686_097_4e-7, 1.332_267_629_550_187_8e-15],
+        0.575_405_612_260_173_8,
+        4.999_999_999_999_999,
+    );
+    joined_one(5.0, 20.0, lower, upper, "as handed over");
+}
+
+/// The union of two stacked cylinders of radius `r` and height `h` each: one valid cylinder
+/// of one wall, with the volume `2 pi r^2 h`.
+fn joined_one(r: f64, h: f64, a: Body, b: Body, what: &str) {
+    let out = boolean(a, b, BooleanOp::Union);
+    assert!(out.is_ok(), "{what}: {:?}", out.as_ref().err());
+    let out = out.unwrap().unwrap();
+    let report = out.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {}", report.text);
+    assert_eq!(out.solid_count().unwrap(), 1, "{what}");
+    assert_eq!(out.counts().unwrap(), [3, 3, 2], "{what}");
+    let want = 2.0 * PI * r * r * h;
+    assert!(near(volume(&out), want), "{what}: {}", volume(&out));
+    out.to_record().unwrap();
+}
+
+/// tangency-labs/solidcraft#40674, where the merged faces are not one whole wall: two tubes
+/// (outer radius 5, bore 4) stacked, two cylinders overlapping by 5, and one cone (radius 8
+/// at z = 0 to 4 at z = 40) in two frustums, the upper part's axis `d` across the lower
+/// one's seam each time. Each failed the seam test like the stacked cylinders (the tubes on
+/// both walls); each is the exact case's body: the tube's two walls and two rings
+/// (`pi (25 - 16) 40`), the cylinder 35 long (`pi 25 35`), the cone
+/// (`pi 40 / 3 (64 + 32 + 16)`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle), not ops computing geometry
+fn stacked_tubes_overlapping_cylinders_and_frustums_a_hair_off_axis_join() {
+    all_fixes();
+    let (s, c) = det::sin_cos(0.6131 + PI / 2.0);
+    for d in [0.0, 1e-8, 1e-7, 5e-7] {
+        let at = |z: f64| [d * c, d * s, z];
+        let tube = |base: [f64; 3]| {
+            boolean(
+                rod(base, 5.0, 20.0),
+                rod(base, 4.0, 20.0),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let cone = |base: [f64; 3], from: f64, to: f64| make_cone(base, from, to, 20.0).unwrap();
+        for (what, a, b, counts, want) in [
+            (
+                "tubes",
+                tube([0.0; 3]),
+                tube(at(20.0)),
+                [4, 6, 4],
+                PI * 9.0 * 40.0,
+            ),
+            (
+                "overlapping cylinders",
+                rod([0.0; 3], 5.0, 20.0),
+                rod(at(15.0), 5.0, 20.0),
+                [3, 3, 2],
+                PI * 25.0 * 35.0,
+            ),
+            (
+                "frustums",
+                cone([0.0; 3], 8.0, 6.0),
+                cone(at(20.0), 6.0, 4.0),
+                [3, 3, 2],
+                PI * 40.0 / 3.0 * 112.0,
+            ),
+        ] {
+            let out = boolean(a, b, BooleanOp::Union)
+                .unwrap_or_else(|e| panic!("{what}, {d:e}: {e:?}"))
+                .unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}, {d:e}: {}", report.text);
+            assert_eq!(out.solid_count().unwrap(), 1, "{what}, {d:e}");
+            assert_eq!(out.counts().unwrap(), counts, "{what}, {d:e}");
+            assert!(near(volume(&out), want), "{what}, {d:e}: {}", volume(&out));
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#40674: the cylinder joined of two stacked ones, the upper one's
+/// axis `d` across the lower one's seam, is shelled from either end. The upper rim began at
+/// the upper cylinder's seam, `d` beside the kept one; the completed seam ended on that rim's
+/// vertex, within its tolerance, and the rim's trim on the wall began that far past the seam.
+/// A wall of 0.2 offset from the top did not close then (at every `d` here; a wall of 1 not
+/// at 5e-7), though it did from the bottom, whose rim is the kept cylinder's own. The clean-up
+/// turns the rim until it starts on the kept seam: the top vertex lies on the seam line
+/// through the bottom one, and both ends shell into the wall, the floor and their inner
+/// sides (5 faces, 6 edges, 4 vertices).
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_cylinder_joined_a_hair_across_the_seam_shells_from_both_ends() {
+    all_fixes();
+    // across the seam at 0.6131 rad: the direction a quarter turn on
+    let (s, c) = det::sin_cos(0.6131 + PI / 2.0);
+    for d in [1e-8, 1e-7, 5e-7, 9e-7, -1e-7] {
+        let lower = rod([0.0; 3], 5.0, 20.0);
+        let upper = rod([d * c, d * s, 20.0], 5.0, 20.0);
+        let out = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+        assert_eq!(out.counts().unwrap(), [3, 3, 2], "{d:e}");
+        let (record, _) = out.to_record().unwrap();
+        for vertex in &record.vertices {
+            let beside = vertex.point[0] * c + vertex.point[1] * s;
+            assert!(
+                beside.abs() < 1e-12,
+                "{d:e}: a rim vertex {beside:e} beside the seam"
+            );
+        }
+        for end in [40.0, 0.0] {
+            let open: Vec<usize> = (0..record.faces.len())
+                .filter(|&i| {
+                    matches!(record.faces[i].surface, Surface::Plane { origin, .. }
+                        if (origin[2] - end).abs() < 1e-6)
+                })
+                .collect();
+            assert_eq!(open.len(), 1, "{d:e}: the cap at {end}");
+            for wall in [0.2, 1.0] {
+                let (body, order) = Body::from_record(&record, true).unwrap();
+                solidcore_ops::offset::shell(&body, &order, &open, -wall)
+                    .unwrap_or_else(|e| panic!("{d:e}, open at {end}, wall {wall}: {e:?}"));
+                assert_eq!(body.counts().unwrap(), [5, 6, 4], "{d:e}, {end}, {wall}");
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{d:e}, {end}, {wall}: {}", report.text);
+            }
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#40674: a result that changes. Two cylinders of radius 100 stacked
+/// on one axis, the upper one turned 4.8e-8 rad about it, so its seam lies 4.8e-6 along the
+/// wall from the lower one's: within the vertex tolerance, so the union built before, and its
+/// upper rim kept the vertex it had, that far beside the kept seam. The clean-up turns the rim
+/// until it starts on the seam: both rim vertices lie on the seam line of the lower cylinder,
+/// at 0.6131 rad.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_cylinder_joined_of_one_turned_a_hair_has_its_rim_vertices_on_the_seam() {
+    all_fixes();
+    let lower = rod([0.0; 3], 100.0, 50.0);
+    let upper = rod([0.0, 0.0, 50.0], 100.0, 50.0);
+    let turn = solidcore_ops::affine::rotation([0.0, 0.0, 50.0], [0.0, 0.0, 1.0], 4.8e-8).unwrap();
+    upper.transform(&turn).unwrap();
+    let out = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+    let report = out.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(out.counts().unwrap(), [3, 3, 2]);
+    assert!(near(volume(&out), PI * 1e4 * 100.0), "{}", volume(&out));
+    // across the seam at 0.6131 rad: the direction a quarter turn on
+    let (s, c) = det::sin_cos(0.6131 + PI / 2.0);
+    let (record, _) = out.to_record().unwrap();
+    for vertex in &record.vertices {
+        let beside = vertex.point[0] * c + vertex.point[1] * s;
+        assert!(
+            beside.abs() < 1e-9,
+            "a rim vertex {beside:e} beside the seam"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#40674: the seam edge taken in is measured where the seam test
+/// measures it, at its end vertices, each by the floor at its own size. Two cases the points
+/// along the edge did not show:
+///
+/// - The upper cylinder leans about the radial line through the seam at the joint, so its
+///   seam edge starts on the kept seam and ends 1.05e-9 to 1.3e-9 beside it at the top. At
+///   82% of its length it is still within the near miss of 1e-9, at its top vertex it is not.
+/// - A cylinder of height 20 on one of height 1000, its axis 1.2e-9 to 5e-9 across the seam.
+///   The upper surface is kept, so the long seam edge is the one taken in. Along it the floor
+///   grows with the height (2.9e-9 at z = 180); at its bottom vertex, 5 from the origin, it
+///   is 1e-9.
+///
+/// Both were refused (`SmFace` test 36) and are one cylinder: one wall, two caps, two rims,
+/// one seam edge.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn a_taken_in_seam_is_measured_at_its_end_vertices() {
+    all_fixes();
+    let (ss, sc) = det::sin_cos(0.6131_f64);
+    for top in [1.05e-9, 1.15e-9, 1.3e-9] {
+        let lower = rod([0.0; 3], 5.0, 20.0);
+        let upper = rod([0.0, 0.0, 20.0], 5.0, 20.0);
+        let lean = solidcore_ops::affine::rotation([0.0, 0.0, 20.0], [sc, ss, 0.0], top / 20.0);
+        upper.transform(&lean.unwrap()).unwrap();
+        joined_one(
+            5.0,
+            20.0,
+            lower,
+            upper,
+            &format!("leaning, {top:e} at the top"),
+        );
+    }
+    // across the seam: the direction a quarter turn on
+    let (s, c) = det::sin_cos(0.6131 + PI / 2.0);
+    // (the volume of the two, pi 25 (1000 + 20), as the helper's 2 pi r^2 h with h = 510)
+    for d in [1.2e-9, 2e-9, 5e-9] {
+        let lower = rod([0.0; 3], 5.0, 1000.0);
+        let upper = rod([d * c, d * s, 1000.0], 5.0, 20.0);
+        joined_one(5.0, 510.0, lower, upper, &format!("on a long one, {d:e}"));
+    }
+}

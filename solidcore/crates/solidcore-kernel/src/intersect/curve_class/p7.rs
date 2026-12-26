@@ -139,7 +139,9 @@ use crate::geom::expansion;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, SolutionType};
-use crate::geom::tol::{eff_zero_ang_rad, scaled_zero, xsect_tol_3d_from_zones, ScaledZero};
+use crate::geom::tol::{
+    eff_zero_ang_rad, scaled_zero, seam_near_miss_floor, xsect_tol_3d_from_zones, ScaledZero,
+};
 use crate::intersect::curve_class::p3::{curve_is_degenerate, straight_run_on_line};
 use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::point_class::{
@@ -171,15 +173,6 @@ const OP_FACE: &str = "intersect::curve_class::p7::classify_face_interval";
 const OP_PARTIAL: &str = "intersect::curve_class::p7::test_for_partial_coincident_edges";
 const OP_FILLET: &str = "intersect::curve_class::p7::set_do_filleting_geometry";
 const OP_GEOM: &str = "intersect::curve_class::p7";
-
-/// How many roundings of a solve onto a seam a vertex may lie off the seam and still be
-/// on it, for [`CurveClassification::has_near_misses`]: the surface intersector solves a
-/// seam crossing to `SM_EFF_ZERO * (1 + size)` (`root_beside_seam`), and a vertex placed
-/// so lies off the seam by that rounding times the crossing's conditioning. Two crossing
-/// cylinders of radius 2000 to 5000 at a sine of 0.8 put their vertices 1.12 roundings
-/// off; 16 leaves a margin of 14 over that, and keeps a real offset of a part's size
-/// (a cut 2e-5 beside a seam 2e5 from the origin) a near miss.
-const SOLVED_SEAM_ROUNDINGS: f64 = 16.0;
 
 /// `SM_UNDEF_ULONG`: the loop index of a touch found without a target list.
 pub const UNDEF_LOOP_INDEX: u64 = 123_456_789;
@@ -745,7 +738,7 @@ impl<O: ClassObject> CurveClassification<O> {
     /// end that far off is measured again across the curve within surface 1, when the
     /// classification has a surface 1 and a UV curve 1 on it ([`Self::gap_across_curve`]),
     /// and is a near miss only when that gap reaches the threshold too, at least the
-    /// rounding of a solve onto the seam at the vertex's size (`SOLVED_SEAM_ROUNDINGS`,
+    /// rounding of a solve onto the seam at the vertex's size (`seam_near_miss_floor`,
     /// within the vertex's zone tolerance): an offset along
     /// the curve or off the surface leaves no sliver beside the curve (deviation, see the
     /// file header). A coincident edge's gap is counted as upstream.
@@ -788,19 +781,14 @@ impl<O: ClassObject> CurveClassification<O> {
             // a vertex the surface intersector solved onto the seam is off it by its
             // solve's rounding, `SM_EFF_ZERO` times `1 + size`, times the crossing's
             // conditioning; a large part's vertex is no nearer a miss for that. Past the
-            // fixed floor the floor is `SOLVED_SEAM_ROUNDINGS` of those roundings at the
-            // vertex's size (`max(1, size)`: nothing changes below unit size), never past
-            // the vertex's zone tolerance
-            let mut floor = near_miss_dist_3d;
-            if let Some((_, size)) = across {
-                let solved = SOLVED_SEAM_ROUNDINGS * EFF_ZERO * max2(1.0, size);
-                if solved > floor {
-                    floor = max2(
-                        floor,
-                        min2(solved, object_zone_tol_3d(k, geometry, pc.object())?),
-                    );
+            // fixed floor the floor is some of those roundings at the vertex's size, never
+            // past the vertex's zone tolerance (`seam_near_miss_floor`)
+            let floor = match across {
+                Some((_, size)) => {
+                    seam_near_miss_floor(size, || object_zone_tol_3d(k, geometry, pc.object()))?
                 }
-            }
+                None => near_miss_dist_3d,
+            };
             if across.is_some_and(|(gap, _)| gap < floor) {
                 return Ok(false);
             }
@@ -1179,7 +1167,8 @@ impl<O: ClassObject> CurveClassification<O> {
         };
         Ok(Some((
             (vertex - point).dot(across).abs(),
-            vertex.max_dimension(),
+            // (#40674: where it lies in the model, also while a boolean has moved it)
+            k.size_in_model(vertex),
         )))
     }
 
