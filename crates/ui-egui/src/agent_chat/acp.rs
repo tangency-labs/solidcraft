@@ -1029,7 +1029,7 @@ fn update(u: &Value, session: &str) -> Incoming {
             match content.filter(|_| !thought).and_then(content_picture) {
                 Some(Shown::Sent(picture)) => return Incoming::Picture(picture),
                 // Named as in the answer's text: the chat decides there whether it may read it.
-                Some(Shown::File(path)) => return Incoming::Text { thought, text: format!("![](<{path}>)") },
+                Some(Shown::File(path)) => return Incoming::Text { thought, text: super::markdown::picture_reference(&path) },
                 None => {}
             }
             content.and_then(content_text).map_or(Incoming::Ignored, |text| Incoming::Text { thought, text })
@@ -1709,6 +1709,12 @@ mod tests {
             Incoming::Text { thought: false, text: "![](</tmp/my file.png>)".into() },
             "a file is named, for the chat to decide whether it reads it"
         );
+        for (uri, path) in [("file:///tmp/a%3Eb%2520.png", "/tmp/a>b%20.png"), ("/tmp/(1) <a>.png", "/tmp/(1) <a>.png")] {
+            let link = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "resource_link", "uri": uri, "name": "file"}});
+            let Incoming::Text { text, .. } = update(&link, "s") else { panic!("a text") };
+            let named = super::super::markdown::Span::Image { alt: String::new(), path: path.into() };
+            assert_eq!(super::super::markdown::spans(&text), [named], "{text}");
+        }
         assert_eq!(said("agent_thought_chunk"), Incoming::Text { thought: true, text: "[image]".into() });
     }
 

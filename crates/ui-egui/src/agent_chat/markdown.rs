@@ -407,6 +407,12 @@ pub(super) fn picture_path(target: &str) -> Option<String> {
     local_path(target).filter(|path| is_picture(path))
 }
 
+/// The Markdown that shows the picture file at `path`, one [`picture_path`] gave. A `>` in it would
+/// end the `<…>`, so such a path goes as an address.
+pub(super) fn picture_reference(path: &str) -> String {
+    if path.contains('>') { format!("![](<file://{}>)", path.replace('%', "%25").replace('>', "%3E")) } else { format!("![](<{path}>)") }
+}
+
 /// The paths a local `path` may stand for: itself, else what it says with its `%20` and the like
 /// decoded.
 pub(super) fn readings(path: &str) -> impl Iterator<Item = String> {
