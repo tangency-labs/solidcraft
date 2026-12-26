@@ -55,7 +55,7 @@ struct Writer;
 impl FormatWriter for Writer {
     fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
         what.exact_only()?;
-        let (exact, notes) = crate::exact_beside(&what.selected()?, "IGES", !what.curves.is_empty())?;
+        let (exact, notes) = crate::exact_bodies(&what.selected()?, "IGES", !what.curves.is_empty())?;
         let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
             exact.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
         let bodies: Vec<solidcraft_kernel::ExportBody> = exact
