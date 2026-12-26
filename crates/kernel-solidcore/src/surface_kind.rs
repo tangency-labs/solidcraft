@@ -168,6 +168,22 @@ pub fn same_surface(a: &FaceSurface, b: &FaceSurface, tol: f64, region: &solidcr
     same_surface(ops(a), ops(b), tol, arr(region.min), arr(region.max)).unwrap_or(false)
 }
 
+/// Whether a face of `x` lies on the surface of its face `f`, asked of any number of them: by the
+/// exact surfaces, the same analytic surface within `tol` inside `region` ([`same_surface`]), or
+/// the same exact surface definition ([`same_exact_surface`]).
+pub(crate) fn on_surface_of(x: &Body, f: usize, tol: f64, region: solidcraft_geom::Aabb3) -> impl Fn(usize) -> bool {
+    let of = (face_surface_kind(x, f), x.face_exact(f));
+    move |k| match (&of, face_surface_kind(x, k)) {
+        // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as it was
+        // before it was read as a torus.
+        ((FaceSurfaceKind::Analytic(s0), _), FaceSurfaceKind::Analytic(sk)) if !s0.is_lemon() && !sk.is_lemon() => {
+            same_surface(s0, &sk, tol, &region)
+        }
+        ((_, Some(e0)), _) => x.face_exact(k).is_some_and(|ek| same_exact_surface(e0, &ek, tol)),
+        _ => false,
+    }
+}
+
 /// Whether two non-analytic face records lie on one surface within `tol`: identical definitions,
 /// or tensor-product B-spline / NURBS nets with matching knots (and weights, for rational nets)
 /// whose control points agree within `tol` everywhere. By the non-negative partition-of-unity

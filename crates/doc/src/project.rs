@@ -247,6 +247,20 @@ pub struct Resolved {
     /// Each wire's exact curve where its source has one (an included edge or sketch curve),
     /// one list per wire, empty for a curve known only as points ([`solidcraft_sketch::Wire::exact`]).
     pub exact: Vec<Vec<WireCurve>>,
+    /// The piece of its source each wire comes from and where along it
+    /// ([`solidcraft_sketch::Wire::source`]), one per wire; empty where each comes from the source
+    /// itself.
+    pub wire_sources: Vec<solidcraft_sketch::WireSource>,
+    /// Of an offset curve: the name of the piece picked, which `wire_sources` leaves empty
+    /// ([`offset_repicked`]). Computed metadata only.
+    pub picked_piece: String,
+    /// Of an offset curve: all the pieces each wire is joined from, the pick's too, and where along
+    /// each, so that another pick finds the curves this one had (`wire_sources` says one of them).
+    /// Computed metadata only.
+    pub wire_pieces: Vec<solidcraft_sketch::WirePieces>,
+    /// Why the geometry is less than what was asked for though it was made (an offset curve that
+    /// could not be carried on): said with the sketch each time the link is read.
+    pub notes: Vec<String>,
     pub source: LinkSource,
     /// The reference was not exactly where it was and was re-found on the nearest geometry.
     pub moved: bool,
@@ -278,6 +292,10 @@ impl Default for Resolved {
             geom: Vec::new(),
             wires: Vec::new(),
             exact: Vec::new(),
+            wire_sources: Vec::new(),
+            picked_piece: String::new(),
+            wire_pieces: Vec::new(),
+            notes: Vec::new(),
             source: LinkSource::Body { body: String::new() },
             moved: false,
             face_index: None,
@@ -457,7 +475,7 @@ enum CacheQuery {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: Vec<usize> },
     FaceIndices { indices: Vec<usize>, skip: Vec<usize> },
-    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, across: bool },
 }
 
 enum CacheQueryRef<'a> {
@@ -471,7 +489,7 @@ enum CacheQueryRef<'a> {
     NamedEdge { index: usize, near: [u64; 3] },
     NamedFace { index: usize, at: [u64; 3], skip: &'a std::collections::BTreeSet<usize> },
     FaceIndices { indices: &'a [usize], skip: &'a std::collections::BTreeSet<usize> },
-    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64> },
+    FaceOffset { at: [u64; 3], edge: [u64; 3], distance: u64, tolerance: Option<u64>, across: bool },
 }
 
 impl CacheQuery {
@@ -492,9 +510,9 @@ impl CacheQuery {
                 indices.as_slice() == *q_indices && skip_matches(skip, q_skip)
             }
             (
-                Self::FaceOffset { at, edge, distance, tolerance },
-                CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance },
-            ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance,
+                Self::FaceOffset { at, edge, distance, tolerance, across },
+                CacheQueryRef::FaceOffset { at: q_at, edge: q_edge, distance: q_distance, tolerance: q_tolerance, across: q_across },
+            ) => at == q_at && edge == q_edge && distance == q_distance && tolerance == q_tolerance && across == q_across,
             _ => false,
         }
     }
@@ -549,12 +567,13 @@ impl CacheQueryRef<'_> {
                 indices.hash(state);
                 hash_skip(skip, state);
             }
-            Self::FaceOffset { at, edge, distance, tolerance } => {
+            Self::FaceOffset { at, edge, distance, tolerance, across } => {
                 10u8.hash(state);
                 at.hash(state);
                 edge.hash(state);
                 distance.hash(state);
                 tolerance.hash(state);
+                across.hash(state);
             }
         }
     }
@@ -571,8 +590,8 @@ impl CacheQueryRef<'_> {
             Self::NamedEdge { index, near } => CacheQuery::NamedEdge { index: *index, near: *near },
             Self::NamedFace { index, at, skip } => CacheQuery::NamedFace { index: *index, at: *at, skip: skip.iter().copied().collect() },
             Self::FaceIndices { indices, skip } => CacheQuery::FaceIndices { indices: indices.to_vec(), skip: skip.iter().copied().collect() },
-            Self::FaceOffset { at, edge, distance, tolerance } => {
-                CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance }
+            Self::FaceOffset { at, edge, distance, tolerance, across } => {
+                CacheQuery::FaceOffset { at: *at, edge: *edge, distance: *distance, tolerance: *tolerance, across: *across }
             }
         }
     }
@@ -686,11 +705,18 @@ fn resolved_bytes(value: &Resolved) -> usize {
             })
             .sum::<usize>(),
     );
-    let edge_names = value
-        .edge_names
-        .capacity()
-        .saturating_mul(std::mem::size_of::<String>())
-        .saturating_add(value.edge_names.iter().map(String::capacity).sum::<usize>());
+    let names = |list: &Vec<String>| {
+        list.capacity().saturating_mul(std::mem::size_of::<String>()).saturating_add(list.iter().map(String::capacity).sum::<usize>())
+    };
+    let named =
+        |name: &String, spans: &Vec<[f64; 3]>| name.capacity().saturating_add(spans.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()));
+    let edge_names = names(&value.edge_names)
+        .saturating_add(value.wire_sources.iter().map(|s| std::mem::size_of_val(s).saturating_add(named(&s.piece, &s.spans))).sum::<usize>())
+        .saturating_add(names(&value.notes))
+        .saturating_add(value.picked_piece.capacity())
+        .saturating_add(
+            value.wire_pieces.iter().flatten().map(|(n, spans)| named(n, spans).saturating_add(std::mem::size_of::<String>())).sum::<usize>(),
+        );
     geom.saturating_add(wires).saturating_add(exact).saturating_add(edge_names)
 }
 
@@ -953,7 +979,7 @@ fn cache_lookup<'a>(
         // An offset from a sketch curve changes with that sketch; one from an edge of the face's
         // own body changes only with that body. Flip is refused from an edge: never cached, so the
         // refusal is not hidden by an unflipped offset's cached curves.
-        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, .. } => {
+        LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, across_smooth_edges, .. } => {
             let LinkSource::Edge { body: of, at: edge } = from.as_ref() else { return None };
             if *flip || (!of.is_empty() && of != body) {
                 return None;
@@ -963,6 +989,7 @@ fn cache_lookup<'a>(
                 edge: vec3_bits(*edge),
                 distance: distance.to_bits(),
                 tolerance: tolerance.map(f64::to_bits),
+                across: *across_smooth_edges,
             };
             (st.body(body)?, None, query)
         }
@@ -1080,6 +1107,10 @@ fn resolve_uncached(
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
+    let mut wire_sources: Vec<solidcraft_sketch::WireSource> = Vec::new();
+    let mut picked_piece = String::new();
+    let mut wire_pieces = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
     let geom = match src {
         LinkSource::Edge { body, at } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;
@@ -1373,8 +1404,27 @@ fn resolve_uncached(
         }
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
+            // Ids go by the piece of the source a curve comes from, then by where along it.
+            let pieces = offset_piece_names(st, &found, &offset.pieces);
+            // One with no name is told by its place in the body: these are compared in one model only.
+            let told = |piece: crate::kernel::OffsetPiece| offset_piece_name(st, &found, piece).unwrap_or_else(|| format!("{piece:?}"));
+            picked_piece = told(offset.picked);
+            let all: Vec<String> =
+                offset.pieces.iter().map(|&p| told(if p == crate::kernel::OffsetPiece::Picked { offset.picked } else { p })).collect();
+            notes = offset.warnings;
             source = found;
-            (wires, exact) = joined_wires(offset.curves, size * 1e-6)?;
+            let joined;
+            (wires, exact, wire_sources, joined) = offset_wires(offset.curves, &pieces, &offset.spans, size * 1e-6)?;
+            wire_pieces = joined
+                .iter()
+                .map(|from| {
+                    let mut on: BTreeMap<String, Vec<Option<[f64; 3]>>> = BTreeMap::new();
+                    for (piece, span) in from.iter().filter_map(|&i| all.get(i).zip(offset.spans.get(i))) {
+                        on.entry(piece.clone()).or_default().push(*span);
+                    }
+                    on.into_iter().map(|(piece, spans)| (piece, known_places(spans))).collect::<solidcraft_sketch::WirePieces>()
+                })
+                .collect();
             Vec::new()
         }
         LinkSource::Spun { body, origin, dir } => {
@@ -1460,6 +1510,10 @@ fn resolve_uncached(
         geom: merge_split_circles(geom),
         wires,
         exact,
+        wire_sources,
+        picked_piece,
+        wire_pieces,
+        notes,
         source,
         moved,
         face_index,
@@ -1933,47 +1987,176 @@ fn first_hits(
 /// joins again there, the second run the other way), each wire its points (for display) and its
 /// exact curves.
 fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
-    let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
-    for (curve, interval) in curves {
+    let wires = join_wires(single_wires(curves.into_iter().enumerate().map(|(i, c)| (c, "", i)))?, tol, false);
+    Ok(wires.into_iter().map(|w| (w.pts, w.exact)).unzip())
+}
+
+/// An offset curve's wires (#34046), each with the piece of the source it comes from and where along
+/// it (`pieces` and `spans`, one per curve, a piece empty for the picked source itself). The picked
+/// source's curves are joined on their own first, as [`joined_wires`] joins them, so their wires are
+/// in the order they have always had (a design saved before builds on them by place), a ring's piece
+/// across its start last. The pieces the source runs on along then join onto them where they are. A
+/// wire of several pieces is the picked source's where that is among them, else the first's by name.
+/// Last, which of `curves` each wire is joined from.
+fn offset_wires(
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    pieces: &[String],
+    spans: &[Option<[f64; 3]>],
+    tol: f64,
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, Vec<solidcraft_sketch::WireSource>, Vec<Vec<usize>>)> {
+    let named = curves.into_iter().enumerate().map(|(i, c)| (c, pieces.get(i).map_or("", String::as_str), i));
+    let (picked, onward): (Vec<_>, Vec<_>) = named.partition(|(_, piece, _)| piece.is_empty());
+    let mut wires = join_wires(single_wires(picked)?, tol, false);
+    wires.extend(single_wires(onward)?);
+    let wires = join_wires(wires, tol, true);
+    let source = |w: &JoinedWire| {
+        let own = w.from.iter().filter(|&&i| pieces.get(i).is_some_and(|piece| *piece == w.piece));
+        solidcraft_sketch::WireSource { piece: w.piece.clone(), spans: known_places(own.map(|&i| spans.get(i).copied().flatten())) }
+    };
+    let sources = wires.iter().map(source).collect();
+    let joined = wires.iter().map(|w| w.from.clone()).collect();
+    let (pts, exact) = wires.into_iter().map(|w| (w.pts, w.exact)).unzip();
+    Ok((pts, exact, sources, joined))
+}
+
+/// The places of a wire's curves along one piece; none (not known where) where one of them isn't known.
+fn known_places(spans: impl IntoIterator<Item = Option<[f64; 3]>>) -> Vec<[f64; 3]> {
+    spans.into_iter().collect::<Option<_>>().unwrap_or_default()
+}
+
+/// The name of the piece of the source `found` (a [`LinkSource::FaceOffset`]) each of `pieces` is:
+/// empty for the source picked, else the persistent name of the edge it runs on along, or of the
+/// joined face it lies on. One with no name is told by its place among them and their number, so it
+/// is not taken for another when that number changes.
+fn offset_piece_names(st: &ModelState, found: &LinkSource, pieces: &[crate::kernel::OffsetPiece]) -> Vec<String> {
+    use crate::kernel::OffsetPiece;
+    if pieces.iter().all(|p| *p == OffsetPiece::Picked) {
+        return vec![String::new(); pieces.len()];
+    }
+    let mut runs_on: Vec<OffsetPiece> = Vec::new();
+    for p in pieces.iter().filter(|p| **p != OffsetPiece::Picked) {
+        if !runs_on.contains(p) {
+            runs_on.push(*p);
+        }
+    }
+    let name = |p: &OffsetPiece| {
+        if *p == OffsetPiece::Picked {
+            return String::new();
+        }
+        offset_piece_name(st, found, *p).unwrap_or_else(|| {
+            let place = runs_on.iter().position(|q| q == p).unwrap_or_default();
+            format!("#{place}/{}", runs_on.len())
+        })
+    };
+    pieces.iter().map(name).collect()
+}
+
+/// The persistent name of the edge or face `piece` is, of the body `found` (a
+/// [`LinkSource::FaceOffset`]) is on.
+fn offset_piece_name(st: &ModelState, found: &LinkSource, piece: crate::kernel::OffsetPiece) -> Option<String> {
+    use crate::kernel::OffsetPiece;
+    let LinkSource::FaceOffset { body, .. } = found else { return None };
+    let body = st.body(body)?;
+    let name = match piece {
+        OffsetPiece::Picked => None,
+        OffsetPiece::Edge(e) => crate::naming::edge_name_index(body).names.get(e).cloned(),
+        OffsetPiece::Face(f) => crate::naming::face_names(body).get(f).cloned(),
+    };
+    name.filter(|n| !n.is_empty())
+}
+
+/// Whether an edit that gives an offset curve's link the source of `now` picks it anew: another
+/// edge, another face or another curve, not only another distance, tolerance or side. `was` is the
+/// link's old source read in the same model (none where it no longer reads).
+pub fn offset_repicked(was: Option<&Resolved>, now: &Resolved) -> bool {
+    !was.is_some_and(|was| was.picked_piece == now.picked_piece && offset_drawn_curve(&was.source) == offset_drawn_curve(&now.source))
+}
+
+/// The sketch curve an offset curve's source starts from, by its sketch and id; none from an edge.
+pub fn offset_drawn_curve(source: &LinkSource) -> Option<(u64, &str)> {
+    let LinkSource::FaceOffset { from, .. } = source else { return None };
+    let LinkSource::SketchCurve { sketch, curve } = from.as_ref() else { return None };
+    Some((*sketch, curve.as_str()))
+}
+
+/// Whether two offset curves' sources pick the same place, word for word: they differ at most in
+/// the distance, the tolerance, the side and whether they run on across smooth edges.
+pub fn same_offset_pick(a: &LinkSource, b: &LinkSource) -> bool {
+    match (a, b) {
+        (LinkSource::FaceOffset { body: ba, at: pa, from: fa, .. }, LinkSource::FaceOffset { body: bb, at: pb, from: fb, .. }) => {
+            ba == bb && pa == pb && fa == fb
+        }
+        _ => false,
+    }
+}
+
+/// A wire being joined: its points, its exact curves, the piece of its source it comes from
+/// ([`offset_wires`]; empty for any other link's) and which of the curves given it is made of.
+struct JoinedWire {
+    pts: Vec<Vec3>,
+    exact: Vec<WireCurve>,
+    piece: String,
+    from: Vec<usize>,
+}
+
+/// Each curve (with its piece and its place among those given) a wire of its own, those with no
+/// points left out.
+fn single_wires<'a>(
+    curves: impl IntoIterator<Item = ((solidcraft_kernel::api::record::brep::Curve, [f64; 2]), &'a str, usize)>,
+) -> Result<Vec<JoinedWire>> {
+    let mut wires = Vec::new();
+    for ((curve, interval), piece, at) in curves {
         let pts = crate::kernel::piece_points(&crate::kernel::PointPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
         if pts.is_empty() {
             continue;
         }
-        wires.push(pts);
-        exact.push(vec![WireCurve { curve, interval }]);
+        wires.push(JoinedWire { pts, exact: vec![WireCurve { curve, interval }], piece: piece.to_owned(), from: vec![at] });
     }
-    // Join a wire onto the one that ends where it starts (or ends, turned round), until no two
-    // meet: each join removes a wire.
+    Ok(wires)
+}
+
+/// Join a wire onto the one that ends where it starts (or ends, turned round), until no two meet:
+/// each join removes a wire. The joined wire goes where the one joined onto was; with `in_place`,
+/// where the earlier of the two was.
+fn join_wires(mut wires: Vec<JoinedWire>, tol: f64, in_place: bool) -> Vec<JoinedWire> {
     'join: loop {
         for i in 0..wires.len() {
             for j in 0..wires.len() {
                 let (Some(a), Some(b)) = (wires.get(i), wires.get(j)) else { continue };
-                let (Some(end), Some(start), Some(last)) = (a.last(), b.first(), b.last()) else { continue };
+                let (Some(end), Some(start), Some(last)) = (a.pts.last(), b.pts.first(), b.pts.last()) else { continue };
                 let turned = if i == j {
                     continue;
                 } else if end.dist(*start) <= tol {
                     false
-                } else if end.dist(*last) <= tol && exact.get(j).is_some_and(|e| e.iter().all(|c| reversed(c).is_some())) {
+                } else if end.dist(*last) <= tol && b.exact.iter().all(|c| reversed(c).is_some()) {
                     true
                 } else {
                     continue;
                 };
-                let (mut w, mut e) = (wires.remove(j), exact.remove(j));
+                let mut w = wires.remove(j);
                 if turned {
-                    w.reverse();
-                    e = e.iter().rev().filter_map(reversed).collect();
+                    w.pts.reverse();
+                    w.exact = w.exact.iter().rev().filter_map(reversed).collect();
                 }
-                let i = if j < i { i - 1 } else { i };
-                if let (Some(into), Some(curves)) = (wires.get_mut(i), exact.get_mut(i)) {
-                    into.extend(w.into_iter().skip(1));
-                    curves.extend(e);
+                let earlier = j < i;
+                let i = if earlier { i - 1 } else { i };
+                if let Some(into) = wires.get_mut(i) {
+                    into.pts.extend(w.pts.into_iter().skip(1));
+                    into.exact.extend(w.exact);
+                    into.from.extend(w.from);
+                    into.piece = std::mem::take(&mut into.piece).min(w.piece);
+                }
+                // the joined wire back where `j` was when that came first
+                if in_place && earlier && i < wires.len() {
+                    let w = wires.remove(i);
+                    wires.insert(j, w);
                 }
                 continue 'join;
             }
         }
         break;
     }
-    Ok((wires, exact))
+    wires
 }
 
 /// `c` run the other way: negate its spline/angle parameter (with reversed controls
@@ -1998,12 +2181,13 @@ fn reversed(c: &WireCurve) -> Option<WireCurve> {
     Some(WireCurve { curve, interval })
 }
 
-/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face_to`]):
+/// The offset a [`LinkSource::FaceOffset`] gives in `st` ([`crate::kernel::offset_on_face_to`], or
+/// [`crate::kernel::offset_on_face_alone`] for a link that stops at the face's edge):
 /// the source as found again (the face's point moved onto it, the body named), the size of the
 /// face's body, and the kernel's result: its curves, how far they may be from the true offset,
 /// whether they are exact and whether the face's boundary cut them.
 pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64, crate::kernel::FaceOffset)> {
-    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side } = src else {
+    let LinkSource::FaceOffset { body, at, from, distance, tolerance, flip, side, across_smooth_edges } = src else {
         return Err(DocError::Invalid("not an offset curve".into()));
     };
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
@@ -2020,12 +2204,20 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
         .ok_or_else(|| DocError::Invalid("an offset curve needs a face of a solid or surface body, not a mesh".into()))?;
     let face = usize::try_from(f).map_err(|_| DocError::Invalid("face index exceeds platform limit".into()))?;
     let tol = tolerance.unwrap_or(solidcraft_sketch::FACE_OFFSET_TOLERANCE);
+    // on over the faces joined smoothly, or cut at the edge of the face picked, as a release did
+    let offset_from = |from: crate::kernel::OffsetFrom<'_>, toward: OffsetToward| {
+        if *across_smooth_edges {
+            crate::kernel::offset_on_face_to(&target.body, face, from, *distance, toward, tol, *flip)
+        } else {
+            crate::kernel::offset_on_face_alone(&target.body, face, from, *distance, toward, tol, *flip)
+        }
+    };
     let (from, offset) = match from.as_ref() {
         LinkSource::Edge { body: of, at: e } => {
             if !of.is_empty() && *of != target.name {
                 return Err(DocError::Invalid(format!("the edge must be an edge of the face, on {}, not of {of}", target.name)));
             }
-            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Edge(*e), *distance, q, tol, *flip)?;
+            let r = offset_from(crate::kernel::OffsetFrom::Edge(*e), OffsetToward::Point(q))?;
             // The edge's point moved onto it, as an edge link's is: the link follows the edge.
             let at = r.edge_at.unwrap_or(*e);
             (LinkSource::Edge { body: target.name.clone(), at }, r)
@@ -2054,7 +2246,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
                 Some(FaceOffsetSide::Right) => OffsetToward::Side(CurveSide::Right),
                 None => OffsetToward::Point(q),
             };
-            let r = crate::kernel::offset_on_face_to(&target.body, face, crate::kernel::OffsetFrom::Curves(&curves), *distance, toward, tol, *flip)?;
+            let r = offset_from(crate::kernel::OffsetFrom::Curves(&curves), toward)?;
             (from.as_ref().clone(), r)
         }
         _ => return Err(DocError::Invalid("an offset curve is taken from an edge of the face or a curve of another sketch lying on it".into())),
@@ -2074,6 +2266,7 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
         tolerance: *tolerance,
         flip: *flip,
         side,
+        across_smooth_edges: *across_smooth_edges,
     };
     Ok((found, size, offset))
 }
@@ -2092,10 +2285,20 @@ pub fn keep_offset_side(old: &LinkSource, src: &mut LinkSource) {
     }
 }
 
+/// Have `src`, the new values of the offset curve `old`, run on across smooth edges only if `old`
+/// does: an offset a release cut at its face's edge stays cut through a change of its other values.
+pub fn keep_offset_reach(old: &LinkSource, src: &mut LinkSource) {
+    if let (LinkSource::FaceOffset { across_smooth_edges: kept, .. }, LinkSource::FaceOffset { across_smooth_edges, .. }) = (old, src) {
+        *across_smooth_edges = *kept;
+    }
+}
+
 /// Curve `curve` of sketch `sketch` now runs the other way along the same path: the offset curves
 /// taken from it keep their place. The side they keep is left or right along the curve, so it is
-/// swapped. A curve that follows this one (projected, included or offset from it) turns round with
-/// it, and so do the ones that follow that.
+/// swapped, and where along the curve each of their 3D curves comes from
+/// ([`solidcraft_sketch::WireSource::spans`]) is told from its other end, so each keeps its id. A curve
+/// that follows this one (projected, included or offset from it) turns round with it, and so do the
+/// ones that follow that.
 pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
     let mut turned = std::collections::BTreeSet::from([(sketch, curve.to_string())]);
     let mut pending = vec![(sketch, curve.to_string())];
@@ -2132,6 +2335,12 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
     }
     for (id, link) in swapped {
         let Ok(reader) = doc.sketch_mut(id) else { continue };
+        for at in reader.link_wires(&link) {
+            let Some(wire) = reader.wires.get_mut(at) else { continue };
+            for [from, to, whole] in &mut wire.source.spans {
+                (*from, *to) = (*whole - *to, *whole - *from);
+            }
+        }
         if let Some(LinkSource::FaceOffset { side: Some(kept), .. }) = reader.links.iter_mut().find(|l| l.id == link).map(|l| &mut l.source) {
             kept.side = match kept.side {
                 FaceOffsetSide::Left => FaceOffsetSide::Right,
@@ -3595,6 +3804,10 @@ pub fn resolve_face_indices(
         geom: merge_split_circles(geometry),
         wires,
         exact,
+        wire_sources: Vec::new(),
+        picked_piece: String::new(),
+        wire_pieces: Vec::new(),
+        notes: Vec::new(),
         source: LinkSource::Face { body: body.name.clone(), at: point },
         moved: false,
         face_index: if indices.len() == 1 { indices.first().copied() } else { None },
@@ -3617,6 +3830,44 @@ fn section_mesh_warning(faces: usize, source: &LinkSource, doc: &Document) -> Op
             "projected {}: {faces} faces were cut from the display mesh because their exact section could not be made",
             source.describe_with(&|id| doc.feature_label(id))
         )
+    })
+}
+
+/// The ids of a link's 3D curves, in their order.
+fn wire_ids(sk: &Sketch, link: &str) -> Vec<String> {
+    sk.link_wires(link).into_iter().filter_map(|i| sk.wires.get(i)).map(|w| w.id.clone()).collect()
+}
+
+/// What an offset curve of sketch `sk` read again as `r` no longer gives: the 3D curves the link had
+/// (`before`) and has no more (`now`), and why the offset does not run on where carrying it on
+/// failed, as the command that makes one says.
+fn offset_shortfall(sk: &Sketch, before: &[String], now: &[String], r: &Resolved, doc: &Document) -> Vec<String> {
+    let of = r.source.describe_with(&|id| doc.feature_label(id));
+    let lost = curves_gone(sk, &of, before, now);
+    lost.into_iter().chain(r.notes.iter().map(|note| format!("{of}: {note}"))).collect()
+}
+
+/// What says that a link of the source `of` in sketch `sk` had the 3D curves `before` and has no longer
+/// all of them (`now`), by their ids, and which 3D blends were made on those that went and so follow
+/// their curves no more; none where it has all.
+pub fn curves_gone(sk: &Sketch, of: &str, before: &[String], now: &[String]) -> Option<String> {
+    /// The most curves named; the rest are counted.
+    const NAMED: usize = 5;
+    let now: std::collections::BTreeSet<&String> = now.iter().collect();
+    let gone: Vec<String> = before.iter().filter(|w| !now.contains(w)).cloned().collect();
+    let named = |ids: &[String]| {
+        let named = ids.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+        let more = ids.len().saturating_sub(NAMED);
+        if more > 0 { format!("{named} and {more} more") } else { named }
+    };
+    (!gone.is_empty()).then(|| {
+        let blends = sk.blends_on(&gone);
+        let left = match blends.len() {
+            0 => String::new(),
+            1 => format!("; the 3D blend {} no longer follows its curves", named(&blends)),
+            _ => format!("; the 3D blends {} no longer follow their curves", named(&blends)),
+        };
+        format!("{of} no longer gives the 3D curve{} {}{left}", if gone.len() == 1 { "" } else { "s" }, named(&gone))
     })
 }
 
@@ -4406,7 +4657,18 @@ pub(crate) fn refresh_sketch_links_with(
                     let seen = placement.seen.filter(|m| is_rigid(m, placement.author.len() + placement.source.len()))?;
                     in_plane_motion(&seen, now, sketch_plane)
                 });
-                let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
+                let read_into = |sk: &mut Sketch,
+                                 r: &Resolved,
+                                 warn: &mut Vec<String>,
+                                 renew: bool|
+                 -> std::result::Result<solidcraft_sketch::LinkUpdate, solidcraft_sketch::SketchError> {
+                    // An offset curve takes its fresh curves and its source together, or neither:
+                    // curves the sketch cannot take, or that come from another piece of the source
+                    // than those it has, leave the link lost, as it was.
+                    let offset = matches!(r.source, LinkSource::FaceOffset { .. });
+                    if offset {
+                        sk.refresh_link_wires(&l.id, &r.wires, &r.wire_sources, &r.exact, &r.wire_pieces)?;
+                    }
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
@@ -4418,7 +4680,9 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         link.read_planes = unturned_planes(doc, sketch_id);
                     }
-                    if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
+                    if offset {
+                        // taken above
+                    } else if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
                     }
                     let mut geom = saved_arc.clone().map_or_else(|| r.geom.clone(), |arc| vec![arc]);
@@ -4438,6 +4702,7 @@ pub(crate) fn refresh_sketch_links_with(
                         sk.update_link_detail(&l.id, &geom)
                     }
                 };
+                let wires_before = wire_ids(sk, &l.id);
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.
                 let before = (l.auto_face && anchor.is_some()).then(|| sk.clone());
@@ -4484,6 +4749,9 @@ pub(crate) fn refresh_sketch_links_with(
                             sk.recapture_group_text(&l.id);
                         }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
+                        if matches!(r.source, LinkSource::FaceOffset { .. }) {
+                            warn.extend(offset_shortfall(sk, &wires_before, &wire_ids(sk, &l.id), &r, doc));
+                        }
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
                                 if let Some(p) = sk.points.get_mut(i) {
@@ -9082,6 +9350,192 @@ mod projection_cache_tests {
             pts[0].1
         );
         assert!((pts[1].1 - mid_pt).len() < 1e-6, "construction point at t=0.25 drifted: got={:?}, expected={mid_pt:?}", pts[1].1);
+    }
+
+    /// An offset curve read again whose curves no longer fit the sketch (its other 3D curves fill
+    /// the million points a sketch stores) is lost whole: neither its curves nor its source change.
+    /// The top rim of a cylinder offset 2 is read at a face point 0.01 above the top, so the source
+    /// found again, on the top, differs from the one held; the curve held is cut to two points and
+    /// the rest of the sketch filled, so the fresh one, with more, does not fit.
+    #[test]
+    fn an_offset_curve_that_no_longer_fits_its_sketch_keeps_its_source_and_is_lost() {
+        let mut doc = Document::new("offset past the budget");
+        doc.add_feature(
+            crate::FeatureKind::Cylinder {
+                base: crate::point_expr(Vec3::ZERO),
+                axis: crate::dir_expr(Vec3::Z),
+                radius: "10".into(),
+                height: "20".into(),
+                operation: crate::Operation::NewBody,
+                references: Vec::new(),
+            },
+            Some("Post"),
+        )
+        .unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.bodies[0].name.clone();
+        let source = LinkSource::FaceOffset {
+            body: body.clone(),
+            at: Vec3::new(0.0, 0.0, 20.01),
+            from: Box::new(LinkSource::Edge { body, at: Vec3::new(10.0, 0.0, 20.0) }),
+            distance: 2.0,
+            tolerance: None,
+            flip: false,
+            side: None,
+            across_smooth_edges: true,
+        };
+        let vals = BTreeMap::new();
+        let read = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Include, &source).unwrap();
+        assert!(read.wires[0].len() > 2 && read.source != source, "{read:?}");
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let link = sk.add_link_with_wires(LinkKind::Include, source, &[], &[vec![Vec3::ZERO, Vec3::X]]).unwrap();
+
+        let mut fits = sk.clone();
+        assert!(refresh_links(&doc, &vals, &state, &Plane::XY, &mut fits).unwrap().is_empty());
+        assert_eq!(fits.link(&link).unwrap().source, read.source);
+        assert!(fits.wires[0].pts.len() > 2);
+
+        let filler = sk.wires[0].clone();
+        let mut left = 1_000_000 - 2;
+        while left > 0 {
+            let n = left.min(solidcraft_sketch::MAX_WIRE_POINTS);
+            let pts = (0..n).map(|i| Vec3::new(i as f64, 0.0, 0.0)).collect();
+            sk.wires.push(solidcraft_sketch::Wire { id: format!("fill{left}"), link: None, pts, ..filler.clone() });
+            left -= n;
+        }
+        let held = (sk.link(&link).unwrap().source.clone(), sk.wires[0].clone());
+        let warned = refresh_links(&doc, &vals, &state, &Plane::XY, &mut sk).unwrap();
+        assert!(warned.iter().any(|w| w.contains("budget")), "{warned:?}");
+        assert!(sk.link(&link).unwrap().lost, "{warned:?}");
+        let wire = sk.wires.iter().find(|w| w.id == held.1.id).unwrap();
+        assert_eq!((&sk.link(&link).unwrap().source, wire), (&held.0, &held.1));
+    }
+}
+
+#[cfg(test)]
+mod offset_wires_tests {
+    use super::*;
+    use solidcraft_kernel::api::record::brep::Curve;
+
+    fn line(a: f64, b: f64) -> (Curve, [f64; 2]) {
+        (Curve::Line { start: [a, 0.0, 0.0], end: [b, 0.0, 0.0] }, [0.0, 1.0])
+    }
+
+    fn spans(wires: &[Vec<Vec3>]) -> Vec<[f64; 2]> {
+        wires.iter().map(|w| [w.first().unwrap().x, w.last().unwrap().x]).collect()
+    }
+
+    /// An offset curve's picked piece P (x from 10 to 20) first, then a far continuation F
+    /// (x from 30 to 40, apart from the rest) and a near one N (x from 0 to 10, ending where P
+    /// starts), as a chain read backward gives them (#34046). N joins onto P's start: the joined
+    /// wire N + P (x from 0 to 20) stays first, where P was, and is the picked source's; F is second
+    /// and its own piece's. The plain join, every other link's, puts N + P where N was, behind F.
+    #[test]
+    fn the_first_curves_wire_stays_first_when_one_joins_onto_its_start() {
+        let curves = vec![line(10.0, 20.0), line(30.0, 40.0), line(0.0, 10.0)];
+        let at = [[0.0, 5.0, 10.0], [2.0, 7.0, 10.0], [0.0, 10.0, 10.0]];
+        let (wires, exact, sources, joined) = offset_wires(curves.clone(), &["".into(), "F".into(), "N".into()], &at.map(Some), 1e-9).unwrap();
+        assert_eq!(spans(&wires), [[0.0, 20.0], [30.0, 40.0]]);
+        assert_eq!(exact[0].len(), 2);
+        // where along the piece it is of, not along the one that joined onto it
+        let source = |piece: &str, at: [f64; 3]| solidcraft_sketch::WireSource { piece: piece.into(), spans: vec![at] };
+        assert_eq!(sources, [source("", at[0]), source("F", at[1])]);
+        assert_eq!(joined, [vec![2, 0], vec![1]]);
+        // two of one piece joined, the place of one not known: nothing is said of either
+        let one = [Some(at[0]), None, None];
+        let (_, _, sources, _) = offset_wires(curves.clone(), &["".into(), "F".into(), "".into()], &one, 1e-9).unwrap();
+        assert_eq!(sources.iter().map(|s| s.spans.len()).collect::<Vec<_>>(), [0, 0]);
+        let (plain, _) = joined_wires(curves, 1e-9).unwrap();
+        assert_eq!(spans(&plain), [[30.0, 40.0], [0.0, 20.0]]);
+    }
+
+    /// The picked source's own curves join in the order they do with nothing beside them, whether or
+    /// not the source runs on: a ring cut into R1 (x from 0 to 5), R2 (6 to 9) and R3 (-5 to 0, which
+    /// runs up to R1's start) is R2, then R3 + R1, and a piece C it runs on along (x from 20 to 30)
+    /// comes after both.
+    #[test]
+    fn the_picked_sources_wires_keep_their_places_when_it_runs_on() {
+        let ring = vec![line(0.0, 5.0), line(6.0, 9.0), line(-5.0, 0.0)];
+        let at = [[0.0, 3.0, 10.0], [4.0, 6.0, 10.0], [7.0, 10.0, 10.0], [0.0, 10.0, 10.0]];
+        let alone = joined_wires(ring.clone(), 1e-9).unwrap().0;
+        assert_eq!(spans(&alone), [[6.0, 9.0], [-5.0, 5.0]]);
+        let names = |more: &[&str]| ["", "", ""].iter().chain(more).map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(offset_wires(ring.clone(), &names(&[]), &at.map(Some), 1e-9).unwrap().0, alone);
+        let on: Vec<_> = ring.into_iter().chain([line(20.0, 30.0)]).collect();
+        let (wires, _, sources, _) = offset_wires(on, &names(&["C"]), &at.map(Some), 1e-9).unwrap();
+        assert_eq!(spans(&wires), [[6.0, 9.0], [-5.0, 5.0], [20.0, 30.0]]);
+        assert_eq!(sources.iter().map(|s| s.piece.as_str()).collect::<Vec<_>>(), ["", "", "C"]);
+        assert_eq!(sources.iter().map(|s| s.spans.clone()).collect::<Vec<_>>(), [vec![at[1]], vec![at[2], at[0]], vec![at[3]]]);
+    }
+
+    /// An offset curve read again that lacks some of the 3D curves its link had, and that could not
+    /// be carried on, says both: the curves that went by id, past five of them counted. One with
+    /// all it had and nothing to say warns of nothing.
+    #[test]
+    fn an_offset_curve_read_again_says_what_it_no_longer_gives() {
+        let doc = Document::new("shortfall");
+        let ids = |n: usize| (1..=n).map(|k| format!("w{k}")).collect::<Vec<_>>();
+        let source = LinkSource::FaceOffset {
+            body: "B".into(),
+            at: Vec3::ZERO,
+            from: Box::new(LinkSource::Edge { body: "B".into(), at: Vec3::ZERO }),
+            distance: 2.0,
+            tolerance: None,
+            flip: false,
+            side: None,
+            across_smooth_edges: true,
+        };
+        let of = source.describe_with(&|_| String::new());
+        let r = |notes: &[&str]| Resolved { source: source.clone(), notes: notes.iter().map(ToString::to_string).collect(), ..Default::default() };
+        let sk = Sketch::default();
+        assert!(offset_shortfall(&sk, &ids(3), &ids(4), &r(&[]), &doc).is_empty());
+        let said = offset_shortfall(&sk, &ids(2), &ids(1), &r(&["it folds"]), &doc);
+        assert_eq!(said, [format!("{of} no longer gives the 3D curve w2"), format!("{of}: it folds")]);
+        let said = offset_shortfall(&sk, &ids(8), &ids(1), &r(&[]), &doc);
+        assert_eq!(said, [format!("{of} no longer gives the 3D curves w2, w3, w4, w5, w6 and 2 more")]);
+        // A 3D blend made on a curve that went is named; one on a curve that is still there is not.
+        let mut sk = Sketch::default();
+        let ends = [0.0, 10.0, 20.0].map(|y| sk.add_drawn_wire(&[Vec3::new(0.0, y, 0.0), Vec3::new(5.0, y, 0.0)]).unwrap());
+        let end = |k: usize| (ends[k].as_str(), solidcraft_sketch::WireEnd::End);
+        let gone = sk.blend_wire_ends_to(end(0), end(1), 1).unwrap();
+        sk.blend_wire_ends_to(end(1), end(2), 1).unwrap();
+        let said = offset_shortfall(&sk, &ends, &ends[1..], &r(&[]), &doc);
+        assert_eq!(said, [format!("{of} no longer gives the 3D curve w1; the 3D blend {gone} no longer follows its curves")]);
+    }
+
+    /// The pick an edit changes: another edge, another face, another curve on the same face, or any
+    /// pick where the old one no longer reads. Not the distance.
+    #[test]
+    fn an_offset_curves_pick_is_new_where_its_piece_or_its_curve_is() {
+        let offset = |from: LinkSource, distance: f64, piece: &str| Resolved {
+            source: LinkSource::FaceOffset {
+                body: "B".into(),
+                at: Vec3::ZERO,
+                from: Box::new(from),
+                distance,
+                tolerance: None,
+                flip: false,
+                side: None,
+                across_smooth_edges: true,
+            },
+            picked_piece: piece.into(),
+            ..Default::default()
+        };
+        let edge = || LinkSource::Edge { body: "B".into(), at: Vec3::ZERO };
+        let curve = |c: &str| LinkSource::SketchCurve { sketch: 1, curve: c.into() };
+        let old = offset(edge(), 2.0, "E1");
+        assert!(!offset_repicked(Some(&old), &offset(edge(), 3.0, "E1")));
+        assert!(offset_repicked(Some(&old), &offset(edge(), 2.0, "E2")));
+        assert!(offset_repicked(None, &old));
+        assert!(same_offset_pick(&old.source, &offset(edge(), 3.0, "").source));
+        let drawn = offset(curve("l1"), 2.0, "F1");
+        assert!(!offset_repicked(Some(&drawn), &offset(curve("l1"), 3.0, "F1")));
+        assert!(offset_repicked(Some(&drawn), &offset(curve("l2"), 2.0, "F1")));
+        assert!(offset_repicked(Some(&drawn), &offset(curve("l1"), 2.0, "F2")));
+        assert!(!same_offset_pick(&drawn.source, &old.source));
+        assert!(!same_offset_pick(&edge(), &edge()));
     }
 }
 

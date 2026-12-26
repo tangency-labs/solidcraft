@@ -53,22 +53,61 @@ pub struct MeetingEdge {
     pub on_own_edge: bool,
 }
 
+/// The piece of its source one curve of a [`FaceOffset`] was offset from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OffsetPiece {
+    /// The edge picked, or a source curve where it lies on the face picked.
+    Picked,
+    /// Another edge the picked one runs on along onto a joined face (its index in the body).
+    Edge(usize),
+    /// A source curve where it lies on a joined face (its index in the body).
+    Face(usize),
+}
+
 /// An offset of a curve along a face (`offset_on_face`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceOffset {
-    /// The offset curve's pieces, each its record curve on its interval, in the source's order.
+    /// The offset curve's pieces, each its record curve on its interval: the picked face's
+    /// source first, then what it runs on along onto the joined faces, each in the source's order.
     pub curves: Vec<(brep::Curve, [f64; 2])>,
+    /// Which piece of the source each of `curves` was offset from, one each: a refresh keeps a
+    /// curve's id only with a curve from the same piece. All [`OffsetPiece::Picked`] where only
+    /// the offset's geodesics went on onto a joined face.
+    pub pieces: Vec<OffsetPiece>,
+    /// Where along its piece of the source each of `curves` was offset from, one each: from and to,
+    /// in mm from the piece's start, and the length of the whole piece (a source's curves one after
+    /// the other). An edge starts where its face's loop comes onto it; from and to are as the edge's
+    /// own curve runs, so from is the larger where the loop runs against it. It tells the curves of
+    /// one piece apart. None where the piece can't be measured.
+    pub spans: Vec<Option<[f64; 3]>>,
+    /// What [`OffsetPiece::Picked`] is here: the edge the offset was taken from, or for source
+    /// curves the face picked. Another pick on the same faces names the same curves by it.
+    pub picked: OffsetPiece,
     /// The largest distance (mm) found between the curves and the ends of geodesics shot between
     /// the ones they were made through: measured, not proved.
     pub deviation: f64,
-    /// The offset was cut where it left the face's boundary.
+    /// The offset was cut where it left the face's boundary (with the faces joined to it across
+    /// smooth edges, their outline).
     pub clipped: bool,
+    /// Where the offset stopped short (#34046), in the face's body's coordinates as `curves`:
+    /// from an edge, the ends of its tangent chain onto the joined faces (an edge with none to
+    /// run on to: its own ends) where a crease, a corner or a branch stopped it, or either side
+    /// of a piece of the chain that could not be offset; and the ends of
+    /// the offset where its geodesics left the faces or their outline cut it.
+    pub stopped_at: Vec<Vec3>,
+    /// Why the offset does not run on everywhere it would, where that is not for want of a face to
+    /// run on to (a crease, a corner and the outline are `stopped_at`): the joined faces could not
+    /// be read, carrying on across them failed (a fold, too many faces, a fit past the tolerance)
+    /// so it stays on one face, or a piece it runs on along was left out. Each with its reason.
+    pub warnings: Vec<String>,
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,
     /// From curves: the side of them that was asked for (before any flip), which
     /// [`OffsetToward::Side`] asks for again wherever the curves go. None from an edge, and where
-    /// a point lies on the left of some of the curves and on the right of others.
+    /// a point lies on the left of some of the curves and on the right of others, or where the side
+    /// of a part of them could not be told. Seen on the face the offset was asked on, whichever of
+    /// the faces joined to it the curves lie on.
     pub side: Option<CurveSide>,
 }
 
@@ -85,7 +124,9 @@ pub enum CurveSide {
 pub enum OffsetToward {
     /// The side of each curve that this point of the face is on.
     Point(Vec3),
-    /// This side of every curve, which stays the same side however the curves move.
+    /// This side of every curve, which stays the same side however the curves move. It is seen on
+    /// the face the offset is asked on; where the curves run on over the faces joined smoothly to
+    /// it, or have moved onto one of them, it is the same side of them there.
     Side(CurveSide),
 }
 

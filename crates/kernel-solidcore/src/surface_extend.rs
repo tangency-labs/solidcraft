@@ -1187,7 +1187,7 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown
 }
 
 /// The faces that share an edge with face `f` of `r`.
-fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
+pub(crate) fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
     r.edges
         .iter()
         .filter(|e| e.uses.iter().any(|u| u.face as usize == f))

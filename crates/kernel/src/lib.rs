@@ -137,8 +137,8 @@ pub use unrouted::{
     inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1,
     loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected, loft_sheet_space_with_rails_joined,
     loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face,
-    offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face,
-    ruled_surface_with, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies,
+    offset_on_face_alone, offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair,
+    replace_matched_face, ruled_surface_with, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies,
     thicken_opposite_sides, touch_on_plane, trim_sheet_keep, untrim,
 };
 
@@ -268,8 +268,8 @@ pub use solidcraft_kernel_api::op_values::{
     CurveCuspHeal, EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal,
     FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, LoopHeal,
     MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode,
-    MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace,
-    RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint,
+    MorphOptions, MorphProjection, OffsetFrom, OffsetPiece, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline,
+    RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint,
     SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// Which side of a curve an offset on a face goes to.

@@ -512,6 +512,22 @@ impl SurfaceEval {
         Some(sideways.length() <= reach)
     }
 
+    /// Whether this surface and `other`, which meet at `p` (within `accept` of each) with one
+    /// tangent plane there, have their normals (`S_u × S_v`) on the same side of it. `None` where
+    /// `p` lies on neither, where one of them has no tangent plane, and where the normals are more
+    /// than 60° off one line: they have no tangent plane in common then.
+    pub fn normals_agree(&self, other: &SurfaceEval, p: Vec3, accept: f64) -> Option<bool> {
+        let normal = |s: &SurfaceEval| {
+            let [u, v] = s.project(p, None, accept)?;
+            let (_, su, sv) = s.derivs(u, v)?;
+            let n = su.cross(sv);
+            let length = n.length();
+            (length > 0.0 && length.is_finite()).then(|| n * (1.0 / length))
+        };
+        let along = normal(self)?.dot(normal(other)?);
+        (along.abs() >= 0.5).then_some(along > 0.0)
+    }
+
     /// [`SurfaceEval::project`] with the search grid of a spline or revolution kept in `starts`
     /// ([`uv::project_with`]), which must serve this surface only.
     pub fn project_with(

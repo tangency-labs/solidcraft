@@ -2857,6 +2857,35 @@ fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
     }
 }
 
+/// Two surfaces that touch say whether their normals point the same way. The cylinder of radius 2
+/// about z is touched along x = 2 by the plane through (2, 0, 0) spanned by y and z, whose normal
+/// y × z = x is the cylinder's there; spanned by z and y it is -x. The plane x = 0 crosses the
+/// cylinder at (0, 2, 0), its normal square to the cylinder's: no tangent plane in common.
+#[test]
+fn surfaces_that_touch_say_whether_their_normals_agree() {
+    let frame = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    };
+    let cylinder = SurfaceEval::new(&Surface::Cylinder { frame, radius: 2.0 }).unwrap();
+    let plane = |x: f64, u_axis: [f64; 3], v_axis: [f64; 3]| {
+        SurfaceEval::new(&Surface::Plane {
+            origin: [x, 0.0, 0.0],
+            u_axis,
+            v_axis,
+        })
+        .unwrap()
+    };
+    let (y, z) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = Vec3::new(2.0, 0.0, 0.0);
+    let agree = |s: &SurfaceEval, p: Vec3| cylinder.normals_agree(s, p, 1e-9);
+    assert_eq!(agree(&cylinder, at), Some(true));
+    assert_eq!(agree(&plane(2.0, y, z), at), Some(true));
+    assert_eq!(agree(&plane(2.0, z, y), at), Some(false));
+    assert_eq!(agree(&plane(0.0, y, z), Vec3::new(0.0, 2.0, 0.0)), None);
+}
+
 /// A point off a surface along its normal has its foot where it left it; one moved sideways as
 /// well (by 0.5, far past the 1e-9 reach) has not, so a projection clamped onto a boundary is
 /// told from a true foot. Read on a cylinder at a general (u, v): the normal there is
