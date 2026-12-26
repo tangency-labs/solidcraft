@@ -123,6 +123,8 @@ use crate::kernel::Kernel;
 use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::knots::Side;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face_p2;
@@ -494,8 +496,12 @@ impl FilletCorner {
         // of revolution whose generator is not a circle arc, `extended_sides` leaves the
         // sides around the axis untouched (`SideExtension::AroundAxis`), so widen its
         // angular sweep around the axis before extending along the generator.
-        let new_analytic_surface =
-            extend_concave_side_surface(k, side_surface, [pnt_l, pnt_s], 10.0 * gap_dist)?;
+        let new_analytic_surface = extend_concave_side_surface(
+            k,
+            side_surface,
+            [pnt_l, pnt_s],
+            GAP_SIDE_REACH * gap_dist,
+        )?;
 
         // pAdjustVert comes in with two mates, in the common face: the other ends of its
         // SM_FE_CROSS_SECTION FilletEdges. Each cross section's fillet geometry (its edge
@@ -613,6 +619,103 @@ impl FilletCorner {
 
         Ok(())
     }
+
+    /// Not upstream (tangency-labs/solidcraft#39736): the side face of a mitre's gap
+    /// ([`FilletCorner::bevel_gap_patch`]) continued straight along its end tangents
+    /// ([`Continuity::Ruled`](crate::surface::extend::Continuity::Ruled)), and that face, for
+    /// the side cut `cut` that failed on the surface `extended_surfaces` holds.
+    ///
+    /// The rounds are traced on offsets of the faces, and an offset surface carries a
+    /// free-form base on straight ([`crate::surface::offset_surface`]). The mitre's end, where
+    /// the smaller round's rail meets the larger round past the side edge, lies on that
+    /// continuation. [`FilletCorner::adjust_concave_corner_topology`] mirrors the face instead
+    /// (`Continuity::Tangent`), which leaves the straight one with the square of the distance:
+    /// at the foot of a curved, leaning blade the end stood 1.6e-4 off it at a radius of 0.3,
+    /// and the cut had no curve through its ends.
+    ///
+    /// `None`, and the cut's failure stands, for any other edge or corner, for an end not
+    /// placed yet, for a face that both continue alike (a cylinder, cone, sphere, torus or
+    /// revolved circle, as itself), for one that cannot be continued straight, and unless the
+    /// end is farther than the corner's tolerance from the surface the cut failed on and
+    /// within it of the straight one.
+    ///
+    /// # Errors
+    /// Those of the topology reads, of the drops and of the extension.
+    pub(crate) fn straight_gap_side(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        pseudo: &FilletBrep,
+        cut: EdgeId,
+        extended_surfaces: &BTreeMap<FaceId, Surface>,
+    ) -> Result<Option<(FaceId, Surface)>> {
+        if !self.bevel_gap_patch
+            || pseudo.fillet_edge(cut)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace
+        {
+            return Ok(None);
+        }
+        let Some(face) = pseudo.fillet_edge(cut)?.original_face() else {
+            return Ok(None);
+        };
+        let (Some(mirrored), Some(own)) = (
+            extended_surfaces.get(&face),
+            target.face(face)?.surface.as_ref(),
+        ) else {
+            return Ok(None);
+        };
+        // the mitre's end, and the gap along the side edge between the two rails
+        let mut mitre_end = None;
+        for v in edge_ends(pseudo, cut)?.into_iter().flatten() {
+            let record = pseudo.fillet_vertex(v)?;
+            if record.fillet_vertex_type() == FilletVertexType::FilletXFillet
+                && record.is_processed()
+            {
+                mitre_end = Some(pseudo.vertex_point(v)?);
+            }
+        }
+        let mut gap = None;
+        for &e in &self.edges {
+            if pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::OnEdge {
+                if let [Some(a), Some(b)] = edge_ends(pseudo, e)? {
+                    gap = Some(pseudo.vertex_point(a)?.distance(pseudo.vertex_point(b)?));
+                }
+            }
+        }
+        let (Some(end), Some(gap)) = (mitre_end, gap) else {
+            return Ok(None);
+        };
+        let holds_end = |surface: &Surface| -> Result<bool> {
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let foot =
+                surface.drop_point::<NoObject>(k, end, &domain, &DropPointOptions::default())?;
+            Ok(foot.success
+                && surface.evaluate_point(k, foot.result_uv)?.distance(end) <= self.approx_tol_3d)
+        };
+        let own = own.copy_and_add_analytics(k)?;
+        if crate::surface::offset_surface::closed_turn(k, &own)?.is_some() || holds_end(mirrored)? {
+            return Ok(None);
+        }
+        let straight = match own.extended_sides(
+            k,
+            &crate::surface::side::BoxSide::ALL,
+            crate::surface::extend::Continuity::Ruled,
+            GAP_SIDE_REACH * gap,
+        ) {
+            Err(SolidError::ExtendRefused { .. }) => return Ok(None),
+            extended => extended?.surface,
+        };
+        Ok(holds_end(&straight)?.then_some((face, straight)))
+    }
+}
+
+/// How far a concave corner's side face is extended past its sides, in lengths of the gap
+/// between the two rails on the side edge (upstream's factor).
+const GAP_SIDE_REACH: f64 = 10.0;
+
+/// The start and end vertices of fillet edge `e`.
+fn edge_ends(pseudo: &FilletBrep, e: EdgeId) -> Result<[Option<VertexId>; 2]> {
+    let (start, end) = edge::start_end_vertices(pseudo.brep(), e)?;
+    Ok([start, end])
 }
 
 /// Extends a concave corner's side surface past every side of its natural domain by

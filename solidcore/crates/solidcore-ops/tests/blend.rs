@@ -44712,3 +44712,141 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// #39736: a curved blade that leans, on a cone: the foot of its inner end and the foot of the
+/// side that leans away, rounded together. Their rails meet the upright edge between them at
+/// two heights, and the patch that closes the gap was cut on the blade's side continued as its
+/// mirror image, off the straight continuation the rounds run on. Each round alone, and the
+/// inner end with the other side, always built.
+#[test]
+fn issue_39736_two_feet_of_a_leaning_curved_blade_rounded_together() {
+    use solidcore_ops::sweep::{loft, revolve};
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+
+    let outline = |points: &[[f64; 3]], scale: f64| -> Vec<Curve> {
+        let at = |i: usize| points[i % points.len()].map(|c| c * scale);
+        (0..points.len())
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect()
+    };
+    // `lean` is the way the blade leans, 1 or -1
+    let part = |scale: f64, lean: f64| -> Body {
+        let half_hub = [
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [8.0, 0.0, 30.0],
+            [0.0, 0.0, 30.0],
+        ];
+        let hub = revolve(
+            &outline(&half_hub, scale),
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            2.0 * PI,
+            true,
+        )
+        .unwrap();
+        // a section 2 wide at the distance y from the axis, its top moved over by `over`
+        let section = |y: f64, [low, high]: [f64; 2], over: f64| {
+            let over = over * lean;
+            let corners = [
+                [1.0, y, low],
+                [-1.0, y, low],
+                [-1.0 - over, y, high],
+                [1.0 - over, y, high],
+            ];
+            outline(&corners, scale)
+        };
+        let blade = loft(
+            &[
+                section(10.0, [0.0, 34.0], 10.0),
+                section(20.0, [0.0, 28.0], 4.0),
+                section(38.0, [-4.0, 8.0], 0.0),
+            ],
+            2,
+            true,
+        )
+        .unwrap();
+        boolean(hub, blade, BooleanOp::Union).unwrap().unwrap()
+    };
+    // the foot edges: of the inner end, and of the sides at -X and +X, by their middles
+    let feet = |b: &Body, scale: f64| -> [usize; 3] {
+        let order = b.own_order();
+        let samples = b.edge_samples(&order, &[0.0, 0.25, 0.5, 1.0]).unwrap();
+        let foot = |p: &[f64; 3]| {
+            let [x, y, z] = p.map(|c| c / scale);
+            (z - (37.5 - 0.9375 * x.hypot(y))).abs() < 1e-3
+        };
+        let on_foot: Vec<(usize, [f64; 3])> = (0..samples.len())
+            .filter(|&e| samples[e].len() == 4 && samples[e].iter().all(foot))
+            .map(|e| (e, samples[e][2].map(|c| c / scale)))
+            .collect();
+        let end = on_foot
+            .iter()
+            .find(|(_, p)| (p[1] - 10.0).abs() < 1e-6)
+            .unwrap()
+            .0;
+        let mut sides: Vec<_> = on_foot
+            .iter()
+            .filter(|(_, p)| p[1] > 12.0 && p[1] < 37.0)
+            .collect();
+        sides.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        assert_eq!(sides.len(), 2, "{on_foot:?}");
+        [end, sides[0].0, sides[1].0]
+    };
+
+    for (scale, lean, sizes) in [
+        (1.0, 1.0, &[0.15, 0.8][..]),
+        (1.0, -1.0, &[0.3]),
+        (1000.0, 1.0, &[0.3]),
+    ] {
+        let base = part(scale, lean);
+        let [end, low_x, high_x] = feet(&base, scale);
+        // the side the blade leans to, and the one it leans away from
+        let (under, over) = if lean > 0.0 {
+            (low_x, high_x)
+        } else {
+            (high_x, low_x)
+        };
+        let before = volume(&base);
+        // the volume the rounds of `edges` add, over the scale's cube and the radius squared
+        let added = |edges: &[usize], r: f64| -> f64 {
+            let case = format!("scale={scale} lean={lean} edges={edges:?} r={r}");
+            let b = base.copy().unwrap();
+            let radii = vec![r * scale; edges.len()];
+            let report = blend(&b, Blend::Round, edges, &radii, &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(report.holes.is_empty(), "{case}: {report:?}");
+            assert!(report.dropped.iter().all(|d| !d), "{case}: {report:?}");
+            let check = b.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{case}: {}", check.text);
+            (volume(&b) - before) / scale.powi(3) / (r * r)
+        };
+        // sizes that built before at scale 1, where the gap is too small to matter
+        let (small, next) = (added(&[end, under], 0.05), added(&[end, under], 0.1));
+        for &r in sizes {
+            let two = added(&[end, under], r);
+            // along a foot the volume is near the square of the radius, and what is left is
+            // near a straight line in it
+            let line = small + (next - small) * (r - 0.05) / 0.05;
+            assert!(
+                (two - line).abs() < 2e-2 * r,
+                "scale={scale} lean={lean} r={r}: {two}, want about {line}"
+            );
+            if scale > 1.0 {
+                continue; // the pair is enough there
+            }
+            // the two corners are apart, so all three rounds add what the pairs do, less the
+            // end's round counted twice
+            let three = added(&[end, low_x, high_x], r);
+            let pairs = two + added(&[end, over], r) - added(&[end], r);
+            assert!(
+                (three - pairs).abs() < 1e-5,
+                "scale={scale} lean={lean} r={r}: {three}, want {pairs}"
+            );
+        }
+    }
+}
