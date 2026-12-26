@@ -390,7 +390,7 @@ fn a_follower_goes_along_when_the_part_the_cam_turns_on_is_moved() {
     let s = cam_on_a_bearing();
     let st = s.model.state();
     let x =
-        |doc: &solidcraft_doc::Document, name: &str| doc.occurrences.iter().find(|o| o.id == occ(&s, name)).map_or(f64::NAN, |o| o.transform[0][3]);
+        |doc: &solidcraft_doc::Document, name: &str| doc.occurrences.iter().find(|o| o.id == occ(&s, name)).map_or(f64::NAN, |o| o.transform[3][0]);
     let mut pose = (*s.doc).clone();
     let r = solidcraft_doc::joints::Reach {
         occurrence: occ(&s, "Bearing"),
