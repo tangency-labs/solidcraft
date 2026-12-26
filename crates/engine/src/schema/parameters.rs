@@ -714,9 +714,13 @@ pub struct ParamListKeys {
     pub favorites: Option<bool>,
     /// Which parameters, ignoring case: `all`, `user`, `sketch` (dimensions), `driven` (read-only
     /// driven sketch dimensions), `feature` (inputs), `model` (every one but the user's) or
-    /// `favorites`. Anything else lists all. Default: all.
+    /// `favorites`. Anything else is refused (to find parameters by name, use `name`). Default: all.
     #[serde(default, deserialize_with = "list_filter")]
     pub filter: Option<String>,
+    /// Only the parameters whose name contains this text, ignoring case (`tip` finds `tip_len` and
+    /// `Tip_d`). Applies on top of `filter`. Default: every name.
+    #[serde(default, deserialize_with = "list_name")]
+    pub name: Option<String>,
 }
 
 fn list_favorites<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -729,6 +733,10 @@ fn list_favorites<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Er
 
 fn list_filter<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     text_or_null(d, "`filter` must be text")
+}
+
+fn list_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    text_or_null(d, "`name` must be text")
 }
 
 /// `parameters.list`'s parameters: [`ParamListKeys`], with `filter` left unread when

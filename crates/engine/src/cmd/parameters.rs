@@ -68,7 +68,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ParamListResult>)
         .params(
-        "include_user_groups?: bool, favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
+        "include_user_groups?: bool, favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites, \
+         name?: text the name contains (ignoring case) → parameters (name, expression, unit, value (mm/deg in every \
          reply), display_value (in its own unit), source, feature/input, comment, favorite, uses, used_by, read_only, error) and cycles",
     ),
     CommandSpec::new("parameters.add", "Add User Parameter", crate::checked!("parameters.add", add))
@@ -774,13 +775,35 @@ fn switch_by_rules(s: &mut Session, before: &std::collections::BTreeMap<String, 
         .collect()
 }
 
+/// The values `parameters.list`'s `filter` takes, lower case.
+const LIST_FILTERS: &[&str] = &["all", "user", "sketch", "driven", "feature", "model", "favorites", "favourites", "favorite"];
+
+/// `text` in lower case, one character at a time: `str::to_lowercase` writes a Greek capital sigma
+/// otherwise at the end of a word, so a name would not contain its own first part.
+fn lower_each(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.list";
     let filter = match (bool_(p, "favorites"), str_(p, "filter")) {
         (Some(true), _) => "favorites".to_string(),
-        (_, Some(f)) => f.to_ascii_lowercase(),
+        (_, Some(f)) if !f.trim().is_empty() => f.trim().to_ascii_lowercase(),
         _ => "all".to_string(),
     };
+    if !LIST_FILTERS.contains(&filter.as_str()) {
+        // A name given as the filter used to list every parameter, unasked (a 100 KB reply on a
+        // design with 300 of them).
+        return Err(bad(
+            cmd,
+            format!(
+                "unknown `filter` `{}`: use all, user, sketch, driven, feature, model or favorites; to find parameters by name, \
+                 give `name` (the text the name contains)",
+                str_(p, "filter").unwrap_or_default()
+            ),
+        ));
+    }
+    let name = str_(p, "name").map(lower_each).filter(|n| !n.is_empty());
     let live_driven = s.model.state().driven_params();
     let mut rows: Vec<solidcraft_doc::ParamRow> = s
         .doc
@@ -792,6 +815,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             "model" => r.source != "user",
             _ => true,
         })
+        .filter(|r| name.as_deref().is_none_or(|n| lower_each(&r.name).contains(n)))
         .collect();
     // Favourites first; otherwise the table order (user, sketch, feature).
     rows.sort_by_key(|r| !r.favorite);

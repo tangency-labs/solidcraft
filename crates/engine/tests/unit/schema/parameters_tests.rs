@@ -22,7 +22,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ParamChangeParams>(),
         &["changes", "comment", "delete", "expression", "favorite", "name", "new_name", "unit", "value"],
     );
-    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter", "include_user_groups"]);
+    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter", "include_user_groups", "name"]);
     assert_keys(input_schema_for::<ParamUsersParams>(), &["name"]);
     assert_keys(input_schema_for::<ParamGraphParams>(), &[]);
     assert_keys(input_schema_for::<ParamExportParams>(), &["format", "include_model", "path"]);
@@ -431,7 +431,7 @@ fn the_parameter_commands_reply_with_their_schemas() {
         json!({"filter": "feature"}),
         json!({"filter": "sketch"}),
         json!({"filter": "model"}),
-        json!({"filter": "bogus"}),
+        json!({"name": "h"}),
     ] {
         let r = run("parameters.list", p);
         matches(output_schema_for::<ParamListResult>(), "parameters.list", &r);
@@ -504,6 +504,10 @@ fn the_parameter_commands_reply_with_their_schemas() {
     let r = run("parameters.complete", json!({"prefix": "p"}));
     assert!(r["suggestions"].as_array().is_some_and(|a| a.iter().any(|c| c["kind"] == "constant")), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
+
+    // A filter it doesn't know is refused, not answered with the whole list.
+    let refused = s.execute("parameters.list", &json!({"filter": "bogus"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("unknown `filter` `bogus`"), "{refused}");
 }
 
 /// The objects of `v` and of everything in it that have `key` among their `properties`.

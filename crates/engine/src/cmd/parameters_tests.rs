@@ -3123,6 +3123,45 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
 
+/// `parameters.list {name}` lists the parameters whose name contains the text, ignoring case, on
+/// top of `filter`. A `filter` it doesn't know is refused, naming the values it takes and `name`:
+/// before, `filter: "tip"` listed every parameter (S-43: 294 of them, 108 KB, for one name).
+#[test]
+fn list_finds_parameters_by_name_and_refuses_an_unknown_filter() {
+    let mut s = Session::default();
+    for (name, expression) in [("tip_len", "30 mm"), ("Tip_d", "4 mm"), ("wall", "2 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    let names = |l: &Value| -> Vec<String> {
+        let mut n: Vec<String> = l["parameters"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+        n.sort();
+        n
+    };
+    let tip = run(&mut s, "parameters.list", json!({"name": "TIP"}));
+    assert_eq!(names(&tip), ["Tip_d", "tip_len"], "{tip}");
+    assert_eq!(tip["count"], 2, "{tip}");
+    let user_tip = run(&mut s, "parameters.list", json!({"filter": "user", "name": "len"}));
+    assert_eq!(names(&user_tip), ["tip_len"], "{user_tip}");
+    let all = run(&mut s, "parameters.list", json!({}));
+    assert!(all["count"].as_u64().unwrap() >= 3, "{all}");
+    assert_eq!(run(&mut s, "parameters.list", json!({"name": ""}))["count"], all["count"]);
+    assert_eq!(run(&mut s, "parameters.list", json!({"filter": ""}))["count"], all["count"]);
+    assert_eq!(run(&mut s, "parameters.list", json!({"name": "nothing like it"}))["count"], 0);
+    // A capital sigma at the end of the text finds the one inside a name.
+    run(&mut s, "parameters.add", json!({"name": "ΟΔΟΣΑ", "expression": "1 mm"}));
+    let greek = run(&mut s, "parameters.list", json!({"name": "ΟΔΟΣ"}));
+    assert_eq!(names(&greek), ["ΟΔΟΣΑ"], "{greek}");
+
+    let e = err(&mut s, "parameters.list", json!({"filter": "tip"}));
+    assert!(e.contains("unknown `filter` `tip`") && e.contains("favorites") && e.contains("`name`"), "{e}");
+    // Every value the filter takes, in any case and with a space beside it, still lists.
+    for filter in ["all", "ALL ", "USER", " user", "sketch", "driven", "feature", "model", "favorites", "Favourites", "favorite"] {
+        run(&mut s, "parameters.list", json!({"filter": filter}));
+    }
+    // `favorites: true` doesn't read `filter`, as before.
+    run(&mut s, "parameters.list", json!({"favorites": true, "filter": "tip"}));
+}
+
 /// The JSON path of every negative zero in `v`.
 fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
     match v {
