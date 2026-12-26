@@ -45,6 +45,7 @@ use super::edge_ride::{edge_ride, ride_beyond};
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{CornerLookup, FilletBrep, FilletGeomType};
+use crate::blend::fillet_geom::p6::rail_end_inside_body;
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover_at, FilletSolver, FilletSolverOps,
 };
@@ -544,6 +545,7 @@ fn leaves_past_an_end(
     rail_param: f64,
     leave: &PointClassification<FilletClassObject>,
     run_on: &[RunOnEdge],
+    inside_body: [bool; 2],
 ) -> Result<bool> {
     let fil_edge = filleted_edge(solver, target)?;
     // `NER(pEdgeCurve)` before either test
@@ -554,8 +556,49 @@ fn leaves_past_an_end(
         return Ok(true);
     }
 
-    // On or beyond the cross section at an end.
-    Ok(beyond_end_section(solver, k, target, rail, rail_param)?.is_some())
+    // On or beyond the cross section at an end, where the corner there trims the rail; not where
+    // the rail runs on inside the body from here to that corner's own end of it
+    Ok(beyond_end_section(solver, k, target, rail, rail_param)?
+        .is_some_and(|end| inside_body.get(end) != Some(&true)))
+}
+
+/// Not upstream (SolidCraft #39694): for each end of the filleted edge (0 its start vertex, 1 its
+/// end vertex) whether the End there ends `rail` inside the body, on its side edge's line carried
+/// on into a wall ([`rail_end_inside_body`]). The rail leaves its face at that wall's foot, which
+/// can lie past the end's cross section where the side edge is not square to the filleted edge:
+/// the corner does not trim it there, the wall does.
+///
+/// # Errors
+/// Those of the topology and corner lookups and of the test.
+fn ends_inside_body(
+    k: &Kernel,
+    target: &mut Brep,
+    fillets: &FilletBrep,
+    corners: CornerLookup<'_>,
+    fil_edge: EdgeId,
+    rail: EdgeId,
+) -> Result<[bool; 2]> {
+    let (fil_start, fil_end) = edge::start_end_vertices(target, fil_edge)?;
+    let mut found = [false; 2];
+    if fil_start == fil_end {
+        return Ok(found);
+    }
+    let (start, end) = edge::start_end_vertices(fillets.brep(), rail)?;
+    for rail_end in [start, end].into_iter().flatten() {
+        let Some(corner) = fillets.fillet_vertex(rail_end)?.fillet_corner() else {
+            continue;
+        };
+        let corner = corners.corner(corner)?;
+        let Some(at) = corner.filleted_vertex() else {
+            continue;
+        };
+        for (slot, vertex) in found.iter_mut().zip([fil_start, fil_end]) {
+            if vertex == Some(at) && !*slot {
+                *slot = rail_end_inside_body(k, target, fillets, corner, rail_end)?;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The edge of the rail's face on which the End at an end of the filleted edge found the rail's
@@ -1236,6 +1279,10 @@ impl FilletSolver {
                     Some(e) => run_on_edges(target, fillets, context.corners(), e, rail)?,
                     None => Vec::new(),
                 };
+                let inside_body = match filleted {
+                    Some(e) => ends_inside_body(k, target, fillets, context.corners(), e, rail)?,
+                    None => [false; 2],
+                };
                 // the same edges for a run that comes back onto the face, which has crossed a gap
                 // in it: none where the round is to run on past the gap
                 let across_gap: &[RunOnEdge] = if runs_on_past_gaps { &[] } else { &run_on };
@@ -1313,6 +1360,7 @@ impl FilletSolver {
                             d,
                             point,
                             &run_on,
+                            inside_body,
                         )
                     };
                     if closed_rail {

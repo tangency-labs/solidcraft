@@ -395,6 +395,48 @@ fn crease_meets(
     Ok(found.map(|(_, p)| p))
 }
 
+/// Whether edge `e` of `sheet` runs along one of `creases` (its ends and its middle within `tol`):
+/// an edge the sheet was split at (not upstream, #39694). It lies on the crease's face, and only
+/// comes near another: a round that a wall cuts just before its rail has its crease a hair off the
+/// face it rolls on (by the square of what is left of it over twice its radius), nearer than the
+/// distance a rail is taken to be on its face at. Taken for a rail there, it would lay a second
+/// face, thin as that hair, over the wall's foot.
+///
+/// # Errors
+/// Those of the edge's lookups, the evaluation and the drop.
+fn runs_along_a_crease(
+    k: &Kernel,
+    sheet: &Brep,
+    e: EdgeId,
+    creases: &[Curve],
+    tol: f64,
+) -> Result<bool> {
+    if creases.is_empty() {
+        return Ok(false);
+    }
+    let curve = edge_curve(k, sheet, e)?;
+    let ivl = curve.natural_interval();
+    let at = [
+        curve.evaluate_point(k, ivl.min())?,
+        curve.evaluate_point(k, ivl.evaluate(0.5))?,
+        curve.evaluate_point(k, ivl.max())?,
+    ];
+    for c in creases {
+        let domain = c.natural_interval();
+        let mut along = true;
+        for p in at {
+            along = matches!(drop_on(k, c, &domain, p)?, Some((_, dist)) if dist <= tol);
+            if !along {
+                break;
+            }
+        }
+        if along {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The piece of `curve` that runs from `from` to `to` (each dropped onto it), reversed
 /// when they run against its parameter. `None` when either does not drop onto it, or
 /// both drop to one parameter (no piece between them).
@@ -3383,6 +3425,8 @@ impl FilletSession<'_> {
         let mut edge_creases: Vec<Curve> = Vec::new();
         // #17633: each such crease with the face it crosses
         let mut face_creases: Vec<(FaceId, Curve)> = Vec::new();
+        // #39694: the creases the sheet is split along
+        let mut split_creases: Vec<Curve> = Vec::new();
         let mut continued_walls: BTreeMap<FaceId, BTreeSet<EdgeId>> = BTreeMap::new();
         let mut continued_wall_geoms: BTreeMap<FaceId, ContinuedWall> = BTreeMap::new();
         let mut all_obstacle_walls: BTreeSet<FaceId> = BTreeSet::new();
@@ -3694,6 +3738,9 @@ impl FilletSession<'_> {
                         &mut meet_splits,
                     )?;
                 }
+                for c in pieces.iter().skip(before) {
+                    split_creases.push(c.copy(k)?);
+                }
                 if pieces.len() > before {
                     // A face past a cliff meets the face the rail leaves (one the blend
                     // rolls on) at a sharp edge. One that runs on from it tangentially (a
@@ -3906,6 +3953,20 @@ impl FilletSession<'_> {
             }
             lamina_edges = kept_lamina;
         }
+        // #39694: the faces each edge the sheet was split at runs beside, not on
+        let mut runs_beside: BTreeSet<(EdgeId, FaceId)> = BTreeSet::new();
+        for &e in &lamina_edges {
+            if !runs_along_a_crease(k, &sheet, e, &split_creases, tol)? {
+                continue;
+            }
+            for &f in &target_faces {
+                if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?
+                    && !edge_on_surface(k, &sheet, e, self.objects.target, f, tol)?
+                {
+                    runs_beside.insert((e, f));
+                }
+            }
+        }
         // #18646: a rail on a face of its own blended edge extends only that edge's faces.
         // Matching another face's surface does not make that face a support of this round,
         // whether the faces share a surface or merely meet along the rail. Creases and
@@ -3914,6 +3975,9 @@ impl FilletSession<'_> {
         for &e in &lamina_edges {
             let mut on = Vec::new();
             for &f in &target_faces {
+                if runs_beside.contains(&(e, f)) {
+                    continue;
+                }
                 let on_wall = match continued_wall_geoms.get(&f) {
                     Some(wall) => edge_on_continued_wall(k, &sheet, e, wall, on_tol)?,
                     None => edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?,
@@ -4059,7 +4123,9 @@ impl FilletSession<'_> {
         for &f in &target_faces {
             let mut on = Vec::new();
             for &e in &lamina_edges {
-                if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)? {
+                if !runs_beside.contains(&(e, f))
+                    && edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?
+                {
                     on.push(edge_curve(k, &sheet, e)?);
                 }
             }
@@ -4255,7 +4321,11 @@ impl FilletSession<'_> {
                 along_one = best <= on_tol;
                 worst = smos_max(worst, best);
             }
-            if along_one {
+            // #39694: nor to an edge farther off than `tol` where the sheet was split beside it: the
+            // split's own imprint is its edge there, and a wider sewing would close up the hair
+            // between the two
+            let split_beside = runs_beside.iter().any(|&(edge, _)| edge == e);
+            if along_one && !(split_beside && worst > tol) {
                 sew_tol = smos_max(sew_tol, smos_min(on_tol, 2.0 * worst));
             }
         }
