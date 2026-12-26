@@ -106,6 +106,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "symmetric",
             "thickness",
+            "thickness2",
             "touching",
             "whole_curves",
         ],

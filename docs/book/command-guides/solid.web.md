@@ -12,6 +12,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | --- | --- | --- |
 | Curves | The open sketch lines, one wall per line. | Two crossing lines over a pocket. |
 | Direction | In plane: each wall fills within the sketch plane, Thickness across the plane. Normal: each wall grows along the sketch's normal, Thickness across its line. | Normal for walls standing in a pocket. |
+| Wall Location | Center splits the total thickness equally. Two Sides sets a distance on each side. In plane, the first side follows the sketch normal. With Normal, the first side is inside a bend, or left of a straight line as drawn. | Keep an existing sketch and place 1 mm on one side and 2 mm on the other. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick each wall is. It starts at 2 mm. | 0.080 in for the ribs of a lightened pocket. |
 | Depth | How far each wall fills from the sketch. Empty means to the next face of the part. | Leave it empty to run the walls down to the floor. |

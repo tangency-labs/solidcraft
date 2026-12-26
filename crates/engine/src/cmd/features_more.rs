@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); thickness2? (with two distances, thickness is the first side and thickness2 the other; otherwise centered); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; thickness2? (with two distances, thickness is the first side and thickness2 the other; otherwise centered); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -341,6 +341,15 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     }
     let thickness = req_expr(cmd, p, "thickness")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
+    // Given as no number or expression (past 1e9, `true`, a list), it is refused, never read as left out.
+    let thickness2 = match p.get("thickness2") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let other = req_expr(cmd, p, "thickness2")?;
+            check_expr(s, &other, Kind::Length, cmd, "thickness2")?;
+            Some(other)
+        }
+    };
     let depth = super::features::optional_expr(p, "depth", cmd)?;
     if let Some(d) = &depth {
         check_expr(s, d, Kind::Length, cmd, "depth")?;
@@ -376,6 +385,29 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`copies_keep_side` must be true or false"))?,
     };
+    // Older editors preserve thickness2 but cannot rewrite its expression when a
+    // stored user parameter is renamed. Keep such expressions on a model dimension
+    // they already update, just as for driven sketch dimensions.
+    let thickness2 = if let Some(e) = thickness2 {
+        let refs = solidcraft_doc::expr::references(&e);
+        if refs.iter().any(|name| s.doc.param(name).is_some_and(|p| !p.model)) {
+            // Bare terms in a formula (gap + 1) take the parameter's unit.
+            let unit = typed_length_unit(s);
+            let existing = s.redefining.and_then(|id| s.doc.rib_second_dimension(id)).map(|p| p.name.clone());
+            let name = match existing {
+                Some(name) if !refs.contains(&name) => {
+                    s.doc_mut().set_param(&name, &e, Some(&unit), None)?;
+                    name
+                }
+                _ => s.doc_mut().new_model_param(&e, &unit)?,
+            };
+            Some(name.into())
+        } else {
+            Some(e)
+        }
+    } else {
+        None
+    };
     let new_body = match p.get("operation") {
         None => false,
         Some(Value::String(op)) if op.eq_ignore_ascii_case("join") => false,
@@ -388,12 +420,13 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         p,
         FeatureKind::Rib {
             new_body,
+            draft,
+            pull,
             sketch: SketchId(sketch),
             curves,
             thickness,
+            thickness2,
             depth,
-            draft,
-            pull,
             flip,
             web,
             normal,

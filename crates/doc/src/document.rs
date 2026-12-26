@@ -3056,6 +3056,10 @@ pub enum FeatureKind {
         curves: Vec<String>,
         #[walk(length = "Thickness")]
         thickness: Expr,
+        /// With two distances, thickness is the first side and thickness2 the other.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Thickness 2", after = depth)]
+        thickness2: Option<Expr>,
         /// Depth from the curves; `None` = to the next face of the body.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
@@ -11302,6 +11306,19 @@ impl Document {
         #[cfg(test)]
         crate::params::param_rows_tests::count_param_search();
         self.params.iter().find(|p| p.name == name)
+    }
+
+    /// A Rib or Web stores its second formula in a model parameter so older
+    /// editors can rename its inputs. Only the wall's own parameter can be
+    /// expanded or edited in place. A shared dimension stays a reference.
+    pub fn rib_second_dimension(&self, id: u64) -> Option<&Param> {
+        let wall = self.feature(id)?;
+        let FeatureKind::Rib { thickness2: Some(second), .. } = &wall.kind else { return None };
+        let p = self.param(second).filter(|p| p.model)?;
+        match self.param_users(&p.name).as_slice() {
+            [crate::ParamUser::Parameter { name }] if wall.param_names.contains(name) => Some(p),
+            _ => None,
+        }
     }
 
     /// Why a name cannot be a parameter name (None = fine).

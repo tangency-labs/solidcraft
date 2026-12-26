@@ -546,6 +546,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// A rib (one wall along open curves) or a web (a wall per curve).
             Rib {
                 new_body: bool,
+                two_sides: bool,
+                thickness2: String,
                 web: bool,
                 thickness: String,
                 depth: String,
@@ -1811,6 +1813,8 @@ impl Dialog {
             "solid.rib" | "solid.web" => Dialog::new(
                 Kind::Rib {
                     new_body: false,
+                    two_sides: false,
+                    thickness2: length_default(s, "1"),
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
                     depth: String::new(),
@@ -12963,7 +12967,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { new_body, web, thickness, depth, draft, pull, flip, normal, extend, symmetric } => {
+        Kind::Rib { new_body, draft, pull, web, two_sides, thickness2, thickness, depth, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -12973,6 +12977,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             if *symmetric {
                 p["symmetric"] = json!(true);
+            }
+            if *two_sides {
+                p["thickness2"] = json!(thickness2);
             }
             put(&mut p, &[("depth", depth), ("draft", draft)]);
             if !draft.trim().is_empty() && !pull.trim().is_empty() {
@@ -17591,9 +17598,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { new_body, draft, pull, sketch, curves, thickness2, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
+                two_sides: thickness2.is_some(),
+                thickness2: s
+                    .doc
+                    .rib_second_dimension(id)
+                    .map(|p| p.expr.clone())
+                    .or_else(|| thickness2.as_deref().map(|e| shown_expr(e, ValueKind::Length)))
+                    .unwrap_or_else(|| length_default(s, "1")),
                 new_body: *new_body,
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),

@@ -1731,6 +1731,48 @@ fn a_new_rib_starts_with_extend_ends_off() {
     }
 }
 #[test]
+fn rib_and_web_send_both_wall_distances() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        if let Kind::Rib { two_sides, thickness, thickness2, .. } = &mut d.kind {
+            *two_sides = true;
+            *thickness = "1 mm".into();
+            *thickness2 = "2 mm".into();
+        }
+        draw_form(&mut h, &mut d, command);
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p["thickness"], "1 mm");
+        assert_eq!(p["thickness2"], "2 mm");
+
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        if let Kind::Rib { thickness, thickness2, .. } = &mut d.kind {
+            *thickness = "1".into();
+            *thickness2 = "2".into();
+        }
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p["thickness"], "1 in", "{command}");
+        assert_eq!(p["thickness2"], "2 in", "{command}");
+    }
+}
+
+#[test]
+fn rib_and_web_reopen_the_second_formula() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":2})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":12,"name":"Route"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("parameters.add", json!({"name":"gap","expression":"1 mm","unit":"mm"})).unwrap();
+        h.app.run(command, json!({"sketch":"Route","curves":["line"],"direction":"normal","thickness":1,"thickness2":"2 * gap"})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let d = for_feature(&h.app, id, None).unwrap();
+        assert!(matches!(d.kind, Kind::Rib { thickness2, .. } if thickness2 == "2 * gap"), "{command}");
+    }
+}
+
+#[test]
 fn rib_and_web_default_to_join_and_can_keep_a_new_body() {
     let h = Harness::new();
     for command in ["solid.rib", "solid.web"] {

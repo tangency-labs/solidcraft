@@ -10265,6 +10265,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
     doc.add_feature(
         FeatureKind::Rib {
             new_body: false,
+            thickness2: None,
             sketch: crate::SketchId(sk_id),
             curves: vec!["l1".into()],
             thickness: "2 mm".into(),
@@ -10324,6 +10325,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
         .add_feature(
             FeatureKind::Rib {
                 new_body: false,
+                thickness2: None,
                 sketch: crate::SketchId(sk_legacy),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),
@@ -10360,6 +10362,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
         .add_feature(
             FeatureKind::Rib {
                 new_body: false,
+                thickness2: None,
                 sketch: crate::SketchId(sk_web),
                 curves: vec!["l1".into(), "l2".into()],
                 thickness: "2 mm".into(),
@@ -10393,6 +10396,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
         .add_feature(
             FeatureKind::Rib {
                 new_body: false,
+                thickness2: None,
                 sketch: crate::SketchId(sk_depth),
                 curves: vec!["l1".into()],
                 thickness: "2 mm".into(),

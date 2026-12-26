@@ -1202,6 +1202,74 @@ fn rib_meets_a_curved_face_across_its_whole_thickness() {
     assert!(!class([8.25, 6.5, 20.0]));
 }
 
+/// The same wall measured from two sketch planes. The first side points to
+/// positive Y on a +X line in XY, and to negative Y on an XZ side view.
+#[test]
+fn rib_and_web_set_independent_distances_on_both_sides() {
+    for command in ["solid.rib", "solid.web"] {
+        for normal in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":40,"width":20,"height":3,"corner":[0,0,0],"body_name":"Base"}));
+            let (origin, y_dir, points) =
+                if normal { ([0, 0, 15], [0, 1, 0], [[5, 10], [35, 10]]) } else { ([0, 10, 0], [0, 0, 1], [[5, 15], [35, 15]]) };
+            run(&mut s, "sketch.create", json!({"plane":{"origin":origin,"x_dir":[1,0,0],"y_dir":y_dir},"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":points,"ids":["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let direction = if normal { "normal" } else { "in_plane" };
+            let mut p = json!({"sketch":"R","curves":["a"],"direction":direction,"thickness":1,"thickness2":-2});
+            assert!(s.execute(command, &p).is_err());
+            p["thickness2"] = json!("2 mm");
+            run(&mut s, command, p);
+            assert!(rel(volume(&mut s), 40.0 * 20.0 * 3.0 + 30.0 * 3.0 * 12.0) < 1e-8);
+            let bodies = &s.model.state().bodies;
+            let inside = |y| bodies[0].body.classify_point(Vec3::new(15.0, y, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert_eq!(inside(8.5), normal);
+            assert_eq!(inside(11.5), !normal);
+        }
+    }
+}
+
+#[test]
+fn mirrored_rib_reflects_both_side_distances() {
+    let mut s = bracket();
+    run(&mut s, "solid.rib", json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":2,"name":"Wall"}));
+    run(&mut s, "solid.mirror", json!({"features":["Wall"],"plane":{"origin":[0,13,0],"normal":[0,1,0]}}));
+    // The source spans y = 9..12. Its reflection about y = 13 spans y = 14..17.
+    let body = &s.model.state().bodies[0].body;
+    for (y, expected) in [(14.5, solidcraft_kernel::PointClass::Inside), (17.5, solidcraft_kernel::PointClass::Outside)] {
+        assert_eq!(body.classify_point(Vec3::new(10.0, y, 10.0)).unwrap(), expected, "y = {y}");
+    }
+}
+
+#[test]
+fn rib_second_distance_keeps_the_saved_depth_slot() {
+    let mut s = bracket();
+    run(&mut s, "solid.rib", json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":2,"depth":3}));
+    let wall = s.doc.features.last().unwrap();
+    let labels: Vec<_> = wall.kind.inputs().into_iter().map(|(label, _, _)| label).collect();
+    assert_eq!(labels, ["Thickness", "Depth", "Thickness 2"]);
+}
+
+#[test]
+fn rib_second_distance_uses_the_same_inch_formula_as_the_first() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":120,"height":2,"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":12,"name":"Route"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,60],[35,60]],"ids":["line"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "document.units", json!({"units":"in"}));
+        run(&mut s, "parameters.add", json!({"name":"gap","expression":"1 in","unit":"in"}));
+        run(&mut s, command, json!({"sketch":"Route","curves":["line"],"direction":"normal","thickness":"gap + 1","thickness2":"gap + 1"}));
+        let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let st = s.model.state();
+        let body = &st.body("Base").unwrap().body;
+        for y in [60. - 50.8, 60. + 50.8] {
+            assert!(body.face_within(Vec3::new(20., y, 7.), 1e-6).unwrap().is_some(), "{command} at Y={y}");
+        }
+    }
+}
+
 /// The walls end at the top of the unchanged plate. Two crossing walls share the
 /// 2 by 2 square where they intersect, counted only once (#36492).
 #[test]
@@ -1294,6 +1362,62 @@ fn drafted_and_separate_walls_are_saved_together() {
             let actual = body_volume(s, name);
             assert!(rel(actual, expected) < 1e-7, "{name}: {actual} vs {expected}");
         }
+    }
+}
+
+#[test]
+fn rib_second_distance_reuses_and_releases_only_its_own_parameter() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = bracket();
+        s.doc_mut().set_param("gap", "1 mm", Some("mm"), None).unwrap();
+        let mut p = json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":"2 * gap"});
+        run(&mut s, command, p.clone());
+        let id = s.doc.features.last().unwrap().id;
+        let name = s.doc.rib_second_dimension(id).unwrap().name.clone();
+        for factor in [3, 4] {
+            let formula = format!("{factor} * gap");
+            p["thickness2"] = json!(formula);
+            run(&mut s, "timeline.redefine", json!({"feature":id,"command":command,"params":p}));
+            let dim = s.doc.rib_second_dimension(id).unwrap();
+            assert_eq!(dim.name, name);
+            assert_eq!(dim.expr, formula);
+            assert_eq!(s.doc.params.len(), 2);
+            assert!(rel(volume(&mut s), 7500. + 200. * (1. + f64::from(factor))) < 1e-8, "{command}");
+        }
+        let mut shared = Session::new((*s.doc).clone());
+        shared.doc_mut().set_param("other", &name, Some("mm"), None).unwrap();
+        p["thickness2"] = json!(2);
+        let edit = json!({"feature":id,"command":command,"params":p});
+        run(&mut s, "timeline.redefine", edit.clone());
+        assert_eq!(s.doc.params.len(), 1);
+        assert!(s.doc.param(&name).is_none());
+        run(&mut shared, "timeline.redefine", edit);
+        assert_eq!(shared.doc.param(&name).unwrap().expr, "4 * gap");
+    }
+}
+
+#[test]
+fn rib_second_distance_follows_a_parameter_rename_in_an_older_editor() {
+    fn second_distance(doc: &mut solidcraft_doc::Document) -> &mut Option<solidcraft_doc::Expr> {
+        let solidcraft_doc::FeatureKind::Rib { thickness2, .. } = &mut doc.features.last_mut().unwrap().kind else {
+            panic!("expected the last feature to be a Rib or Web");
+        };
+        thickness2
+    }
+
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = bracket();
+        s.doc_mut().set_param("gap", "1 mm", Some("mm"), None).unwrap();
+        run(&mut s, command, json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":"2 * gap"}));
+        // The older editor sees the stored parameters but does not walk thickness2.
+        let mut doc = (*s.doc).clone();
+        let preserved = second_distance(&mut doc).take();
+        doc.rename_param("gap", "clearance").unwrap();
+        doc.set_param("clearance", "1.5 mm", Some("mm"), None).unwrap();
+        *second_distance(&mut doc) = preserved;
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        // Area 200 times (1 + 2 × 1.5), on the 7500 mm³ bracket.
+        assert!(rel(volume(&mut reopened), 8300.0) < 1e-8, "{command}");
     }
 }
 
@@ -1663,6 +1787,23 @@ fn a_mirrored_wall_along_the_normal_goes_to_the_side_the_wall_took() {
         let mut s = normal_wall_between_plates(command, &json!({}));
         run(&mut s, "solid.mirror", json!({"plane": "XY", "features": ["Wall"]}));
         assert!(rel(volume(&mut s), 40800.0) < 1e-7, "{command}: {}", volume(&mut s));
+    }
+}
+
+#[test]
+fn mirrored_normal_walls_keep_both_distances_and_the_growth_side() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = normal_wall_between_plates(command, &json!({"thickness": 1, "thickness2": 2}));
+        run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+        // Both walls reach the upper plate and each adds 20 × (1 + 2) × 10 mm³.
+        assert!(rel(body_volume(&s, "High"), 21200.0) < 1e-7, "{command}");
+        let state = s.model.state();
+        let body = &state.body("High").unwrap().body;
+        // Reflection across YZ leaves the original y range of -2..1 unchanged.
+        for x in [-20.0, 20.0] {
+            let inside = |y| body.classify_point(Vec3::new(x, y, 5.0)).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert!(inside(-1.75) && !inside(1.25), "{command} at x = {x}");
+        }
     }
 }
 

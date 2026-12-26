@@ -1543,6 +1543,7 @@ solid.revolve .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.revolve .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.rib .depth LengthExpr
 solid.rib .thickness LengthExpr
+solid.rib .thickness2 LengthExpr
 solid.scale .about<ScaleAboutParam><GeoRef>.edge Point3
 solid.scale .about<ScaleAboutParam><GeoRef>.face Point3
 solid.scale .about<ScaleAboutParam><GeoRef>.plane<Plane>.origin PointExpr3
@@ -1646,6 +1647,7 @@ solid.vertex_chamfer .distance3 LengthExpr
 solid.vertex_chamfer .vertices<VertexPoints>[] Point3
 solid.web .depth LengthExpr
 solid.web .thickness LengthExpr
+solid.web .thickness2 LengthExpr
 solid.wedge .corner PointExpr3
 solid.wedge .corner<PointExpr3>.x LengthExpr
 solid.wedge .corner<PointExpr3>.y LengthExpr
