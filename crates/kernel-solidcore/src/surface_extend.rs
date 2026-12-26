@@ -2453,7 +2453,7 @@ fn faces_passed_beside(long: &Body, inside: &[Vec3], target: &Body) -> Result<Me
         let mut along = Vec::new();
         for (end, points) in cut_ends(&cut)? {
             along.extend(points);
-            along.extend(places_between(&cut, end, target, &edges)?);
+            along.extend(places_between(&cut, end, target, &edges, f64::INFINITY)?);
         }
         if nearest_faces_of(target, &along, tol)?.iter().any(|n| n.contains(&face)) {
             passed.push((face, Vec::new()));
@@ -2504,8 +2504,10 @@ fn cut_ends(cut: &Body) -> Result<Vec<(usize, Vec<Vec3>)>> {
 /// those are: the places nearest the ends and the middle of each and where the two come nearest
 /// (where they cross, if they do), the edge's own ends, and the middle between each two
 /// neighbours of all these. So a slot or a narrow face that evenly spaced points step over has a
-/// place inside it. In order along the edge.
-fn places_between(out: &Body, edge: usize, target: &Body, border: &[usize]) -> Result<Vec<Vec3>> {
+/// place inside it. In order along the edge. Only the free edges that come within `reach` of the
+/// edge count (all of them, at infinity): one that stays farther is left out by its box, or by
+/// that nearest place, before anything else is asked of it.
+fn places_between(out: &Body, edge: usize, target: &Body, border: &[usize], reach: f64) -> Result<Vec<Vec3>> {
     let e = record_edge(out.record(), edge)?;
     let curve = ExactCurve::read(e.parameters()).map_err(|err| failed("stop", format!("edge {edge}'s curve: {err}")))?;
     let form = out.ops_body().ok_or_else(|| failed("stop", "the extension has no solidcore form"))?;
@@ -2513,17 +2515,30 @@ fn places_between(out: &Body, edge: usize, target: &Body, border: &[usize]) -> R
     let form = target.ops_body().ok_or_else(|| failed("stop", "the target has no solidcore form"))?;
     let (target_ops, target_order) = &*form;
     let r = target.record();
+    // `None` where no box is proved: such an edge is measured.
+    let held = |e: &brep::Edge| {
+        let mut b = solidcraft_geom::Aabb3::EMPTY;
+        crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut b).map(|()| b)
+    };
+    let hold = held(e);
     let mut at = e.interval.to_vec();
     for &b in border {
-        let ends = record_edge(r, b)?.vertices;
+        let free = record_edge(r, b)?;
+        // An imported edge may lie off its face by its own tolerance.
+        let reach = reach + free.tolerance;
+        if hold.zip(held(free)).is_some_and(|(x, y)| crate::body::shell_groups::boxes_separate(x, y, reach)) {
+            continue;
+        }
+        let ends = free.vertices;
         let ends = ends.iter().filter_map(|v| r.vertices.get(*v as usize)).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
-        let middle = target_ops.edge_points(target_order, b, 1).map_err(|err| failed("stop", err.to_string()))?;
         let nearest = match crate::distance::edges_closest(out, &[edge], target, crate::distance::Members::Edges(&[b])) {
+            Ok(Some(c)) if c.distance > reach => continue,
             Ok(found) => found.map(|c| c.from),
             Err(e) if halts(&e) => return Err(e),
             // The other places still split the edge.
             Err(_) => None,
         };
+        let middle = target_ops.edge_points(target_order, b, 1).map_err(|err| failed("stop", err.to_string()))?;
         for p in ends.chain(middle.into_iter().map(|[x, y, z]| Vec3::new(x, y, z))).chain(nearest) {
             let near = ops.edge_closest_point(order, edge, [p.x, p.y, p.z]).map_err(|err| failed("stop", err.to_string()))?;
             at.extend(near.map(|c| c.parameter));
@@ -2617,42 +2632,59 @@ fn far_end(out: &Body, body: &Body, on: &mut Extended, faces: &[usize], tol: f64
     Ok(ends)
 }
 
+/// Whether each of `points` lies within `tol` of a face of `b`, in one pass of the kernel.
+fn on_a_face(b: &Body, points: &[Vec3], tol: f64) -> Result<Vec<bool>> {
+    match b.faces_and_dists_at(points, tol) {
+        Ok(near) => Ok(near.iter().map(Option::is_some).collect()),
+        Err(e) if halts(&e) => Err(e),
+        // A point the kernel can't measure fails the pass for all: each is asked alone.
+        Err(_) => Ok(points.iter().map(|p| b.face_at(*p, tol).is_some()).collect()),
+    }
+}
+
 /// Where `out`, `body` extended up to `target` and cut by the surfaces, extended, of its faces
 /// `faces`, ends past the target ([`ExtendNote::EndsPastBody`]): the edges of its far end
 /// ([`far_end`]) with a point off the target. Each is asked at its evenly spaced points and at the
-/// places by the target's free edges ([`places_between`], a target with up to
-/// [`MAX_BORDER_EDGES`] of them), where a slot narrower than the spacing shows. The note names the
-/// middle one of the first such edge's evenly spaced points off the target, or, where those all
-/// lie on it, the place farthest from it, and says the farthest any point or place lies from it.
-/// `None` where the extension ends on the target all along.
+/// places by those of the target's free edges it crosses or touches ([`places_between`], a target
+/// with up to [`MAX_BORDER_EDGES`] of them), where a slot narrower than the spacing shows: between
+/// two such places the edge is on the target all along, or off it. The note names the middle one
+/// of the first such edge's evenly spaced points off the target, or, where those all lie on it,
+/// the place farthest from it, and says the farthest any point or place lies from it. `None` where
+/// the extension ends on the target all along.
 fn ends_past(body: &Body, out: &Body, target: &Body, faces: &[usize]) -> Result<Option<ExtendNote>> {
+    if target.is_mesh() {
+        return Ok(None);
+    }
     let tol = on_tolerance(out, target);
     let whole: Vec<usize> = (0..target.face_count()).collect();
     let border = free_edges(target);
     // The points off the target, each with its distance from it.
     let off = |points: Vec<Vec3>| -> Result<Vec<(Vec3, f64)>> {
-        let mut off = Vec::new();
-        for p in points {
-            if target.face_at(p, tol).is_none()
-                && let Some(near) = crate::distance::point_closest(p, target, crate::distance::Members::Faces(&whole))?
-            {
-                off.push((p, near.distance));
-            }
+        let on = on_a_face(target, &points, tol)?;
+        let off: Vec<Vec3> = points.into_iter().zip(on).filter(|(_, on)| !on).map(|(p, _)| p).collect();
+        if off.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(off)
+        let at: Vec<[f64; 3]> = off.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let near = target.closest_to_points(&whole, &at)?;
+        off.into_iter()
+            .zip(near)
+            .map(|(p, c)| c.map(|c| (p, c.distance)).ok_or_else(|| failed("stop", format!("the kernel found no point of the body nearest {p}"))))
+            .collect()
     };
     let (mut named, mut farthest, mut edges) = (None, 0.0_f64, 0_usize);
     for (edge, points) in far_end(out, body, &mut Extended::of(target, out), faces, tol)? {
         let past = off(points)?;
         let mut between = Vec::new();
         if border.len() <= MAX_BORDER_EDGES {
-            between = match places_between(out, edge, target, &border) {
+            between = match places_between(out, edge, target, &border, 2.0 * tol) {
                 Ok(places) => places,
                 // What the evenly spaced points say stands without them.
                 Err(e) if halts(&e) || past.is_empty() => return Err(e),
                 Err(_) => Vec::new(),
             };
-            between.retain(|p| body.face_at(*p, tol).is_none());
+            let on = on_a_face(body, &between, tol)?;
+            between = between.into_iter().zip(on).filter(|(_, on)| !on).map(|(p, _)| p).collect();
         }
         let between = off(between)?;
         let middle = past.get(past.len() / 2).or_else(|| between.iter().max_by(|a, b| a.1.total_cmp(&b.1)));
@@ -2705,7 +2737,7 @@ fn ends_on_the_nearest(body: &Body, long: &Body, cut: &Body, target: &Body, face
     let ends = far_end(cut, body, &mut on, faces, tol)?;
     for (edge, points) in &ends {
         let mut points = points.clone();
-        points.extend(places_between(cut, *edge, target, &border)?);
+        points.extend(places_between(cut, *edge, target, &border, f64::INFINITY)?);
         for (p, nearest) in points.iter().zip(nearest_faces_of(target, &points, tol)?) {
             let mut lies = false;
             for face in nearest {
@@ -5585,6 +5617,20 @@ mod tests {
         assert!(rel(a, 600.0) < 1e-9, "{a}");
         let (p, far, edges) = past.unwrap();
         assert!(p.dist(Vec3::new(30.0, 20.0, 0.0)) < 1e-6 && (far - 0.5).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
+
+        // With 56 square holes beside the slot, none of which the end comes near, it says the same.
+        let holes: Vec<Loop2> = (0..14)
+            .flat_map(|i| (0..4).map(move |j| (-4.0 + 2.0 * f64::from(i), 10.0 + 2.0 * f64::from(j))))
+            .map(|(y, z)| rect(y, z, y + 1.0, z + 1.0))
+            .chain(slot())
+            .collect();
+        let plane = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let many = patch_region(&plane, &Region2 { outer: rect(-5.0, -5.0, 25.0, 20.0), holes }).unwrap();
+        assert_eq!(free_edges(&many).len(), 4 * 58);
+        let (a, past) = up_to_whole(&s, at, &many);
+        assert!(rel(a, 600.0) < 1e-9, "{a}");
+        let (p, far, edges) = past.unwrap();
+        assert!(p.dist(Vec3::new(30.0, 13.5, 0.0)) < 1e-6 && (far - 0.5).abs() < 1e-6 && edges == 1, "{p:?} {far} {edges}");
 
         let along = Vec3::new(1.0, 2.0, 0.0) * (1.0 / 5f64.sqrt());
         let part = upright_from(Vec3::new(20.0, 0.0, 0.0) + along * 8.0, along, 6.0, [-2.0, 2.0]);
