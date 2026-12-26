@@ -4944,6 +4944,147 @@ fn corner_with_quadric(
     line_with_quadric(planes_line(p, a, b, tangent_sine), q, tolerance)
 }
 
+/// A plane parallel to the cylinder axis can touch it along a whole ruling.
+/// Its normal must be exactly perpendicular, even for a very small tilt.
+fn tangent_ruling(p: Vec3, plane: Tangent, q: &Implicit, tolerance: f64) -> Option<Trace> {
+    use crate::geom::expansion;
+    let Implicit::Cone { origin, axis, .. } = *q else {
+        return None;
+    };
+    if !expansion::is_zero(&expansion::dot(axis, plane.raw)?) {
+        return None;
+    }
+    let n = Dv::constant(plane.raw);
+    let h = Dv::constant(plane.point).sub(Dv::constant(origin)).dot(n);
+    ruling_in_plane(p, q, (n, h), tolerance)
+}
+
+/// The common ruling of two cylinders, enclosed first on the bare radical
+/// plane and, for axes differing within rounding, widened at the meeting.
+struct CylinderRuling {
+    radical: quadric::Radical,
+    line: Trace,
+}
+
+impl CylinderRuling {
+    /// Use the exactly unit axis for the radical plane, so its normal is
+    /// perpendicular to that axis. Check the actual circle separation too:
+    /// a plane between disjoint circles can be close to just one of them.
+    fn of(p: Vec3, a: &Implicit, b: &Implicit, tolerance: f64) -> Option<Self> {
+        let cylinder = |q: &Implicit| match *q {
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle: 0.0,
+            } if radius > 0.0 => Some((origin, axis, radius)),
+            _ => None,
+        };
+        let (oa, axis, ra) = cylinder(a)?;
+        let (ob, _, rb) = cylinder(b)?;
+        let (first, second, origin) = if quadric::norm_defect(axis)?.mag() == 0.0 {
+            (a, b, oa)
+        } else {
+            (b, a, ob)
+        };
+        let radical = quadric::Radical::of(first, second)?;
+        let (n, h) = radical.over(Dv::constant(origin));
+        let distance = n.dot(n).v.sqrt();
+        let (r, s) = (Ivl::from(ra), Ivl::from(rb));
+        let gap = (distance - (r + s))
+            .hi
+            .max((Ivl::from((r - s).mag()) - distance).hi);
+        if gap > tolerance {
+            return None;
+        }
+        let line = ruling_in_plane(p, radical.quadric(), (n, h), tolerance)?;
+        Some(Self { radical, line })
+    }
+
+    /// As in [`corner_with_cylinders`], a skewed plane holds the crossing
+    /// only within the ball for which its height allowance was computed.
+    fn meet(
+        &self,
+        p: Vec3,
+        tolerance: f64,
+        intersect: impl Fn(Trace) -> Result<CornerMeeting>,
+    ) -> Result<CornerMeeting> {
+        let bare = intersect(self.line)?;
+        if !self.radical.is_skewed() {
+            return Ok(bare);
+        }
+        let CornerMeeting::Within(upper) = bare else {
+            return Ok(CornerMeeting::Uncertified);
+        };
+        let reach = 2.0 * upper + tolerance;
+        let Some(half) = self.radical.allowance(Dv::constant(p), reach) else {
+            return Ok(CornerMeeting::Uncertified);
+        };
+        let q = self.radical.quadric();
+        let Implicit::Cone { origin, .. } = *q else {
+            return Ok(CornerMeeting::Uncertified);
+        };
+        let plane = self.radical.widened(Dv::constant(origin), half);
+        let Some(line) = ruling_in_plane(p, q, plane, tolerance) else {
+            return Ok(CornerMeeting::Uncertified);
+        };
+        Ok(match intersect(line)? {
+            CornerMeeting::Within(upper) if upper <= reach => CornerMeeting::Within(upper),
+            _ => CornerMeeting::Uncertified,
+        })
+    }
+}
+
+/// For a unit axis a perpendicular to n, the radial vector v in the plane
+/// n·v = h satisfies ((n × a)·v)² = r² |n|² − h². Independently rounded
+/// offsets can put the plane just outside or just inside the cylinder.
+/// Within the operation tolerance take the foot for a miss ([`Plan::Touch`])
+/// and enclose both rulings for a cut ([`Plan::Cover`]). Intersecting this
+/// line with the third surface avoids a singular three-surface Jacobian.
+fn ruling_in_plane(
+    p: Vec3,
+    cylinder: &Implicit,
+    (n, h): (Dv, Di),
+    tolerance: f64,
+) -> Option<Trace> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle: 0.0,
+    } = *cylinder
+    else {
+        return None;
+    };
+    let defect = quadric::norm_defect(axis)?;
+    if radius <= 0.0 || defect.lo != 0.0 || defect.hi != 0.0 {
+        return None;
+    }
+    let nn = n.dot(n).v;
+    let r = Ivl::from(radius);
+    let spread = r * r * nn - h.v * h.v;
+    if !spread.is_finite() || nn.lo <= 0.0 {
+        return None;
+    }
+    let gap = Ivl::new(h.v.mig(), h.v.mag()) / nn.sqrt() - r;
+    if !gap.is_finite() || (spread.mig() > 0.0 && gap.mag() > tolerance) {
+        return None;
+    }
+    let width = if spread.hi < 0.0 {
+        0.0
+    } else {
+        spread.sqrt().hi
+    };
+    let shift = Di {
+        v: Ivl::new(-width, width),
+        d: Ivl::from(0.0),
+    };
+    let m = n.cross(Dv::constant(axis));
+    let pv = Dv::constant(p);
+    let op = Dv::constant(origin).sub(pv);
+    line_of(pv, (n, op.dot(n) + h), (m, op.dot(m) + shift), None)
+}
+
 /// Where the plane `a` and two cylinders on one axis direction, `q` and another (or a
 /// cylinder `q` and a cone on its axis line, or equal-absolute-slope cones), meet at a
 /// corner, from the vertex `p`: where
@@ -5493,7 +5634,9 @@ fn kept_straight_edge_corner(
 /// line, meet where the line of the plane and their radical plane meets the (first)
 /// cylinder ([`quadric::Radical`], [`line_with_quadric`]), and a plane, a sphere and a
 /// cylinder whose axis holds its centre where it meets the farther of their two (or, both
-/// kept and tangent, their one); any
+/// kept and tangent, their one). A cylinder tangent to a plane or another
+/// cylinder along a ruling meets the third surface (quadric or net) where the
+/// ruling does ([`tangent_ruling`], [`CylinderRuling`]). Any
 /// other plane and two quadrics by the same three-equation certificate, on the plane at
 /// the vertex ([`quadric::meet`]); a plane and two parallel quadrics
 /// ([`parallel_quadrics`]) meet in no one point, and the edges' meetings stand; so do three
@@ -6823,7 +6966,8 @@ struct Corner {
 /// three quadrics nowhere where two are parallel; a torus with a plane and a quadric, with
 /// two planes (nowhere for parallel planes), with a plane and another torus or with two more
 /// curved surfaces (nowhere for two parallel quadrics), and three quadrics no two of which
-/// are parallel, by [`quadric::meet`], one torus in two faces and a third nowhere;
+/// are parallel, by [`quadric::meet`] except where two cylinders meet along a
+/// tangent ruling ([`CylinderRuling`]), one torus in two faces and a third nowhere;
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
 /// there), are taken into `found`. Decisions about near-parallel pairs record their
@@ -6871,6 +7015,11 @@ fn corner(
     if others.len() < 2 {
         return Ok(());
     }
+    let certified = |meeting| match meeting {
+        CornerMeeting::Within(reach) => Ok(Some(reach)),
+        CornerMeeting::Nowhere => Ok(None),
+        CornerMeeting::Uncertified => Err(refuse()),
+    };
     // the largest meeting on each moved net, `None` until one is found
     let mut on_nets: Vec<Option<f64>> = vec![None; moved_nets.len()];
     for (i, (fc, c)) in others.iter().enumerate() {
@@ -7038,11 +7187,7 @@ fn corner(
                 }
                 (&[x, y], [], [n]) => {
                     let hit = corner_with_net(p, x, y, n, at.tangent_sine, at.tolerance, horizons)?;
-                    match hit {
-                        CornerMeeting::Within(reach) => Some(reach),
-                        CornerMeeting::Nowhere => None,
-                        CornerMeeting::Uncertified => return Err(refuse()),
-                    }
+                    certified(hit)?
                 }
                 (&[x], [q], [n]) => {
                     let mut quadric = None;
@@ -7061,11 +7206,24 @@ fn corner(
                         }
                         _ => None,
                     };
-                    Some(match rail {
-                        Some(reach) => reach,
-                        None => net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
-                            .ok_or_else(refuse)?,
-                    })
+                    if rail.is_some() {
+                        rail
+                    } else {
+                        let via_ruling = match tangent_ruling(p, x, q, at.tolerance) {
+                            Some(line) => match line_with_net(line, n)? {
+                                CornerMeeting::Within(reach) => Some(reach),
+                                CornerMeeting::Nowhere | CornerMeeting::Uncertified => None,
+                            },
+                            None => None,
+                        };
+                        match via_ruling {
+                            Some(reach) => Some(reach),
+                            None => Some(
+                                net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
+                                    .ok_or_else(refuse)?,
+                            ),
+                        }
+                    }
                 }
                 (&[x], [], [m, n]) => {
                     let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
@@ -7113,7 +7271,21 @@ fn corner(
                         }
                         None
                     } else {
-                        Some(net::quadrics_and_net_meet(n, a, c, p)?.ok_or_else(refuse)?)
+                        let via_ruling = match CylinderRuling::of(p, a, c, at.tolerance) {
+                            Some(ruling) => {
+                                match ruling.meet(p, at.tolerance, |line| line_with_net(line, n))? {
+                                    CornerMeeting::Within(reach) => Some(reach),
+                                    CornerMeeting::Nowhere | CornerMeeting::Uncertified => None,
+                                }
+                            }
+                            None => None,
+                        };
+                        match via_ruling {
+                            Some(reach) => Some(reach),
+                            None => {
+                                Some(net::quadrics_and_net_meet(n, a, c, p)?.ok_or_else(refuse)?)
+                            }
+                        }
                     }
                 }
                 // two or more quadrics: the kept straight edge's meeting, if any (its third
@@ -7146,21 +7318,28 @@ fn corner(
                             // where that quadric meets the third, and two apart share no point.
                             // The edges' meetings stand, as for a net beside one quadric in
                             // pieces
-                            (&[], [_, _, _], None) => {
+                            (&[], [a, c, e], None) => {
+                                let section = quadric::Section::surfaces(p, *e);
                                 if let Some(near) = two_parallel(&quadrics, at.tolerance, p) {
                                     horizons.extend(near);
                                     None
+                                } else if let Some(meeting) =
+                                    quadric::meet(k, a, c, section, section, Ivl::from(0.0))?
+                                {
+                                    Some(meeting.distance.hi)
+                                } else if let Some((ruling, other)) =
+                                    [(a, c, e), (a, e, c), (c, e, a)].into_iter().find_map(
+                                        |(x, y, other)| {
+                                            CylinderRuling::of(p, x, y, at.tolerance)
+                                                .map(|ruling| (ruling, other))
+                                        },
+                                    )
+                                {
+                                    certified(ruling.meet(p, at.tolerance, |line| {
+                                        Ok(line_with_quadric(Some(line), other, at.tolerance))
+                                    })?)?
                                 } else {
-                                    // no two parallel: where the three meet, proved by the
-                                    // certificate with the third's equation in the plane's
-                                    // place ([`quadric::Section::surfaces`])
-                                    let [a, c, e] = quadrics.as_slice() else {
-                                        return Err(refuse());
-                                    };
-                                    let section = quadric::Section::surfaces(p, *e);
-                                    let meeting =
-                                        quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
-                                    Some(meeting.ok_or_else(refuse)?.distance.hi)
+                                    return Err(refuse());
                                 }
                             }
                             (&[plane], [a, c], _) => {
@@ -7201,17 +7380,29 @@ fn corner(
                                 } else if decided.is_some() && !skewed {
                                     return Err(refuse());
                                 } else {
-                                    // no plane, or a skewed plane's meeting not decided: the
-                                    // certificate, as the pair would go without the plane
+                                    // A plane within tolerance of a cylinder's crown can
+                                    // still cut it on two distinct rulings. Keep the certified
+                                    // crossing near the vertex before enclosing both together.
                                     let section =
                                         quadric::Section::corner(p, plane.point, plane.raw);
                                     let meeting =
                                         quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
-                                    // (solidcraft#18252) none: the corner's own reason,
-                                    // where one is proved
                                     if let Some(meeting) = meeting {
                                         Some(meeting.distance.hi)
+                                    } else if let Some((line, other)) =
+                                        [(a, c), (c, a)].into_iter().find_map(|(q, other)| {
+                                            tangent_ruling(p, plane, q, at.tolerance)
+                                                .map(|line| (line, other))
+                                        })
+                                    {
+                                        certified(line_with_quadric(
+                                            Some(line),
+                                            other,
+                                            at.tolerance,
+                                        ))?
                                     } else {
+                                        // (solidcraft#18252) none: the corner's own reason,
+                                        // where one is proved
                                         let named =
                                             corner_refusal(b, at.vertex, faces, three, is_moved)?;
                                         // (solidcraft#29693) or the moved plane past where
@@ -7328,27 +7519,36 @@ fn corner_with_net(
     let Some(line) = planes_line(p, a, b, tangent_sine) else {
         return Ok(CornerMeeting::Nowhere);
     };
+    line_with_net(line, n)
+}
+
+/// Distance from the vertex to a certified crossing of a line with a net.
+/// The line can be the intersection of two planes or a cylinder ruling.
+fn line_with_net(line: Trace, n: &net::Net) -> Result<CornerMeeting> {
     let values = |d: Dv| [d.x.v, d.y.v, d.z.v];
     let numbers = |d: Dv| Vec3::new(d.x.v.mid(), d.y.v.mid(), d.z.v.mid());
-    let guess = std::cell::Cell::new(None);
     let at = (numbers(line.x0), numbers(line.u));
-    Ok(
-        match net::line_meets(n, (values(line.x0), values(line.u)), at, &guess)? {
-            Some(tau) => {
-                // `|u|` enclosed about 1, as on an edge ([`plane_net_piece`])
-                let along = round_up(tau.mag() * net::length_bound(values(line.u)));
-                let reach = round_up(sqrt(round_up(
-                    line.foot2.v.hi.max(0.0) + round_up(along * along),
-                )));
-                if reach.is_finite() {
-                    CornerMeeting::Within(reach)
-                } else {
-                    CornerMeeting::Uncertified
-                }
-            }
-            None => CornerMeeting::Uncertified,
-        },
-    )
+    // On a closed net the grid point closest to the line can be on the far
+    // side. Start at the foot nearest the vertex, with zero travel along u.
+    let start = if n.is_closed() {
+        n.foot(at.0, None)?.map(|[u, v]| [u, v, 0.0])
+    } else {
+        None
+    };
+    let guess = std::cell::Cell::new(start);
+    let Some(tau) = net::line_meets(n, (values(line.x0), values(line.u)), at, &guess)? else {
+        return Ok(CornerMeeting::Uncertified);
+    };
+    // `|u|` enclosed about 1, as on an edge ([`plane_net_piece`])
+    let along = round_up(tau.mag() * net::length_bound(values(line.u)));
+    let reach = round_up(sqrt(round_up(
+        line.foot2.v.hi.max(0.0) + round_up(along * along),
+    )));
+    Ok(if reach.is_finite() {
+        CornerMeeting::Within(reach)
+    } else {
+        CornerMeeting::Uncertified
+    })
 }
 
 /// What [`local_extension_reach`] finds for a face: certified upper bounds on how far its
@@ -8583,6 +8783,162 @@ mod tests {
             assert!(bounds(&b, found.reach, 0.1), "{f:?}: {found:?}");
             assert!(bounds(&b, found.shift, 0.1), "{f:?}: {found:?}");
         }
+    }
+
+    /// The plane 3x + 4y = 25 touches the radius-5 cylinder along (3, 4, z).
+    /// From (3, 4, 2) the nearest crossing with the radius-13 sphere is at z = 12.
+    #[test]
+    fn a_tangent_ruling_meets_a_third_surface_at_its_near_root() {
+        let cylinder = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 5.0,
+            tan_angle: 0.0,
+        };
+        let sphere = Implicit::Sphere {
+            centre: Vec3::ZERO,
+            radius: 13.0,
+        };
+        let p = Vec3::new(3.0, 4.0, 2.0);
+        let n = Vec3::new(3.0, 4.0, 0.0);
+        let ruling = |point, raw: Vec3| {
+            let plane = Tangent {
+                point,
+                normal: raw.unitize().unwrap(),
+                raw,
+            };
+            tangent_ruling(p, plane, &cylinder, 1e-6)
+        };
+        let hit = line_with_quadric(ruling(p, n), &sphere, 1e-6);
+        let CornerMeeting::Within(reach) = hit else {
+            panic!("{hit:?}");
+        };
+        assert!((10.0..10.000_001).contains(&reach), "{reach}");
+        assert!(ruling(p + Vec3::X, n).is_none());
+        assert!(ruling(p - Vec3::X, n).is_none());
+        assert!(ruling(p, n + Vec3::Z * f64::EPSILON).is_none());
+    }
+
+    /// Translating the wall and changing the radius round independently. At
+    /// -0.1 the wall misses, at +0.1 it cuts the circle in two distinct points.
+    #[test]
+    fn a_translated_tangent_ruling_covers_both_sides_of_touch() {
+        let p = Vec3::new(0.0, 105.0, 2.0);
+        let cylinder = |radius| Implicit::Cone {
+            origin: Vec3::new(0.0, 100.0, 0.0),
+            axis: Vec3::Z,
+            radius,
+            tan_angle: 0.0,
+        };
+        let wall = |d| Tangent {
+            point: p + Vec3::Y * d,
+            normal: Vec3::Y,
+            raw: Vec3::Y,
+        };
+        let tolerance = 1e-6;
+        for d in [-0.1, 0.1, -0.3] {
+            let r = 5.0 + d;
+            let y = wall(d).point.y;
+            let h = y - 100.0;
+            let line = tangent_ruling(p, wall(d), &cylinder(r), tolerance).unwrap();
+            let x = sqrt(((r - h) * (r + h)).max(0.0));
+            assert!(line.x0.x.v.lo <= -x && line.x0.x.v.hi >= x, "{d}: {line:?}");
+            assert!(line.x0.y.v.lo <= y && line.x0.y.v.hi >= y, "{line:?}");
+            assert!(line.foot2.v.hi >= det::powi(y - p.y, 2) + x * x);
+            assert!(line.foot2.v.hi < d * d + tolerance);
+        }
+        for d in [-2.0 * tolerance, 2.0 * tolerance] {
+            assert!(tangent_ruling(p, wall(d), &cylinder(5.0), tolerance).is_none());
+        }
+        for r in [-5.0_f64, 0.0] {
+            assert!(tangent_ruling(p, wall(r.abs() - 5.0), &cylinder(r), tolerance).is_none());
+        }
+    }
+
+    /// Two internally tangent cylinders and a plane share (x, 0.6, 1).
+    /// The bare rational net x² + y² = 1 crosses that line at x = ±0.8.
+    #[test]
+    fn tangent_rulings_meet_a_curved_b_spline() {
+        let mut k = Kernel::default();
+        let (b, side, ..) = seamed_cylinder(&mut k, 1.0);
+        let surface = bare_net(&k, &b, side);
+        let tolerance = b.tolerance();
+        let net = net::Net::of(&k, &surface, tolerance).unwrap().unwrap();
+        let p = Vec3::new(0.7, 0.6, 1.0);
+        let cylinder = |radius| Implicit::Cone {
+            origin: Vec3::new(0.0, 0.6 - radius, 1.0),
+            axis: Vec3::X,
+            radius,
+            tan_angle: 0.0,
+        };
+        let plane = Tangent {
+            point: p,
+            normal: Vec3::Y,
+            raw: Vec3::Y,
+        };
+        let (a, c) = (cylinder(1.0), cylinder(2.0));
+        let intersect = |line| line_with_net(line, &net);
+        let pair = |a, c| {
+            CylinderRuling::of(p, a, c, tolerance)
+                .unwrap()
+                .meet(p, tolerance, intersect)
+                .unwrap()
+        };
+        for hit in [
+            intersect(tangent_ruling(p, plane, &a, tolerance).unwrap()).unwrap(),
+            pair(&a, &c),
+            pair(&c, &a),
+        ] {
+            let CornerMeeting::Within(reach) = hit else {
+                panic!("{hit:?}");
+            };
+            assert!((0.1..0.100_001).contains(&reach), "{reach}");
+        }
+    }
+
+    #[test]
+    fn near_tangent_transverse_plane_cylinder_net_falls_back_to_direct_meet() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+
+        let k = Kernel::default();
+        // Exact Bezier patch for N(u, v) = (0.0001 + u^2, v, u) on u in [-0.1, 0.1], v in [0.9, 1.1].
+        let row = |x: f64, z: f64| vec![CPoint::new(x, 0.9, z, NOW), CPoint::new(x, 1.1, z, NOW)];
+        let patch = Patch::new(
+            vec![row(0.0101, -0.1), row(-0.0099, 0.0), row(0.0101, 0.1)],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_gw_nurb(&patch));
+        let tolerance = 1e-6;
+        let net = net::Net::of(&k, &surface, tolerance).unwrap().unwrap();
+        let cyl = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 1.0,
+            tan_angle: 0.0,
+        };
+        let plane = Tangent {
+            point: Vec3::new(0.0, 0.999_999_5, 0.0),
+            normal: Vec3::Y,
+            raw: Vec3::Y,
+        };
+        let p = Vec3::new(0.001, 0.999_999_5, 0.03);
+        let line = tangent_ruling(p, plane, &cyl, tolerance).unwrap();
+        assert_eq!(
+            line_with_net(line, &net).unwrap(),
+            CornerMeeting::Uncertified
+        );
+        let direct = net::plane_quadric_and_net_meet(&net, &cyl, plane.point, plane.raw, p)
+            .unwrap()
+            .unwrap();
+        assert!(
+            direct < 1e-3,
+            "expected certified transverse crossing near p, got {direct}"
+        );
     }
 
     /// The corner of the planes z = 0 and x = 0.2 with the unit sphere about the origin,
