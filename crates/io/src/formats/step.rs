@@ -44,7 +44,7 @@ impl FormatReader for Reader {
         } else {
             crate::step_text_import_feature(file.bytes, file.path, options.names, options.body_index)?
         };
-        Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
+        Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None, left_out: Default::default() })))
     }
 }
 

@@ -1501,6 +1501,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "folder",
             "format",
             "history",
+            "include_hidden",
             "link",
             "matrix",
             "name",

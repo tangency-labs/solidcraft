@@ -1720,6 +1720,14 @@ pub struct OpenParams {
     /// SolidCraft features, or only its solids as one Import feature. Default: features.
     #[serde(default)]
     pub history: Option<HistoryParam>,
+    /// For a FreeCAD file whose solids come in as an Import feature (ignored for other files): true
+    /// brings in the shapes the file hides too, hidden. Default: false: they are left out, and a
+    /// warning says how many; a file that shows no solid or surface at all brings in every one,
+    /// hidden. Of a file saved without a window only the shapes another one was made from count as
+    /// hidden.
+    #[serde(default, deserialize_with = "super::insert_step::include_hidden_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub include_hidden: Option<bool>,
     /// For a STEP (`.step`, `.stp`), IGES (`.igs`, `.iges`), FreeCAD or Rhino file (ignored for
     /// other files): which reader reads it.
     /// Default: solidcraft.
@@ -2166,6 +2174,10 @@ pub struct OpenedFile {
     /// `sketches`, the sketches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
+    /// A FreeCAD file only: the shapes it hides that were left out, as one of `warnings` says too.
+    /// Only when there are some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_left_out: Option<super::insert_step::HiddenLeftOut>,
     /// A KiCad PCB opened from a project file: the board file that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_path: Option<String>,

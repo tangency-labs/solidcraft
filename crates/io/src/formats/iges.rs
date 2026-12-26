@@ -48,7 +48,7 @@ impl FormatReader for Reader {
             let (text, warnings) = solidcraft_kernel::iges_to_step_bytes(file.bytes, &decoder).map_err(IoError::Invalid)?;
             crate::restated_import_feature(text, warnings, file.bytes, file.path, options.names, None)?
         };
-        Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
+        Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None, left_out: Default::default() })))
     }
 }
 

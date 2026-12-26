@@ -491,6 +491,9 @@ pub struct TreeState {
     /// The feature last open for editing (or its sketch), kept after its window closes so the
     /// History still shows where it was.
     pub last_edited: Option<(u64, u64)>,
+    /// What an open or an import said of the hidden shapes it left out, with the session and the
+    /// Import feature, until the check of its parts ends ([`crate::timeline::tick_import_checks`]).
+    pub hidden_left_out: Option<(u64, u64, String)>,
     /// Show components marked out of the History bar anyway (#10393). Held by the session; the
     /// History controls' menu carries the switch.
     pub history_show_hidden: bool,

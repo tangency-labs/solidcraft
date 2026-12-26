@@ -154,6 +154,7 @@ pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
+pub use solidcraft_cadmpeg::{HIDDEN_LEFT_OUT, HiddenShapes, LeftOut};
 pub mod paper;
 mod pat;
 mod pcd;
@@ -826,17 +827,23 @@ pub fn step_import_feature_selection(
     reader: StepReader,
     body_index: Option<usize>,
 ) -> Result<StepFeature> {
-    if body_index.is_some() && !reader.supports_body_selection(file) {
+    step_import_read(bytes, file, &formats::ReadOptions { names, reader, body_index, ..Default::default() }).map(|read| read.feature)
+}
+
+/// [`step_import_feature_selection`] with every choice an import of the file takes, and what the
+/// read says beside the feature.
+pub fn step_import_read(bytes: &[u8], file: &str, options: &formats::ReadOptions) -> Result<formats::BrepRead> {
+    if options.body_index.is_some() && !options.reader.supports_body_selection(file) {
         return Err(IoError::Invalid("`body_index` requires a STEP file and the SolidCraft reader".into()));
     }
     let _span = solidcraft_profile::span("import", "step_import_feature_named");
     // A name of no CAD format holds STEP text (a link keeps the name of the file it came from).
     if !is_step_path(file) {
         limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
-        return step_text_import_feature(bytes, file, names, body_index);
+        let feature = step_text_import_feature(bytes, file, options.names, options.body_index)?;
+        return Ok(formats::BrepRead { feature, y_up: None, left_out: LeftOut::default() });
     }
-    let options = formats::ReadOptions { names, reader, body_index, ..Default::default() };
-    formats::read_brep(bytes, file, &options).map(|read| read.feature)
+    formats::read_brep(bytes, file, options)
 }
 
 /// STEP bytes read by SolidCraft's own reader. STEP is 7-bit text with escapes; stray 8-bit bytes
@@ -936,18 +943,17 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
     let _span = solidcraft_profile::span("import", "usd_import_feature");
     limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
     let (records, warnings, y_up) = usd_records(bytes, file).map_err(IoError::Invalid)?;
-    let read = RecordsRead { records, warnings, freecad: false, preprocessor: String::new(), description: String::new() };
+    let read =
+        RecordsRead { records, warnings, unbuilt: Vec::new(), left_out: LeftOut::default(), preprocessor: String::new(), description: String::new() };
     Ok((records_import_feature(read, file, names)?, y_up))
 }
 
 /// A file read with [`StepReader::Cadmpeg`] (FreeCAD, Rhino or STEP) into an Import feature that
-/// keeps the B-rep records cadmpeg's neutral model was read into (no STEP text). A FreeCAD body's
-/// hidden intermediate shapes (each pad and pocket, the tool shapes, sketch faces, which FreeCAD
-/// shows only through its body's own shape) are not built, unless nothing else is; a Rhino file's
-/// hidden objects are its user's own choice, so they are built and start hidden. The format is
-/// the one cadmpeg detects in the contents, not the file's name.
+/// keeps the B-rep records cadmpeg's neutral model was read into (no STEP text). What the read says
+/// is not to be built ([`RecordsRead::unbuilt`]) is not, unless nothing else is; every other hidden
+/// body is built and starts hidden.
 pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
-    let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
+    let RecordsRead { records, warnings: decode_warnings, unbuilt, preprocessor, description, .. } = read;
     design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
@@ -969,7 +975,8 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
-    let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
+    let unbuilt: std::collections::HashSet<u64> = unbuilt.into_iter().map(|i| i as u64).collect();
+    let skip: Vec<u64> = imp.bodies.iter().zip(0u64..).filter(|(b, _)| unbuilt.contains(&b.source_item)).map(|(_, i)| i).collect();
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
     let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     // As a STEP import's: the root product's name; else the only body's name; else the file name.
@@ -6409,6 +6416,50 @@ pub fn bracket_with_drawing_views() -> Vec<u8> {
             .replace("</ObjectData>", &format!("{data}</ObjectData>"));
         out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
         out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// A FreeCAD file of `objects`, each its name, whether it is shown, its type and the property that
+/// says what it is made from, links to or holds, saved with a `window` (each one's view says whether
+/// it is shown) or without. Each object of the Part workbench keeps the shape of `block.FCStd`,
+/// which no feature rebuilds.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn freecad_blocks(objects: &[(&str, bool, &str, &str)], window: bool) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    const BLOCK: &[u8] = include_bytes!("native_cad/fixtures/block.FCStd");
+    let mut source = zip::ZipArchive::new(Cursor::new(BLOCK)).unwrap();
+    let mut shape = Vec::new();
+    source.by_name("Block.Shape.brp").unwrap().read_to_end(&mut shape).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let (mut listed, mut data, mut views) = (String::new(), String::new(), String::new());
+    for (id, (name, shown, kind, links)) in objects.iter().enumerate() {
+        let mut own = links.to_string();
+        if kind.starts_with("Part::") {
+            out.start_file(format!("{name}.Shape.brp"), zip::write::SimpleFileOptions::default()).unwrap();
+            out.write_all(&shape).unwrap();
+            own += &format!(r#"<Property name="Shape" type="Part::PropertyPartShape"><Part file="{name}.Shape.brp"/></Property>"#);
+        }
+        own += &format!(r#"<Property name="Label" type="App::PropertyString"><String value="{name}"/></Property>"#);
+        let visibility = format!(r#"<Property name="Visibility" type="App::PropertyBool"><Bool value="{shown}"/></Property>"#);
+        own += &visibility;
+        views += &format!(r#"<ViewProvider name="{name}"><Properties Count="1">{visibility}</Properties></ViewProvider>"#);
+        listed += &format!(r#"<Object type="{kind}" name="{name}" id="{}"/>"#, id + 1);
+        let count = own.matches("<Property ").count();
+        data += &format!(r#"<Object name="{name}"><Properties Count="{count}">{own}</Properties></Object>"#);
+    }
+    out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    let n = objects.len();
+    let xml = format!(
+        r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4" ProgramVersion="1.1R20260928 (Git shallow)" FileVersion="1"><Properties Count="0"/><Objects Count="{n}">{listed}</Objects><ObjectData Count="{n}">{data}</ObjectData></Document>"#
+    );
+    out.write_all(xml.as_bytes()).unwrap();
+    if window {
+        out.start_file("GuiDocument.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        let head = r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="1">"#;
+        out.write_all(format!(r#"{head}<ViewProviderData Count="{n}">{views}</ViewProviderData></Document>"#).as_bytes()).unwrap();
     }
     out.finish().unwrap().into_inner()
 }

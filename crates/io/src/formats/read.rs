@@ -45,6 +45,8 @@ pub struct ReadOptions {
     pub reader: StepReader,
     /// Only this body occurrence of a STEP file.
     pub body_index: Option<usize>,
+    /// What becomes of the shapes a FreeCAD file hides.
+    pub hidden: crate::HiddenShapes,
     /// Millimetres in one of the file's units, for a file that does not say its own.
     pub mm_per_unit: f64,
     /// Points kept from a scan.
@@ -53,7 +55,14 @@ pub struct ReadOptions {
 
 impl Default for ReadOptions {
     fn default() -> Self {
-        Self { names: StepNames::default(), reader: StepReader::default(), body_index: None, mm_per_unit: 1.0, max_points: crate::DEFAULT_MAX_POINTS }
+        Self {
+            names: StepNames::default(),
+            reader: StepReader::default(),
+            body_index: None,
+            hidden: Default::default(),
+            mm_per_unit: 1.0,
+            max_points: crate::DEFAULT_MAX_POINTS,
+        }
     }
 }
 
@@ -69,6 +78,8 @@ pub struct BrepRead {
     pub feature: StepFeature,
     /// Whether the file says its Y axis is up; `None` when its format can't say.
     pub y_up: Option<bool>,
+    /// The shapes a FreeCAD file hides that were left out ([`ReadOptions::hidden`]).
+    pub left_out: crate::LeftOut,
 }
 
 /// A mesh file read into a MeshImport feature, with its component tree and looks where it has them.

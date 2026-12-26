@@ -529,6 +529,510 @@ fn freecad_hidden_intermediate_shapes_are_not_imported() {
     }
 }
 
+/// An object of [`drawn`]: its name and type, the `Visibility` its own properties state and its
+/// view's, a property holding what it links to, and the shape it keeps, if it keeps one.
+#[derive(Clone, Copy)]
+struct Object {
+    name: &'static str,
+    kind: &'static str,
+    visible: Option<bool>,
+    view: Option<bool>,
+    links: &'static str,
+    shape: Option<Shape>,
+}
+
+/// The shape an [`Object`] keeps: the block of `block.FCStd` or the finished bracket of
+/// `bracket.FCStd`, told apart by their volumes ([`BLOCK`], [`BRACKET`]), a compound that holds
+/// the block twice ([`paired`]), or a mesh ([`corner_mesh`]).
+#[derive(Clone, Copy)]
+enum Shape {
+    Block,
+    Bracket,
+    Pair,
+    Mesh,
+}
+
+/// 10 × 20 × 30 mm³.
+const BLOCK: i64 = 6000;
+/// 7840 − 50π mm³, rounded.
+const BRACKET: i64 = 7683;
+/// 10³ / 6 mm³, rounded.
+const MESH: i64 = 167;
+
+/// An object that keeps the block.
+const fn block(name: &'static str, visible: Option<bool>) -> Object {
+    Object { name, kind: "Part::Feature", visible, view: None, links: "", shape: Some(Shape::Block) }
+}
+
+/// An object that keeps the bracket.
+const fn bracket(name: &'static str, visible: Option<bool>) -> Object {
+    Object { shape: Some(Shape::Bracket), ..block(name, visible) }
+}
+
+/// An object that keeps the mesh.
+const fn mesh(name: &'static str, visible: Option<bool>) -> Object {
+    Object { kind: "Mesh::Feature", shape: Some(Shape::Mesh), ..block(name, visible) }
+}
+
+/// A stored mesh: the corner of a 10 mm cube, a tetrahedron. A file mark, a version and 256 bytes
+/// of text come before the counts, the points, each triangle's points and neighbours, and the
+/// mesh's extent.
+fn corner_mesh() -> Vec<u8> {
+    let mut out = Vec::new();
+    let points = [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]];
+    // Each triangle's points, then the triangles over its edges in turn.
+    let triangles = [[0u32, 2, 1, 2, 3, 1], [0, 1, 3, 0, 3, 2], [0, 3, 2, 1, 3, 0], [1, 2, 3, 0, 2, 1]];
+    out.extend([0xa0b0_c0d0u32, 0x0001_0000].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend([0u8; 256]);
+    out.extend([points.len() as u32, triangles.len() as u32].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend(points.iter().flatten().flat_map(|c| c.to_le_bytes()));
+    out.extend(triangles.iter().flatten().flat_map(|n| n.to_le_bytes()));
+    out.extend([0.0f32, 10.0, 0.0, 10.0, 0.0, 10.0].iter().flat_map(|c| c.to_le_bytes()));
+    out
+}
+
+/// The stored shape of a compound that holds the solid of `solid` (a stored shape) twice, 100 mm
+/// apart. Shapes are numbered from the last one back, so the compound, written last, moves every
+/// number on by one.
+fn paired(solid: &str) -> String {
+    let moved = "1\n1 0 0 100\n0 1 0 0\n0 0 1 0\nCurve2ds ";
+    let solid = solid.replacen("Locations 1\n", "Locations 2\n", 1).replacen("Curve2ds ", moved, 1);
+    let (geometry, shapes) = solid.split_once("TShapes 34\n").unwrap();
+    let mut out = format!("{geometry}TShapes 35\n");
+    for line in shapes.trim_end().lines() {
+        // A shape's list of the shapes it is made of: their signed numbers and locations, then a star.
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let list = words.last() == Some(&"*");
+        for (at, word) in words.iter().enumerate() {
+            match (list && at % 2 == 0, word.split_at(1)) {
+                (true, (sign, number)) if !number.is_empty() => out += &format!("{sign}{} ", number.parse::<usize>().unwrap() + 1),
+                _ => out += &format!("{word} "),
+            }
+        }
+        out.push('\n');
+    }
+    // The stored root comes last: the solid's number and location, now those of the compound.
+    let end = out.trim_end().rfind('\n').unwrap() + 1;
+    out.truncate(end);
+    out + "Co\n\n1100000\n+2 0 +2 2 *\n\n+1 0 \n"
+}
+
+/// A FreeCAD file of `objects`, saved with a window (a `GuiDocument.xml`) when one of them has a
+/// view's `Visibility`.
+fn drawn(objects: &[Object]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+    let stored = |file: &[u8], name: &str| {
+        let mut text = String::new();
+        zip::ZipArchive::new(Cursor::new(file)).unwrap().by_name(name).unwrap().read_to_string(&mut text).unwrap();
+        text
+    };
+    let block = stored(BLOCK_FCSTD, "Block.Shape.brp");
+    let pair = paired(&block);
+    let shapes = [block.into_bytes(), stored(BRACKET_FCSTD, "Bracket.Shape.brp").into_bytes(), pair.into_bytes(), corner_mesh()];
+    let visibility = |v: Option<bool>| {
+        v.map_or_else(String::new, |v| format!(r#"<Property name="Visibility" type="App::PropertyBool"><Bool value="{v}"/></Property>"#))
+    };
+    let count = |properties: &str| properties.matches("<Property ").count();
+    let (mut listed, mut data, mut views) = (String::new(), String::new(), String::new());
+    for (id, o) in objects.iter().enumerate() {
+        let name = o.name;
+        listed += &format!(r#"<Object type="{}" name="{name}" id="{}"/>"#, o.kind, id + 1);
+        let shape = match o.shape {
+            Some(Shape::Mesh) => format!(r#"<Property name="Mesh" type="Mesh::PropertyMeshKernel"><Mesh file="{name}.Shape.brp"/></Property>"#),
+            _ => format!(r#"<Property name="Shape" type="Part::PropertyPartShape"><Part file="{name}.Shape.brp"/></Property>"#),
+        };
+        let label = format!(r#"<Property name="Label" type="App::PropertyString"><String value="{name}"/></Property>"#);
+        let own = [label.as_str(), o.links, o.shape.map_or("", |_| &shape), &visibility(o.visible)].concat();
+        data += &format!(r#"<Object name="{name}"><Properties Count="{}">{own}</Properties></Object>"#, count(&own));
+        let view = visibility(o.view);
+        views += &format!(r#"<ViewProvider name="{name}"><Properties Count="{}">{view}</Properties></ViewProvider>"#, count(&view));
+    }
+    let n = objects.len();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let mut entry = |name: &str, bytes: &[u8]| {
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(bytes).unwrap();
+    };
+    let xml = "<?xml version='1.0' encoding='utf-8'?>";
+    entry(
+        "Document.xml",
+        format!(
+            r#"{xml}<Document SchemaVersion="4" ProgramVersion="1.1R20260928 (Git shallow)" FileVersion="1"><Properties Count="0"/><Objects Count="{n}">{listed}</Objects><ObjectData Count="{n}">{data}</ObjectData></Document>"#
+        )
+        .as_bytes(),
+    );
+    if objects.iter().any(|o| o.view.is_some()) {
+        let gui = format!(r#"{xml}<Document SchemaVersion="1"><ViewProviderData Count="{n}">{views}</ViewProviderData></Document>"#);
+        entry("GuiDocument.xml", gui.as_bytes());
+    }
+    for (o, shape) in objects.iter().filter_map(|o| Some((o, o.shape?))) {
+        entry(&format!("{}.Shape.brp", o.name), &shapes[shape as usize]);
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// The bodies an import of `bytes` builds, a part placed twice being two, each by its volume (mm³,
+/// rounded) and whether it starts hidden, and the warnings that say what became of hidden shapes.
+fn brought_in(bytes: &[u8], reader: crate::StepReader, hidden: crate::HiddenShapes) -> (Vec<(i64, bool)>, Vec<String>) {
+    let options = crate::formats::ReadOptions { reader, hidden, ..Default::default() };
+    let sf = crate::step_import_read(bytes, "steps.FCStd", &options).unwrap_or_else(|e| panic!("{reader:?}: {e}")).feature;
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
+    let built = sf.import.bodies.iter().zip(&sf.invisible).zip(0u64..).filter(|(_, i)| !skip.contains(i));
+    let mut bodies: Vec<_> = built.map(|((b, hidden), _)| (solidcraft_kernel::measure(&b.body).unwrap().volume.round() as i64, *hidden)).collect();
+    bodies.sort();
+    (bodies, sf.warnings.iter().filter(|w| w.contains("left out") || w.contains(" imported, hidden")).cloned().collect())
+}
+
+/// A property that names one object: `link!("Base", "A")`.
+macro_rules! link {
+    ($property:literal, $object:literal) => {
+        concat!(r#"<Property name=""#, $property, r#"" type="App::PropertyLink"><Link value=""#, $object, r#""/></Property>"#)
+    };
+}
+
+/// A property that names several objects.
+macro_rules! list {
+    ($property:literal, $count:literal, $($object:literal),+) => {
+        concat!(
+            r#"<Property name=""#, $property, r#"" type="App::PropertyLinkList"><LinkList count=""#, $count, r#"">"#,
+            $(r#"<Link value=""#, $object, r#""/>"#,)+
+            "</LinkList></Property>"
+        )
+    };
+}
+
+/// What an `App::Link` leads to.
+macro_rules! leads_to {
+    ($object:literal) => {
+        concat!(r#"<Property name="LinkedObject" type="App::PropertyXLink"><XLink file="" stamp="" name=""#, $object, r#""/></Property>"#)
+    };
+}
+
+/// An object with no shape of its own: what it is and the property that names others.
+const fn naming(name: &'static str, kind: &'static str, links: &'static str, visible: bool) -> Object {
+    Object { name, kind, visible: Some(visible), view: None, links, shape: None }
+}
+
+/// An object made from others: its type and the property that names them.
+const fn made(o: Object, kind: &'static str, links: &'static str) -> Object {
+    Object { kind, links, ..o }
+}
+
+/// `objects` with what each says of itself said by its view instead, as a file saved with a window
+/// has it.
+fn with_window(objects: &[Object]) -> Vec<Object> {
+    objects.iter().map(|o| Object { visible: None, view: o.visible, ..*o }).collect()
+}
+
+/// What an import of a file of `objects` brings in with every reader is `bodies`, and what it says
+/// was left out, or brought in for want of anything shown, contains `said` (`None`: nothing is said).
+fn imports(what: &str, objects: &[Object], hidden: crate::HiddenShapes, bodies: &[(i64, bool)], said: Option<&str>) {
+    for reader in READERS {
+        let (built, warnings) = brought_in(&drawn(objects), reader, hidden);
+        assert_eq!(built, bodies, "{reader:?} {hidden:?}: {what}: {warnings:?}");
+        assert_eq!(warnings.len(), usize::from(said.is_some()), "{reader:?} {hidden:?}: {what}: {warnings:?}");
+        assert!(said.is_none_or(|said| warnings[0].contains(said)), "{reader:?} {hidden:?}: {what}: {warnings:?}");
+    }
+}
+
+/// #26600: the shapes a file hides are left out of the import of its stored solids, by their views
+/// or, of a file saved without a window, where another shape was made from them, with a warning that
+/// counts them; asked for, they come in and start hidden.
+#[test]
+fn freecad_hidden_shapes_are_left_out_unless_asked_for() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    let chain = [
+        bracket("Fuse", Some(false)),
+        made(bracket("Cut", Some(false)), "Part::Cut", link!("Base", "Fuse")),
+        made(block("Last", Some(true)), "Part::Fillet", link!("Base", "Cut")),
+    ];
+    for (what, objects) in [("no window", chain.to_vec()), ("window", with_window(&chain))] {
+        imports(what, &objects, LeaveOut, &[(BLOCK, false)], Some("2 hidden shapes of 2 objects left out"));
+        imports(what, &objects, LeaveOut, &[(BLOCK, false)], Some("Include hidden shapes (`include_hidden: true`)"));
+        imports(what, &objects, Include, &[(BLOCK, false), (BRACKET, true), (BRACKET, true)], None);
+    }
+    // A compound counts as the solids it holds.
+    let pattern = Object { shape: Some(Shape::Pair), ..block("Pattern", Some(false)) };
+    let objects = [pattern, made(bracket("Last", Some(true)), "Part::Cut", link!("Tool", "Pattern"))];
+    imports("compound", &objects, LeaveOut, &[(BRACKET, false)], Some("2 hidden shapes of 1 object left out"));
+    imports("compound", &objects, Include, &[(BLOCK, true), (BLOCK, true), (BRACKET, false)], None);
+    // Nothing hidden, nothing to say.
+    imports("all shown", &[block("A", None), bracket("B", Some(true))], LeaveOut, &[(BLOCK, false), (BRACKET, false)], None);
+}
+
+/// A file saved with a window says itself what is switched off: a hidden part stays out of its
+/// import, though nothing was made from it. In a file saved without one the same part may never have
+/// been shown to begin with, so it comes in. What the views say goes before what the objects say.
+#[test]
+fn a_hidden_freecad_part_stays_out_only_where_a_view_hides_it() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    let spare = [block("Spare", Some(false)), bracket("Part", Some(true))];
+    let seen = with_window(&spare);
+    imports("switched off in the window", &seen, LeaveOut, &[(BRACKET, false)], Some("1 hidden shape of 1 object left out"));
+    imports("switched off in the window", &seen, Include, &[(BLOCK, true), (BRACKET, false)], None);
+    for hidden in [LeaveOut, Include] {
+        imports("no window", &spare, hidden, &[(BLOCK, false), (BRACKET, false)], None);
+        let viewed = [Object { view: Some(true), ..bracket("Viewed", Some(false)) }, block("Unsaid", Some(false))];
+        imports("shown by its view, and one no view speaks of", &viewed, hidden, &[(BLOCK, false), (BRACKET, false)], None);
+    }
+}
+
+/// Of a file saved without a window a hidden shape is left out only where another shape of the file
+/// was made from it and holds or replaces it.
+#[test]
+fn a_hidden_freecad_shape_is_left_out_once_another_was_made_from_it() {
+    use crate::HiddenShapes::LeaveOut;
+    let a = block("A", Some(false));
+    let of = |kind, links| vec![a, made(bracket("Z", Some(true)), kind, links)];
+    const FACES: &str =
+        r#"<Property name="Faces" type="App::PropertyLinkSub"><LinkSub value="A" count="1"><Sub value="Face1"/></LinkSub></Property>"#;
+    for (what, objects) in [
+        ("a cut", of("Part::Cut", link!("Base", "A"))),
+        ("a tool", of("Part::Fuse", link!("Tool", "A"))),
+        ("a union of several", of("Part::MultiFuse", list!("Shapes", "1", "A"))),
+        ("a compound", of("Part::Compound", list!("Links", "1", "A"))),
+        ("a hollowed solid", of("Part::Thickness", FACES)),
+        ("a revolution", of("Part::Revolution", link!("Source", "A"))),
+        ("an array of copies", of("Part::FeaturePython", link!("Base", "A"))),
+        ("a body on a base", of("PartDesign::Body", link!("BaseFeature", "A"))),
+        // The cut is itself used up, and hidden or not, the shape is there in the last one.
+        (
+            "two steps",
+            vec![a, made(block("B", Some(true)), "Part::Cut", link!("Base", "A")), made(bracket("Z", Some(true)), "Part::Cut", link!("Base", "B"))],
+        ),
+    ] {
+        let bodies: &[_] = if what == "two steps" { &[(BLOCK, false), (BRACKET, false)] } else { &[(BRACKET, false)] };
+        imports(what, &objects, LeaveOut, bodies, Some("1 hidden shape of 1 object left out"));
+    }
+    let round = vec![made(a, "Part::Cut", link!("Base", "B")), made(block("B", Some(false)), "Part::Cut", link!("Base", "A"))];
+    for (what, objects, bodies) in [
+        ("a mirror image", of("Part::Mirroring", link!("Source", "A")), &[(BLOCK, false), (BRACKET, false)]),
+        ("an offset", of("Part::Offset", link!("Source", "A")), &[(BLOCK, false), (BRACKET, false)]),
+        ("a clone", of("Part::FeaturePython", list!("Objects", "1", "A")), &[(BLOCK, false), (BRACKET, false)]),
+        (
+            "a cut that keeps no shape",
+            vec![a, naming("Cut", "Part::Cut", link!("Base", "A"), true), bracket("Z", Some(true))],
+            &[(BLOCK, false), (BRACKET, false)],
+        ),
+        ("made from each other", round, &[(BLOCK, false), (BLOCK, false)]),
+    ] {
+        imports(what, &objects, LeaveOut, bodies, None);
+    }
+}
+
+/// A file whose views hide every shape brings them all in, hidden, and says so: there is no telling
+/// which of them is wanted.
+#[test]
+fn a_freecad_file_that_hides_every_shape_brings_them_all() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    let objects = [block("A", Some(false)), bracket("B", Some(false))];
+    let bodies = [(BLOCK, true), (BRACKET, true)];
+    imports("window", &with_window(&objects), LeaveOut, &bodies, Some("all 2 it hides were imported, hidden"));
+    imports("window", &with_window(&objects), Include, &bodies, None);
+    imports("no window", &objects, LeaveOut, &[(BLOCK, false), (BRACKET, false)], None);
+}
+
+/// #26600: so does one that shows no solid because the part that holds them all is hidden, whatever
+/// each of them says of itself.
+#[test]
+fn a_freecad_file_whose_only_part_is_hidden_brings_in_what_it_holds() {
+    use crate::HiddenShapes::LeaveOut;
+    let part = naming("Holder", "App::Part", list!("Group", "2", "In", "Off"), false);
+    for shown in [[true, true], [false, false], [true, false]] {
+        let objects = [block("In", Some(shown[0])), bracket("Off", Some(shown[1])), part];
+        imports("window", &with_window(&objects), LeaveOut, &[(BLOCK, true), (BRACKET, true)], Some("all 2 it hides were imported, hidden"));
+        imports("no window", &objects, LeaveOut, &[(BLOCK, false), (BRACKET, false)], None);
+    }
+}
+
+/// What a link or a container shows or hides in a file saved with a window: a hidden link starts
+/// hidden at its own place and takes nothing away from a shown object, what a hidden container holds
+/// comes in hidden unless it is hidden itself, and a hidden folder hides nothing. What is left out is
+/// counted. Without a window all of it comes in, nothing being made from anything.
+#[test]
+fn freecad_links_and_containers_show_and_hide_what_they_place() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    let last = block("Last", Some(true));
+    let linked = |shown, link| vec![bracket("Tool", Some(shown)), naming("Holder", "App::Link", leads_to!("Tool"), link), last];
+    let held = |kind, shown| {
+        vec![bracket("In", Some(true)), bracket("Off", Some(false)), naming("Holder", kind, list!("Group", "2", "In", "Off"), shown), last]
+    };
+    let (last, seen, unseen) = ((BLOCK, false), (BRACKET, false), (BRACKET, true));
+    let one = Some("1 hidden shape of 1 object left out");
+    for (what, objects, bodies, left_out) in [
+        // The tool where it is and where the link puts it.
+        ("a hidden link to a shown tool", linked(true, false), vec![last, seen, unseen], None),
+        ("a hidden link to a hidden tool", linked(false, false), vec![last], one),
+        ("a shown container", held("App::Part", true), vec![last, seen], one),
+        ("a hidden container", held("App::Part", false), vec![last, unseen], one),
+        ("a hidden folder", held("App::DocumentObjectGroup", false), vec![last, seen], one),
+    ] {
+        imports(what, &with_window(&objects), LeaveOut, &bodies, left_out);
+        imports(what, &objects, LeaveOut, &[last, seen, seen], None);
+    }
+    // Asked for, the place the hidden link gives the shown tool starts hidden without a window too,
+    // and so does what the views switch off.
+    let objects = linked(true, false);
+    for objects in [with_window(&objects), objects] {
+        imports("a hidden link to a shown tool", &objects, Include, &[last, seen, unseen], None);
+    }
+    imports("a hidden container", &with_window(&held("App::Part", false)), Include, &[last, unseen, unseen], None);
+}
+
+/// A mesh counts as a shape of the file with the reader that brings it in, and not with the other: a
+/// shown one beside a hidden block is all there is to show, and a hidden one is left out and counted,
+/// or comes in with everything else.
+#[test]
+fn a_freecad_files_hidden_mesh_is_left_out_as_a_solid_is() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    use crate::StepReader::{Cadmpeg, SolidCraft};
+    let of = |mesh_shown, block_shown| with_window(&[mesh("Net", Some(mesh_shown)), block("Block", Some(block_shown))]);
+    let (block, net) = ((BLOCK, false), (MESH, false));
+    let left_out = Some("1 hidden shape of 1 object left out");
+    for (reader, objects, hidden, bodies, said) in [
+        (SolidCraft, of(false, false), LeaveOut, vec![(BLOCK, true)], Some("no solid or surface, so the one it hides")),
+        (Cadmpeg, of(false, false), LeaveOut, vec![(MESH, true), (BLOCK, true)], Some("no solid, surface or mesh, so all 2 it hides")),
+        (SolidCraft, of(true, false), LeaveOut, vec![(BLOCK, true)], Some("no solid or surface, so the one it hides")),
+        (Cadmpeg, of(true, false), LeaveOut, vec![net], left_out),
+        (SolidCraft, of(false, true), LeaveOut, vec![block], None),
+        (Cadmpeg, of(false, true), LeaveOut, vec![block], left_out),
+        (Cadmpeg, of(false, true), Include, vec![(MESH, true), block], None),
+        (Cadmpeg, vec![mesh("Net", Some(false)), self::block("Block", Some(false))], LeaveOut, vec![net, block], None),
+    ] {
+        let (built, warnings) = brought_in(&drawn(&objects), reader, hidden);
+        assert_eq!(built, bodies, "{reader:?} {hidden:?}: {warnings:?}");
+        assert_eq!(warnings.len(), usize::from(said.is_some()), "{reader:?} {hidden:?}: {warnings:?}");
+        assert!(said.is_none_or(|said| warnings[0].contains(said)), "{reader:?} {hidden:?}: {warnings:?}");
+    }
+}
+
+/// A shown link shows the hidden object it places. In a file saved with a window the STEP text, which
+/// cannot hide one place of an object alone, shows it at its own place too, and the cadmpeg reader
+/// brings it in where the link puts it only. Asked for, its own place comes in hidden with both.
+#[test]
+fn a_shown_freecad_link_brings_in_the_hidden_object_it_places() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    use crate::StepReader::{Cadmpeg, SolidCraft};
+    let (last, seen, unseen) = ((BLOCK, false), (BRACKET, false), (BRACKET, true));
+    let link = naming("Holder", "App::Link", leads_to!("Tool"), true);
+    let part = naming("Tool", "App::Part", list!("Group", "1", "In"), false);
+    for (what, objects) in [
+        ("a tool", vec![bracket("Tool", Some(false)), link, block("Last", Some(true))]),
+        ("the link first", vec![link, block("Last", Some(true)), bracket("Tool", Some(false))]),
+        ("a part", vec![bracket("In", Some(true)), part, link, block("Last", Some(true))]),
+    ] {
+        imports(what, &objects, LeaveOut, &[last, seen, seen], None);
+        let objects = with_window(&objects);
+        let read = |reader| brought_in(&drawn(&objects), reader, LeaveOut);
+        assert_eq!(read(SolidCraft), (vec![last, seen, seen], vec![]), "{what}");
+        assert_eq!(read(Cadmpeg), (vec![last, seen], vec![]), "{what}");
+        imports(what, &objects, Include, &[last, seen, unseen], None);
+    }
+}
+
+/// Each of `cases`, a hidden block, used up by a cut or not, that something else in the file still
+/// shows. Saved without a window the block comes in with every reader, shown, `times` times: where it
+/// is and where each hidden link the file lists puts it. A window says itself that the block is off,
+/// so it stays out.
+fn brings_in_the_hidden_block(cases: &[(&str, Vec<Object>, usize)]) {
+    use crate::HiddenShapes::LeaveOut;
+    for (what, objects, times) in cases {
+        let mut bodies = vec![(BLOCK, false); *times];
+        bodies.push((BRACKET, false));
+        imports(what, objects, LeaveOut, &bodies, None);
+        imports(what, &with_window(objects), LeaveOut, &[(BRACKET, false)], Some("1 hidden shape of 1 object left out"));
+    }
+}
+
+/// In a file saved without a window a shown link shows what it leads to over any number of hidden
+/// links, and links in a circle lead nowhere.
+#[test]
+fn a_freecad_link_to_a_hidden_link_brings_in_the_shape_at_its_end() {
+    use crate::HiddenShapes::LeaveOut;
+    let (a, z) = (block("A", Some(false)), bracket("Z", Some(true)));
+    let cut = made(z, "Part::Cut", link!("Base", "A"));
+    let link = |name, links, visible| naming(name, "App::Link", links, visible);
+    let (l, m) = (link("L", leads_to!("A"), false), link("M", leads_to!("L"), true));
+    let (off, n) = (link("M", leads_to!("L"), false), link("N", leads_to!("M"), true));
+    let part = naming("P", "App::Part", list!("Group", "1", "A"), false);
+    let held = vec![block("A", Some(true)), part, link("L", leads_to!("P"), false), m, z];
+    brings_in_the_hidden_block(&[
+        ("a link to a link", vec![a, l, m, z], 2),
+        ("a link to a link, of a shape that is used up", vec![a, l, m, cut], 2),
+        ("a link to a link to a link", vec![n, off, l, a, z], 2),
+    ]);
+    // The block is shown itself, in a part that a window hides.
+    imports("a link to a link to a part", &held, LeaveOut, &[(BLOCK, false), (BLOCK, false), (BRACKET, false)], None);
+    imports("a link to a link to a part", &with_window(&held), LeaveOut, &[(BLOCK, true), (BLOCK, true), (BRACKET, false)], None);
+    let round = [a, link("L", leads_to!("M"), false), m, cut];
+    for objects in [round.to_vec(), with_window(&round)] {
+        imports("links in a circle", &objects, LeaveOut, &[(BRACKET, false)], Some("1 hidden shape of 1 object left out"));
+    }
+}
+
+/// An array of links keeps no shape of its own and a link group none either: in a file saved without
+/// a window what they repeat or hold comes in with them, though it is hidden itself.
+#[test]
+fn a_freecad_link_array_or_group_brings_in_its_hidden_source() {
+    use crate::HiddenShapes::LeaveOut;
+    let (a, z) = (block("A", Some(false)), bracket("Z", Some(true)));
+    let cut = made(z, "Part::Cut", link!("Base", "A"));
+    let array = |links, visible| naming("Array", "Part::FeaturePython", links, visible);
+    let group = |links, visible| naming("Group", "App::LinkGroup", links, visible);
+    const ARRAY: &str = link!("Base", "A");
+    const ALONG: &str = concat!(link!("Base", "A"), link!("PathObject", "Way"));
+    const HOLDS: &str = list!("ElementList", "1", "A");
+    let way = naming("Way", "Part::Part2DObjectPython", "", false);
+    brings_in_the_hidden_block(&[
+        ("an array", vec![a, array(ARRAY, true), z], 1),
+        ("an array of a shape that is used up", vec![a, array(ARRAY, true), cut], 1),
+        ("an array along a path", vec![a, array(ALONG, true), way, z], 1),
+        ("a link group", vec![a, group(HOLDS, true), z], 1),
+        ("a link group of a shape that is used up", vec![a, group(HOLDS, true), cut], 1),
+    ]);
+    // One that is hidden, or switches the element off, shows nothing.
+    const OFF: &str =
+        concat!(list!("ElementList", "1", "A"), r#"<Property name="VisibilityList" type="App::PropertyBoolList"><BoolList value="0"/></Property>"#);
+    for (what, of) in
+        [("a hidden array", array(ARRAY, false)), ("a hidden group", group(HOLDS, false)), ("a group with its element off", group(OFF, true))]
+    {
+        for objects in [vec![a, of, cut], with_window(&[a, of, z])] {
+            imports(what, &objects, LeaveOut, &[(BRACKET, false)], Some("1 hidden shape of 1 object left out"));
+        }
+    }
+}
+
+/// A binder never comes in, but it does not use up what it copies either: of a file saved without a
+/// window the hidden shape comes in, or the Body the binder copies a face of.
+#[test]
+fn a_freecad_binder_brings_in_the_hidden_shape_it_copies() {
+    use crate::HiddenShapes::{Include, LeaveOut};
+    const SUB: &str = r#"<Property name="Support" type="App::PropertyXLinkSubList"><XLinkSubList count="1"><XLink file="" stamp="" name="A" sub="Face1"/></XLinkSubList></Property>"#;
+    const SHAPE: &str =
+        r#"<Property name="Support" type="App::PropertyLinkSubListGlobal"><LinkSubList count="1"><Link obj="A" sub=""/></LinkSubList></Property>"#;
+    const PAD: &str = r#"<Property name="Support" type="App::PropertyXLinkSubList"><XLinkSubList count="1"><XLink file="" stamp="" name="Pad" sub="Face1"/></XLinkSubList></Property>"#;
+    let (a, z) = (block("A", Some(false)), bracket("Z", Some(true)));
+    let binder = |kind, links| made(bracket("Binder", Some(true)), kind, links);
+    let sub = binder("PartDesign::SubShapeBinder", SUB);
+    let body = [
+        made(block("Pad", Some(false)), "PartDesign::Pad", ""),
+        made(block("Body", Some(false)), "PartDesign::Body", list!("Group", "1", "Pad")),
+        binder("PartDesign::SubShapeBinder", PAD),
+        z,
+    ];
+    let both = [(BLOCK, false), (BRACKET, false)];
+    for hidden in [LeaveOut, Include] {
+        imports("a sub-shape binder", &[a, sub, z], hidden, &both, None);
+        imports("a shape binder", &[binder("PartDesign::ShapeBinder", SHAPE), z, a], hidden, &both, None);
+    }
+    // The pad is a step of its Body, which holds it and is all there is to bring in.
+    imports("a binder of a Body's feature", &body, LeaveOut, &both, None);
+    // Used up by a cut, or switched off in the window: the binder's copy is no reason to show it.
+    for objects in [vec![a, sub, made(z, "Part::Cut", link!("Base", "A"))], with_window(&[a, sub, z])] {
+        imports("a shape hidden for another reason", &objects, LeaveOut, &[(BRACKET, false)], Some("1 hidden shape of 1 object left out"));
+    }
+}
+
 /// The hidden-shape skip follows the format detected in the file's contents, not its name: a
 /// FreeCAD file called .3dm is still a FreeCAD file, so its hidden intermediate shapes are left
 /// out; a Rhino file called .FCStd is still a Rhino file, whose hidden objects would import.

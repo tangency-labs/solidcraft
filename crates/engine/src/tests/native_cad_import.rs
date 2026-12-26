@@ -402,6 +402,166 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An object of [`solidcraft_io::freecad_blocks`].
+type Saved = (&'static str, bool, &'static str, &'static str);
+
+/// The block as a chain of operations would leave it: twice more before it, hidden.
+fn chained_block() -> Vec<u8> {
+    const CUT: &str = r#"<Property name="Base" type="App::PropertyLink"><Link value="Cut"/></Property>"#;
+    const FUSE: &str = r#"<Property name="Base" type="App::PropertyLink"><Link value="Fuse"/></Property>"#;
+    solidcraft_io::freecad_blocks(
+        &[("Cut", false, "Part::Feature", ""), ("Fuse", false, "Part::Fuse", CUT), ("Block", true, "Part::Fillet", FUSE)],
+        false,
+    )
+}
+
+/// #26600: a FreeCAD file whose history is not rebuilt brings in only the solids it shows, with a
+/// warning that counts the others and names the option that brings them in, hidden. The reply has
+/// their number for the window's own words.
+#[test]
+fn a_freecad_files_hidden_shapes_come_in_only_with_include_hidden() {
+    let (dir, path) = file("hidden", "chain.FCStd", &chained_block());
+    for cmd in ["file.insert_step", "doc.open"] {
+        for reader in ["solidcraft", "cadmpeg"] {
+            let of = |include: Value| {
+                let mut s = Session::default();
+                let r = run(&mut s, cmd, json!({"path": path, "reader": reader, "include_hidden": include}));
+                let shown = s.model.state().bodies.iter().filter(|b| s.body_visible(&b.name)).count();
+                let said: Vec<String> = r["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|w| w.contains("left out"))
+                    .map(str::to_string)
+                    .collect();
+                (body_names(&s).len(), shown, said, r.get("hidden_left_out").cloned())
+            };
+            for left_out in [Value::Null, json!(false)] {
+                let (bodies, shown, said, counted) = of(left_out);
+                assert_eq!((bodies, shown), (1, 1), "{cmd} {reader}");
+                assert!(
+                    said.len() == 1 && said[0].contains("2 hidden shapes") && said[0].contains("Include hidden shapes"),
+                    "{cmd} {reader}: {said:?}"
+                );
+                assert_eq!(counted, Some(json!({"shapes": 2, "objects": 2})), "{cmd} {reader}");
+            }
+            assert_eq!(of(json!(true)), (3, 1, vec![], None), "{cmd} {reader}");
+        }
+        let e = Session::default().execute(cmd, &json!({"path": path, "include_hidden": "yes"})).expect_err("neither true nor false");
+        assert!(e.to_string().contains("include_hidden"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What leads 100 mm along X from the object it names.
+macro_rules! leads_to {
+    ($object:literal) => {
+        concat!(
+            r#"<Property name="LinkedObject" type="App::PropertyXLink"><XLink file="" stamp="" name=""#,
+            $object,
+            r#""/></Property><Property name="LinkPlacement" type="App::PropertyPlacement"><PropertyPlacement Px="100" Py="0" Pz="0" Q0="0" Q1="0" Q2="0" Q3="1"/></Property>"#
+        )
+    };
+}
+
+/// What holds the object it names.
+macro_rules! holds {
+    ($object:literal) => {
+        concat!(r#"<Property name="Group" type="App::PropertyLinkList"><LinkList count="1"><Link value=""#, $object, r#""/></LinkList></Property>"#)
+    };
+}
+
+/// Where an import of `bytes`, a file of `test`, puts each body along X (mm) and whether it is in
+/// sight there, and the warnings about hidden shapes.
+fn placed(test: &str, bytes: &[u8], reader: &str, flatten: bool, include: bool) -> (Vec<(i64, bool)>, Vec<String>) {
+    let (dir, path) = file(test, "placed.FCStd", bytes);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "reader": reader, "flatten": flatten, "include_hidden": include}));
+    let world = s.world_state().unwrap();
+    let at = |b: &solidcraft_doc::ModelBody| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64;
+    let mut placed: Vec<_> = world.bodies.iter().map(|b| (at(b), s.body_visible(&b.name))).collect();
+    placed.sort_unstable();
+    let said = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains("hid")).map(str::to_string);
+    let said = said.collect();
+    let _ = std::fs::remove_dir_all(dir);
+    (placed, said)
+}
+
+/// A hidden link to a shown object shares the object's component, whichever the file lists first:
+/// the link's place starts hidden and the object stays in sight, in its own component, in a part or
+/// with every body brought in flat. A file saved without a window does so only with
+/// `include_hidden`: else both are shown.
+#[test]
+fn a_freecad_files_hidden_link_starts_hidden_and_leaves_the_object_it_shows_in_sight() {
+    let block: Saved = ("Block", true, "Part::Feature", "");
+    let copy: Saved = ("Copy", false, "App::Link", leads_to!("Block"));
+    let part: Saved = ("Holder", true, "App::Part", holds!("Block"));
+    let part_copy: Saved = ("Copy", false, "App::Link", leads_to!("Holder"));
+    for (what, objects) in [
+        ("the object first", vec![block, copy]),
+        ("the link first", vec![copy, block]),
+        ("an object in a part", vec![block, part, copy]),
+        ("the link first, an object in a part", vec![copy, block, part]),
+        ("a part", vec![block, part, part_copy]),
+        ("the link first, a part", vec![part_copy, block, part]),
+    ] {
+        for window in [false, true] {
+            let bytes = solidcraft_io::freecad_blocks(&objects, window);
+            for (reader, flatten, include) in
+                ["solidcraft", "cadmpeg"].into_iter().flat_map(|r| [(r, false, false), (r, false, true), (r, true, false), (r, true, true)])
+            {
+                let (placed, said) = placed("hidden-link", &bytes, reader, flatten, include);
+                let of = format!("{what}, window {window}, {reader}, flatten {flatten}, include {include}: {said:?}");
+                assert_eq!(placed, [(0, true), (100, !include && !window)], "{of}");
+                assert!(said.is_empty(), "{of}");
+            }
+        }
+    }
+}
+
+/// A shown link to an object a window hides shows it where the link puts it, whichever the file lists
+/// first. Its own place comes in with the STEP text alone, which cannot hide one place, and asked for
+/// it starts hidden with both readers.
+#[test]
+fn a_freecad_files_shown_link_brings_in_the_hidden_object_it_places() {
+    let block: Saved = ("Block", false, "Part::Feature", "");
+    let copy: Saved = ("Copy", true, "App::Link", leads_to!("Block"));
+    for objects in [[block, copy], [copy, block]] {
+        let bytes = solidcraft_io::freecad_blocks(&objects, true);
+        for flatten in [false, true] {
+            let of = |reader, include| placed("shown-link", &bytes, reader, flatten, include);
+            assert_eq!(of("solidcraft", false), (vec![(0, true), (100, true)], vec![]), "flatten {flatten}");
+            assert_eq!(of("cadmpeg", false), (vec![(100, true)], vec![]), "flatten {flatten}");
+            for reader in ["solidcraft", "cadmpeg"] {
+                assert_eq!(of(reader, true), (vec![(0, false), (100, true)], vec![]), "{reader}, flatten {flatten}");
+            }
+        }
+    }
+}
+
+/// Of a file saved with a window each solid comes in and is in sight as the window has it: a shown
+/// one in a hidden part starts hidden, and so do all of them where the file shows none.
+#[test]
+fn a_freecad_files_solids_start_hidden_where_its_window_hides_them() {
+    let (block, last): (Saved, Saved) = (("Block", true, "Part::Feature", ""), ("Last", true, "Part::Feature", ""));
+    let off: Saved = ("Block", false, "Part::Feature", "");
+    let part: Saved = ("Holder", false, "App::Part", holds!("Block"));
+    let every = Some("all 2 it hides were imported, hidden");
+    for (what, objects, bodies, warns) in [
+        ("a shown solid in a hidden part", vec![block, part, last], [(0, false), (0, true)], None),
+        ("every solid hidden", vec![off, ("Last", false, "Part::Feature", "")], [(0, false), (0, false)], every),
+        ("one in a hidden part and one hidden", vec![block, part, ("Last", false, "Part::Feature", "")], [(0, false), (0, false)], every),
+    ] {
+        for (reader, flatten) in [("solidcraft", false), ("solidcraft", true), ("cadmpeg", false), ("cadmpeg", true)] {
+            let (placed, said) = placed("window-hides", &solidcraft_io::freecad_blocks(&objects, true), reader, flatten, false);
+            assert_eq!(placed, bodies, "{what}, {reader}, flatten {flatten}: {said:?}");
+            assert_eq!(said.len(), usize::from(warns.is_some()), "{what}, {reader}: {said:?}");
+            assert!(warns.is_none_or(|w| said[0].contains(w)), "{what}, {reader}: {said:?}");
+        }
+    }
+}
+
 /// `reader` chooses how a FreeCAD or Rhino file's solids are read: by default (`solidcraft`)
 /// cadmpeg's STEP writer restates them and the Import feature keeps that STEP text, as before the
 /// records route; `cadmpeg` reads cadmpeg's model straight into records, with no STEP text. Both
