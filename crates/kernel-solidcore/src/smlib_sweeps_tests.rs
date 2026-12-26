@@ -1955,3 +1955,120 @@ fn a_drafted_rounded_rectangle_a_hair_off_xy_has_cone_corners_and_shells() {
     assert_eq!(surface_kinds(&b), surface_kinds(&b_xy));
     close(volume(&b), volume(&b_xy), 1e-9, "holed housing");
 }
+
+/// Interior knot multiplicities of a clamped knot vector of degree `p`.
+fn interior_multiplicities(knots: &[f64], p: usize) -> Vec<usize> {
+    let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else { return Vec::new() };
+    let mut mults = Vec::new();
+    let mut i = 0;
+    while i < knots.len() {
+        let mut j = i + 1;
+        while j < knots.len() && knots[j] == knots[i] {
+            j += 1;
+        }
+        if knots[i] > lo && knots[i] < hi {
+            mults.push(j - i);
+        }
+        i = j;
+    }
+    let _ = p;
+    mults
+}
+
+/// #32052: `extrude_whole_sides_with_knots`, `revolve_joining_arcs_and_curves_with_knots`, and
+/// `sweep_whole_sides_with_knots` remove certified redundant Bézier joint knots from smooth spline profiles so their wall
+/// surfaces carry simple interior profile knots and exact volumes.
+#[test]
+fn extruded_revolved_and_swept_spline_walls_drop_redundant_bezier_joint_knots() {
+    use solidcore_record::brep as rb;
+
+    // 1. Extrude of a closed 4-point periodic fit spline: 7 x 2 net, simple interior knots.
+    let closed_pts = [Vec2::new(60.0, 0.0), Vec2::new(70.0, 8.0), Vec2::new(80.0, 0.0), Vec2::new(70.0, -8.0)];
+    let closed_region = region(Loop2 { segs: crate::loft_rails_tests::fit_cubics(&closed_pts, true) });
+    let extruded = crate::build::extrude_whole_sides_with_knots(&Plane::XY, std::slice::from_ref(&closed_region), 0.0, 20.0, &|_, _| Some(1))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(extruded.face_count(), 3);
+    assert!(extruded.validity().is_empty(), "{:?}", extruded.validity());
+    let (u_knots, v_knots, points) = extruded
+        .record()
+        .faces
+        .iter()
+        .map(|f| f.nurbs.as_ref().unwrap_or(&f.surface))
+        .find_map(|s| match s {
+            rb::Surface::Spline { u_knots, v_knots, points } => Some((u_knots, v_knots, points)),
+            _ => None,
+        })
+        .expect("spline extrusion wall");
+    let (nu, nv) = (points.len(), points[0].len());
+    assert!((nu, nv) == (7, 2) || (nu, nv) == (2, 7), "expected 7x2 net, got {nu}x{nv}");
+    let profile_knots = if nu == 7 { u_knots } else { v_knots };
+    assert_eq!(interior_multiplicities(profile_knots, 3), vec![1, 1, 1], "{profile_knots:?}");
+    let apart = crate::build::extrude(&Plane::XY, &[closed_region], 0.0, 20.0).unwrap().pop().unwrap();
+    close(volume(&extruded), volume(&apart), 1e-6, "extruded closed spline volume");
+
+    // 2. Revolve of an open 4-point fit spline closed by a vertical line off the Y axis.
+    let open_pts = [Vec2::new(20.0, 0.0), Vec2::new(26.0, 6.0), Vec2::new(24.0, 14.0), Vec2::new(20.0, 20.0)];
+    let mut rev_segs = crate::loft_rails_tests::fit_cubics(&open_pts, false);
+    rev_segs.push(Seg2::Line { a: Vec2::new(20.0, 20.0), b: Vec2::new(20.0, 0.0) });
+    let rev_region = region(Loop2 { segs: rev_segs });
+    let is_spline_pair = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. })).then_some(1);
+    let revolved = crate::build::revolve_joining_arcs_and_curves_with_knots(
+        &Plane::XY,
+        std::slice::from_ref(&rev_region),
+        Vec2::ZERO,
+        Vec2::Y,
+        TAU,
+        &is_spline_pair,
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    assert!(revolved.validity().is_empty(), "{:?}", revolved.validity());
+    let (u_knots, v_knots, homogeneous) = revolved
+        .record()
+        .faces
+        .iter()
+        .map(|f| &f.surface)
+        .find_map(|s| match s {
+            rb::Surface::RationalSpline { u_knots, v_knots, homogeneous } => Some((u_knots, v_knots, homogeneous)),
+            _ => None,
+        })
+        .expect("rational revolved spline wall");
+    let (ru, rv) = (homogeneous.len(), homogeneous[0].len());
+    assert!((ru, rv) == (9, 6) || (ru, rv) == (6, 9), "expected 9x6 net, got {ru}x{rv}");
+    let rev_profile_knots = if ru == 6 { u_knots } else { v_knots };
+    assert_eq!(interior_multiplicities(rev_profile_knots, 3), vec![1, 1], "{rev_profile_knots:?}");
+    let rev_apart = crate::build::revolve(&Plane::XY, &[rev_region], Vec2::ZERO, Vec2::Y, TAU).unwrap().pop().unwrap();
+    close(volume(&revolved), volume(&rev_apart), 1e-6, "revolved open spline volume");
+
+    // 3. Sweep of the open 4-point fit spline profile along a straight Z path.
+    let mut sweep_segs = crate::loft_rails_tests::fit_cubics(&open_pts, false);
+    sweep_segs.push(Seg2::Line { a: Vec2::new(20.0, 20.0), b: Vec2::new(20.0, 0.0) });
+    let sweep_region = region(Loop2 { segs: sweep_segs });
+    let path = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 25.0) }];
+    let ctl = crate::SweepOptions::default();
+    let swept = crate::build::sweep_whole_sides_with_knots(&Plane::XY, &sweep_region, &path, &ctl, &is_spline_pair).unwrap();
+    assert!(swept.validity().is_empty(), "{:?}", swept.validity());
+    let (u_knots, v_knots, points) = swept
+        .record()
+        .faces
+        .iter()
+        .map(|f| f.nurbs.as_ref().unwrap_or(&f.surface))
+        .find_map(|s| match s {
+            rb::Surface::Spline { u_knots, v_knots, points } => Some((u_knots, v_knots, points)),
+            _ => None,
+        })
+        .expect("swept spline wall");
+    let (su, sv) = (points.len(), points[0].len());
+    let sweep_profile_knots = if su == 6 {
+        u_knots
+    } else {
+        assert_eq!(sv, 6, "expected 6 profile control points, got {su}x{sv}");
+        v_knots
+    };
+    assert_eq!(interior_multiplicities(sweep_profile_knots, 3), vec![1, 1], "{sweep_profile_knots:?}");
+    let swept_apart = crate::build::sweep_with(&Plane::XY, &sweep_region, &path, &ctl).unwrap();
+    close(volume(&swept), volume(&swept_apart), 1e-6, "swept open spline volume");
+}

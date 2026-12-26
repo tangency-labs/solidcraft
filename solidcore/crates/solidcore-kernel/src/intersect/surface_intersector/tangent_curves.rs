@@ -181,6 +181,131 @@ fn along_one_line(dirs: &[Vec3]) -> bool {
         .is_none_or(|&d0| dirs.iter().all(|d| d.dot(d0).abs() > cos30))
 }
 
+/// Not the fork's (#32052): a tangential curve `rc` along which the surfaces part slowly, with
+/// the fewest of its points, spread evenly over its length, whose Hermite spans stay on both
+/// surfaces: beside each point left out, the span and both surfaces at the span's parameters
+/// lie within half of `tol` of each other, the bound the refinement keeps, and the span within
+/// a fiftieth of the model size `size` of the point, the band the comparison with the regular
+/// marcher's tangent curves allows. `None` where only all of them do.
+///
+/// Across such a curve the surfaces stay within rounding of each other over a band (of a
+/// fifth-power contact 1e-2 wide), and each point is solved to somewhere in it. The
+/// march's first steps and those next to a bound are short, and a curve through points so
+/// close turns from side to side of the band within less than the tolerance, which is no edge
+/// of a body.
+///
+/// # Errors
+///
+/// Those of the surface evaluations; [`crate::SolidError::Cancelled`], polled for each try.
+fn thinned(
+    k: &Kernel,
+    tr: &TangentTracer<'_>,
+    rc: &[TcPt],
+    closed: bool,
+    tol: f64,
+    size: f64,
+) -> Result<Option<Vec<TcPt>>> {
+    let mut along = Vec::new();
+    let mut length = 0.0;
+    for (i, p) in rc.iter().enumerate() {
+        if let Some(prev) = i.checked_sub(1).and_then(|j| rc.get(j)) {
+            length += len(p.p - prev.p);
+        }
+        along.push(length);
+    }
+    let last = rc.len().saturating_sub(1);
+    let mut spans: u32 = 4;
+    while f64::from(spans) < 1e4 {
+        k.check_cancelled(OP)?;
+        // the points nearest even shares of the length, each once, the ends always
+        let mut kept: Vec<usize> = vec![0];
+        for j in 1..spans {
+            let share = length * f64::from(j) / f64::from(spans);
+            let next = along.partition_point(|&s| s < share);
+            let nearest = match (next.checked_sub(1), along.get(next)) {
+                (Some(before), Some(&after))
+                    if along
+                        .get(before)
+                        .is_some_and(|&b| share - b < after - share) =>
+                {
+                    before
+                }
+                _ => next,
+            };
+            if nearest < last && kept.last().is_some_and(|&l| nearest > l) {
+                kept.push(nearest);
+            }
+        }
+        kept.push(last);
+        if kept.len() >= rc.len() {
+            return Ok(None);
+        }
+        let thin: Vec<TcPt> = kept.iter().filter_map(|&i| rc.get(i).copied()).collect();
+        if follows(k, tr, rc, &along, &thin, &kept, closed, tol, size)? {
+            return Ok(Some(thin));
+        }
+        spans *= 2;
+    }
+    Ok(None)
+}
+
+/// Whether the Hermite spans through `thin` (`rc`'s points `kept`) stay on both surfaces
+/// beside every point of `rc` between them, `along` its points' lengths ([`thinned`]).
+#[allow(clippy::too_many_arguments)] // the curve, its thinning and the bound
+fn follows(
+    k: &Kernel,
+    tr: &TangentTracer<'_>,
+    rc: &[TcPt],
+    along: &[f64],
+    thin: &[TcPt],
+    kept: &[usize],
+    closed: bool,
+    tol: f64,
+    size: f64,
+) -> Result<bool> {
+    let (tan, fd) = tc_tangents(thin, closed)?;
+    for (i, (ends, range)) in thin.windows(2).zip(kept.windows(2)).enumerate() {
+        let ([a, b], &[from, to]) = (ends, range) else {
+            return Ok(false);
+        };
+        let (Some(&ta), Some(&tb)) = (tan.get(i), tan.get(i + 1)) else {
+            return Ok(false);
+        };
+        let (Some(&s0), Some(&s1)) = (along.get(from), along.get(to)) else {
+            return Ok(false);
+        };
+        let d0 = tc_uv_der(tr, k, thin, &tan, &fd, i)?;
+        let d1 = tc_uv_der(tr, k, thin, &tan, &fd, i + 1)?;
+        let h = len(b.p - a.p);
+        for j in from + 1..to {
+            let (Some(p), Some(&s)) = (rc.get(j), along.get(j)) else {
+                return Ok(false);
+            };
+            let t = (s - s0) / (s1 - s0);
+            // the cubic Hermite basis
+            let (wa, wb) = (
+                (1.0 + 2.0 * t) * (1.0 - t) * (1.0 - t),
+                t * t * (3.0 - 2.0 * t),
+            );
+            let (va, vb) = (h * t * (1.0 - t) * (1.0 - t), h * t * t * (t - 1.0));
+            let q = a.p * wa + b.p * wb + ta * va + tb * vb;
+            if len(q - p.p) > 0.02 * size {
+                return Ok(false);
+            }
+            let uv = |c: usize| {
+                at4(&a.x, c) * wa + at4(&b.x, c) * wb + at4(&d0, c) * va + at4(&d1, c) * vb
+            };
+            for s in 0..2 {
+                let on = tr.eval(k, s, uv(2 * s), uv(2 * s + 1))?;
+                if on.is_none_or(|e| len(e.p - q) > 0.5 * tol) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Removes curve `ii` from the five output arrays (`delete pC; RemoveAt(ii)` and the
 /// guarded `RemoveAt`s of the associated arrays).
 pub(super) fn remove_curve(out: &mut TsectCurves, ii: usize) {
@@ -208,6 +333,8 @@ struct NewCurve {
     sign: f64,
     /// A crossing branch between contact points (else a tangential curve).
     cross: bool,
+    /// The surfaces part slowly beside it ([`TangentTracer::parts_slowly`]).
+    slow: bool,
 }
 
 /// `FindTangentCurves`: finds and traces the tangential intersection curves and the
@@ -393,6 +520,11 @@ pub(crate) fn find_tangent_curves(
         let (Some(&d0), Some(&d1)) = (dirs.first(), dirs.get(1).or_else(|| dirs.first())) else {
             continue;
         };
+        // where the surfaces part slowly the point is settled first, and the curve is
+        // thinned below (not the fork's; #32052)
+        let slow = tr.parts_slowly(k, &p, d0)?;
+        tr.slow = slow;
+        let p = if slow { tr.settle(k, p, near_tol)? } else { p };
         if num_dirs <= 2 {
             // one curve through p (or ending at p on a boundary)
             let mut fwd = Vec::new();
@@ -413,6 +545,7 @@ pub(crate) fn find_tangent_curves(
                 closed,
                 sign: tr.sign,
                 cross: false,
+                slow,
             });
         } else {
             // a node of several tangential branches: trace each branch from it
@@ -429,6 +562,7 @@ pub(crate) fn find_tangent_curves(
                     closed: false,
                     sign: tr.sign,
                     cross: false,
+                    slow,
                 });
             }
         }
@@ -438,6 +572,7 @@ pub(crate) fn find_tangent_curves(
     //     a node, on through the other nodes it meets (found on the way and added), to
     //     the domain boundaries or back to itself
     tr.tangent = false;
+    tr.slow = false;
     let mut in_ = 0;
     while in_ < nodes.len() && in_ < 50 {
         k.check_cancelled(OP)?;
@@ -548,6 +683,7 @@ pub(crate) fn find_tangent_curves(
                     closed,
                     sign: 1.0,
                     cross: true,
+                    slow: false,
                 });
             }
         }
@@ -627,6 +763,11 @@ pub(crate) fn find_tangent_curves(
             *rc = refined;
             if !inserted {
                 break;
+            }
+        }
+        if nc.slow {
+            if let Some(thin) = thinned(k, &tr, rc, nc.closed, tol, size)? {
+                *rc = thin;
             }
         }
         let (tan, uv_der) = tc_tangents(rc, nc.closed)?;
@@ -966,5 +1107,116 @@ mod tests {
         let (nodes, out) = trace(&k, &saddle, &bilinear([0.0; 4])).unwrap();
         assert_eq!(nodes, 0, "{:?}", out.curve_types);
         assert!(out.curves_3d.is_empty(), "{:?}", out.curve_types);
+    }
+
+    /// The wall along z (0 to 10) of a spline of degree `p` whose control points are `heights`
+    /// over the Greville abscissae of `inner`, its inner knots, over `[-10, 10]`.
+    fn wall(p: usize, inner: &[f64], heights: &[f64]) -> Surface {
+        let knots = [vec![-10.0; p + 1], inner.to_vec(), vec![10.0; p + 1]].concat();
+        let share = 1.0 / f64::from(u32::try_from(p).unwrap());
+        let net = heights
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| {
+                let x = knots[i + 1..=i + p].iter().sum::<f64>() * share;
+                vec![CPoint::new(x, y, 0.0, 1.0), CPoint::new(x, y, 10.0, 1.0)]
+            })
+            .collect();
+        let nurb = NurbSurface::new(net, p, 1, knots, vec![0.0, 0.0, 10.0, 10.0]).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nurb, false))
+    }
+
+    /// The tangential curve of `wall` on the plane `y = 0`, traced with the tolerance `tol`
+    /// from a seed a little beside the contact as the marcher's are, in both orders.
+    fn contacts(wall: &Surface, tol: f64) -> [Curve; 2] {
+        let k = Kernel::default();
+        let corner = |x: f64, z: f64| Vec3::new(x, 0.0, z);
+        let plane = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                corner(-11.0, -1.0),
+                corner(11.0, -1.0),
+                corner(-11.0, 11.0),
+                corner(11.0, 11.0),
+            )
+            .unwrap(),
+        );
+        let (on_wall, on_plane) = (Point2::new(0.05, 5.0), Point2::new(0.5, 0.5));
+        [
+            (wall, &plane, [on_wall, on_plane]),
+            (&plane, wall, [on_plane, on_wall]),
+        ]
+        .map(|(a, b, seed)| {
+            let doms = [a, b].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap());
+            let mut si = SurfaceIntersector::new(&k, a, &doms[0], b, &doms[1], false).unwrap();
+            si.this_approx_tol_3d = tol;
+            let mut out = TsectCurves::default();
+            find_tangent_curves(&k, &mut si, 18.0, &[seed], &mut out).unwrap();
+            assert_eq!(out.curve_types, [TsectCurveType::Tangent], "{tol}");
+            out.curves_3d.remove(0)
+        })
+    }
+
+    /// The largest of `f` over 200 points of `c`, and `c`'s two ends in z.
+    fn over(c: &Curve, f: impl Fn(Point3) -> f64) -> (f64, [f64; 2]) {
+        let k = Kernel::default();
+        let ivl = c.natural_interval();
+        let at = |i: i32| {
+            curve_point(&k, c, ivl.evaluate(f64::from(i) / 200.0))
+                .unwrap()
+                .unwrap()
+        };
+        let most = (0..=200).map(|i| f(at(i))).fold(0.0, f64::max);
+        (most, [at(0).z.min(at(200).z), at(0).z.max(at(200).z)])
+    }
+
+    /// #32052: a cubic wall that goes through a plane with an inflection on it (the gap grows
+    /// with the third power, 1e-3 of the distance cubed) touches it along the straight line
+    /// `x = 0`. The normals differ by 3e-3 of the distance squared, so 1e-6 beside the line
+    /// they differ by 3e-15, a few roundings: every point of the traced curve is within ten
+    /// times that of it, whichever tolerance the pass has and whichever surface comes first.
+    /// Solved with the fork's damping they lay up to 1e-4 to either side of it.
+    #[test]
+    fn the_contact_at_a_walls_inflection_is_traced_along_its_line() {
+        let cubic = wall(3, &[0.0], &[2.0, 0.0, 0.0, 0.0, -1.0]);
+        for tol in [1e-4, 1e-5, 1e-6] {
+            for c in contacts(&cubic, tol) {
+                let (off, ends) = over(&c, |q| q.x.abs().max(q.y.abs()));
+                assert!(off < 1e-5, "{tol}: {off}");
+                assert!(
+                    ends[0].abs() < 1e-6 && (ends[1] - 10.0).abs() < 1e-6,
+                    "{ends:?}"
+                );
+            }
+        }
+    }
+
+    /// #32052: where the gap grows with the fourth or fifth power the normals agree to
+    /// rounding over a band 1e-3 to 1e-2 wide, and a point of the contact is anywhere in it.
+    /// The curve does not turn from side to side of the band: over its length of 10 it is a
+    /// line but for the band's width, so nowhere is its radius of curvature small.
+    #[test]
+    fn a_contact_the_rounding_leaves_open_is_traced_without_turns() {
+        let k = Kernel::default();
+        for wall in [
+            wall(4, &[0.0], &[0.5, 0.0, 0.0, 0.0, 0.0, -2.0]),
+            wall(5, &[0.0], &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0]),
+        ] {
+            for c in contacts(&wall, 1e-4) {
+                let (off, ends) = over(&c, |q| q.y.abs());
+                assert!(off < 1e-9, "{off}");
+                assert!(
+                    ends[0].abs() < 1e-6 && (ends[1] - 10.0).abs() < 1e-6,
+                    "{ends:?}"
+                );
+                let ivl = c.natural_interval();
+                for i in 0..=2000 {
+                    let t = ivl.evaluate(f64::from(i) / 2000.0);
+                    let d = c.evaluate(&k, t, 2, false, false).unwrap();
+                    let (d1, d2) = (d[1], d[2]);
+                    let bend = len(d1.cross(d2)) / (len(d1) * len(d1) * len(d1));
+                    assert!(bend < 1.0, "at {t}: curvature {bend}");
+                }
+            }
+        }
     }
 }

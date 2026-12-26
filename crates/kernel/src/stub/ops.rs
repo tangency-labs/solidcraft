@@ -203,6 +203,20 @@ pub fn extrude_whole_sides(
     refused("extrude whole sides")
 }
 
+/// `extrude_whole_sides` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_whole_sides_with_knots(
+    _plane: &Plane,
+    _regions: &[Region2],
+    _start: f64,
+    _end: f64,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Vec<Body>> {
+    refused("extrude whole sides with knots")
+}
+
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
 /// faces around the edges is refused with `crate::KernelError::TooLarge` (`crate::fillet_max`
 /// finds the largest that works).
@@ -329,6 +343,21 @@ pub fn revolve_joining_arcs_and_curves(
     refused("revolve joining arcs and curves")
 }
 
+/// `revolve_joining_arcs_and_curves` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_joining_arcs_and_curves_with_knots(
+    _plane: &Plane,
+    _regions: &[Region2],
+    _axis_origin: Vec2,
+    _axis_dir: Vec2,
+    _angle: f64,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Vec<Body>> {
+    refused("revolve joining arcs and curves with knots")
+}
+
 /// `revolve`, as the whole revolution's form where the angle is a full turn.
 ///
 /// # Errors
@@ -351,6 +380,21 @@ pub fn revolve_whole_sides(
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Vec<Body>> {
     refused("revolve whole sides")
+}
+
+/// `revolve_whole_sides` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn revolve_whole_sides_with_knots(
+    _plane: &Plane,
+    _regions: &[Region2],
+    _axis_origin: Vec2,
+    _axis_dir: Vec2,
+    _angle: f64,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Vec<Body>> {
+    refused("revolve whole sides with knots")
 }
 
 /// A sphere.
@@ -569,6 +613,20 @@ pub fn extrude_sheet_whole_curves(
     refused("extrude sheet whole curves")
 }
 
+/// `extrude_sheet_whole_curves` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extrude_sheet_whole_curves_with_knots(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _start: f64,
+    _end: f64,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Body> {
+    refused("extrude sheet whole curves with knots")
+}
+
 /// A surface turned from chains of sketch segments on `plane` about the axis through
 /// `axis_origin` along `axis_dir`, from `start` round `sweep` (radians).
 ///
@@ -609,6 +667,23 @@ pub fn revolve_sheet_whole_curves(
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("revolve sheet whole curves")
+}
+
+/// `revolve_sheet_whole_curves` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+#[allow(clippy::too_many_arguments)]
+pub fn revolve_sheet_whole_curves_with_knots(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _axis_origin: Vec2,
+    _axis_dir: Vec2,
+    _start: f64,
+    _sweep: f64,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Body> {
+    refused("revolve sheet whole curves with knots")
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
@@ -2137,6 +2212,20 @@ pub fn sweep_whole_sides(
     refused("sweep whole sides")
 }
 
+/// `sweep_whole_sides` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_whole_sides_with_knots(
+    _plane: &Plane,
+    _region: &Region2,
+    _path: &[PathSeg],
+    _ctl: &SweepOptions,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Body> {
+    refused("sweep whole sides with knots")
+}
+
 /// `sweep` with sweep options. The default options are exactly `sweep`; a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
 ///
@@ -2169,6 +2258,20 @@ pub fn sweep_sheet_whole_curves(
     refused("sweep sheet whole curves")
 }
 
+/// `sweep_sheet_whole_curves` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_sheet_whole_curves_with_knots(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _path: &[PathSeg],
+    _ctl: &SweepOptions,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Body> {
+    refused("sweep sheet whole curves with knots")
+}
+
 /// `sweep_sheet` with sweep options (`adapter::sweep_sheet_with`).
 ///
 /// # Errors
@@ -2198,6 +2301,20 @@ pub fn sweep_sheet_point_path_whole_curves(
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("sweep sheet point path whole curves")
+}
+
+/// `sweep_sheet_point_path_whole_curves` preserving per-joint minimum interior knot multiplicities.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_sheet_point_path_whole_curves_with_knots(
+    _plane: &Plane,
+    _chains: &[Vec<Seg2>],
+    _path: &PointPath,
+    _ctl: &SweepOptions,
+    _joint_mult: &dyn Fn(&Seg2, &Seg2) -> Option<usize>,
+) -> Result<Body> {
+    refused("sweep sheet point path whole curves with knots")
 }
 
 /// A surface swept from chains of sketch segments on `plane` along a path through 3D sketch

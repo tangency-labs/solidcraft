@@ -366,6 +366,207 @@ fn a_shown_net_follows_a_rename_and_leaves_the_count_with_its_body() {
     assert!(s.status_items().iter().all(|i| i.id != StatusId::ControlNet), "no pill for a deleted body's face");
 }
 
+/// #32052: extruded, revolved and surface-extruded sketch splines drop certified redundant Bézier
+/// joint knots so their wall control nets keep simple interior profile knots and pass
+/// `inspect.control_net_check` cleanly at `1e-6 mm`.
+#[test]
+fn swept_sketch_splines_keep_minimal_control_nets_without_c0_bezier_joints() {
+    let interior_mults = |r: &Value, dir: &str| -> Vec<usize> {
+        let distinct = r["distinct_knots"][dir].as_array().cloned().unwrap_or_default();
+        if distinct.len() <= 2 {
+            return Vec::new();
+        }
+        distinct[1..distinct.len() - 1].iter().map(|k| n(&k["multiplicity"])).collect()
+    };
+
+    // 1. Issue #32052 exact reproduction: 4-point periodic fit spline extruded 20 mm -> 7 x 2 net.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Extruded"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "Extruded", "face": [60, 0, 10]}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (7, 2, 3, 1)) || ((cu, cv, du, dv) == (2, 7, 1, 3)), "{net}");
+        let profile_dir = if cu == 7 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1, 1], "{net}");
+
+        let check = run(&mut s, "inspect.control_net_check", json!({"body": "Extruded", "face": [60, 0, 10], "tolerance_mm": 1e-6}));
+        assert_eq!(check["findings"], json!([]), "{check}");
+    }
+
+    // 2. Open 4-point fit spline revolved 360 deg about Y -> 9 x 6 (or 6 x 9) rational net with
+    // simple interior profile knots.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[20, 0], [26, 6], [24, 14], [20, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 20], [20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "y", "body_name": "Revolved"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "Revolved", "face": [26, 6, 0]}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        assert!(((cu, cv) == (9, 6)) || ((cu, cv) == (6, 9)), "{net}");
+        assert!(!net["weights"].is_null(), "revolved spline face is rational: {net}");
+        let profile_dir = if cu == 6 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1], "{net}");
+    }
+
+    // 3. 6-point cubic control-point spline surface-extruded -> 6 x 2 net, no findings at 1e-6 mm.
+    {
+        let mut s = crate::session();
+        sheet_through(&mut s, json!([[0, 0], [10, 8], [20, -6], [30, 10], [40, -4], [50, 0]]), "OpenCV");
+
+        let net = run(&mut s, "model.control_net", json!({"body": "OpenCV", "face": {"index": 0}}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (6, 2, 3, 1)) || ((cu, cv, du, dv) == (2, 6, 1, 3)), "{net}");
+        let profile_dir = if cu == 6 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1], "{net}");
+
+        let check = run(&mut s, "inspect.control_net_check", json!({"body": "OpenCV", "face": {"index": 0}, "tolerance_mm": 1e-6}));
+        assert_eq!(check["findings"], json!([]), "{check}");
+    }
+}
+
+/// Control splines with explicit repeated interior knots (`sketch.spline.control_knots`) preserve
+/// their knot multiplicities through solid and surface extrusion (in either loop winding), while
+/// explicit simple non-uniform knots drop temporary Bézier multiplicities and a uniform multi-span
+/// control spline representing a single polynomial keeps its interior simple knots.
+#[test]
+fn extruded_control_splines_preserve_explicit_and_simple_interior_knots() {
+    let interior_mults = |r: &Value, dir: &str| -> Vec<usize> {
+        let distinct = r["distinct_knots"][dir].as_array().cloned().unwrap_or_default();
+        if distinct.len() <= 2 {
+            return Vec::new();
+        }
+        distinct[1..distinct.len() - 1].iter().map(|k| n(&k["multiplicity"])).collect()
+    };
+
+    // 1a. Explicit doubled interior knots in CCW solid extrusion -> 7 x 2 net with [2, 2] mults.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(
+            &mut s,
+            "sketch.spline.control_knots",
+            json!({
+                "points": [[40, 0], [30, 12], [25, 6], [20, 0], [15, 6], [10, 12], [0, 0]],
+                "degree": 2,
+                "knots": [0, 0, 0, 1, 1, 2, 2, 3, 3, 3],
+            }),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -20], [40, -20], [40, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "body_name": "DoubledCCW"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "DoubledCCW", "face": [25, 6, 2.5]}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (7, 2, 2, 1)) || ((cu, cv, du, dv) == (2, 7, 1, 2)), "{net}");
+        let profile_dir = if cu == 7 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![2, 2], "{net}");
+    }
+
+    // 1b. Explicit doubled interior knots in reversed (CW-drawn) solid extrusion -> 7 x 2 net
+    // with [2, 2] mults.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(
+            &mut s,
+            "sketch.spline.control_knots",
+            json!({
+                "points": [[0, 0], [10, 12], [15, 6], [20, 0], [25, 6], [30, 12], [40, 0]],
+                "degree": 2,
+                "knots": [0, 0, 0, 1, 1, 2, 2, 3, 3, 3],
+            }),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, -20], [0, -20], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "body_name": "DoubledCW"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "DoubledCW", "face": [25, 6, 2.5]}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (7, 2, 2, 1)) || ((cu, cv, du, dv) == (2, 7, 1, 2)), "{net}");
+        let profile_dir = if cu == 7 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![2, 2], "{net}");
+    }
+
+    // 1c. Explicit doubled interior knots extruded open with surface.extrude -> 7 x 2 net with
+    // [2, 2] mults.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let r = run(
+            &mut s,
+            "sketch.spline.control_knots",
+            json!({
+                "points": [[40, 0], [30, 12], [25, 6], [20, 0], [15, 6], [10, 12], [0, 0]],
+                "degree": 2,
+                "knots": [0, 0, 0, 1, 1, 2, 2, 3, 3, 3],
+            }),
+        );
+        let spline = r["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"distance": 20, "curves": [spline], "body_name": "DoubledSheet"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "DoubledSheet", "face": {"index": 0}}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (7, 2, 2, 1)) || ((cu, cv, du, dv) == (2, 7, 1, 2)), "{net}");
+        let profile_dir = if cu == 7 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![2, 2], "{net}");
+    }
+
+    // 2. Explicit simple non-uniform interior knots (degree 3, 6 points) extruded with
+    // surface.extrude -> temporary Bezier knots drop back to 6 x 2 net with [1, 1] mults.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let r = run(
+            &mut s,
+            "sketch.spline.control_knots",
+            json!({
+                "points": [[0, 0], [10, 8], [20, -6], [30, 10], [40, -4], [50, 0]],
+                "degree": 3,
+                "knots": [0, 0, 0, 0, 0.25, 0.75, 1, 1, 1, 1],
+            }),
+        );
+        let spline = r["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"distance": 20, "curves": [spline], "body_name": "NonUniformSimple"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "NonUniformSimple", "face": {"index": 0}}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (6, 2, 3, 1)) || ((cu, cv, du, dv) == (2, 6, 1, 3)), "{net}");
+        let profile_dir = if cu == 6 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1], "{net}");
+    }
+
+    // 3. Uniform 6-point cubic control spline whose three spans lie on one exact parabola
+    // (x(u) = 15 u, y(u) = 9 u - 3 u^2 on knots [0,0,0,0, 1, 2, 3,3,3,3]) extruded with
+    // surface.extrude -> keeps 6 x 2 net with [1, 1] interior knots instead of erasing both
+    // simple knots down to a 4 x 2 single-span Bezier.
+    {
+        let mut s = crate::session();
+        sheet_through(&mut s, json!([[0, 0], [5, 3], [15, 7], [30, 7], [40, 3], [45, 0]]), "ParabolicCV");
+
+        let net = run(&mut s, "model.control_net", json!({"body": "ParabolicCV", "face": {"index": 0}}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (6, 2, 3, 1)) || ((cu, cv, du, dv) == (2, 6, 1, 3)), "{net}");
+        let profile_dir = if cu == 6 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1], "{net}");
+    }
+}
+
 /// The body a point picks is decided on the exact faces, not the display meshes. A point exactly
 /// on the lens's curved wall lies off the wall's display triangles (by `sag`); a copy of the lens
 /// moved half that out along the wall's normal has its mesh nearer the point than the lens's own,

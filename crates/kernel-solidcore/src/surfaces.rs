@@ -3071,10 +3071,22 @@ pub fn extrude_sheet_whole_curves(
     end: f64,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
+    extrude_sheet_whole_curves_with_knots(plane, chains, start, end, &|s, t| one_curve(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT))
+}
+
+/// [`extrude_sheet_whole_curves`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint.
+pub fn extrude_sheet_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    start: f64,
+    end: f64,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Body> {
     let (lo, hi) = crate::checks::extrude_sheet(plane, chains, start, end)?;
     let base = plane.offset(lo);
     let n = crate::body::shell_groups::unit(plane.normal()).ok_or_else(|| invalid("extrude frame has no normal"))?;
-    let joins = joining(one_curve);
+    let joins = joining(joint_mult);
     let pieces = numbered(chains)
         .into_iter()
         .map(|chain| {
@@ -3088,10 +3100,12 @@ pub fn extrude_sheet_whole_curves(
 }
 
 /// When a sheet sweeps segment `t` after `s` as one curve with it: free-form segments of one
-/// degree that `one_curve` says are pieces of one curve (the Bezier spans of one spline or
-/// ellipse).
-fn joining(one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> impl Fn(&Seg2, &Seg2) -> bool + '_ {
-    move |s: &Seg2, t: &Seg2| crate::build::free_form_degree(s).is_some_and(|d| crate::build::free_form_degree(t) == Some(d)) && one_curve(s, t)
+/// degree that `joint_mult` says are pieces of one curve (the Bezier spans of one spline or
+/// ellipse), returning the minimum interior knot multiplicity to preserve at their joint.
+fn joining(joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>) -> impl Fn(&Seg2, &Seg2) -> Option<usize> + '_ {
+    move |s: &Seg2, t: &Seg2| {
+        crate::build::free_form_degree(s).filter(|&d| crate::build::free_form_degree(t) == Some(d)).and_then(|_| joint_mult(s, t))
+    }
 }
 
 /// One chain of a sheet as SMLib sweeps it: its curves on a plane, its segments in the order the
@@ -3106,7 +3120,7 @@ impl SweptChain {
     /// `chain` placed on `plane`: with `joins`, each run of segments it joins one curve
     /// ([`runs_of`], [`crate::smlib_sweeps::sheet_curves`]); without, a curve a segment, as
     /// sheets were swept before whole curves.
-    fn of(plane: &Plane, chain: &[Numbered], joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<SweptChain> {
+    fn of(plane: &Plane, chain: &[Numbered], joins: Option<solidcraft_kernel_api::JointMultiplicity<'_>>) -> Result<SweptChain> {
         let Some(joins) = joins else {
             return Ok(SweptChain { curves: imp::curves(plane, chain)?, numbered: chain.to_vec(), runs: Vec::new() });
         };
@@ -3117,24 +3131,35 @@ impl SweptChain {
 }
 
 /// The segments of one chain as the pieces a sheet sweeps, each run of segments that `joins` the
-/// one before it marked to go in as one curve. A closed chain starts where a run starts, so no run
-/// wraps round its end (a chain that is all one run, a closed spline or ellipse, stays as it is).
-fn runs_of(chain: &[Numbered], joins: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
+/// one before it marked to go in as one curve with its minimum knot multiplicity. A closed chain
+/// starts where a run starts, so no run wraps round its end (a chain that is all one run, a closed
+/// spline or ellipse, stays as it is).
+fn runs_of(chain: &[Numbered], joins: solidcraft_kernel_api::JointMultiplicity<'_>) -> Vec<crate::smlib_sweeps::Piece> {
     let n = chain.len();
     let closed = match (chain.first(), chain.last()) {
         (Some((first, _)), Some((last, _))) => n > 1 && last.end().dist(first.start()) <= 1e-9 * (1.0 + first.start().len()),
         _ => false,
     };
-    let joined = |i: usize| -> bool {
+    let joined = |i: usize| -> Option<usize> {
         let before = if i == 0 { if closed { n.checked_sub(1) } else { None } } else { Some(i - 1) };
-        matches!((before.and_then(|j| chain.get(j)), chain.get(i)), (Some((s, _)), Some((t, _))) if joins(s, t))
+        let (Some((s, _)), Some((t, _))) = (before.and_then(|j| chain.get(j)), chain.get(i)) else {
+            return None;
+        };
+        joins(s, t)
     };
-    let start = if closed { (0..n).find(|i| !joined(*i)).unwrap_or(0) } else { 0 };
+    let start = if closed { (0..n).find(|i| joined(*i).is_none()).unwrap_or(0) } else { 0 };
     (0..n)
         .filter_map(|k| {
             let i = (start + k) % n;
             let (seg, number) = chain.get(i)?;
-            Some(crate::smlib_sweeps::Piece { seg: *seg, numbers: vec![*number], drawn: *seg, joins_previous: k > 0 && joined(i) })
+            let mult = if k > 0 { joined(i) } else { None };
+            Some(crate::smlib_sweeps::Piece {
+                seg: *seg,
+                numbers: vec![*number],
+                drawn: *seg,
+                joins_previous: mult.is_some(),
+                joint_multiplicity: mult.unwrap_or(1).max(1),
+            })
         })
         .collect()
 }
@@ -3254,7 +3279,23 @@ pub fn revolve_sheet_whole_curves(
     sweep: f64,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
-    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true, Some(&joining(one_curve)))
+    revolve_sheet_whole_curves_with_knots(plane, chains, axis_origin, axis_dir, start, sweep, &|s, t| {
+        one_curve(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)
+    })
+}
+
+/// [`revolve_sheet_whole_curves`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint.
+pub fn revolve_sheet_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    start: f64,
+    sweep: f64,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Body> {
+    revolved_sheet(plane, chains, (axis_origin, axis_dir), start, sweep, true, Some(&joining(joint_mult)))
 }
 
 /// [`revolve_sheet`] as designs saved before it faced its faces built it: each face along its
@@ -3271,7 +3312,7 @@ fn revolved_sheet(
     start: f64,
     sweep: f64,
     faced: bool,
-    joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    joins: Option<solidcraft_kernel_api::JointMultiplicity<'_>>,
 ) -> Result<Body> {
     use std::f64::consts::TAU;
     crate::checks::revolve_sheet(plane, chains, axis_origin, axis_dir, start, sweep)?;
@@ -3335,7 +3376,19 @@ pub fn sweep_sheet_whole_curves(
     ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
-    swept_sheet(plane, chains, path, ctl, Some(&joining(one_curve)))
+    sweep_sheet_whole_curves_with_knots(plane, chains, path, ctl, &|s, t| one_curve(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT))
+}
+
+/// [`sweep_sheet_whole_curves`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint.
+pub fn sweep_sheet_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &[crate::PathSeg],
+    ctl: &crate::SweepOptions,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Body> {
+    swept_sheet(plane, chains, path, ctl, Some(&joining(joint_mult)))
 }
 
 /// [`sweep_sheet_point_path_with`] with whole curves ([`sweep_sheet_whole_curves`]).
@@ -3349,12 +3402,24 @@ pub fn sweep_sheet_point_path_whole_curves(
     sweep_sheet_whole_curves(plane, chains, &crate::point_path::path_segs(path)?, ctl, one_curve)
 }
 
+/// [`sweep_sheet_point_path_whole_curves`] preserving at least the interior knot multiplicity
+/// `joint_mult` returns at each joined free-form joint.
+pub fn sweep_sheet_point_path_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &crate::PointPath,
+    ctl: &crate::SweepOptions,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Body> {
+    sweep_sheet_whole_curves_with_knots(plane, chains, &crate::point_path::path_segs(path)?, ctl, joint_mult)
+}
+
 fn swept_sheet(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &[crate::PathSeg],
     ctl: &crate::SweepOptions,
-    joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    joins: Option<solidcraft_kernel_api::JointMultiplicity<'_>>,
 ) -> Result<Body> {
     crate::checks::sweep_sheet(plane, chains, path, ctl)?;
     let runs = smooth_runs(path)?;
@@ -5803,7 +5868,7 @@ mod imp {
         path: &[crate::PathSeg],
         runs: &[std::ops::Range<usize>],
         translate: bool,
-        joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+        joins: Option<solidcraft_kernel_api::JointMultiplicity<'_>>,
     ) -> Result<Vec<(Brep, Vec<FaceProv>)>> {
         let bad = || invalid("a path segment has no direction");
         let start = path.first().map(crate::PathSeg::start).ok_or_else(|| invalid("empty path"))?;

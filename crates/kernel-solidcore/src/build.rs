@@ -90,7 +90,20 @@ pub fn extrude(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Resu
 /// flat pattern, tools) keep a face per segment.
 pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "extrude_whole_sides");
-    extrude_with(plane, regions, start, end, Some(one_curve))
+    extrude_with(plane, regions, start, end, Some(&|s, t| one_curve(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)))
+}
+
+/// [`extrude_whole_sides`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint.
+pub fn extrude_whole_sides_with_knots(
+    plane: &Plane,
+    regions: &[Region2],
+    start: f64,
+    end: f64,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Vec<Body>> {
+    let _span = solidcraft_profile::span("kernel", "extrude_whole_sides_with_knots");
+    extrude_with(plane, regions, start, end, Some(joint_mult))
 }
 
 /// The degree of a free-form segment (a conic or a Bézier), none for a line or an arc.
@@ -103,8 +116,14 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
     }
 }
 
-fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<Vec<Body>> {
-    extrusion_plans(plane, regions, start, end, one_curve, |x| {
+fn extrude_with(
+    plane: &Plane,
+    regions: &[Region2],
+    start: f64,
+    end: f64,
+    joint_mult: Option<solidcraft_kernel_api::JointMultiplicity<'_>>,
+) -> Result<Vec<Body>> {
+    extrusion_plans(plane, regions, start, end, joint_mult, |x| {
         crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
     })
 }
@@ -145,7 +164,7 @@ pub(crate) fn extrusion_plans<'a, T>(
     regions: &'a [Region2],
     start: f64,
     end: f64,
-    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    joint_mult: Option<solidcraft_kernel_api::JointMultiplicity<'_>>,
     mut each: impl FnMut(ExtrusionPlan<'a>) -> Result<T>,
 ) -> Result<Vec<T>> {
     let (lo, hi) = check_extrude_inputs(plane, regions, start, end)?;
@@ -155,21 +174,22 @@ pub(crate) fn extrusion_plans<'a, T>(
             region_ok(r)?;
             let pieces = oriented(r)?;
             let plan = |pieces| ExtrusionPlan { pieces, region: r, from: lo, distance: hi - lo };
-            let Some(one_curve) = one_curve else {
+            let Some(joint_mult) = joint_mult else {
                 return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &pieces)));
             };
-            each(plan(whole_side_pieces(&pieces, one_curve)))
+            each(plan(whole_side_pieces(&pieces, joint_mult)))
         })
         .collect()
 }
 
 /// The pieces of the oriented region `pieces` for walls that follow whole sides: each run of
 /// lines that carry on one another in a straight line one piece, and each run of free-form
-/// segments of one degree that `one_curve` says are pieces of one curve marked to go in as one
-/// curve ([`crate::smlib_sweeps::Piece::joins_previous`]). Each loop starts where such a run
-/// starts, so no run wraps round its end.
-fn whole_side_pieces(pieces: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
-    let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
+/// segments of one degree that `joint_mult` says are pieces of one curve marked to go in as one
+/// curve ([`crate::smlib_sweeps::Piece::joins_previous`]) with its minimum knot multiplicity. Each
+/// loop starts where such a run starts, so no run wraps round its end.
+fn whole_side_pieces(pieces: &NumberedRegion, joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>) -> Vec<crate::smlib_sweeps::Piece> {
+    let mult = |s: &Seg2, t: &Seg2| free_form_degree(s).filter(|&d| free_form_degree(t) == Some(d)).and_then(|_| joint_mult(s, t));
+    let joins = |s: &Seg2, t: &Seg2| mult(s, t).is_some();
     let numbered = pieces.map_loops(|l| l.merged_lines(continues_straight).starting_a_run(joins));
     let mut swept = crate::smlib_sweeps::region_pieces(&numbered, pieces);
     let mut k = 0;
@@ -177,8 +197,10 @@ fn whole_side_pieces(pieces: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -
         for i in 1..l.lp.segs.len() {
             if let (Some(s), Some(t)) = (l.lp.segs.get(i - 1), l.lp.segs.get(i))
                 && let Some(x) = swept.get_mut(k + i)
+                && let Some(m) = mult(s, t)
             {
-                x.joins_previous = joins(s, t);
+                x.joins_previous = true;
+                x.joint_multiplicity = m.max(1);
             }
         }
         k += l.lp.segs.len();
@@ -249,7 +271,28 @@ pub fn revolve_whole_sides(
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "revolve_whole_sides");
-    revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::JoinFreeForm(one_curve))
+    revolve_regions(
+        plane,
+        regions,
+        axis_origin,
+        axis_dir,
+        angle,
+        RevolveProfile::JoinFreeForm(&|s, t| one_curve(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+    )
+}
+
+/// [`revolve_whole_sides`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint.
+pub fn revolve_whole_sides_with_knots(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Vec<Body>> {
+    let _span = solidcraft_profile::span("kernel", "revolve_whole_sides_with_knots");
+    revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::JoinFreeForm(joint_mult))
 }
 
 /// [`revolve_joining_arcs`] and [`revolve_whole_sides`] at once: contiguous pieces of one circle joined, and each
@@ -265,7 +308,28 @@ pub fn revolve_joining_arcs_and_curves(
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "revolve_joining_arcs_and_curves");
-    revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::JoinArcsAndFreeForm(one_curve))
+    revolve_regions(
+        plane,
+        regions,
+        axis_origin,
+        axis_dir,
+        angle,
+        RevolveProfile::JoinArcsAndFreeForm(&|s, t| one_curve(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+    )
+}
+
+/// [`revolve_joining_arcs_and_curves`] preserving at least the interior knot multiplicity
+/// `joint_mult` returns at each joined free-form joint.
+pub fn revolve_joining_arcs_and_curves_with_knots(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Vec<Body>> {
+    let _span = solidcraft_profile::span("kernel", "revolve_joining_arcs_and_curves_with_knots");
+    revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::JoinArcsAndFreeForm(joint_mult))
 }
 
 /// How near the axis (mm) a profile corner between two lines goes onto it when revolved. A sketch
@@ -282,8 +346,8 @@ const ON_AXIS: f64 = 1e-9;
 enum RevolveProfile<'a> {
     AsDrawn,
     JoinArcs,
-    JoinFreeForm(&'a dyn Fn(&Seg2, &Seg2) -> bool),
-    JoinArcsAndFreeForm(&'a dyn Fn(&Seg2, &Seg2) -> bool),
+    JoinFreeForm(solidcraft_kernel_api::JointMultiplicity<'a>),
+    JoinArcsAndFreeForm(solidcraft_kernel_api::JointMultiplicity<'a>),
 }
 
 /// Each region revolved through SMLib ([`crate::smlib_sweeps::revolve`]).
@@ -321,9 +385,9 @@ pub(crate) fn revolution_plans_of(
     axis_origin: Vec2,
     axis_dir: Vec2,
     angle: f64,
-    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    joint_mult: Option<solidcraft_kernel_api::JointMultiplicity<'_>>,
 ) -> Result<Vec<RevolutionPlan>> {
-    let profile = match one_curve {
+    let profile = match joint_mult {
         Some(f) => RevolveProfile::JoinFreeForm(f),
         None => RevolveProfile::AsDrawn,
     };
@@ -438,7 +502,7 @@ fn revolved<T>(
         let c = plane.to_world(far.1);
         let radial = (c - o) - axis * (c - o).dot(axis);
         let angle = if axis.cross(radial).dot(plane.normal()) < 0.0 { -angle } else { angle };
-        let (RevolveProfile::JoinFreeForm(one_curve) | RevolveProfile::JoinArcsAndFreeForm(one_curve)) = profile else {
+        let (RevolveProfile::JoinFreeForm(joint_mult) | RevolveProfile::JoinArcsAndFreeForm(joint_mult)) = profile else {
             let pieces = crate::smlib_sweeps::pieces(given.oriented().loops());
             out.push(each(RevolutionPlan { pieces, origin: o, axis, angle })?);
             continue;
@@ -446,7 +510,8 @@ fn revolved<T>(
         // Pieces of one curve: free-form segments of one degree that the caller says are one curve,
         // asked of each segment as drawn (run the way the loop now runs). Each loop starts where
         // such a run starts, so no run wraps round its end.
-        let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
+        let mult = |s: &Seg2, t: &Seg2| free_form_degree(s).filter(|&d| free_form_degree(t) == Some(d)).and_then(|_| joint_mult(s, t));
+        let joins = |s: &Seg2, t: &Seg2| mult(s, t).is_some();
         let as_drawn = |l: &NumberedLoop, reversed: bool| NumberedLoop {
             lp: Loop2 {
                 segs: (l.lp.segs.iter().enumerate())
@@ -476,8 +541,10 @@ fn revolved<T>(
             for i in 1..l.lp.segs.len() {
                 if let (Some(s), Some(t)) = (seen.lp.segs.get(i - 1), seen.lp.segs.get(i))
                     && let Some(x) = swept.get_mut(k + i)
+                    && let Some(m) = mult(s, t)
                 {
-                    x.joins_previous = joins(s, t);
+                    x.joins_previous = true;
+                    x.joint_multiplicity = m.max(1);
                 }
             }
             k += l.lp.segs.len();
@@ -1970,7 +2037,7 @@ fn smlib_sweep(
     region: &Region2,
     path: &[PathSeg],
     ctl: &crate::SweepOptions,
-    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+    joint_mult: Option<solidcraft_kernel_api::JointMultiplicity<'_>>,
 ) -> Result<Body> {
     ctl.check()?;
     region_ok(region)?;
@@ -1987,8 +2054,8 @@ fn smlib_sweep(
         crate::SweepOrientation::Direction(_) => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
     };
     let pieces = oriented(region)?;
-    let pieces = match one_curve {
-        Some(one_curve) => whole_side_pieces(&pieces, one_curve),
+    let pieces = match joint_mult {
+        Some(joint_mult) => whole_side_pieces(&pieces, joint_mult),
         None => crate::smlib_sweeps::pieces(pieces.loops()),
     };
     crate::smlib_sweeps::sweep(plane, &pieces, path, translate)
@@ -2032,7 +2099,20 @@ pub fn sweep_whole_sides(
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_whole_sides");
-    smlib_sweep(plane, region, path, ctl, Some(one_curve))
+    smlib_sweep(plane, region, path, ctl, Some(&|s, t| one_curve(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)))
+}
+
+/// [`sweep_whole_sides`] preserving at least the interior knot multiplicity `joint_mult` returns
+/// at each joined free-form joint.
+pub fn sweep_whole_sides_with_knots(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    ctl: &crate::SweepOptions,
+    joint_mult: solidcraft_kernel_api::JointMultiplicity<'_>,
+) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "sweep_whole_sides_with_knots");
+    smlib_sweep(plane, region, path, ctl, Some(joint_mult))
 }
 
 /// Where the line along `sketch`'s normal through `point` meets `plane`, as a level along that

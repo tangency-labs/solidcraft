@@ -7507,6 +7507,11 @@ pub struct Feature {
     /// own name means the one piece it found before, not every piece the face has now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// Saved before walls swept over a spline dropped the joint knots they do not need (#32052,
+    /// `format/pending/profile-joint-knots.rs`): the walls keep them, so an Edit Face saved after
+    /// this feature finds the control net it was made on. An edit of the feature keeps the mark.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bezier_joint_knots: bool,
     /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which
     /// those builds named otherwise ([`crate::old_cap_names`]). Given their name of today when the
     /// design opens; one that could not be stays here and is read the old way.
@@ -10895,6 +10900,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            bezier_joint_knots: false,
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),

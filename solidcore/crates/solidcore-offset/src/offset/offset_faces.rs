@@ -166,6 +166,7 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::offset::offset_executive::consumed;
+use crate::offset::offset_executive::p1::offset_fit_tolerance;
 use crate::offset::offset_executive::p2::{
     local_operation_simple, local_operation_simple_swallowing,
 };
@@ -1739,7 +1740,11 @@ fn ordinary_face_offset(
 /// extrusion) is bounded the same way, to the extent of the face it was offset from, and the
 /// face moved onto it reaches past that extent where the move grew it. Such a target is not
 /// measured by drops: the face lies on it when its net is proved within `tol` of the target
-/// wherever the target exists ([`lies_on_offset`]), a certificate at every parameter.
+/// wherever the target exists ([`lies_on_offset`]), a certificate at every parameter. Where `tol`
+/// asks for a net far denser than its base, the operation fits the net to
+/// [`offset_fit_tolerance`] and the face states that bound, so a net recorded as the offset by
+/// the target's distance is judged by the same tolerance: judged by `tol`, a face moved rightly
+/// was taken for one that had not moved. Every other surface is judged by `tol`.
 fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> Result<bool> {
     let Some(s) = crate::topology::face::p2::surface(b, f)? else {
         return Ok(false);
@@ -1766,7 +1771,15 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
             continue;
         }
         if let SurfaceKind::OffsetSurface(offset) = t.kind() {
-            if lies_on_offset(k, s, offset, tol)? {
+            // the net recorded as the offset by this distance is judged by what it was fitted to
+            let d = offset.offset_distance();
+            let within = match s.offset_definition() {
+                Some(net) if net.distance().to_bits() == d.to_bits() => {
+                    offset_fit_tolerance(tol, d, b.tolerance())
+                }
+                _ => tol,
+            };
+            if lies_on_offset(k, s, offset, within)? {
                 return Ok(true);
             }
             continue;
@@ -8442,6 +8455,75 @@ mod tests {
                 assert!(t < 1e-3, "after {step}: {t:e}");
             }
             assert!(vertex::tolerance(&b, at(&b, 10.0, 10.0, 10.0)).unwrap() >= 1e-3);
+        }
+    }
+
+    /// A face moved onto an offset is judged by the tolerance its net was fitted to
+    /// ([`offset_fit_tolerance`]: a ten-thousandth of the distance), and a face that did not
+    /// move, or moved by more than that too much or too little, is not on it, down to a distance
+    /// of three tolerances. (The certificate states up to twice how far a net is off, so a net
+    /// a quarter of the limit off is taken and one half of it off is not.) The base is a parabola
+    /// extruded 20 along z; each face is the net of its offset by `d + e`, recorded as the one
+    /// by `d`, so it is `e` off the target.
+    #[test]
+    fn a_face_that_moved_wrongly_or_not_at_all_is_not_on_its_offset() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::offset::construction::sheets::certified_offset;
+        use crate::surface::offset_definition::certified_sheet_surface;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let f = face_where(&b, |p| (p.z - 10.0).abs() < 1e-6);
+        let net = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 20.0, NOW)])
+            .collect();
+        let (us, vs) = (vec![0., 0., 0., 1., 1., 1.], vec![0., 0., 1., 1.]);
+        let base = Nurb::new(net, 2, 1, us, vs).unwrap();
+        let plain = |g: Nurb| Surface::from(BSplineSurface::from_nurb(g, false));
+        let tol = 1e-6;
+        let mut on = |s: Surface, target: &Surface| {
+            let domain = s.natural_uv_domain_with_nurb(&k).unwrap();
+            let face = b.face_mut(f).unwrap();
+            (face.surface, face.uv_domain) = (Some(s), domain);
+            on_target(&k, &b, f, std::slice::from_ref(target), tol).unwrap()
+        };
+        let body = create_box(&mut Kernel::default(), Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap()
+            .tolerance();
+        assert!(offset_fit_tolerance(tol, 1.0, body) > 10.0 * tol);
+        for d in [1.0, -1.0, 0.05, 3e-6] {
+            let target = |s: Surface| {
+                Surface::from(
+                    OffsetSurface::new(&Kernel::default(), d, s, true, SS_UNKNOWN).unwrap(),
+                )
+            };
+            let limit = offset_fit_tolerance(tol, d, body);
+            let moved = |e: f64| {
+                certified_offset(&Kernel::default(), &base, d + e, 0.01 * limit)
+                    .unwrap()
+                    .surface
+            };
+            let sheet =
+                |g: Nurb| certified_sheet_surface(g, plain(base.clone()), d, limit).unwrap();
+            let by_d = target(plain(base.clone()));
+            assert!(on(sheet(moved(0.0)), &by_d), "{d}: moved");
+            assert!(on(sheet(moved(0.25 * limit)), &by_d), "{d}: within the fit");
+            for e in [1.05 * limit, -1.05 * limit] {
+                assert!(!on(sheet(moved(e)), &by_d), "{d}: {e} off");
+            }
+            assert!(!on(plain(base.clone()), &by_d), "{d}: not moved");
+            assert!(
+                !on(sheet(moved(-0.999 * d)), &by_d),
+                "{d}: recorded, not moved"
+            );
+            // Moved by `d` once before, and not again.
+            let again = target(sheet(moved(0.0)));
+            assert!(!on(sheet(moved(0.0)), &again), "{d}: not moved again");
+            // A net with no record of the distance is not taken for the moved face.
+            assert!(!on(plain(moved(0.25 * limit)), &by_d), "{d}: no record");
         }
     }
 

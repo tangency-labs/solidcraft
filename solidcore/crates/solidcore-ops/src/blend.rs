@@ -134,6 +134,7 @@ mod carry_on;
 mod consume;
 mod exact_round;
 mod fill_past_flat;
+mod joint_knots;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -3982,11 +3983,19 @@ fn blend_impl(
     };
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let made = or_with_trace_ends_closed(|| {
-        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-        blend_impl_tried(
-            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-        )
+    let made = joint_knots::or_in_pieces(body, order, edges, |body, order, again| {
+        // the caller's check was of its own body, not of the copy built on again
+        let input_checked = options.input_checked && !again;
+        let options = BlendOptions {
+            input_checked,
+            ..options
+        };
+        or_with_trace_ends_closed(|| {
+            kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+            blend_impl_tried(
+                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+            )
+        })
     });
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
@@ -12476,7 +12485,7 @@ pub fn chamfer_sides_with(
     second: ChamferSecond,
     contract: Contract,
 ) -> Result<()> {
-    chamfer_sides_impl(
+    chamfer_sides_or_in_pieces(
         body,
         None,
         edges,
@@ -12484,7 +12493,6 @@ pub fn chamfer_sides_with(
         distance,
         second,
         contract,
-        InTurn::No,
     )
 }
 
@@ -12525,7 +12533,7 @@ pub fn chamfer_sides_ordered_with(
     second: ChamferSecond,
     contract: Contract,
 ) -> Result<()> {
-    chamfer_sides_impl(
+    chamfer_sides_or_in_pieces(
         body,
         Some(order),
         edges,
@@ -12533,7 +12541,6 @@ pub fn chamfer_sides_ordered_with(
         distance,
         second,
         contract,
-        InTurn::No,
     )
 }
 
@@ -12575,7 +12582,7 @@ pub fn chamfer_sides_facing_with(
     if !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0) {
         return Err(Error::Argument);
     }
-    chamfer_sides_impl(
+    chamfer_sides_or_in_pieces(
         body,
         None,
         edges,
@@ -12583,7 +12590,6 @@ pub fn chamfer_sides_facing_with(
         distance,
         second,
         contract,
-        InTurn::No,
     )
 }
 
@@ -12608,7 +12614,7 @@ pub fn chamfer_sides_facing_each(
     {
         return Err(Error::Argument);
     }
-    chamfer_sides_impl(
+    chamfer_sides_or_in_pieces(
         body,
         None,
         edges,
@@ -12616,7 +12622,6 @@ pub fn chamfer_sides_facing_each(
         distance,
         second,
         Contract::Closed,
-        InTurn::No,
     )
 }
 
@@ -12720,6 +12725,31 @@ enum Along<'a> {
     Facing([f64; 3]),
     /// As [`Along::Facing`], each edge by its own direction, one per edge.
     FacingEach(&'a [[f64; 3]]),
+}
+
+/// [`chamfer_sides_impl`], and where it is refused beside a swept spline's wall, on the wall
+/// written in pieces ([`joint_knots::or_in_pieces`]).
+fn chamfer_sides_or_in_pieces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+) -> Result<()> {
+    joint_knots::or_in_pieces(body, order, edges, |body, order, _| {
+        chamfer_sides_impl(
+            body,
+            order,
+            edges,
+            along,
+            distance,
+            second,
+            contract,
+            InTurn::No,
+        )
+    })
 }
 
 /// [`chamfer_sides`]' work, `in_turn` saying whether it builds a turn of
@@ -13479,9 +13509,11 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
-        law_corners_or_as_before(body, || {
-            fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+    joint_knots::or_in_pieces(body, None, edges, |body, _, _| {
+        or_with_trace_ends_closed(|| {
+            law_corners_or_as_before(body, || {
+                fillet_variable_chain_once(body, edges, start, degree, knots, radii, section)
+            })
         })
     })
 }
@@ -13661,11 +13693,13 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    or_with_trace_ends_closed(|| {
-        law_corners_or_as_before(body, || {
-            fillet_variable_once(
-                body, order, edge, start, degree, knots, radii, contract, section,
-            )
+    joint_knots::or_in_pieces(body, order, &[edge], |body, order, _| {
+        or_with_trace_ends_closed(|| {
+            law_corners_or_as_before(body, || {
+                fillet_variable_once(
+                    body, order, edge, start, degree, knots, radii, contract, section,
+                )
+            })
         })
     })
 }

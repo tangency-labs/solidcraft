@@ -1060,13 +1060,14 @@ fn rib_tool(
     if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, drawn, &pts, &wall, n, tol, &fills) {
         let (region, owners) = exact;
         // Spans of one free-form curve are one wall; lines and arcs join as Extrude's do.
-        let one_curve = |s: &Seg2, t: &Seg2| {
+        let curves = crate::config::ExactSketchCurves::new(ss);
+        let joint_mult = |s: &Seg2, t: &Seg2| {
             let owner = |x: &Seg2| {
                 (!matches!(x, Seg2::Line { .. } | Seg2::Arc { .. })).then(|| owners.iter().find(|(seg, _)| seg == x).map(|(_, k)| *k)).flatten()
             };
-            owner(s).is_some_and(|a| owner(t) == Some(a))
+            owner(s).is_some_and(|a| owner(t) == Some(a)).then(|| curves.joint_multiplicity(s, t).unwrap_or_else(crate::config::profile_joint))
         };
-        let tools = kernel::extrude_whole_sides(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0, &one_curve)?;
+        let tools = kernel::extrude_whole_sides_with_knots(&ss.plane, std::slice::from_ref(&region), -t / 2.0, t / 2.0, &joint_mult)?;
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
         return finish(body, &region, false);
     }

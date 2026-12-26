@@ -339,57 +339,51 @@ pub fn find_infinite_region(
             if edges.is_empty() {
                 return Err(failure(TopologyFailure::NoEdgeToAimAt));
             }
-            let mut distance = crate::math::BIG_DOUBLE;
-            for pass in 0..6 {
-                if pass >= 1 && distance != crate::math::BIG_DOUBLE {
-                    break;
-                }
-                for edge_id in &edges {
-                    // (not upstream) cooperative cancellation once per edge (solidcore#3247)
-                    k.check_cancelled(OP)?;
-                    let record = b.edge(*edge_id)?;
-                    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
-                    let big_tolerance = record.tolerance > 1.01 * b.tolerance();
-                    let repeated =
-                        curve.has_repeated_end_control_points(k, crate::geom::tol::ZONE_TOL_3D)?;
-                    // IsSeam may create UV trim curves; reborrow the edge afterwards.
-                    let seam = edge::is_seam(k, b, *edge_id)?;
-                    let record = b.edge(*edge_id)?;
-                    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
-                    let approximated = is_intersector_approx(curve)?;
-                    let round = if !big_tolerance && !repeated && !seam && !approximated {
-                        0
-                    } else if !big_tolerance && !repeated && !seam && approximated {
-                        1
-                    } else if big_tolerance && !repeated && !seam && approximated {
-                        2
-                    } else if big_tolerance && !repeated && seam && approximated {
-                        3
-                    } else if repeated {
-                        4
-                    } else {
-                        5
+            // Not upstream: a knife edge is passed over (see `is_knife_edge`), up to four times,
+            // with every edge of its two faces; where that leaves none, by itself. Where nothing
+            // else is left, the nearest edge stays the target.
+            let nearest = nearest_target(k, b, &edges, &[], ray_start)?;
+            let mut first = direction;
+            if let Some((_, ray)) = nearest {
+                direction = ray;
+                first = ray;
+            }
+            'search: for with_faces in [true, false] {
+                let mut passed_over: Vec<EdgeId> = Vec::new();
+                let mut target = nearest;
+                for _ in 0..5 {
+                    let Some((edge_id, ray)) = target else {
+                        break;
                     };
-                    if pass != round {
-                        continue;
+                    if !is_knife_edge(k, b, edge_id)? {
+                        direction = ray;
+                        break 'search;
                     }
-                    for parameter in parameters {
-                        let point = curve.evaluate_point(k, record.interval.evaluate(parameter))?;
-                        let ray = point - ray_start;
-                        let squared = ray.length_squared();
-                        if squared < distance {
-                            direction = ray;
-                            distance = squared;
+                    passed_over.push(edge_id);
+                    if with_faces {
+                        for f in edge::faces(b, edge_id, None)? {
+                            passed_over
+                                .extend(crate::topology::topology_traverser::face_edges(b, f)?);
                         }
                     }
+                    target = nearest_target(k, b, &edges, &passed_over, ray_start)?;
                 }
             }
+            let past_a_knife = direction != first;
             direction = ray_direction(direction)?;
             // (the rays solve on one cache: nothing edits the B-rep in between)
             let mut fire = |b: &mut Brep, start: Point3, direction: Vec3| {
                 brep_ray_fire(k, query, b, start, direction, tolerance, &mut state)
             };
-            if !fire(b, ray_start, direction)? {
+            // Past a knife edge the ray can meet a face the nearest edge's ray misses, one that
+            // cannot be read while the body is edited; then the nearest edge is the target.
+            let found = match fire(b, ray_start, direction) {
+                Err(e) if past_a_knife && !e.is_cancelled() => {
+                    fire(b, ray_start, ray_direction(first)?)?
+                }
+                found => found?,
+            };
+            if !found {
                 // Native retries use edges[0], not the closest sampled edge.
                 let edge_id = *required(edges.first(), "missing first ray edge")?;
                 let record = b.edge(edge_id)?;
@@ -413,6 +407,88 @@ pub fn find_infinite_region(
         OP,
         "infinite region shell retry exceeded its single retry",
     ))
+}
+
+/// The edge to aim the region search's ray at from `ray_start`, and the ray to it: the nearest of
+/// five points on each edge of the best kind there is (exact, unrepeated and off a seam first),
+/// `passed_over` left out.
+fn nearest_target(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    passed_over: &[EdgeId],
+    ray_start: Point3,
+) -> Result<Option<(EdgeId, Vec3)>> {
+    let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
+    let mut nearest = None;
+    let mut distance = crate::math::BIG_DOUBLE;
+    for pass in 0..6 {
+        if pass >= 1 && distance != crate::math::BIG_DOUBLE {
+            break;
+        }
+        for edge_id in edges {
+            if passed_over.contains(edge_id) {
+                continue;
+            }
+            // (not upstream) cooperative cancellation once per edge (solidcore#3247)
+            k.check_cancelled(OP)?;
+            let record = b.edge(*edge_id)?;
+            let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+            let big_tolerance = record.tolerance > 1.01 * b.tolerance();
+            let repeated =
+                curve.has_repeated_end_control_points(k, crate::geom::tol::ZONE_TOL_3D)?;
+            // IsSeam may create UV trim curves; reborrow the edge afterwards.
+            let seam = edge::is_seam(k, b, *edge_id)?;
+            let record = b.edge(*edge_id)?;
+            let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+            let approximated = is_intersector_approx(curve)?;
+            let round = if !big_tolerance && !repeated && !seam && !approximated {
+                0
+            } else if !big_tolerance && !repeated && !seam && approximated {
+                1
+            } else if big_tolerance && !repeated && !seam && approximated {
+                2
+            } else if big_tolerance && !repeated && seam && approximated {
+                3
+            } else if repeated {
+                4
+            } else {
+                5
+            };
+            if pass != round {
+                continue;
+            }
+            for parameter in parameters {
+                let point = curve.evaluate_point(k, record.interval.evaluate(parameter))?;
+                let ray = point - ray_start;
+                let squared = ray.length_squared();
+                if squared < distance {
+                    nearest = Some((*edge_id, ray));
+                    distance = squared;
+                }
+            }
+        }
+    }
+    Ok(nearest)
+}
+
+/// Not upstream: whether the two faces at edge `e` leave its middle in the same direction, within
+/// a hundredth of a radian. There the body (or the void) between them is thinner than the ray's
+/// tolerance for a while, so the order of the faces round the edge does not tell which region a
+/// ray that meets the edge comes from: a spline's flat stretch cut along its end gave a sliver
+/// 0.08 mm long whose ray read the material as the outside. The other edges of the two faces are
+/// worse targets than any other, for a ray to one can meet the other face just before it (a folded flap of a
+/// healed body). An edge that can't be read is none.
+fn is_knife_edge(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<bool> {
+    let [one, other] = edge::faces(b, e, None)?[..] else {
+        return Ok(false);
+    };
+    let inward =
+        |b: &mut Brep, f| crate::error::ignored(crate::query::api_queries::edge_inward(k, b, e, f));
+    let (Some(one), Some(other)) = (inward(b, one)?, inward(b, other)?) else {
+        return Ok(false);
+    };
+    Ok(one.dot(other) > 0.0 && one.cross(other).length() < 0.01)
 }
 
 /// Use the extra witness only for bodies with an exact offset screw wall.

@@ -45,13 +45,14 @@ pub use build::{box_solid, cylinder, sphere, torus, wedge};
 /// solidcore's extrusions and revolutions, made by solidcore: the router's (`crates/kernel`) ask
 /// a registered kernel first.
 pub use build::{
-    extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, revolve, revolve_joining_arcs, revolve_whole, revolve_whole_sides,
+    extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, extrude_whole_sides_with_knots, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves_with_knots, revolve_whole, revolve_whole_sides, revolve_whole_sides_with_knots,
 };
 /// solidcore's sweeps and lofts, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
 pub use build::{
     loft, loft_end_frames, loft_regions, loft_regions_joined, loft_regions_shaped, loft_with_rails, loft_with_rails_joined, loft_with_rails_shaped,
-    sweep, sweep_whole_sides, sweep_with,
+    sweep, sweep_whole_sides, sweep_whole_sides_with_knots, sweep_with,
 };
 pub use carried_section::{PathEnd, sweep_smooth};
 pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
@@ -881,6 +882,7 @@ pub use surfaces::extend;
 pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::extrude_sheet_whole_curves;
+pub use surfaces::extrude_sheet_whole_curves_with_knots;
 pub use surfaces::fill_closed_shells;
 pub use surfaces::flat_space_region;
 pub use surfaces::loft_section_closed;
@@ -906,15 +908,18 @@ pub use surfaces::reverse_faces;
 pub use surfaces::revolve_sheet;
 pub use surfaces::revolve_sheet_legacy_sides;
 pub use surfaces::revolve_sheet_whole_curves;
+pub use surfaces::revolve_sheet_whole_curves_with_knots;
 pub use surfaces::space_loft_curve_point;
 pub use surfaces::space_loft_section_closed;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
 pub use surfaces::sweep_sheet_point_path_whole_curves;
+pub use surfaces::sweep_sheet_point_path_whole_curves_with_knots;
 pub use surfaces::sweep_sheet_point_path_with;
 pub use surfaces::sweep_sheet_points;
 pub use surfaces::sweep_sheet_points_with;
 pub use surfaces::sweep_sheet_whole_curves;
+pub use surfaces::sweep_sheet_whole_curves_with_knots;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;

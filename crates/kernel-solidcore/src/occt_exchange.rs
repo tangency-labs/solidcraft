@@ -270,15 +270,23 @@ pub fn extrude(
         OpKind::Extrude,
         |k| k.extrude(plane, regions, start, end, sides),
         |bodies| {
-            let one_curve = match sides {
-                ExtrudeSides::AsDrawn => None,
-                ExtrudeSides::Whole(f) => Some(f),
-            };
             let mut bodies = bodies.into_iter();
-            crate::build::extrusion_plans(plane, regions, start, end, one_curve, |x| {
+            let plan = |x: crate::build::ExtrusionPlan<'_>| {
                 let body = bodies.next().ok_or_else(|| KernelError::Failed("fewer solids than regions".into()))?;
                 crate::smlib_sweeps::name_extrusion(body, plane, &x.pieces, Some(x.region), x.from, x.distance)
-            })
+            };
+            match sides {
+                ExtrudeSides::AsDrawn => crate::build::extrusion_plans(plane, regions, start, end, None, plan),
+                ExtrudeSides::Whole(f) => crate::build::extrusion_plans(
+                    plane,
+                    regions,
+                    start,
+                    end,
+                    Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+                    plan,
+                ),
+                ExtrudeSides::WholeWithKnots(f) => crate::build::extrusion_plans(plane, regions, start, end, Some(f), plan),
+            }
         },
     )
 }
@@ -301,11 +309,22 @@ pub fn revolve(
         OpKind::Revolve,
         |k| k.revolve(plane, regions, axis, angle, whole, sides),
         |bodies| {
-            let one_curve = match sides {
-                RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => Some(f),
-                _ => None,
+            let plans = match sides {
+                RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => crate::build::revolution_plans_of(
+                    plane,
+                    regions,
+                    axis.origin,
+                    axis.dir,
+                    angle,
+                    Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+                )?,
+                RevolveSides::JoinFreeFormWithKnots(f) | RevolveSides::JoinArcsAndFreeFormWithKnots(f) => {
+                    crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, Some(f))?
+                }
+                RevolveSides::AsDrawn | RevolveSides::JoinArcs => {
+                    crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, None)?
+                }
             };
-            let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve)?;
             if plans.len() != bodies.len() {
                 return Err(KernelError::Failed("not one solid per region".into()));
             }

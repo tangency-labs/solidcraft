@@ -2445,6 +2445,49 @@ pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
     })
 }
 
+/// Like [`join_profile_pieces`], removing redundant interior Bézier joint knots whenever the
+/// removal is certified within coordinate rounding and does not newly fold the control polygon
+/// (the kernel's `sweep::loft_sections::runs::joined_profile_pieces`).
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a piece that is not such a Bézier, pieces of different
+/// degrees, or a joint whose weights do not meet at a positive finite ratio.
+pub fn join_smooth_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
+    join_smooth_profile_pieces_with_mults(pieces, &[])
+}
+
+/// Like [`join_smooth_profile_pieces`], keeping at least `min_joint_mults[j]` copies of the
+/// interior knot between `pieces[j]` and `pieces[j + 1]` (the kernel's
+/// `sweep::loft_sections::runs::joined_profile_pieces_with_mults`). An empty `min_joint_mults`
+/// imposes no per-joint floor.
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a piece that is not such a Bézier, pieces of different
+/// degrees, a `min_joint_mults` length that does not match `pieces.len() - 1`, or a joint whose
+/// weights do not meet at a positive finite ratio.
+pub fn join_smooth_profile_pieces_with_mults(
+    pieces: &[Curve],
+    min_joint_mults: &[usize],
+) -> Result<Curve> {
+    let given = pieces
+        .iter()
+        .map(|c| match c {
+            Curve::Nurbs { degree, points, .. } => Ok((*degree, points.as_slice())),
+            _ => Err(Error::Argument),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let c = solidcore::sweep::loft_sections::runs::joined_profile_pieces_with_mults(
+        &given,
+        min_joint_mults,
+    )
+    .map_err(argument_or_status)?;
+    Ok(Curve::Nurbs {
+        degree: c.degree,
+        points: c.points,
+        knots: c.knots,
+    })
+}
+
 /// Rational Bézier pieces of any degrees (each its homogeneous control points), end to end, as
 /// the one B-spline they are, exactly (the kernel's
 /// `sweep::loft_sections::runs::joined_any_degree`): each raised to the highest degree, then

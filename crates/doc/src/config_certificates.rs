@@ -387,6 +387,34 @@ pub(crate) fn flat_source_matches(certificate: &FaceCertificate, source: &solidc
     }
 }
 
+thread_local! {
+    /// Whether the feature being evaluated keeps the joint knots of its profile's curves
+    /// ([`crate::Feature::bezier_joint_knots`]): set around its evaluation by [`bezier_joint_knots`].
+    static BEZIER_JOINT_KNOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Remember `keep` for every profile curve swept while the returned guard lives: a feature saved
+/// before its walls dropped the joint knots they do not need (#32052) keeps the control nets that
+/// the edits saved after it were made on.
+pub(crate) fn bezier_joint_knots(keep: bool) -> BezierJointKnots {
+    BezierJointKnots(BEZIER_JOINT_KNOTS.with(|c| c.replace(keep)))
+}
+
+/// Restores what [`bezier_joint_knots`] replaced when it is dropped.
+pub(crate) struct BezierJointKnots(bool);
+
+impl Drop for BezierJointKnots {
+    fn drop(&mut self) {
+        BEZIER_JOINT_KNOTS.with(|c| c.set(self.0));
+    }
+}
+
+/// The interior knot multiplicity to preserve, in the feature being evaluated, at the joint of two
+/// pieces of one curve that has no repeated knot of its own there.
+pub(crate) fn profile_joint() -> usize {
+    if BEZIER_JOINT_KNOTS.with(std::cell::Cell::get) { crate::kernel::KEEP_JOINT } else { 1 }
+}
+
 /// Match a generated segment to one exact analytic sketch curve. Coincident
 /// candidates are ambiguous and never resolved by distance or candidate order.
 pub(crate) struct ExactSketchCurves<'a> {
@@ -395,6 +423,11 @@ pub(crate) struct ExactSketchCurves<'a> {
     segments: Vec<(&'a str, bool, Vec<Seg2>)>,
     /// Each free-form curve's id (ellipses, conics, splines) and its exact segments.
     free_form: Vec<(&'a str, Vec<Seg2>)>,
+    /// Explicit interior knot multiplicities for control splines whose knot vector has at least
+    /// one repeated interior knot, aligned with the curve's spans in `free_form`.
+    explicit_mults: Vec<(&'a str, Vec<usize>)>,
+    /// The feature being built keeps every joint knot ([`crate::Feature::bezier_joint_knots`]).
+    keep_joints: bool,
 }
 
 impl<'a> ExactSketchCurves<'a> {
@@ -403,13 +436,22 @@ impl<'a> ExactSketchCurves<'a> {
     pub(crate) fn new(sketch: &'a SolvedSketch) -> Self {
         let mut segments = Vec::new();
         let mut free_form = Vec::new();
+        let mut explicit_mults = Vec::new();
+        let keep_joints = BEZIER_JOINT_KNOTS.with(std::cell::Cell::get);
         if sketch.sketch.curves.len() > 2000 {
-            return Self { segments, free_form };
+            return Self { segments, free_form, explicit_mults, keep_joints };
         }
         for (index, curve) in sketch.sketch.curves.iter().enumerate() {
             if !curve.construction
                 && let Some(exact) = sketch.sketch.exact_segs(index)
             {
+                if let solidcraft_sketch::CurveKind::Spline { pts, control: true, degree, nurbs: Some(nurbs), .. } = &curve.kind
+                    && let Some(mults) = nurbs.interior_knot_multiplicities(pts.len(), *degree)
+                    && mults.len().saturating_add(1) == exact.len()
+                    && mults.iter().any(|&k| k > 1)
+                {
+                    explicit_mults.push((curve.id.as_str(), mults));
+                }
                 free_form.push((curve.id.as_str(), exact));
                 continue;
             }
@@ -434,7 +476,36 @@ impl<'a> ExactSketchCurves<'a> {
             };
             segments.push((curve.id.as_str(), curve.link.is_some(), originals));
         }
-        Self { segments, free_form }
+        Self { segments, free_form, explicit_mults, keep_joints }
+    }
+
+    /// Whether `s` and `t` are spans of the same free-form sketch curve, and if so the minimum
+    /// interior knot multiplicity (`>= 1`) to preserve at their joint.
+    pub(crate) fn joint_multiplicity(&self, s: &Seg2, t: &Seg2) -> Option<usize> {
+        let id = self.find_free_form(s)?;
+        if self.find_free_form(t).as_deref() != Some(id.as_str()) {
+            return None;
+        }
+        if self.keep_joints {
+            return Some(crate::kernel::KEEP_JOINT);
+        }
+        let Some((_, mults)) = self.explicit_mults.iter().find(|(cid, _)| *cid == id.as_str()) else {
+            return Some(1);
+        };
+        let Some((_, originals)) = self.free_form.iter().find(|(cid, _)| *cid == id.as_str()) else {
+            return Some(1);
+        };
+        let matches_seg =
+            |orig: &Seg2, piece: &Seg2| *orig == *piece || *orig == piece.reversed() || solidcraft_kernel::affine::cubic_contains(orig, piece);
+        let mut best: Option<usize> = None;
+        for (idx, &m) in mults.iter().enumerate() {
+            if let (Some(left), Some(right)) = (originals.get(idx), originals.get(idx.saturating_add(1)))
+                && ((matches_seg(left, s) && matches_seg(right, t)) || (matches_seg(right, s) && matches_seg(left, t)))
+            {
+                best = Some(best.map_or(m, |cur| cur.max(m)));
+            }
+        }
+        Some(best.unwrap_or(1))
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
@@ -1148,7 +1219,7 @@ mod tests {
         use Vec2;
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(2., 4.), p2: Vec2::new(6., -1.), p3: Vec2::new(8., 2.) };
         let trimmed = span.part(0.125, 0.875);
-        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], explicit_mults: vec![], keep_joints: false };
         assert_eq!(sources.find_free_form(&trimmed).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&trimmed.reversed()).as_deref(), Some("s1"));
         let Seg2::Cubic { p0, p1, p2, p3 } = trimmed else { panic!("a trimmed cubic remains cubic") };
@@ -1164,7 +1235,7 @@ mod tests {
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
         let piece = span.part(0.5 + 2_f64.det_powi(-30), 0.875);
-        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
+        let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])], explicit_mults: vec![], keep_joints: false };
         assert_eq!(sources.find_free_form(&piece).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&piece.reversed()).as_deref(), Some("s1"));
     }

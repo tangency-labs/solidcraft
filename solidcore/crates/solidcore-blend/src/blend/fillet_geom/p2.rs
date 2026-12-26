@@ -2671,11 +2671,75 @@ pub type SrfSrfContext<'a> = (
 /// [`srf_srf_intersection`] whose general surface/surface intersection runs through the
 /// caller's face-aware cache `context` (`None`: as [`srf_srf_intersection`]).
 ///
+/// Not upstream (#32052): the trace from the start can stop short of the end where the curve
+/// leaves along a side of a surface's domain. It was then the only candidate, and the
+/// intersection refused; the general intersection is now asked too before that.
+///
 /// # Errors
 ///
 /// As [`srf_srf_intersection`], and those of the context's cache preparation.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream routine
+#[allow(clippy::too_many_arguments)]
 pub fn srf_srf_intersection_with_context(
+    k: &Kernel,
+    start: Option<Point3>,
+    end: Option<Point3>,
+    mut opt_dir: Option<&mut Vec3>,
+    opt_end_dir: Option<Vec3>,
+    surf1: &Surface,
+    surf2: &Surface,
+    approx_tol: f64,
+    angle_tol: f64,
+    opts: SrfSrfOptions,
+    mut context: Option<SrfSrfContext<'_>>,
+) -> Result<SrfSrfCurves> {
+    let mut stopped_short = false;
+    let first_context = context.as_mut().map(|(c, handles)| {
+        let c: &mut dyn SurfaceSolveContext<CacheObject> = &mut **c;
+        (c, *handles)
+    });
+    let refused = match srf_srf_intersection_once(
+        k,
+        start,
+        end,
+        opt_dir.as_deref_mut(),
+        opt_end_dir,
+        surf1,
+        surf2,
+        approx_tol,
+        angle_tol,
+        opts,
+        first_context,
+        &mut stopped_short,
+    ) {
+        Err(e) if stopped_short && !e.is_unported_or_cancelled() => e,
+        done => return done,
+    };
+    match srf_srf_intersection_once(
+        k,
+        start,
+        end,
+        opt_dir,
+        opt_end_dir,
+        surf1,
+        surf2,
+        approx_tol,
+        angle_tol,
+        SrfSrfOptions {
+            skip_two_pnts_intersection: true,
+            ..opts
+        },
+        context,
+        &mut stopped_short,
+    ) {
+        Err(e) if !e.is_unported_or_cancelled() => Err(refused),
+        done => done,
+    }
+}
+
+/// [`srf_srf_intersection_with_context`]'s one try; `stopped_short` is set where the trace
+/// between the two points gave a curve that does not reach the end, the one candidate then.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream routine
+fn srf_srf_intersection_once(
     k: &Kernel,
     start: Option<Point3>,
     end: Option<Point3>,
@@ -2687,6 +2751,7 @@ pub fn srf_srf_intersection_with_context(
     angle_tol: f64,
     opts: SrfSrfOptions,
     context: Option<SrfSrfContext<'_>>,
+    stopped_short: &mut bool,
 ) -> Result<SrfSrfCurves> {
     // SmApproxTol3d dApproxTol: the double converts at the call
     let approx_tol = approx_tol3d(k, approx_tol);
@@ -2998,6 +3063,7 @@ pub fn srf_srf_intersection_with_context(
                     }
 
                     // Got a result, but apparently not the whole curve
+                    *stopped_short = true;
                     curves_3d.push(curve_3d);
                     surface1_uv_curves.push(uv1);
                     surface2_uv_curves.push(uv2);

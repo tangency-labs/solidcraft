@@ -8,6 +8,7 @@
 //! | [`reduce_to_points`] | none     |
 //! | [`Reduction`]        | none     |
 //! | [`without_smooth_joints`] | none |
+//! | [`without_smooth_joints_if`] | none |
 //!
 //! Knots are taken out greedily, the one whose removal moves the curve least first, as that is
 //! judged by the removal's own bound, [`Curve::remove_knot_max_err_of`] (`N_CrvRemoveKnotMaxErr`):
@@ -32,9 +33,9 @@
 
 use crate::error::{Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
-use crate::nurbs::crv_deviation::{certified_distance, certified_rational_distance_by_span};
-use crate::nurbs::knots::Side;
-use crate::nurbs::math::CPoint;
+use crate::nurbs::crv_deviation::{certified_distance, norm_up};
+use crate::nurbs::knots::{Side, MAX_DEGREE};
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -459,32 +460,42 @@ fn norm(a: [f64; 3]) -> f64 {
 }
 
 /// `orig` (a clamped curve, rational or not) with the joints it does not need taken out, and the
-/// largest sum of the certified bounds of the removals that moved any one of its spans (0 where
-/// it moved nowhere): at each of its joints (a knot held as many times as its degree,
-/// [`crate::nurbs::knots::joints`]) copies of the knot are removed one at a time
-/// ([`Curve::remove_knot`], with no tolerance of its own) while every point of the curve stays
-/// within `tol` of where it was.
+/// largest certified span bound against `orig` (0 where it moved nowhere): at each of its joints
+/// (a knot held as many times as its degree, [`crate::nurbs::knots::joints`]) copies of the knot
+/// are removed one at a time ([`Curve::remove_knot`], with no tolerance of its own) while every
+/// point of the curve stays within `tol` of `orig`.
 ///
-/// Each removal is certified on the part of the curve it can move, not the whole curve: the
-/// stretch between the nearest knots on either side held as many times as the degree (or the
-/// curve's ends). Such a knot cuts the curve exactly (the control point there lies on it, and the
-/// two sides share no other), so the stretch before and after the removal is the curve's own
-/// control points and knots between them, with no arithmetic; the removal is taken as kept to
-/// that stretch when every control point and knot outside it comes out the same, bit for bit
-/// (checked; else the whole curves are compared). The bound is [`certified_distance`], or for a
-/// rational curve the largest span bound of [`certified_rational_distance_by_span`]. Each span
-/// of `orig` keeps the sum of the bounds of the removals that moved it, and a removal is kept
-/// only while every span it moves stays within `tol`: each point is then within `tol` of where it
-/// was (the triangle inequality, span by span). A removal past that, one that leaves a weight
-/// that is not positive, or one the kernel refuses or cannot bound ends that joint's removals.
-///
-/// Cost: each bound is over the few spans of one stretch, so the removals cost about the number
-/// of joints times a stretch, not times the curve.
+/// Equivalent to [`without_smooth_joints_if`] with an acceptance predicate that always allows a
+/// removal.
 ///
 /// # Errors
 /// `InvalidInput` for a `tol` that is not finite or is negative, or a curve whose knots are not
 /// clamped.
 pub fn without_smooth_joints(orig: &Curve, tol: f64) -> Result<(Curve, f64)> {
+    without_smooth_joints_if(orig, tol, |_| Ok(true))
+}
+
+/// Like [`without_smooth_joints`], additionally requiring `accept(&candidate)` to return
+/// `Ok(true)` before each single knot removal is kept; `Ok(false)` or an error ends that joint's
+/// removals without altering the curve.
+///
+/// Each removal is certified directly against `orig` on only the spans whose active control points
+/// or knots changed (at most `O(degree)` spans on a smooth spline, found from the unchanged prefix
+/// and suffix of control points and knots): unaffected spans keep their prior bound bit for bit,
+/// and affected spans extract `orig` and the candidate into degree-`p` Bézier control polygons in
+/// each span's own local frame with outward-rounded Bernstein convex-hull bounds (no triangle
+/// inequality accumulation across joints). A removal past `tol`, one that leaves a non-finite
+/// coordinate or non-positive weight, one rejected by `accept`, or one the kernel refuses or
+/// cannot bound ends that joint's removals.
+///
+/// # Errors
+/// `InvalidInput` for a `tol` that is not finite or is negative, or a curve whose knots are not
+/// clamped.
+pub fn without_smooth_joints_if(
+    orig: &Curve,
+    tol: f64,
+    mut accept: impl FnMut(&Curve) -> Result<bool>,
+) -> Result<(Curve, f64)> {
     const OP_JOINTS: &str = "nurbs::crv_reduce::without_smooth_joints";
     if !tol.is_finite() || tol < 0.0 {
         return Err(SolidError::invalid_input(
@@ -513,129 +524,443 @@ pub fn without_smooth_joints(orig: &Curve, tol: f64) -> Result<(Curve, f64)> {
         ));
     }
     let at = crate::nurbs::knots::joints(orig.knots(), p, [lo, hi]);
-    // the original's spans (between its distinct knots) and what has moved each so far
+    if at.is_empty() || !can_bound_curve(orig) {
+        return Ok((orig.clone(), 0.0));
+    }
     let mut breaks: Vec<f64> = orig.knots().to_vec();
     breaks.dedup();
-    let mut spent = vec![0.0_f64; breaks.len().saturating_sub(1)];
+    let num_spans = breaks.len().saturating_sub(1);
+    if num_spans == 0 {
+        return Ok((orig.clone(), 0.0));
+    }
+
+    let rational = orig.is_rational();
+    let mut span_bounds: Vec<f64> = std::iter::repeat_n(0.0_f64, num_spans).collect();
+    let mut orig_cache: Vec<Option<OrigSpan>> = std::iter::repeat_n(None, num_spans).collect();
     let mut out = orig.clone();
+    let mut updated: Vec<(usize, f64)> = Vec::new();
+
     for &t in &at {
         for _ in 0..p {
-            let Ok(removal) = out.remove_knot(t, 1, f64::MAX) else {
+            let Ok(removal) = out.remove_knot(t, 1, f64::INFINITY) else {
                 break;
             };
             if removal.removed == 0 {
                 break;
             }
-            let next = removal.curve;
-            if out.is_rational() && !next.cpts().iter().all(|q| q.w > 0.0) {
+            let mut next = removal.curve;
+            next.compress();
+            let next_valid = next.cpts().iter().all(|q| {
+                q.x.is_finite()
+                    && q.y.is_finite()
+                    && q.z.is_finite()
+                    && (!rational || (q.w != NOW && q.w.is_finite() && q.w > 0.0))
+            });
+            if !next_valid {
                 break;
             }
-            let (from, to) = stretch(&out, t, [lo, hi]);
-            let bound = match (sliced(&out, from, to), sliced(&next, from, to)) {
-                (Some(a), Some(b)) if same_outside(&out, &next, from, to) => moved_by(&a, &b),
-                _ => moved_by(&out, &next),
-            };
-            let Ok(bound) = bound else {
-                break;
-            };
-            let span = |k: usize| {
-                breaks
-                    .get(k)
-                    .zip(breaks.get(k + 1))
-                    .is_some_and(|(a, b)| *a >= from && *b <= to)
-            };
-            let fits = spent
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| span(*k))
-                .all(|(_, s)| *s + bound <= tol);
-            if !bound.is_finite() || !fits {
+            if !matches!(accept(&next), Ok(true)) {
                 break;
             }
-            for (k, s) in spent.iter_mut().enumerate() {
-                if span(k) {
-                    *s += bound;
+
+            let (k_lo, k_hi) = affected_span_range(&out, &next, &breaks, num_spans, lo, hi);
+            updated.clear();
+            let mut fits = true;
+            for k in k_lo..k_hi {
+                let (Some(&ul), Some(&ur)) = (breaks.get(k), breaks.get(k + 1)) else {
+                    fits = false;
+                    break;
+                };
+                let Some(slot) = orig_cache.get_mut(k) else {
+                    fits = false;
+                    break;
+                };
+                if slot.is_none() {
+                    let Some(built) = build_orig_span(orig, ul, ur, hi, rational) else {
+                        fits = false;
+                        break;
+                    };
+                    *slot = Some(built);
+                }
+                let Some(orig_span) = slot.as_ref() else {
+                    fits = false;
+                    break;
+                };
+                let Some(bound) = certify_span(orig_span, &next, ul, ur, hi) else {
+                    fits = false;
+                    break;
+                };
+                if !bound.is_finite() || bound > tol {
+                    fits = false;
+                    break;
+                }
+                updated.push((k, bound));
+            }
+            if !fits {
+                break;
+            }
+            for &(k, bound) in &updated {
+                if let Some(slot) = span_bounds.get_mut(k) {
+                    *slot = bound;
                 }
             }
             out = next;
         }
     }
-    Ok((out, spent.iter().copied().fold(0.0_f64, f64::max)))
+    Ok((out, span_bounds.into_iter().fold(0.0_f64, f64::max)))
 }
 
-/// The stretch of `c` a removal at its interior knot `t` can move: from the nearest knot below
-/// `t` held as many times as the degree (or more: the curve's start) to the nearest one above.
-fn stretch(c: &Curve, t: f64, [lo, hi]: [f64; 2]) -> (f64, f64) {
-    let p = c.degree();
-    let full: Vec<f64> = c
-        .knots()
-        .chunk_by(|a, b| a == b)
-        .filter_map(|run| run.first().filter(|_| run.len() >= p).copied())
-        .collect();
-    let from = full.iter().copied().filter(|k| *k < t).fold(lo, f64::max);
-    let to = full.iter().copied().filter(|k| *k > t).fold(hi, f64::min);
-    (from, to)
-}
-
-/// `c` over `[from, to]`, two of its knots held at least as many times as its degree: its own
-/// control points and knots between them, clamped there (a knot so held cuts the curve exactly),
-/// or `None` when they do not make a curve.
-fn sliced(c: &Curve, from: f64, to: f64) -> Option<Curve> {
-    let (first, last) = control_range(c, from, to)?;
-    let p = c.degree();
-    let inner = c.knots().iter().copied().filter(|k| *k > from && *k < to);
-    let knots: Vec<f64> = std::iter::repeat_n(from, p + 1)
-        .chain(inner)
-        .chain(std::iter::repeat_n(to, p + 1))
-        .collect();
-    let points: Vec<CPoint> = c.cpts().get(first..=last)?.to_vec();
-    Curve::new(points, p, knots).ok()
-}
-
-/// The indices of the first and last control points of `c` over `[from, to]`, two of its knots
-/// held at least as many times as its degree: the control point at a knot so held is the one
-/// before its first copy (the first control point at the curve's start, whose first copy is the
-/// first knot).
-fn control_range(c: &Curve, from: f64, to: f64) -> Option<(usize, usize)> {
-    let knots = c.knots();
-    let at = |u: f64| {
-        knots
-            .iter()
-            .position(|k| *k == u)
-            .map(|f| f.saturating_sub(1))
-    };
-    let (a, b) = (at(from)?, at(to)?);
-    (a < b && b < c.cpts().len()).then_some((a, b))
-}
-
-/// Whether `a` and `b` (`b` one control point and one knot fewer, a removal inside `[from, to]`)
-/// hold the same control points and knots outside that stretch, bit for bit.
-fn same_outside(a: &Curve, b: &Curve, from: f64, to: f64) -> bool {
-    let (Some((a0, a1)), Some((b0, b1))) = (control_range(a, from, to), control_range(b, from, to))
-    else {
+/// Whether `orig` meets the preconditions of the local per-span certified bound: valid degree
+/// (`1..=MAX_DEGREE`), consistent non-decreasing finite knots, finite 3D coordinates, consistent
+/// weights (all `NOW` or all positive finite), and no interior knot of multiplicity above `p`.
+fn can_bound_curve(orig: &Curve) -> bool {
+    let p = orig.degree();
+    let knots = orig.knots();
+    if !(1..=MAX_DEGREE).contains(&p)
+        || knots.len() != orig.cpts().len().saturating_add(p).saturating_add(1)
+        || !orig.knots_are_nondecreasing()
+        || !knots.iter().all(|k| k.is_finite())
+    {
+        return false;
+    }
+    let rational = orig.is_rational();
+    let cpts_ok = orig.cpts().iter().all(|q| {
+        q.x.is_finite()
+            && q.y.is_finite()
+            && q.z.is_finite()
+            && q.z != NOZ
+            && if rational {
+                q.w != NOW && q.w.is_finite() && q.w > 0.0
+            } else {
+                q.w == NOW
+            }
+    });
+    if !cpts_ok {
+        return false;
+    }
+    let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
         return false;
     };
-    let (pa, pb) = (a.cpts(), b.cpts());
-    let (ka, kb) = (a.knots(), b.knots());
-    let before = |k: &&f64| **k <= from;
-    let after = |k: &&f64| **k >= to;
-    a0 == b0
-        && pa.get(..=a0) == pb.get(..=b0)
-        && pa.get(a1..) == pb.get(b1..)
-        && ka.iter().filter(before).eq(kb.iter().filter(before))
-        && ka.iter().filter(after).eq(kb.iter().filter(after))
+    !knots
+        .chunk_by(|a, b| a == b)
+        .any(|run| run.first().is_some_and(|&k| lo < k && k < hi) && run.len() > p)
 }
 
-/// The certified bound of how far `b` is from `a` at the same parameter: [`certified_distance`],
-/// or for rational curves the largest span bound of [`certified_rational_distance_by_span`].
-fn moved_by(a: &Curve, b: &Curve) -> Result<f64> {
-    if !a.is_rational() {
-        return certified_distance(a, b);
-    }
-    Ok(certified_rational_distance_by_span(a, b)?
+/// Cached local-frame Bézier reference for one span `[b_k, b_{k+1}]` of `orig`.
+#[derive(Clone)]
+enum OrigSpan {
+    Poly {
+        origin: CPoint,
+        bezier: Vec<CPoint>,
+        err_orig: f64,
+    },
+    Rat {
+        c: [f64; 3],
+        c_max: f64,
+        w0: f64,
+        bez_x: Vec<CPoint>,
+        bez_w: Vec<CPoint>,
+        err_orig_x: f64,
+        err_orig_w: f64,
+        sa: f64,
+        reach: f64,
+    },
+}
+
+/// Range `k_lo..k_hi` of original span indices whose curve on `[breaks[k], breaks[k + 1]]` may
+/// differ between `out` and `next` (all spans outside this range share bit-for-bit identical
+/// active control points and knots).
+fn affected_span_range(
+    out: &Curve,
+    next: &Curve,
+    breaks: &[f64],
+    num_spans: usize,
+    lo: f64,
+    hi: f64,
+) -> (usize, usize) {
+    let p = next.degree();
+    let (pa, pb) = (out.cpts(), next.cpts());
+    let (ka, kb) = (out.knots(), next.knots());
+    let cpts_len = pb.len();
+    let knots_len = kb.len();
+
+    let cp_prefix = pa.iter().zip(pb).take_while(|(a, b)| a == b).count();
+    let kn_prefix = ka.iter().zip(kb).take_while(|(a, b)| a == b).count();
+    let max_safe_spl = cp_prefix.min(kn_prefix.saturating_sub(p.saturating_add(1)));
+    let u_safe_left = if max_safe_spl == 0 {
+        lo
+    } else {
+        kb.get(max_safe_spl).copied().unwrap_or(lo)
+    };
+    let k_lo = breaks
+        .partition_point(|&u| u <= u_safe_left)
+        .saturating_sub(1)
+        .min(num_spans);
+
+    let cp_suffix = pa
         .iter()
-        .map(|s| s.bound)
-        .fold(0.0_f64, f64::max))
+        .rev()
+        .zip(pb.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let kn_suffix = ka
+        .iter()
+        .rev()
+        .zip(kb.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let min_safe_c_lo = cpts_len
+        .saturating_sub(cp_suffix)
+        .max(knots_len.saturating_sub(kn_suffix));
+    let right_idx = min_safe_c_lo.saturating_add(p);
+    let u_safe_right = if right_idx >= cpts_len {
+        hi
+    } else {
+        kb.get(right_idx).copied().unwrap_or(hi)
+    };
+    let k_hi = breaks.partition_point(|&u| u < u_safe_right).min(num_spans);
+
+    if k_lo >= k_hi {
+        (0, 0)
+    } else {
+        (k_lo, k_hi)
+    }
+}
+
+/// Active span indices `(spl, mll, spr, mlr)` of `c` over `[ul, ur]` when `(ul, ur)` contains no
+/// knot of `c`. Returns `None` if indices do not form a single span of `p + 1` active points.
+fn single_span_indices(
+    c: &Curve,
+    ul: f64,
+    ur: f64,
+    hi: f64,
+) -> Option<(usize, usize, usize, usize)> {
+    let p = c.degree();
+    let m0 = c.m();
+    let knt = c.knot_vector().ok()?;
+    let (spl, mll) = knt.find_span_and_mult(p, ul, Side::Left).ok()?;
+    let (mut spr, mut mlr) = knt.find_span_and_mult(p, ur, Side::Left).ok()?;
+    if ur == hi {
+        spr = m0;
+        mlr = p.checked_add(1)?;
+    }
+    if spl < p || spr.checked_sub(mlr) != Some(spl) {
+        return None;
+    }
+    Some((spl, mll, spr, mlr))
+}
+
+/// Extracts the degree-`p` Bézier control polygon over `[ul, ur]` in place from `qw` (initialized
+/// with the `p + 1` active control points on span `spl`) using Boehm's left and right knot
+/// insertions, returning the total number of insertions performed.
+fn extract_span_bezier(
+    up: &[f64],
+    p: usize,
+    qw: &mut [CPoint],
+    ul: f64,
+    ur: f64,
+    spl: usize,
+    mll: usize,
+    spr: usize,
+    mlr: usize,
+) -> Option<usize> {
+    let ins_l = p.saturating_sub(mll);
+    let ins_r = p.saturating_sub(mlr);
+    let ll = spl.checked_sub(p)?;
+    for i in 1..=ins_l {
+        for j in 0..=(ins_l - i) {
+            let left = *up.get(ll.checked_add(i)?.checked_add(j)?)?;
+            let right = *up.get(spl.checked_add(j)?.checked_add(1)?)?;
+            let denom = right - left;
+            if denom <= 0.0 || !denom.is_finite() {
+                return None;
+            }
+            let alf = (ul - left) / denom;
+            let oma = 1.0 - alf;
+            let q_next = *qw.get(j.checked_add(1)?)?;
+            let q_cur = *qw.get(j)?;
+            *qw.get_mut(j)? = CPoint::combine2(alf, q_next, oma, q_cur);
+        }
+    }
+    let lr = spr.checked_sub(p)?;
+    for i in 1..=ins_r {
+        for j in (0..=(ins_r - i)).rev() {
+            let k = mlr.checked_add(i)?.checked_add(j)?;
+            let mut left = *up.get(lr.checked_add(i)?.checked_add(j)?)?;
+            if left < ul {
+                left = ul;
+            }
+            let right = *up.get(spr.checked_add(j)?.checked_add(1)?)?;
+            let denom = right - left;
+            if denom <= 0.0 || !denom.is_finite() {
+                return None;
+            }
+            let alf = (ur - left) / denom;
+            let oma = 1.0 - alf;
+            let q_cur = *qw.get(k)?;
+            let q_prev = *qw.get(k.checked_sub(1)?)?;
+            *qw.get_mut(k)? = CPoint::combine2(alf, q_cur, oma, q_prev);
+        }
+    }
+    ins_l.checked_add(ins_r)
+}
+
+fn max_xyz_coord(pts: &[CPoint]) -> f64 {
+    pts.iter().fold(0.0_f64, |m, q| {
+        m.max(q.x.abs()).max(q.y.abs()).max(q.z.abs())
+    })
+}
+
+fn insertion_err(ins: usize, size: f64) -> f64 {
+    if ins == 0 {
+        0.0
+    } else {
+        gamma(ins.saturating_add(1).saturating_mul(12)) * 2.0 * size
+    }
+}
+
+fn max_bezier_gap(a: &[CPoint], b: &[CPoint]) -> Option<f64> {
+    if a.len() != b.len() {
+        return None;
+    }
+    let mut gap = 0.0_f64;
+    for (p, r) in a.iter().zip(b) {
+        let d = norm_up(p.x - r.x, p.y - r.y, p.z - r.z)?;
+        gap = gap.max(d);
+    }
+    Some(gap)
+}
+
+fn build_orig_span(orig: &Curve, ul: f64, ur: f64, hi: f64, rational: bool) -> Option<OrigSpan> {
+    let p = orig.degree();
+    let (spl, mll, spr, mlr) = single_span_indices(orig, ul, ur, hi)?;
+    let raw = orig.cpts().get(spl.checked_sub(p)?..=spl)?;
+    let &a0 = raw.first()?;
+    if !rational {
+        let mut bezier: Vec<CPoint> = raw
+            .iter()
+            .map(|q| CPoint::new(q.x - a0.x, q.y - a0.y, q.z - a0.z, NOW))
+            .collect();
+        let size = max_xyz_coord(&bezier);
+        let ins = extract_span_bezier(orig.knots(), p, &mut bezier, ul, ur, spl, mll, spr, mlr)?;
+        let err_orig = gamma(2) * size + insertion_err(ins, size);
+        return err_orig.is_finite().then_some(OrigSpan::Poly {
+            origin: a0,
+            bezier,
+            err_orig,
+        });
+    }
+    let c = [a0.x / a0.w, a0.y / a0.w, a0.z / a0.w];
+    if !c.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let c_max = c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let w0 = a0.w;
+    let mut bez_x = Vec::new();
+    let mut bez_w = Vec::new();
+    let mut sa = 0.0_f64;
+    let mut reach = 0.0_f64;
+    for q in raw {
+        bez_x.push(CPoint::new(
+            q.x - c[0] * q.w,
+            q.y - c[1] * q.w,
+            q.z - c[2] * q.w,
+            NOW,
+        ));
+        bez_w.push(CPoint::new(q.w - w0, 0.0, 0.0, NOW));
+        sa = sa.max(q.x.abs().max(q.y.abs()).max(q.z.abs()) + c_max * q.w);
+        let (qx, qy, qz) = (q.x / q.w, q.y / q.w, q.z / q.w);
+        let d = norm_up(qx - c[0], qy - c[1], qz - c[2])?;
+        let q_size = qx.abs().max(qy.abs()).max(qz.abs()) + c_max;
+        reach = reach.max(d + 2.0 * gamma(2) * q_size);
+    }
+    let size_x = max_xyz_coord(&bez_x);
+    let size_w = max_xyz_coord(&bez_w);
+    let ins_x = extract_span_bezier(orig.knots(), p, &mut bez_x, ul, ur, spl, mll, spr, mlr)?;
+    let ins_w = extract_span_bezier(orig.knots(), p, &mut bez_w, ul, ur, spl, mll, spr, mlr)?;
+    let err_orig_x = insertion_err(ins_x, size_x);
+    let err_orig_w = gamma(2) * size_w + insertion_err(ins_w, size_w);
+    (err_orig_x.is_finite() && err_orig_w.is_finite() && sa.is_finite() && reach.is_finite())
+        .then_some(OrigSpan::Rat {
+            c,
+            c_max,
+            w0,
+            bez_x,
+            bez_w,
+            err_orig_x,
+            err_orig_w,
+            sa,
+            reach,
+        })
+}
+
+fn certify_span(orig_span: &OrigSpan, next: &Curve, ul: f64, ur: f64, hi: f64) -> Option<f64> {
+    let p = next.degree();
+    let (spl, mll, spr, mlr) = single_span_indices(next, ul, ur, hi)?;
+    let raw = next.cpts().get(spl.checked_sub(p)?..=spl)?;
+    match orig_span {
+        OrigSpan::Poly {
+            origin,
+            bezier: orig_bez,
+            err_orig,
+        } => {
+            let mut next_bez: Vec<CPoint> = raw
+                .iter()
+                .map(|q| CPoint::new(q.x - origin.x, q.y - origin.y, q.z - origin.z, NOW))
+                .collect();
+            let size = max_xyz_coord(&next_bez);
+            let ins =
+                extract_span_bezier(next.knots(), p, &mut next_bez, ul, ur, spl, mll, spr, mlr)?;
+            let err_next = gamma(2) * size + insertion_err(ins, size);
+            let gap = max_bezier_gap(orig_bez, &next_bez)?;
+            let bound = (gap + 2.0 * (err_orig + err_next)) * (1.0 + gamma(4));
+            bound.is_finite().then_some(bound)
+        }
+        OrigSpan::Rat {
+            c,
+            c_max,
+            w0,
+            bez_x: orig_x,
+            bez_w: orig_w,
+            err_orig_x,
+            err_orig_w,
+            sa,
+            reach,
+        } => {
+            let least_w = raw.iter().fold(f64::INFINITY, |m, q| m.min(q.w));
+            if !least_w.is_finite() || least_w <= 0.0 {
+                return None;
+            }
+            let mut next_x = Vec::new();
+            let mut next_w = Vec::new();
+            let mut sb = 0.0_f64;
+            for q in raw {
+                next_x.push(CPoint::new(
+                    q.x - c[0] * q.w,
+                    q.y - c[1] * q.w,
+                    q.z - c[2] * q.w,
+                    NOW,
+                ));
+                next_w.push(CPoint::new(q.w - w0, 0.0, 0.0, NOW));
+                sb = sb.max(q.x.abs().max(q.y.abs()).max(q.z.abs()) + c_max * q.w);
+            }
+            let size_x = max_xyz_coord(&next_x);
+            let size_w = max_xyz_coord(&next_w);
+            let ins_x =
+                extract_span_bezier(next.knots(), p, &mut next_x, ul, ur, spl, mll, spr, mlr)?;
+            let ins_w =
+                extract_span_bezier(next.knots(), p, &mut next_w, ul, ur, spl, mll, spr, mlr)?;
+            let err_next_x = insertion_err(ins_x, size_x);
+            let err_next_w = gamma(2) * size_w + insertion_err(ins_w, size_w);
+            let gap_x = max_bezier_gap(orig_x, &next_x)?;
+            let gap_w = max_bezier_gap(orig_w, &next_w)?;
+            let x_bound = (gap_x + 2.0 * (err_orig_x + err_next_x)) * (1.0 + gamma(4));
+            let w_bound = (gap_w + 2.0 * (err_orig_w + err_next_w)) * (1.0 + gamma(4));
+            let moved = 4.0 * gamma(2) * sa.max(sb);
+            let bound = ((x_bound + moved) + reach * w_bound) / least_w * (1.0 + gamma(5));
+            bound.is_finite().then_some(bound)
+        }
+    }
 }
 
 /// How much work [`reduce_to_points`] did on this thread, counted for the tests.

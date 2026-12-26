@@ -1236,4 +1236,80 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    /// On a 32-span smooth cubic spline (polynomial or rational) decomposed into Bézier form,
+    /// `without_smooth_joints` certifies each affected span directly against `orig` without
+    /// accumulating triangle-inequality bounds across joints: all 62 redundant interior knot
+    /// copies are removed at rounding-scale tolerance both near the origin and translated far
+    /// from the origin.
+    #[test]
+    fn without_smooth_joints_removes_all_bezier_joints_across_many_spans_and_offsets() {
+        let spans = 32usize;
+        let npts = spans + 3;
+        let base_pts: Vec<[f64; 3]> = (0..npts)
+            .map(|i| {
+                let x = i as f64 * 2.5;
+                let a = i as f64 * 0.45;
+                [x, 6.0 * a.sin() + 1.5 * (2.0 * a).cos(), 2.0 * a.cos()]
+            })
+            .collect();
+        let weights: Vec<f64> = (0..npts)
+            .map(|i| 1.0 + 0.35 * (i as f64 * 0.6).sin())
+            .collect();
+
+        for (offset, tol) in [([0.0, 0.0, 0.0], 1e-11), ([1e5, -2e5, 5e4], 1e-8)] {
+            let pts: Vec<[f64; 3]> = base_pts
+                .iter()
+                .map(|p| [p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]])
+                .collect();
+            let plain = cv_curve(&pts, 3).unwrap();
+            let Curve::Spline { knots, .. } = &plain else {
+                panic!("a spline")
+            };
+            let rational = Curve::RationalSpline {
+                knots: knots.clone(),
+                homogeneous: pts
+                    .iter()
+                    .zip(&weights)
+                    .map(|(p, &w)| [p[0] * w, p[1] * w, p[2] * w, w])
+                    .collect(),
+            };
+            for original in [plain, rational] {
+                let inner: Vec<f64> = parts(&original)
+                    .0
+                    .iter()
+                    .copied()
+                    .filter(|k| *k > 0.0 && *k < 1.0)
+                    .collect();
+                assert_eq!(inner.len(), spans - 1);
+                let mut bezier = original.clone();
+                for &t in &inner {
+                    bezier = insert_knot(&insert_knot(&bezier, t).unwrap(), t).unwrap();
+                }
+                assert_eq!(parts(&bezier).1, 3 * spans + 1);
+                let (reduced, bound) = without_smooth_joints(&bezier, tol).unwrap();
+                assert_eq!(
+                    parts(&reduced).1,
+                    npts,
+                    "offset {offset:?}: expected all 62 redundant copies removed, bound={bound}"
+                );
+                assert!(bound <= tol, "offset {offset:?}: bound {bound} > {tol}");
+                for &t in &inner {
+                    assert_eq!(
+                        multiplicity(parts(&reduced).0, t),
+                        1,
+                        "offset {offset:?}: knot {t}"
+                    );
+                }
+                for i in 0..=400 {
+                    let t = f64::from(i) / 400.0;
+                    let d = norm(sub(at(&bezier, t), at(&reduced, t)));
+                    assert!(
+                        d <= bound + 1e-15 * (1.0 + offset[1].abs()),
+                        "offset {offset:?} at {t}: sampled {d} > bound {bound}"
+                    );
+                }
+            }
+        }
+    }
 }

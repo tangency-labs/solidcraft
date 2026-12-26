@@ -6564,6 +6564,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         edge_names,
         face_names,
         plain_face_names,
+        bezier_joint_knots,
         piece_face_names,
         old_cap_names,
         participants,
@@ -6608,6 +6609,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *edge_names == b.edge_names
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
+        && *bezier_joint_knots == b.bezier_joint_knots
         && *piece_face_names == b.piece_face_names
         && *old_cap_names == b.old_cap_names
         && *participants == b.participants
@@ -23884,10 +23886,7 @@ fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &
         return Ok(kernel::sweep_with(&ss.plane, r, segs, ctl)?);
     }
     let curves = crate::config::ExactSketchCurves::new(ss);
-    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-        curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-    };
-    Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_curve)?)
+    Ok(kernel::sweep_whole_sides_with_knots(&ss.plane, r, segs, ctl, &|s, t| curves.joint_multiplicity(s, t))?)
 }
 
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
@@ -23912,11 +23911,13 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     let thin = roles.thin;
     let offset_of =
         |s: &cad_values::Seg2| thin.and_then(|t| t.owners.iter().find(|(x, _, _)| x == s || x.reversed() == *s)).map(|(_, k, left)| (*k, *left));
-    let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-        curves.as_ref().is_some_and(|c| c.find_free_form(s).is_some_and(|id| c.find_free_form(t).is_some_and(|other| other == id)))
-            || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
+    let joint_mult = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
+        curves
+            .as_ref()
+            .and_then(|c| c.joint_multiplicity(s, t))
+            .or_else(|| offset_of(s).filter(|&o| offset_of(t) == Some(o)).map(|_| crate::config::profile_joint()))
     };
-    let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
+    let bodies = kernel::extrude_whole_sides_with_knots(&Plane::XY, std::slice::from_ref(region), start, end, &joint_mult)?;
     if *plane == Plane::XY {
         return Ok(bodies.into_iter().map(|body| roles.tool(body, None)).collect());
     }
@@ -24314,6 +24315,7 @@ fn feature_tools_with_constructor(
     pack_disjoint: bool,
 ) -> Result<Vec<Traced>> {
     to_body.clear();
+    let _joints = crate::config::bezier_joint_knots(f.bezier_joint_knots);
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
     match &f.kind {
         FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
@@ -25457,12 +25459,10 @@ fn feature_tools_with_constructor(
                 }
                 // The same sides as a Revolve by angle makes (`join_profile_arcs` is on here).
                 let curves = crate::config::ExactSketchCurves::new(&ss);
-                let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-                    curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-                };
+                let joint_mult = |s: &cad_values::Seg2, t: &cad_values::Seg2| curves.joint_multiplicity(s, t);
                 let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
                     let made = if *join_profile_curves {
-                        kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
+                        kernel::revolve_joining_arcs_and_curves_with_knots(plane, regions, o, d, angle, &joint_mult)
                     } else {
                         kernel::revolve_joining_arcs(plane, regions, o, d, angle)
                     };
@@ -25508,12 +25508,10 @@ fn feature_tools_with_constructor(
             // `join_profile_curves` keeps a face per span, and one saved before
             // `join_profile_arcs` a face per piece of its arcs too.
             let curves = crate::config::ExactSketchCurves::new(&ss);
-            let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-                curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
-            };
+            let joint_mult = |s: &cad_values::Seg2, t: &cad_values::Seg2| curves.joint_multiplicity(s, t);
             let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
                 let made = if *join_profile_curves {
-                    kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
+                    kernel::revolve_joining_arcs_and_curves_with_knots(plane, regions, o, d, angle, &joint_mult)
                 } else if *join_profile_arcs {
                     kernel::revolve_joining_arcs(plane, regions, o, d, angle)
                 } else if operation == Operation::NewBody {
@@ -38133,6 +38131,7 @@ fn eval_feature(
         }
         std::borrow::Cow::Borrowed(_) => f,
     };
+    let _joints = crate::config::bezier_joint_knots(f.bezier_joint_knots);
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     let _old = crate::old_cap_names::reading(&f.old_cap_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it

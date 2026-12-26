@@ -47,7 +47,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::certified::next_up;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::{ContactReading, Kernel};
@@ -221,6 +221,10 @@ const FORK_DAMPING: (f64, f64) = (1e-3, 1e-12);
 /// starts as Gauss-Newton (its start is a predicted point near the curve) and damps more only
 /// where a step fails, eightfold each time. A pair with no such contact is solved as the fork.
 const HIGHER_ORDER_DAMPING: (f64, f64) = (1e-12, 1e-24);
+/// The turn of the two normals against each other, over the model size across a tangential
+/// curve, under which the surfaces part slowly ([`TangentTracer::parts_slowly`]): that of a
+/// circle of 10 000 model sizes on its tangent.
+const SLOW_TURN: f64 = 1e-4;
 /// How far above the largest accepted cost the extrapolated cost must stay.
 const STALL_MARGIN: f64 = 1e4;
 /// Iterations a solve always runs before the stall test.
@@ -241,6 +245,9 @@ pub(crate) struct TangentTracer<'a> {
     pub sign: f64,
     /// `m_bTangent`: tangential curves (normals parallel), else crossing curves.
     pub tangent: bool,
+    /// Not the fork's (#32052): the surfaces part slowly beside the current curve
+    /// ([`Self::parts_slowly`]).
+    pub slow: bool,
     /// `m_iFix2` / `m_dFix2`: a second parameter held on a domain boundary.
     fix2: Cell<Option<(usize, f64)>>,
     /// Not the fork's (#33606): [`Self::probe`] found a contact of higher order on the pair, so
@@ -277,6 +284,7 @@ impl<'a> TangentTracer<'a> {
             l: 0.05 * size,
             sign: 1.0,
             tangent: true,
+            slow: false,
             fix2: Cell::new(None),
             higher_order: Cell::new(false),
             evals: Rc::new(RefCell::new(HashMap::new())),
@@ -624,9 +632,21 @@ impl<'a> TangentTracer<'a> {
         } else {
             FORK_DAMPING
         };
+        // Not the fork's (#32052): across a contact of higher order the residual is its own
+        // rounding over a whole band (of a fifth-power contact 1e-2 wide), and steps on from
+        // there only move the point about in it: the march read those moves as turns, took
+        // shorter and shorter steps and gave the curve up. The solve ends once the residual is
+        // the rounding of the points it is a difference of, so the march's predicted point,
+        // straight on from the last, stands.
+        let enough = if self.higher_order.get() {
+            let rounding = gamma(8) * (len(cur.e[0].p) + self.size);
+            smax(1e-34, rounding * rounding)
+        } else {
+            1e-34
+        };
         let mut lambda = lambda_start;
         let mut it = 0;
-        while it < 200 && cost > 1e-34 {
+        while it < 200 && cost > enough {
             let mut a = [[0.0_f64; 4]; 4];
             let mut g = [0.0_f64; 4];
             for (aa, (arow, ga)) in a.iter_mut().zip(g.iter_mut()).enumerate() {
@@ -739,6 +759,69 @@ impl<'a> TangentTracer<'a> {
             gap,
             ang: det::asin(smin(1.0, len(e0.n.cross(e1.n)))),
         }))
+    }
+
+    /// Not the fork's (#32052): whether the surfaces part so slowly beside the tangential curve
+    /// through `p` along `t` (unit) that where it runs across is hardly determined: their
+    /// normals turn against each other across it by less than [`SLOW_TURN`] over the model
+    /// size. A spline wall that goes through a plane with an inflection on it does: the gap
+    /// grows with the third power of the distance, or a higher one. Only for a plane: a
+    /// twisted wall whose corner runs on a cylinder also parts from it slowly, and its curve
+    /// is found without this.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::drop_dir`].
+    pub fn parts_slowly(&self, k: &Kernel, p: &TcPt, t: Vec3) -> Result<bool> {
+        let mut flat = false;
+        for srf in self.surfaces {
+            let planar = ignored(srf.is_planar(k, 1e-12 * self.size))?;
+            flat = flat || planar.is_some_and(|p| p.is_planar);
+        }
+        if !flat {
+            return Ok(false);
+        }
+        let across = unit(p.n.cross(t));
+        let Some([du0, dv0, du1, dv1]) = self.drop_dir(k, &p.x, across)? else {
+            return Ok(false);
+        };
+        let [u0, v0, u1, v1] = p.x;
+        let (Some(a), Some(b)) = (self.eval(k, 0, u0, v0)?, self.eval(k, 1, u1, v1)?) else {
+            return Ok(false);
+        };
+        let turn = a.nu * du0 + a.nv * dv0 - (b.nu * du1 + b.nv * dv1) * self.sign;
+        Ok(len(turn) * self.size < SLOW_TURN)
+    }
+
+    /// Not the fork's (#32052): the contact point `p` of surfaces that part slowly there
+    /// ([`Self::parts_slowly`]), solved on with [`HIGHER_ORDER_DAMPING`], which the pair is
+    /// solved with from here on. The fork's damping makes the steps across such a contact
+    /// shorter than the solve's own test for the end long before the normals agree, and leaves
+    /// every point 1e-5 to 1e-4 to either side of the curve. A point that does not solve, or
+    /// moves farther than `reach`, stays `p`, and the pair stays solved as it was.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::solve`].
+    pub fn settle(&self, k: &Kernel, p: TcPt, reach: f64) -> Result<TcPt> {
+        let before = self.higher_order.replace(true);
+        let mut x = p.x;
+        let settled = self.solve(
+            k,
+            &mut x,
+            SolveMode::Free,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            None,
+            0.0,
+        );
+        if let Ok(Some(q)) = settled {
+            if len(q.p - p.p) < reach {
+                return Ok(q);
+            }
+        }
+        self.higher_order.set(before);
+        settled.map(|_| p)
     }
 
     /// The largest cost [`Self::solve`]'s residual can have at a point its judge accepts:
@@ -1014,7 +1097,11 @@ impl<'a> TangentTracer<'a> {
         let h0 = 2e-3 * self.size;
         let h_max = 0.05 * self.size;
         let h_min = smax(1e-7 * self.size, 10.0 * self.tol);
-        let mut h = h0;
+        // Not the fork's (#32052): where the surfaces part slowly a point is known across the
+        // curve only to within a band (of a fifth-power contact 1e-2 wide). Over a short step
+        // that reads as a turn, and shorter steps turn more, so the march starts with its
+        // longest step and takes shorter ones only where a step fails.
+        let mut h = if self.slow { h_max } else { h0 };
         let mut cur = *p0;
         let mut t = t0;
         let mut travel = 0.0;
@@ -1043,10 +1130,13 @@ impl<'a> TangentTracer<'a> {
             }
             let c = dp * (1.0 / d_len);
             // the chord direction is close to the mean of the end tangents
-            let tn = c * 2.0 - t;
+            // (the probe's direction is as uncertain as its radius is short: along a slow
+            // contact the first chord replaces it)
+            let first = self.slow && pts.is_empty();
+            let tn = if first { c } else { c * 2.0 - t };
             let tn = unit(tn - nxt.n * nxt.n.dot(tn));
             let d_cos = tn.dot(t);
-            if d_cos < det::cos(deg2rad(6.0)) && h > h_min {
+            if !first && d_cos < det::cos(deg2rad(6.0)) && h > h_min {
                 h *= 0.5;
                 continue;
             }
@@ -1509,6 +1599,12 @@ impl<'a> TangentTracer<'a> {
         let mut r = 2e-3 * self.size;
         let mut hits: Vec<Vec3> = Vec::new();
         let was_higher_order = self.higher_order.get();
+        // Not the fork's (#32052): the first radius's hits where they are of no one curve
+        // though the surfaces part slowly there. Across a contact of the fourth or a higher
+        // power the band the judge accepts can be as wide as that radius, so directions 45
+        // degrees apart both find it and one curve reads as branches: a larger radius tells.
+        // Branches that are there show at every radius, and the first radius's stand.
+        let mut blurred: Option<Vec<Vec3>> = None;
         for attempt in 0..4 {
             let coincident = match self.probe_pass(k, p, e1, e2, r, &mut hits) {
                 Ok(coincident) => coincident,
@@ -1516,12 +1612,37 @@ impl<'a> TangentTracer<'a> {
                 // (#35153): a pass that fails there keeps it, as any error but a cancellation
                 Err(e) if attempt > 0 && !e.is_cancelled() => {
                     self.higher_order.set(was_higher_order);
+                    if blurred.is_some() {
+                        break;
+                    }
                     return Ok(-1);
                 }
                 Err(e) => return Err(e),
             };
             if !coincident {
-                break;
+                let one = one_curve(&hits);
+                if one {
+                    blurred = None;
+                }
+                let slow = match hits.first() {
+                    Some(&t) if !one && self.tangent => self.parts_slowly(k, p, t)?,
+                    _ => false,
+                };
+                if !slow {
+                    break;
+                }
+                if attempt == 0 {
+                    blurred = Some(hits.clone());
+                }
+            }
+            if blurred.is_some() {
+                if attempt == 3 {
+                    self.higher_order.set(was_higher_order);
+                    break;
+                }
+                self.higher_order.set(true);
+                r *= 4.0;
+                continue;
             }
             // a coincident region, even one narrower than the largest radius, has no gap that
             // grows from `p` in both directions; a contact of higher order has
@@ -1531,13 +1652,7 @@ impl<'a> TangentTracer<'a> {
             self.higher_order.set(true);
             r *= 4.0;
         }
-        // cluster
-        let cos30 = det::cos(deg2rad(30.0));
-        for hit in &hits {
-            if !dirs.iter().any(|d| d.dot(*hit) > cos30) {
-                dirs.push(*hit);
-            }
-        }
+        clusters(&blurred.unwrap_or(hits), dirs);
         i32::try_from(dirs.len()).map_err(|_| oob())
     }
 }
@@ -1710,6 +1825,29 @@ pub(crate) fn tc_tangents(c: &[TcPt], closed: bool) -> Result<(Vec<Vec3>, Vec<f6
         }
     }
     Ok((tan, fd))
+}
+
+/// The directions of [`TangentTracer::probe`]'s `hits` into `dirs`, one for all within 30
+/// degrees of it.
+fn clusters(hits: &[Vec3], dirs: &mut Vec<Vec3>) {
+    let cos30 = det::cos(deg2rad(30.0));
+    for hit in hits {
+        if !dirs.iter().any(|d| d.dot(*hit) > cos30) {
+            dirs.push(*hit);
+        }
+    }
+}
+
+/// Whether `hits` are of one curve through the probe's point, or ending there: no direction,
+/// one, or two within 30 degrees of opposite.
+fn one_curve(hits: &[Vec3]) -> bool {
+    let mut dirs = Vec::new();
+    clusters(hits, &mut dirs);
+    match dirs.as_slice() {
+        [] | [_] => true,
+        [a, b] => a.dot(*b) < -det::cos(deg2rad(30.0)),
+        _ => false,
+    }
 }
 
 /// Unit directions of the plane of `e1` and `e2`, one for each line through a point that

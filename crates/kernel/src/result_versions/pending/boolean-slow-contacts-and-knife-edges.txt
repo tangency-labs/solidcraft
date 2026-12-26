@@ -1,0 +1,1 @@
+boolean: a body with a side that parts from a plane very slowly (a spline through an inflection on it) is cut along one clean curve instead of being refused or coming out wrong, and a body with an edge between two faces that nearly lie on each other no longer has its inside and outside swapped (#32052)

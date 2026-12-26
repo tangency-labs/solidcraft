@@ -2163,24 +2163,28 @@ struct SharedBoundary {
 }
 
 /// The edge, or the vertex at an end of it, that `point` lies on and that `face` shares with
-/// one of `others`: the edge of `face` that borders another of those faces and is nearest
-/// `point`, when `point` is within `tolerance` of its curve. `None` when `face` shares no
-/// edge with them or the point is not on one.
+/// another face: when `others` is `Some(others)`, an edge shared with one of `others`; when
+/// `others` is `None`, an edge shared with any face other than `face` (skipping seam edges of
+/// `face` alone and free lamina edges). Returns the nearest such edge when `point` is within
+/// `tolerance` of its curve, or `None` when no such edge qualifies.
 ///
 /// A ray aimed at an edge can meet both faces ending there, each in a point of its boundary,
-/// and report no hit on the edge itself: the faces are then at one distance. Which side of
-/// either face alone the ray start is on says nothing about the region it is in (it can be
-/// the far side of the one and the near side of the other), but the radial sectors of the edge
-/// do.
+/// and report no hit on the edge itself: the faces are then at one distance (`Some(others)`).
+/// A ray can also pass within `ray_zone_tol_3d + face.tolerance` just past an edge so the
+/// solver clamps a single face hit onto that boundary while the neighboring face meets the ray
+/// at a shallow angle farther along or not at all (`None`, tested at the evaluated surface
+/// point). In either case, which side of one face alone the ray start is on says nothing about
+/// the region it is in (it can be the far side of the one and the near side of the other),
+/// whereas the radial sectors of the shared boundary do.
 ///
 /// # Errors
 ///
-/// Those of the topology reads and the point drops.
+/// Those of the topology reads, the bounding-box queries, and the point drops.
 fn shared_boundary_of_faces(
     k: &Kernel,
     b: &Brep,
     face: FaceId,
-    others: &[FaceId],
+    others: Option<&[FaceId]>,
     point: Point3,
 ) -> Result<Option<SharedBoundary>> {
     // The point is on an edge only within the edge's own tolerance (the body's linear tolerance
@@ -2188,7 +2192,11 @@ fn shared_boundary_of_faces(
     let mut nearest: Option<(f64, EdgeId, f64)> = None;
     for e in crate::topology::topology_traverser::face_edges(b, face)? {
         let faces = edge::faces(b, e, None)?;
-        if !faces.iter().any(|f| others.contains(f)) {
+        let shared = match others {
+            Some(others) => faces.iter().any(|f| others.contains(f)),
+            None => faces.iter().any(|&f| f != face),
+        };
+        if !shared {
             continue;
         }
         let record = b.edge(e)?;
@@ -2196,6 +2204,11 @@ fn shared_boundary_of_faces(
             continue;
         };
         let tolerance = record.tolerance.max(b.tolerance());
+        if let Some(bbox) = curve.certified_bounding_box(k, &record.interval)? {
+            if !bbox.contains_point(point, tolerance) {
+                continue;
+            }
+        }
         let dropped = curve.drop_point(
             k,
             &record.interval,
@@ -2568,13 +2581,25 @@ fn ray_fire_split_vote<'e>(
                 _ => None,
             })
             .collect();
-        if !others.is_empty() {
+        let mut found = if others.is_empty() {
+            None
+        } else {
             let point = start + best.start.solution_value * ray;
-            if let Some(found) = shared_boundary_of_faces(k, &b, face, &others, point)? {
-                intersection.set_class_object(found.class, Some(found.object));
-                intersection.set_gap_3d(best.start.solution_value);
-                intersection.set_t_param(found.parameter, false);
+            shared_boundary_of_faces(k, &b, face, Some(&others), point)?
+        };
+        if found.is_none() {
+            if let Some(surface) = face2::surface(&b, face)? {
+                if let Some(surface_point) =
+                    native_failure(surface.evaluate_point(k, intersection.uv_param()))?
+                {
+                    found = shared_boundary_of_faces(k, &b, face, None, surface_point)?;
+                }
             }
+        }
+        if let Some(found) = found {
+            intersection.set_class_object(found.class, Some(found.object));
+            intersection.set_gap_3d(best.start.solution_value);
+            intersection.set_t_param(found.parameter, false);
         }
     }
 
@@ -4935,5 +4960,53 @@ mod tests {
                 "topology::brep::p2::seed_brep_attributes"
             ))
         );
+    }
+
+    /// Regression for #32052: a shallow exterior ray passing within `ray_zone_tol_3d +
+    /// face.tolerance` just above the rim of a concave cylindrical notch gets a single face hit
+    /// whose evaluated UV point is clamped onto the top circular rim edge while the top plane
+    /// meets the ray farther along. Sectoring the shared rim edge classifies the ray start in
+    /// the infinite exterior region rather than the solid region.
+    #[test]
+    fn a_ray_grazing_within_face_tolerance_above_a_concave_notch_rim_classifies_outside() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::topology::brep::validation::update_tolerances_after_boolean;
+        use crate::topology::loopuse::notify_ref;
+
+        let mut k = Kernel::default();
+        let box_brep = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 1.0).unwrap();
+        let cyl_brep = create_cylinder(
+            &mut k,
+            Point3::new(19.97443718225014, 10.238732922790608, 0.5),
+            0.24,
+            0.5,
+        )
+        .unwrap();
+        let mut cut = boolean(&mut k, box_brep, cyl_brep, BooleanOperation::Difference)
+            .unwrap()
+            .result;
+        update_tolerances_after_boolean(&mut k, &mut cut).unwrap();
+
+        let keys = |o: CacheObject| caller_cache_key(&notify_ref, o);
+        let cache = brep_cache::make_brep_cache(&k, CacheSource::Brep(&cut), &keys).unwrap();
+        let start = Point3::new(563.1596104837322, 284.91218982833425, 1.5000400000000003);
+        let target = Point3::new(19.8582527533378, 10.44873572867268, 1.0);
+        let tol = cut.tolerance();
+        let hit = ray_fire(
+            &k,
+            &mut cut,
+            BrepId::from_index(0),
+            &cache,
+            &keys,
+            &|_| None,
+            start,
+            (target - start).unitize().unwrap(),
+            tol,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hit.region, cut.infinite_region());
     }
 }

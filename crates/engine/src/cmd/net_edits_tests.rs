@@ -457,7 +457,7 @@ fn a_rebuild_s_report_is_kept_with_the_saved_model() {
 
 /// T13: the rebuild is one feature that replays: picked by the wall's name and rebuilt to 8
 /// spans, whose knots hold the lens's 4 exactly (8 + 3 = 11 control points round), the net is
-/// the extrusion's own again after undo (13 x 2, the periodic section as the extrusion clamps
+/// the extrusion's own again after undo (7 x 2, the periodic section as the extrusion clamps
 /// it) and 11 x 2 after redo and after a cold reopen, every face keeping its name and the solid
 /// its volume.
 #[test]
@@ -466,7 +466,7 @@ fn a_rebuild_replays_with_its_face_names() {
     lens(&mut s);
     let named = names(&mut s, "Lens");
     let own = count(&mut s, "Lens", LENS_WALL);
-    assert_eq!(own, (13, 2), "the extrusion's own net");
+    assert_eq!(own, (7, 2), "the extrusion's own net");
     let wall = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}))["face_name"].as_str().unwrap().to_string();
     let r = run(
         &mut s,
@@ -489,7 +489,7 @@ fn a_rebuild_replays_with_its_face_names() {
 /// T14: the lens in a component moved 10 mm along X and turned 30 degrees about Z, rebuilt to 8
 /// spans with the component or the root active: picked where it is shown, the wall goes into
 /// the component's frame as every face command's pick does, and the net is 11 x 2 there, the
-/// extrusion's own 13 x 2 after undo, 11 x 2 after redo and after a cold reopen, the solid
+/// extrusion's own 7 x 2 after undo, 11 x 2 after redo and after a cold reopen, the solid
 /// keeping its volume.
 #[test]
 fn a_face_of_a_moved_component_is_rebuilt_where_it_is_shown() {
@@ -512,7 +512,7 @@ fn a_face_of_a_moved_component_is_rebuilt_where_it_is_shown() {
         assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "root active {root}: {r}");
         assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "root active {root}: {}", volume(&s, "Lens"));
         run(&mut s, "edit.undo", json!({}));
-        assert_eq!(count(&mut s, "Lens", shown), (13, 2), "root active {root}");
+        assert_eq!(count(&mut s, "Lens", shown), (7, 2), "root active {root}");
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(count(&mut s, "Lens", shown), (11, 2), "root active {root}");
         let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());

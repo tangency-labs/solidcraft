@@ -190,12 +190,13 @@ mod modelling;
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cut_in_turn, cylinder, delete_faces,
     delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
-    face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
-    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
-    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus,
-    transform_face, trim_keep, union_all, wedge,
+    extrude_whole_sides_with_knots, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve,
+    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_joining_arcs_and_curves_with_knots, revolve_whole, revolve_whole_sides,
+    revolve_whole_sides_with_knots, shell, shell_with_walls, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces,
+    split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides,
+    sweep_whole_sides_with_knots, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct, thicken, torus, transform_face,
+    trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -238,6 +239,7 @@ pub use cad_geom::vector::directions_aligned;
 pub use solidcraft_kernel_api as api;
 /// The display mesh's facet angle (`cad-mesh`'s), in every build.
 pub use solidcraft_kernel_api::DISPLAY_ANGLE;
+pub use solidcraft_kernel_api::KEEP_JOINT;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
@@ -470,9 +472,10 @@ pub mod sections;
 mod sheets;
 #[cfg(feature = "solidcore")]
 pub use sheets::{
-    extrude_sheet, extrude_sheet_whole_curves, loft_sheet, loft_sheet_with_rails, revolve_sheet, revolve_sheet_legacy_sides,
-    revolve_sheet_whole_curves, sweep_sheet, sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points,
-    sweep_sheet_points_with, sweep_sheet_whole_curves, sweep_sheet_with,
+    extrude_sheet, extrude_sheet_whole_curves, extrude_sheet_whole_curves_with_knots, loft_sheet, loft_sheet_with_rails, revolve_sheet,
+    revolve_sheet_legacy_sides, revolve_sheet_whole_curves, revolve_sheet_whole_curves_with_knots, sweep_sheet, sweep_sheet_point_path_whole_curves,
+    sweep_sheet_point_path_whole_curves_with_knots, sweep_sheet_point_path_with, sweep_sheet_points, sweep_sheet_points_with,
+    sweep_sheet_whole_curves, sweep_sheet_whole_curves_with_knots, sweep_sheet_with,
 };
 #[cfg(feature = "solidcore")]
 pub mod splitface;

@@ -30,6 +30,7 @@ impl Modelling for Solidcore {
         match sides {
             ExtrudeSides::AsDrawn => crate::build::extrude(plane, regions, start, end),
             ExtrudeSides::Whole(one_curve) => crate::build::extrude_whole_sides(plane, regions, start, end, one_curve),
+            ExtrudeSides::WholeWithKnots(joint_mult) => crate::build::extrude_whole_sides_with_knots(plane, regions, start, end, joint_mult),
         }
     }
 
@@ -48,7 +49,11 @@ impl Modelling for Solidcore {
             RevolveSides::AsDrawn => crate::build::revolve(plane, regions, o, d, angle),
             RevolveSides::JoinArcs => crate::build::revolve_joining_arcs(plane, regions, o, d, angle),
             RevolveSides::JoinFreeForm(one_curve) => crate::build::revolve_whole_sides(plane, regions, o, d, angle, one_curve),
+            RevolveSides::JoinFreeFormWithKnots(joint_mult) => crate::build::revolve_whole_sides_with_knots(plane, regions, o, d, angle, joint_mult),
             RevolveSides::JoinArcsAndFreeForm(one_curve) => crate::build::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, one_curve),
+            RevolveSides::JoinArcsAndFreeFormWithKnots(joint_mult) => {
+                crate::build::revolve_joining_arcs_and_curves_with_knots(plane, regions, o, d, angle, joint_mult)
+            }
         }
     }
 
@@ -145,6 +150,7 @@ impl Modelling for Solidcore {
         match sides {
             ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, options),
             ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, options, one_curve),
+            ExtrudeSides::WholeWithKnots(joint_mult) => crate::build::sweep_whole_sides_with_knots(plane, region, &path, options, joint_mult),
         }
     }
 

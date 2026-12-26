@@ -1,0 +1,1 @@
+make: extruded, revolved and swept spline faces remove certified Bézier joint knots (#32052)

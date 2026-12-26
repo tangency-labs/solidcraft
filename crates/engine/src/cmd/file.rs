@@ -14765,30 +14765,51 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// `combine-cut-cones-0.69.0.sc`, saved by the 0.69.0 release with its model: a cone frustum
     /// `A` (radius 7.4167701846236325 at z = -6, 3.0472465482640554 at its top, 10.30351358956114
-    /// tall), less the same frustum `B` moved 0.001 along X. This version refuses that Combine. The
-    /// design opens with `A` alone, as saved, says that the Combine no longer builds, and Undo shows
-    /// the rebuild with `B` back.
+    /// tall), less the same frustum `B` moved 0.001 along X. 0.70.0 refuses that Combine; it builds
+    /// again since a wall that parts from another very slowly is traced (#32052).
     ///
     /// What is left of `A` is the shift times the frustum's area seen along X, a trapezium:
     /// 0.001 (R + r) h = 0.001 × 10.4640167 × 10.3035136 = 0.10782 mm³, to terms in the shift
-    /// squared. The whole frustum is π h (R² + R r + r²) / 3 = 937.580 mm³.
+    /// squared.
     #[test]
-    fn a_refused_combine_saved_by_0_69_0_opens_without_the_tool_it_used_up() {
+    fn a_combine_saved_by_0_69_0_and_refused_by_0_70_0_builds_again() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-cut-cones-0.69.0.sc");
         let mut opened = Session::default();
         let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
         let said = format!("{reply} {}", opened.settle_recheck(true).join(" "));
-        assert!(said.contains("Combine1 built when this design was saved and no longer builds"), "{said}");
-        assert!(said.contains("B is left out"), "{said}");
+        assert!(!said.contains("no longer builds") && !said.contains("left out"), "{said}");
+        let left = |s: &Session| {
+            let bodies = volumes(s);
+            assert_eq!(bodies.len(), 1, "{bodies:?} {said}");
+            assert!(bodies[0].0 == "A" && (bodies[0].1 - 0.10782).abs() < 1e-4, "{bodies:?}");
+        };
+        left(&opened);
+        opened.execute("timeline.compute_all", &json!({})).unwrap();
+        left(&opened);
+    }
+
+    /// `combine-join-cones-0.70.0.sc`, saved by the 0.70.0 release with its model: three cone
+    /// frustums `B0`, `B1` and `B2` from one point, about two degrees apart, joined one after the
+    /// other (`Combine1`, `Combine2`). This version refuses the second join. The design opens with
+    /// `B0` alone, as saved, says that the Combine no longer builds, and Undo shows the rebuild with
+    /// `B2` back, whole: π h (R² + R r + r²) / 3 = π 20 (4 + 2.4 + 1.44) / 3 = 164.2006 mm³.
+    #[test]
+    fn a_refused_combine_saved_by_0_70_0_opens_without_the_tool_it_used_up() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/combine-join-cones-0.70.0.sc");
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = format!("{reply} {}", opened.settle_recheck(true).join(" "));
+        assert!(said.contains("Combine2 built when this design was saved and no longer builds"), "{said}");
+        assert!(said.contains("B2 is left out"), "{said}");
         let kept = volumes(&opened);
         assert_eq!(kept.len(), 1, "{kept:?} {said}");
-        assert!(kept[0].0 == "A" && (kept[0].1 - 0.10782).abs() < 1e-4, "{kept:?}");
+        assert!(kept[0].0 == "B0" && (kept[0].1 - 205.02898).abs() < 1e-3, "{kept:?}");
         assert_eq!(opened.undo.len(), 1, "one undo step");
 
         opened.execute("edit.undo", &json!({})).unwrap();
         let rebuilt = volumes(&opened);
-        assert_eq!(rebuilt.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
-        assert!(rebuilt.iter().all(|(_, volume)| (volume - 937.580).abs() < 1e-2), "{rebuilt:?}");
+        assert_eq!(rebuilt.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["B0", "B2"]);
+        assert!((rebuilt[1].1 - 164.2006).abs() < 1e-3, "{rebuilt:?}");
     }
 
     /// #33627 / PR #33858 review: `step-1e-7-gap-2e-6-join-0.69.0.sc`, saved by the 0.69.0

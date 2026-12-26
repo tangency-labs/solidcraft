@@ -228,13 +228,14 @@ impl Modelling for Occt {
     }
 
     fn extrude(&self, plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: ExtrudeSides<'_>) -> Result<Vec<Shape>, BackendError> {
-        let one_curve = match sides {
-            ExtrudeSides::AsDrawn => None,
-            ExtrudeSides::Whole(f) => Some(f),
-        };
-        let plans = crate::build::extrusion_plans(plane, regions, start, end, one_curve, |x| {
-            crate::smlib_sweeps::extrusion_curves(plane, &x.pieces, x.from).map(|c| (c, x.distance))
-        })
+        let plan = |x: crate::build::ExtrusionPlan<'_>| crate::smlib_sweeps::extrusion_curves(plane, &x.pieces, x.from).map(|c| (c, x.distance));
+        let plans = match sides {
+            ExtrudeSides::AsDrawn => crate::build::extrusion_plans(plane, regions, start, end, None, plan),
+            ExtrudeSides::Whole(f) => {
+                crate::build::extrusion_plans(plane, regions, start, end, Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)), plan)
+            }
+            ExtrudeSides::WholeWithKnots(f) => crate::build::extrusion_plans(plane, regions, start, end, Some(f), plan),
+        }
         .map_err(refused)?;
         plans.into_iter().map(|((curves, dir), distance)| Shape::prism_profile(&encode_profile(&curves)?, dir, distance).map_err(failed)).collect()
     }
@@ -256,13 +257,23 @@ impl Modelling for Occt {
         _whole: bool,
         sides: RevolveSides<'_>,
     ) -> Result<Vec<Shape>, BackendError> {
-        let (one_curve, join_arcs) = match sides {
-            RevolveSides::AsDrawn => (None, false),
-            RevolveSides::JoinFreeForm(f) => (Some(f), false),
-            RevolveSides::JoinArcs => (None, true),
-            RevolveSides::JoinArcsAndFreeForm(f) => (Some(f), true),
-        };
-        let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve).map_err(refused)?;
+        let join_arcs =
+            matches!(sides, RevolveSides::JoinArcs | RevolveSides::JoinArcsAndFreeForm(_) | RevolveSides::JoinArcsAndFreeFormWithKnots(_));
+        let plans = match sides {
+            RevolveSides::AsDrawn | RevolveSides::JoinArcs => crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, None),
+            RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => crate::build::revolution_plans_of(
+                plane,
+                regions,
+                axis.origin,
+                axis.dir,
+                angle,
+                Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)),
+            ),
+            RevolveSides::JoinFreeFormWithKnots(f) | RevolveSides::JoinArcsAndFreeFormWithKnots(f) => {
+                crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, Some(f))
+            }
+        }
+        .map_err(refused)?;
         plans
             .iter()
             .map(|x| {

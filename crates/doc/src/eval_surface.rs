@@ -118,6 +118,7 @@ pub(super) fn eval_refined_weld(
 }
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    let _joints = crate::config::bezier_joint_knots(f.bezier_joint_knots);
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, loops_3d, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
@@ -1142,7 +1143,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let chains = sheet_chains(&ss, profiles.as_ref(), curves)?;
             let body = if *faced && *whole_curves {
                 let one = one_curve(&ss);
-                kernel::revolve_sheet_whole_curves(&ss.plane, &chains, o, d, start, sweep, &|s, t| one.joins(s, t))?
+                kernel::revolve_sheet_whole_curves_with_knots(&ss.plane, &chains, o, d, start, sweep, &|s, t| one.joint_multiplicity(s, t))?
             } else if *faced {
                 kernel::revolve_sheet(&ss.plane, &chains, o, d, start, sweep)?
             } else {
@@ -1267,7 +1268,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
                     } else if *whole_curves {
                         let one = one_curve(ss);
-                        kernel::sweep_sheet_point_path_whole_curves(&ss.plane, &chains, &path, &ctl, &|s, t| one.joins(s, t))?
+                        kernel::sweep_sheet_point_path_whole_curves_with_knots(&ss.plane, &chains, &path, &ctl, &|s, t| one.joint_multiplicity(s, t))?
                     } else {
                         kernel::sweep_sheet_point_path_with(&ss.plane, &chains, &path, &ctl)?
                     }
@@ -1777,7 +1778,7 @@ pub(super) fn sheet_walls(ss: &SolvedSketch, chains: &[Vec<Seg2>], a: f64, b: f6
         return Ok(kernel::extrude_sheet(&ss.plane, chains, a, b)?);
     }
     let one = one_curve(ss);
-    Ok(kernel::extrude_sheet_whole_curves(&ss.plane, chains, a, b, &|s, t| one.joins(s, t))?)
+    Ok(kernel::extrude_sheet_whole_curves_with_knots(&ss.plane, chains, a, b, &|s, t| one.joint_multiplicity(s, t))?)
 }
 
 /// The walls of `chains` on `ss`'s plane swept along `path` with the sweep options `ctl`; with
@@ -1794,11 +1795,11 @@ fn sheet_swept(
         return Ok(kernel::sweep_sheet_with(&ss.plane, chains, path, ctl)?);
     }
     let one = one_curve(ss);
-    Ok(kernel::sweep_sheet_whole_curves(&ss.plane, chains, path, ctl, &|s, t| one.joins(s, t))?)
+    Ok(kernel::sweep_sheet_whole_curves_with_knots(&ss.plane, chains, path, ctl, &|s, t| one.joint_multiplicity(s, t))?)
 }
 
 /// Which segments of `ss`'s profile are pieces of one curve: the Bezier spans of one spline or
-/// ellipse ([`OneCurve::joins`]).
+/// ellipse ([`OneCurve::joint_multiplicity`]).
 fn one_curve(ss: &SolvedSketch) -> OneCurve<'_> {
     OneCurve(crate::config::ExactSketchCurves::new(ss))
 }
@@ -1807,9 +1808,10 @@ fn one_curve(ss: &SolvedSketch) -> OneCurve<'_> {
 struct OneCurve<'a>(crate::config::ExactSketchCurves<'a>);
 
 impl OneCurve<'_> {
-    /// `s` and `t` are spans of the same spline or ellipse.
-    fn joins(&self, s: &Seg2, t: &Seg2) -> bool {
-        self.0.find_free_form(s).is_some_and(|id| self.0.find_free_form(t).is_some_and(|other| other == id))
+    /// `s` and `t` are spans of the same spline or ellipse, with the minimum interior knot
+    /// multiplicity to preserve at their joint.
+    fn joint_multiplicity(&self, s: &Seg2, t: &Seg2) -> Option<usize> {
+        self.0.joint_multiplicity(s, t)
     }
 }
 

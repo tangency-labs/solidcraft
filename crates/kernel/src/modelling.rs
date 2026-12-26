@@ -19,8 +19,8 @@
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FirstFace, HeldBody, HeldKernel, Helix, Modelling, OpKind,
-    Primitive, RailFit, RevolveSides, Taper, ThickWall, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, FirstFace, HeldBody, HeldKernel, Helix, JointMultiplicity,
+    Modelling, OpKind, Primitive, RailFit, RevolveSides, Taper, ThickWall, TrimKeep,
 };
 
 use crate::{Body, FaceSetRefusal, FaceSetTool, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
@@ -103,6 +103,21 @@ pub fn extrude(plane: &Plane, regions: &[Region2], start: f64, end: f64) -> Resu
 /// As [`extrude`].
 pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Result<Vec<Body>> {
     extruded(plane, regions, start, end, ExtrudeSides::Whole(one_curve))
+}
+
+/// [`extrude_whole_sides`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint ([`ExtrudeSides::WholeWithKnots`]).
+///
+/// # Errors
+/// As [`extrude`].
+pub fn extrude_whole_sides_with_knots(
+    plane: &Plane,
+    regions: &[Region2],
+    start: f64,
+    end: f64,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Vec<Body>> {
+    extruded(plane, regions, start, end, ExtrudeSides::WholeWithKnots(joint_mult))
 }
 
 /// An extrusion made by the registered kernel the route asks first for it and adopted with the
@@ -212,6 +227,22 @@ pub fn revolve_whole_sides(
     revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinFreeForm(one_curve))
 }
 
+/// [`revolve_whole_sides`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint ([`RevolveSides::JoinFreeFormWithKnots`]).
+///
+/// # Errors
+/// As [`revolve`].
+pub fn revolve_whole_sides_with_knots(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Vec<Body>> {
+    revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinFreeFormWithKnots(joint_mult))
+}
+
 /// [`revolve_joining_arcs`] and [`revolve_whole_sides`] at once: contiguous pieces of one circle
 /// joined, and each run of free-form segments that `one_curve` says are pieces of one curve turned
 /// as that curve into one face ([`RevolveSides::JoinArcsAndFreeForm`]). For the Revolve feature.
@@ -227,6 +258,22 @@ pub fn revolve_joining_arcs_and_curves(
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Vec<Body>> {
     revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinArcsAndFreeForm(one_curve))
+}
+
+/// [`revolve_joining_arcs_and_curves`] preserving at least the interior knot multiplicity
+/// `joint_mult` returns at each joined free-form joint ([`RevolveSides::JoinArcsAndFreeFormWithKnots`]).
+///
+/// # Errors
+/// As [`revolve`].
+pub fn revolve_joining_arcs_and_curves_with_knots(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Vec<Body>> {
+    revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinArcsAndFreeFormWithKnots(joint_mult))
 }
 
 /// A revolution made by the registered kernel the route asks first for it and adopted, else by
@@ -960,6 +1007,21 @@ pub fn sweep_whole_sides(
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     swept(plane, region, path, ctl, ExtrudeSides::Whole(one_curve))
+}
+
+/// [`sweep_whole_sides`] preserving at least the interior knot multiplicity `joint_mult` returns
+/// at each joined free-form joint ([`ExtrudeSides::WholeWithKnots`]).
+///
+/// # Errors
+/// As [`sweep`].
+pub fn sweep_whole_sides_with_knots(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    ctl: &SweepOptions,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Body> {
+    swept(plane, region, path, ctl, ExtrudeSides::WholeWithKnots(joint_mult))
 }
 
 /// A sweep made by the registered kernel the route asks first for it and adopted with the

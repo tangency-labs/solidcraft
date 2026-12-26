@@ -282,11 +282,13 @@ pub fn extrusion(
     made: Vec<Arc<dyn HeldBody>>,
 ) -> Result<Vec<Body>> {
     let bodies = made_each_from_nothing(made)?;
-    let one_curve = match sides {
-        ExtrudeSides::AsDrawn => None,
-        ExtrudeSides::Whole(f) => Some(f),
-    };
-    let plans = match crate::build::extrusion_plans(plane, regions, start, end, one_curve, Ok) {
+    let plans = match match sides {
+        ExtrudeSides::AsDrawn => crate::build::extrusion_plans(plane, regions, start, end, None, Ok),
+        ExtrudeSides::Whole(f) => {
+            crate::build::extrusion_plans(plane, regions, start, end, Some(&|s, t| f(s, t).then_some(solidcraft_kernel_api::KEEP_JOINT)), Ok)
+        }
+        ExtrudeSides::WholeWithKnots(f) => crate::build::extrusion_plans(plane, regions, start, end, Some(f), Ok),
+    } {
         Ok(plans) if plans.len() == bodies.len() => plans,
         Ok(plans) => {
             log::warn!("extrude: {} bodies for {} regions from the registered kernel; they have no construction sources", bodies.len(), plans.len());
