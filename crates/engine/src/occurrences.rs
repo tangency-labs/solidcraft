@@ -842,6 +842,37 @@ impl Session {
         }
     }
 
+    /// The placements and browser folders hidden inside the placement `from` are hidden in its copy
+    /// placed at `to` as well (#37526). `from` hidden itself does not hide the copy. `occurrence`
+    /// names a placement in the copy (`None`: not copied); `groups`: the copy has the same browser
+    /// groups, so a hidden one is hidden there too.
+    pub(crate) fn hide_copied_placements(&mut self, (from, to): (&[u64], &[u64]), groups: bool, occurrence: impl Fn(u64) -> Option<u64>) {
+        let copied = |path: &[u64]| -> Option<Vec<u64>> {
+            let rest = path.strip_prefix(from)?.iter().map(|o| occurrence(*o)).collect::<Option<Vec<u64>>>()?;
+            Some([to, &rest].concat())
+        };
+        let v = &self.visibility;
+        let mut paths: Vec<Vec<u64>> = v.hidden_occurrences.iter().filter(|p| p.len() > from.len()).filter_map(|p| copied(p)).collect();
+        let mut folders: Vec<String> = v
+            .hidden_folders
+            .iter()
+            .filter_map(|key| {
+                let (scope, folder) = key.strip_prefix("o:")?.rsplit_once('/')?;
+                let group = folder.strip_prefix('g').is_some_and(|id| id.parse::<u64>().is_ok());
+                let path = scope.split('/').map(|id| id.parse().ok()).collect::<Option<Vec<u64>>>()?;
+                (groups || !group).then(|| copied(&path)).flatten().map(|path| format!("{}/{folder}", Self::folder_scope(&path)))
+            })
+            .collect();
+        paths.retain(|p| !v.hidden_occurrences.contains(p));
+        folders.retain(|k| !v.hidden_folders.contains(k));
+        if paths.is_empty() && folders.is_empty() {
+            return;
+        }
+        self.visibility.hidden_occurrences.extend(paths);
+        self.visibility.hidden_folders.extend(folders);
+        self.refresh_display();
+    }
+
     /// The bodies' display opacity follows their names through a move of placements (`moves`: each
     /// one's path before and after), which can change how a body in them is told apart from its
     /// copies. `before`: their names before the move.

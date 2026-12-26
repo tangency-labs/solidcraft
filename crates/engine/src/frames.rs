@@ -357,6 +357,8 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.inset"
             | "surface.blend"
             | "surface.patch"
+            | "surface.loft"
+            | "surface.boundary"
             | "surface.unstitch"
             | "surface.reverse_normal"
             | "solid.pipe"
