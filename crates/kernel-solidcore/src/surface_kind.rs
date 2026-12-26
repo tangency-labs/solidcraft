@@ -144,6 +144,14 @@ pub fn sweep_face_count(b: &Body) -> usize {
     b.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count()
 }
 
+/// The axes, each a point on it and its direction, of the cylinders, cones, spheres and tori
+/// Offset Face extended beside the faces it moved to make `b`. Known only on the body it returned,
+/// not on one read from a file or changed since.
+#[must_use]
+pub fn extended_rounds(b: &Body) -> &[([f64; 3], [f64; 3])] {
+    b.rounds_extended.as_deref().map_or(&[], Vec::as_slice)
+}
+
 /// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
 /// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
 /// refuses (a number that is not finite, an empty box) is not one surface with any.

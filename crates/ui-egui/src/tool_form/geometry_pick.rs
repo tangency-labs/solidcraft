@@ -71,8 +71,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
         let spacing = ui.spacing().item_spacing.y;
         let row_height = kit::row_height() + spacing;
         let step = row_height + spacing;
-        // Ten rows before the list scrolls, and half the next to show that it does.
-        egui::ScrollArea::vertical().id_salt(id).max_height(step * 10.5).show_rows(ui, row_height, list.count, |ui, visible| {
+        // Ten rows (or the list's own number) before it scrolls, and half the next to show that it does.
+        let most = f32::from(list.rows.unwrap_or(10)) + 0.5;
+        egui::ScrollArea::vertical().id_salt(id).max_height(step * most).show_rows(ui, row_height, list.count, |ui, visible| {
             solidcraft_ui_registry::publish_rect(&format!("dialog:list_view:{}", pick.label), ui.clip_rect());
             // The row lit from the view is scrolled into sight (a row in sight stays put).
             if let Some(lit) = list.lit {

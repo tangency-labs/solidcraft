@@ -293,6 +293,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     }
 }
 
+/// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
+/// (`None`). The answers are those of a [`boolean`] for each tool on what the one before left.
+///
+/// # Errors
+/// The first cut the kernel refuses.
+pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    solidcraft_kernel_solidcore::cut_in_turn(body, tools, &|a, b| boolean(a, b, BoolOp::Cut))
+}
+
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one
 /// body. Made by the registered kernel the route asks first for booleans when it holds (or
 /// imports) every body and takes it, adopted (`adopt::union_all`); else solidcore's

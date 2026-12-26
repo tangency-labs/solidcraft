@@ -726,7 +726,7 @@
     "measure.spacing_hint": "wybierz trzy lub więcej okrągłych krawędzi lub otworów",
     "measure.spacing_none": "Elementy: {count}, nie na jednej linii ani okręgu",
     "measure.spacing_option": "Rozstaw kilku otworów",
-    "measure.spacing_pcd": "Ø okręgu podziałowego",
+    "measure.spacing_pcd": "⌀ okręgu podziałowego",
     "measure.spacing_row": "Rząd {count} otworów",
     "measure.spacing_span": "Rozpiętość",
     "measure.spacing_uneven": "Nierówny rozstaw",
