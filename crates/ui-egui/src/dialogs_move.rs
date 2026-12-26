@@ -37,6 +37,9 @@ pub const POINT_TO_POSITION: usize = 4;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
 /// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
+/// From, To and Point take a component and a named joint origin too, picked by their rows in the
+/// Browser: each stands for its origin (#39314).
+pub(crate) const ORIGIN_POINTS: crate::selection::Accept = PLACEMENT_POINTS | crate::selection::OCCURRENCES | crate::selection::JOINT_ORIGINS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
 pub const OBJECTS: [&str; 3] = ["Components", "Bodies", "Faces"];
@@ -67,11 +70,11 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
             v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false));
         }
         POINT_TO_POINT => {
-            v.push(SelInput::new("From", PLACEMENT_POINTS, false));
+            v.push(SelInput::new("From", ORIGIN_POINTS, false));
             // Several To points make a copy at each (#22900), several on one face too.
-            v.push(SelInput::new("To", PLACEMENT_POINTS, true).places());
+            v.push(SelInput::new("To", ORIGIN_POINTS, true).places());
         }
-        POINT_TO_POSITION => v.push(SelInput::new("Point", PLACEMENT_POINTS, false)),
+        POINT_TO_POSITION => v.push(SelInput::new("Point", ORIGIN_POINTS, false)),
         _ => {}
     }
     v
@@ -1254,6 +1257,12 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
     }
 }
 
+/// Whether the placement at `path` goes with the move made so far (`chain`): it is a picked
+/// component or in one. With Create Copy too, as a copy starts where that move leaves it.
+fn goes_with_move(d: &Dialog, path: &[u64]) -> bool {
+    placement_paths(items(d, 0), false, d.editing.is_some()).iter().any(|m| path.starts_with(m))
+}
+
 /// The value rows after the inputs; true when Enter was pressed in one.
 /// Constrained dimensions are shown disabled with a notice explaining why. With `handles`, the
 /// Joint Handles button sits right under that notice, where it is seen without scrolling; it is
@@ -1347,12 +1356,20 @@ pub(crate) fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<V
         // A component's origin is no construction feature: its key names the placement (#32392).
         // The origin of a component being moved goes with the move made so far.
         Sel::ConstructionPoint { name, feature: None } if app.session.origin_point(name).is_some() => {
-            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| placements(d).iter().any(|m| o.path.starts_with(m)));
+            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| goes_with_move(d, &o.path));
             app.session.origin_point(name).map(|p| carried(d, moved, p))
         }
         Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
             .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
+        // The origin a field for a frame reads from the same pick. On a component being moved it
+        // goes with the move made so far, as the component's own origin point does.
+        Sel::Occurrence { .. } | Sel::JointOrigin { .. } => {
+            let field = d.inputs.iter().skip(1).find(|i| i.items.contains(s))?;
+            let [.., [x, y, z, _]] = crate::pick_frame::world(app, field, s)?;
+            let moved = crate::pick_frame::owner(&app.session, s).is_some_and(|path| goes_with_move(d, &path));
+            Some(carried(d, moved, Vec3::new(x, y, z)))
+        }
         _ => None,
     }
 }

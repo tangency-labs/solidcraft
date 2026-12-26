@@ -115,6 +115,153 @@ fn a_component_moves_onto_another_components_origin() {
     }
 }
 
+/// Component "Arm", turned a quarter about X and moved by (50, 20, 10), which carries (x, y, z) to
+/// (x, -z, y) plus that move: its origin is at (50, 20, 10) and the joint origin "Seat", set at
+/// (3, 4, 5) on it, at (53, 15, 14). Component "Foot", a 4 x 4 x 4 box from its origin, is at
+/// (0, 0, 30). Gives their placements.
+fn arm_and_foot() -> (crate::scenario::Harness, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let mut part = |name: &str, dims: [f64; 3]| {
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        let [length, width, height] = dims;
+        h.app.run("solid.box", json!({"length": length, "width": width, "height": height, "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.session.doc.occurrences.last().unwrap().id
+    };
+    let (arm, foot) = (part("Arm", [10.0, 8.0, 6.0]), part("Foot", [4.0, 4.0, 4.0]));
+    let seat = json!({"name": "Seat", "occurrence": arm, "frame": {"origin": [3, 4, 5], "x": [1, 0, 0], "z": [0, 0, 1]}});
+    h.app.run("joint.origin", seat).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": arm, "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": arm, "translate": [50, 20, 10]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": foot, "translate": [0, 0, 30]})).unwrap();
+    (h, arm, foot)
+}
+
+/// Where `body` starts and ends in the world.
+fn corners(h: &crate::scenario::Harness, body: &str) -> [Vec3; 2] {
+    let b = crate::open_meshing::session_world(&h.app.session).body(body).unwrap().mesh().bounds();
+    [b.min, b.max]
+}
+
+/// A click on a component or a named joint origin in the Browser is a From, a To and a Point: its
+/// origin, where the design shows it. Selection keeps what it holds, and several To rows make a
+/// copy at each (#39314).
+#[test]
+fn browser_rows_of_components_and_joint_origins_are_points_of_a_move() {
+    let row = |id: u64| Sel::Occurrence { path: vec![id] };
+    let seat = Sel::JointOrigin { name: "Seat".into() };
+    let click = |h: &mut crate::scenario::Harness, label: &str| {
+        // Two clicks at one place in quick succession are a double-click.
+        h.frames(60);
+        h.step(&json!({"click": {"browser": label}})).unwrap();
+        h.frames(2);
+    };
+    let open = |mode: usize| {
+        let (mut h, arm, foot) = arm_and_foot();
+        h.app.session.selection = vec![row(foot)];
+        h.app.start("solid.move");
+        let mut d = h.app.dialog.take().unwrap();
+        switch_type(&h.app, &mut d, mode);
+        d.active = 1;
+        h.app.dialog = Some(d);
+        h.frames(2);
+        (h, arm, foot)
+    };
+    let picks = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let apply = |h: &mut crate::scenario::Harness| {
+        let d = h.app.dialog.take().unwrap();
+        for (cmd, p) in crate::dialogs::apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&cmd, p).unwrap();
+        }
+    };
+    // Foot's origin onto Arm's: by (50, 20, 10) - (0, 0, 30). Onto Seat: by (53, 15, 14) - (0, 0, 30).
+    for (label, at) in [("Arm:1", Vec3::new(50.0, 20.0, 10.0)), ("Seat", Vec3::new(53.0, 15.0, 14.0))] {
+        let (mut h, arm, foot) = open(POINT_TO_POINT);
+        click(&mut h, "Foot:1");
+        click(&mut h, label);
+        let pick = if label == "Seat" { seat.clone() } else { row(arm) };
+        assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)], vec![pick]], "{label}");
+        apply(&mut h);
+        let [low, high] = corners(&h, "Foot");
+        assert!(low.dist(at) < 1e-6 && high.dist(at + Vec3::new(4.0, 4.0, 4.0)) < 1e-6, "{label}: {low:?} {high:?}");
+    }
+    // From Seat to the design's origin: by (-53, -15, -14).
+    let (mut h, ..) = open(POINT_TO_POINT);
+    click(&mut h, "Seat");
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }];
+    let p = params(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
+    near(Vec3::from(translate.map(|distance| len(&h.app, &distance).unwrap())), Vec3::new(-53.0, -15.0, -14.0));
+    // Point to Position: Foot's origin goes to the typed place, (1, 2, 3).
+    let (mut h, _, foot) = open(POINT_TO_POSITION);
+    click(&mut h, "Foot:1");
+    assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)]]);
+    if let Kind::Move { x, y, z, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        (*x, *y, *z) = ("1 mm".into(), "2 mm".into(), "3 mm".into());
+    }
+    apply(&mut h);
+    near(corners(&h, "Foot")[0], Vec3::new(1.0, 2.0, 3.0));
+    // Two To rows: a copy at each, and Foot stays. A second click takes a row out again.
+    let (mut h, arm, foot) = open(POINT_TO_POINT);
+    let selected = h.app.session.selection.clone();
+    for label in ["Foot:1", "Arm:1", "Seat", "Foot:1", "Foot:1"] {
+        click(&mut h, label);
+    }
+    assert_eq!(picks(&h), [vec![row(foot)], vec![row(foot)], vec![row(arm), seat]]);
+    assert_eq!(h.app.session.selection, selected, "the rows were picks of the window alone");
+    assert!(several_destinations(h.app.dialog.as_ref().unwrap()));
+    apply(&mut h);
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let mut lows: Vec<Vec3> = world.bodies.iter().filter(|b| b.name != "Arm").map(|b| b.mesh().bounds().min).collect();
+    lows.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(lows.len(), 3, "{lows:?}");
+    for (low, at) in lows.into_iter().zip([Vec3::new(0.0, 0.0, 30.0), Vec3::new(50.0, 20.0, 10.0), Vec3::new(53.0, 15.0, 14.0)]) {
+        near(low, at);
+    }
+}
+
+/// The moved component's own origin and a joint origin on it go with the move made before in the
+/// same window, as its origin point does. Arm's placement, turned a quarter more about X and
+/// moved by (0, 0, 7), has its origin where that turn about the world's X puts (50, 20, 10):
+/// (50, -10, 20), plus the move, (50, -10, 27). A copy starts there too.
+#[test]
+fn a_moved_components_row_goes_with_the_move_made_so_far() {
+    let (mut h, arm, _) = arm_and_foot();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
+    d.inputs = inputs(POINT_TO_POINT);
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![arm] }];
+    d.extra.insert("chain".into(), json!(rigid(Vec3::new(0.0, 0.0, 7.0), Vec3::ZERO, Vec3::X, std::f64::consts::FRAC_PI_2)));
+    let origin = Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[arm], "O"), feature: None };
+    // Seat (53, 15, 14) turns to (53, -14, 15), and moves to (53, -14, 22).
+    for (pick, at) in [
+        (origin, Vec3::new(50.0, -10.0, 27.0)),
+        (Sel::Occurrence { path: vec![arm] }, Vec3::new(50.0, -10.0, 27.0)),
+        (Sel::JointOrigin { name: "Seat".into() }, Vec3::new(53.0, -14.0, 22.0)),
+    ] {
+        d.inputs[1].items = vec![pick];
+        for copy in [true, false] {
+            d.extra.insert("copy".into(), json!(copy));
+            near(sel_point(&h.app, &d, d.inputs[1].items.first()).expect("a point"), at);
+        }
+    }
+    // Two To points make a copy at each: Seat, at (53, 15, 14), goes to both.
+    let ends = [Vec3::new(0.0, 0.0, 30.0), Vec3::new(20.0, 0.0, 0.0)];
+    d.inputs[2].items = ends.iter().map(|at| Sel::Vertex { body: String::new(), point: *at }).collect();
+    let made = commands(&h.app, &d).unwrap();
+    let copies: Vec<_> = made.iter().filter(|(cmd, p)| cmd == "solid.move" && p["copy"] == json!(true)).collect();
+    assert_eq!(copies.len(), 2, "{made:?}");
+    for ((_, p), at) in copies.into_iter().zip(ends) {
+        near(apply_point(&transform(&h.app, p).unwrap(), Vec3::new(53.0, 15.0, 14.0)), at);
+    }
+    // Another component's row stays where it stands.
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![h.app.session.doc.occurrences[1].id] }];
+    d.inputs[1].items = vec![Sel::Occurrence { path: vec![arm] }];
+    near(sel_point(&h.app, &d, d.inputs[1].items.first()).expect("a point"), Vec3::new(50.0, 20.0, 10.0));
+}
+
 #[test]
 fn editing_a_move_in_a_turned_component_keeps_world_distances() {
     let mut h = crate::scenario::Harness::new();

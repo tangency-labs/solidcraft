@@ -1160,7 +1160,7 @@ fn align_frame_match_uses_a_named_frame_and_holds_the_preview_on_conflict() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Tab".into() }];
     d.active = 1;
-    assert!(super::frames::picking(d));
+    assert!(crate::pick_frame::picking(d));
     d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
     d.pick(&h.app.session, Sel::JointOrigin { name: "Seat".into() });
     set_flip(&mut h, true);
@@ -1209,4 +1209,39 @@ fn align_frame_match_rejects_the_browser_target_when_the_source_face_moves_it() 
     }
     h.app.dialog.as_mut().unwrap().inputs[1].items = vec![origin(second)];
     assert_eq!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), vec![vec![second]]);
+}
+
+/// A component and a joint origin on it stand for their frame where they are now: the component
+/// turned a quarter about X and moved by (50, 20, 10) carries (x, y, z) to (x, -z, y) plus that
+/// move, so the origin set at (3, 4, 5) on it is at (53, 15, 14), and Z of both points along -Y.
+/// The design's origin and its Z are the world's (#39314).
+#[test]
+fn a_component_and_a_joint_origin_are_frames_with_a_position_and_a_direction() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name":"Arm", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":6,"body_name":"Arm"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let arm = h.app.session.doc.occurrences[0].id;
+    let seat = json!({"name":"Seat","occurrence":arm,"frame":{"origin":[3,4,5],"x":[1,0,0],"z":[0,0,1]}});
+    h.app.run("joint.origin", seat).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":arm,"axis":[1,0,0],"angle":"90 deg","origin":[0,0,0]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":arm,"translate":[50,20,10]})).unwrap();
+    let input = crate::selection::SelInput::frame("From");
+    let origin = |key: &str| Sel::ConstructionPoint { name: key.into(), feature: None };
+    let at_component = (Vec3::new(50., 20., 10.), Vec3::new(0., -1., 0.));
+    for (pick, (at, z), path) in [
+        (Sel::Occurrence { path: vec![arm] }, at_component, Some(vec![arm])),
+        (origin(&solidcraft_engine::origins::key(&[arm], "O")), at_component, Some(vec![arm])),
+        (Sel::JointOrigin { name: "Seat".into() }, (Vec3::new(53., 15., 14.), Vec3::new(0., -1., 0.)), Some(vec![arm])),
+        (Sel::Vertex { body: String::new(), point: Vec3::ZERO }, (Vec3::ZERO, Vec3::new(0., 0., 1.)), None),
+    ] {
+        let s = &h.app.session;
+        let p = crate::pick_frame::reference(&h.app, &input, &pick).unwrap();
+        let place = s.joint_origin_for_alignment(&p).unwrap();
+        let m = solidcraft_engine::doc::joints::resolve_for_align(&s.placed_document(), &s.model.state(), &place, true).unwrap();
+        let v = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
+        assert!(v(m[3]).dist(at) < 1e-9, "{pick:?}: {:?}", m[3]);
+        assert!(v(m[2]).dist(z) < 1e-9 && v(m[0]).dist(Vec3::new(1., 0., 0.)) < 1e-9, "{pick:?}: {m:?}");
+        assert_eq!(crate::pick_frame::owner(s, &pick), path, "{pick:?}");
+    }
 }
