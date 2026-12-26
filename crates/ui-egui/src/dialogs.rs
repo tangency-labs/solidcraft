@@ -8211,7 +8211,7 @@ pub(crate) fn shown_circle(r: &Value, show: Option<Shown>) -> Option<(Shown, f64
     let which = show.filter(|which| matches!(which, Shown::Diameter | Shown::Radius))?;
     let (plane, radius) = measured_circle(r)?;
     // Halfway between the plane's axes: none of the standard views looks along it.
-    let rim = |radius: f64| plane.to_world(cad_values::Vec2::new(radius, radius) * std::f64::consts::FRAC_1_SQRT_2);
+    let rim = |radius: f64| cad_geom::torus_view::circle_point(plane.origin, plane.x, plane.y, radius, std::f64::consts::FRAC_PI_4);
     Some(match which {
         Shown::Diameter => (which, 2.0 * radius, rim(-radius), rim(radius)),
         _ => (which, radius, plane.origin, rim(radius)),
@@ -8236,7 +8236,9 @@ pub(crate) fn shown_angle(r: &Value, show: Option<Shown>) -> Option<CornerAngle>
     let between = r.get("angle_deg")?.as_f64()?;
     let outside = r.get("outside_angle")?;
     let [first, second] = outside.get("legs")?.as_array()?.as_slice() else { return None };
-    let corner = cad_geom::shared_corner::SharedCorner { vertex: vec3_of(outside.get("vertex")?)?, legs: [vec3_of(first)?, vec3_of(second)?] };
+    // `inspect.measure` gives an outside only where the two lines meet.
+    let corner =
+        cad_geom::shared_corner::SharedCorner { vertex: vec3_of(outside.get("vertex")?)?, legs: [vec3_of(first)?, vec3_of(second)?], gap: 0.0 };
     let (degrees, start) = if which == Shown::Angle { (between, 0.0) } else { (outside.get("angle_deg")?.as_f64()?, between) };
     Some(CornerAngle { which, degrees, plane: corner.plane()?, start: start.to_radians(), sweep: degrees.to_radians() })
 }
