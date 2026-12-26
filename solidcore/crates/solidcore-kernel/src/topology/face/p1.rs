@@ -4149,7 +4149,7 @@ fn destroy_edgeuse(
 /// `delete pVtx`: `~SmVertex` notifies `SM_NO_DESTRUCTION` (status ignored), then
 /// `~SmTopology` takes it off the B-rep's vertex list and `~SmAObject` clears its
 /// attributes.
-fn destroy_vertex(
+pub(crate) fn destroy_vertex(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut crate::topology::edge::NotifyEnv<'_>,

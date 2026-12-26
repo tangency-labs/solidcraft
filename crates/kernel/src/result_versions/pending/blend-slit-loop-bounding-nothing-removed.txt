@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose session runs a union, intersection or difference hands on its body without a zero-area inner loop whose edges bound no other face, and may build where it was refused (#38928)

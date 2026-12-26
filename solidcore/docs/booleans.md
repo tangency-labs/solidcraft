@@ -1149,6 +1149,15 @@ What the port does today:
   are regrouped by nesting: parts apart from each other bound solids of their own (a cylinder
   resting on a box, united), and a void part lying inside an outer part bounds the same solid
   (a cavity cut that touches the body's outside along a line: one solid with a void).
+  A zero-area inner loop whose edges bound no other face goes too, with the edges and vertices
+  it leaves unused: it bounds nothing, so the body is the same point set without it, and the
+  check refuses any body that keeps one, so its removal changes no body that passes. Such a slit
+  is left where the faces at a corner read a surface passing within the tolerance of the corner
+  differently: a cone through the top corners of a groove of chords, a few millionths inside them,
+  crosses the groove's top near each corner in a short arc that the top reads as a cut, while the
+  chord walls read the corner as touched. The arc was imprinted inside the cone, the top's corner
+  went with the cut, and the arc was left with nothing on its far side (`solidcore-ops`
+  `boolean.rs`, `a_roof_cut_through_a_chorded_grooves_top_corners_a_hair_off_them_is_valid`).
 - **Solids touching along an edge or at a vertex** are a valid result: ops checks the result with
   `is_outward_touching_solids` (§3).
 - **The sector test near tangency** steps off the edge and compares binormals until they separate

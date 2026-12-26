@@ -4940,27 +4940,36 @@ const MAX_SHELL_SPLITS: usize = 1024;
 
 /// Not upstream (tangency-labs/solidcore#746, the fork's
 /// `SmBrep::RemoveSlitLoopsWhereSolidsTouch`): removes the inner loops of no area a
-/// volumetric Boolean leaves where solids touch along a curve inside a face (a cylinder
-/// resting on the top of a box, united), then splits the shells joined only through
-/// them ([`split_disconnected_shells`]). An inner loop is removed only when each of its
-/// edges is used exactly twice by the loop and also bounds another face, which keeps
-/// it; its uses go as [`delete_face`] removes a face's (edge uses destroyed through
-/// `env`, vertex uses taken off their vertices, the loop uses off their face uses).
-/// `SmTrimmingTools::CheckFace` rejects such a loop (bad orientation, zero area), and it
-/// bounds nothing: the regularized result is the solids touching there, each whole.
+/// volumetric Boolean leaves inside a face. A loop each of whose edges it uses exactly twice is
+/// a slit: it goes along each edge and back, and encloses nothing. Two kinds go:
+/// - every edge also bounds another face, which keeps it: the solids touch along a curve inside
+///   the face (a cylinder resting on the top of a box, united). The shells joined only through
+///   such loops are then split ([`split_disconnected_shells`]).
+/// - not upstream (tangency-labs/solidcraft#38928): no edge bounds another face, and the loop
+///   uses each edge once each way. The slit bounds nothing at all: an edge the imprint made
+///   inside the face, whose faces on its far side the classification dropped (a cone through
+///   the top corners of a groove of chords, a few millionths inside them). Its edges and the
+///   vertices it leaves unused go with it.
+///
+/// A loop whose edges are of both kinds stays. The uses go as [`delete_face`] removes a face's
+/// (edge uses destroyed through `env`, vertex uses taken off their vertices, the loop uses off
+/// their face uses). `SmTrimmingTools::CheckFace` rejects either loop (bad orientation, zero
+/// area), so a body that keeps one fails the check, and without it the body is the same point
+/// set, the regularized result: removing a loop changes only bodies the check refuses.
 /// Returns whether a loop was removed.
 ///
 /// # Errors
 ///
 /// `SM_ERR_NULL_POINTER` for a loop without both loop uses, an edge use without mate,
-/// edge or vertex use, a vertex use without vertex (`NER`); those of the edge use
-/// destruction, the topology reads and the shell split.
+/// edge or vertex use, a vertex use without vertex (`NER`); those of the edge use, edge and
+/// vertex destruction, the topology reads and the shell split.
 pub fn remove_slit_loops_where_solids_touch(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<bool> {
     let mut removed = false;
+    let mut touched = false;
     for f in p1::faces(b, None)? {
         // inner loops only
         let loops = face2::loops(b, f, false, None)?;
@@ -4970,23 +4979,30 @@ pub fn remove_slit_loops_where_solids_touch(
             if uses.len() < 2 {
                 continue;
             }
-            // every edge used twice by the loop, and bounding another face too
-            let mut slit = true;
+            // every edge used twice by the loop, and bounding another face too (solids
+            // touching), or none of them, each used once each way (a slit bounding nothing)
+            let mut touching = true;
+            let mut bounds_nothing = true;
             for &eu in &uses {
                 let e = eu1::edge(b, eu)?.ok_or_else(|| broken_link(EU_NO_EDGE))?;
                 let mut in_loop = 0usize;
+                let mut same = 0usize;
                 for &other in &uses {
                     if eu1::edge(b, other)? == Some(e) {
                         in_loop += 1;
+                        if eu1::orientation(b, other)? == OrientType::Same {
+                            same += 1;
+                        }
                     }
                 }
                 let other_face = edge::faces(b, e, None)?.iter().any(|&g| g != f);
-                slit = in_loop == 2 && other_face;
-                if !slit {
+                touching &= in_loop == 2 && other_face;
+                bounds_nothing &= in_loop == 2 && same == 1 && !other_face;
+                if !touching && !bounds_nothing {
                     break;
                 }
             }
-            if !slit {
+            if !touching && !bounds_nothing {
                 continue;
             }
 
@@ -5005,6 +5021,8 @@ pub fn remove_slit_loops_where_solids_touch(
                 })?;
                 faceuse_remove_loopuse(b, fu, x)?;
             }
+            let mut edges = Vec::new();
+            let mut vertices = Vec::new();
             for eu in uses {
                 let mate = eu1::mate(b, eu)?.ok_or_else(|| broken_link(EU_NO_MATE))?;
                 let e = eu1::edge(b, eu)?.ok_or_else(|| broken_link(EU_NO_EDGE))?;
@@ -5016,11 +5034,35 @@ pub fn remove_slit_loops_where_solids_touch(
                 vertex_remove_vertexuse(b, v2, vu2)?;
                 crate::topology::edgeuse::p2::destroy(k, b, eu, env)?;
                 crate::topology::edgeuse::p2::destroy(k, b, mate, env)?;
+                if !edges.contains(&e) {
+                    edges.push(e);
+                }
+                for v in [v1, v2] {
+                    if !vertices.contains(&v) {
+                        vertices.push(v);
+                    }
+                }
+            }
+            // a slit bounding nothing leaves its edges, and the vertices only they used,
+            // with no use
+            if bounds_nothing {
+                for e in edges {
+                    if b.edge(e)?.edgeuses.is_empty() {
+                        edge::destroy(k, b, e, env)?;
+                    }
+                }
+                for v in vertices {
+                    if b.vertex(v)?.vertexuses.is_empty() {
+                        face1::destroy_vertex(k, b, env, v)?;
+                    }
+                }
+            } else {
+                touched = true;
             }
             removed = true;
         }
     }
-    if removed {
+    if touched {
         split_disconnected_shells(k, b)?;
     }
     Ok(removed)
