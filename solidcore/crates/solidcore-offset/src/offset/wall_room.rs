@@ -506,7 +506,7 @@ struct SharpCorner {
     at: Point3,
     /// How far it reaches, [`CORNER_MARGIN`] included.
     reach: f64,
-    /// The two faces, where both are planes, and the planes closing the notch off: a point on
+    /// Those of the two faces that are planes, and the planes closing the notch off: a point on
     /// each and the direction into the body square to it.
     planes: Vec<(Point3, Vec3)>,
 }
@@ -599,8 +599,8 @@ fn side_at(k: &Kernel, b: &mut Brep, eu: EdgeuseId, t: f64) -> Result<Option<Sid
 /// # Errors
 /// Those of the topology and of evaluating the faces at their edges.
 fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<SharpCorner>> {
-    /// An inside edge, whether both its faces are planes, and the two at points along it.
-    type Inside = (EdgeId, bool, Vec<(SideAt, SideAt)>);
+    /// An inside edge, whether each of its faces is a plane, and the two at points along it.
+    type Inside = (EdgeId, [bool; 2], Vec<(SideAt, SideAt)>);
     let plane = |b: &Brep, f: FaceId| -> Result<bool> {
         let surface = b.face(f)?.surface.as_ref();
         Ok(surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
@@ -649,7 +649,7 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
                     }));
                 }
                 if !pairs.is_empty() {
-                    inside.push((e, is_plane && plane(b, g)?, pairs));
+                    inside.push((e, [is_plane, plane(b, g)?], pairs));
                 }
             }
         }
@@ -658,8 +658,11 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
     for (e, flat, pairs) in &inside {
         k.check_cancelled(OP)?;
         let mut planes = Vec::new();
-        for (one, two) in pairs.iter().filter(|_| *flat).take(1) {
-            planes.extend([(one.0, one.1), (two.0, two.1)]);
+        // (each by itself, solidcraft#40635: where two bosses all but touch, the corner at the
+        // foot of the notch between them reached tens of walls, also under the face they stand on)
+        for (one, two) in pairs.iter().take(1) {
+            planes.extend(flat[0].then_some((one.0, one.1)));
+            planes.extend(flat[1].then_some((two.0, two.1)));
         }
         // a plane at an end of the edge that the edge runs away from on the outside of the body
         for (one, _) in pairs {

@@ -3398,25 +3398,44 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
-            if (self.rebuilt_with_seam
+            //
+            // (solidcraft#40635) Any shell can lose one: a wall the merge does not close is
+            // dropped, and the hollow behind it with it, while another region, a piece of the
+            // hollow or one closed between two walls that pass each other, still makes a sound
+            // body. So every shell is asked, by points no wall can hold wherever it runs on.
+            let suspect = self.rebuilt_with_seam
                 || (self.inset()
                     && (!self.round_ends.faces.is_empty()
-                        || super::cavity::has_ball_zone(original)?)))
+                        || super::cavity::has_ball_zone(original)?));
+            let every = self.inset() && self.shell_cavity;
+            if (suspect || every)
                 && manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
                 && brep_is_manifold_solid(original)?
-                && super::cavity::solid_where_hollow(
-                    kernel,
-                    original,
-                    self.shell_faces(),
-                    self.offset_distance().abs(),
-                    self.approximation_tol_3d(),
-                    &result,
-                )?
-                .is_some()
             {
-                let what = crate::error::offset::Unsoundness::NotManifoldSolid;
-                return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
+                for asked in [
+                    suspect.then_some(super::cavity::Asked::Suspect),
+                    every.then_some(super::cavity::Asked::EveryShell),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let lost = super::cavity::solid_where_hollow(
+                        kernel,
+                        original,
+                        self.shell_faces(),
+                        self.offset_distance().abs(),
+                        self.approximation_tol_3d(),
+                        &result,
+                        asked,
+                    )?;
+                    if lost.is_some() {
+                        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+                        return Err(
+                            Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error()
+                        );
+                    }
+                }
             }
             let _ = self.take_offset_brep();
             Ok(result)

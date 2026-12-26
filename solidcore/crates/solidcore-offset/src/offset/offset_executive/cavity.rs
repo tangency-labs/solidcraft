@@ -27,13 +27,14 @@ use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{live_owned_surface_global_point_solve, PointClassType};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{
     closest_to_points, face_classify_uv, face_normal_at_uv, face_parameters_at_point,
 };
 use crate::query::brep::BrepClassifier;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
@@ -176,9 +177,10 @@ fn count_behind_ahead(
 /// the face are taken.
 const GRID: u32 = 3;
 
-/// (not upstream, solidcraft#32440) The most walls that give points in [`solid_where_hollow`],
-/// spread evenly over the walls: each point is solved against every wall, so the work stays
-/// linear in the walls.
+/// (not upstream, solidcraft#32440) The most walls that give points in [`solid_where_hollow`] for
+/// [`Asked::Suspect`], spread evenly over the walls: each point is solved against every wall, so
+/// the work stays linear in the walls. For [`Asked::EveryShell`], about how many points found
+/// solid are solved at a time.
 const SAMPLED_WALLS: usize = 32;
 
 /// (not upstream, solidcraft#32440) How many times the largest tolerance at stake a point of
@@ -187,6 +189,11 @@ const SAMPLED_WALLS: usize = 32;
 /// `merge::leaves_doubled_edge`), so that a face within its tolerance of the exact one, an
 /// edge's gap and a solve's slack together stay well inside it.
 const CLEAR: f64 = 10.0;
+
+/// (not upstream, solidcraft#40635) The least margin a point of every shell keeps, as part of the
+/// wall: a sliver of hollow thinner than that is not looked for, as a cavity in a thin feature is
+/// not ([`crate::offset::wall_room::feature_wall_room`]).
+const LEAST_HOLLOW: f64 = 1e-3;
 
 const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 
@@ -213,13 +220,14 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// points fall together as well: a ball's zone a few hundredths wide lies between the two pieces of
 /// a round, and dropped every point of the body.
 ///
-/// The points: each wall (at most [`SAMPLED_WALLS`], spread evenly) gives its internal point and
+/// The points: each wall (or [`SAMPLED_WALLS`] of them, [`Asked`]) gives its internal point and
 /// the points of a [`GRID`] by [`GRID`] grid over its UV box that classify inside it, each
-/// stepped `wall` and two margins into `body` along the face's normal. Every wall's nearest
-/// point to each is solved on the exact trimmed face (`closest_to_points`), and a point within
-/// `wall` and a margin of a wall, or whose nearest points on two walls lie within a margin of
-/// each other, is dropped. The queries run on a copy of `body`, so the trims they make lazily
-/// stay off the input.
+/// stepped `wall` and two margins into `body` along the face's normal. The classifications come
+/// first, since they cost the least: a right cavity leaves few points or none. Every wall's
+/// nearest point to each of those is then solved on the exact trimmed face
+/// (`closest_to_points`), and a point within `wall` and a margin of a wall, or whose nearest
+/// points on two walls lie within a margin of each other, is dropped. The nearest points are
+/// solved on a copy of `body`, so the trims they make lazily stay off the input.
 ///
 /// # Errors
 ///
@@ -232,43 +240,247 @@ pub(super) fn solid_where_hollow(
     wall: f64,
     fit: f64,
     cavity: &Brep,
+    asked: Asked,
 ) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
         .into_iter()
         .filter(|f| !open.contains(f))
         .collect();
-    let margin = CLEAR
-        * fit
-            .max(largest_tolerance(&body)?)
-            .max(largest_tolerance(cavity)?);
+    let every = asked == Asked::EveryShell;
+    let least = if every { LEAST_HOLLOW * wall } else { 0.0 };
+    let margin = least.max(
+        CLEAR
+            * fit
+                .max(largest_tolerance(&body)?)
+                .max(largest_tolerance(cavity)?),
+    );
     if !(wall.is_finite() && wall > 0.0 && margin.is_finite()) {
         return Ok(None);
     }
-    let points = stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
-    let pairs = concave_pairs(kernel, &mut body, &walls)?;
-    let points = clear_of_walls(
-        kernel,
-        &mut body,
-        &walls,
-        &pairs,
-        points,
-        wall + margin,
-        margin,
-    )?;
-    let mut in_body = BrepClassifier::of_brep(&body);
-    let mut in_cavity = BrepClassifier::of_brep(cavity);
-    let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
+    let clear = wall + margin;
+    let most = if every { walls.len() } else { SAMPLED_WALLS };
+    let mut sampled = stepped_points(kernel, &mut body, &walls, clear + margin, most)?.into_iter();
+    let whole = if every {
+        whole_walls(kernel, &body, &walls)?
+    } else {
+        Vec::new()
+    };
+    let others: Vec<FaceId> = (walls.iter().zip(&whole))
+        .filter(|(_, whole)| whole.is_none())
+        .map(|(&f, _)| f)
+        .collect();
+    let mut pairs = None;
     let cavity_zone = brep_zone_tol_3d(kernel, cavity, SmallTopoType::NormalSize);
-    for p in points {
-        kernel.check_cancelled(OP_SOLID)?;
-        if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
-            && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
-        {
+    let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
+    // (its own copy: the nearest points below change `body`'s trims between the classifications)
+    let home = body.clone_standing_for_self()?;
+    let mut in_cavity = BrepClassifier::of_brep(cavity);
+    let mut in_body = BrepClassifier::of_brep(&home);
+    loop {
+        // some points at a time: their nearest points cost the most, and a lost hollow has many
+        let mut solid = Vec::new();
+        while solid.len() < SAMPLED_WALLS {
+            let Some(points) = sampled.next() else {
+                break;
+            };
+            for p in points {
+                kernel.check_cancelled(OP_SOLID)?;
+                if !past_whole_walls(&whole, p, clear, margin) {
+                    continue;
+                }
+                match material_at(kernel, &mut in_cavity, cavity_zone, p)? {
+                    // this wall has its hollow
+                    Some(true) if every => break,
+                    Some(false)
+                        if (!every
+                            || solid_beside(kernel, &mut in_cavity, cavity_zone, p, margin)?)
+                            && material_at(kernel, &mut in_body, body_zone, p)? == Some(true) =>
+                    {
+                        solid.push(p);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if solid.is_empty() {
+            return Ok(None);
+        }
+        if pairs.is_none() {
+            // (two whole surfaces leave no point in their mitre)
+            let mut found = if every && others.is_empty() {
+                Vec::new()
+            } else {
+                concave_pairs(kernel, &mut body, &walls)?
+            };
+            if every {
+                found.retain(|(f, g)| others.contains(f) || others.contains(g));
+            }
+            pairs = Some(found);
+        }
+        let meet = pairs.as_deref().unwrap_or_default();
+        let solid = past_other_walls(kernel, &mut body, &others, solid, clear, margin)?;
+        let left = clear_of_walls(kernel, &mut body, &walls, meet, solid, clear, margin)?;
+        if let Some(&p) = left.first() {
             return Ok(Some(p));
         }
     }
-    Ok(None)
+}
+
+/// Which shells [`solid_where_hollow`] is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asked {
+    /// Those of a construction known to lose a pocket: a point only the nearest points on the
+    /// trimmed walls speak for counts.
+    Suspect,
+    /// (solidcraft#40635) Every shell: only a point that no wall can hold however far it runs on
+    /// counts ([`past_whole_walls`], [`past_other_walls`]). Each wall gives its points, one after
+    /// the other until one lies in the hollow: a classification costs more the more faces there
+    /// are. So a hollow lost along a part of one wall is not found from that wall, but from the
+    /// others around the lost hollow, each of which has none of its own; one lost where every wall
+    /// around it has some hollow left elsewhere passes, if no point before that one lies in it.
+    /// So does one so narrow beside the wall that some wall run on holds every point in it.
+    EveryShell,
+}
+
+/// The whole surface a wall lies on, and 1 where its signed distance grows out of the body, -1
+/// where it grows into it.
+type WholeWall = (Implicit, f64);
+
+/// Each of `walls` on a plane, cylinder, cone, sphere or torus as a [`WholeWall`]; `None` for
+/// another surface, or where the side of the body cannot be read.
+fn whole_walls(kernel: &Kernel, body: &Brep, walls: &[FaceId]) -> Result<Vec<Option<WholeWall>>> {
+    let mut whole = Vec::new();
+    for &f in walls {
+        let mut found = None;
+        let surface = body.face(f)?.surface.as_ref();
+        if let Some((surface, support)) = surface.zip(surface.and_then(AnalyticSupport::of)) {
+            let on = support.implicit();
+            if let Some(out) = face::outer_faceuse(body, f)? {
+                let domain = body.face(f)?.uv_domain;
+                for (s, t) in [(0.5, 0.5), (0.3, 0.4), (0.7, 0.6)] {
+                    let uv = domain.evaluate(s, t);
+                    let normal = ignored(face_normal_at_uv(kernel, body, f, uv, out))?;
+                    let at = ignored(surface.evaluate_point(kernel, uv))?;
+                    if let Some((normal, at)) = normal.zip(at) {
+                        let grows = growth(&on, at).dot(normal.value);
+                        found = (grows != 0.0).then(|| (on, grows.signum()));
+                        break;
+                    }
+                }
+            }
+        }
+        whole.push(found);
+    }
+    Ok(whole)
+}
+
+/// A vector along which `on`'s signed distance grows at `at`, a point of it: read from its data,
+/// since a step along the normal can pass the axis or the centre and come out on the other side.
+fn growth(on: &Implicit, at: Point3) -> Vec3 {
+    let from_axis = |origin: Vec3, axis: Vec3| {
+        let v = at - origin;
+        v - axis * v.dot(axis)
+    };
+    match *on {
+        Implicit::Plane { normal, .. } => normal,
+        Implicit::Cone {
+            origin,
+            axis,
+            tan_angle,
+            ..
+        } => {
+            let across = from_axis(origin, axis);
+            across - axis * (tan_angle * across.length())
+        }
+        Implicit::Sphere { centre, .. } => at - centre,
+        Implicit::Torus {
+            centre,
+            axis,
+            major,
+            ..
+        } => {
+            // from the tube's circle, times the distance from the axis
+            let across = from_axis(centre, axis);
+            (at - centre) * across.length() - across * major
+        }
+    }
+}
+
+/// (solidcraft#40635) Whether `p` lies in the layer behind none of the `whole` walls, each run on
+/// without end: `clear` or more behind its surface, or `margin` or more in front of it.
+///
+/// A shell moves each wall in by its thickness and runs it on or cuts it where it meets the next
+/// one. So whatever it leaves solid lies behind some wall's surface, less than the wall away: also
+/// in the mitre of two walls at a concave edge, where the wall runs on past a leaning opening, and
+/// between two bosses whose hollows no longer meet, places that are farther than the wall from
+/// every wall as it is trimmed.
+fn past_whole_walls(whole: &[Option<WholeWall>], p: Point3, clear: f64, margin: f64) -> bool {
+    whole.iter().flatten().all(|(on, out)| {
+        let behind = -out * on.signed_distance(p);
+        behind >= clear || behind <= -margin
+    })
+}
+
+/// Those of `points` that no wall of `walls`, surfaces with no whole form, can hold where it runs
+/// on past its edges. How such a wall runs on is not known: a point is kept only where the wall's
+/// nearest point to it is seen nearly along the normal there, on either side.
+fn past_other_walls(
+    kernel: &mut Kernel,
+    body: &mut Brep,
+    walls: &[FaceId],
+    mut points: Vec<Point3>,
+    clear: f64,
+    margin: f64,
+) -> Result<Vec<Point3>> {
+    let id = BrepId::from_index(0);
+    for &f in walls {
+        kernel.check_cancelled(OP_SOLID)?;
+        if points.is_empty() {
+            break;
+        }
+        let Some(out) = face::outer_faceuse(body, f)? else {
+            return Ok(Vec::new());
+        };
+        let found =
+            ignored(closest_to_points(kernel, body, id, &[f], &points))?.unwrap_or_default();
+        let mut kept = Vec::new();
+        for (p, one) in points.into_iter().zip(found) {
+            let Some(near) = ignored(one)? else {
+                continue;
+            };
+            let foot = near.on_members;
+            let uv = ignored(face_parameters_at_point(kernel, body, f, foot, margin))?.flatten();
+            let normal = match uv {
+                Some(uv) => ignored(face_normal_at_uv(kernel, body, f, uv, out))?,
+                None => None,
+            };
+            let depth = normal.map(|n| (foot - p).dot(n.value).abs());
+            if depth.is_some_and(|d| d >= clear && 2.0 * d >= clear + near.distance) {
+                kept.push(p);
+            }
+        }
+        points = kept;
+    }
+    Ok(points)
+}
+
+/// Whether the points half a `margin` to either side of `p` lie outside the hollow `in_cavity`
+/// classifies, as `p` does: three points, so that no one ray that grazes a wall decides.
+fn solid_beside(
+    kernel: &Kernel,
+    in_cavity: &mut BrepClassifier<'_, '_>,
+    zone: f64,
+    p: Point3,
+    margin: f64,
+) -> Result<bool> {
+    let aside = Vec3::new(0.61, 0.47, 0.64) * (0.5 * margin);
+    for q in [p + aside, p - aside] {
+        if material_at(kernel, in_cavity, zone, q)? != Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The largest of `b`'s tolerance and its faces', edges' and vertices'.
@@ -286,7 +498,7 @@ fn largest_tolerance(b: &Brep) -> Result<f64> {
     Ok(most)
 }
 
-/// The points of [`solid_where_hollow`]: from each of at most [`SAMPLED_WALLS`] of `walls`,
+/// The points of [`solid_where_hollow`], wall by wall: from each of at most `most` of `walls`,
 /// its internal point and its grid's points inside it, each `step` into `body` along the
 /// face's normal there.
 fn stepped_points(
@@ -294,20 +506,16 @@ fn stepped_points(
     body: &mut Brep,
     walls: &[FaceId],
     step: f64,
-) -> Result<Vec<Point3>> {
-    // every `stride`-th wall, `stride` the least that leaves at most `SAMPLED_WALLS` of them
-    let extra = usize::from(
-        walls
-            .len()
-            .checked_rem(SAMPLED_WALLS)
-            .is_some_and(|rest| rest > 0),
-    );
+    most: usize,
+) -> Result<Vec<Vec<Point3>>> {
+    // every `stride`-th wall, `stride` the least that leaves at most `most` of them
+    let extra = usize::from(walls.len().checked_rem(most).is_some_and(|rest| rest > 0));
     let stride = walls
         .len()
-        .checked_div(SAMPLED_WALLS)
+        .checked_div(most)
         .map_or(1, |whole| whole.saturating_add(extra))
         .max(1);
-    let mut points = Vec::new();
+    let mut sampled = Vec::new();
     for (_, &f) in walls
         .iter()
         .enumerate()
@@ -335,6 +543,7 @@ fn stepped_points(
                 }
             }
         }
+        let mut points = Vec::new();
         for uv in uvs {
             let Some(normal) = ignored(face_normal_at_uv(kernel, body, f, uv, out))? else {
                 continue;
@@ -346,8 +555,9 @@ fn stepped_points(
                 points.push(on - normal.value * step);
             }
         }
+        sampled.push(points);
     }
-    Ok(points)
+    Ok(sampled)
 }
 
 /// Where along an edge [`concave_pairs`] reads its two walls, as parts of its interval.
@@ -501,4 +711,54 @@ fn material_at(
         return Ok(None);
     };
     ignored(region_material(classifier.brep(), region))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    /// solidcraft#40635: the signed distance grows along [`growth`] at a point of each surface,
+    /// also on the inner side of a ring smaller than the unit (radii 0.5 and 0.2), where a step
+    /// of 1 along the normal passes the axis: 0.3 from it, that step ends 0.7 past it.
+    #[test]
+    fn growth_points_where_the_signed_distance_grows() {
+        let o = Vec3::new(3.0, -2.0, 1.0);
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let cone = |tan_angle| Implicit::Cone {
+            origin: o,
+            axis: z,
+            radius: 0.1,
+            tan_angle,
+        };
+        let ring = Implicit::Torus {
+            centre: o,
+            axis: z,
+            major: 0.5,
+            minor: 0.2,
+        };
+        let plane = Implicit::Plane {
+            origin: o,
+            normal: z,
+        };
+        let ball = Implicit::Sphere {
+            centre: o,
+            radius: 0.1,
+        };
+        for (on, at, out) in [
+            (plane, o + x * 5.0, z),
+            (cone(0.0), o + x * 0.1 + z * 7.0, x),
+            (cone(1.0), o + x * 0.3 + z * 0.2, x - z),
+            (ball, o - z * 0.1, -z),
+            (ring, o + x * 0.7, x),
+            (ring, o + x * 0.3, -x),
+            (ring, o + x * 0.5 + z * 0.2, z),
+        ] {
+            assert!(on.distance(at) < 1e-12, "{on:?}");
+            let grows = growth(&on, at);
+            let along = grows.dot(out) / (grows.length() * out.length());
+            assert!((along - 1.0).abs() < 1e-12, "{on:?}: {grows:?}");
+            assert!(on.signed_distance(at + out * 1e-3) > 0.0, "{on:?}");
+        }
+    }
 }
