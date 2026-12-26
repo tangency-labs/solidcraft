@@ -567,6 +567,52 @@ fn installed_families_are_listed_by_name_once_without_the_built_in_one() {
     assert!(crate::families_in(&[folder.0.join("missing")]).is_empty());
 }
 
+#[test]
+fn installed_family_faces_prefers_regular_upright_over_bold_and_italic() {
+    let folder = Folder::new("family-face-rank");
+    let set_mac_style = |bytes: &mut [u8], style: u16| {
+        let head_rec = bytes[12..].as_chunks::<16>().0.iter().find(|r| r.starts_with(b"head")).unwrap();
+        let off = u32::from_be_bytes(head_rec[8..12].try_into().unwrap()) as usize;
+        bytes[off + 44..off + 46].copy_from_slice(&style.to_be_bytes());
+    };
+    let glyphs = [Glyph { ch: 'A', advance: 500, contours: vec![block(0, 0, 400, 700)] }];
+    let mut bold = build_font("Alpha Sans", &glyphs);
+    set_mac_style(&mut bold, 1);
+    let mut italic = build_font("Alpha Sans", &glyphs);
+    set_mac_style(&mut italic, 2);
+    let regular = build_font("Alpha Sans", &glyphs);
+    // Space sorts before `.` in ASCII, so `Alpha Sans Bold.ttf` is visited before `Alpha Sans.ttf`.
+    let bold_path = folder.0.join("Alpha Sans Bold.ttf");
+    let italic_path = folder.0.join("Alpha Sans Italic.ttf");
+    let regular_path = folder.0.join("Alpha Sans.ttf");
+    std::fs::write(&bold_path, bold).unwrap();
+    std::fs::write(&italic_path, italic).unwrap();
+    std::fs::write(&regular_path, regular).unwrap();
+    let entries = crate::family_faces_in(std::slice::from_ref(&folder.0));
+    let alpha = entries.iter().find(|f| f.name == "Alpha Sans").expect("Alpha Sans should be listed");
+    assert_eq!(alpha.path, regular_path, "regular upright face must beat earlier-sorting bold/italic files");
+    assert_eq!(alpha.index, 0);
+}
+
+#[test]
+fn preview_font_bytes_and_suitability_reject_missing_glyphs_and_oversized_files() {
+    let folder = Folder::new("preview-checks");
+    let glyphs = [
+        Glyph { ch: 'A', advance: 500, contours: vec![block(0, 0, 400, 700)] },
+        Glyph { ch: 'b', advance: 500, contours: vec![block(0, 0, 350, 500)] },
+    ];
+    let bytes = build_font("Ab", &glyphs);
+    assert!(crate::face_suitable_for_preview(&bytes, 0, "Ab"));
+    assert!(!crate::face_suitable_for_preview(&bytes, 0, "AbZ"), "missing glyph must fall back");
+    assert!(!crate::face_suitable_for_preview(b"not a font", 0, "Ab"));
+
+    let path = folder.0.join("ab.ttf");
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(crate::preview_font_bytes(&path, 0, "Ab", 1 << 20).is_some());
+    assert!(crate::preview_font_bytes(&path, 0, "AbZ", 1 << 20).is_none(), "stage-1 cmap precheck rejects missing glyph");
+    assert!(crate::preview_font_bytes(&path, 0, "Ab", 16).is_none(), "oversized file rejected before read");
+}
+
 /// The left and right ends of a text's outline, from every point its curves give (the same points move with the text,
 /// so a letter's ends in a word are its ends alone, moved along).
 fn reach(geometry: &[LinkGeom]) -> (f64, f64) {

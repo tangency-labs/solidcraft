@@ -138,6 +138,10 @@ pub fn step_results(steps: &[Value], indices: &[usize], result: &Value) -> Vec<V
             if let (Some(w), Some(o)) = (result.get("warnings"), r.as_object_mut()) {
                 o.insert("warnings".into(), w.clone());
             }
+            // So with what went with a sketch pattern's copies (#39672).
+            if let (Some(lost), Some(o)) = (result.get("lost_with_copies"), r.as_object_mut()) {
+                o.insert("lost_with_copies".into(), lost.clone());
+            }
             // A one-parameter step answers as `parameters.change {name, expression}` does.
             if let (Some((name, e)), 1) = (set.iter().next(), set.len())
                 && let Some(o) = r.as_object_mut()
@@ -244,5 +248,11 @@ mod tests {
         assert_eq!(rows[1]["changed"], json!({"b": 3.0, "c": 4.0}));
         assert_eq!(rows[1]["recomputed"], 5);
         assert!(rows[1].get("name").is_none());
+        assert!(rows.iter().all(|r| r.get("lost_with_copies").is_none()));
+        // What went with a sketch pattern's copies is said too (#39672).
+        let mut lost = result;
+        lost["lost_with_copies"] = json!([{"sketch": "Holes", "constraint": "k9", "type": "Coincident"}]);
+        let rows = step_results(&steps, &[0, 1], &lost);
+        assert!(rows.iter().all(|r| r["lost_with_copies"] == lost["lost_with_copies"]), "{rows:?}");
     }
 }

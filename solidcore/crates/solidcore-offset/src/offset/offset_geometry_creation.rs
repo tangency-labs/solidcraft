@@ -39,6 +39,7 @@
 //! | `first_cut_from_far_end` (private)                          | the fork's cut-first-from-the-far-end choice in `TrimExtendedEdge` (tangency-labs/smlib@2e1bb8c; opt-in) |
 //! | `offset_vertex_image` (private)                             | not upstream: a vertex's image on its face's offset (WR-736; opt-in) |
 //! | `grazing_end` (private)                                      | not upstream: an end where a neighbour's offset grazes the curve, on the three surfaces (solidcore#3495) |
+//! | `tangent_seam_end` (private)                                 | not upstream: an end across a collapsed face at a tangent edge's offset |
 //! | `passages_on_one_turn`, `middle_passage` (private)          | not upstream: a vertex image the continued curve passes on several turns, taken on the edge's (WR-736) |
 //!
 //! Deviations:
@@ -107,6 +108,13 @@
 //!   for a touch), `trim_extended_edge` ends the curve where its two surfaces and that
 //!   neighbour's offset meet, solved on the three surfaces (`grazing_end`), not at the old
 //!   vertex's drop onto the curve. Solidcore-native, no fork commit.
+//! - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the
+//!   wall collapses and the face beyond a collapsed round is tangent to one of the curve's
+//!   faces along an original edge T, `trim_extended_edge` ends the curve where T's offset
+//!   crosses its other face's offset (`tangent_seam_end`), not at the beyond face's grazing
+//!   cut: two of the three offsets are tangent there, and the cut landed 0.1 mm short of the
+//!   corner, leaving a sliver the shell's boolean turned inside out. Solidcore-native, no fork
+//!   commit.
 //! - **Object handles.** Every `SmObject*` (topology, curves, surfaces) is a caller
 //!   handle `O` ([`ClassObject`] + [`SolutionObject`]), as in
 //!   [`proto_topology`](crate::topology::proto_topology) and the topology intersector.
@@ -249,6 +257,7 @@
 //! existing meaning.
 //!
 
+mod contact_branches;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
@@ -7426,6 +7435,28 @@ impl OffsetGeometryCreation {
                 crossing_surfaces.clear();
             }
 
+            // Not upstream: across a collapsed face, where the face beyond is tangent to one
+            // of the curve's faces along an original edge (a chain of rounds thinner than the
+            // wall running from one round onto the next), the end is where that edge's offset
+            // crosses the curve (`tangent_seam_end`), whatever the beyond face's offset gave:
+            // it only grazes the curve there, and a cut found at a grazing angle lies off the
+            // corner by about the square root of the residual.
+            if !collapsed_across.is_empty() {
+                if let Some(met) = self.tangent_seam_end(
+                    k,
+                    brep,
+                    executive,
+                    base_vertex,
+                    [Some(base_edgeuse), other_base_edgeuse],
+                    curve_3d,
+                    &collapsed_across,
+                    brep.brep_tolerance(base_edge)?,
+                )? {
+                    solutions = met;
+                    face_solutions.clear();
+                    crossing_surfaces.clear();
+                }
+            }
             // Across a collapsed face whose rails are already mated, when the
             // face beyond meets this offset curve tangentially (no transversal
             // cut), use the mated rail's corner vertex where it lies on this
@@ -8866,6 +8897,158 @@ impl OffsetGeometryCreation {
         Ok(())
     }
 
+    /// Not upstream: the end of `curve_3d`, the meeting of the offsets of the faces of
+    /// `edgeuses` (the base edge use and the other one), at a corner where a collapsed face
+    /// leads to a face D beyond it that is tangent to one of the curve's faces, X, along an
+    /// original edge T (a round's rail running on into the next round of a chain of rounds
+    /// thinner than the wall). X's and D's offsets are tangent along T's offset, so D's offset
+    /// meets the curve there only tangentially: its cut is found only to about the square root
+    /// of the residual along the curve, and three surfaces two of which are tangent fix no
+    /// point. The corner is where T's offset, which crosses the curve's other face Y's offset
+    /// transversally, meets it: that point lies on all three offsets. T is an edge of the
+    /// vertex where `across` (the rail of the collapsed face on D) starts, nearest
+    /// `base_vertex`; of T's offset's crossings of Y's offset, the one nearest the base vertex
+    /// is taken (the corner moves farther than the wall: 1.17 at a wall of 1 where rounds of
+    /// 0.5 meet). Returns the curve's points nearest that corner where it lies on the curve
+    /// within `tol`; `None` where there is no such edge, its offset has no curve yet, Y's offset
+    /// does not cut it, or the crossing is off the curve.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, evaluations and solves.
+    #[allow(clippy::too_many_arguments)]
+    fn tangent_seam_end<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        base_vertex: O,
+        edgeuses: [Option<O>; 2],
+        curve_3d: O,
+        collapsed_across: &[CollapsedAcross<O>],
+        tol: f64,
+    ) -> Result<Option<SolutionArray<O>>> {
+        // the curve's two original faces, each with its offset's surface
+        let mut own: Vec<(O, O)> = Vec::with_capacity(2);
+        for eu in edgeuses {
+            let Some(eu) = eu else {
+                return Ok(None);
+            };
+            let (Some(face), Some(off_eu)) = (brep.edgeuse_face(eu)?, executive.offset_edgeuse(eu))
+            else {
+                return Ok(None);
+            };
+            let Some(off_face) = brep.edgeuse_face(off_eu)? else {
+                return Ok(None);
+            };
+            let Some(surface) = brep.face_surface(off_face)? else {
+                return Ok(None);
+            };
+            own.push((face, surface));
+        }
+        let [(f0, s0), (f1, s1)] = own[..] else {
+            return Ok(None);
+        };
+        let tan_tol_deg = self.tangency_tol_degrees();
+        let base_point = brep.vertex_point(base_vertex)?;
+        let mut best: Option<(f64, Point3)> = None;
+        for entry in collapsed_across {
+            let Some(beyond) = brep.edgeuse_face(entry.across)? else {
+                continue;
+            };
+            // the vertex of `across` nearer the base vertex: where the collapsed faces' end
+            // edges meet T
+            let Some(v0) = brep.edgeuse_vertex(entry.across)? else {
+                continue;
+            };
+            let Some(across_edge) = brep.edgeuse_edge(entry.across)? else {
+                continue;
+            };
+            let corner = match brep.edge_other_vertex(across_edge, v0)? {
+                Some(v1)
+                    if distance(brep.vertex_point(v1)?, base_point)
+                        < distance(brep.vertex_point(v0)?, base_point) =>
+                {
+                    v1
+                }
+                _ => v0,
+            };
+            for edge in brep.vertex_edges(corner)? {
+                let uses = brep.edge_edgeuses(edge)?;
+                // T runs between one of the curve's faces (X) and D; Y is the curve's other.
+                // (each face has two face uses: an edge has a use on each side of each face)
+                let mut faces = Vec::with_capacity(2);
+                for &u in &uses {
+                    if let Some(f) = brep.edgeuse_face(u)? {
+                        if !faces.contains(&f) {
+                            faces.push(f);
+                        }
+                    }
+                }
+                let x = match faces[..] {
+                    [a, b] if a == beyond && (b == f0 || b == f1) => b,
+                    [a, b] if b == beyond && (a == f0 || a == f1) => a,
+                    _ => continue,
+                };
+                let y_off = if x == f0 { s1 } else { s0 };
+                let mut x_use = None;
+                for &u in &uses {
+                    if brep.edgeuse_face(u)? == Some(x) && executive.offset_edgeuse(u).is_some() {
+                        x_use = Some(u);
+                        break;
+                    }
+                }
+                let Some(x_use) = x_use else {
+                    continue;
+                };
+                if !brep.edgeuse_is_tangent_sector(k, x_use, tan_tol_deg)? {
+                    continue;
+                }
+                // T's offset curve, and Y's offset extended
+                let Some(off_t) = executive.offset_edgeuse(x_use) else {
+                    continue;
+                };
+                let Some(seam_curve) = brep
+                    .edgeuse_edge(off_t)?
+                    .map(|e| brep.edge_curve(e))
+                    .transpose()?
+                    .flatten()
+                else {
+                    continue;
+                };
+                let (ext, domain) = executive.get_create_extended_surface(k, brep, y_off)?;
+                let interval = curve_of(brep, seam_curve)?.natural_interval();
+                let Some(cuts) = ignore_soft(surface_global_curve_intersect(
+                    k, brep, ext, &domain, seam_curve, &interval, tol,
+                ))?
+                else {
+                    continue;
+                };
+                for cut in cuts.as_slice() {
+                    let at = curve_of(brep, seam_curve)?.evaluate_point(k, cut.start.param(0)?)?;
+                    let moved = distance(at, base_point);
+                    if best.is_none_or(|(d, _)| moved < d) {
+                        best = Some((moved, at));
+                    }
+                }
+            }
+        }
+        let Some((_, at)) = best else {
+            return Ok(None);
+        };
+        let on_curve = Self::point_solve(
+            k,
+            brep,
+            curve_3d,
+            SolverOperation::Minimize,
+            at,
+            tol,
+            Some(tol),
+            SolutionRequested::All,
+        )?;
+        Ok((!on_curve.is_empty()).then_some(on_curve))
+    }
+
     /// Not upstream: whether original edge use `edgeuse`, on a collapsed face, is one of
     /// the face's rails, the edges its neighbours' offsets are mated across: a recorded
     /// rail of a plane strip ([`OffsetExecutive::strip_rails`]), else a tangent edge.
@@ -10052,6 +10235,31 @@ impl OffsetGeometryCreation {
                 tol,
                 tangency,
             )?,
+        }
+
+        // (not upstream, solidcore#3776) where the edge's two faces touch at an end of it, so do
+        // their offsets, and their intersection's branches cross there: the marched curves,
+        // which can turn from one branch onto the other, run through that point. Where a step of
+        // that fails, the intersection stays as it is. Only by the rules of a shell's second try.
+        let contacts = if k.touching_wall_rules() {
+            let ends = [edgeuse, other_edgeuse];
+            let found = self.contacts_at_ends(k, brep, &*executive, ends, tol);
+            contact_branches::as_found_unless_defect(found)?.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !contacts.is_empty() {
+            let through = contact_branches::run_through_contacts(
+                k,
+                &ssi,
+                [(&s1, &domain1), (other, &domain2)],
+                &contacts,
+                tol,
+                tangency,
+            );
+            if let Some(Some(through)) = contact_branches::as_found_unless_defect(through)? {
+                ssi = through;
+            }
         }
 
         let mut curves_3d: Vec<O> = Vec::new();
