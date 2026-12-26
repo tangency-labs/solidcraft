@@ -325,6 +325,16 @@ pub(crate) mod tolerance_stack {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_study {
+    #[path = "tolerance_study_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod tolerance_study_temperature {
+    #[path = "tolerance_study_temperature_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod vertex_chamfer {
     #[path = "vertex_chamfer_tests.rs"]
     mod tests;
