@@ -481,7 +481,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut clouds: Vec<Value> = Vec::new();
     for k in asked(p, "point_clouds") {
         let at = super::point_cloud::index_of(s, &k, cmd)?;
-        clouds.push(at.and_then(|i| s.doc.point_clouds.get(i)).map_or(k, |c| json!(c.id)));
+        let cloud = at.and_then(|i| s.doc.point_clouds.get(i)).map_or(k, |c| json!(c.id));
+        // A cloud given twice goes once: after the first delete its id fits no cloud, and would
+        // then be read as the name of another.
+        if !clouds.contains(&cloud) {
+            clouds.push(cloud);
+        }
     }
     let before = s.model.clone();
     let before_doc = s.doc.clone();
