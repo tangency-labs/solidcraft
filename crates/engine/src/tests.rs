@@ -2882,6 +2882,7 @@ mod rounded_boxes_join;
 mod rounded_loft_face;
 mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
+mod rounds_where_sheets_meet;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;

@@ -217,9 +217,13 @@ fn joined(input: &Body, b: Body) -> Result<Body> {
     ))
 }
 
-/// How many separate runs the open edges of `body` make, read from its topology.
+/// How many separate runs the open edges of `body` make, read from its topology. A sheet that a
+/// corner alone holds to another (three walls on a line) has runs of its own: a round of the edge
+/// the other two share moves them off that corner, and opens nothing.
 fn open_loops(body: &Body) -> Result<usize> {
     body.require_brep("open boundary edges")?;
+    let apart = crate::surfaces::joined_sheets::apart(body)?;
+    let body = apart.as_ref().map_or(body, |apart| &apart.body);
     // Each run as the vertices its edges end at; a closed edge may have none.
     let mut runs: Vec<Vec<u32>> = Vec::new();
     for e in body.record().edges.iter().filter(|e| e.uses.len() == 1) {

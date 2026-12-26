@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/rounds-where-sheets-meet-0.73.0.sc` | SolidCraft contributors | made for the test, not from anyone's model: three sets of three or four extruded walls stitched along one line, each changed by a later feature and then filleted or chamfered, saved by the SolidCraft 0.73.0 release CLI | MIT OR Apache-2.0 |

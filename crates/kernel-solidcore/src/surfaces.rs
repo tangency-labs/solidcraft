@@ -30,6 +30,8 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
 use crate::{KernelError, OffsetKeptApart, Result, record};
 
+pub(crate) mod joined_sheets;
+
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
     /// or the body encloses no material region (a closed all-void shell).

@@ -1,0 +1,1 @@
+blend: a round or a chamfer builds on an edge where three or more sheets meet at a line, and the sheets it does not reach keep sharing their corners (#40112)
