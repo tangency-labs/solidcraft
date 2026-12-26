@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, Kernel,
+    KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -321,19 +321,49 @@ fn settled<T>(
     settling(first, others, attempt, stands)
 }
 
-/// Runs `attempt`, and once more where its answer does not stand (`stands`) and an intersection
-/// drew the end of a curve straight at a point where two surfaces touch, though that turned it
-/// away from the curve it runs on into there: then with such ends as traced
-/// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
-/// and what `stands` is to be, are as for [`settling_contacts`].
+/// Runs `attempt`, and again where its answer does not stand (`stands`) and an intersection drew
+/// the end of a curve in a way in doubt at a point where two surfaces touch. The first round
+/// ([`settled_node_ends`]) turns such ends as the releases up to 0.72.0 do
+/// ([`HookTurns::ByControlPoint`], tangency-labs/solidcraft#40041), so what they build comes out
+/// the same. Where it has no answer that stands and the other way to turn an end differs, a
+/// second round turns them that way ([`HookTurns::ByCurve`]), and its answer is returned, a
+/// refusal too: a caller may act on what it was refused for, as [`HookTurns::ByCurve`] is what
+/// every other operation uses. Which answer a round gives, and what `stands` is to be, are as for
+/// [`settling_contacts`].
 pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     let crossings = CONTACTS.with(|c| c.borrow().crossings().clone());
-    let readings = ContactReadings::default().with_crossings(&crossings);
-    let first = reading_contacts(readings.clone(), &mut attempt);
-    let paired = readings
-        .turned_a_pair()
-        .then(|| ContactReadings::drawing(NodeEnds::Paired).with_crossings(&crossings));
-    settling(first, paired.into_iter().collect(), attempt, stands).0
+    let mut round = |turns| settled_node_ends(turns, &crossings, &mut attempt, &stands);
+    let (first, stood, in_doubt) = round(HookTurns::ByControlPoint);
+    if !in_doubt || stood.unwrap_or_else(|| stands(&first)) {
+        return first;
+    }
+    // (its failure's words and code are not the next answer's)
+    let _ = (take_failure_detail(), take_failure_code());
+    round(HookTurns::ByCurve).0
+}
+
+/// One round of [`settling_node_ends`]: `attempt` with the ends of cut curves turned by `turns`,
+/// and once more where its answer does not stand and an end drawn straight was turned away from
+/// the curve it runs on into there, then with such ends as traced ([`NodeEnds::Paired`],
+/// tangency-labs/solidcraft#36869). The answer, whether it stands where that was asked, and
+/// whether the other [`HookTurns`] turned an end differently in either.
+fn settled_node_ends<T>(
+    turns: HookTurns,
+    crossings: &AddedCrossings,
+    attempt: &mut impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+) -> (T, Option<bool>, bool) {
+    let by = |ends| {
+        ContactReadings::drawing(ends)
+            .turning(turns)
+            .with_crossings(crossings)
+    };
+    let (straight, paired) = (by(NodeEnds::Straight), by(NodeEnds::Paired));
+    let first = reading_contacts(straight.clone(), &mut *attempt);
+    let others = straight.turned_a_pair().then(|| paired.clone());
+    let (answer, stood) = settling(first, others.into_iter().collect(), attempt, stands);
+    let in_doubt = straight.hook_in_doubt() || paired.hook_in_doubt();
+    (answer, stood, in_doubt)
 }
 
 /// `first`, or where it does not stand the first answer of `attempt` by the readings `others`
@@ -456,6 +486,25 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         if stands(&answer) {
             return answer;
         }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// `first`, an operation's answer, or where it does not stand (`stands`) the answer of `second`,
+/// the same operation made another way, where that one does. Where neither stands it is `first`,
+/// with its failure's words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) -> bool) -> T {
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let second = second();
+    if stands(&second) {
+        return second;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
@@ -828,6 +877,7 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
@@ -876,6 +926,7 @@ where
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
@@ -1423,6 +1474,7 @@ fn run_work(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
