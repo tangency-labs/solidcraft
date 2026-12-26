@@ -515,6 +515,48 @@ fn face_name_on(b: &ModelBody, at: Vec3) -> Option<String> {
     crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()
 }
 
+/// The exact distance from `at` to `b`'s nearest edge (within the pick reach of 1% of the body's
+/// size) and that edge's persistent name. Checks both exact curve picking (`kernel::comb_edge_near`,
+/// which skips periodic seams) and the cached polyline's nearest edge on its exact curve
+/// (`kernel::edge_closest_point`), so curved edges are not beat by chord sag and direct picks on a
+/// periodic seam still find the seam. Falls back to `nearest_edge` when exact curve queries are
+/// unavailable (for example on a non-solidcore body). `None` when `at` is not finite, lies out of
+/// reach, or the edge has no persistent name.
+fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
+    if !at.is_finite() {
+        return None;
+    }
+    let tol = (b.body.size() * 1e-3).max(1e-3);
+    let reach = tol * 10.0;
+    if !b.body.edges_may_reach(at, reach) {
+        return None;
+    }
+    let comb = kernel::comb_edge_near(&b.body, at);
+    let mut best = comb.as_ref().ok().and_then(|&hit| hit).filter(|(d, _)| d.is_finite());
+    // `comb_edge_near` skips periodic seams; refine the cached polyline's nearest edge onto its
+    // exact curve too so a pick directly on a seam still finds it.
+    let polyline_hit = b
+        .edge_lines()
+        .nearest(at)
+        .filter(|&edge| best.is_none_or(|(_, be)| be != edge))
+        .and_then(|edge| kernel::edge_closest_point(&b.body, edge, at).ok().flatten().map(|q| (q.dist(at), edge)))
+        .filter(|(d, _)| d.is_finite() && best.is_none_or(|(bd, _)| *d < bd));
+    if let Some(hit) = polyline_hit {
+        best = Some(hit);
+    }
+    if best.is_none() && comb.is_err() {
+        let (edge, poly_d) = b.body.nearest_edge(at, tol).ok().flatten()?;
+        let dist = kernel::edge_closest_point(&b.body, edge, at).ok().flatten().map(|q| q.dist(at)).filter(|d| d.is_finite()).unwrap_or(poly_d);
+        best = Some((dist, edge));
+    }
+    let (dist, edge) = best?;
+    if !(dist.is_finite() && dist <= reach) {
+        return None;
+    }
+    let name = crate::naming::edge_name_index(b).names.get(edge).filter(|n| !n.is_empty()).cloned()?;
+    Some((dist, name))
+}
+
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
 /// their triangles are the body itself.
 pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
@@ -2468,9 +2510,11 @@ impl GeoRef {
         }
     }
 
-    /// [`Self::name_picks`] of a pick made on the body called `picked`: a face is named on that
-    /// body, and keeps the body where several bodies have a face of the name (#31340, #33219). A
-    /// body with no face at the point names none, so the face there is named as with no body given.
+    /// [`Self::name_picks`] of a pick made on the body called `picked`: a face or edge is named on
+    /// that body when it has one within the pick reach, and a face keeps the body where several
+    /// bodies have a face of the name (#31340, #33219; an edge stores only its persistent name). A
+    /// body with no face or edge at the point names none, so the pick is named as with no body
+    /// given (for edges, on the body with the nearest edge).
     pub fn name_picks_on(&mut self, st: &ModelState, picked: Option<&str>) {
         match self {
             GeoRef::Face { at, name: name @ None, body } => {
@@ -2501,13 +2545,13 @@ impl GeoRef {
                 }
             }
             GeoRef::Edge { at, name: name @ None } => {
-                for b in bodies(st) {
-                    let tol = (b.body.size() * 1e-3).max(1e-3);
-                    if b.body.nearest_edge(*at, tol).ok().flatten().is_some_and(|(_, d)| d <= tol * 10.0) {
-                        *name = crate::naming::edge_names_at(b, &[*at]).into_iter().next().filter(|n| !n.is_empty());
-                        break;
-                    }
-                }
+                let on_picked = picked.and_then(|p| bodies(st).find(|b| b.name == p)).and_then(|b| edge_name_on(b, *at)).map(|(_, n)| n);
+                *name = on_picked.or_else(|| {
+                    let found: Vec<(f64, f64, String)> =
+                        bodies(st).filter_map(|b| edge_name_on(b, *at).map(|(d, n)| (d, crate::name_lookup::on_tolerance(b), n))).collect();
+                    let (nearest, nearest_tie) = found.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(d, tie, _)| (*d, *tie))?;
+                    found.into_iter().find(|(d, tie, _)| d - nearest <= nearest_tie.max(*tie)).map(|(_, _, n)| n)
+                });
             }
             GeoRef::Vertex { at, edges: edges @ None } => {
                 for b in bodies(st) {
