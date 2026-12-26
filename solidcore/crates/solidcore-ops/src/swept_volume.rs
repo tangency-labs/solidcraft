@@ -17,6 +17,7 @@
 //! Ops sequences the kernel's calls and puts the record together; it computes nothing.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
@@ -86,6 +87,26 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
     Error::Record(e.to_string())
 }
 
+/// Whether a turn or a screw whose parts do not join goes [`another_way`] round.
+#[derive(Clone, Copy)]
+enum Turned<'a> {
+    /// It is refused, and that one was is noted here.
+    Refused(&'a AtomicBool),
+    /// It does, where it is refused.
+    Taken,
+    /// It does at once: that it is refused is known.
+    Only,
+}
+
+/// What [`swept_volume`] refuses because a turn or a screw did not go [`another_way`] round.
+#[derive(Default)]
+struct Skipped {
+    /// The motion taken whole.
+    whole: AtomicBool,
+    /// A part of it ([`in_parts`]).
+    part: AtomicBool,
+}
+
 /// The swept volume of `body` under `motion`: the solid of every point the body passes
 /// through. `body` is unchanged.
 ///
@@ -96,6 +117,11 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 /// than half a turn that does not build so is the union of what its half turns sweep, and a turn
 /// of a whole revolution or more always is.
 ///
+/// Refused with a crossing the kernel added, it is done once more without
+/// ([`crate::session::settling_crossings`]). A turn or a screw goes another way round only after
+/// that: the solid is the same, but its faces are divided differently, and a design that builds
+/// without keeps the faces it was saved with.
+///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a motion that moves nothing, a screw past the
 ///   kernel's bounds, a face whose characteristic has no closed form and cannot be traced within
@@ -105,6 +131,35 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 /// - those of [`split_faces`], [`Body::to_record`], [`Body::from_record_bare`], the body's
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
+    let skipped = Skipped::default();
+    let settled = |after| crate::session::settling_crossings(|| swept_whole(body, motion, after));
+    let why = match settled(Err(&skipped)) {
+        Err(why) if !stops(&why) => why,
+        swept => return swept,
+    };
+    let [whole, part] = [&skipped.whole, &skipped.part].map(|s| s.load(Ordering::Relaxed));
+    if !whole && !part {
+        return Err(why);
+    }
+    let failed = crate::session::failed_so_far();
+    match settled(Ok(whole)) {
+        Err(e) if !stops(&e) => {
+            crate::session::failure_back(failed);
+            Err(why)
+        }
+        swept => swept,
+    }
+}
+
+/// [`swept_volume`] by one reading of the crossings. `after` is `Err` for the first time, when no
+/// turn or screw goes [`another_way`] round and the refusals that leaves are noted, and `Ok` for the
+/// time after that was refused, when they do: then the motion taken whole is not tried from the
+/// body's faces once more, and goes another way round where the `Ok` says that it was skipped.
+fn swept_whole(
+    body: &Body,
+    motion: &Motion,
+    after: std::result::Result<bool, &Skipped>,
+) -> Result<Body> {
     let (checked, whole) = match (motion.checked(), motion.whole_turn()) {
         (Ok(m), _) => (m, None),
         // a whole turn is taken as two half turns
@@ -113,12 +168,21 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     };
     let read = rounds_read(body)?;
     let body = read.as_ref().unwrap_or(body);
+    let parts = match after {
+        Err(skipped) => Turned::Refused(&skipped.part),
+        Ok(_) => Turned::Taken,
+    };
     if let Some(why) = whole {
-        return in_parts(body, &checked, why, true);
+        return in_parts(body, &checked, why, true, parts);
     }
-    match swept_at_once(body, &checked) {
+    let at_once = match after {
+        Err(skipped) => swept_at_once(body, &checked, Turned::Refused(&skipped.whole)),
+        Ok(true) => swept_at_once(body, &checked, Turned::Only),
+        Ok(false) => Err(Error::Unsupported(NOT_JOINED)),
+    };
+    match at_once {
         // turns that overlap can also leave the union of the whole not a solid
-        Err(why) if !stops(&why) => in_parts(body, &checked, why, false),
+        Err(why) if !stops(&why) => in_parts(body, &checked, why, false, parts),
         swept => swept,
     }
 }
@@ -127,7 +191,13 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
 /// ([`Motion::half_turns`]), the parts united; `why`, the refusal of the whole, where a part or
 /// their union does not build. With `by_the_part` a part that is refused says why itself: a whole
 /// turn is refused as one, and less than one is no way round what stops a half.
-fn in_parts(body: &Body, motion: &Motion, why: Error, by_the_part: bool) -> Result<Body> {
+fn in_parts(
+    body: &Body,
+    motion: &Motion,
+    why: Error,
+    by_the_part: bool,
+    turned: Turned,
+) -> Result<Body> {
     let Some((part, count)) = motion.half_turns() else {
         return Err(why);
     };
@@ -138,7 +208,7 @@ fn in_parts(body: &Body, motion: &Motion, why: Error, by_the_part: bool) -> Resu
             placed.push(at.copy()?);
             carry(&at, &part)?;
         }
-        crate::session::map_parallel(placed, |b| swept_at_once(&b, &part))
+        crate::session::map_parallel(placed, |b| swept_at_once(&b, &part, turned))
     };
     let parts = match parts() {
         Err(e) if stops(&e) || (by_the_part && matches!(e, Error::Unsupported(_))) => {
@@ -167,8 +237,8 @@ fn carry(body: &Body, motion: &Motion) -> Result<()> {
 }
 
 /// [`swept_volume`] for a checked motion, taken whole.
-fn swept_at_once(body: &Body, motion: &Motion) -> Result<Body> {
-    match swept_by_faces(body, motion, true) {
+fn swept_at_once(body: &Body, motion: &Motion, turned: Turned) -> Result<Body> {
+    match swept_by_faces(body, motion, Some(turned)) {
         Err(e) if !stops(&e) => {
             // a ball turned about an axis through it: its faces are not sorted by the turn
             match ball_about_axis(body, motion) {
@@ -181,6 +251,22 @@ fn swept_at_once(body: &Body, motion: &Motion) -> Result<Body> {
     }
 }
 
+/// The centre and radius of `body` and how the axis of the turn `motion` passes through it, where
+/// it is a ball and the axis does ([`kernel::ball_through_axis`]).
+fn ball_on_axis(
+    body: &Body,
+    motion: &Motion,
+) -> Result<Option<([f64; 3], f64, kernel::BallOnAxis)>> {
+    if !matches!(motion, Motion::Turn { .. }) {
+        return Ok(None);
+    }
+    let (record, _) = body.to_record()?;
+    Ok(ball_of(&record).and_then(|(centre, radius)| {
+        let on = kernel::ball_through_axis(centre, radius, record.tolerance, motion)?;
+        Some((centre, radius, on))
+    }))
+}
+
 /// The swept volume of a ball turned about an axis that passes through it, put together as
 /// [`kernel::ball_through_axis`] shows it to be; `None` for any other body or motion.
 fn ball_about_axis(body: &Body, motion: &Motion) -> Result<Option<Body>> {
@@ -188,22 +274,19 @@ fn ball_about_axis(body: &Body, motion: &Motion) -> Result<Option<Body>> {
     let Motion::Turn { point, axis, angle } = *motion else {
         return Ok(None);
     };
-    let (record, _) = body.to_record()?;
-    let Some((centre, radius)) = ball_of(&record) else {
+    let Some((centre, radius, on)) = ball_on_axis(body, motion)? else {
         return Ok(None);
     };
-    let (ahead, behind, out, [top, bottom], [from, to]) =
-        match kernel::ball_through_axis(centre, radius, record.tolerance, motion) {
-            None => return Ok(None),
-            Some(kernel::BallOnAxis::Centred) => return body.copy().map(Some),
-            Some(kernel::BallOnAxis::Beside {
-                ahead,
-                behind,
-                out,
-                poles,
-                arc,
-            }) => (ahead, behind, out, poles, arc),
-        };
+    let (ahead, behind, out, [top, bottom], [from, to]) = match on {
+        kernel::BallOnAxis::Centred => return body.copy().map(Some),
+        kernel::BallOnAxis::Beside {
+            ahead,
+            behind,
+            out,
+            poles,
+            arc,
+        } => (ahead, behind, out, poles, arc),
+    };
     let section = [
         Curve::Line {
             start: top,
@@ -235,7 +318,7 @@ fn ball_about_axis(body: &Body, motion: &Motion) -> Result<Option<Body>> {
 pub fn swept_volume_direct(body: &Body, motion: &Motion) -> Result<Body> {
     let motion = motion.checked().map_err(refused)?;
     let read = rounds_read(body)?;
-    swept_by_faces(read.as_ref().unwrap_or(body), &motion, false)
+    swept_by_faces(read.as_ref().unwrap_or(body), &motion, None)
 }
 
 /// The union of `parts`, refused where it lost one (a point under each face of each part has to be
@@ -258,12 +341,22 @@ fn whole_union(parts: Vec<Body>) -> Result<Body> {
 }
 
 /// [`swept_volume`] from the body's faces, for a checked motion, with the other ways round to it
-/// (`other_ways`) or without.
-fn swept_by_faces(body: &Body, motion: &Motion, other_ways: bool) -> Result<Body> {
+/// (`other_ways`, and whether a turn or a screw takes [`another_way`]) or without.
+fn swept_by_faces(body: &Body, motion: &Motion, other_ways: Option<Turned>) -> Result<Body> {
     let (cut, traced) = cut_at_characteristics(body, motion)?;
-    let swept = swept_from_cut(body, &cut, motion, false).or_else(|e| {
-        if !other_ways || stops(&e) {
+    let from_faces = match other_ways {
+        Some(Turned::Only) => Err(Error::Unsupported(NOT_JOINED)),
+        _ => swept_from_cut(body, &cut, motion, false),
+    };
+    let swept = from_faces.or_else(|e| {
+        let Some(turned) = other_ways else {
             return Err(e);
+        };
+        if stops(&e) {
+            return Err(e);
+        }
+        if matches!(turned, Turned::Only) {
+            return another_way(body, &cut, motion);
         }
         // a turn's folded walls on their spheres, whatever the refusal: a fold can fail anywhere
         match swept_with_spheres(body, &cut, motion) {
@@ -279,6 +372,10 @@ fn swept_by_faces(body: &Body, motion: &Motion, other_ways: bool) -> Result<Body
             Ok(None) | Err(_) => {}
         }
         if !unjoined(&e) {
+            return Err(e);
+        }
+        if let (Turned::Refused(noted), false) = (turned, matches!(motion, Motion::Slide { .. })) {
+            noted.store(true, Ordering::Relaxed);
             return Err(e);
         }
         match another_way(body, &cut, motion) {
@@ -439,37 +536,74 @@ fn named(e: Error) -> Error {
     }
 }
 
-/// The swept volume of `body` under a slide whose parts did not join, by the other ways round to
-/// the same solid: its halves' ([`in_halves`]), then the slide taken back from where it ends,
-/// whole and in halves. A tool sweeps the same points either way, and going back it is the faces
-/// behind that are swept: a torus with its seam on the one side has none on the other. Last, the
-/// slide as it is with one prism for the faces side by side on one surface ([`fronts_together`]).
+/// The swept volume of `body` under a motion whose parts did not join, by the other ways round to
+/// the same solid: the halves a slide's body is cut into ([`in_halves`]), then the motion taken
+/// back from where it ends ([`Motion::back`]), whole and in halves, and for a turn or a screw then
+/// in two halves of the motion ([`in_two`]). A tool sweeps the same points either way, and going
+/// back it is the faces behind that are swept: a torus with its seam on the one side has none on
+/// the other, and a wall that leaves a turned box's side at so small an angle that the union loses
+/// the sliver between them is not one of the walls the way back unites. Last, a slide as it is
+/// with one prism for the faces side by side on one surface ([`fronts_together`]).
 ///
 /// `cut` is `body` cut at its characteristics.
 ///
 /// # Errors
-/// [`Error::Unsupported`] for a turn or a screw; those of the last way tried.
+/// Those of the last way tried. [`Error::Unsupported`] ([`NOT_JOINED`]) at once for a ball turned
+/// about an axis through it: each way costs several unions, and [`ball_about_axis`], which comes
+/// next, needs none of them.
 fn another_way(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
-    let &Motion::Slide { by } = motion else {
+    if ball_on_axis(body, motion)?.is_some() {
         return Err(Error::Unsupported(NOT_JOINED));
-    };
+    }
     match in_halves(body, cut, motion) {
         Err(e) if !stops(&e) => {}
         swept => return swept,
     }
     let ended = body.copy()?;
-    ended.transform(&crate::affine::translation(by)?)?;
-    let back = Motion::Slide {
-        by: kernel::slide_onto(by, [0.0; 3]),
-    };
+    carry(&ended, motion)?;
+    let back = motion.back();
     let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
     match swept_from_cut(&ended, &ended_cut, &back, false) {
         Err(e) if !stops(&e) => {}
         swept => return swept,
     }
+    if !matches!(motion, Motion::Slide { .. }) {
+        return in_two(body, cut, motion);
+    }
     match in_halves(&ended, &ended_cut, &back) {
         Err(e) if !stops(&e) => with_fronts_together(cut, motion),
         swept => swept,
+    }
+}
+
+/// The swept volume of `body` under a turn or a screw as the union of what each half of the
+/// motion sweeps ([`Motion::half`]), the first of them made there or taken back.
+///
+/// `cut` is `body` cut at its characteristics: where the boundary moves along itself does not
+/// depend on how far the motion goes.
+///
+/// # Errors
+/// Those of [`swept_from_cut`] and [`whole_union`], and [`Error::Unsupported`] ([`NOT_JOINED`])
+/// for a union that [`bounds_the_sweep`] does not pass.
+fn in_two(body: &Body, cut: &Body, motion: &Motion) -> Result<Body> {
+    let half = motion.half();
+    let first = match swept_from_cut(body, cut, &half, false) {
+        Err(e) if !stops(&e) => {
+            let ended = body.copy()?;
+            carry(&ended, &half)?;
+            let back = half.back();
+            let (ended_cut, _) = cut_at_characteristics(&ended, &back)?;
+            swept_from_cut(&ended, &ended_cut, &back, false)?
+        }
+        first => first?,
+    };
+    let second = first.copy()?;
+    carry(&second, &half)?;
+    let swept = whole_union(vec![first, second])?;
+    if bounds_the_sweep(&swept, cut, motion)? {
+        Ok(swept)
+    } else {
+        Err(Error::Unsupported(NOT_JOINED))
     }
 }
 
@@ -2757,7 +2891,8 @@ pub fn screw_cut(stock: &Body, tool: &Body, motion: &Motion) -> Result<Body> {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         _ => {}
     }
-    let swept = match swept_volume(tool, motion) {
+    // (the caller does the whole cut again without added crossings, so not the sweep alone here)
+    let swept = match swept_whole(tool, motion, Err(&Skipped::default())) {
         Ok(swept) => swept,
         // where neither builds: a tool of flat faces gives the shadow route's error (that route
         // was always its), any other tool the swept volume's

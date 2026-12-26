@@ -3664,6 +3664,218 @@ fn a_box_with_an_edge_on_the_axis_is_turned() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// What a box from `corner` of `size` passes through as it turns by `angle` about `axis`
+/// through the origin. A ring about the axis lies in the box over a few arcs, each found from the
+/// planes of the box's six faces, and the turn carries each arc on by `angle` or up to the next.
+/// Counted at the middles of 500 by 500 rings.
+#[allow(clippy::disallowed_methods)] // the volume to compare with, not ops computing it
+fn box_turned(corner: [f64; 3], size: [f64; 3], axis: [f64; 3], angle: f64) -> f64 {
+    const RINGS: usize = 500;
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let unit = |a: [f64; 3]| a.map(|x| x / dot(a, a).sqrt());
+    let axis = unit(axis);
+    let aside = if axis[0].abs() < 0.8 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = unit(cross(axis, aside));
+    let w = cross(axis, u);
+    let corners = (0..8_usize)
+        .map(|i| std::array::from_fn(|k| corner[k] + if i >> k & 1 == 1 { size[k] } else { 0.0 }));
+    let (mut low, mut high, mut far) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    for p in corners {
+        let z = dot(p, axis);
+        (low, high) = (low.min(z), high.max(z));
+        far = far.max((dot(p, p) - z * z).max(0.0).sqrt());
+    }
+    let (dz, dr) = ((high - low) / RINGS as f64, far / RINGS as f64);
+    let mut volume = 0.0;
+    for i in 0..RINGS {
+        let z = low + (i as f64 + 0.5) * dz;
+        for j in 0..RINGS {
+            let r = (j as f64 + 0.5) * dr;
+            // each face's plane keeps the part of the ring with cos(f - at) <= most
+            let mut planes = Vec::with_capacity(6);
+            for k in 0..3 {
+                let (reach, at) = (r * (u[k] * u[k] + w[k] * w[k]).sqrt(), w[k].atan2(u[k]));
+                planes.push((at, (corner[k] + size[k] - axis[k] * z) / reach));
+                planes.push((at + PI, (axis[k] * z - corner[k]) / reach));
+            }
+            let inside = |f: f64| planes.iter().all(|&(at, most)| (f - at).cos() <= most);
+            let mut ends: Vec<f64> = planes
+                .iter()
+                .filter(|(_, most)| most.abs() < 1.0)
+                .flat_map(|&(at, most)| [at + most.acos(), at - most.acos()])
+                .map(|f| f.rem_euclid(TAU))
+                .collect();
+            ends.sort_by(f64::total_cmp);
+            let Some(&first) = ends.first() else {
+                volume += if inside(0.0) { TAU * r } else { 0.0 };
+                continue;
+            };
+            ends.push(first + TAU);
+            // the arcs between the ends, in the box or out of it, begun with one that is in it
+            let mut arcs: Vec<(f64, bool)> = ends
+                .windows(2)
+                .map(|e| (e[1] - e[0], inside(0.5 * (e[0] + e[1]))))
+                .collect();
+            let Some(start) = arcs.iter().position(|a| a.1) else {
+                continue;
+            };
+            arcs.rotate_left(start);
+            let (mut covered, mut gap) = (0.0, 0.0);
+            for (length, within) in arcs {
+                if within {
+                    covered += length + angle.min(gap);
+                    gap = 0.0;
+                } else {
+                    gap += length;
+                }
+            }
+            volume += (covered + angle.min(gap)) * r;
+        }
+    }
+    volume * dz * dr
+}
+
+/// Six boxes turned about a line through the origin (solidcraft#38867, the issue's own first).
+/// A wall leaves the box or another wall there at so small an angle that the union of what the
+/// faces sweep keeps a dent up to some thousandths of a millimetre deep, or fails: such a solid is
+/// refused ([`a_torus_carried_along_a_line_leaves_no_bore_uncut`]'s lost half with it), and the
+/// turn is taken back from its end, or in two halves, which joins other walls.
+#[test]
+fn boxes_turned_about_a_slanting_line_are_whole() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    // the rings against a closed form first
+    let edge_on = box_turned([0.0; 3], [10.0, 6.0, 4.0], [0.0, 0.0, 1.0], FRAC_PI_2);
+    let closed = 4.0 * (60.0 + 0.5 * FRAC_PI_2 * 136.0);
+    assert!(
+        (edge_on - closed).abs() < 1e-3 * closed,
+        "{edge_on} {closed}"
+    );
+    for (corner, size, axis, turned) in [
+        (
+            [
+                -12.764_540_758_587_18,
+                -11.028_756_065_649_869,
+                -1.442_886_110_716_813_2,
+            ],
+            [
+                7.300_114_043_269_092,
+                4.230_659_524_801_819,
+                1.405_093_933_876_318_4,
+            ],
+            [
+                -0.131_421_414_443_095_3,
+                0.818_853_050_112_957_8,
+                -0.021_558_355_305_555_97,
+            ],
+            90.0,
+        ),
+        (
+            [
+                -9.334_472_253_434_594,
+                6.895_196_447_815_625,
+                6.384_203_531_973_789,
+            ],
+            [
+                3.851_427_276_897_622_3,
+                2.005_724_537_134_195_6,
+                6.166_088_097_616_097,
+            ],
+            [0.046_915_957_401_878_35, -0.050_331_023_026_461_8, 1.0],
+            179.96,
+        ),
+        (
+            [
+                -14.093_994_760_898_847,
+                -2.554_046_654_206_832_3,
+                -0.297_155_969_600_302_3,
+            ],
+            [
+                5.679_648_143_243_167,
+                5.277_531_832_554_253,
+                5.433_827_122_421_618,
+            ],
+            [
+                -0.127_947_969_366_022_82,
+                0.486_940_362_478_139_2,
+                0.134_700_313_888_184_6,
+            ],
+            60.0,
+        ),
+        (
+            [
+                -9.211_189_676_014_296,
+                6.971_410_633_083_444,
+                3.978_032_201_959_589_3,
+            ],
+            [
+                5.031_856_633_820_712,
+                4.244_883_402_332_253,
+                3.426_126_201_916_686,
+            ],
+            [1.0, 0.011_515_687_318_258_961, 0.011_163_889_705_517_738],
+            90.0,
+        ),
+        (
+            [
+                -0.096_192_490_743_801_43,
+                -12.612_125_447_736_803,
+                0.299_340_199_170_780_25,
+            ],
+            [
+                6.233_331_554_822_596,
+                3.868_787_701_324_823,
+                1.016_143_209_881_897_2,
+            ],
+            [0.067_731_285_961_286_73, -1.0, 0.019_141_121_528_576_832],
+            150.0,
+        ),
+        (
+            [
+                9.747_713_257_299_264,
+                9.934_676_886_866_374,
+                -13.103_333_447_185_017,
+            ],
+            [
+                5.943_610_035_152_534,
+                7.193_481_896_348_399,
+                7.999_377_846_468_095,
+            ],
+            [
+                -0.993_027_530_701_971_1,
+                0.460_704_474_278_549_3,
+                -0.357_779_681_461_376_5,
+            ],
+            60.0,
+        ),
+    ] {
+        let expected = box_turned(corner, size, axis, degrees(turned));
+        let motion = Motion::Turn {
+            point: [0.0; 3],
+            axis,
+            angle: degrees(turned),
+        };
+        let made = swept_volume(&make_box(corner, size).unwrap(), &motion)
+            .map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+        println!("{corner:?}: {made:?}, expected {expected}");
+        if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-3 * expected) {
+            wrong.push((corner, made, expected));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Two four-sided prisms with a side a hair off the axis, and off it by more than the tolerance:
 /// that side sweeps a wall of its own, and is not taken for one on the axis.
 ///

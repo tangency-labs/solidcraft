@@ -357,6 +357,55 @@ impl Motion {
                 <= SMALL * (pitch * angle).abs()
     }
 
+    /// The first half of the motion; done twice, one after the other, it is the whole.
+    #[must_use]
+    pub fn half(&self) -> Motion {
+        match *self {
+            Motion::Slide { by } => Motion::Slide { by: mul(by, 0.5) },
+            Motion::Turn { point, axis, angle } => Motion::Turn {
+                point,
+                axis,
+                angle: 0.5 * angle,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => Motion::Screw {
+                point,
+                axis,
+                angle: 0.5 * angle,
+                rise: 0.5 * rise,
+            },
+        }
+    }
+
+    /// The motion taken back: from where this one ends to where it starts, along the same paths.
+    #[must_use]
+    pub fn back(&self) -> Motion {
+        let against = |v: V| mul(v, -1.0);
+        match *self {
+            Motion::Slide { by } => Motion::Slide { by: against(by) },
+            Motion::Turn { point, axis, angle } => Motion::Turn {
+                point,
+                axis: against(axis),
+                angle,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => Motion::Screw {
+                point,
+                axis: against(axis),
+                angle,
+                rise,
+            },
+        }
+    }
+
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
     ///
@@ -3457,6 +3506,39 @@ mod tests {
             piece(1e-9, 0.0, Some(3), Some(1)),
         ];
         assert_eq!(link_shadow_pieces(&near), None);
+    }
+
+    /// The way back carries where a motion ends to where it starts through the same points, and two
+    /// halves of it are the whole.
+    #[test]
+    fn a_motion_taken_back_and_in_halves() {
+        let (point, axis) = ([1.0, -2.0, 0.5], unit([0.3, -0.5, 0.8]).unwrap());
+        let p = [4.0, 1.0, -2.0];
+        for motion in [
+            Motion::Slide {
+                by: [1.0, 2.0, 3.0],
+            },
+            Motion::Turn {
+                point,
+                axis,
+                angle: 1.1,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle: 1.1,
+                rise: 0.7,
+            },
+        ] {
+            let end = motion.at(p, 1.0);
+            for t in [0.0, 0.3, 0.5, 1.0] {
+                let off = sub(motion.back().at(end, t), motion.at(p, 1.0 - t));
+                assert!(norm(off) < 1e-13, "{motion:?} {t}: {off:?}");
+            }
+            let half = motion.half();
+            let off = sub(half.at(half.at(p, 1.0), 1.0), end);
+            assert!(norm(off) < 1e-13, "{motion:?}: {off:?}");
+        }
     }
 
     /// Which faces of a torus face nowhere toward its axis, by its own angles: a round (the
