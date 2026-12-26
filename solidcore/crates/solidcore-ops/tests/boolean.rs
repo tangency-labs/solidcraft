@@ -7628,12 +7628,12 @@ fn cylinders_crossing_by_a_hair_beside_a_seam_build() {
         failed.len(),
         failed.join("\n")
     );
-    // How many of each operation, overlap and share fail the check, 20 in all.
+    // How many of each operation, overlap and share fail the check, 19 in all.
     let still = [
         ("Union", 1e-4, 1.01, 4),
         ("Union", 1e-4, 1.02, 4),
         ("Union", 1e-4, -1.02, 4),
-        ("Union", 2.1e-5, 1.01, 2),
+        ("Union", 2.1e-5, 1.01, 1),
         ("Intersect", 1e-4, 0.98, 6),
     ];
     for (op, overlap, share, count) in still {
@@ -7641,7 +7641,7 @@ fn cylinders_crossing_by_a_hair_beside_a_seam_build() {
         let found = refused.iter().filter(of).count();
         assert_eq!(found, count, "{op}, overlap {overlap:e}, share {share}");
     }
-    assert_eq!(refused.len(), 20, "{refused:?}");
+    assert_eq!(refused.len(), 19, "{refused:?}");
 }
 
 /// The record's vertex nearest `corner`, its distance from the seam (`off_seam` of its
