@@ -127,25 +127,27 @@ fn a_rod_leaning_in_a_countersink_is_as_far_as_its_rim() {
 /// rounds run out on the way there, and at a small angle a rim is nearly as near as the lines.
 #[test]
 fn cones_with_crossed_axes_are_as_far_apart_as_their_sides() {
-    // Each narrows from radius 6 to 4 over its height of 10: at half height its radius is 5, and
-    // its flank leans in by 1 in 5.
+    // Each narrows from radius 6 by 1 in 5, to 4 at height 10 or on to its tip at 30: at height 5
+    // its radius is 5.
     let slant = 26f64.sqrt();
     for (z, x) in axes() {
         let y = z.cross(x);
         for turn in [0.0f64, 0.01, 0.1, 0.5, 1.5] {
             for gap in [1e-4, 1e-3, 0.5] {
-                // The cone's line nearest the other lies `turned` round z from x, its middle `up` z,
-                // the cone on the side `out` of it.
-                let beside = |turned: f64, up: f64, out: Vec3| {
+                // The cone's line nearest the other lies `turned` round z from x, its point at height
+                // 5 at `up` z, the cone on the side `out` of it.
+                let beside = |turned: f64, up: f64, out: Vec3, [top, height]: [f64; 2]| {
                     let (s, c) = turned.det_sin_cos();
                     let line = x * c + y * s;
                     let axis = (line * 5.0 - out) * (1.0 / slant);
                     let to_axis = (out * 5.0 + line) * (1.0 / slant);
-                    cone(z * up + (to_axis - axis) * 5.0, axis, [6.0, 4.0], 10.0)
+                    cone(z * up + (to_axis - axis) * 5.0, axis, [6.0, top], height)
                 };
                 // Turned on from x, so that no edge of either lies along its nearest line.
-                let (a, b) = (beside(0.7, 0.0, z * -1.0), beside(0.7 + turn, gap, z));
-                assert_apart(&a, &b, gap, &format!("cones crossed by {turn}, {gap} apart"));
+                for (one, other) in [([4.0, 10.0], [4.0, 10.0]), ([0.0, 30.0], [4.0, 10.0]), ([0.0, 30.0], [0.0, 30.0])] {
+                    let (a, b) = (beside(0.7, 0.0, z * -1.0, one), beside(0.7 + turn, gap, z, other));
+                    assert_apart(&a, &b, gap, &format!("cones of {one:?} and {other:?} crossed by {turn}, {gap} apart"));
+                }
             }
         }
     }

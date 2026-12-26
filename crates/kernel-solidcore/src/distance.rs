@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 
 use cad_geom::UnitVec3;
 use cad_geom::facing::{Core, Spine, same_way_round};
+use cad_geom::helix::axial_extent;
 use cad_geom::least::{dips, left_to_fall};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -399,15 +400,13 @@ fn along_spine(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature) -
 /// The balls face `i` of `s` is the outside of, as far along its axis as the face goes.
 fn spine_of(s: &DistanceShape, i: usize) -> Option<Spine> {
     let surface = s.surface(i)?;
+    // The face lies between its parameters' corners. A corner without a normal is at the apex.
     let heights = |from: Vec3, axis: UnitVec3| {
-        let of_face = s.mesh.triangles.iter().zip(&s.mesh.tri_face).filter(|(_, face)| **face as usize == i);
-        let corners = of_face.flat_map(|(corners, _)| corners).filter_map(|&c| s.mesh.positions.get(c as usize));
-        let (lo, hi) = corners.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
-            let p = s.mesh_transform.map_or(p, |m| apply_point(&m, p));
-            let h = (p - from).dot(axis.vec());
-            (lo.min(h), hi.max(h))
+        let corners = s.body.with_trimmed_face(i, |face| {
+            let [[u0, u1], [v0, v1]] = face.uv_bounds();
+            [[u0, v0], [u1, v0], [u0, v1], [u1, v1]].map(|uv| face.sample(uv).map_or(from.into(), |at| at.point))
         });
-        (lo < hi).then_some([lo, hi])
+        axial_extent(from.into(), axis.vec().into(), &corners.ok()??)
     };
     match surface {
         FaceSurface::Cylinder { origin, axis, radius } => Some(Spine::of_cylinder(origin, axis, radius, heights(origin, axis)?)),
