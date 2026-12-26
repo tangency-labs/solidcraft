@@ -135,6 +135,7 @@ mod carry_on;
 mod consume;
 mod exact_round;
 mod fill_past_flat;
+mod over_bites;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -150,6 +151,7 @@ pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
 };
+pub use over_bites::{bites_ordered, blend_over_bites, Bites, OverBites, PrismOf};
 pub use past_voids::with_voids_kept;
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,

@@ -1714,13 +1714,33 @@ fn c2_sort_points(
     let srf = c2_srf_index(which_surf)?;
     let approx_tol_3d = ops.solver().approx_tol_3d;
 
+    // Not upstream (tangency-labs/solidcraft#41110): the trim curve is in the parameters of the
+    // edge use's own face. On a rail rolled onto the face or the edge beyond, the points' UV is
+    // the rolled support's, whose axes and origin are its own: dropped to the trim curve they
+    // came out in any order, the round's end before its start. There the ball's centre is
+    // dropped to the edge itself.
+    let rolled = ops
+        .solver()
+        .rolled_faces
+        .get(which_surf)
+        .is_some_and(Option::is_some);
+    let onto = if rolled {
+        st.edge_curve.clone()
+    } else {
+        pass.uv_curve.clone()
+    };
+
     let d_scale = st.ivl.min().abs() + st.ivl.max().abs() + 1.0;
     // sProjParams
     let mut proj_params: Vec<f64> = Vec::new();
     for &r in &pass.all {
         let uv = st.store.get(cx.fillets, r)?.uv_pos(srf);
         // SmPoint3d sUVPnt(sUV): z = 0
-        let uv_pnt = Point3::new(uv.x, uv.y, 0.0);
+        let uv_pnt = if rolled {
+            st.store.get(cx.fillets, r)?.curve_pv[0]
+        } else {
+            Point3::new(uv.x, uv.y, 0.0)
+        };
 
         // skip points set to -SM_BIG_DOUBLE (upstream's comment says the sort marks
         // them so, but the mark goes to m_dCurveParameter: kept as written)
@@ -1729,7 +1749,7 @@ fn c2_sort_points(
         }
 
         // drop the UV point to pUVCurveFilletedEdge: dT = the drop parameter
-        let solutions = pass.uv_curve.global_point_solve::<NoObject>(
+        let solutions = onto.global_point_solve::<NoObject>(
             cx.k,
             &st.ivl,
             SolverOperation::Minimize,
@@ -1748,7 +1768,7 @@ fn c2_sort_points(
         // a drop to the edge's end point may lie beyond it (the edge needs extending):
         // drop to the tangent extension line instead
         if st.ivl.is_value_on_boundary(t, EFF_ZERO).0 {
-            let pv = pass.uv_curve.evaluate(cx.k, t, 1, true, false)?;
+            let pv = onto.evaluate(cx.k, t, 1, true, false)?;
             let p0 = *pv
                 .first()
                 .ok_or_else(|| invalid("short curve evaluation"))?;
@@ -2224,6 +2244,40 @@ mod tests_c2 {
             assert_eq!(cp, if marked { -BIG_DOUBLE } else { 0.5 }, "point {i}");
         }
         assert!(c2_sort_points(&mut fs, &mut cx, &mut st, 2, &pass).is_err());
+    }
+
+    /// solidcraft#41110: a rolled rail's points are named in the rolled support's own UV, here
+    /// running against the trim curve's; they are sorted by where the ball's centres stand
+    /// along the edge.
+    #[test]
+    fn a_rolled_rail_s_points_are_sorted_along_the_edge_itself() {
+        let k = Kernel::default();
+        let mut fs = solver(&k, 1e-6);
+        fs.solver_mut().rolled_faces = [Some(crate::topology::FaceId::from_index(0)), None];
+        let mut target = Brep::new();
+        let mut fillets = FilletBrep::new();
+        let mut cx = Cx {
+            k: &k,
+            target: &mut target,
+            fillets: &mut fillets,
+            solvers: GeometrySolvers::Indexed(&[]),
+            error_info: None,
+        };
+        let (mut st, refs) = state(&[(0.9, 0.5), (0.5, 0.5), (0.1, 0.5)]);
+        for (r, x) in refs.iter().zip([0.1, 0.5, 0.9]) {
+            let at = Point3::new(x, 2.0, 2.0);
+            st.store.get_mut(cx.fillets, *r).unwrap().curve_pv[0] = at;
+        }
+        let pass = SurfPass {
+            uv_curve: uv_line(),
+            all: refs.clone(),
+        };
+        c2_sort_points(&mut fs, &mut cx, &mut st, 0, &pass).unwrap();
+        assert_eq!(st.tsect_pnts, refs);
+        // the other rail is on its own face: its UV is the trim curve's
+        st.tsect_pnts.clear();
+        c2_sort_points(&mut fs, &mut cx, &mut st, 1, &pass).unwrap();
+        assert_eq!(st.tsect_pnts, vec![refs[2], refs[1], refs[0]]);
     }
 
     #[test]
