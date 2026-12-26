@@ -2200,6 +2200,12 @@ impl FitKind {
     }
 }
 
+/// `at` with what is rounding only (3.7e-16) as 0, so that it does not read as a coordinate or as
+/// -0.000 in a message.
+fn near_zero(at: [f64; 3]) -> [f64; 3] {
+    at.map(|c| if c.abs() < 1e-9 { 0.0 } else { c })
+}
+
 impl std::fmt::Display for Error {
     #[allow(deprecated)] // the status variant displays as before
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2469,18 +2475,18 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
-            Error::BandFeatureLost { kind, at: [x, y, z] } => {
-                let what = kind.name();
+            Error::BandFeatureLost { kind, at } => {
+                let ([x, y, z], what) = (near_zero(*at), kind.name());
                 write!(
                     f,
-                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                    "the round would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: round it smaller, or make the {what} after the round"
                 )
             }
-            Error::ChamferFeatureLost { kind, at: [x, y, z] } => {
-                let what = kind.name();
+            Error::ChamferFeatureLost { kind, at } => {
+                let ([x, y, z], what) = (near_zero(*at), kind.name());
                 write!(
                     f,
-                    "the chamfer would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: chamfer it smaller, or make the {what} after the chamfer"
+                    "the chamfer would remove the {what} inside its band at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: chamfer it smaller, or make the {what} after the chamfer"
                 )
             }
             Error::Cancelled => write!(f, "cancelled"),

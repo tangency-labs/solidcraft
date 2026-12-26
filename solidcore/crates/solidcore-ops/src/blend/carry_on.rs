@@ -113,7 +113,7 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn closed(&self, b: Self::Body) -> Result<Self::Body, Self::Error>;
-    /// Whether `joined` (`body` with its blend) keeps every pin and hole beside the edge
+    /// Whether `joined` (`body` with its blend) keeps what stands beside the edge
     /// ([`super::lost_beside`]): the blend on the carried-on body is not asked, since the slab
     /// closes holes that are open again in `joined`.
     ///
