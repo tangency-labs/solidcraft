@@ -155,6 +155,8 @@ pub(super) fn over<T>(
             Err(_) => {}
         }
     }
+    // (nor is its code that of a call the attempts above failed in)
+    crate::session::failure_back((None, None));
     Err(Error::ChamferFeatureLost {
         kind: lost.kind,
         at: [lost.at.x, lost.at.y, lost.at.z],
