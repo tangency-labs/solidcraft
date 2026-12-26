@@ -724,9 +724,15 @@ impl Curve {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, 0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Curve::snapshot_copy`] of a curve whose nesting the caller has checked
+    /// (`Surface::check_curve_evaluation_copy_depth`).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
     }
 
     /// Exact recursive copy after the caller validates the complete geometry graph.
@@ -4146,6 +4152,9 @@ pub struct CcGlobalSolver<'t, O> {
     pub kernel: Option<&'t Kernel>,
     /// Best feasible distance of a rejected projected-minimum candidate.
     pub(super) rejected_projected_distance: f64,
+    /// How near zero a surface projected crossing must solve; `None`: within the
+    /// search tolerance.
+    pub(super) crossing_accuracy: Option<f64>,
 }
 
 impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
@@ -4164,6 +4173,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             curves: None,
             kernel: None,
             rejected_projected_distance: f64::INFINITY,
+            crossing_accuracy: None,
         }
     }
 

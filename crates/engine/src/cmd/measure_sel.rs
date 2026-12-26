@@ -1233,7 +1233,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         described.push(describe(s, &world, x).ok_or_else(|| match (missing_point(&world, x), freeform_curve(s, &world, x)) {
             (Some(why), _) => bad(cmd, why),
             (None, Some(kind)) => bad(cmd, format!("this sketch {kind} can't be measured: its exact length can't be found")),
-            (None, None) => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            (None, None) => match x {
+                Sel::Body { name } if world.body(name).is_none() => bad(cmd, format!("no body named '{name}'")),
+                _ => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            },
         })?);
     }
     let is_axis = |i: usize| matches!(sels.get(i), Some(Sel::Axis { .. }));
@@ -1250,6 +1253,15 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     if described.len() > 2 {
         out.spacing = Some(spacing(cmd, &described)?);
     }
+    let moments = |face: &Item, along: Option<Vec3>| match (&face.exact, face.shape) {
+        (Some(Exact::Faces { body, faces }), Shape::Plane { .. }) => super::measure_moments::of_face(world.body(body)?, faces, along),
+        _ => None,
+    };
+    out.area_moments = match described.as_slice() {
+        [face] => moments(face, None),
+        [face, Item { shape: Shape::Line { a, b }, .. }] | [Item { shape: Shape::Line { a, b }, .. }, face] => moments(face, Some(*b - *a)),
+        _ => None,
+    };
     if let [one] = described.as_slice() {
         let copy = |k: &str| one.json.get(k).cloned();
         out.diameter = copy("diameter");
