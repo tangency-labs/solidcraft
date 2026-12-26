@@ -117,11 +117,38 @@ pub fn entity_of_notification_key(namespace: u32, key: ObjectKey) -> Option<(boo
     Some((other, entity))
 }
 
+/// Snapshot pre-existing `Caller` keys on `b` that happen to match
+/// `notification_key(namespace, other, entity)` so [`adopt_namespace_owners_preserving`]
+/// does not mistake them for merge-written keys and clear them.
+pub(crate) fn snapshot_caller_namespace_keys(
+    b: &Brep,
+    namespace: u32,
+    other: bool,
+) -> BTreeSet<EntityRef> {
+    if b.naming() != crate::topology::NamingScheme::Caller {
+        return BTreeSet::new();
+    }
+    let mut preserved = BTreeSet::new();
+    for (&entity, &key) in b.geometry_owner_keys() {
+        let merged = notification_key(namespace, other, entity);
+        let matches = match entity {
+            EntityRef::Edge(_) => key.key == merged.key && key.type_code == merged.type_code,
+            EntityRef::Face(_) | EntityRef::Edgeuse(_) => key == merged,
+            _ => false,
+        };
+        if matches {
+            preserved.insert(entity);
+        }
+    }
+    preserved
+}
+
 /// Hands the geometry a merge made under the adapter's namespace back to the B-rep's
 /// own naming: a face's surface (an edge's curve) owned under that face's (edge's)
 /// [`notification_key`] in `namespace` is the record's own geometry (upstream's owner
-/// is the record), so it takes the record's name in `b`'s recorded scheme
-/// ([`Brep::owner_identity`]: notification or arena identity, or a caller's recorded
+/// is the record), so any expired merge-namespace entry recorded in `geometry_owner_keys`
+/// is cleared first and it takes the record's name in `b`'s recorded scheme
+/// ([`Brep::owner_identity`]: notification or arena identity, or a pre-existing caller
 /// key) and the face's tolerance is re-recorded on it. An edge use's UV trim curve
 /// owned under the edge use's key likewise takes the edge use's name (upstream's owner
 /// is the edge use; `SmEdgeuse::AssertValid` test #6). Called when the namespace ends
@@ -132,23 +159,30 @@ pub fn entity_of_notification_key(namespace: u32, key: ObjectKey) -> Option<(boo
 ///
 /// [`SolidError::NotFound`] for a dangling record (none in practice).
 pub fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Result<()> {
+    adopt_namespace_owners_preserving(b, namespace, other, &BTreeSet::new())
+}
+
+pub(crate) fn adopt_namespace_owners_preserving(
+    b: &mut Brep,
+    namespace: u32,
+    other: bool,
+    preserved_caller_keys: &BTreeSet<EntityRef>,
+) -> Result<()> {
     use crate::topology::NamingScheme;
-    let name = |e: EntityRef| -> Option<ObjectRef> {
-        match b.naming() {
-            NamingScheme::Unknown => None,
-            _ => Some(b.owner_identity(e)),
+    let naming = b.naming();
+    if naming == NamingScheme::Unknown {
+        return Ok(());
+    }
+    let faces = bp::faces(b, None)?;
+    let edges = bp::edges(b, None)?;
+    for f in faces {
+        let entity = EntityRef::Face(f);
+        let merged = notification_key(namespace, other, entity);
+        if !preserved_caller_keys.contains(&entity) && b.geometry_owner_key(entity) == Some(merged)
+        {
+            b.set_geometry_owner_key(entity, None);
         }
-    };
-    let faces: Vec<(FaceId, ObjectRef)> = bp::faces(b, None)?
-        .into_iter()
-        .filter_map(|f| name(EntityRef::Face(f)).map(|n| (f, n)))
-        .collect();
-    let edges: Vec<(EdgeId, ObjectRef)> = bp::edges(b, None)?
-        .into_iter()
-        .filter_map(|e| name(EntityRef::Edge(e)).map(|n| (e, n)))
-        .collect();
-    for (f, own) in faces {
-        let merged = notification_key(namespace, other, EntityRef::Face(f));
+        let own = b.owner_identity(entity);
         let adopted = b.face_mut(f)?.surface.as_mut().is_some_and(|surface| {
             let matched = surface.owner() == Some(merged);
             if matched {
@@ -157,12 +191,20 @@ pub fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Resu
             matched
         });
         if adopted {
-            b.set_geometry_owner_key(EntityRef::Face(f), Some(own));
+            b.set_geometry_owner_key(entity, Some(own));
             b.sync_face_surface_tolerance(f)?;
         }
     }
-    for (e, own) in edges {
-        let merged = notification_key(namespace, other, EntityRef::Edge(e));
+    for e in edges {
+        let entity = EntityRef::Edge(e);
+        let merged = notification_key(namespace, other, entity);
+        if !preserved_caller_keys.contains(&entity)
+            && b.geometry_owner_key(entity)
+                .is_some_and(|o| o.key == merged.key && o.type_code == merged.type_code)
+        {
+            b.set_geometry_owner_key(entity, None);
+        }
+        let own = b.owner_identity(entity);
         let adopted = b.edge_mut(e)?.curve.as_mut().is_some_and(|curve| {
             let matched = curve.owner().map(|o| o.key) == Some(merged.key)
                 && curve.owner().map(|o| o.type_code) == Some(merged.type_code);
@@ -172,23 +214,35 @@ pub fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Resu
             matched
         });
         if adopted {
-            b.set_geometry_owner_key(EntityRef::Edge(e), Some(own));
+            b.set_geometry_owner_key(entity, Some(own));
         }
     }
     // An edge use's UV trim curve is owned by the edge use (`SmEdgeuse` test #6); one
     // the merge set under the namespace takes the edge use's own name
     // ([`Brep::owner_identity`]: its notification identity under the notification and
     // arena schemes, its recorded key or else that identity under a caller's).
-    if b.naming() != NamingScheme::Unknown {
-        let uses: Vec<_> = b.edgeuses().iter().map(|(id, _)| id).collect();
-        for eu in uses {
-            let merged = notification_key(namespace, other, EntityRef::Edgeuse(eu));
-            let own = b.owner_identity(EntityRef::Edgeuse(eu));
-            if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
-                if trim.owner() == Some(merged) {
+    let uses: Vec<_> = b.edgeuses().iter().map(|(id, _)| id).collect();
+    for eu in uses {
+        let entity = EntityRef::Edgeuse(eu);
+        let merged = notification_key(namespace, other, entity);
+        if !preserved_caller_keys.contains(&entity) && b.geometry_owner_key(entity) == Some(merged)
+        {
+            b.set_geometry_owner_key(entity, None);
+        }
+        let own = b.owner_identity(entity);
+        let adopted = b
+            .edgeuse_mut(eu)?
+            .uv_trim_curve
+            .as_mut()
+            .is_some_and(|trim| {
+                let matched = trim.owner() == Some(merged);
+                if matched {
                     trim.set_owner(Some(own), None);
                 }
-            }
+                matched
+            });
+        if adopted {
+            b.set_geometry_owner_key(entity, Some(own));
         }
     }
     Ok(())
@@ -278,6 +332,17 @@ impl Drop for GeometryOwnerScope<'_, '_> {
     }
 }
 
+/// How `TopologyCopy` handles surface attributes on copied faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SurfaceAttributes {
+    /// Copy surface attributes by `surface.owner()` (used by caller-store merges for `SURFACEMAP`).
+    ByOwner,
+    /// Do not copy surface attributes by `surface.owner()` (used by `DependencyMerge::carrying_attributes`,
+    /// which seeds a private entity-keyed store where a foreign `surface.owner()` could collide with
+    /// a primary entity key).
+    Disabled,
+}
+
 /// The kernel adapter for the ported merge and topology-intersector stages.
 /// The canonical merge state owns the single shared face/edge/vertex mate store;
 /// notifications use `records` and the attributes supplied to each operation.
@@ -298,6 +363,8 @@ pub struct ManifoldKernelAdapter<'a> {
     /// those the face's mated edges share. A union leaves the failure to the radial-sector
     /// recovery of its callers.
     pub(crate) recheck_mated_regions: bool,
+    /// How `TopologyCopy` handles surface attributes on copied faces.
+    pub(crate) surface_attributes: SurfaceAttributes,
     intersector: TopologyIntersector<H>,
     curves: Vec<crate::curve::curve::Curve>,
     extra_curves: Vec<crate::curve::curve::Curve>,
@@ -434,6 +501,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             topology_deleted: false,
             constrain_mated_regions: false,
             recheck_mated_regions: false,
+            surface_attributes: SurfaceAttributes::ByOwner,
             keys,
             body_ids: match keys {
                 NotificationKeys::Namespace(n) => {
@@ -517,6 +585,11 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
         let _ = self.intersector.clear_existing_ssi();
     }
 
+    /// Disables copying surface attributes by `surface.owner()` (for `DependencyMerge::carrying_attributes`).
+    pub(crate) fn disable_surface_attributes(&mut self) {
+        self.surface_attributes = SurfaceAttributes::Disabled;
+    }
+
     fn with_topology_copy<T>(
         &mut self,
         attributes: &mut AttributeStore,
@@ -533,7 +606,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             edge_source_key: &|e| keys.object(true, EntityRef::Edge(e)),
             edge_destination_key: &|e| keys.object(false, EntityRef::Edge(e)),
             face_source_key: &|f| keys.object(true, EntityRef::Face(f)),
-            surface_attributes: true,
+            surface_attributes: self.surface_attributes == SurfaceAttributes::ByOwner,
             face_destination_key: &|f| keys.object(false, EntityRef::Face(f)),
         };
         action(&mut self.merge.intersector, &mut copy)
@@ -1272,7 +1345,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 edge_source_key: &|e| source_key(EntityRef::Edge(e)),
                 edge_destination_key: &|e| destination_key(EntityRef::Edge(e)),
                 face_source_key: &|f| source_key(EntityRef::Face(f)),
-                surface_attributes: true,
+                surface_attributes: self.surface_attributes == SurfaceAttributes::ByOwner,
                 face_destination_key: &|f| destination_key(EntityRef::Face(f)),
             };
             crate::topology::brep::p7::copy_faces_with_merge(
@@ -1491,7 +1564,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             edge_source_key: &edge_source,
             edge_destination_key: &edge_destination,
             face_source_key: &face_source,
-            surface_attributes: true,
+            surface_attributes: self.surface_attributes == SurfaceAttributes::ByOwner,
             face_destination_key: &face_destination,
         };
         p5::process_wires_and_shell_vertices_with_kernels(
@@ -1536,7 +1609,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             edge_source_key: &edge_source,
             edge_destination_key: &edge_destination,
             face_source_key: &face_source,
-            surface_attributes: true,
+            surface_attributes: self.surface_attributes == SurfaceAttributes::ByOwner,
             face_destination_key: &face_destination,
         };
         // New topology is made with the primary context; copies notify through the
@@ -3427,6 +3500,351 @@ mod tests {
                 res.is_err(),
                 "expected refusal when moved survivor ball reaches foreign vertex at -1e-4"
             );
+        }
+    }
+
+    #[test]
+    fn adopt_namespace_owners_clears_merge_keys_on_caller_body_and_keeps_caller_keys() {
+        use crate::curve::line::Line;
+        use crate::geom::extent1d::Extent1d;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::NamingScheme;
+        use crate::Point3;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        b.set_naming(NamingScheme::Caller);
+
+        let faces = bp::faces(&b, None).unwrap();
+        let kept_face = faces[0];
+        let new_face = faces[1];
+        let caller_key = ObjectRef {
+            key: ObjectKey(0xDEAD_BEEF),
+            type_code: 16002,
+        };
+        let merged_face = notification_key(0, false, EntityRef::Face(new_face));
+        b.set_geometry_owner_key(EntityRef::Face(kept_face), Some(caller_key));
+        b.face_mut(kept_face)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(caller_key));
+        b.set_geometry_owner_key(EntityRef::Face(new_face), Some(merged_face));
+        b.face_mut(new_face)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(merged_face));
+
+        let edges = bp::edges(&b, None).unwrap();
+        let new_edge = edges[0];
+        let merged_edge = notification_key(0, false, EntityRef::Edge(new_edge));
+        b.set_geometry_owner_key(EntityRef::Edge(new_edge), Some(merged_edge));
+        b.edge_mut(new_edge)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(merged_edge), None);
+
+        let eu = b.edgeuses().iter().next().unwrap().0;
+        let merged_eu = notification_key(0, false, EntityRef::Edgeuse(eu));
+        let mut trim = crate::curve::curve::Curve::from(
+            Line::create_line_segment(2, Vec3::ZERO, Vec3::X, None).unwrap(),
+        );
+        trim.set_owner(Some(merged_eu), None);
+        b.set_geometry_owner_key(EntityRef::Edgeuse(eu), Some(merged_eu));
+        b.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(trim);
+        let _ = Extent1d::from_min_max(0.0, 1.0);
+
+        adopt_namespace_owners(&mut b, 0, false).unwrap();
+
+        assert_eq!(
+            b.geometry_owner_key(EntityRef::Face(kept_face)),
+            Some(caller_key)
+        );
+        assert_eq!(
+            b.face(kept_face).unwrap().surface.as_ref().unwrap().owner(),
+            Some(caller_key)
+        );
+        let expected_face = Some(crate::topology::scheme_owner_identity(
+            NamingScheme::Caller,
+            EntityRef::Face(new_face),
+        ));
+        assert_eq!(
+            b.geometry_owner_key(EntityRef::Face(new_face)),
+            expected_face
+        );
+        assert_eq!(
+            b.face(new_face).unwrap().surface.as_ref().unwrap().owner(),
+            expected_face
+        );
+        let expected_edge = Some(crate::topology::scheme_owner_identity(
+            NamingScheme::Caller,
+            EntityRef::Edge(new_edge),
+        ));
+        assert_eq!(
+            b.geometry_owner_key(EntityRef::Edge(new_edge)),
+            expected_edge
+        );
+        assert_eq!(
+            b.edge(new_edge).unwrap().curve.as_ref().unwrap().owner(),
+            expected_edge
+        );
+        let expected_eu = Some(crate::topology::scheme_owner_identity(
+            NamingScheme::Caller,
+            EntityRef::Edgeuse(eu),
+        ));
+        assert_eq!(b.geometry_owner_key(EntityRef::Edgeuse(eu)), expected_eu);
+        assert_eq!(
+            b.edgeuse(eu)
+                .unwrap()
+                .uv_trim_curve
+                .as_ref()
+                .unwrap()
+                .owner(),
+            expected_eu
+        );
+    }
+
+    #[test]
+    fn boolean_union_keeps_caller_second_operand_face_attrs_when_surface_owner_collides() {
+        use std::collections::BTreeMap;
+
+        use crate::boolean::api_brep::boolean_union;
+        use crate::eval::vec::VecExt;
+        use crate::geom::attribute::{Attribute, AttributeValue, Behavior};
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::NamingScheme;
+        use crate::{Point2, Point3};
+
+        fn plane_key(
+            k: &Kernel,
+            surface: &crate::surface::surface::Surface,
+        ) -> (i64, i64, i64, i64) {
+            let p0 = surface.evaluate_point(k, Point2::ZERO).unwrap();
+            let pu = surface.evaluate_point(k, Point2::new(1.0, 0.0)).unwrap();
+            let pv = surface.evaluate_point(k, Point2::new(0.0, 1.0)).unwrap();
+            let raw = (pu - p0).cross(pv - p0).normalized().unwrap();
+            let sign = if raw.x.abs() > 1e-6 {
+                if raw.x < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            } else if raw.y.abs() > 1e-6 {
+                if raw.y < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                }
+            } else if raw.z < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            let n = raw * sign;
+            let d = p0.dot(n);
+            (
+                (n.x * 1e4).round() as i64,
+                (n.y * 1e4).round() as i64,
+                (n.z * 1e4).round() as i64,
+                (d * 1e4).round() as i64,
+            )
+        }
+
+        const ATTR_ID: u64 = ids::USER_1 + 99;
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut b = create_box(&mut k, Point3::new(10.0, 2.0, 2.0), 5.0, 5.0, 5.0).unwrap();
+        a.set_naming(NamingScheme::Caller);
+        b.set_naming(NamingScheme::Caller);
+
+        let mut expected = BTreeMap::new();
+        for (i, f) in a.face_list().to_vec().into_iter().enumerate() {
+            let pk = plane_key(&k, a.face(f).unwrap().surface.as_ref().unwrap());
+            let val = 100 + i as i64;
+            assert!(expected.insert(pk, val).is_none());
+            a.add_attribute(
+                EntityRef::Face(f),
+                Attribute::with_value(ATTR_ID, Behavior::Copy, AttributeValue::Long(val)),
+            )
+            .unwrap();
+        }
+        // Give `b`'s faces colliding namespace-0 primary owner keys on their surfaces, as an
+        // earlier union on a `Caller` body used to leave behind.
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let colliding = notification_key(0, false, EntityRef::Face(f));
+            b.set_geometry_owner_key(EntityRef::Face(f), Some(colliding));
+            b.face_mut(f)
+                .unwrap()
+                .surface
+                .as_mut()
+                .unwrap()
+                .set_owner(Some(colliding));
+            let pk = plane_key(&k, b.face(f).unwrap().surface.as_ref().unwrap());
+            let val = 200 + i as i64;
+            // Skip the coincident x=10 face shared with `a`.
+            expected.entry(pk).or_insert(val);
+            b.add_attribute(
+                EntityRef::Face(f),
+                Attribute::with_value(ATTR_ID, Behavior::Copy, AttributeValue::Long(val)),
+            )
+            .unwrap();
+        }
+        assert_eq!(expected.len(), 11);
+
+        let res = boolean_union(&mut k, a, b).unwrap();
+        assert_eq!(res.face_list().len(), 11);
+        let mut got = BTreeMap::new();
+        for &f in res.face_list() {
+            let pk = plane_key(&k, res.face(f).unwrap().surface.as_ref().unwrap());
+            let val = res
+                .find_attribute(EntityRef::Face(f), ATTR_ID)
+                .and_then(|a| match a.value() {
+                    AttributeValue::Long(v) => Some(*v),
+                    _ => None,
+                })
+                .expect("every surviving face must keep its attribute");
+            assert!(got.insert(pk, val).is_none());
+        }
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn boolean_union_preserves_preexisting_caller_key_matching_namespace_zero() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::curve::line::Line;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::NamingScheme;
+        use crate::{Point3, Vec3};
+
+        let mut k = Kernel::default();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut b = create_box(&mut k, Point3::new(10.0, 2.0, 2.0), 5.0, 5.0, 5.0).unwrap();
+        a.set_naming(NamingScheme::Caller);
+        b.set_naming(NamingScheme::Caller);
+
+        // Pick a face of `a` not on x=10 (x=0), one of its edges, and one of that edge's edgeuses,
+        // and assign each a legitimate pre-existing Caller key equal to notification_key(0, false, e).
+        let surviving_face = a
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                a.face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .unwrap()
+                    .evaluate_point(&k, crate::Point2::ZERO)
+                    .unwrap()
+                    .x
+                    < 0.1
+            })
+            .unwrap();
+        let surviving_edge =
+            crate::topology::topology_traverser::face_edges(&a, surviving_face).unwrap()[0];
+        let surviving_eu = a.edge(surviving_edge).unwrap().edgeuses[0];
+
+        let face_key = notification_key(0, false, EntityRef::Face(surviving_face));
+        let edge_key = notification_key(0, false, EntityRef::Edge(surviving_edge));
+        let eu_key = notification_key(0, false, EntityRef::Edgeuse(surviving_eu));
+
+        a.set_geometry_owner_key(EntityRef::Face(surviving_face), Some(face_key));
+        a.face_mut(surviving_face)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(face_key));
+
+        a.set_geometry_owner_key(EntityRef::Edge(surviving_edge), Some(edge_key));
+        a.edge_mut(surviving_edge)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(edge_key), None);
+
+        let mut trim = crate::curve::curve::Curve::from(
+            Line::create_line_segment(2, Vec3::ZERO, Vec3::X, None).unwrap(),
+        );
+        trim.set_owner(Some(eu_key), None);
+        a.set_geometry_owner_key(EntityRef::Edgeuse(surviving_eu), Some(eu_key));
+        a.edgeuse_mut(surviving_eu).unwrap().uv_trim_curve = Some(trim);
+
+        let res = boolean_union(&mut k, a, b).unwrap();
+
+        assert_eq!(
+            res.geometry_owner_key(EntityRef::Face(surviving_face)),
+            Some(face_key)
+        );
+        assert_eq!(
+            res.face(surviving_face)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .owner(),
+            Some(face_key)
+        );
+        assert_eq!(
+            res.geometry_owner_key(EntityRef::Edge(surviving_edge)),
+            Some(edge_key)
+        );
+        assert_eq!(
+            res.edge(surviving_edge)
+                .unwrap()
+                .curve
+                .as_ref()
+                .unwrap()
+                .owner(),
+            Some(edge_key)
+        );
+        assert_eq!(
+            res.geometry_owner_key(EntityRef::Edgeuse(surviving_eu)),
+            Some(eu_key)
+        );
+        assert_eq!(
+            res.edgeuse(surviving_eu)
+                .unwrap()
+                .uv_trim_curve
+                .as_ref()
+                .unwrap()
+                .owner(),
+            Some(eu_key)
+        );
+
+        // Newly added faces from `b` must not retain expired namespace-0 primary keys, and
+        // their geometry_owner_key must stay in sync with their surface owner.
+        for &f in res.face_list() {
+            if f != surviving_face {
+                let merged = notification_key(0, false, EntityRef::Face(f));
+                let owner = res.face(f).unwrap().surface.as_ref().unwrap().owner();
+                assert_ne!(res.geometry_owner_key(EntityRef::Face(f)), Some(merged));
+                assert_ne!(owner, Some(merged));
+                assert_eq!(res.geometry_owner_key(EntityRef::Face(f)), owner);
+            }
+        }
+        // Newly added edges must not retain expired namespace-0 primary keys, and their
+        // geometry_owner_key must stay in sync with their curve owner.
+        for &e in res.edge_list() {
+            if e != surviving_edge {
+                if let Some(owner) = res
+                    .edge(e)
+                    .unwrap()
+                    .curve
+                    .as_ref()
+                    .and_then(crate::curve::curve::p2::Curve::owner)
+                {
+                    let merged = notification_key(0, false, EntityRef::Edge(e));
+                    assert_ne!((owner.key, owner.type_code), (merged.key, merged.type_code));
+                    assert_eq!(res.geometry_owner_key(EntityRef::Edge(e)), Some(owner));
+                }
+            }
         }
     }
 }

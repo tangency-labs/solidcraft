@@ -106,6 +106,9 @@ mod arena_pair;
 mod kernel_adapter;
 mod notification_keys;
 pub use kernel_adapter::{adopt_namespace_owners, entity_of_notification_key, notification_key};
+pub(crate) use kernel_adapter::{
+    adopt_namespace_owners_preserving, snapshot_caller_namespace_keys,
+};
 pub use kernel_adapter::{KernelManifoldIntersector, ManifoldKernelAdapter};
 pub use notification_keys::ManifoldNotificationKeys;
 
