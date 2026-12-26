@@ -9482,8 +9482,7 @@ mod tests {
         let reply = run(&mut s, "surface.extend", json!({"body": "Low", "edges": [[12, 3, 0]], "up_to": "bounds"}));
         assert!((area(&s, "Low") - 30.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "Low"), 30.0 * l);
         assert_eq!(sheet_topology(&s, "Low"), (2, 8, 2));
-        let apart =
-            "the face is back on its bounds but could not be sewn back to the faces beside it, so it is left apart from them, its edges there open";
+        let apart = "the face is back on its bounds but no longer meets the faces beside it along the edges they shared, so it is left apart from the other faces, its edges open";
         assert_eq!(reply["warning"], apart, "{reply}");
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         let extend = cold.doc.features.last().unwrap().id;
@@ -9497,6 +9496,64 @@ mod tests {
         parabola_pair_trimmed(&mut sewn);
         let reply = run(&mut sewn, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
         assert!(reply["warning"].is_null(), "{reply}");
+    }
+
+    /// The names of the edges two faces of the sheet share, in order.
+    fn seam_names(s: &mut Session, body: &str) -> Vec<String> {
+        let edges = run(s, "model.edges", json!({"body": body}));
+        let mut names: Vec<String> = edges["edges"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+        names.retain(|n| n.contains('|'));
+        names.sort();
+        names
+    }
+
+    /// #34039's two faces back on their bounds in two features, either one first: the second face
+    /// meets one that already reaches to z = 20 and is sewn to it all along, so the sheet is the
+    /// one both make in one feature: 40 L, 7 edges, one shell, no warning, also opened again. The
+    /// seam is one edge and keeps its name all the way, so what was picked on it stays picked.
+    #[test]
+    fn faces_back_to_their_bounds_in_two_features_are_the_sheet_they_are_in_one() {
+        let tops = [json!([12, 3, 10]), json!([27, 12, 10])];
+        for [first, second] in [[0, 1], [1, 0]] {
+            let mut s = Session::default();
+            let l = parabola_pair_trimmed(&mut s);
+            let seam = seam_names(&mut s, "P");
+            assert_eq!(seam.len(), 1, "{seam:?}");
+            for i in [first, second] {
+                let reply = run(&mut s, "surface.extend", json!({"body": "P", "edges": [tops[i]], "up_to": "bounds"}));
+                assert!(reply["warning"].is_null(), "{first} first, face {i}: {reply}");
+                assert_eq!(seam_names(&mut s, "P"), seam, "{first} first, after face {i}");
+            }
+            assert!((area(&s, "P") - 40.0 * l).abs() < 1e-6, "{first} first: {} vs {}", area(&s, "P"), 40.0 * l);
+            assert_eq!(sheet_topology(&s, "P"), (2, 7, 1), "{first} first");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "P") - 40.0 * l).abs() < 1e-6);
+            assert_eq!(sheet_topology(&cold, "P"), (2, 7, 1), "{first} first, opened again");
+        }
+    }
+
+    /// The two arcs of [`parabola_pair_trimmed`] extruded apart, the first cut at z = 10 and the
+    /// second in two at z = 14, all three stitched. Back on its bounds the first would run on past
+    /// the lower piece along the upper one, which it was not sewn to: it is left apart (40 L, two
+    /// shells, as 0.73.0 built it without a word) and the warning says why.
+    #[test]
+    fn a_face_back_on_its_bounds_along_a_face_it_was_not_sewn_to_says_so() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 4], [16, 4], [24, 0]]}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[24, 0], [28, 8], [28, 16], [24, 24]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, curve, cut, keep) in [("P", "s1", 10, [12, 3, 5]), ("Q", "s2", 14, [27, 12, 5]), ("R", "s2", 14, [27, 12, 18])] {
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [curve], "distance": 20, "body_name": name}));
+            run(&mut s, "surface.trim", json!({"body": name, "plane": {"origin": [0, 0, cut], "normal": [0, 0, 1]}, "keep": keep}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["P", "Q", "R"]}));
+        let reply = run(&mut s, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        assert!((area(&s, "P") - 40.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "P"), 40.0 * l);
+        assert_eq!(sheet_topology(&s, "P").2, 2);
+        let why = "the face is back on its bounds but would lie along an edge of a face it was not sewn to there, so it is left apart from the other faces, its edges open";
+        assert_eq!(reply["warning"], why, "{reply}");
     }
 
     /// `extend-bounds-one-face-of-two-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI
@@ -9527,6 +9584,42 @@ mod tests {
         run(&mut opened, "edit.undo", json!({}));
         assert_eq!(sheet_topology(&opened, "P"), (2, 8, 1), "rebuilt here: sewn");
         assert!((area(&opened, "P") - 30.0 * l).abs() < 1e-6);
+    }
+
+    /// Two designs saved by the SolidCraft 0.73.0 release CLI, each [`parabola_pair_trimmed`] with
+    /// its faces back to their bounds in two features, (12, 3, 10) then (27, 12, 10). 0.73.0 left
+    /// the two faces apart: 40 L in two shells of 4 edges each.
+    /// `extend-bounds-one-after-the-other-0.73.0.sc` ends there: it opens as saved, the rebuild
+    /// says the sheet came out differently (2 shells saved, 1 rebuilt), and Undo shows it sewn, 7
+    /// edges. `extend-bounds-parted-then-stitched-0.73.0.sc` goes on with a Stitch of the sheet,
+    /// which sewed the two by hand: the same 7 edges in one shell, so it opens with nothing to
+    /// say, the Stitch taking the sheet already sewn.
+    #[test]
+    fn faces_back_to_their_bounds_in_two_features_saved_by_0_73_0() {
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        let open = |file: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+            let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            run(&mut opened, "doc.open", json!({"path": path}));
+            assert!((area(&opened, "P") - 40.0 * l).abs() < 1e-6, "{file}: {}", area(&opened, "P"));
+            let shown = sheet_topology(&opened, "P");
+            let said = opened.settle_recheck(true).join(" ");
+            (opened, shown, said)
+        };
+        let (mut parted, shown, said) = open("extend-bounds-one-after-the-other-0.73.0.sc");
+        assert_eq!(shown, (2, 8, 2), "shown as 0.73.0 saved it: apart");
+        assert!(said.contains("P came out differently") && said.contains("2 shells saved, 1 rebuilt"), "{said}");
+        run(&mut parted, "edit.undo", json!({}));
+        assert_eq!(sheet_topology(&parted, "P"), (2, 7, 1), "rebuilt here: sewn");
+        assert!((area(&parted, "P") - 40.0 * l).abs() < 1e-6);
+
+        let (stitched, shown, said) = open("extend-bounds-parted-then-stitched-0.73.0.sc");
+        assert_eq!((shown, said.as_str()), ((2, 7, 1), ""));
+        assert_eq!(sheet_topology(&stitched, "P"), (2, 7, 1));
+        assert!((area(&stitched, "P") - 40.0 * l).abs() < 1e-6);
+        for f in &stitched.doc.features {
+            assert!(stitched.model.result(f.id).is_none_or(|r| r.error.is_none()), "{} builds here", f.name);
+        }
     }
 
     /// Tangent off a straight side of a face trimmed within its cylinder runs off flat (a face

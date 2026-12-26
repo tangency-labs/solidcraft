@@ -279,11 +279,27 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
-    /// A face of a sheet of several went back to its surface's bounds but could not be sewn back
-    /// to the faces it shared edges with (its bounds no longer meet theirs there, say), so it is
-    /// left apart from them, its edges there open (#34039).
+    /// A face of a sheet of several went back to its surface's bounds but was not sewn back to
+    /// the faces it shared edges with, so it is left apart from them, its edges there open
+    /// (#34039).
     BoundsLeftApart {
-        /// Why it was not sewn back, in the kernel's words.
+        /// Why it was not sewn back.
+        why: BoundsApart,
+    },
+}
+
+/// Why faces of a sheet back on their surfaces' bounds are not sewn as they were
+/// ([`ExtendNote::BoundsLeftApart`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundsApart {
+    /// Their bounds no longer meet the faces beside them along the edges they shared.
+    Parted,
+    /// A face would lie along an edge of another face that is not where the two were sewn, nor
+    /// runs on from there.
+    LiesAlong,
+    /// The kernel failed sewing them.
+    NotSewn {
+        /// Why, in the kernel's words.
         why: String,
     },
 }

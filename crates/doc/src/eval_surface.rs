@@ -3507,16 +3507,19 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
 }
 
 /// What Surface Extend says of a face back on its bounds that is left apart from the faces it
-/// was sewn to ([`kernel::ExtendNote::BoundsLeftApart`], #34039), in the user's terms: the
-/// kernel's reason is for the log. Nothing for another note.
+/// was sewn to ([`kernel::ExtendNote::BoundsLeftApart`], #34039), and why, in the user's terms: a
+/// failure in the kernel's words is for the log. Nothing for another note.
 fn left_apart(n: &kernel::ExtendNote) -> Option<String> {
-    match n {
-        kernel::ExtendNote::BoundsLeftApart { why } => {
+    let kernel::ExtendNote::BoundsLeftApart { why } = n else { return None };
+    let why = match why {
+        kernel::BoundsApart::Parted => "no longer meets the faces beside it along the edges they shared",
+        kernel::BoundsApart::LiesAlong => "would lie along an edge of a face it was not sewn to there",
+        kernel::BoundsApart::NotSewn { why } => {
             log::debug!("Surface Extend: the face was not sewn back: {why}");
-            Some("the face is back on its bounds but could not be sewn back to the faces beside it, so it is left apart from them, its edges there open".into())
+            "could not be sewn back to the faces beside it"
         }
-        _ => None,
-    }
+    };
+    Some(format!("the face is back on its bounds but {why}, so it is left apart from the other faces, its edges open"))
 }
 
 /// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,
@@ -3566,6 +3569,22 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// #34039: a face back on its bounds and left apart is said to be, with why; a failure in the
+    /// kernel's words is not shown. Another note is not taken for it.
+    #[test]
+    fn a_face_left_apart_on_its_bounds_says_why() {
+        let said = |why| left_apart(&kernel::ExtendNote::BoundsLeftApart { why });
+        for (why, words) in [
+            (kernel::BoundsApart::Parted, "no longer meets the faces beside it along the edges they shared"),
+            (kernel::BoundsApart::LiesAlong, "would lie along an edge of a face it was not sewn to there"),
+            (kernel::BoundsApart::NotSewn { why: "SMLib stitch: status 7".into() }, "could not be sewn back to the faces beside it"),
+        ] {
+            let want = format!("the face is back on its bounds but {words}, so it is left apart from the other faces, its edges open");
+            assert_eq!(said(why), Some(want));
+        }
+        assert_eq!(left_apart(&kernel::ExtendNote::TangentFollowsSurface), None);
     }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far
