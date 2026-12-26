@@ -1,0 +1,1 @@
+make: refuse a loft whose walls are proved to pass through each other on its own surfaces by more than 0.2 % of its size, through any number of sections between parallel ends (a comb, a circle and the comb again); by less it is made with a warning
