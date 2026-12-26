@@ -44,13 +44,68 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ProjectParams>(), &["construction", "projection_link", "ref", "refs", "sketch", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<IntersectParams>(), &["construction", "projection_link", "ref", "refs", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<Include3dParams>(), &["construction", "ref", "refs", "strict_occurrence_references"]);
-    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "past_edge"]);
+    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "faces", "past_edge", "sources"]);
     assert_keys(input_schema_for::<IntersectionCurveParams>(), &["a", "b"]);
     assert_keys(input_schema_for::<SpunProfileParams>(), &["axis", "body"]);
     assert_keys(input_schema_for::<IsoCurveParams>(), &["body", "direction", "face"]);
     assert_keys(input_schema_for::<FitCurvesParams>(), &["body"]);
     assert_keys(input_schema_for::<SketchBreakLinkParams>(), &["entities", "link"]);
     assert_keys(input_schema_for::<AutoProjectParams>(), &["value"]);
+}
+
+#[test]
+fn project_to_surface_selections_match_the_schema_and_the_handler() {
+    let cmd = "sketch.project_to_surface";
+    let schema = input_schema_for::<ProjectToSurfaceParams>().to_value();
+    let output = output_schema_for::<ProjectToSurfaceResult>().to_value();
+    let curve = json!({"sketch":"Src","curve":"source"});
+    let target = json!({"body":"Block","face":[10,10,10]});
+    let mixed = json!({
+        "sources":[{"sketch":"Src"},curve,{"sketch":3,"profile":0},{"body":"Pin","edge":[14,10,25]},{"body":"Pin","face":[10,10,25]}],
+        "faces":[target,{"body":"Block","face":[10,10,0]}]
+    });
+    assert!(conforms(&schema, &schema, &mixed));
+    assert!(issues(cmd, &mixed).is_empty());
+
+    for (p, links) in [
+        (json!({"sources":[{"sketch":"Src"}],"face":[10,10,10],"body":"Block","direction":"curve"}), 2),
+        (json!({"curves":[curve],"faces":[target]}), 1),
+        (json!({"sources":[curve],"faces":[target,{"body":"Block","face":[15,15,10]}]}), 1),
+        (json!({"sources":[curve],"faces":[target],"past_edge":true}), 1),
+    ] {
+        assert!(conforms(&schema, &schema, &p), "{p}");
+        let off = scene(ParamCheck::Off).execute(cmd, &p).unwrap();
+        let strict = scene(ParamCheck::Strict).execute(cmd, &p).unwrap();
+        assert_eq!(strict, off, "{p}");
+        assert_eq!(strict["links"].as_array().map(Vec::len), Some(links), "{p}");
+        assert!(conforms(&output, &output, &strict), "{strict}");
+    }
+
+    let mut off = scene(ParamCheck::Off);
+    let mut strict = scene(ParamCheck::Strict);
+    for p in [
+        json!({"sources":[curve],"curves":[curve],"faces":[target]}),
+        json!({"sources":[curve],"faces":[target],"face":[10,10,10]}),
+        json!({"sources":[curve],"faces":[target],"body":"Block"}),
+        json!({"sources":[],"faces":[target]}),
+        json!({"sources":[curve],"faces":[]}),
+        json!({"sources":vec![curve.clone();501],"faces":[target]}),
+        json!({"sources":[curve],"faces":vec![target.clone();501]}),
+        json!({"sources":[{"sketch":"Src","profile":-1}],"faces":[target]}),
+        json!({"sources":[{"sketch":"Src","curve":"source","profile":0}],"faces":[target]}),
+        json!({"sources":[{"sketch":"Src","profle":0}],"faces":[target]}),
+        json!({"sources":[{"sketch":"Src","profile":null}],"faces":[target]}),
+        json!({"sources":[{"edge":[14,10,25]}],"faces":[target]}),
+        json!({"sources":[{"body":"","face":[10,10,25]}],"faces":[target]}),
+        json!({"sources":[{"body":"Pin","edge":[1e9,10,25]}],"faces":[target]}),
+        json!({"sources":[curve],"faces":[{"face":[10,10,10]}]}),
+        json!({"sources":[curve],"faces":[{"body":"Block","face":[10,10]}]}),
+        json!({"sources":[curve],"faces":[target],"past_edge":"yes"}),
+    ] {
+        assert!(!conforms(&schema, &schema, &p), "{p}");
+        assert!(!issues(cmd, &p).is_empty(), "{p}");
+        assert_eq!(strict.execute(cmd, &p).unwrap_err().to_string(), off.execute(cmd, &p).unwrap_err().to_string(), "{p}");
+    }
 }
 
 /// Strict gives the handlers' messages for the calls they refuse for a key. These fail before the

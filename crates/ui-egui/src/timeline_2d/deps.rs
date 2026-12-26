@@ -762,8 +762,21 @@ fn collect_link_source_prereqs(
 ) {
     use solidcraft_engine::sketch::LinkSource;
     match src {
-        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } | LinkSource::OnSurface { sketch, .. } => {
+        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             prereqs.insert(*sketch);
+        }
+        LinkSource::OnSurface { sketch, body, .. } | LinkSource::ProfileOnSurface { sketch, body, .. } => {
+            prereqs.insert(*sketch);
+            if let Some(&id) = body_producers.get(body.as_str()) {
+                prereqs.insert(id);
+            }
+        }
+        LinkSource::EdgeOnSurface { source_body, body, .. } => {
+            for name in [source_body, body] {
+                if let Some(&id) = body_producers.get(name.as_str()) {
+                    prereqs.insert(id);
+                }
+            }
         }
         LinkSource::Plane { name } => {
             if let Some(&id) = name_to_id.get(name.as_str()) {

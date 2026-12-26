@@ -33,6 +33,28 @@ pub use kept::NameNow;
 /// Most entities a single link may produce.
 pub const MAX_LINK_ENTITIES: usize = 20_000;
 
+/// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
+/// centre or away from it), left or right of a line seen from its start to its end, or both
+/// sides, where the region's outline runs along the curve on one side and on the other (a ring
+/// a line cuts open).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveSide {
+    Inside,
+    Outside,
+    Left,
+    Right,
+    Both,
+}
+
+/// A curve of a profile's outer loop and the side of it the profile lies on.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidedCurve {
+    pub curve: String,
+    pub side: CurveSide,
+}
+
 /// Which normal a [`LinkSource::OnSurface`] curve is projected along onto its face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,7 +216,8 @@ pub enum LinkSource {
     /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
     /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it. `fitted_turns`: where the curve
     /// turns behind the face is told on the fitted projection alone, which can lose a part of it
-    /// (a design saved by 0.70.0, whose curves stay as they were made).
+    /// (a design saved in an older format, before the turn was told on the curve itself as well,
+    /// whose curves stay as they were made).
     OnSurface {
         sketch: u64,
         curve: String,
@@ -209,6 +232,21 @@ pub enum LinkSource {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fitted_turns: bool,
     },
+    /// The trimmed outline of one profile, including holes. Sorted boundary ids and
+    /// the sides of the outer curves distinguish regions such as two halves of a circle.
+    ProfileOnSurface {
+        sketch: u64,
+        boundary: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sides: Vec<SidedCurve>,
+        body: String,
+        at: Vec3,
+        #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
+        direction: SurfaceDirection,
+    },
+    /// A named edge of a model body projected onto the target face along the receiving
+    /// sketch's normal. The link's face name follows the target when the body changes.
+    EdgeOnSurface { source_body: String, edge: String, body: String, at: Vec3 },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
@@ -345,6 +383,8 @@ impl LinkSource {
             LinkSource::Plane { name } => format!("{name} plane"),
             LinkSource::ConstructionPlane { feature: id } => format!("{} plane", feature(*id)),
             LinkSource::OnSurface { curve, .. } => format!("{curve} on a face"),
+            LinkSource::ProfileOnSurface { sketch, .. } => format!("profile of {} on a face", feature(*sketch)),
+            LinkSource::EdgeOnSurface { source_body, body, .. } => format!("edge of {source_body} on a face of {body}"),
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
@@ -362,10 +402,13 @@ impl LinkSource {
             | LinkSource::Body { body }
             | LinkSource::Vertex { body, .. }
             | LinkSource::OnSurface { body, .. }
+            | LinkSource::ProfileOnSurface { body, .. }
             | LinkSource::Iso { body, .. }
             | LinkSource::Helix { body, .. }
             | LinkSource::Spun { body, .. }
             | LinkSource::ViewEdge { body, .. } => vec![body.as_str()],
+            LinkSource::EdgeOnSurface { source_body, body, .. } if source_body == body => vec![body],
+            LinkSource::EdgeOnSurface { source_body, body, .. } => vec![source_body, body],
             LinkSource::Intersection { a, b } => {
                 let mut bodies = a.bodies();
                 bodies.extend(b.bodies());

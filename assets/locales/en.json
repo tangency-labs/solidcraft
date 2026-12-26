@@ -3251,7 +3251,7 @@
   "help.sketch.polygon.edge": "Draws a regular polygon from the two ends of one side. Use it when the length and position of a side are known.",
   "help.sketch.polygon.inscribed": "Draws a regular polygon inside a circle, sized from its center to a corner. Use it when the size across corners is known.",
   "help.sketch.project": "Brings model edges, faces, vertices and curves of other sketches into this sketch, projected onto its plane. They stay linked and follow the model when it changes. Projection display and picking requires an explicit copy for repeated sketch sources and refuses references inside another copy of the receiving part.",
-  "help.sketch.project_to_surface": "Projects curves of other sketches along this sketch's normal onto a face, as linked 3D curves. Use it to put a logo, split line or path onto a curved surface.",
+  "help.sketch.project_to_surface": "Projects curves, whole sketches, profiles, edges or face boundaries onto one or more faces as linked 3D curves. Use Target faces to place a path across several faces in one step.",
   "help.sketch.rectangle.center": "Draws a rectangle from its center and one corner. Use it for outlines centered on a point, such as the origin.",
   "help.sketch.rectangle.edge_center": "Draws a rectangle from the middle of one edge, one end of that edge and its width. Use it for a slot, tab or bracket centered on a point or on the middle of a line.",
   "help.sketch.rectangle.rounded": "Draws a rectangle with all four corners rounded to one radius. Use it for plates, lids and openings with rounded corners.",

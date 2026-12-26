@@ -3203,7 +3203,7 @@
   "help.sketch.polygon.edge": "Erstellt ein regelmäßiges Polygon durch Angabe der beiden Endpunkte einer Kante. Verwenden Sie diese Funktion, wenn die Länge und Lage einer Kante bekannt sind.",
   "help.sketch.polygon.inscribed": "Erstellt ein regelmäßiges Polygon, dessen Eckpunkte auf dem Umkreis liegen. Die Größe wird durch den Abstand vom Mittelpunkt zu einem Eckpunkt bestimmt. Verwenden Sie diese Funktion, wenn das Eckmaß bekannt ist.",
   "help.sketch.project": "Projiziert Modellkanten, Flächen, Eckpunkte und Kurven anderer Skizzen auf die Ebene dieser Skizze. Sie bleiben verknüpft und folgen Änderungen am Modell.",
-  "help.sketch.project_to_surface": "Projiziert Kurven anderer Skizzen entlang der Normalen dieser Skizze auf eine Fläche, als verknüpfte 3D-Kurven. Damit bringen Sie ein Logo, eine Trennlinie oder einen Pfad auf eine gekrümmte Fläche.",
+  "help.sketch.project_to_surface": "Projiziert Kurven, ganze Skizzen, Profile, Kanten oder Flächenumrisse als verknüpfte 3D-Kurven auf eine oder mehrere Flächen. Mit Zielflächen lässt sich ein Pfad in einem Schritt über mehrere Flächen legen.",
   "help.sketch.rectangle.center": "Zeichnet ein Rechteck aus Mittelpunkt und einer Ecke. Für Konturen, die mittig auf einem Punkt liegen, etwa dem Ursprung.",
   "help.sketch.rectangle.edge_center": "Zeichnet ein Rechteck aus der Mitte einer Kante, einem Ende dieser Kante und seiner Breite. Für Schlitze, Laschen oder Halter, die mittig auf einem Punkt oder auf der Mitte einer Linie liegen.",
   "help.sketch.rectangle.rounded": "Zeichnet ein Rechteck, dessen vier Ecken mit einem Radius gerundet sind. Für Platten, Deckel und Öffnungen mit runden Ecken.",

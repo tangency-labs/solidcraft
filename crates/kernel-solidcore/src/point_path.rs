@@ -240,6 +240,16 @@ pub fn edge_path(body: &Body, edge: usize) -> Result<Vec<PathSeg>> {
     curve_path(e.parameters(), e.interval)
 }
 
+/// Project a model edge on its own parameter interval, retaining its exact spatial curve
+/// up to the projection. The result uses the same tolerance, trims and turns as
+/// [`project_onto_face_with_turns`].
+pub fn project_edge_onto_face(body: &Body, face_at: Vec3, edge: &solidcraft_kernel_api::EdgeExact, direction: Vec3) -> Result<Vec<Turning>> {
+    crate::guard("edge projection", || {
+        let curve = crate::smlib_sweeps::edge_curve(edge.parameters(), edge.interval)?;
+        crate::smlib_sweeps::project_curves_with_turns(body, face_at, &[curve], direction)
+    })
+}
+
 /// The sketch segments `segs` on `plane` projected along `direction` (pointing from them toward
 /// the face) onto the face of `body` at `face_at`, as the record curves SMLib's projection makes
 /// (one per piece of the projection that stays on the face), each on its interval.

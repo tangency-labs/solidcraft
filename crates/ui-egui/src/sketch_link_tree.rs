@@ -81,6 +81,14 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
         LinkSource::SketchAxis { name: n } => tr!(app, "ui.sketch_link_source.sketch_axis", name = &name(n)),
         LinkSource::Plane { name: n } => tr!(app, "ui.sketch_link_source.plane", name = &name(n)),
         LinkSource::OnSurface { curve, .. } => tr!(app, "ui.sketch_link_source.on_surface", curve = curve),
+        LinkSource::ProfileOnSurface { .. } => {
+            let profile = tr!(app, "ui.profile");
+            tr!(app, "ui.sketch_link_source.on_surface", curve = &profile)
+        }
+        LinkSource::EdgeOnSurface { source_body, .. } => {
+            let edge = tr!(app, "ui.sketch_link_source.edge", body = &name(source_body));
+            tr!(app, "ui.sketch_link_source.on_surface", curve = &edge)
+        }
         LinkSource::Intersection { a, b } => {
             let a = source_label(app, a);
             let b = source_label(app, b);
@@ -161,7 +169,7 @@ struct Entry {
     hidden: bool,
     lost: bool,
     selected: bool,
-    /// What a click on it selects while its sketch is edited: its curves and points.
+    /// What a click on it selects while its sketch is edited: its curves, points and 3D wires.
     members: Vec<Sel>,
 }
 
@@ -180,7 +188,9 @@ fn entries(app: &SolveApp, sketch: u64) -> Vec<Entry> {
             let curves =
                 sk.link_curves(&link.id).into_iter().filter_map(|c| sk.curves.get(c)).map(|c| Sel::SketchCurve { id: c.id.clone(), sketch: None });
             let points = sk.link_points(&link.id).into_iter().filter_map(|p| sk.points.get(p)).map(|p| Sel::SketchPoint { id: p.id.clone() });
-            let members: Vec<Sel> = curves.chain(points).collect();
+            let wires =
+                sk.link_wires(&link.id).into_iter().filter_map(|w| sk.wires.get(w)).map(|w| Sel::SketchCurve { id: w.id.clone(), sketch: None });
+            let members: Vec<Sel> = curves.chain(points).chain(wires).collect();
             let selected = active && !members.is_empty() && members.iter().all(|m| app.session.selection.contains(m));
             Entry { link: link.id.clone(), text, hidden: link.hidden, lost: state == Some("Lost"), selected, members }
         })
@@ -518,6 +528,23 @@ mod tests {
             assert_eq!(result["ok"], false, "{result}");
             assert_eq!(serde_json::to_value(h.app.session.doc.sketch(sketch).unwrap()).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn project_to_surface_row_selects_its_wires() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":3,"body_name":"Plate"})).unwrap();
+        h.app.run("solid.box", json!({"corner":[5,5,8],"length":10,"width":10,"height":2,"operation":"new","body_name":"Block"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":12})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.project_to_surface", json!({"sources":[{"body":"Block","edge":[10,5,10]}],"body":"Plate","face":[4,4,3]})).unwrap();
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        assert_eq!(sk.wires.len(), 1);
+        let wire = Sel::SketchCurve { id: sk.wires[0].id.clone(), sketch: None };
+        let row = entries(&h.app, sketch).pop().unwrap();
+        act(&mut h.app, sketch, row, (false, true, None));
+        assert_eq!(h.app.session.selection, vec![wire]);
+        assert!(entries(&h.app, sketch)[0].selected);
     }
 
     #[test]

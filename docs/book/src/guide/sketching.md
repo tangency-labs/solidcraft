@@ -370,6 +370,61 @@ that edge only. Projected curves and points are drawn in the projected colour (l
 the lost colour), and dashed when switched to construction with **Normal/Construction**: then
 they bound no profile but stay linked and keep following their source.
 
+**Project To Surface** creates linked 3D curves on flat or curved faces. Open a separate
+sketch to hold the result and choose **Sketch → Reference → Project To Surface**.
+For a quick projection, click curves of another visible sketch, then click one target face.
+Right-click before picking the face if a curve covers it.
+
+For a larger selection, use **Sources** in the sketch options. Choose **Whole sketch** and
+click a curve of that sketch to use all its non-construction curves. **Profile** takes
+just the selected region's outline and holes. **Edge** takes one model edge and
+**Face boundary** takes all the rims of a face. You can combine source types.
+Switch to **Target faces**, click each face the curves should land on, then click **Apply**.
+Click a pick again to remove it. Undo removes the batch in one step.
+
+**Direction** follows the normal of **This sketch** or of each **Source sketch**.
+Model edges and face boundaries always use the receiving sketch's normal. Each face
+trims its own piece. The tool lists sources that miss every face. If all miss, it keeps
+the sketch unchanged.
+
+A curve stops at the edge of the face. Turn on **Continue past the face's edge** to let it
+follow the face's surface beyond the edge until the curve ends. The option works with one target
+face and whole sketch curves. It is off for several faces, model edges, face boundaries and
+profiles cut by crossing curves. In a command it is `"past_edge": true`.
+
+To start a boss on a cylinder, project a closed profile along **Source sketch** onto
+one cylindrical face. Finish the receiving sketch, select it in the Browser, and start
+**Extrude**. The original profile and **From Object** face are filled in for you.
+Use **One Side** and **Distance** with no taper. Choose **New Body** for a separate
+boss or **Join** to add it to the cylinder. Both ends follow the cylinder.
+The same shortcut works on a plane. It needs one complete profile in the root component.
+A clipped arc alone cannot define a solid.
+
+A spatial curve can also be the path for **Pipe**, even on a sphere. For a tool that
+needs a flat profile, open a sketch on the plane you want, choose **Project** with
+**Projection Link** on and select the projected wire. Finish that sketch and use its profile.
+
+For example, to project a finished sketch named `Path` across two adjoining plates,
+run the following command while editing the receiving sketch.
+
+```json
+{
+  "command": "sketch.project_to_surface",
+  "params": {
+    "sources": [{"sketch": "Path"}],
+    "faces": [
+      {"body": "Left", "face": [4, 3, 5]},
+      {"body": "Right", "face": [16, 3, 5]}
+    ]
+  }
+}
+```
+
+To select just the first profile use `{"sketch":"Path","profile":0}`. Model picks give a
+body name and a point on the edge or face in millimetres, for example
+`{"body":"Plate","edge":[5,0,10]}`. A command can project up to 500 combinations of
+source curves and target faces. The original `curves` and single `face` inputs still work.
+
 **Constraining to the model.** Projected geometry is fixed where its source puts it, so
 constrain and dimension the sketch's own geometry to it. The constraint tools and Dimension
 take a model edge or vertex directly, and another sketch's curve too: the click projects it

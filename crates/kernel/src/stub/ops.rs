@@ -1246,6 +1246,14 @@ pub fn face_section_along(
     refused("face section along")
 }
 
+/// Project a model edge onto a body face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_edge_onto_face(_body: &Body, _face_at: Vec3, _edge: &solidcraft_kernel_api::EdgeExact, _direction: Vec3) -> Result<Vec<Turning>> {
+    refused("project edge onto face")
+}
+
 /// The sketch segments `segs` on `plane` projected along `direction` (pointing from them toward
 /// the face) onto the face of `body` at `face_at`, as the record curves SMLib's projection makes
 /// (one per piece of the projection that stays on the face), each on its interval.

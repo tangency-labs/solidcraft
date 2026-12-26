@@ -2630,6 +2630,44 @@ impl Dialog {
         }
     }
 
+    /// On opening Extrude from a projection, show the original profile and the start face as
+    /// editable picks. The spatial wires themselves are not coplanar sketch regions.
+    pub(crate) fn take_projected_profile(&mut self, s: &Session, finished: Option<u64>) {
+        if !matches!(self.kind, Kind::Extrude { thin: false, .. }) || s.active_component != 0 {
+            return;
+        }
+        let mut wires = Vec::new();
+        let receiver = match s.selection.as_slice() {
+            [] => finished,
+            [Sel::Feature { id }] => Some(*id),
+            picks => {
+                let mut sketch = finished;
+                for pick in picks {
+                    let (owner, wire) = match pick {
+                        Sel::SketchCurve { sketch, id } => (sketch.or(finished), id),
+                        Sel::ExternalSketchCurve { sketch, id } => (Some(*sketch), id),
+                        _ => return,
+                    };
+                    if owner.is_none() || (sketch.is_some() && sketch != owner) {
+                        return;
+                    }
+                    sketch = owner;
+                    wires.push(wire.as_str());
+                }
+                sketch
+            }
+        };
+        let Some(id) = receiver.filter(|&id| s.doc.feature(id).is_some_and(|f| f.component == 0)) else { return };
+        let Some(profile) = solidcraft_engine::doc::project::projected_profile(&s.model.state(), id, &wires) else { return };
+        let Some(input) = self.inputs.first_mut() else { return };
+        input.items = vec![Sel::Profile { sketch: profile.sketch, index: profile.index }];
+        set_object(&mut self.inputs, &mut self.active, FROM_OBJECT, true);
+        if let Some(from) = self.inputs.iter_mut().find(|i| i.label == FROM_OBJECT) {
+            from.items = vec![Sel::Face { body: profile.body, index: profile.face, point: profile.point }];
+        }
+        self.advance();
+    }
+
     /// A new Revolve turns about its sketch's centreline when the sketch has exactly one. The
     /// sketch is the one the profiles picked are in, else `finished`, the sketch the command ended.
     /// With none or several centrelines the Axis stays empty. When only that line closes the

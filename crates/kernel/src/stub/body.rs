@@ -886,6 +886,14 @@ impl Body {
         refused("face curvature")
     }
 
+    /// Face `face_index`'s principal curvatures at `point`, each with its direction.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_principal_bends_at(&self, _face_index: usize, _point: Vec3) -> Result<Option<[(f64, Vec3); 2]>> {
+        refused("face curvature")
+    }
+
     /// How far face `face` strays along `direction`.
     ///
     /// # Errors
@@ -948,6 +956,14 @@ impl Body {
     /// None in the stub build.
     pub fn with_extrude_cap_certificates(self, _producer: u64, _sketch: u64, _signatures: &[Option<crate::CapSignature>]) -> Result<Self> {
         Ok(self)
+    }
+
+    /// The point on a ray closest to the trimmed edge, and its distance from the edge.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn ray_point_near_edge(&self, _edge: usize, _origin: Vec3, _direction: Vec3) -> Result<Option<(Vec3, f64)>> {
+        refused("edge along a ray")
     }
 
     /// The faces the ray from `origin` along `direction` meets, nearest first.

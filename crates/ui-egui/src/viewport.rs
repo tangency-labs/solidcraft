@@ -7964,6 +7964,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let through = options.through;
     let feedback = options.feedback;
     let active_tool = options.tool.or(app.tool.as_ref());
+    // A receiving sketch cannot be its own source. Its curves and profiles must not hide a
+    // valid source under the same click before the tool gets the nearest pick of each kind.
+    let other_sketches_only = active_tool.is_some_and(|t| t.cmd == "sketch.project_to_surface");
     // With Pick only in this sketch (#29459) the sketch's points, curves and axes compete only with
     // each other; `scoped_hits` drops the rest.
     let in_sketch = |hit: &Hit| crate::sketch_pick_scope::inside(app, hit);
@@ -8241,6 +8244,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     for sid in sketches.clone().into_iter().filter(|_| !crate::render_workspace::active(app)) {
         let Some(ss) = st.sketch(sid) else { continue };
         let active = crate::sketch_view::active_sketch(app) == Some(sid);
+        if active && other_sketches_only {
+            continue;
+        }
         let bonus = if active { 2.0 } else { 0.0 };
         let tier = |own: bool| u8::from(!(active && own));
         // Trim / Extend / Break edit free curves; projected edges under the same click should
@@ -8805,6 +8811,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let mut bestp: Option<(f64, f64, Hit)> = None;
     let mut profiles_all: Vec<(f64, f64, Hit)> = Vec::new();
     for sid in sketches.clone() {
+        if other_sketches_only && crate::sketch_view::active_sketch(app) == Some(sid) {
+            continue;
+        }
         // Pick only in this sketch: another sketch's smaller profile mustn't hide the sketch's own.
         if scope.is_some() && crate::sketch_view::active_sketch(app) != Some(sid) {
             continue;
@@ -10069,8 +10078,11 @@ pub(crate) const JOINT_EDGE_REACH: f32 = 3.0;
 
 /// What lights up under the pointer while a tool runs: the nearest hit its click takes.
 fn tool_hover(app: &SolveApp, hits: &[Hit]) -> Option<Hit> {
-    let cmd = app.tool.as_ref()?.cmd;
-    hits.iter().find(|h| crate::pick_policy::tool_takes(app, cmd, h)).cloned()
+    let tool = app.tool.as_ref()?;
+    if tool.cmd == "sketch.project_to_surface" {
+        return crate::sketch_tools::surface_hit(app, tool, hits).cloned();
+    }
+    hits.iter().find(|h| crate::pick_policy::tool_takes(app, tool.cmd, h)).cloned()
 }
 
 /// Whether the left and the right button's latest presses went down under the held middle button
@@ -10965,6 +10977,7 @@ fn brush_face_hover(app: &SolveApp) -> bool {
 fn highlighted_cow(app: &SolveApp) -> std::borrow::Cow<'_, [Sel]> {
     if app.dialog.is_none()
         && app.tree.redefine.is_none()
+        && app.tool.as_ref().is_none_or(|t| t.surface.sources.is_empty() && t.surface.targets.is_empty())
         && app.viewport.text_drag.is_none()
         && crate::joint_handles::began_on(app).is_none()
         && crate::agent_chat::hovered_chip(app).is_empty()

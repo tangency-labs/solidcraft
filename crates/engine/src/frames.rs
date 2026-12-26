@@ -310,7 +310,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "canvas.decal" => &[("at", Make)],
         "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
-        "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
+        "sketch.project_to_surface" => &[("face", Here), ("faces", Here), ("sources", Here), ("direction", HereDir)],
+        "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
         // A helix's face and its start and end points (`{point}`; an `{angle}` stays as it is).
         "sketch.helix" => &[("face", Here), ("start", Here), ("end", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],

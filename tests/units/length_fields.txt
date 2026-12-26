@@ -1146,6 +1146,9 @@ sketch.project .refs<ProjectRefs>[]<ProjectRef>.edge Point3
 sketch.project .refs<ProjectRefs>[]<ProjectRef>.face Point3
 sketch.project .refs<ProjectRefs>[]<ProjectRef>.vertex Point3
 sketch.project_to_surface .face Point3
+sketch.project_to_surface .faces[]<SurfaceTarget>.face Point3
+sketch.project_to_surface .sources[]<SurfaceSource>.edge Point3
+sketch.project_to_surface .sources[]<SurfaceSource>.face Point3
 sketch.rectangle.center .center<CornerOrSnap> Point2
 sketch.rectangle.center .center<CornerOrSnap>.on_edge Point3
 sketch.rectangle.center .center<CornerOrSnap>.vertex Point3

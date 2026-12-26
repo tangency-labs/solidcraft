@@ -107,6 +107,7 @@ pub struct Tool {
     pub hover: Option<(Vec2, Option<String>)>,
     /// Picked entity ids.
     pub picks: Vec<String>,
+    pub(crate) surface: crate::sketch_tools::SurfacePicks,
     /// Whether dropping the picks whose curve is gone (the Undo button) emptied the pick list and
     /// nothing was picked since: a right-click on the view then keeps the tool on. Set only for
     /// the tools that apply on a right-click; the constraint tools end on one whatever they hold.
@@ -218,6 +219,7 @@ impl Tool {
             pts: Vec::new(),
             hover: None,
             picks: Vec::new(),
+            surface: Default::default(),
             picks_dropped: false,
             point_picks: Vec::new(),
             dims: Vec::new(),

@@ -291,7 +291,7 @@ crates/doc/src/project.rs:circumcircle components=18
 crates/doc/src/project.rs:closest_on_segment dot=1
 crates/doc/src/project.rs:extruded_along cross=1,normalized=1
 crates/doc/src/project.rs:face_facing dot=3
-crates/doc/src/project.rs:first_hits normalized=1,raycast=1
+crates/doc/src/project.rs:first_hits normalized=1
 crates/doc/src/project.rs:fit_chain_with_arcs cross=1,dot=1,normalized=2
 crates/doc/src/project.rs:fits_line cross=1,dot=1
 crates/doc/src/project.rs:line_meets_round dot=1,normalized=3

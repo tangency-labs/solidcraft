@@ -406,27 +406,7 @@ impl ProfileSel {
     }
 }
 
-/// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
-/// centre or away from it), left or right of a line seen from its start to its end, or both
-/// sides, where the region's outline runs along the curve on one side and on the other (a ring
-/// a line cuts open).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CurveSide {
-    Inside,
-    Outside,
-    Left,
-    Right,
-    Both,
-}
-
-/// A curve of a profile's outer loop and the side of it the profile lies on.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SidedCurve {
-    pub curve: String,
-    pub side: CurveSide,
-}
+pub use solidcraft_sketch::{CurveSide, SidedCurve};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

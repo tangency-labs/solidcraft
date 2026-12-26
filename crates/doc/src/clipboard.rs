@@ -596,7 +596,11 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
                 *sketch = *new;
             }
         }
-        LinkSource::OnSurface { sketch, body, .. } => {
+        LinkSource::EdgeOnSurface { source_body, body, .. } => {
+            mapped_name(source_body, bodies);
+            mapped_name(body, bodies);
+        }
+        LinkSource::OnSurface { sketch, body, .. } | LinkSource::ProfileOnSurface { sketch, body, .. } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
@@ -890,7 +894,15 @@ impl crate::Feature {
                     }
                 }
                 for link in &mut sketch.links {
-                    let faces = frozen_faces.linked(&link.source);
+                    // A projected edge and its target face can belong to different bodies.
+                    // Resolve both owners before remap_link renames them.
+                    let faces = if let solidcraft_sketch::LinkSource::EdgeOnSurface { source_body, edge, body, .. } = &mut link.source {
+                        let faces = |name: &str| if frozen_body_imports.contains_key(name) { frozen_faces.on(name) } else { FrozenFaces::none() };
+                        *edge = remap_frozen_faces(edge, ids, bodies, faces(source_body))?;
+                        faces(body)
+                    } else {
+                        frozen_faces.linked(&link.source)
+                    };
                     remap_link(&mut link.source, ids, bodies, 0);
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {

@@ -5397,13 +5397,23 @@ impl Body {
     /// [`KernelError::Invalid`] where the face has no side that faces out (material on both
     /// sides); [`KernelError::Failed`] for the kernel's failure.
     pub fn face_principal_curvatures_at(&self, face_index: usize, point: Vec3) -> Result<Option<[f64; 2]>> {
+        Ok(self.face_principal_bends_at(face_index, point)?.map(|bends| bends.map(|(k, _)| k)))
+    }
+
+    /// [`Body::face_principal_curvatures_at`], each curvature with the unit direction along the
+    /// face the surface has it in.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Body::face_principal_curvatures_at`].
+    pub fn face_principal_bends_at(&self, face_index: usize, point: Vec3) -> Result<Option<[(f64, Vec3); 2]>> {
         let Some(form) = self.ops_body() else { return Ok(None) };
         let (body, order) = &*form;
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
         match body.face_principal_curvatures_at(order, face_index, [point.x, point.y, point.z]) {
-            Ok(found) => Ok(found.map(|p| [p.k1, p.k2])),
+            Ok(found) => Ok(found.map(|p| [(p.k1, p.d1.into()), (p.k2, p.d2.into())])),
             Err(solidcore_ops::Error::Argument) => Ok(None),
             Err(solidcore_ops::Error::Unsupported(why)) => Err(KernelError::Invalid(format!("the face has no side that faces out: {why}"))),
             Err(e) => Err(KernelError::Failed(format!("face curvature: {e}"))),
@@ -5600,6 +5610,18 @@ impl Body {
     /// none of.
     fn exact_form(&self, what: &str) -> Result<OpsForm> {
         self.ops_body_result(what, || KernelError::Failed(format!("{what}: exact face form unavailable")))
+    }
+
+    /// The point on a ray closest to the trimmed edge, and its distance from the edge.
+    /// The underlying curve may extend past either endpoint.
+    ///
+    /// # Errors
+    /// The exact body or the edge query is unavailable.
+    pub fn ray_point_near_edge(&self, edge: usize, origin: Vec3, direction: Vec3) -> Result<Option<(Vec3, f64)>> {
+        let form = self.exact_form("edge along a ray")?;
+        let (body, order) = &*form;
+        let hit = body.edge_closest_to_ray(order, edge, origin.into(), direction.into()).map_err(|e| ops_failure("edge along a ray", e))?;
+        Ok(hit.map(|h| (Vec3::from(h.on_ray), h.distance)))
     }
 
     /// Every point where the ray from `origin` along `direction` meets a face, nearest first, a

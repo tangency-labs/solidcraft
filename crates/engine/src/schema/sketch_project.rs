@@ -413,36 +413,146 @@ impl JsonSchema for SurfaceCurves {
     }
 }
 
-/// Project curves of other sketches along the active sketch's normal onto a face of the model,
-/// as linked 3D curves. One undo step.
+/// Geometry to project. Give just the sketch for its non-construction curves.
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[schemars(transform = surface_source_shape)]
+pub enum SurfaceSource {
+    Sketch {
+        sketch: SketchTarget,
+        /// A single curve's id. Leave out when giving a profile.
+        #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "String", length(min = 1))]
+        curve: Option<String>,
+        /// The zero-based profile index in the source sketch. Includes its holes.
+        #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "usize")]
+        profile: Option<usize>,
+    },
+    /// One model edge.
+    Edge {
+        #[schemars(length(min = 1))]
+        body: String,
+        edge: Point3,
+    },
+    /// All boundary edges of a model face, including holes.
+    Face {
+        #[schemars(length(min = 1))]
+        body: String,
+        face: Point3,
+    },
+}
+
+fn surface_source_shape(schema: &mut Schema) {
+    schema.insert("not".into(), json!({"required": ["curve", "profile"]}));
+}
+
+/// A point on one target face, and the name of its body.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceTarget {
+    #[schemars(length(min = 1))]
+    pub body: String,
+    pub face: Point3,
+}
+
+/// Project onto the selected model faces as linked 3D curves in one undo step.
+/// At most 500 pairs of source curves and target faces after expanding selections.
+#[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = surface_required)]
 pub struct ProjectToSurfaceParams {
-    // Optional in the type and required in the schema (`surface_required`): left out, the handler
-    // refuses it with its own message, not the check's "is required".
+    /// Whole sketches, curves, profiles, model edges or face boundaries. Use instead of `curves`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<SurfaceSource>", length(min = 1, max = 500))]
+    pub sources: Option<Vec<SurfaceSource>>,
     /// The curves to project: 1 to 500 of `{"sketch": id or name, "curve": id}`, curves of other
     /// sketches.
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceCurves")]
     pub curves: Option<SurfaceCurves>,
+    /// One or more target faces. Use instead of `face` and `body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<SurfaceTarget>", length(min = 1, max = 500))]
+    pub faces: Option<Vec<SurfaceTarget>>,
     /// A point [x, y, z] in mm on the target face.
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TargetFacePoint")]
     pub face: Option<TargetFacePoint>,
     /// The face's body. Default: any body the point is on. Text only; anything else is read as
     /// left out.
     #[serde(default)]
     pub body: Option<String>,
-    /// Which normal the curves are projected along: `sketch` (default), the active sketch's;
-    /// `curve`, that of the sketch each curve is drawn in.
-    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    /// Use the active sketch's normal (`sketch`, default) or each curve's source sketch normal
+    /// (`curve`). Model edges and face boundaries always use the active sketch's normal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceDirectionParam")]
     pub direction: Option<SurfaceDirectionParam>,
     /// A curve that runs past the face's edge goes on along the face's surface continued (the
     /// cylinder, cone, sphere, plane or spline surface the face lies on) until the curve ends,
-    /// instead of stopping at the edge. Default: false.
+    /// instead of stopping at the edge. Default: false. Works with one target face and whole sketch
+    /// curves: refused with several faces, model edges, model faces or a profile cut by crossing
+    /// curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_edge: Option<bool>,
+}
+
+type SurfaceSelections = (Option<Vec<SurfaceSource>>, Option<Vec<SurfaceTarget>>);
+
+impl ProjectToSurfaceParams {
+    /// Read the new lists for both the handler and the contract. When absent, the handler
+    /// reads the original `curves` or `face` with its existing diagnostics and body lookup.
+    pub(crate) fn selections(p: &Value) -> Result<SurfaceSelections, String> {
+        if p.get("sources").is_some() && p.get("curves").is_some() {
+            return Err("give either `sources` or `curves`".into());
+        }
+        if p.get("faces").is_some() && (p.get("face").is_some() || p.get("body").is_some()) {
+            return Err("give either `faces` or a single `face` with optional `body`".into());
+        }
+        let sources = surface_list(p, "sources", "a sketch, curve, profile, model edge or face")?;
+        let faces = surface_list(p, "faces", "a face with its body")?;
+        Ok((sources, faces))
+    }
+}
+
+fn surface_list<T: serde::de::DeserializeOwned>(p: &Value, key: &str, expected: &str) -> Result<Option<Vec<T>>, String> {
+    let Some(value) = p.get(key) else { return Ok(None) };
+    let list = value.as_array().filter(|a| (1..=500).contains(&a.len())).ok_or_else(|| format!("`{key}` must list 1…500 selections"))?;
+    let mut picks = Vec::with_capacity(list.len());
+    for (i, pick) in list.iter().enumerate() {
+        let invalid = || format!("`{key}[{i}]` must be {expected}");
+        if !pick.is_object() || pick.get("sketch").is_some_and(|s| !s.is_u64() && !s.is_string()) {
+            return Err(invalid());
+        }
+        if pick.get("curve").is_some() && pick.get("profile").is_some() {
+            return Err(format!("give either `curve` or `profile` in `{key}[{i}]`"));
+        }
+        for field in ["body", "curve", "sketch"] {
+            if pick.get(field).and_then(Value::as_str).is_some_and(|name| name.trim().is_empty()) {
+                return Err(format!("`{key}[{i}].{field}` must not be blank"));
+            }
+        }
+        picks.push(T::deserialize(pick).map_err(|_| invalid())?);
+    }
+    Ok(Some(picks))
+}
+
+impl<'de> Deserialize<'de> for ProjectToSurfaceParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let p = Value::deserialize(d)?;
+        let (sources, faces) = Self::selections(&p).map_err(|why| D::Error::custom(whole(why)))?;
+        let face = p.get("face").map(TargetFacePoint::deserialize).transpose().map_err(D::Error::custom)?;
+        let curves = p.get("curves").map(SurfaceCurves::deserialize).transpose().map_err(D::Error::custom)?;
+        let direction = p.get("direction").map(SurfaceDirectionParam::deserialize).transpose().map_err(D::Error::custom)?;
+        let body =
+            p.get("body").filter(|v| !v.is_null()).map(String::deserialize).transpose().map_err(|_| D::Error::custom("`body` must be text"))?;
+        let past_edge = p
+            .get("past_edge")
+            .filter(|v| !v.is_null())
+            .map(bool::deserialize)
+            .transpose()
+            .map_err(|_| D::Error::custom(whole("`past_edge` must be true or false")))?;
+        Ok(Self { sources, curves, faces, face, body, direction, past_edge })
+    }
 }
 
 /// `sketch.project_to_surface`'s `direction`: `sketch` or `curve`, any case.
@@ -466,7 +576,7 @@ impl JsonSchema for SurfaceDirectionParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in.",
+            "description": "Use the active sketch normal (sketch, default) or the source sketch normal (curve), in any case. Model edges always use the active sketch normal.",
             "type": "string",
             "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$"
         })
@@ -474,8 +584,16 @@ impl JsonSchema for SurfaceDirectionParam {
 }
 
 fn surface_required(schema: &mut Schema) {
-    require(schema, "curves");
-    require(schema, "face");
+    schema.insert(
+        "allOf".into(),
+        json!([
+            {"anyOf": [{"required": ["sources"]}, {"required": ["curves"]}]},
+            {"anyOf": [{"required": ["faces"]}, {"required": ["face"]}]},
+            {"not": {"required": ["sources", "curves"]}},
+            {"not": {"required": ["faces", "face"]}},
+            {"not": {"required": ["faces", "body"]}}
+        ]),
+    );
 }
 
 /// One side of `sketch.intersection_curve`: a body, a face, or a curve of another sketch.
@@ -822,10 +940,9 @@ pub struct SketchLinkResult {
 /// What `sketch.project_to_surface` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProjectToSurfaceResult {
-    /// One link for each curve that lands on the face, in order.
+    /// One link per curve and target face where the curve lands.
     pub links: Vec<LinkMade>,
-    /// The curves that miss the face (beside it, seen along the direction), left out, each with
-    /// the reason.
+    /// Sources that miss every target face, each with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<SkippedCurve>,
     /// When curves were left out: how many, and which, in words.
@@ -845,12 +962,13 @@ pub struct ProjectToSurfaceResult {
     pub param_warnings: Vec<String>,
 }
 
-/// A curve `sketch.project_to_surface` left out, as it misses the face.
+/// A curve or edge that misses all the selected faces.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SkippedCurve {
-    /// The sketch the curve is drawn in.
-    pub sketch: u64,
-    /// The curve's id.
+    /// The source sketch's id. Omitted for model edges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<u64>,
+    /// The sketch curve's id or the model edge's name.
     pub curve: String,
     /// Why it was left out.
     pub reason: String,
