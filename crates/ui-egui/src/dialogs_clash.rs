@@ -100,12 +100,12 @@ pub fn pairs(r: &Value, kept: bool) -> Vec<Pair<'_>> {
         .chain(rows(review, "not_checked"))
         .chain(alone)
         .map(|(key, row)| {
-            let session = row["session"].as_bool() == Some(true) && row["saved"].is_null();
+            let session = for_session_only(row);
             let state = match (key, State::of(&row["review"]["state"])) {
                 ("fixed", _) => State::Fixed,
                 ("not_checked" | "unchecked", _) => State::NotChecked,
-                // Meant to meet for this session only: the design has no decision to compare.
-                ("intended", Some(State::New | State::Open) | None) if session => State::Accepted,
+                // The design has no decision on it to compare with, or to change here.
+                ("intended", _) if session => State::Accepted,
                 ("intended", None) => State::Accepted,
                 (_, state) => state.unwrap_or(State::New),
             };
@@ -113,6 +113,12 @@ pub fn pairs(r: &Value, kept: bool) -> Vec<Pair<'_>> {
             Pair { a: name("a"), b: name("b"), state, row, key }
         })
         .collect()
+}
+
+/// Whether the pair of a row is meant to meet for this session only: the design holds no decision
+/// on it.
+pub fn for_session_only(row: &Value) -> bool {
+    row["session"].as_bool() == Some(true) && row["saved"].is_null() && row["review"]["decision"].is_null()
 }
 
 impl Pair<'_> {

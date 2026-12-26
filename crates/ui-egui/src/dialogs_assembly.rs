@@ -3012,7 +3012,8 @@ fn check_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::Mo
 fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mesh> {
     use solidcraft_engine::kernel;
     let rows = |key: &str| r[key].as_array().into_iter().flatten();
-    let changed = rows("intended").filter(|hit| hit["review"]["state"] == "changed" && hit["volume_mm3"].is_number());
+    let is_changed = |hit: &&Value| hit["review"]["state"] == "changed" && !crate::dialogs_clash::for_session_only(hit);
+    let changed = rows("intended").filter(is_changed).filter(|hit| hit["volume_mm3"].is_number());
     let pairs: Vec<_> =
         rows("overlaps").chain(changed).filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
     kernel::map_with_local_pools(&pairs, usize::MAX, |&(a, b)| {
