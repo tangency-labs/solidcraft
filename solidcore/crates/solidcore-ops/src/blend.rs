@@ -3971,11 +3971,26 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
+    // asked before the blend changes the body
+    let wider = match (kind, edges, sizes) {
+        (Blend::Chamfer, &[edge], &[d])
+            if options.edge_overflow.keeps_edges() && setbacks.is_empty() =>
+        {
+            wider_than_a_face(body, order, edge, d)
+        }
+        _ => false,
+    };
+    // counted from the start of the try that made the blend
+    let kept_at = std::cell::Cell::new(0);
     let made = or_with_trace_ends_closed(|| {
+        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
         blend_impl_tried(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
         )
     });
+    if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
+        CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
+    }
     op.end(&made);
     made
 }
@@ -4878,6 +4893,50 @@ thread_local! {
 }
 
 thread_local! {
+    /// How many chamfers this thread has ended on the far edge of a face they are wider than.
+    static FAR_EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many this thread has cut past one it was to keep ([`chamfers_cut_past`]).
+    static CHAMFERS_CUT_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends this thread has made as a chamfer of one edge asked to keep edges
+/// ([`EdgeOverflow::KeepEdges`]), wider than a flat face beside it, that cut past that face's far
+/// edge after all (a count that only grows). A chamfer that fits its faces, or ends on the far
+/// edge, is not counted.
+#[must_use]
+pub fn chamfers_cut_past() -> u64 {
+    CHAMFERS_CUT_PAST.with(std::cell::Cell::get)
+}
+
+/// Whether the chamfer `d` of `edge` (picked through `order`, or in the body's own edge order) is
+/// wider than a face beside it ([`solidcore::blend::run_out::chamfer_wider_than_a_face`]), read
+/// on a copy of `body`. `false` where that cannot be read: the blend itself reports why.
+fn wider_than_a_face(body: &Body, order: Option<&crate::Order>, edge: usize, d: f64) -> bool {
+    let read = || -> Result<bool> {
+        let (copy, mapped) = if let Some(o) = order {
+            let (copy, mapped, _) = body.copy_counted_with_order(o)?;
+            (copy, Some(mapped))
+        } else {
+            (body.copy_counted()?.0, None)
+        };
+        with_body("chamfer_wider_than_a_face", &copy, |k, b| {
+            let picked = mapped
+                .as_ref()
+                .map_or_else(|| b.edge_list(), |o| o.edges.as_slice())
+                .get(edge)
+                .copied();
+            let Some(e) = picked.filter(|e| b.edge_list().contains(e)) else {
+                return Ok(Ok(false));
+            };
+            Ok(Ok::<_, Error>(
+                solidcore::blend::run_out::chamfer_wider_than_a_face(k, b, e, d)?,
+            ))
+        })?
+    };
+    read().unwrap_or(false)
+}
+
+thread_local! {
     /// The least size the sessions of this thread's blend built past by carrying a round on
     /// behind a notch (`FilletSession::size_carried_past`), with a point on its edge.
     static CARRIED_PAST: std::cell::Cell<Option<(f64, Option<Vec3>)>> =
@@ -5610,6 +5669,7 @@ fn blend_routes(
         }) {
             Ok(Some(made)) => {
                 EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+                FAR_EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
                 return Ok(Blended {
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
@@ -5996,6 +6056,7 @@ fn blend_routes(
                 options,
                 no_room,
                 split,
+                false,
                 false,
                 round_into_wall::Pieces::WhereSharp(&pieces_missed),
             ) {
@@ -6443,24 +6504,38 @@ fn blend_routes(
             }
             // (tangency-labs/solidcore#3466) last, a blend running into an open run of walls
             // all square to its face, cut off by them ([`round_into_wall::blend_into_walls`]):
-            // after every other answer, which it would otherwise take the place of
+            // after every other answer, which it would otherwise take the place of. Beside
+            // such a wall that runs out into a foot round, the contact line leaves the face
+            // across that round's edge, or the blend fails at the wall
+            let beside = matches!(
+                refused,
+                Error::TooLarge {
+                    why: Some(RoomReason::RailLeavesFace),
+                    ..
+                } | Error::BlendFailed {
+                    class: solidcore::error::ErrorKind::Failed,
+                    ..
+                }
+            );
             let square_runs = matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
-                && matches!(
-                    refused,
-                    Error::FaceClosesToPoint { .. }
-                        | Error::TooLarge {
-                            why: Some(RoomReason::RunsIntoMaterial),
-                            ..
-                        }
-                );
+                && (beside
+                    || matches!(
+                        refused,
+                        Error::FaceClosesToPoint { .. }
+                            | Error::TooLarge {
+                                why: Some(RoomReason::RunsIntoMaterial),
+                                ..
+                            }
+                    ));
             if square_runs && !options.square_wall_runs {
                 SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             } else if square_runs {
                 let note = crate::session::note();
+                let failed = crate::session::failed_so_far();
                 let asked = Asked {
                     order,
                     edges,
@@ -6469,13 +6544,16 @@ fn blend_routes(
                     split,
                 };
                 match crate::attempts::run_opt("ops.blend.into_square_walls", || {
-                    square_walls(body, asked, kind, options)
+                    square_walls(body, asked, kind, options, beside)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    Ok(None) | Err(_) => crate::session::note_back(note),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             // (tangency-labs/solidcraft#39360) after every other answer too, the blend beside a
@@ -6493,6 +6571,7 @@ fn blend_routes(
                             options,
                             no_room,
                             split,
+                            false,
                             false,
                             round_into_wall::Pieces::All,
                         )? {
@@ -8255,7 +8334,7 @@ fn full_round_in_turns(
 /// blend of its own on what the ones before it left, so the result is that of a feature per run:
 /// in the body's own edge order, whatever order they were picked in, else the other way round.
 /// `body` takes the result. `None`, `body` untouched, where no such walls are planned or a run
-/// is refused both ways.
+/// is refused both ways. `square_only`: as [`round_into_wall::blend_into_walls`]'s.
 ///
 /// # Errors
 /// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -8265,6 +8344,7 @@ fn square_walls(
     asked: Asked<'_>,
     kind: Blend,
     options: BlendOptions,
+    square_only: bool,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -8293,6 +8373,7 @@ fn square_walls(
                 false,
                 split,
                 true,
+                square_only,
                 round_into_wall::Pieces::Either,
             )? {
                 Some(round_into_wall::IntoWalls::Made(made)) => Some(blended(made)),
@@ -8306,7 +8387,8 @@ fn square_walls(
             },
         );
     };
-    if each.iter().any(|&r| r != size) {
+    // a run built as a blend of its own is not held to what `square_only` asks
+    if square_only || each.iter().any(|&r| r != size) {
         return Ok(None);
     }
     let Some(places) = native_places(body, order, edges)? else {
