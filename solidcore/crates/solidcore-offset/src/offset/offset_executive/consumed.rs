@@ -21,12 +21,14 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, CPoint, NOW};
 use crate::nurbs::nurbs_crv::crv_split;
+use crate::surface::implicit::rounding_index;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::with_nurb;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::face::{p2 as face, p4 as face4};
+use crate::topology::vertex;
 use crate::topology::{Brep, FaceId};
 
 const OP: &str = "offset::offset_executive::consumed";
@@ -330,11 +332,52 @@ pub(in crate::offset) fn within_width(
     Ok(false)
 }
 
+/// The `n` of the `γ_n` within which a point of face `f`'s hulls ([`hull`]) lies off its exact
+/// place, relative to its net's largest coordinate: for a surface the one sub-patch's count
+/// (`implicit::rounding_index` of its degrees), and for a plane eight times that of the
+/// highest degree of its boundary curves, each trimmed and then split up to seven times in a
+/// row. `None` for a face without a hull.
+fn hull_rounding(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<usize>> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        let mut index = 0;
+        for e in face4::edges(b, f, None, false, None)? {
+            let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
+                return Ok(None);
+            };
+            let CurveKind::BSpline(curve) = curve.kind() else {
+                return Ok(None);
+            };
+            let Some(net) = curve.gw_nurb() else {
+                return Ok(None);
+            };
+            index = index.max(rounding_index(net.degree(), 0).saturating_mul(8));
+        }
+        return Ok(Some(index));
+    }
+    let Some(nurb) = with_nurb(k, surface)? else {
+        return Ok(None);
+    };
+    let Some(net) = nurb.gw_nurb() else {
+        return Ok(None);
+    };
+    let (p, q) = net.degrees();
+    Ok(Some(rounding_index(p, q)))
+}
+
 /// Whether face `f` lies, by its hulls ([`hull`]), within `radius` of the line through
-/// `origin` along the unit `axis`: a cylinder is convex, so it holds what its hull points
-/// hold. The face is cut into 1, 2, 4, then 8 pieces each way until they do. Each distance
-/// is taken with its rounding: fewer than 32 rounded operations on the point and the origin.
-/// `false` for a face without such a hull.
+/// `origin` along the unit `axis`, clear of that radius by the face's tolerances: a cylinder
+/// is convex, so it holds what the hull points hold. The face is cut into 1, 2, 4, then 8
+/// pieces each way until they do.
+///
+/// Each point's distance is taken with what it can be off by. First the largest tolerance of
+/// the body, the face's edges and their vertices: the face's boundary lies that near its
+/// curves. Then four `γ_n` of the largest coordinate of the points and the origin, `n` the
+/// hull's cutting ([`hull_rounding`]) and 32 more for the test's own operations: a
+/// coordinate off by `γ` moves the distance by at most `√3 γ`. A distance that overflows or
+/// is not a number is not within the radius. `false` for a face without such a hull.
 pub(in crate::offset) fn within_cylinder(
     k: &Kernel,
     b: &Brep,
@@ -346,24 +389,42 @@ pub(in crate::offset) fn within_cylinder(
     if !radius.is_finite() {
         return Ok(false);
     }
-    let inside = |point: &CPoint| {
-        if point.w != NOW && !(point.w > 0.0 && point.w.is_finite()) {
-            return false;
+    let mut slack = b.tolerance();
+    for e in face4::edges(b, f, None, false, None)? {
+        slack = slack.max(edge::tolerance(b, e)?);
+        for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+            slack = slack.max(vertex::tolerance(b, v)?);
         }
-        let q = point.to_euclid();
-        let from = q - origin;
-        let across = from - axis * axis.dot(from);
-        let magnitude =
-            q.x.abs() + q.y.abs() + q.z.abs() + origin.x.abs() + origin.y.abs() + origin.z.abs();
-        across.length() + gamma(32) * magnitude <= radius
+    }
+    let Some(index) = hull_rounding(k, b, f)? else {
+        return Ok(false);
     };
+    let rounding = 4.0 * gamma(index.saturating_add(32));
+    let size = |q: Point3| q.x.abs().max(q.y.abs()).max(q.z.abs());
     let mut pieces = 1;
     while pieces <= MAX_PIECES {
         k.check_cancelled(OP)?;
         let Some(points) = hull(k, b, f, pieces)? else {
             return Ok(false);
         };
-        if !points.is_empty() && points.iter().all(inside) {
+        if points.is_empty()
+            || points
+                .iter()
+                .any(|point| point.w != NOW && !(point.w > 0.0 && point.w.is_finite()))
+        {
+            return Ok(false);
+        }
+        let largest = points
+            .iter()
+            .map(|point| size(point.to_euclid()))
+            .fold(size(origin), f64::max);
+        let allowance = slack + rounding * largest;
+        let inside = |point: &CPoint| {
+            let from = point.to_euclid() - origin;
+            let across = from - axis * axis.dot(from);
+            across.length() + allowance <= radius
+        };
+        if points.iter().all(inside) {
             return Ok(true);
         }
         pieces *= 2;
@@ -1042,7 +1103,41 @@ pub(super) fn regularize_with(
 mod tests {
     use super::*;
     use crate::boolean::api_brep::boolean_union;
-    use crate::primitive::api_primitives::create_box;
+    use crate::primitive::api_primitives::{create_box, create_cylinder};
+
+    /// solidcraft#21873: a face is proved inside a cylinder on its control hulls. A 2 x 2 x 6
+    /// block about the z axis has its upright edges `sqrt 2` from the axis, so each of its
+    /// faces is within 1.42 of the axis and none within 1.41. The side of a cylinder of radius
+    /// 1 about the axis has control points `sqrt 2` out until its turns are cut shorter than a
+    /// quarter, so it is within 1.09 only by the cuts (`sec 22.5` is 1.0824). It reaches the
+    /// radius 1, so it is not within it. No face is within a radius that is not a number.
+    #[test]
+    fn a_face_is_within_a_cylinder_by_its_hulls() {
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::new(0.0, 0.0, 1.0);
+        let block = create_box(&mut k, Point3::new(-1.0, -1.0, 0.0), 2.0, 2.0, 6.0).unwrap();
+        for f in bp1::faces(&block, None).unwrap() {
+            assert!(within_cylinder(&k, &block, f, origin, axis, 1.42).unwrap());
+            assert!(!within_cylinder(&k, &block, f, origin, axis, 1.41).unwrap());
+            assert!(!within_cylinder(&k, &block, f, origin, axis, f64::NAN).unwrap());
+        }
+        let rod = create_cylinder(&mut k, origin, 1.0, 6.0).unwrap();
+        let sides: Vec<FaceId> = bp1::faces(&rod, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| plane(&rod, f).unwrap().is_none())
+            .collect();
+        assert!(!sides.is_empty());
+        for f in sides {
+            assert!(within_cylinder(&k, &rod, f, origin, axis, 1.09).unwrap());
+            assert!(!within_cylinder(&k, &rod, f, origin, axis, 1.0).unwrap());
+            // off the axis by 0.5, the side reaches 1.5 from it
+            let off = Point3::new(0.5, 0.0, 0.0);
+            assert!(!within_cylinder(&k, &rod, f, off, axis, 1.45).unwrap());
+            assert!(within_cylinder(&k, &rod, f, off, axis, 1.65).unwrap());
+        }
+    }
 
     /// Two 10 x 10 x 6 blocks, 4 apart along x, joined by a bar 4 long and 2 x 2 across
     /// (y 4 to 6, z 2 to 4): a neck narrower than two walls of 1.5 both ways.
