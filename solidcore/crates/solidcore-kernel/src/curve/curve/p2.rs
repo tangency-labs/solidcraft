@@ -724,9 +724,15 @@ impl Curve {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         Surface::check_curve_evaluation_copy_depth(self, 0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Curve::snapshot_copy`] of a curve whose nesting the caller has checked
+    /// (`Surface::check_curve_evaluation_copy_depth`).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
     }
 
     /// Exact recursive copy after the caller validates the complete geometry graph.
