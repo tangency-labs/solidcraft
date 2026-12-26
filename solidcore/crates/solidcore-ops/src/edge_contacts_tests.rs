@@ -597,6 +597,64 @@ fn a_lap_s_contacts_are_its_corners_each_way_then_its_flush_sides() {
 }
 
 #[test]
+fn opposite_edges_cover_only_shared_stretches_of_a_corner() {
+    let p = |x| Point3::new(x, 0.0, 0.0);
+    let run = [p(10.0), p(0.0)];
+    let gap = [1.0, 0.0];
+    let edges = [
+        [p(2.0), p(4.0)],
+        [p(5.0), p(3.0)],
+        [p(7.0), p(8.0)],
+        [p(10.0), p(11.0)],
+        [Point3::new(0.0, 0.5, 0.0), Point3::new(10.0, 0.5, 0.0)],
+    ];
+    let pieces = q::unshared_stretches(run, gap, edges.into_iter(), TOL);
+    assert_eq!(pieces.len(), 3);
+    for (piece, ends) in pieces.iter().zip([[10.0, 8.0], [7.0, 5.0], [2.0, 0.0]]) {
+        for (i, x) in ends.into_iter().enumerate() {
+            close(piece.run[i].x, x);
+            close(piece.gap[i], x / 10.0);
+        }
+    }
+}
+
+#[test]
+fn a_wall_across_a_slot_keeps_the_lip_and_both_feet_in_either_order() {
+    // The left wall face and the top of the base meet on the two 37 mm feet. The slot
+    // also offers a 26 mm edge half a millimetre away on that same pair of faces.
+    let slab = make_box([-35.0, -65.0, -16.0], [70.0, 130.0, 16.0]).unwrap();
+    let hole = make_box([-4.5, -13.0, -18.0], [9.0, 26.0, 19.0]).unwrap();
+    let base = boolean(slab, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let wall = make_box([-4.0, -50.0, 0.0], [8.0, 100.0, 33.0]).unwrap();
+    for (a, b, plate) in [(&base, &wall, 0), (&wall, &base, 1)] {
+        let mut runs: Vec<_> = contacts_of(a, b)
+            .into_iter()
+            .filter(|c| c.kind == ContactKind::InsideCorner && c.air[0] < 0.0 && c.air[2] > 0.0)
+            .collect();
+        runs.sort_by(|a, b| {
+            a.run[0][1]
+                .min(a.run[1][1])
+                .total_cmp(&b.run[0][1].min(b.run[1][1]))
+        });
+        assert_eq!(runs.len(), 3, "{runs:?}");
+        for (c, (lo, hi, gap, owner)) in runs.iter().zip([
+            (-50.0, -13.0, 0.0, 1 - plate),
+            (-13.0, 13.0, 0.5, plate),
+            (13.0, 50.0, 0.0, 1 - plate),
+        ]) {
+            assert_eq!(c.edge.0, owner);
+            let [p, q] = c.run;
+            close(p[1].min(q[1]), lo);
+            close(p[1].max(q[1]), hi);
+            for (end, g) in c.run.iter().zip(c.gap) {
+                close(end[0], -4.0 - gap);
+                close(g, gap);
+            }
+        }
+    }
+}
+
+#[test]
 fn plates_edge_to_edge_give_each_corner_once() {
     // A box corner's bottom and a wall on its edge: the inside and the outside corner lie along
     // the one line, each found from an edge of each plate, and each is given once.

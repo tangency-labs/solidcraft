@@ -367,11 +367,7 @@ pub fn contacts(
     for (x, edges, (faces, order)) in [(0, &sides0, body1), (1, &sides1, body0)] {
         for j in faces.edges_on_faces(order, edges, reach, tol)? {
             let (on, rising) = ((1 - x, j.face), (x, j.rising));
-            // The same two faces already found from the other body's edge: one corner.
-            if found.iter().any(|f| f.faces == [rising, on]) {
-                continue;
-            }
-            found.push(Contact {
+            let corner = Contact {
                 kind: ContactKind::InsideCorner,
                 faces: [on, rising],
                 edge: (x, j.edge),
@@ -379,7 +375,25 @@ pub fn contacts(
                 arc: None,
                 gap: j.gap,
                 air: j.air,
-            });
+            };
+            // The same faces can meet on both sides of a hole. Give the first body's
+            // edge precedence only where it actually covers the second body's run.
+            let mut opposite = found
+                .iter()
+                .filter(|f| f.faces == [rising, on])
+                .map(|f| f.run.map(point))
+                .peekable();
+            if x == 0 || opposite.peek().is_none() {
+                found.push(corner);
+                continue;
+            }
+            for piece in q::unshared_stretches(j.run.map(point), j.gap, opposite, tol) {
+                found.push(Contact {
+                    run: piece.run.map(array),
+                    gap: piece.gap,
+                    ..corner
+                });
+            }
         }
     }
     for j in flush_edges(&sides0, &sides1, reach, tol) {

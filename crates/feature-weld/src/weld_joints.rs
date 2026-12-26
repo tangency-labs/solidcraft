@@ -369,6 +369,11 @@ fn welded_round_slot(out: &JointWelds, group: &str, picks: &[WeldPick], parts: [
     })
 }
 
+// Picks name the faces in part order. Either part can supply an edge on the same pair.
+fn same_faces(a: [PartFace; 2], b: [PartFace; 2]) -> bool {
+    a == b || a == [b[1], b[0]]
+}
+
 /// The joint a weld from [`welds_on_joints`] runs along, found again between its two parts as
 /// they are placed now: `parts` are the bodies its two picks name, in pick order. The joint of
 /// [`find_joints`] between them on the two picked faces, cut to the weld's `stretch` (the gap at
@@ -392,10 +397,8 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
         return Ok(None);
     };
     let picked = [PartFace { part: 0, face: f }, PartFace { part: 1, face: g }];
-    let runs: Vec<FoundJoint> = find_joints(parts, reach)?
-        .into_iter()
-        .filter(|j| j.arc.is_none() && kinds.contains(&j.kind) && (j.faces == picked || j.faces == [picked[1], picked[0]]))
-        .collect();
+    let runs: Vec<FoundJoint> =
+        find_joints(parts, reach)?.into_iter().filter(|j| j.arc.is_none() && kinds.contains(&j.kind) && same_faces(j.faces, picked)).collect();
     let found = match (runs.len(), settings.contact) {
         (1, None) => runs.into_iter().next(),
         (n, Some([i, of])) if n == of => runs.into_iter().nth(i),
@@ -547,7 +550,7 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
                     out.push(PickedJoint { parts: [i, j], joint: joint.clone(), stretch: None, contact: None });
                     continue;
                 }
-                let same = |k: &FoundJoint| k.arc.is_none() && k.faces == joint.faces;
+                let same = |k: &FoundJoint| k.arc.is_none() && same_faces(k.faces, joint.faces);
                 let runs = pair.iter().filter(|k| same(k)).count();
                 let contact = (runs > 1).then(|| [pair.iter().take(n).filter(|k| same(k)).count(), runs]);
                 for open in open_stretches_among(&others, joint.path, joint.gap, joint.air, tol)? {

@@ -415,6 +415,31 @@ fn a_weld_on_a_run_another_part_cuts_keeps_its_stretch_and_builds_only_there() {
 }
 
 #[test]
+fn the_lip_of_a_slot_and_the_wall_on_each_side_keep_their_own_welds() {
+    let block = cuboid([-35.0, -65.0, -16.0], [35.0, 65.0, 0.0]);
+    let slot = cuboid([-4.5, -13.0, -18.0], [4.5, 13.0, 1.0]);
+    let base = boolean(&block, &slot, BoolOp::Cut).unwrap().unwrap();
+    let wall = cuboid([-4.0, -50.0, 0.0], [4.0, 50.0, 33.0]);
+    for parts in [[&base, &wall], [&wall, &base]] {
+        let joints = find_joints_among(&parts, DEFAULT_REACH_MM).unwrap();
+        let welds = welds_of("fillet", &joints, &parts, &["First", "Second"]);
+        // The plate supplies the lip and the wall supplies both feet. The face picks
+        // name the same two faces in part order whichever part supplied the edge.
+        let left: Vec<_> = joints.iter().enumerate().filter(|(_, j)| j.joint.air[0] < 0.0 && j.joint.air[2] > 0.0).collect();
+        assert_eq!(left.len(), 3);
+        for (place, (i, j)) in left.into_iter().enumerate() {
+            assert_eq!(j.contact, Some([place, 3]));
+            let (_, w) = welds.welds.iter().find(|(index, _)| *index == i).unwrap();
+            assert_eq!(joint_of(w, parts, DEFAULT_REACH_MM).unwrap().as_ref(), Some(&j.joint));
+            for contact in [None, Some([0, 2])] {
+                let stale = WeldSettings { contact, ..w.clone() };
+                assert_eq!(joint_of(&stale, parts, DEFAULT_REACH_MM).unwrap(), None);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_weld_on_one_of_two_contacts_of_the_same_faces_finds_its_own_again() {
     // The wall's front edge crosses a hole in the base's top face at x 16..24 (CodeRabbit on
     // #26879): the same two faces meet twice, 76 and 36 mm long, each whole, so no stretch tells
