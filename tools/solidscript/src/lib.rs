@@ -1,6 +1,6 @@
-//! Structural SolidScript v1 reader. Keep the original source alongside SourceFile.
+//! SolidScript v1 and Partdown 3 source reader. Keep the original source alongside SourceFile.
 //! Ranges address that exact string, including any CRLFs and UTF-8 comments.
-//! No evaluation, type checking, reference resolution or geometry is attempted.
+//! Editing, reference resolution and bounded point previews operate on the source. No geometry kernel is linked.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
@@ -10,10 +10,13 @@ use std::ops::Range;
 
 pub mod edit;
 mod expr;
+pub mod generator;
 mod lexer;
 pub mod links;
+mod offset;
 pub mod rename;
 mod statements;
+mod syntax;
 
 pub use expr::{Argument, Expr, ExprId, ExprKind};
 use lexer::{Token, lex};
@@ -21,8 +24,15 @@ use lexer::{Token, lex};
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    SolidScript1,
+    Partdown3,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
+    pub dialect: Dialect,
     pub definitions: Vec<Definition>,
     /// All expression IDs in this file index this arena.
     pub expressions: Vec<Expr>,
@@ -119,6 +129,14 @@ pub enum Kind {
     Pattern,
     Config,
     Override,
+    InstanceOverride,
+    Frame,
+    Datum,
+    Tolerance,
+    Physics,
+    Fit,
+    Close,
+    Arm,
     Suppress,
     Output,
     Material,
@@ -140,8 +158,17 @@ pub enum Kind {
     Annotation,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Parameter {
+    pub kind: Option<String>,
+    /// Inclusive range expression. The upper endpoint carries the unit.
+    pub range: Option<ExprId>,
+    pub label: Option<Range<usize>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
+    pub parameter: Option<Parameter>,
     pub kind: Kind,
     /// Empty for statements without a binding.
     pub name: String,
@@ -199,7 +226,9 @@ fn digits(s: &str) -> Option<&str> {
 // Only ASCII prefixes are removed, so all split points are UTF-8 boundaries.
 fn quantity_prefix(s: &str) -> Option<(&str, &str, &str)> {
     let mut tail = digits(s.strip_prefix(sign).unwrap_or(s))?;
-    if let Some(fraction) = tail.strip_prefix('.') {
+    if !tail.starts_with("..")
+        && let Some(fraction) = tail.strip_prefix('.')
+    {
         tail = digits(fraction)?;
     }
     if let Some(exponent) = tail.strip_prefix(['e', 'E']) {
@@ -211,7 +240,7 @@ fn quantity_prefix(s: &str) -> Option<(&str, &str, &str)> {
     let unit = suffix.get(..suffix.len() - rest.len())?;
     match unit {
         "" => Some((number, "", tail)),
-        "mm" | "mm2" | "mm3" | "cm" | "m" | "in" | "ft" | "deg" | "rad" | "g" | "kg" => Some((number, unit, rest)),
+        "mm" | "mm2" | "mm3" | "cm" | "m" | "in" | "inch" | "ft" | "deg" | "rad" | "g" | "kg" => Some((number, unit, rest)),
         // A following keyword (e.g. "at" in a dimension) is a separate token.
         _ if suffix.len() < tail.len() => Some((number, "", tail)),
         _ => None,
@@ -240,6 +269,7 @@ struct Parser<'a> {
     end: usize,
     expressions: Vec<Expr>,
     legacy: LegacyIds,
+    pd: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -247,7 +277,7 @@ impl<'a> Parser<'a> {
         if source.len() > MAX_BYTES {
             return Err(at(source, 0, "source exceeds 1 MiB"));
         }
-        Ok(Self { source, tokens: lex(source)?, pos: 0, end: 0, expressions: Vec::new(), legacy: LegacyIds::default() })
+        Ok(Self { source, tokens: lex(source)?, pos: 0, end: 0, expressions: Vec::new(), legacy: LegacyIds::default(), pd: false })
     }
 
     fn token(&self) -> Token<'a> {
@@ -364,8 +394,21 @@ impl<'a> Parser<'a> {
         };
         self.advance();
         let name_start = self.token().start;
-        let name = self.name()?.to_owned();
-        let name_span = name_start..self.end;
+        let (name, name_span) = if self.pd {
+            if !matches!(kind, DefinitionKind::Part | DefinitionKind::Assembly) {
+                return Err(self.error("Partdown 3 needs a part or assembly"));
+            }
+            let label = self
+                .peek()
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| self.error("expected a quoted title"))?;
+            self.advance();
+            (label.to_owned(), name_start + 1..self.end - 1)
+        } else {
+            (self.name()?.to_owned(), name_start..self.end)
+        };
         self.legacy.seen.clear();
         let mut subject = None;
         let scope = match kind {
@@ -415,14 +458,22 @@ impl<'a> Parser<'a> {
 
     fn file(&mut self) -> Result<SourceFile, Error> {
         self.lines();
-        self.need("solidscript", "expected solidscript header")?;
-        self.need("1", "expected version 1")?;
-        self.take(";");
+        self.pd = self.take("partdown");
+        if self.pd {
+            self.need("3", "expected Partdown version 3")?;
+        } else {
+            self.need("solidscript", "expected solidscript header")?;
+            self.need("1", "expected version 1")?;
+            self.take(";");
+        }
         self.need("\n", "expected newline after version")?;
         self.lines();
         let mut definitions = Vec::new();
         let mut names = HashSet::new();
         loop {
+            if self.pd && !definitions.is_empty() {
+                return Err(self.error("Partdown 3 files have one definition"));
+            }
             let def = self.definition()?;
             if !names.insert(def.name.clone()) {
                 return Err(at(self.source, def.span.start, "duplicate definition"));
@@ -433,7 +484,11 @@ impl<'a> Parser<'a> {
             }
             self.lines();
             if self.peek().is_empty() {
-                return Ok(SourceFile { definitions, expressions: std::mem::take(&mut self.expressions) });
+                let dialect = if self.pd { Dialect::Partdown3 } else { Dialect::SolidScript1 };
+                let file = SourceFile { dialect, definitions, expressions: std::mem::take(&mut self.expressions) };
+                syntax::validate(self.source, &file)?;
+
+                return Ok(file);
             }
         }
     }

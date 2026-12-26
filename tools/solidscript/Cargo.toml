@@ -6,6 +6,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 description = "Standalone SolidScript source editing experiment"
 
+[dependencies]
+# Match the workspace's portable math without linking a geometry backend.
+libm = { version = "0.2.16", default-features = false }
+
 [workspace]
 
 [lints.rust]

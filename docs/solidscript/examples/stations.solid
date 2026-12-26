@@ -1,0 +1,12 @@
+solidscript 1
+
+part Strip {
+    param pitch = 16mm
+    param count = 5
+    let station = formula(k, is: [(k - (count - 1) / 2) * pitch, 0mm])
+    let sites = plot(i, from: 0, to: count - 1, count: count, at: station(i))
+
+    stock = box(120mm, 30mm, 6mm)
+    holes = hole(stock.top, at: sites, d: 5mm)
+    override holes[3] { offset = [2mm, 0mm] }
+}

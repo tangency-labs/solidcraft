@@ -18,6 +18,9 @@ pub(crate) struct Input<'a> {
 impl<'a> Input<'a> {
     pub fn new(text: &'a str) -> Result<Self> {
         let file = parse_file(text).map_err(|e| e.to_string())?;
+        if file.dialect != solidscript_lab::Dialect::SolidScript1 {
+            return Err("Partdown 3 supports source edits only. Native replay needs SolidScript 1".into());
+        }
         let [part] = file.definitions.as_slice() else {
             return Err("native replay requires exactly one part".into());
         };

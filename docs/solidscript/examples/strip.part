@@ -1,0 +1,11 @@
+partdown 3
+part "Index strip" {
+    param pitch = 16 mm in 12..20 mm "Pitch"
+    param count: count = 5 in 2..6 "Holes"
+    let site = formula(k, is: [(k - (count - 1) / 2) * pitch, 0])
+    let sites = plot(i, from: 0, to: count - 1, count: count, at: site(i))
+    sketch plan on xy { outline = rect(120 mm, 30 mm) }
+    stock = extrude(plan, 6 mm)
+    holes = hole(stock.top, at: sites, d: 5 mm)
+    frame mount = axis(holes, at: stock.top)
+}

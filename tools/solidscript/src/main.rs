@@ -2,32 +2,47 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
-use solidscript_lab::{DefinitionKind, Item, SourceFile, edit::set_literal, parse_file, rename::rename, upgrade_legacy_ids};
+use solidscript_lab::{DefinitionKind, Dialect, Item, SourceFile, edit::set_literal, parse_file, rename::rename, upgrade_legacy_ids};
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
+const USAGE: &str = "usage: solidscript-lab parse FILE | points FILE PATH | offset FILE PATH[INDEX] VECTOR | \
+    reset FILE PATH[INDEX] | set FILE PARAM_PATH NUMBER | rename FILE PATH NEW_NAME | upgrade FILE";
+
 fn run(args: &[String]) -> Result<(), String> {
     enum Action<'a> {
         Parse,
+        Points(&'a str),
+        Offset(&'a str, Option<&'a str>),
         Set(&'a str, &'a str),
         Rename(&'a str, &'a str),
         Upgrade,
     }
 
     let (path, action) = match args {
+        [cmd, path, target, value] if cmd == "offset" => (path, Action::Offset(target, Some(value))),
+        [cmd, path, target] if cmd == "reset" => (path, Action::Offset(target, None)),
+        [cmd, path, target] if cmd == "points" => (path, Action::Points(target)),
         [cmd, path] if cmd == "parse" => (path, Action::Parse),
         [cmd, path] if cmd == "upgrade" => (path, Action::Upgrade),
         [cmd, path, name, value] if cmd == "set" => (path, Action::Set(name, value)),
         [cmd, path, target, name] if cmd == "rename" => (path, Action::Rename(target, name)),
-        _ => return Err("usage: solidscript-lab parse FILE | set FILE PARAM_PATH NUMBER | rename FILE PATH NEW_NAME | upgrade FILE".into()),
+        _ => return Err(USAGE.into()),
     };
     let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut src = String::new();
     file.take(1024 * 1024 + 1).read_to_string(&mut src).map_err(|e| format!("{path}: {e}"))?;
     let mut out = io::stdout().lock();
     let edited = match action {
+        Action::Offset(target, value) => solidscript_lab::edit::set_offset(&src, &src, target, value)?,
+        Action::Points(target) => {
+            for p in solidscript_lab::generator::points(&src, target)? {
+                writeln!(out, "{target}[{}] {:?} mm", p.index, p.position).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
         Action::Parse => {
             let doc = parse_file(&src).map_err(|e| format!("{path}:{e}"))?;
             outline(&doc, &mut out).map_err(|e| e.to_string())?;
@@ -44,7 +59,11 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn outline(doc: &SourceFile, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "SolidScript (syntax only)")?;
+    let language = match doc.dialect {
+        Dialect::SolidScript1 => "SolidScript",
+        Dialect::Partdown3 => "Partdown 3",
+    };
+    writeln!(out, "{language} (syntax only)")?;
     for def in &doc.definitions {
         if matches!(def.kind, DefinitionKind::Stub(_)) {
             write!(out, "unsupported ")?;

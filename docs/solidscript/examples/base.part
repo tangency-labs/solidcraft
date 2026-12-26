@@ -1,0 +1,9 @@
+partdown 3
+part "Base plate" {
+    param span = 48 mm in 36..72 mm "Hole spacing"
+    param bore = 5 mm in 3..8 mm "Bolt diameter"
+    sketch plan on xy { outline = rect(90 mm, 40 mm) }
+    stock = extrude(plan, 6 mm)
+    bolts = hole(stock.top, at: grid(center: [0, 0], count: [2, 2], step: [span, 20 mm]), d: bore)
+    frame mount = axis(bolts, at: stock.top)
+}

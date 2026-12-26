@@ -50,6 +50,7 @@ impl Parser<'_> {
     fn link(&mut self, scope: Scope) -> Result<ExprId, Error> {
         match (scope, self.peek()) {
             (Scope::Assembly, "part" | "assembly" | "sketch") | (Scope::Part, "sketch") if self.next_is("(") => {}
+            (Scope::Part, "part") if self.pd && self.next_is("(") => {}
             _ => return Err(self.error("expected a supported link constructor")),
         }
         let start = self.token().start;
@@ -81,6 +82,7 @@ impl Parser<'_> {
             }
             let start = self.token().start;
             let mut item = Item {
+                parameter: None,
                 kind: Kind::Feature,
                 name: String::new(),
                 name_span: None,
@@ -91,7 +93,9 @@ impl Parser<'_> {
             };
             self.statement(scope, &mut item)?;
             item.span.end = self.end;
-            item.rhs.end = self.end;
+            if item.rhs.end <= item.rhs.start {
+                item.rhs.end = self.end;
+            }
             if legacy && matches!(item.kind, Kind::Param | Kind::Let | Kind::Check | Kind::Require | Kind::Override | Kind::Suppress | Kind::Standard)
             {
                 return Err(at(self.source, start, "this statement cannot have an id"));
@@ -189,10 +193,53 @@ impl Parser<'_> {
         self.advance();
         item.rhs.start = self.token().start;
         item.kind = match word {
-            "param" | "let" if !variant => {
+            "param" if !variant => {
+                self.item_name(item)?;
+                let mut spec = super::Parameter::default();
+                if self.take(":") {
+                    spec.kind = Some(self.name()?.to_owned());
+                }
+                self.need("=", "expected '=' after parameter")?;
+                item.rhs.start = self.token().start;
+                item.values.push(self.expression()?);
+                item.rhs.end = self.end;
+                if self.take("in") {
+                    let range = self.expression()?;
+                    spec.range = Some(range);
+                    item.values.push(range);
+                }
+                if self.peek().starts_with('"') {
+                    let pos = self.token().start;
+                    self.advance();
+                    spec.label = Some(pos..self.end);
+                }
+                item.parameter = Some(spec);
+                Kind::Param
+            }
+            "let" if !variant => {
                 self.binding(item)?;
                 item.values.push(self.expression()?);
-                if word == "param" { Kind::Param } else { Kind::Let }
+                Kind::Let
+            }
+            "frame" | "datum" | "tolerance" if model && self.pd => {
+                self.binding(item)?;
+                item.values.push(self.call()?);
+                match word {
+                    "frame" => Kind::Frame,
+                    "datum" => Kind::Datum,
+                    _ => Kind::Tolerance,
+                }
+            }
+            "close" | "physics" | "fit" | "arm" | "pose" if scope == Assembly && self.pd => {
+                self.binding(item)?;
+                item.values.push(self.expression()?);
+                match word {
+                    "close" => Kind::Close,
+                    "physics" => Kind::Physics,
+                    "fit" => Kind::Fit,
+                    "arm" => Kind::Arm,
+                    _ => Kind::Pose,
+                }
             }
             "check" | "require" if !variant => {
                 if self.labeled() {
@@ -208,6 +255,9 @@ impl Parser<'_> {
                 self.need("on", "expected 'on' before the sketch support")?;
                 item.rhs.start = self.token().start;
                 item.values.push(self.expression()?);
+                if self.pd && self.take("at") {
+                    item.values.push(self.expression()?);
+                }
                 item.children = self.block(Sketch)?;
                 Kind::Sketch
             }
@@ -257,11 +307,27 @@ impl Parser<'_> {
                 item.values.push(self.reference()?);
                 Kind::Suppress
             }
-            "override" if variant || scope == Assembly => {
+            "override" if !self.pd && (variant || geometry) => {
                 item.values.push(self.reference()?);
-                self.need("=", "expected '=' after override target")?;
-                item.values.push(self.expression()?);
-                Kind::Override
+                if geometry && self.take("{") {
+                    self.lines();
+                    self.need("offset", "expected offset in instance override")?;
+                    self.need("=", "expected '=' before offset")?;
+                    item.rhs.start = self.token().start;
+                    item.values.push(self.expression()?);
+                    item.rhs.end = self.end;
+                    self.take(";");
+                    self.lines();
+                    self.need("}", "expected '}' after offset")?;
+                    Kind::InstanceOverride
+                } else {
+                    if !variant && scope != Assembly {
+                        return Err(self.error("expected an instance override block"));
+                    }
+                    self.need("=", "expected '=' after override target")?;
+                    item.values.push(self.expression()?);
+                    Kind::Override
+                }
             }
             "output" if geometry => {
                 item.values.push(self.expression()?);

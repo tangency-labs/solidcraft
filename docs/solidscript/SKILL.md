@@ -24,7 +24,21 @@ cargo build --locked -j 1 --manifest-path tools/solidscript-native/Cargo.toml
 sc="$root/tools/solidscript-native/target/debug/solidscript-native"
 ```
 
-These paths assume Cargo's default target directories. Parsing checks syntax only. The reader's `set`, `rename` and `upgrade` commands print source to stdout. Always redirect to a different file.
+These paths assume Cargo's default target directories. Parsing checks structure, parameter ranges and explicit station overrides. The reader's `set`, `rename` and `upgrade` commands print source to stdout. Always redirect to a different file.
+
+## Edit a generated pattern
+
+Keep `partdown 3` files in their original dialect. Read `.part` and `.asm` with the lab. Use `set` on the driving parameter or `rename` on a binding. Keep `formula` and `plot` intact. For linked names, supply all files to `rename::project`. Use `points` for a local coordinate preview. Only claim a geometry check after running a supported geometry tool.
+
+```sh
+"$lab" points "$examples/strip.part" 'Index strip.holes'
+"$lab" set "$examples/stations.solid" Strip.pitch 20 > "$work/pitch.solid"
+"$lab" points "$work/pitch.solid" Strip.holes
+"$lab" offset "$work/pitch.solid" 'Strip.holes[3]' '[3mm,0mm]' > "$work/moved.solid"
+"$lab" reset "$work/moved.solid" 'Strip.holes[3]' > "$work/plain.solid"
+```
+
+The fourth hole moves from x = 22 to 23 mm. Reset returns it to 20 mm. The explicit offset is available only in SolidScript source previews. If a count change would remove an edited index, resolve the conflict with the designer. Never drop the override silently.
 
 ## Write, build and measure
 

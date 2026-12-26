@@ -1,0 +1,32 @@
+[package]
+name = "solidscript-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+solidscript-lab = { path = ".." }
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "language"
+path = "fuzz_targets/language.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stations"
+path = "fuzz_targets/stations.rs"
+test = false
+doc = false
+bench = false

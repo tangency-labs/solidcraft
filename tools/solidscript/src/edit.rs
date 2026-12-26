@@ -1,3 +1,4 @@
+pub use crate::offset::set_offset;
 use crate::{Definition, DefinitionKind, ExprKind, Item, Kind, SourceFile, parse_file, split_quantity};
 use std::fmt;
 
@@ -61,14 +62,11 @@ fn find_param<'a>(items: &'a [Item], path: &str, qualified: bool, found: &mut Op
 pub fn set_literal(base: &str, current: &str, name: &str, value: &str) -> Result<String, EditError> {
     let doc = snapshot(base, current)?;
     let mut found = None;
-    let scope = name.split_once('.');
     for def in &doc.definitions {
-        match scope {
-            Some((owner, rest)) if def.name == owner => {
-                find_param(&def.items, rest, true, &mut found)?;
-            }
-            Some(_) => {}
-            None => find_param(&def.items, name, false, &mut found)?,
+        if !name.contains('.') {
+            find_param(&def.items, name, false, &mut found)?;
+        } else if let Some(rest) = name.strip_prefix(&def.name).and_then(|s| s.strip_prefix('.')) {
+            find_param(&def.items, rest, true, &mut found)?;
         }
     }
     let param = found.ok_or(EditError::MissingParam)?;

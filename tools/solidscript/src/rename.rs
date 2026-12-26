@@ -32,7 +32,15 @@ pub fn project(files: &[(&str, &str)], file: &str, path: &str, name: &str) -> Re
     }
     let before = Bindings::build(files)?;
     let mut key = *before.roots.get(file).ok_or("source is outside the project")?;
-    for part in path.split('.') {
+    // A Partdown file has a single quoted title, which may itself contain dots.
+    let mut suffix = path;
+    if let Some((child, rest)) =
+        before.nodes[key].children.iter().find_map(|(title, &node)| Some((node, path.strip_prefix(title)?.strip_prefix('.')?)))
+    {
+        key = child;
+        suffix = rest;
+    }
+    for part in suffix.split('.') {
         key = before.nodes[key].children.get(part).copied().ok_or_else(|| format!("no declaration at {path}"))?;
     }
     let declaration = &before.nodes[key];
@@ -84,6 +92,9 @@ pub fn project(files: &[(&str, &str)], file: &str, path: &str, name: &str) -> Re
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner {
     File,
+    Scope,
+    Formal,
+    Formula,
     Definition(DefinitionKind),
     Local(Kind),
 }
@@ -149,11 +160,14 @@ impl Bindings {
         Ok(key)
     }
 
-    fn local(&self, mut scope: Key, name: &str, at: usize) -> Option<Key> {
+    fn local(&self, mut scope: Key, name: &str, at: usize, mode: Lookup) -> Option<Key> {
         loop {
             let node = &self.nodes[scope];
             if let Some(k) = node.children.get(name)
                 && self.nodes[*k].visible_after <= at
+                // A plot index or a formula argument binds values only. For
+                // f(f), the callee can still be a formula outside that scope.
+                && !(matches!(mode, Lookup::Constructor) && self.nodes[*k].kind == Owner::Formal)
             {
                 return Some(*k);
             }
@@ -225,7 +239,7 @@ impl Bindings {
                 this.items(key, &def.items, &mut ctx)?;
             }
             for (slot, scope, name) in &ctx.overrides {
-                ctx.explicit[*slot].key = this.local(*scope, name, ctx.explicit[*slot].span.start);
+                ctx.explicit[*slot].key = this.local(*scope, name, ctx.explicit[*slot].span.start, Lookup::Value);
             }
             docs.push(doc);
             contexts.push(ctx);
@@ -238,8 +252,15 @@ impl Bindings {
             this.nodes[alias].target = Some(target);
             ctx.links.insert(id, target);
         }
-        for (ctx, doc) in contexts.iter_mut().zip(&docs) {
-            ctx.propagate(doc)?;
+        for ((ctx, doc), &(_, src)) in contexts.iter_mut().zip(&docs).zip(files) {
+            for &(key, id) in &ctx.assigned {
+                if let ExprKind::Call { callee, .. } = doc.expressions[id].kind
+                    && crate::syntax::spelling(src, doc, callee) == "formula"
+                {
+                    this.nodes[key].kind = Owner::Formula;
+                }
+            }
+            ctx.propagate(doc, src, &mut this)?;
         }
         // Member references can cross definitions in either file order.
         // Resolve aliases to a fixed point within a bounded amount of work.
@@ -287,12 +308,11 @@ impl Bindings {
             values[id] = match &expr.kind {
                 ExprKind::Name => {
                     let key = match mode {
-                        Lookup::Value => self.local(scope, text, span.start),
-                        Lookup::Constructor => self.nodes[ctx.root]
-                            .children
-                            .get(text)
-                            .copied()
-                            .or_else(|| self.local(scope, text, span.start).filter(|k| matches!(self.nodes[*k].kind, Owner::Local(Kind::Use)))),
+                        Lookup::Value => self.local(scope, text, span.start, mode),
+                        Lookup::Constructor => self
+                            .local(scope, text, span.start, mode)
+                            .filter(|k| matches!(self.nodes[*k].kind, Owner::Formula | Owner::Local(Kind::Use)))
+                            .or_else(|| self.nodes[ctx.root].children.get(text).copied()),
                         Lookup::Selector(key) => Some(key),
                         Lookup::Builtin => None,
                     };
@@ -348,7 +368,7 @@ impl Context {
         }
     }
 
-    fn propagate(&mut self, doc: &SourceFile) -> Result<()> {
+    fn propagate(&mut self, doc: &SourceFile, src: &str, table: &mut Bindings) -> Result<()> {
         for (id, expr) in doc.expressions.iter().enumerate().rev() {
             let scope = self.scopes[id].ok_or("expression has no owner")?;
             let mut child = |i| self.scopes[i] = Some(scope);
@@ -371,6 +391,21 @@ impl Context {
                 }
                 ExprKind::Call { callee, args } => {
                     child(*callee);
+                    if let Some((formals, body)) = crate::syntax::binder(crate::syntax::spelling(src, doc, *callee), args) {
+                        // An anonymous lexical scope cannot be reached as a model member.
+                        let local = table.declare(None, "", Owner::Scope)?;
+                        table.nodes[local].parent = Some(scope);
+                        self.modes[*callee] = Lookup::Builtin;
+                        for arg in args {
+                            self.scopes[arg.value] = Some(scope);
+                        }
+                        self.scopes[body] = Some(local);
+                        for arg in formals {
+                            table.declare(Some(local), crate::syntax::spelling(src, doc, arg.value), Owner::Formal)?;
+                            self.scopes[arg.value] = Some(local);
+                        }
+                        continue;
+                    }
                     // Command namespaces such as solid.box and kernel.* are not variable references.
                     let link = self.links.get(&id).copied();
                     self.modes[*callee] =

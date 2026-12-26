@@ -87,13 +87,22 @@ pub(super) fn lex(source: &str) -> Result<Vec<Token<'_>>, Error> {
             stub = false;
             stub_len(source, rest)?
         } else if digit(first) {
-            let (_, _, tail) = quantity_prefix(rest).ok_or_else(|| at(source, start, "invalid number or unknown unit"))?;
-            rest.len() - tail.len()
+            let (number, unit, tail) = quantity_prefix(rest).ok_or_else(|| at(source, start, "invalid number or unknown unit"))?;
+            // "in" before a numeric range introduces bounds, otherwise it is inches.
+            let bound = tail.trim_start_matches([' ', '\t']);
+            if unit == "in"
+                && bound.starts_with(|c: char| digit(c) || matches!(c, '+' | '-'))
+                && quantity_prefix(bound).is_some_and(|(_, _, rest)| rest.trim_start_matches([' ', '\t']).starts_with(".."))
+            {
+                number.len()
+            } else {
+                rest.len() - tail.len()
+            }
         } else if word_char(first) {
             rest.len() - rest.trim_start_matches(word_char).len()
-        } else if matches!(rest.get(..2), Some("==" | "!=" | "<=" | ">=" | "&&" | "||" | "->")) {
+        } else if matches!(rest.get(..2), Some(".." | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "->")) {
             2
-        } else if "\n@{}[](),.:;=+-*/<>!%".contains(first) {
+        } else if "\n@{}[](),.:;=~+-*/<>!%".contains(first) {
             1
         } else {
             return Err(at(source, start, "unexpected character"));

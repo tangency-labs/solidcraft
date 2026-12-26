@@ -39,6 +39,7 @@ const COMPARISON: u8 = 3;
 
 fn precedence(op: &str) -> Option<u8> {
     match op {
+        ".." => Some(1),
         "||" => Some(1),
         "&&" => Some(2),
         "==" | "!=" | "<" | "<=" | ">" | ">=" => Some(COMPARISON),
@@ -64,9 +65,16 @@ impl<'a> Parser<'a> {
         let start = self.token().start;
         let mut left = self.prefix()?;
         let mut compared = false;
+        let mut ranged = false;
         while let Some(level) = precedence(self.peek()) {
             if level < minimum {
                 break;
+            }
+            if self.peek() == ".." {
+                if ranged {
+                    return Err(self.error("a range has two endpoints"));
+                }
+                ranged = true;
             }
             if level == COMPARISON && compared {
                 return Err(self.error("use && between separate comparisons"));
@@ -81,7 +89,7 @@ impl<'a> Parser<'a> {
     }
 
     fn prefix(&mut self) -> Result<ExprId, Error> {
-        if !matches!(self.peek(), "+" | "-" | "!") {
+        if !(matches!(self.peek(), "+" | "-" | "!") || self.pd && self.peek() == "~") {
             return self.postfix();
         }
         let start = self.token().start;
@@ -125,7 +133,14 @@ impl<'a> Parser<'a> {
         if self.take("[") {
             let mut values = Vec::new();
             while !self.take("]") {
-                values.push(self.expression()?);
+                let start = self.token().start;
+                let entry = self.expression()?;
+                if self.pd && self.take(":") {
+                    let right = self.expression()?;
+                    values.push(self.node(start, ExprKind::Binary { left: entry, op: ":".into(), right }));
+                } else {
+                    values.push(entry);
+                }
                 if self.take("]") {
                     break;
                 }

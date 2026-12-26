@@ -1,6 +1,6 @@
 # SolidScript source lab
 
-This standalone Rust workspace parses SolidCraft designs written in the [draft language](../../docs/solidscript/language.md). The CLI can print an outline or preview a parameter edit, rename or migration. It has no third-party dependencies. Use the separate [native tool](../solidscript-native/README.md) to build a supported part, inspect its final shape or edit its history. SolidCraft's app and document readers are unchanged.
+This standalone Rust workspace parses SolidCraft designs written in the [draft language](../../docs/solidscript/language.md). The CLI can print an outline, preview point positions or propose a source edit. Its only runtime crate dependency is the portable Rust math library `libm`. Use the separate [native tool](../solidscript-native/README.md) to build a supported part, inspect its final shape or edit its history. SolidCraft's app and document readers are unchanged.
 
 ## Try it from the repository root
 
@@ -22,6 +22,28 @@ cargo run --quiet --locked --manifest-path "$manifest" -- rename "$examples/rail
 
 The CLI opens no network connection, loads no linked definitions and writes no project files. Redirecting onto the input path would truncate it before the command starts. Use a separate output path.
 
+## Read Partdown and edit generated points
+
+From the repository root, try these source previews. Every edit writes a complete proposal to stdout. Keep the input until you have checked the output.
+
+```sh
+cargo build --locked --manifest-path tools/solidscript/Cargo.toml
+lab=tools/solidscript/target/debug/solidscript-lab
+examples=docs/solidscript/examples
+work=$(mktemp -d)
+"$lab" parse "$examples/fixture.asm"
+"$lab" points "$examples/strip.part" 'Index strip.holes'
+"$lab" set "$examples/base.part" 'Base plate.span' 60 > "$work/base.part"
+"$lab" points "$work/base.part" 'Base plate.bolts'
+"$lab" set "$examples/stations.solid" Strip.pitch 20 > "$work/pitch.solid"
+"$lab" offset "$work/pitch.solid" 'Strip.holes[3]' '[3mm,0mm]' > "$work/shifted.solid"
+"$lab" points "$work/shifted.solid" Strip.holes
+"$lab" reset "$work/shifted.solid" 'Strip.holes[3]' > "$work/reset.solid"
+"$lab" points "$work/reset.solid" Strip.holes
+```
+
+The first plate edit leaves the four centers at X = ±30 mm, Y = ±10 mm. The fourth hole of the strip is at X = 23 mm after the offset and X = 20 mm after reset. A point preview works in the local coordinate system. It cannot verify a solid, assembly motion or a clearance. See the [supported expressions and limits](../../docs/solidscript/language.md#editable-point-patterns). Partdown 3 is an input dialect, selected by header. Per-member offsets require a SolidScript file. Neither the desktop application nor the native replay command runs these new generators.
+
 ## Migrate early drafts
 
 Names identify declarations within their scope. A single block cannot declare two features named `stock`. Two parts can each define their own `stock`. The reader rejects the early `@id(10) stock = ...` syntax with a migration hint. To preview a copy with just the annotations removed, run the following from the repository root.
@@ -34,8 +56,10 @@ The upgrader checks the original structure, strips valid statement prefixes and 
 
 ## Reader API
 
-- `parse_file(source)` returns ordered definitions and an expression arena. Keep the same immutable UTF-8 source snapshot alongside it. Byte ranges are zero-based and half-open. Each definition has a complete span, a body range excluding braces and an optional support or target expression.
-- `Definition.name_span`, `Item.name_span` and `Argument.label_span` address only the identifier token. Anonymous statements and positional arguments have no name or label span.
+- `generator::points(source, path)` returns each member's ordinal, generated point, optional delta and effective local position in millimetres.
+- `edit::set_offset(base, current, target, value)` accepts a literal vector string or `None` to reset. The target includes the zero-based member index. A stale snapshot or invalid proposed override returns an error.
+- `parse_file(source)` returns the dialect, ordered definitions and an expression arena. Keep the same immutable UTF-8 source snapshot alongside it. Byte ranges are zero-based and half-open. Each definition has a complete span, a body range excluding braces and an optional support or target expression.
+- `Definition.name_span`, `Item.name_span` and `Argument.label_span` address only the identifier token. A Partdown title span excludes the surrounding quotes. Anonymous statements and positional arguments have no name or label span.
 - `Item.span` covers a statement. `rhs` addresses its payload. `values` lists the statement's expression IDs in source order. `children` preserves nested ownership. The arena stores children before parents, so long operator chains can be traversed and dropped without recursive ownership.
 - `SourceFile::has_stubs()` flags unsupported blocks. Inspect each `DefinitionKind::Stub` and its original range for details. A consumer that requires a fully understood design must stop here.
 - `parse(source)` is the compatibility API for exactly one part.
@@ -48,3 +72,42 @@ The upgrader checks the original structure, strips valid statement prefixes and 
 - `edit::append_feature(base, current, owner, statement)` appends one named call to a part. Both helpers check the snapshot and parse the proposal before returning new text.
 
 The reader limits source to 1 MiB and nesting to 64 levels for expressions, blocks and reserved bodies. It checks structure, argument order, duplicate argument labels, scoped names and definition names. Operation names are syntactic paths. Reference resolution is a separate pass for edits and explicit project links. The native tool handles supported signatures, geometry and requirements. No scripts or commands run at parse time.
+
+## Fuzz the reader and edits
+
+The nested `fuzz` workspace keeps libFuzzer out of ordinary builds. Run from the repository root on a machine with Rust nightly, cargo-fuzz and a C++ compiler. Copy the examples into a disposable corpus because the fuzzer writes new inputs there.
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz --locked
+cd tools/solidscript
+mkdir -p fuzz/corpus/language
+cp ../../docs/solidscript/examples/*.solid ../../docs/solidscript/examples/*.part ../../docs/solidscript/examples/*.asm fuzz/corpus/language/
+cargo +nightly fuzz run language --sanitizer none -- -seed=31852 -runs=50000 -max_len=8192 -timeout=10
+cargo +nightly fuzz run stations --sanitizer none -- -seed=94211 -runs=30000 -max_len=8
+```
+
+`language` mutates UTF-8 source. It checks deterministic parsing, valid spans, idempotent migration, reversible renames, stale edits and isolation of a moved member. `stations` turns up to eight bytes into two programs with the same parameters, formula and point pattern. It compares the preview of the edited Partdown file with the unshifted SolidScript points and checks each shifted coordinate independently with integer arithmetic. It also checks rollback, rejected range violations and removal of an overridden index.
+
+Both commands check assertions and crashes without a memory sanitizer. The second target checks both dialects of this reader against independently calculated positions for plots and grids. It does not invoke a separate CAD compiler. Save any failure under `fuzz/artifacts` and rerun `cargo +nightly fuzz run TARGET --sanitizer none PATH_TO_INPUT` with the failing input before reducing it to a regression test.
+
+## Optional comparison with PartUp
+
+[compat/partup.rs](compat/partup.rs) reads the same edited Partdown text through the lab and an independent [PartUp checkout](https://github.com/pzfreo/partup/tree/eae07193d950b8868ce1119e7965829ed9295e7c). It compares local hole coordinates by index with the axes from PartUp and checks the solid count and analytic volume. The two tests cover 43 variants and 172 centers across `formula` with `plot`, `grid`, `row` and `ring`. The tests assume the top face is aligned with the world XY plane. The normal builds and fuzz targets have no dependency on PartUp.
+
+Use the same Rust toolchain for both builds. Run from the SolidCraft repository root with a separate PartUp 0.2.8 checkout at the linked revision. Change the first path as needed. The commands assume Cargo's default target directories.
+
+```sh
+partup=../partup
+cargo build --locked --manifest-path tools/solidscript/Cargo.toml
+cargo build --locked --no-default-features --manifest-path "$partup/Cargo.toml"
+lab=tools/solidscript/target/debug
+other="$partup/target/debug"
+rustc --edition 2024 --test tools/solidscript/compat/partup.rs \
+    --extern solidscript_lab="$lab/libsolidscript_lab.rlib" --extern partup="$other/libpartup.rlib" \
+    -L dependency="$lab/deps" -L dependency="$other/deps" -o "$lab/compare-partup"
+"$lab/compare-partup"
+"$other/partup" check docs/solidscript/examples/fixture.asm
+```
+
+The external check evaluates the assembly in PartUp. Its result does not establish support for these operations in SolidCraft's native replay.

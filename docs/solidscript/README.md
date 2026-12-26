@@ -6,6 +6,12 @@ A designer opens a rail in SolidCraft, moves a mounting pattern and saves. A cod
 
 SolidScript is a proposal for the editable source of a SolidCraft design. A person or agent can edit a `.solid` file directly. The same evaluator should serve desktop, web and a headless process. A project can build in a fresh process from its files and pinned dependencies. MCP can expose the same actions for remote or interactive use.
 
+## Edit Partdown 3 source
+
+The [reader](../../tools/solidscript/README.md) accepts a Partdown 3 subset directly. Try [base.part](examples/base.part), [strip.part](examples/strip.part) and [fixture.asm](examples/fixture.asm). Keep the original header, title, equations and unit spellings. The [language reference](language.md#editable-point-patterns) explains the preview limits.
+
+In [stations.solid](examples/stations.solid), the fourth hole sits 2 mm to the right of its generated position. Change the pitch and the extra 2 mm follows the fourth hole. A change that removes that hole is rejected. This per-member override is a SolidScript extension. The new previews report local points only. They do not build geometry or change the app.
+
 ## Run an editable part today
 
 Give an agent [SKILL.md](SKILL.md) and a checkout of this branch to run the edit and check loop locally.
