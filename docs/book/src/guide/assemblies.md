@@ -253,6 +253,13 @@ point, its x and y running along the two edges into the face. The edge, the face
 are found again by name, so a bracket set 40 mm in from a panel's corner (a planar joint with
 values `[40, 40, 0]`) stays 40 mm in from that corner when the panel changes size.
 
+In scripts, give a hole as `"circle": [x, y, z]`, with a point on its rim or its centre: a screw
+joined there follows the hole when a parameter moves it. The other forms do something else at a
+hole. `"face"` follows the centre of the whole face. `"edge"` on a round edge is a point on the
+rim, not the centre. `"point"` is fixed in the part and follows nothing. `joint.as_built` without
+`at` is fixed in both parts too. A joint at a fixed point still holds after the hole moves, so it
+shows no error and no conflict, but the screw is beside the hole.
+
 To center a slider in a slot, open **Constrain** and turn on **Center between two faces**.
 Pick the two parallel walls of the slot, then pick the reference on the slider. Pick a plane
 that marks the slider's middle, or turn on **Center the part by two faces** and pick its two

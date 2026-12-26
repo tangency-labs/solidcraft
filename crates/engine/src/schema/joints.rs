@@ -652,12 +652,12 @@ impl JsonSchema for JointOriginArg {
                     "properties": {
                         "occurrence": {"description": "The occurrence the origin is on, by id or name. Default: the placement of `body`, else found from the point, or the named face's or sketch's component.", "type": ["number", "string"]},
                         "path": {"description": "The placement picked, as occurrence ids from the top of the assembly down to occurrence: says which copy of a sub-assembly placed more than once.", "anyOf": [path, {"type": "null"}]},
-                        "face": {"description": "The centre of a planar face, or a round end of a round face: a point on it [x, y, z], or its name.", "anyOf": [point, {"type": "string"}]},
-                        "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name.", "anyOf": [point, {"type": "string"}]},
+                        "face": {"description": "The centre of a planar face, or a round end of a round face: a point on it [x, y, z], or its name. A planar face's centre moves with the face's outline, not with a hole in it.", "anyOf": [point, {"type": "string"}]},
+                        "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name. The usual form for a screw, pin or shaft in a hole: it follows the hole when the part changes.", "anyOf": [point, {"type": "string"}]},
                         "faces": {"description": "Two distinct parallel planar faces of one occurrence, a world point on each. Defines the midplane, independent of their order. Do not also give another reference, x or z.", "allOf": [faces]},
                         "snap": {"description": "With `faces`: an optional snap reference on the same occurrence whose resolved point is projected onto the midplane.", "allOf": [snap]},
-                        "edge": at("A point [x, y, z] on an edge of a planar face."),
-                        "point": {"description": "A point [x, y, z], or with sketch a sketch point id (e.g. \"c1.center\", \"p1\", \"origin\").", "anyOf": [point, {"type": "string", "minLength": 1}]},
+                        "edge": at("A point [x, y, z] on an edge of a planar face: the edge's middle. On a round edge it is a point on the rim, not the centre: use circle for a hole."),
+                        "point": {"description": "A point [x, y, z], fixed in the part: it does not follow a hole or a face that moves (use circle for a hole). Or with sketch a sketch point id (e.g. \"c1.center\", \"p1\", \"origin\"), which follows the sketch.", "anyOf": [point, {"type": "string", "minLength": 1}]},
                         "sketch": {"description": "A sketch on the component, by id or name, paired with point or curve.", "type": ["number", "string"]},
                         "curve": {"description": "With sketch: a circle, arc or ellipse curve id whose centre the origin snaps to.", "type": "string", "minLength": 1},
                         "plane": {"description": "The plane to sit on: \"XY\", \"XZ\" or \"YZ\" (the design's own), \"o:<ids>/origin/<item>\" (a placement's origin plane), a construction plane's name, or a plane definition object.", "anyOf": [{"type": "string", "minLength": 1}, {"type": "object"}]},
@@ -1073,7 +1073,8 @@ pub struct AsBuiltJointParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OccurrenceKey")]
     pub b: Option<OccurrenceKey>,
-    /// The joint's frame: a joint origin, as joint.create takes one. Default: b's origin.
+    /// The joint's frame: a joint origin, as joint.create takes one. Default: b's origin, which is
+    /// fixed in both parts: for a part in a hole give the hole's `circle`, which the joint follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointOriginArg")]
     pub at: Option<JointOriginArg>,
@@ -2753,16 +2754,19 @@ pub struct MakeJointOriginParams {
     #[schemars(with = "Option<BetweenFacesSnap>")]
     pub snap: Option<Value>,
     /// The centre of a round end: a point on its wall or rim, the end's centre, or the round
-    /// face's name.
+    /// face's name. The usual form for a hole, which it follows when the part changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OriginFace")]
     pub circle: Option<Value>,
-    /// A point on an edge of a planar face: the edge's middle, z out of the face, y into it.
+    /// A point on an edge of a planar face: the edge's middle, z out of the face, y into it. On a
+    /// round edge that is a point on the rim, not the centre: use `circle` for a hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "WorldPoint")]
     pub edge: Option<Value>,
-    /// A point: the frame's origin there, z along `z` (default: the world's z), x along `x`; or
-    /// with `sketch`, a sketch point id (e.g. `c1.center`, `p1`, `origin`).
+    /// A point: the frame's origin there, z along `z` (default: the world's z), x along `x`. It is
+    /// fixed in the part and does not follow a hole or a face that moves: use `circle` for a hole.
+    /// Or with `sketch`, a sketch point id (e.g. `c1.center`, `p1`, `origin`), which follows the
+    /// sketch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OriginFace")]
     pub point: Option<Value>,
