@@ -654,13 +654,12 @@ pub fn curves_apart(
                 // What a cubic with these ends and slopes has more than the straight line between
                 // them.
                 let bulge = slopes.map(|(first, last)| step * (first - last) / 12.0);
-                match bulge.filter(|more| more.abs() <= SURE_BULGE * ends) {
-                    Some(more) => mean += more,
-                    None => {
-                        let middle = walk.on(from, 0.5 * step)?.at;
-                        if middle.compared {
-                            mean = (ends + 2.0 * middle.distance) / 3.0;
-                        }
+                if let Some(more) = bulge.filter(|more| more.abs() <= SURE_BULGE * ends) {
+                    mean += more;
+                } else {
+                    let middle = walk.on(from, 0.5 * step)?.at;
+                    if middle.compared {
+                        mean = (ends + 2.0 * middle.distance) / 3.0;
                     }
                 }
             }
