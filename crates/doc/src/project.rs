@@ -2189,7 +2189,7 @@ fn first_hits(
                 square
             }
         };
-        from.origin = from.origin + back;
+        from.origin += back;
         let distance = match solidcraft_kernel::points::line_plane_point(&from, mid, dir) {
             Some(start) => {
                 let apart = solidcraft_kernel::points::point_distance(start.into(), mid.into())
