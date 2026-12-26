@@ -24936,6 +24936,82 @@ fn a_flat_moved_out_past_one_side_hole_leaves_the_room_of_another_it_crosses_emp
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// (#33705, review) A cross-shaped plate, its corners rounded to six decimals. A side hole from
+/// end to end parts its top between two sides that are parallel but for that rounding, and a
+/// blind hole in a third side closes when the top moves out. The two sides were run on to where
+/// they meet, 2e9 away: the move took 50 s and was refused.
+///
+/// The expected volume is that of the same plate drawn at the new height.
+#[test]
+fn a_flat_moved_out_beside_a_hole_between_two_all_but_parallel_sides_closes_the_next_one() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let half = [
+        (-20.633504, -17.754397),
+        (14.852147, -22.811704),
+        (16.320612, -12.507914),
+        (31.804052, -14.714567),
+        (34.648479, 5.243954),
+        (19.16504, 7.450607),
+    ];
+    let corners: Vec<[f64; 3]> = half
+        .iter()
+        .map(|&(x, y)| [x, y, 0.0])
+        .chain(half.iter().map(|&(x, y)| [-x, -y, 0.0]))
+        .collect();
+    let outline: Vec<crate::sweep::Curve> = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&start, &end)| crate::sweep::Curve::Line { start, end })
+        .collect();
+    let swept = |profile: &[crate::sweep::Curve], way: [f64; 3], length: f64| {
+        let corner = crate::sweep::DraftCorner::default();
+        crate::sweep::extrude(profile, way, length, 0.0, corner, true).unwrap()
+    };
+    let plate = |height: f64| {
+        let b = swept(&outline, [0.0, 0.0, 1.0], height);
+        let along = [0.989_996_588_376_635_7, -0.141_091_300_237_194_07];
+        let blind = [62.926_163_150_395_72, -8.968_045_225_676_53, 14.62452];
+        let through = [-19.829_592_779_535_567, 43.311_138_171_444_11, 14.68952];
+        let bore = |center, axis, radius, length| {
+            let round = crate::sweep::Curve::Arc {
+                center,
+                axis,
+                reference: [0.0, 0.0, 1.0],
+                radius,
+                start: 0.0,
+                end: 2.0 * PI,
+            };
+            swept(&[round], axis, length)
+        };
+        let b = cut(b, bore(blind, [-along[0], -along[1], 0.0], 1.388, 33.798));
+        cut(b, bore(through, [along[1], -along[0], 0.0], 1.62, 120.0))
+    };
+    let b = plate(15.263);
+    let o = order(&b);
+    let top: Vec<usize> = {
+        let k = Kernel::default();
+        let brep = b.lock();
+        (0..o.faces.len())
+            .filter(|&i| {
+                face_bounding_box(&k, &brep, o.faces[i], true)
+                    .unwrap()
+                    .min()
+                    .z
+                    > 15.26
+            })
+            .collect()
+    };
+    assert_eq!(top.len(), 2, "both pieces of the top");
+    offset_faces_with(&b, &o, &top, 0.87, Contract::Proved).unwrap();
+    let (got, want) = (volume(&b), volume(&plate(16.133)));
+    assert!(rel(got, want) < 1e-9, "{got}, expected {want}");
+}
+
 /// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the
 /// ball does not roll round the corner, and the corner is a spline patch with one side
 /// collapsed, at the vertex on the bottom face. In the shell the patch's offset is taken on its
