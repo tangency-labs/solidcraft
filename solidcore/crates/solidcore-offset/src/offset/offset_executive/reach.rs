@@ -1177,7 +1177,9 @@ fn as_torus<'a>(k: &Kernel, base: &'a Surface) -> Result<Option<std::borrow::Cow
 /// Whether a move of the faces `moved` (each with its new surface) out of `b` would make a wall
 /// beside it run on straight where it ought to go on curving: a face that stays, held as a net,
 /// that is neither a plane, a quadric nor proved a revolved arc ([`exact_class_reading`]), beside a face
-/// that does not move into the body as a plane. Moved in, such a wall only gets shorter.
+/// that does not move into the body as a plane. Moved in, such a wall only gets shorter; moved out
+/// as a plane, it does not run on where its own surface still reaches the plane's new place
+/// ([`reaches_plane`]), as after an earlier move in.
 ///
 /// # Errors
 ///
@@ -1185,19 +1187,20 @@ fn as_torus<'a>(k: &Kernel, base: &'a Surface) -> Result<Option<std::borrow::Cow
 pub fn lengthens_a_net(k: &Kernel, b: &Brep, moved: &[(FaceId, &Surface)]) -> Result<bool> {
     let tolerance = b.tolerance();
     for &(face, new) in moved {
-        let inward = match (
+        // (the plane's new place, its normal out of the body)
+        let plane = match (
             AnalyticSupport::of(new).map(|s| s.implicit()),
             crate::offset::offset_faces::outward_normal(k, b, face)?,
         ) {
             (Some(Implicit::Plane { origin, normal }), Some((at, out))) => {
                 let across = normal.dot(out);
-                across != 0.0 && (origin - at).dot(normal) / across <= 0.0
+                if across != 0.0 && (origin - at).dot(normal) / across <= 0.0 {
+                    continue;
+                }
+                (across != 0.0).then(|| (origin, normal * 1.0_f64.copysign(across)))
             }
-            _ => false,
+            _ => None,
         };
-        if inward {
-            continue;
-        }
         for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
             for beside in edge::faces(b, e, None)? {
                 if moved.iter().any(|(f, _)| *f == beside) {
@@ -1208,12 +1211,86 @@ pub fn lengthens_a_net(k: &Kernel, b: &Brep, moved: &[(FaceId, &Surface)]) -> Re
                 };
                 match exact_class_reading(k, surface, tolerance, true)? {
                     Some(Exact::Plane(_) | Exact::Quadric(_) | Exact::Torus(_)) => {}
-                    Some(Exact::Net(_)) | None => return Ok(true),
+                    Some(Exact::Net(_)) | None => {
+                        let reaches = match plane {
+                            Some(plane) => reaches_plane(k, b, e, surface, plane)?,
+                            None => false,
+                        };
+                        if !reaches {
+                            return Ok(true);
+                        }
+                    }
                 }
             }
         }
     }
     Ok(false)
+}
+
+/// How many steps a wall is followed in from its edge to the end of its surface
+/// ([`reaches_plane`]).
+const WALL_STEPS: u32 = 16;
+
+/// Whether `surface`, followed from the edge `e` of `b` along one of its parameters, comes to the
+/// plane `(origin, normal)`, whose normal points away from the edge, without turning back on the
+/// way: at both ends of the edge and at [`MOVED_AT`]. `false` where the edge has no curve or a
+/// point of it does not lie on the surface.
+///
+/// # Errors
+///
+/// Those of the topology's queries and the evaluations.
+fn reaches_plane(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    surface: &Surface,
+    (origin, normal): (Vec3, Vec3),
+) -> Result<bool> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let interval = edge::interval(b, e)?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for t in [0.0, 1.0].into_iter().chain(MOVED_AT) {
+        let at = curve.evaluate_point(k, interval.evaluate(t))?;
+        let on = surface.drop_point::<NoObject>(k, at, &domain, &DropPointOptions::default())?;
+        if !on.success {
+            return Ok(false);
+        }
+        let uv = on.result_uv;
+        let ends = [
+            Point2::new(domain.min.x, uv.y),
+            Point2::new(domain.max.x, uv.y),
+            Point2::new(uv.x, domain.min.y),
+            Point2::new(uv.x, domain.max.y),
+        ];
+        let mut met = false;
+        for end in ends {
+            // (how far short of the plane)
+            let mut short = (origin - at).dot(normal);
+            for i in 1..=WALL_STEPS {
+                let step = uv + (end - uv) * (f64::from(i) / f64::from(WALL_STEPS));
+                let left = (origin - surface.evaluate_point(k, step)?).dot(normal);
+                if left.is_nan() || left >= short {
+                    break;
+                }
+                if left <= 0.0 {
+                    met = true;
+                    break;
+                }
+                short = left;
+            }
+            if met {
+                break;
+            }
+        }
+        if !met {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Where along each edge its place after the move is worked out ([`moved_edge_points`]).

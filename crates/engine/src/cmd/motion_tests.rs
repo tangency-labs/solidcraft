@@ -1026,6 +1026,47 @@ fn automatic_explode_centres_follow_reassigned_bodies() {
 }
 
 #[test]
+fn a_motion_export_says_which_samples_a_contact_or_a_limit_holds_short() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+    // Nothing in the way: nothing to say.
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5}));
+    assert!(e["warnings"].is_null(), "{e}");
+    // B meets A where the joint's value is 0: the samples at steps 75 and 100 stand there. The
+    // CSV file holds only poses, so the reply has to say it.
+    run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
+    let csv = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-motion-held-{}.csv", std::process::id()));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5, "path": csv.to_string_lossy()}));
+    let _ = std::fs::remove_file(&csv);
+    let warnings = e["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{e}");
+    let text = warnings[0].as_str().unwrap_or_default();
+    assert!(text.starts_with("2 of 5 samples stop short of the study's keys, the first at step 75: "), "{text}");
+    assert!(text.ends_with(" touch"), "{text}");
+    // A limit set after the study holds the value too: the export names the key.
+    run(&mut s, "contact.disable_all", json!({}));
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": 2, "max": 20}));
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5}));
+    let warnings = e["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{e}");
+    let text = warnings[0].as_str().unwrap_or_default();
+    assert!(text.starts_with("2 of 5 samples ask for a value beyond the limits of joint `Rail`"), "{text}");
+    assert!(text.contains("the first at step 75: ") && text.ends_with("; it is held at the limit"), "{text}");
+    // A parameter key lowers the value partway, after it was held: the earlier samples still count.
+    run(&mut s, "parameters.add", json!({"name": "far", "expression": "30 mm"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"study": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [50, "far"], [100, 10]]}],
+            "params": [{"step": 60, "name": "far", "value": "10 mm"}]}),
+    );
+    let e = run(&mut s, "motion.export", json!({"study": "Push", "samples": 5}));
+    let text = e["warnings"][0].as_str().unwrap_or_default();
+    assert!(text.starts_with("1 of 5 samples ask for a value beyond the limits of joint `Rail`"), "{e}");
+    assert!(text.contains("the first at step 50: 30 mm"), "{e}");
+}
+
+#[test]
 fn motion_study_plays_and_exports() {
     let mut s = rail();
     let r = run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
@@ -2170,6 +2211,32 @@ fn an_animation_has_the_frames_and_the_size_asked_for() {
     crate::capture::install_test_renderer();
     let r = run(&mut s, "motion.export_animation", json!({"study": "Push", "path": gif.to_string_lossy(), "samples": 2, "width": 16, "height": 16}));
     assert_eq!(r["frames"], 2, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A study whose joint can move nothing gives frames that are all one picture: the reply names the
+/// joint and why, as `motion.play` and `motion.export` do.
+#[test]
+fn export_animation_names_the_joints_that_move_nothing() {
+    let mut s = rail();
+    let dir = out_dir("unmoved");
+    let gif = dir.join("push.gif");
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 10], [4, 30]]}]}));
+    let p = json!({"study": "Push", "path": gif.to_string_lossy(), "width": 32, "height": 32});
+    let moving = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+    assert!(moving.get("unmoved").is_none(), "a joint that moves is not listed: {moving}");
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+    assert_eq!(r["unmoved"][0]["name"], "Rail", "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+    // A joint a later configuration unsuppresses moves in those frames: it is not listed.
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": false}));
+    run(&mut s, "config.column", json!({"joint": "Rail"}));
+    run(&mut s, "config.row", json!({"name": "Off", "values": {"suppress_joint:Rail": true}}));
+    run(&mut s, "config.row", json!({"name": "On", "values": {"suppress_joint:Rail": false}}));
+    run(&mut s, "motion.study", json!({"study": "Push", "configs": [{"step": 0, "config": "Off"}, {"step": 2, "config": "On"}]}));
+    let r = super::animation::export_with(&s, &p, Some(&cpu)).unwrap();
+    assert!(r.get("unmoved").is_none(), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
