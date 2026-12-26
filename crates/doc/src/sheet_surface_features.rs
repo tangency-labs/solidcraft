@@ -2025,14 +2025,12 @@ impl SurfaceSheet {
         let butt =
             move |joint: usize, at_end: bool| crate::sheet_surface_convert::butts(&junctions, joint, at_end) || kept.contains(&(joint, at_end));
         let sources = self.panel_origin_seeds();
-        let rips = self.rip_origin_seeds();
         let before = self.sheet.joints.len();
         let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt)?;
         let mut sources = sources.into_iter();
         for i in 0..self.sheet.panels.len() {
             self.remember_panel_origins(i, sources.next().unwrap_or_default());
         }
-        self.remember_rip_origins(&rips);
         for rip in before..self.sheet.joints.len() {
             if let Some((other, covering)) = self.covering_wall(j, rip) {
                 // Where the wall can't run on over the other's end (it would run into another
