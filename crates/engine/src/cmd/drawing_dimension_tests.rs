@@ -2844,6 +2844,27 @@ fn an_outermost_point_keeps_its_side_when_a_tilted_view_is_turned_round() {
     assert!((value(&mut s) - away).abs() < 1e-6, "{} is not {away}", value(&mut s));
 }
 
+/// A dimension across a disc is taken in every direction, also where it ends close to the place the
+/// rim's edge starts (#36399): the side's straight seam edge ends there, about 35.13 degrees round,
+/// and never keeps the rim from being found. Across a disc of radius R it reads 2 x R, with its ends
+/// either way round.
+#[test]
+fn a_dimension_across_a_disc_ends_close_to_where_its_rim_starts() {
+    for radius in [5.0, 50.0, 200.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "operation": "new", "body_name": "Disc"}));
+        let (mut s, top) = drawn_from(s, NamedView::Top);
+        for degrees in [34.8_f64, 35.0, 35.1, 35.128, 35.2, 35.3, 35.5, 215.0] {
+            let (sin, cos) = cad_geom::det::sin_cos(degrees.to_radians());
+            let (x, y) = (radius * cos, radius * sin);
+            let across = json!({"linear": {"a": [-x, -y, 10], "b": [x, y, 10], "direction": {"along": [cos, sin]}}});
+            let read = s.execute(ADD, &json!({"view": ids::encode(top), "kind": across})).unwrap_or_else(|e| panic!("R {radius} at {degrees}: {e}"));
+            let value = read["value"].as_f64().unwrap_or_else(|| panic!("R {radius} at {degrees}: {read}"));
+            assert!((value - 2.0 * radius).abs() < 1e-6, "R {radius} at {degrees}: {read}");
+        }
+    }
+}
+
 /// When the rim no longer reaches its outermost point the dimension says so (#28247): a ring's
 /// outer rim saved at its left, x = -50, then a 15 x 10 notch cut through the ring's left side
 /// from x = -60 to -45, so the rim stops short of x = -50. The dimension reads as unmeasurable.

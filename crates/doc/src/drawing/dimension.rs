@@ -2052,25 +2052,31 @@ impl Document {
     /// The outermost point of the one circle or arc edge `at` lies on, least far or farthest along
     /// `along`, when `at` is that point: as a dimension saves it. Edges of bodies `drawn` turns
     /// away are set aside when an edge of a drawn body is there too, as a corner's are (#25952).
+    /// Another edge as near to `at`, such as a cylinder's seam where its rim starts, is passed over
+    /// unless its own outermost point is there too (#36399).
     fn extreme_at(&self, model: &Model, at: Vec3, path: &[u64], drawn: impl Fn(&str) -> bool, along: Vec3) -> Option<ModelPoint> {
         let mut picker = Picker::new(self, model, path);
-        let (body, edge) = picker.edge_drawn(&EdgePick::Point(at), drawn).ok()?;
-        let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+        let near = picker.edges_drawn(&EdgePick::Point(at), drawn).ok()?;
         let mut lookup = Lookup::new(self, model);
-        [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
-            let point = BodyPoint {
-                body: body.clone(),
-                origin_feature,
-                edges: edges.clone(),
-                centre: false,
-                end_of_first: None,
-                extreme: Some(side),
-                extreme_along: Some([along.x, along.y, along.z]),
-                path: path.to_vec(),
-            };
-            let found = lookup.extreme(&point, side, Some(along));
-            found.is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)).then_some(ModelPoint::Body(point))
-        })
+        let mut outermost = near.into_iter().filter_map(|(body, edge)| {
+            let (body, origin_feature, edges) = picker.names(body, &[edge]).ok()?;
+            [Extreme::Low, Extreme::High].into_iter().find_map(|side| {
+                let point = BodyPoint {
+                    body: body.clone(),
+                    origin_feature,
+                    edges: edges.clone(),
+                    centre: false,
+                    end_of_first: None,
+                    extreme: Some(side),
+                    extreme_along: Some([along.x, along.y, along.z]),
+                    path: path.to_vec(),
+                };
+                let found = lookup.extreme(&point, side, Some(along));
+                found.is_ok_and(|(q, _)| q.dist(at) <= point_tolerance(at)).then_some(ModelPoint::Body(point))
+            })
+        });
+        let one = outermost.next()?;
+        outermost.next().is_none().then_some(one)
     }
 
     /// Where an edge crosses the cutting plane `plane` at `p`, saved as that crossing: `None` when
@@ -4481,15 +4487,14 @@ impl<'a> Picker<'a> {
         one_edge(pick, &on)
     }
 
-    /// As [`Picker::edge`], with edges of bodies `drawn` turns away set aside when an edge of a
-    /// drawn body is at the pick too (#25952). When none there are drawn, every edge stays. The
-    /// drawn bodies are looked through first, so a hidden body's edge through the point never
-    /// keeps a drawn curve's from being found.
-    fn edge_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<(usize, usize)> {
+    /// Every edge at `pick`, with edges of bodies `drawn` turns away set aside when an edge of a
+    /// drawn body is there too (#25952). When none there are drawn, every edge stays. The drawn
+    /// bodies are looked through first, so a hidden body's edge through the point never keeps a
+    /// drawn curve's from being found.
+    fn edges_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<Vec<(usize, usize)>> {
         let state = Arc::clone(&self.state);
         let shown = self.edges_on(pick, &|i| state.bodies.get(i).is_some_and(|b| drawn(&b.name)))?;
-        let on = if shown.is_empty() { self.edges_on(pick, &|_| true)? } else { shown };
-        one_edge(pick, &on)
+        if shown.is_empty() { self.edges_on(pick, &|_| true) } else { Ok(shown) }
     }
 
     /// Every edge `pick` can name on the bodies `keep` takes: each body's index and the edge's own.
