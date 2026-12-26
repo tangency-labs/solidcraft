@@ -40,6 +40,8 @@ struct Key {
     document_id: String,
     doc: usize,
     model_revision: u64,
+    /// The section and where it cuts the parts, for a selection that holds a cut face.
+    cuts: Option<crate::cut_face::CutBy>,
 }
 
 impl QuickMeasure {
@@ -88,6 +90,7 @@ fn measurable(sel: &Sel) -> bool {
         sel,
         Sel::Edge { .. }
             | Sel::Face { .. }
+            | Sel::CutFace { .. }
             | Sel::Vertex { .. }
             | Sel::SketchCurve { .. }
             | Sel::SketchPoint { .. }
@@ -108,13 +111,18 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let key = Key {
+        cuts: crate::cut_face::cut_by(&app.session, &selection),
         selection,
         document_id: app.session.document_id.clone(),
         doc: std::sync::Arc::as_ptr(&app.session.doc) as usize,
         model_revision: app.session.model_revision(),
     };
     if app.quick_measure.key.as_ref() != Some(&key) {
-        app.quick_measure = QuickMeasure { job: start(app, &key.selection), key: Some(key), ..QuickMeasure::default() };
+        // A cut face is measured once the view has found it ([`crate::cut_face::poll`]): while a
+        // preview moves its part, not every frame starts a cut of its own.
+        let found = !crate::cut_face::awaited(app, &key.selection);
+        let job = if found { start(app, &key) } else { None };
+        app.quick_measure = QuickMeasure { job, key: found.then_some(key), ..QuickMeasure::default() };
     }
     if let Some(job) = &app.quick_measure.job {
         match job.try_recv() {
@@ -128,10 +136,16 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Measure `selection` on a copy of the session, off the window thread.
-fn start(app: &SolveApp, selection: &[Sel]) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
-    let session = app.session.scratch();
-    let selection = selection.to_vec();
+/// Measure the selection of `key` on a copy of the session, off the window thread.
+fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
+    let mut session = app.session.scratch();
+    // A cut face is measured where the section on show cuts, on the parts where they show.
+    if key.cuts.is_some() {
+        session.cut_as(&app.session);
+        session.pending_poses.clone_from(&app.session.pending_poses);
+        session.drag_preview.clone_from(&app.session.drag_preview);
+    }
+    let selection = key.selection.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let measure = move || {
         let _ = tx.send(measure(&session, &selection));
@@ -172,7 +186,7 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         let r = session.measure_items(selection);
         return r.get("error").is_none().then_some(r);
     }
-    let areas = selection.iter().all(|s| matches!(s, Sel::Face { .. } | Sel::Profile { .. }));
+    let areas = selection.iter().all(|s| matches!(s, Sel::Face { .. } | Sel::CutFace { .. } | Sel::Profile { .. }));
     if !(lengths || areas) || selection.len() > MAX_SUMMED {
         return None;
     }
