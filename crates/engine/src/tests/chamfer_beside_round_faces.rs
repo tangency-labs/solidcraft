@@ -92,3 +92,36 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
         }
     }
 }
+
+/// #41071: a large distance and angle on one of the two upright edges of a bar with a round bite is
+/// cut at that edge, not at the other one. The part is the same on both sides of y = 0, so its volume
+/// does not tell them apart: the picked edge must be gone, the other one still there, and the
+/// chamfer's first side at the distance asked from the picked edge.
+#[test]
+fn a_large_chamfer_beside_a_bite_is_cut_at_the_picked_edge() {
+    for (r, q, d, distance, angle, flip) in [
+        (3.0f64, 5.0f64, 5.5f64, 2.5, "45 deg", true),
+        (3.0, 5.0, 5.5, 2.5, "60 deg", true),
+        (5.0, 10.0, 12.0, 4.0, "60 deg", true),
+        (5.0, 20.0, 22.0, 4.0, "60 deg", true),
+        (10.0, 15.0, 20.0, 4.0, "60 deg", false),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new", "body_name": "A"}));
+        run(&mut s, "solid.cylinder", json!({"base": [d, 0, 0], "axis": [0, 0, 1], "radius": q, "height": 10, "operation": "cut", "targets": ["A"]}));
+        let x = (d * d + r * r - q * q) / (2.0 * d);
+        let y = (r * r - x * x).sqrt();
+        run(&mut s, "solid.chamfer", json!({"edges": [[x, y, 5]], "distance": distance, "angle": angle, "flip": flip}));
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        // The upright edges, each where it meets the bottom face, by how far it is from (x, y).
+        let off = |y: f64| -> Vec<f64> {
+            let bottom = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).filter(|v| v.z.abs() < 1e-6);
+            bottom.map(|v| (v.x - x).det_hypot(v.y - y)).collect()
+        };
+        let what = format!("{r}, {q}, {d}, {distance} at {angle}");
+        assert!(off(y).iter().all(|o| *o > 0.1), "{what}: the picked edge is still there");
+        assert!(off(-y).iter().any(|o| *o < 1e-4), "{what}: the other edge is gone");
+        assert!(off(y).iter().any(|o| (o - distance).abs() < 1e-3), "{what}: {:?}", off(y));
+    }
+}
