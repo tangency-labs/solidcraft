@@ -107,8 +107,40 @@ enum Along {
     Face(crate::topology::FaceId),
 }
 
+/// Whether the first size of edge `id`'s chamfer is along support 2, the face of the second of
+/// its edge uses `uses`: not unless `along` names it.
+fn first_on_second(
+    target: &crate::Brep,
+    id: EdgeId,
+    uses: [EdgeuseId; 2],
+    along: Along,
+) -> Result<bool> {
+    let face = match along {
+        Along::Support { second } => return Ok(second),
+        Along::Face(face) => face,
+    };
+    for (u, second) in uses.into_iter().zip([false, true]) {
+        let on = match eu1::faceuse(target, u)? {
+            Some(fu) => target.faceuse(fu)?.face,
+            None => None,
+        };
+        if on == Some(face) {
+            return Ok(second);
+        }
+    }
+    Err(SolidError::blend_at(
+        OP_ALONG,
+        crate::error::blend::BlendFailure::ChamferFaceNotOfEdge,
+        EntityRef::Edge(id),
+    ))
+}
+
 /// The tangency of a solver these prepare, radians: 10 degrees.
 const TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
+
+/// How far an edge's own wedge may be from the one its chamfer is measured at, radians, for the
+/// sizes to be measured on its faces' curves.
+const SAME_WEDGE: f64 = 1e-5;
 
 /// How many of a chain's edge tolerances the smallest setback keeps at its widest station: a
 /// bound that is open, as a refusal's fit size is (`docs/generic-blend.md`, §3.5).
@@ -840,6 +872,66 @@ fn one_wedge_all_along(
         }
     }
     Ok(true)
+}
+
+/// Whether the chain's edges `on_chain` are pieces of one rim whose section is one and the same
+/// everywhere, and a chamfer of `size` fits on that section: one pair of offsets, measured on it at
+/// the wedge `wedge`, then holds the size all round, and exactly. A rim is split where a seam
+/// crosses it, and each piece's wedge is read off its own curve.
+///
+/// Each edge's section is exact ([`section_is_exact`]), so its wedge is constant, and the wedges
+/// read differ only by where the edges' curves lie. A curve lies within its edge's tolerance `t`
+/// of the rim, and a face that bends by `kappa` in the section turns by at most `kappa t` over
+/// that way. So two edges of one rim read wedges at most `(|kappa_1| + |kappa_2|) (t + t')` apart,
+/// besides the rounding of an angle between two unit vectors. The offsets magnify that without
+/// bound as the angle nears the largest that fits, so they can't tell a wedge that varies from
+/// one that doesn't.
+///
+/// On that section the offsets agree over the chain as [`chain_takes_curved`] asks.
+fn one_exact_section(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    along: &[Along],
+    on_chain: &[usize],
+    wedges: &[f64],
+    (size, wedge): (ChamferSize, f64),
+) -> Result<bool> {
+    let mut slack = 0.0_f64;
+    for &i in on_chain {
+        let id = value(OP_ALONG, edges, i)?;
+        slack = slack.max(edge::tolerance(b, id)?);
+    }
+    let mut members = Vec::new();
+    for &i in on_chain {
+        let id = value(OP_ALONG, edges, i)?;
+        let u0 = edge::blend_edgeuse(k, b, id)?
+            .ok_or_else(|| defect(OP_ALONG, "the edge's blend edge use was found above"))?;
+        let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+        if !section_is_exact(k, b, id, u0, u1)? {
+            return Ok(false);
+        }
+        let middle = b.edge(id)?.interval.evaluate(0.5);
+        let Some(bends) = section_bends(k, b, u0, u1, middle)? else {
+            return Ok(false);
+        };
+        let turned = bends.iter().map(|x| x.abs()).sum::<f64>() * 2.0 * slack;
+        let rounding = 64.0 * f64::EPSILON / det::sin(wedge);
+        let apart = (value(OP_ALONG, wedges, i)? - wedge).abs();
+        if apart > (turned + rounding).min(SAME_WEDGE) {
+            return Ok(false);
+        }
+        let bends = if first_on_second(b, id, [u0, u1], value(OP_ALONG, along, i)?)? {
+            [bends[1], bends[0]]
+        } else {
+            bends
+        };
+        members.push(match chamfer_section::offsets(wedge, bends, size)? {
+            chamfer_section::Section::Fits(r) => Some(r),
+            chamfer_section::Section::NoChamfer(_) => None,
+        });
+    }
+    Ok(chain_takes_curved(members, 0.5 * b.tolerance()))
 }
 
 /// The wedge between the faces of edge `id` where it is narrowest along the edge
@@ -2044,6 +2136,17 @@ impl FilletSession<'_> {
                     size,
                     0.5 * target.tolerance(),
                 )?
+                // (the pieces of one rim whose section is one all round are read a little apart:
+                // their wedges are one, and that section's offsets hold the size exactly)
+                && !one_exact_section(
+                    k,
+                    target,
+                    edges,
+                    along,
+                    &on_chain,
+                    &wedges,
+                    (size, wedge),
+                )?
             {
                 // Where the walls meet in creases it is counted as the chains below are, so a
                 // blend that fails with it held is tried once more on one offset, the narrowest
@@ -2166,7 +2269,19 @@ impl FilletSession<'_> {
                     .zip(&high)
                     .take(if angled { 2 } else { 1 })
                     .any(|(low, high)| high.is_finite() && high - low > tol);
-                if !runs_out && varies {
+                // (nor the pieces of one rim whose section is one all round, as above)
+                if !runs_out
+                    && varies
+                    && !one_exact_section(
+                        k,
+                        target,
+                        edges,
+                        along,
+                        &on_chain,
+                        &wedges,
+                        (size, wedge),
+                    )?
+                {
                     super::note_open_chain_stationwise();
                     // a closed chain has no ends and keeps main's room checks
                     for &other in on_chain.iter().filter(|_| !closed) {
@@ -2211,29 +2326,7 @@ impl FilletSession<'_> {
             let target: &crate::Brep = &*self.objects.target;
             let u1 =
                 eu1::radial(target, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
-            // the support the first size is along: 1 unless `along` names support 2
-            let on_second = match value(OP_ALONG, along, index)? {
-                Along::Support { second } => second,
-                Along::Face(face) => {
-                    let face_of = |u| -> Result<Option<crate::topology::FaceId>> {
-                        Ok(match eu1::faceuse(target, u)? {
-                            Some(fu) => target.faceuse(fu)?.face,
-                            None => None,
-                        })
-                    };
-                    if face_of(u0)? == Some(face) {
-                        false
-                    } else if face_of(u1)? == Some(face) {
-                        true
-                    } else {
-                        return Err(SolidError::blend_at(
-                            OP_ALONG,
-                            crate::error::blend::BlendFailure::ChamferFaceNotOfEdge,
-                            EntityRef::Edge(id),
-                        ));
-                    }
-                }
-            };
+            let on_second = first_on_second(target, id, [u0, u1], value(OP_ALONG, along, index)?)?;
             let size = value(OP_ALONG, sizes, index)?;
             // a knife edge has no wedge: its distances are straight lines from the edge to
             // their feet on the faces' curves, as on any other edge, and the chamfer is the
@@ -2320,7 +2413,7 @@ impl FilletSession<'_> {
                 // wedge. Elsewhere (a face of another kind, a section that is no circle or that
                 // varies along the edge, an edge measured at its chain's wedge) the sizes are
                 // read on the straight section at the measured wedge, as before.
-                let own_wedge = (own - wedge).abs() <= 1e-5;
+                let own_wedge = (own - wedge).abs() <= SAME_WEDGE;
                 let exact = own_wedge && section_is_exact(k, target, id, u0, u1)?;
                 // Beside a cone, along a flat that is not square to its axis, the section is no
                 // circle and changes along the edge (#38176). Two distances kept as one pair of

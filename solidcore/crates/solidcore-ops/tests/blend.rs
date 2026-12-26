@@ -17517,6 +17517,96 @@ fn a_bored_balls_rim_chamfer_is_the_size_asked_where_its_offsets_change_sign() {
     }
 }
 
+/// What a chamfer by the distance `d` and `angle` (radians) takes off the rim of a ball of radius
+/// 5 about the origin cut off flat at the height `h`, the part below: the distance along the ball
+/// (`on_ball`) or along the flat. In a half plane through the axis, (rho, z), the rim is
+/// E = (sqrt(25 - h^2), h), the foot on the ball Q and on the flat P.
+///
+/// From the ball: Q is the chord `d` from E, turned `2 b` about the centre, `sin b = d / 10`. The
+/// chord makes `b` with the ball's tangent at each end, so in the triangle E Q P the angle at Q is
+/// `angle - b` and the one at E is `w - b`, with the wedge `w = 90 degrees + asin(h / 5)`: the law
+/// of sines gives E P. From the flat: P is `d` in from E, and Q where the line from it, `angle`
+/// below the flat, meets the circle: `s` along it with `s^2 + 2 s (P . u) + |P|^2 = 25`.
+///
+/// Between the heights of Q and E the ring taken off lies inside the ball and outside the cone of
+/// P Q: `pi (25 z - z^3 / 3)` between the two, less the frustum.
+fn ball_segment_rim_angle_chamfer(h: f64, d: f64, angle: f64, on_ball: bool) -> f64 {
+    let rim = (25.0 - h * h).sqrt();
+    let up = det::asin(h / 5.0);
+    let (q, p_rho) = if on_ball {
+        let b = det::asin(d / 10.0);
+        let at_e = PI / 2.0 + up - b;
+        let across = d * det::sin(angle - b) / det::sin(at_e + angle - b);
+        let (sin, cos) = det::sin_cos(up - 2.0 * b);
+        ([5.0 * cos, 5.0 * sin], rim - across)
+    } else {
+        let p = rim - d;
+        let (sin, cos) = det::sin_cos(angle);
+        let along = p * cos - h * sin;
+        let s = (along * along - (p * p + h * h - 25.0)).sqrt() - along;
+        ([p + s * cos, h - s * sin], p)
+    };
+    let ball = |z: f64| 25.0 * z - z * z * z / 3.0;
+    let frustum = (h - q[1]) * (q[0] * q[0] + q[0] * p_rho + p_rho * p_rho) / 3.0;
+    PI * (ball(h) - ball(q[1]) - frustum)
+}
+
+/// #20162: a ball of radius 5 about the origin, cut off flat 2.5 from its centre by a wall that
+/// stands along the ball's axis, 53 degrees round from its seam. The rim is a circle, split into
+/// edges whose curves lie within 1e-5 of it, so the wedge of 120 degrees is read up to 1e-6 apart
+/// on them. The offsets of a distance and an angle magnify that as the angle nears the 60 degrees
+/// that fit, past the tolerance. The rim was then taken for one whose wedge varies, and the size
+/// held on the faces' tangent planes instead of on the ball: 0.5 at 45 degrees took off 28% too
+/// little from the flat and 4% too much from the ball. Every size takes off its closed form
+/// ([`ball_segment_rim_angle_chamfer`]), to what the edges' own tolerance leaves.
+#[test]
+fn an_angle_on_a_ball_s_rim_split_at_its_seams_is_measured_along_the_ball() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let h: f64 = 2.5;
+    let turn = turn_about(2, 53.0);
+    let (sin, cos) = det::sin_cos(53.0_f64.to_radians());
+    let rim = (25.0 - h * h).sqrt();
+    for (d, angle) in [(0.5, 45.0), (1.0, 45.0), (2.0, 30.0)] {
+        for on_ball in [true, false] {
+            let case = format!("{d} at {angle}, along the ball {on_ball}");
+            let ball = make_sphere([0.0; 3], 5.0).unwrap();
+            let beyond = make_box([h, -10.0, -10.0], [20.0; 3]).unwrap();
+            beyond.transform(&turn).unwrap();
+            let body = boolean(ball, beyond, BooleanOp::Subtract).unwrap().unwrap();
+            let before = body.volume(1e-12).unwrap();
+            let at = [
+                h * cos - 0.6 * rim * sin,
+                h * sin + 0.6 * rim * cos,
+                0.8 * rim,
+            ];
+            let picked = nearest_edge(&body, at);
+            let edges = tangent_chain(&body, None, &[picked], &[], 0.17)
+                .unwrap()
+                .members;
+            assert!(edges.len() > 1, "{case}: the rim is not split");
+            // the flat faces out along the cut, the ball less so
+            let side = if on_ball { -1.0 } else { 1.0 };
+            let radians = f64::to_radians(angle);
+            chamfer_sides_facing(
+                &body,
+                &edges,
+                d,
+                ChamferSecond::Angle(radians),
+                [side * cos, side * sin, 0.0],
+            )
+            .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let taken = before - body.volume(1e-12).unwrap();
+            let want = ball_segment_rim_angle_chamfer(h, d, radians, on_ball);
+            assert!(rel(taken, want) <= 1e-5, "{case}: took {taken}, not {want}");
+        }
+    }
+}
+
 /// What a two-distance round (a tangent conic) of the bored ball's upper rim takes off: the
 /// ball of radius 5 with a bore of radius 2, `on_ball` along the ball (the chord from the rim, as
 /// a chamfer's) and `down_bore` down the bore. In the half plane `(rho, z)` the region between

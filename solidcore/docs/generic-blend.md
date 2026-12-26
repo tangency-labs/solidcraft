@@ -100,6 +100,10 @@ or a law r(t).
   one narrowest wedge, whose widest wedge the angle closes no triangle at is not held in the first
   place: it takes the offsets of its sharpest wedge with no note. So does an open edge, wherever it
   can't be held.
+  A rim that is one section all round isn't held: a ball cut by a plane is a circle, and where the
+  ball's seams split it, its pieces' wedges differ only by the rounding of their ends. It is measured
+  on that section, as a rim in one piece is (`one_exact_section`). Held, its sizes would be read on
+  the tangent planes at the chamfer's edges, up to 28% off there.
   The proof of a held band can take a minute, and a later step may still refuse the chamfer. So a
   chamfer by an angle is tried with its held bands sampled first (`Kernel::trying_size`), and
   built with them proved only where that builds (`tried_first`).
