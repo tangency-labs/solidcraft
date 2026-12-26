@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::motion::require;
-use super::route_check::{RouteAnchorParam, route_key, route_schema};
+use super::route_check::{RouteAnchorParam, RouteGuideParam, route_key, route_schema};
 use super::types::present;
 
 /// Make a saved cable route from anchors in `route.check`'s form. One undo step.
@@ -38,6 +38,12 @@ pub struct RouteCreateParams {
     /// yet); its anchors' `normal`s hold its face. Default: none (a round cable of `od`).
     #[serde(default)]
     pub section: Option<RouteSectionParam>,
+    /// The rounded-edge support the cable is installed against: the guide `route.check`
+    /// reads, `{occurrence, point, along, normal, radius}`. Solving, `route.accept` and the
+    /// Cable body keep the cable around the corner as the parts move — pushed, never pulled.
+    /// Needs `od` and `lengths` or `cut_length`. Not with a ribbon `section`. Default: none.
+    #[serde(default)]
+    pub guide: Option<RouteGuideParam>,
 }
 
 /// A cable's cross-section that is not round.
@@ -89,6 +95,12 @@ pub struct RouteEditParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<RouteSectionParam>")]
     pub section: Option<Option<RouteSectionParam>>,
+    /// The route's new rounded-edge support, as `route.create` takes it. `null` clears it
+    /// (the cable is solved free of supports); omit to keep it. Changing it clears the
+    /// accepted installation.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<RouteGuideParam>")]
+    pub guide: Option<Option<RouteGuideParam>>,
 }
 
 /// List the saved routes. Takes an empty object.
@@ -129,6 +141,63 @@ pub struct RouteBodyParams {
 
 fn route_required(schema: &mut schemars::Schema) {
     require(schema, "route");
+}
+
+/// Keep a rounded guide with a saved route, read off an edge the parts have: a straight corner
+/// where two flat faces meet, or any edge of a corner the part already rounds (its radius is
+/// read). The guide is kept the way `route.edit`'s `guide` is, and changing it clears the
+/// accepted installation. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = route_guide_required)]
+pub struct RouteGuideReadParams {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+    /// A point on the edge, in world mm: where two flat faces of a part meet in the corner the
+    /// cable rounds, or on any edge of a rounded corner. A pick on a spline edge or a face's
+    /// seam is refused.
+    pub edge: [f64; 3],
+    /// The corner's radius, in mm (above 0). A rounded corner's own radius is read, and giving
+    /// another is refused; a straight corner needs it.
+    #[serde(default)]
+    pub radius: Option<f64>,
+    /// Lean the cable on the corner's other face instead. Default: false.
+    #[serde(default)]
+    pub flip: Option<bool>,
+}
+
+fn route_guide_required(schema: &mut schemars::Schema) {
+    require(schema, "route");
+    require(schema, "edge");
+}
+
+/// What `route.guide` returns: the route now carrying the guide, and the guide as it was read.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteGuided {
+    /// The route's id, unchanged.
+    pub route: u64,
+    /// The route's name, unchanged.
+    pub name: String,
+    /// The support as it was read from the edge and kept: the part it sits on, the corner's
+    /// point, the two directions and the radius, all in world mm at the pose shown.
+    pub guide: RouteGuideShown,
+}
+
+/// A guide read off an edge, in world mm at the pose shown.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RouteGuideShown {
+    /// The part the corner sits on: an occurrence name, as `route.list` shows it.
+    pub occurrence: String,
+    /// The corner's point: on the edge, or where the rounded corner's faces would meet.
+    pub point: [f64; 3],
+    /// Out of the face the cable leans on.
+    pub normal: [f64; 3],
+    /// Across the corner, from that face towards the far one.
+    pub along: [f64; 3],
+    /// The corner's radius, in mm.
+    pub radius: f64,
 }
 
 /// What `route.create` returns.
@@ -236,6 +305,8 @@ pub struct RouteShown {
     pub lengths: Option<Vec<f64>>,
     /// The cable's cross-section when it is flat, or `null`: a round cable of `od`.
     pub section: Option<RouteSectionParam>,
+    /// The route's rounded-edge support: where it sits now, or why it cannot be read.
+    pub support: Option<RouteSupportShown>,
     /// The installation the user accepted, or `null`: none was (the solve starts cold).
     pub accepted: Option<RouteAcceptedListed>,
 }
@@ -247,6 +318,34 @@ pub struct RouteAcceptedListed {
     pub spans: usize,
     /// Its whole length, in mm.
     pub length_mm: f64,
+}
+
+/// A listed route's rounded-edge support: where it sits now, or why it cannot be read.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RouteSupportShown {
+    /// The support resolves: the occurrence it sits on, by name, the corner's world point
+    /// and directions at the shown placement, and its rounding.
+    At {
+        /// The occurrence the support sits on, by name ("root" for the root).
+        occurrence: String,
+        /// The exact occurrence path from the root (empty for the root itself). Pass this as
+        /// `occurrence` when giving the support again.
+        path: Vec<u64>,
+        /// The corner's world point, in mm, at the shown placement. Pass this as `point`.
+        at: [f64; 3],
+        /// Across the edge from the support towards the far side, as a world direction at
+        /// the shown placement. Pass this as `along`.
+        along: [f64; 3],
+        /// Out of the support face, as a world direction at the shown placement. Pass this
+        /// as `normal`.
+        normal: [f64; 3],
+        /// The corner's rounding, in mm.
+        radius: f64,
+    },
+    /// The support is broken: its part was deleted, suppressed, reparented or replaced, or
+    /// the linked source under it was re-read. The route keeps it until it is re-attached.
+    Broken { reason: RouteAnchorBroken },
 }
 
 /// Accept a route's installation: solve the cable's shape where the parts are placed now and

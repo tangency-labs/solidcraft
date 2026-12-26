@@ -10814,13 +10814,19 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
     };
     // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
-    // timeline, and every anchor's placement.
+    // timeline, every anchor's placement, and — when the route keeps a rounded guide — the
+    // placement of the part the guide sits on.
     if let FeatureKind::CableBody { route, .. } = &f.kind {
         "cable route".hash(&mut h);
         match doc.cable_routes.iter().find(|r| r.id == *route) {
             Some(r) => {
                 serde_json::to_string(r).unwrap_or_default().hash(&mut h);
                 reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
+                if let Some(support) = &r.support
+                    && !support.occurrence.is_empty()
+                {
+                    reads.paths.push(support.occurrence.clone());
+                }
             }
             None => "gone".hash(&mut h),
         }
