@@ -1729,9 +1729,10 @@ fn one_face(
 /// `trim_extend::shrink`, through SMLib's `shrink_sheet`). The face is the face it was, bounded
 /// differently. Refused: an Angle extension (it builds a strip off the edges, which has no inside to
 /// pull back into), the usual picks ([`picked_edges`]: an edge between two faces, an edge of a
-/// hole), a sheet of several faces and an edge that ends at an inner corner of the face (neither
-/// supported yet), and a distance that reaches the face's
-/// far side or folds a curved edge's offset, naming the longest pull-back that builds.
+/// hole), a sheet of several faces, an edge that ends at an inner corner of the face and one piece
+/// of a curve kept in several edges, an ellipse's quarter (none supported yet), and a distance that
+/// reaches the face's far side or folds a curved edge's offset, naming the longest pull-back that
+/// builds.
 fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result<Body> {
     if mode == ExtendMode::Law {
         return Err(KernelError::Invalid(
