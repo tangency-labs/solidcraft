@@ -14546,6 +14546,7 @@ mod tests {
                     tolerance: "0.01 mm".into(),
                     method: Default::default(),
                     repair: false,
+                    keep_mesh: false,
                     parts_apart: false,
                 },
                 None,
