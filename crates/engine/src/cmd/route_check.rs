@@ -340,6 +340,10 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 "the route's own `guide` does not follow a study that rebuilds parts: give a study without model keys or drive a `joint`",
             ));
         }
+        // The same identity guard listing, acceptance and the body read: a part replaced or
+        // a linked source re-read under the guide breaks it by name, and the check refuses
+        // to measure geometry the installed route refuses to build.
+        super::routes::saved_support_at(&t, route, support, cmd)?;
         let od = explicit_od.or(route.od);
         let Some(od) = radius(od, cmd, "`od`")? else {
             return Err(bad(cmd, "the route's own `guide` needs the route's `od` to hold the centreline a cable radius off the surface"));

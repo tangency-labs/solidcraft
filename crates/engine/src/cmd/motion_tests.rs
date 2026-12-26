@@ -6784,7 +6784,11 @@ fn the_installed_cable_follows_its_saved_guide() {
     run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -30}));
     let accepted = run(&mut s, "route.accept", json!({"route": "Fixed cut"}));
     assert_eq!(accepted["spans"].as_u64(), Some(1), "{accepted}");
-    run(&mut s, "route.body", json!({"route": "Fixed cut", "body_name": "Wire"}));
+    // The body itself leans on the saved guide: swept along the wrapped shape. Its centroid
+    // is where the wrap puts it, not where the free solve through the anchors would hang.
+    run(&mut s, "route.body", json!({"route": "Fixed cut", "body_name": "Cable"}));
+    let (wrap_volume, wrap_centroid) = cable_measure(&s);
+    assert!((wrap_volume - std::f64::consts::PI * 4.0 * 104.0).abs() < 0.01 * wrap_volume, "{wrap_volume}");
     // The rebuild runs as the arm turns: the solve with the support settles at each pose.
     run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -45}));
     let checked = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
@@ -6796,11 +6800,34 @@ fn the_installed_cable_follows_its_saved_guide() {
     let lifted = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
     assert_eq!(lifted["shape"]["samples"][0]["result"], "solved", "{lifted}");
     assert_eq!(lifted["shape"]["wall"][0]["result"], "free", "{lifted}");
-    // And back around the corner: the support pushes again.
+    let (_, free_centroid) = cable_measure(&s);
+    assert!((free_centroid - wrap_centroid).len() > 5.0, "the free cable hangs elsewhere: {free_centroid:?} against {wrap_centroid:?}");
+    // And back around the corner: the support pushes again, where the wrap was.
     run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -30}));
     let back = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
     assert_eq!(back["shape"]["samples"][0]["result"], "solved", "{back}");
     assert_eq!(back["shape"]["wall"][0]["result"], "contact", "{back}");
+    let (_, back_centroid) = cable_measure(&s);
+    assert!((back_centroid - wrap_centroid).len() < 1e-6, "{wrap_centroid:?} → {back_centroid:?}");
+}
+
+/// Moving the guide's own part rebuilds the body for the guide's new placement: the body's
+/// reads register the guide's occurrence beside the anchors, so a moved corner is solved
+/// again instead of keeping the shape solved before the move.
+#[test]
+fn a_moved_guide_part_rebuilds_the_cables_body() {
+    let mut s = fixed_cut_hinge(12.0);
+    run(
+        &mut s,
+        "route.edit",
+        json!({"route": "Fixed cut", "guide": {"occurrence": "B:1", "point": [55, 0, 12], "along": [0, 1, 0], "normal": [0, 0, 1], "radius": 8}}),
+    );
+    run(&mut s, "route.body", json!({"route": "Fixed cut", "body_name": "Cable"}));
+    let (_, before) = cable_measure(&s);
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 45}));
+    assert_eq!(s.model.last_recomputed, 1, "the guide's part moved: the body is laid again");
+    let (_, after) = cable_measure(&s);
+    assert!((after - before).len() > 5.0, "the cable follows the moved guide: {before:?} → {after:?}");
 }
 
 /// A part deleted under a route's saved guide breaks the support, named: `route.list`

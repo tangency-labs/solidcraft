@@ -5,6 +5,7 @@
 //! deleted, suppressed, reparented or replaced leaves the anchor broken, named by its
 //! index, and the route is never silently shortened or re-bound to another copy.
 
+use cad_geom::lean_geom::GuideProfile;
 use serde_json::Value;
 use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor, RouteSection, RouteSupport};
 use solidcraft_geom::Vec3Geom;
@@ -119,6 +120,12 @@ pub(super) fn saved_route<'a>(s: &'a Session, key: &Value, cmd: &str) -> Result<
 /// Read a saved anchor, naming the route, anchor index and break when that fails.
 pub(super) fn saved_anchor_at(t: &Session, route: &CableRoute, index: usize, anchor: &RouteAnchor, cmd: &str) -> Result<Vec3> {
     anchor_at(t, anchor, false).map_err(|broken| bad(cmd, format!("route `{}` anchor {index} is broken: {}", route.name, broken.word())))
+}
+
+/// Read a saved support, naming the route and the break when that fails: the same identity
+/// guard the listing, the acceptance and the Cable body read.
+pub(super) fn saved_support_at(t: &Session, route: &CableRoute, support: &RouteSupport, cmd: &str) -> Result<(Vec3, Vec3, Vec3)> {
+    support_at(t, support, false).map_err(|broken| bad(cmd, format!("route `{}`'s rounded guide is broken: {}", route.name, broken.word())))
 }
 
 /// The index in the design's routes of the route `p`'s `route` names (id or name).
@@ -492,6 +499,11 @@ fn guide_inputs(guide: Option<&RouteSupport>, section: Option<&RouteSection>, od
     if section.is_some() {
         return Err(bad(cmd, "a ribbon route's shape is not solved yet: leave `guide` out, or the `section` off"));
     }
+    // The guide as the solve will build it: the directions' relationship and the radius are
+    // checked here, so nothing is saved that `route.check` and `route.accept` would refuse.
+    let Some(guide) = guide else { return Ok(()) };
+    GuideProfile::over_edge(guide.point, guide.along, guide.normal, guide.radius, od.unwrap_or(0.0) / 2.0)
+        .ok_or_else(|| bad(cmd, "a `guide`'s `along` must be perpendicular to its `normal`"))?;
     Ok(())
 }
 
