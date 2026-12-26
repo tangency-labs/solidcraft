@@ -524,6 +524,21 @@ pub(super) fn omit_removed(
     Ok((kept, broken))
 }
 
+/// Is `l` a projection somebody froze? One that only keeps what a dimension measured
+/// ([`Link::kept_from`]) has no reading of its own.
+fn held_on_purpose(l: &Link) -> bool {
+    l.frozen && l.kind == LinkKind::Project && l.kept_from().is_none()
+}
+
+/// Refuse link `id` of `sk` for `cmd` when it only keeps what a dimension measured: it goes back to
+/// its projection by itself.
+fn refuse_kept(sk: &Sketch, id: &str, cmd: &str) -> Result<()> {
+    match sk.link(id).and_then(Link::kept_from) {
+        Some(from) => Err(bad(cmd, format!("`{id}` keeps what a lost dimension measured until `{from}` has it again; it can't be read by itself"))),
+        None => Ok(()),
+    }
+}
+
 /// Reads the links of `sk` (sketch `id`) where their sources are now, the `held` frozen ones too
 /// (they are left frozen for the caller to decide). Returns the warnings, and the held links whose
 /// named face, edge or vertex is gone: the sketch fails for those, so they are frozen again and
@@ -533,7 +548,7 @@ fn read_holding(s: &Session, id: u64, sk: &mut Sketch, held: &[String]) -> Resul
         sk.set_link_frozen(l, false)?;
     }
     let mut lost = Vec::new();
-    let warnings = super::sketch_project::refresh_detail(s, &s.doc, id, sk, &mut lost);
+    let warnings = super::sketch_project::refresh_for_edit(s, &s.doc, id, sk, &mut lost);
     let gone: Vec<solidcraft_doc::LostProjection> = lost.into_iter().filter(|p| held.contains(&p.link)).collect();
     if gone.is_empty() {
         return Ok((warnings, gone));
@@ -549,7 +564,7 @@ fn read_holding(s: &Session, id: u64, sk: &mut Sketch, held: &[String]) -> Resul
 /// is gone; `None` when none is frozen. A live link is read by every evaluation, a frozen one by
 /// nothing until it is resumed.
 fn frozen_reread(s: &Session, id: u64, stored: &Sketch) -> Option<(Sketch, Vec<solidcraft_doc::LostProjection>)> {
-    let frozen: Vec<String> = stored.links.iter().filter(|l| l.frozen && l.kind == LinkKind::Project).map(|l| l.id.clone()).collect();
+    let frozen: Vec<String> = stored.links.iter().filter(|l| held_on_purpose(l)).map(|l| l.id.clone()).collect();
     if frozen.is_empty() {
         return None;
     }
@@ -754,11 +769,8 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
         let before = sketch_store::read(&doc, *id)?.clone();
         let mut sk = before.clone();
         // With `reproject`, the frozen projections are read once like the others, then frozen again.
-        let held: Vec<String> = if reproject {
-            before.links.iter().filter(|l| l.frozen && l.kind == LinkKind::Project).map(|l| l.id.clone()).collect()
-        } else {
-            Vec::new()
-        };
+        let held: Vec<String> =
+            if reproject { before.links.iter().filter(|l| held_on_purpose(l)).map(|l| l.id.clone()).collect() } else { Vec::new() };
         // A held link whose named source is gone is lost (and left as it was); the rest of the
         // sketch is read as it is without `reproject`.
         let (read, gone) = read_holding(s, *id, &mut sk, &held)?;
@@ -839,6 +851,7 @@ fn resume_link(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sk = sketch_store::read(&doc, id)?.clone();
     let links = named_links(&sk, p, cmd)?;
     for l in &links {
+        refuse_kept(&sk, l, cmd)?;
         sk.set_link_frozen(l, false)?;
     }
     let warnings = super::sketch_project::refresh(s, &doc, id, &mut sk);
@@ -858,6 +871,7 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     if old.kind == LinkKind::Text {
         return Err(bad(cmd, "a text is not a reference"));
     }
+    refuse_kept(&sk, &link, cmd)?;
     // The new source, resolved as a new link of its own in a scratch copy of the sketch.
     let mut others = sk.clone();
     others.links.retain(|l| l.id != link);
@@ -876,12 +890,14 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.source = new.source;
         l.face_name = new.face_name;
         l.edge_name = new.edge_name;
+        l.read_planes = new.read_planes;
         l.vertex_name = new.vertex_name;
         l.placement = new.placement;
         // The new source's captured sketch frames (#17980), none when it is not another sketch.
         l.sketch_placements = new.sketch_placements;
         // The new source is a link of its own, not the attachment face's border.
         l.auto_face = new.auto_face;
+        l.scan_fit = new.scan_fit;
         l.lost = false;
         l.frozen = false;
         // Deleted members were edges of the old source.

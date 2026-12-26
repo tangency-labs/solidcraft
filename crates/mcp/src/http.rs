@@ -146,7 +146,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{Headless, Server};
+    use crate::Server;
 
     struct HttpResponse {
         status: u16,
@@ -237,7 +237,7 @@ mod tests {
         let config = HttpConfig::new(token.clone());
         let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
         let server_thread = std::thread::spawn(move || {
-            let mut server = Server::new(Box::new(Headless::default()));
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
             server.serve_http_listener(listener, config)
         });
 
@@ -291,7 +291,7 @@ mod tests {
         let config = HttpConfig::new(token);
         let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
         let server_thread = std::thread::spawn(move || {
-            let mut server = Server::new(Box::new(Headless::default()));
+            let mut server = Server::new(Box::new(crate::tests::plain_headless()));
             server.serve_http_listener(listener, config)
         });
 

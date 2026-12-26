@@ -1241,17 +1241,52 @@ impl RotationalSweepGeometry {
                     });
                 (clamped && reaches_off_axis).then_some(tol)
             }
+            CurveKind::Ellipse(arc)
+                if arc.is_circle_class() && (on_axis.start_on || on_axis.end_on) =>
+            {
+                Some(eps.min(orig_edge_tol))
+            }
             _ => None,
         };
         if let Some(tol) = pole_tol {
+            // Circular meridians keep their label after trimming. Where their surface
+            // is the B-spline one, it needs the same pole as the topology, as a
+            // spline's does.
+            // Supply only vertices already classified on-axis; ends_on_axis proves
+            // the corrected positive-weight hull stays on one side of the axis.
+            // Fixed weights bound the displacement everywhere by the endpoint move.
+            let mut axis_joints = Vec::new();
+            for (point, on) in [(start_pt, on_axis.start_on), (end_pt, on_axis.end_on)] {
+                if on {
+                    axis_joints.push(line_closest_point(self.base_pt, self.axis, point));
+                }
+            }
+            axis_joints.sort_by(f64::total_cmp);
             if let Some(moved) = ends_on_axis(
                 k,
                 &copied_orig_edge_curve,
                 self.base_pt,
                 self.axis,
                 tol,
-                &[],
+                &axis_joints,
             )? {
+                // Not upstream (the whole turn's rule, #17204): an arc whose sphere or
+                // torus is recognised keeps its own ends, as that surface puts its
+                // poles on the axis itself. Moved, the arc would fail the recognition's
+                // fit and leave a spline surface in its place. Asked only when an end
+                // would move.
+                let recognised = self.base.make_analytics
+                    && matches!(copied_orig_edge_curve.kind(), CurveKind::Ellipse(_))
+                    && analytic_revolution(
+                        k,
+                        &copied_orig_edge_curve,
+                        self.base_pt,
+                        self.axis,
+                        self.angle,
+                        eps,
+                        None,
+                    )?
+                    .is_some();
                 let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);
                 let vertex_at = |p: Point3| {
                     if (p - start_pt).length() <= (p - end_pt).length() {
@@ -1260,9 +1295,10 @@ impl RotationalSweepGeometry {
                         end_pt
                     }
                 };
-                if [(before.start, after.start), (before.end, after.end)]
-                    .into_iter()
-                    .all(|(was, now)| (now - vertex_at(was)).length() <= eps)
+                if !recognised
+                    && [(before.start, after.start), (before.end, after.end)]
+                        .into_iter()
+                        .all(|(was, now)| (now - vertex_at(was)).length() <= eps)
                 {
                     copied_orig_edge_curve = moved;
                 }

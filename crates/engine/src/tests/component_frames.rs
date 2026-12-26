@@ -1011,3 +1011,128 @@ fn redefine_reads_a_pick_its_own_feature_removed() {
         assert!((got - want).abs() < 1e-3, "{command}: {got}, want {want}");
     }
 }
+
+/// What a script reads with `timeline.inspect` in a turned, moved component and sends back through
+/// `timeline.redefine` keeps the feature (#37460).
+///
+/// The component takes its point (x, y, z) to the world point (100 - y, 20 + x, z), so a world
+/// direction (u, v, w) is (v, -u, w) in it: world X is the component's -Y.
+#[test]
+fn redefine_keeps_vectors_sent_back_as_inspected() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A", "grounded": false, "activate": true}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "A:1", "to_matrix": [0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [45, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // The revolve's axis is the component's X axis: in the world, through (100, 20, 0) along Y.
+    let ring = run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "P", "axis": {"origin": [100, 20, 0], "dir": [0, 1, 0]}, "angle": "90 deg", "operation": "new"}),
+    )["feature"]
+        .clone();
+    let moved =
+        run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [5, 0, 0], "origin": [100, 20, 0], "axis": [1, 0, 0], "angle": "90 deg"}))
+            ["feature"]
+            .clone();
+    let round = run(&mut s, "solid.pattern.circular", json!({"bodies": ["Block"], "axis": {"origin": [100, 50, 0], "dir": [1, 0, 0]}, "count": 2}))
+        ["feature"]
+        .clone();
+    let row =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}))["feature"].clone();
+    let read = |s: &mut Session, feature: &serde_json::Value| run(s, "timeline.inspect", json!({"feature": feature}))["definition"].clone();
+    let redefine = |s: &mut Session, feature: &serde_json::Value, command: &str, params: serde_json::Value| {
+        run(s, "timeline.redefine", json!({"feature": feature, "command": command, "params": params}));
+    };
+
+    let before = read(&mut s, &ring);
+    let axis = json!({"origin": before["axis"]["origin"], "dir": before["axis"]["dir"]});
+    redefine(&mut s, &ring, "solid.revolve", json!({"sketch": "P", "axis": axis, "angle": "90 deg", "operation": "new"}));
+    assert_eq!(read(&mut s, &ring)["axis"], before["axis"]);
+
+    let before = read(&mut s, &moved);
+    let same =
+        json!({"bodies": ["Block"], "translate": before["translate"], "origin": before["origin"], "axis": before["rotate_axis"], "angle": "90 deg"});
+    redefine(&mut s, &moved, "solid.move", same.clone());
+    let after = read(&mut s, &moved);
+    for key in ["translate", "origin", "rotate_axis"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+
+    let before = read(&mut s, &round);
+    let axis = json!({"origin": before["pattern"]["origin"], "dir": before["pattern"]["axis"]});
+    redefine(&mut s, &round, "solid.pattern.circular", json!({"bodies": ["Block"], "axis": axis, "count": 2}));
+    let after = read(&mut s, &round);
+    assert_eq!((&after["pattern"]["origin"], &after["pattern"]["axis"]), (&before["pattern"]["origin"], &before["pattern"]["axis"]));
+
+    let before = read(&mut s, &row);
+    redefine(&mut s, &row, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": before["pattern"]["dir1"], "count1": 2, "spacing1": 30}));
+    assert_eq!(read(&mut s, &row)["pattern"]["dir1"], before["pattern"]["dir1"]);
+
+    // The move saved (0, -5, 0). `world: true` reads those numbers in the world: (-5, 0, 0).
+    let number = |v: &serde_json::Value| v.as_f64().or_else(|| v.as_str().and_then(|t| t.parse().ok())).unwrap();
+    let translate = |def: serde_json::Value| [0, 1, 2].map(|k| number(&def["translate"][k]));
+    assert_eq!(translate(read(&mut s, &moved)), [0.0, -5.0, 0.0]);
+    run(&mut s, "timeline.redefine", json!({"feature": moved, "command": "solid.move", "params": same, "world": true}));
+    assert_eq!(translate(read(&mut s, &moved)), [-5.0, 0.0, 0.0]);
+    // A value that is not the saved one is read in the world, as before: world (0, 7, 0) is (7, 0, 0).
+    redefine(&mut s, &moved, "solid.move", json!({"bodies": ["Block"], "translate": [0, 7, 0]}));
+    assert_eq!(translate(read(&mut s, &moved)), [7.0, 0.0, 0.0]);
+}
+
+/// `timeline.redefine` says what it did with a value that reads two ways (#37460).
+#[test]
+fn redefine_warns_where_the_two_readings_differ() {
+    let block = |s: &mut Session, component: &str, matrix: serde_json::Value| {
+        run(s, "component.create", json!({"name": component, "grounded": false, "activate": true}));
+        if !matrix.is_null() {
+            run(s, "occurrence.move", json!({"occurrence": format!("{component}:1"), "to_matrix": matrix}));
+        }
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": component}));
+    };
+    let redefine = |s: &mut Session, feature: &serde_json::Value, params: serde_json::Value| {
+        run(s, "timeline.redefine", json!({"feature": feature, "command": "solid.move", "params": params}))["warning"].clone()
+    };
+
+    // Moved 100 along X: the world point (100, 0, 0) is the component's origin (0, 0, 0), and a
+    // direction is the same in both.
+    let mut s = Session::default();
+    block(&mut s, "A", json!([1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0]));
+    let moved = run(
+        &mut s,
+        "solid.move",
+        json!({"bodies": ["A"], "translate": [0, 5, 0], "origin": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}),
+    )["feature"]
+        .clone();
+    let warning =
+        redefine(&mut s, &moved, json!({"bodies": ["A"], "translate": [0, 5, 0], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("Kept as saved") && warning.contains("`origin`") && warning.contains("`world: true`"), "{warning}");
+    assert!(!warning.contains("`translate`") && !warning.contains("`axis`"), "{warning}");
+
+    // Turned 90 degrees as well: the component's (0, -5, 0) is the world's (5, 0, 0).
+    let mut s = Session::default();
+    block(&mut s, "A", json!([0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]));
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [5, 0, 0]}))["feature"].clone();
+    // 1e-10 from the saved value: read in the world, where (0, -5, 0) is the component's (-5, 0, 0).
+    let warning = redefine(&mut s, &moved, json!({"bodies": ["A"], "translate": [0, -5.000_000_000_1, 0]}));
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("Read in the world") && warning.contains("`translate`"), "{warning}");
+    assert!(!warning.contains("Kept as saved"), "{warning}");
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": moved}))["definition"].clone();
+    let x = &definition["translate"][0];
+    let x = x.as_f64().or_else(|| x.as_str().and_then(|t| t.parse().ok())).unwrap();
+    assert!((x + 5.0).abs() < 1e-6, "{x}");
+
+    // A component at the origin, beside a moved one: both readings agree, so nothing is said.
+    let mut s = Session::default();
+    block(&mut s, "Away", json!([0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    block(&mut s, "Home", serde_json::Value::Null);
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["Home"], "translate": [5, 0, 0]}))["feature"].clone();
+    for x in [5.0, 5.000_000_000_1] {
+        assert_eq!(redefine(&mut s, &moved, json!({"bodies": ["Home"], "translate": [x, 0, 0]})), serde_json::Value::Null);
+    }
+}

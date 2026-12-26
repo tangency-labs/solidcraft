@@ -127,6 +127,7 @@ pub(super) fn configurations_rows(
                         format!("{}: {joint_name}", tr!("config.suppress_joint"))
                     }
                     "suppress_occurrence" => occurrence_header(tb, name),
+                    "suppress_weld" => tr!("config.suppress_weld", name = name),
                     "suppress_folder" => {
                         let folder_label = app
                             .session
@@ -191,7 +192,7 @@ pub(super) fn configurations_rows(
                 } else {
                     match tb.columns.get(index - 1).map(|column| column_parts(column).0) {
                         Some("param") => 0.9,
-                        Some("suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") => 1.1,
+                        Some("suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld") => 1.1,
                         Some("material") => 1.2,
                         _ => 1.3,
                     }
@@ -236,6 +237,10 @@ pub(super) fn configurations_rows(
             swapped
         })
         .inner;
+    // Above Rebuild All, which clears it.
+    if tb.rows.iter().any(|(name, _)| unchecked(v, name)) {
+        ui_kit::check_status_line(ui, "config:unchecked", tr!("config.rows_not_rebuilt"), ui_kit::CheckStatus::Warning);
+    }
     ui.add_space(solidcraft_theme::Tokens::get().space_6);
     if swapped {
         swapped_table(app, ui, error, rule_editor, Shown { tb, v, labels: &labels, materials: &material_names });
@@ -310,7 +315,16 @@ pub(super) fn configurations_rows(
                         });
                     });
                 });
-                // Under its Activate button: what its last rebuild left wrong (#28994).
+                // Under its Activate button: whether that is older than the design, and what its
+                // last rebuild left wrong (#28994).
+                if unchecked(v, name) {
+                    table.row(ui, &format!("{name}:unchecked"), false, |row| {
+                        row.cell(|ui| unchecked_line(ui, name));
+                        for _ in 0..=tb.columns.len() {
+                            row.cell(|_| {});
+                        }
+                    });
+                }
                 for (kind, line) in PROBLEM_KINDS.iter().zip(problem_lines(v, name)) {
                     let Some(line) = line else { continue };
                     table.row(ui, &format!("{name}:problem:{kind}"), false, |row| {
@@ -352,7 +366,7 @@ pub(super) fn configurations_rows(
                                             .unwrap_or_default()
                                     });
                                     let (kind, _) = column_parts(column);
-                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") {
+                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld") {
                                         let (response, toggled) = suppress_box(ui, column, &value);
                                         crate::scenario::publish_handle(&format!("config:new:cell:{column}"), response.rect.center());
                                         if let Some(on) = toggled {
@@ -432,6 +446,7 @@ pub(super) fn configurations_rows(
                 ("suppress", name) => format!("{} {name}", solidcraft_ui_text::tr_label("Suppress")),
                 ("suppress_joint", name) => format!("{} {name}", tr!("config.suppress_joint")),
                 ("suppress_occurrence", name) => occurrence_header(tb, name),
+                ("suppress_weld", name) => tr!("config.suppress_weld", name = name),
                 ("suppress_folder", name) => tr!("config.suppress_folder", name = name),
                 (_, name) => name.to_owned(),
             })
@@ -520,6 +535,17 @@ fn remove_column(app: &mut SolveApp, error: &mut Option<String>, column: &str) {
             })
             .unwrap_or_else(|| json!(name));
         *error = app.run("config.column", json!({"folder": id, "delete": true})).err();
+        return;
+    }
+    if kind == "suppress_weld" {
+        let id = app.session.doc.configs.columns.iter().find_map(|c| match c {
+            solidcraft_engine::doc::config::Column::SuppressWeld(id) if app.session.doc.config_key(c) == column => Some(*id),
+            _ => None,
+        });
+        *error = match id {
+            Some(id) => app.run("config.column", json!({"weld": id, "delete": true})).err(),
+            None => None,
+        };
         return;
     }
     if kind == "suppress" {
@@ -925,6 +951,16 @@ fn problem_lines(v: &Value, name: &str) -> [Option<ProblemLine>; 3] {
     })
 }
 
+/// Whether configuration `name` hasn't been built since the design or its cells last changed.
+fn unchecked(v: &Value, name: &str) -> bool {
+    v["rows"].as_array().into_iter().flatten().any(|r| r["name"].as_str() == Some(name) && r["unchecked"].as_bool() == Some(true))
+}
+
+/// The line under a configuration that is [`unchecked`].
+fn unchecked_line(ui: &mut egui::Ui, name: &str) {
+    ui_kit::check_status_line(ui, &format!("config:unchecked:{name}"), tr!("config.not_rebuilt"), ui_kit::CheckStatus::Warning);
+}
+
 /// Draw configuration `name`'s problem line of kind `kind`.
 fn problem_line(ui: &mut egui::Ui, name: &str, kind: &str, line: &ProblemLine) {
     ui_kit::check_status_line(ui, &format!("config:problem:{name}:{kind}"), &line.text, line.status).backing_on_hover_text(line.messages.as_str());
@@ -1000,7 +1036,7 @@ fn value_cell(
     };
     let tab_target = [ui_kit::CellKey::Next, ui_kit::CellKey::Previous].into_iter().any(|key| goes(key).is_some());
     let (kind, _) = column_parts(column);
-    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") {
+    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld") {
         let (response, toggled) = suppress_box(ui, column, value);
         crate::scenario::publish_handle(&format!("config:cell:{name}:{column}"), response.rect.center());
         if let Some(on) = toggled {
@@ -1206,6 +1242,19 @@ fn swapped_table(
         // Under each Activate button: what that configuration's last rebuild left wrong, a row
         // per kind of problem any of them has (#28994).
         let lines: Vec<[Option<ProblemLine>; 3]> = names.iter().map(|name| problem_lines(v, name)).collect();
+        if names.iter().any(|name| unchecked(v, name)) {
+            table.row(ui, "unchecked", false, |row| {
+                row.cell(|_| {});
+                for name in &names {
+                    row.cell(|ui| {
+                        if unchecked(v, name) {
+                            unchecked_line(ui, name);
+                        }
+                    });
+                }
+                row.cell(|_| {});
+            });
+        }
         for (index, kind) in PROBLEM_KINDS.iter().enumerate() {
             if lines.iter().all(|of| of[index].is_none()) {
                 continue;

@@ -2447,12 +2447,13 @@ impl Cone {
                     gen_line.set_analytic_domain(v_ivl);
                 }
             } else {
-                // (Not upstream, #3386: a rigid motion rebuilds the generator's step from
-                // its moved ends (`Line::transform`), which rounds by an ulp of the distance
-                // moved, so a cone moved 1e5 away kept a speed 1.8e-11 off 1/cos of its
-                // half angle and failed "Bad Cone Line Scale". A speed off by more than
-                // the check's own rounding term is the semi-angle's again; the domain
-                // already has the height domain's length.)
+                // (Not upstream, #3386: a rigid motion rebuilt the generator's step from
+                // its moved ends, which rounds by an ulp of the distance moved, so a cone
+                // moved 1e5 away kept a speed 1.8e-11 off 1/cos of its half angle and
+                // failed "Bad Cone Line Scale". `Line::transform` still does so for a line
+                // used only between its steps 0 and 1 (tangency-labs/solidcraft#34135). A
+                // speed off by more than the check's own rounding term is the semi-angle's
+                // again; the domain already has the height domain's length.)
                 let speed = 1.0 / det::cos(deg2rad(semi_angle_deg));
                 let line_scale = gen_line.line_scale();
                 if !are_same_to_tol(line_scale, speed, EFF_ZERO * (1.0 + line_scale)) {

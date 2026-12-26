@@ -68,10 +68,10 @@
 //! corner where all its named edges meet, never the nearer of two, or of one named edge the one end
 //! of it no other edge of the body reaches, by the body's topology; a centre the centre of its one
 //! named edge, which must be a circle or an arc; an outermost point that point of the exact circle
-//! its one named edge is, along the dimension's direction as the view shows it now, where the edge
-//! still reaches it; a cylinder the faces its named face is now, all
-//! on one cylinder, with the silhouettes it measures on them; a flat face the faces its named face
-//! is now, all on one oriented plane and not split on purpose. What it can't decide it says
+//! its one named edge is, along the dimension's direction as the view shows it now, where the edge,
+//! or one that runs on from it round the same circle, still reaches it; a cylinder the faces its
+//! named face is now, all on one cylinder, with the silhouettes it measures on them; a flat face
+//! the faces its named face is now, all on one oriented plane and not split on purpose. What it can't decide it says
 //! ([`Status`]), and it never chooses: a lost one lists leads to what took its place (the face a
 //! fillet put where its edge was), which only a repair, the user's own pick, puts in.
 //! [`Document::edge_reference`], [`Document::corner_reference`] and [`Document::face_reference`]
@@ -79,7 +79,7 @@
 //! refuse a pick that doesn't name one thing.
 
 use cad_geom::det::DetMath;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -91,6 +91,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
+use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
@@ -102,12 +103,12 @@ use crate::display_units::{NumberFormat, decimal_text, format_value, unit_scale}
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
-    DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText, format_dimension,
-    format_limits_pair,
+    DIAMETER_SIGN, DimensionStyle, DimensionValue, DimensionWarning, Repeat, Role, SPHERICAL_DIAMETER, Tolerance, TolerancePresentation,
+    ToleranceText, format_dimension, format_limits_pair,
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
-use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_kernel::{EdgeCircle, EdgeCurveKind, FaceSurface, FaceSurfaceKind, PointClass, edge_circle, face_surface, face_surface_kind};
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
@@ -214,7 +215,7 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
         LabelKind::Radius => format!("R{}", length()),
         LabelKind::Diameter => format!("{DIAMETER_SIGN}{}", length()),
         LabelKind::SphericalRadius => format!("SR{}", length()),
-        LabelKind::SphericalDiameter => format!("S{DIAMETER_SIGN}{}", length()),
+        LabelKind::SphericalDiameter => format!("{SPHERICAL_DIAMETER}{}", length()),
     }
 }
 
@@ -306,9 +307,6 @@ pub const MAX_CHAIN_POINTS: usize = 64;
 pub const MAX_MODEL_NAME_BYTES: usize = 256;
 /// The most targets a set of dimensions from one origin measures.
 pub const MAX_SET_TARGETS: usize = 64;
-/// What a diameter's number follows: Ø (U+00D8), as tolerance texts write it. The diameter sign
-/// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
-pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
 /// A tolerance or ISO 286 fit code on a single dimension (#26390): the one type sketch dimensions,
 /// model annotations and drawing dimensions share (RFC 0025, §4.3), saved as drawings always saved it.
@@ -874,6 +872,9 @@ fn check_body(body: &str, origin_feature: u64, path: &[u64]) -> Result<()> {
 /// every edge's name. A longer one couldn't be read to find the edge again.
 pub const MAX_REFERENCE_EDGE_NAME_BYTES: usize = MAX_NAME_LEN;
 
+/// How near, in mm, the points of [`Document::torus_face_edges`] keep their edge's curve.
+const OUTLINE_EDGE_SAG_MM: f64 = 1e-3;
+
 /// An edge's name in a reference, alone or as one of a corner's edges.
 fn check_edge_name(name: &str) -> Result<()> {
     require(!name.is_empty() && name.len() <= MAX_REFERENCE_EDGE_NAME_BYTES && !name.chars().any(char::is_control), || {
@@ -996,7 +997,16 @@ pub enum CornerPick {
     Intersection { a: LinePick, b: LinePick },
     /// The middle of a straight edge: the edge (#32542).
     Midpoint(EdgePick),
+    /// The outermost point of a circle or an arc along the dimension's direction, or against it:
+    /// the edge and the side (#35223). A point there may also be another body's corner, or lie on
+    /// two arcs; this keeps the one picked. Named by [`Document::corner_reference_along`] only,
+    /// which has the direction.
+    Extreme { edge: EdgePick, side: Extreme },
 }
+
+/// Why an outermost point can't be named where the pick is.
+const EXTREME_NEEDS_DIRECTION: &str = "a circle's or an arc's outermost point is named only by drawing.dimension.add or a set's new \
+                                       targets, on a dimension measured horizontally, vertically or along a direction";
 
 impl Document {
     /// The edge `pick` names on `model` (this design's), on a body placed through the occurrences
@@ -1041,29 +1051,109 @@ impl Document {
         if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
             return Err(not_straight());
         }
-        let ends = b.body.topology().edge_vertices(edge).ok_or_else(not_straight)?;
-        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
-        let [Some(start), Some(end)] = ends.map(vertex) else { return Err(not_straight()) };
+        self.placed_ends(b, edge, path)?.ok_or_else(not_straight)
+    }
+
+    /// The two ends of the edge `pick` names, straight or curved, exactly and in the design's frame,
+    /// in the order [`Document::edge_corner_edges`] counts them. A closed edge's are one point.
+    pub fn edge_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<[Vec3; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick)?;
+        let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
+        self.placed_ends(b, edge, path)?.ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` has no ends", b.name)))
+    }
+
+    /// The points of the two vertices of edge `edge` of `b`, placed through `path`; `None` without them.
+    fn placed_ends(&self, b: &ModelBody, edge: usize, path: &[u64]) -> Result<Option<[Vec3; 2]>> {
+        let Some(ends) = own_ends(b, edge) else { return Ok(None) };
         let frame = self.body_frame_at(b, path)?;
-        Ok([apply_point(&frame, start), apply_point(&frame, end)])
+        Ok(Some(ends.map(|p| apply_point(&frame, p))))
+    }
+
+    /// The ends and the middle of the one edge `edge` finds on `model`, found by its name wherever it
+    /// went, exactly and in its body's own place, unplaced, where the kernel reads the body. `None`
+    /// when it isn't found as one edge.
+    pub fn exact_edge_points(&self, model: &Model, edge: &ModelEdge) -> Option<EdgePoints> {
+        let (part, _) = self.reference_shape(model, Reference::Edge(edge))?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        Some(EdgePoints { ends: own_ends(b, part.index), middle: solidcraft_kernel::edge_middle(&b.body, part.index).ok().flatten() })
+    }
+
+    /// The axis that the one face or edge `reference` finds on `model` is round about, read off its
+    /// exact surface or curve: a point on it and its direction, in the design's frame. The face of a
+    /// cylinder, a cone or a torus has one, and so has a circle or an arc. `None` for any other, a
+    /// sphere's face among them, which is as round about every line through its centre, and when it
+    /// isn't found as one face or edge.
+    pub fn exact_axis(&self, model: &Model, reference: Reference<'_>) -> Option<(Vec3, Vec3)> {
+        let (part, _) = self.reference_shape(model, reference)?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        let (at, axis) = if part.edge {
+            let EdgeCurveKind::Circle { center, axis, .. } = b.body.edge_curve_kind(part.index) else { return None };
+            (center, axis)
+        } else {
+            match face_surface(&b.body, part.index)? {
+                FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
+                FaceSurface::Cone { apex, axis, .. } => (apex, axis),
+                FaceSurface::Torus { center, axis, .. } => (center, axis),
+                FaceSurface::Plane { .. } | FaceSurface::Sphere { .. } => return None,
+            }
+        };
+        let frame = self.body_frame_at(b, reference.path()).ok()?;
+        Some((apply_point(&frame, at), apply_vector(&frame, axis.vec())))
+    }
+
+    /// What a round size of `radius` measures that is on `reference`, a face or an edge of `model`: the
+    /// same one for either rim of a hole and for its wall. A cylinder's face is it for itself and for a
+    /// round edge that bounds no other cylinder. Any other round edge is it by itself, as a cone has
+    /// another size at each. Read off the exact faces and edges, and never off where they lie: two holes
+    /// on one axis are two. `None` where the model has no such radius, for a face that isn't a
+    /// cylinder's, and when `reference` isn't found as one face or edge.
+    pub fn round_part(&self, model: &Model, reference: Reference<'_>, radius: f64) -> Option<ReferencePart> {
+        let (part, _) = self.reference_shape(model, reference)?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        let wall = |face: usize| match face_surface(&b.body, face) {
+            Some(FaceSurface::Cylinder { radius, .. }) => Some(radius),
+            _ => None,
+        };
+        let (edge, index, exact) = if part.edge {
+            let EdgeCurveKind::Circle { radius: exact, .. } = b.body.edge_curve_kind(part.index) else { return None };
+            let walls: Vec<usize> = b.body.topology().edge_faces(part.index).into_iter().filter(|face| wall(*face).is_some()).collect();
+            match *walls.as_slice() {
+                [face] => (false, face, exact),
+                _ => (true, part.index, exact),
+            }
+        } else {
+            (false, part.index, wall(part.index)?)
+        };
+        ((exact - radius).abs() <= surface_tolerance(b)).then_some(ReferencePart { edge, index, ..part })
     }
 
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
-    /// on that body even when another body touches the same point (#25108).
-    pub fn edge_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<Vec<usize>> {
+    /// on that body even when another body touches the same point (#25108). `ends` are the ends
+    /// (0 its start, 1 its end) to try, in order.
+    pub fn edge_corner_edges(&self, model: &Model, pick: &EdgePick, path: &[u64], ends: &[usize]) -> Result<Vec<usize>> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
         let (body_name, candidates) = {
             let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
             let topology = b.body.topology();
-            let ends = topology.edge_vertices(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?;
-            if ends[0] == ends[1] {
+            let vertices = topology.edge_vertices(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?;
+            if vertices[0] == vertices[1] {
                 return Err(DocError::Invalid(format!("edge {edge} of `{}` is closed and has no ends", b.name)));
             }
             let named = BodyEdges::new(b);
-            let candidates: [Vec<usize>; 2] = ends.map(|v| {
-                (0..topology.edge_count()).filter(|&i| topology.edge_vertices(i).is_some_and(|e| e.contains(&v)) && named.name(i).is_some()).collect()
-            });
+            let candidates: Vec<Vec<usize>> = ends
+                .iter()
+                .filter_map(|&end| vertices.get(end))
+                .map(|v| {
+                    (0..topology.edge_count())
+                        .filter(|&i| topology.edge_vertices(i).is_some_and(|e| e.contains(v)) && named.name(i).is_some())
+                        .collect()
+                })
+                .collect();
             (b.name.clone(), candidates)
         };
         let mut last_err = DocError::Invalid(format!("edge {edge} of `{body_name}` has no corner uniquely named by its edges"));
@@ -1099,6 +1189,62 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// The outermost point, on `side` along the unit direction `along` of the design's frame, of the
+    /// circle or arc edge `pick` names on a body placed through `path`: the point a dimension
+    /// measured that way ends at (#35223), found as the dimension finds it again. `None` when the
+    /// edge is no circle or arc, or neither it nor an edge that runs on from it round the same
+    /// circle reaches that point.
+    pub fn edge_extreme_point(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Option<Vec3> {
+        let point = self.extreme_of(model, pick, path, along, side).ok()?;
+        Lookup::new(self, model).extreme(&point, side, Some(along)).ok().map(|(at, _)| at)
+    }
+
+    /// The record of the outermost point, on `side` along `along`, of the edge `pick` names.
+    fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick)?;
+        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        Ok(BodyPoint {
+            body,
+            origin_feature,
+            edges,
+            centre: false,
+            end_of_first: None,
+            extreme: Some(side),
+            extreme_along: Some([along.x, along.y, along.z]),
+            path: path.to_vec(),
+        })
+    }
+
+    /// The flat face beside edge `pick` (on a body placed through `path`) that is square to the unit
+    /// direction `along` of the design's frame, by its index among the body's faces: what a
+    /// dimension from that edge to a round face's tangent measures from (#35223).
+    pub fn edge_face_square_to(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3) -> Option<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick).ok()?;
+        let b = picker.state.bodies.get(body)?;
+        let frame = self.body_frame_at(b, path).ok()?;
+        b.body.topology().edge_faces(edge).into_iter().find(|&face| {
+            b.body.planar_face(face).is_some_and(|plane| {
+                let normal = apply_vector(&frame, plane.normal());
+                solidcraft_kernel::direction_cosine(normal.into(), along.into()).is_some_and(|c| c.abs() > SAME_WAY)
+            })
+        })
+    }
+
+    /// Whether an edge whose stroke is a chord or an ellipse is an open model arc a centre
+    /// tool can mark. Read the placed curve directly: a hover need not name or mesh any edges.
+    pub fn can_mark_open_arc(&self, model: &Model, body: &str, index: usize, path: &[u64], basis: &Plane) -> bool {
+        let state = model.state();
+        let mut placed = state
+            .bodies
+            .iter()
+            .filter(|b| b.name == body && !b.body.is_mesh())
+            .filter_map(|b| self.body_frame_at(b, path).ok().map(|frame| (&b.body, frame)));
+        let Some((body, frame)) = placed.next() else { return false };
+        placed.next().is_none() && edge_circle(body, index).is_some_and(|arc| open_arc_for_mark(&arc, &frame, basis).is_some())
+    }
+
     /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
     /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
     /// a rounded corner's two end arcs. The length that face's outline shows runs between their
@@ -1114,6 +1260,26 @@ impl Document {
             [a, b] => Some([*a, *b]),
             _ => None,
         }
+    }
+
+    /// Each edge of face `face` (its index among body `body`'s faces, placed through `path`) that lies
+    /// on a torus: the edge's index among the body's edges and points along it in the design's frame,
+    /// for display. None for a face of another surface, or one that can't be read.
+    pub fn torus_face_edges(&self, model: &Model, body: &str, face: usize, path: &[u64]) -> Vec<(usize, Vec<Vec3>)> {
+        let mut picker = Picker::new(self, model, path);
+        let pick = EdgePick::Index { body: body.to_owned(), index: face };
+        let Ok((body, face)) = picker.face(&pick) else { return Vec::new() };
+        let Some(b) = picker.state.bodies.get(body) else { return Vec::new() };
+        if !matches!(face_surface(&b.body, face), Some(FaceSurface::Torus { .. })) {
+            return Vec::new();
+        }
+        let Ok(frame) = self.body_frame_at(b, path) else { return Vec::new() };
+        let query = solidcraft_kernel::query::Query::of(&b.body);
+        let points = |edge| {
+            let along = query.edge_points(edge, OUTLINE_EDGE_SAG_MM)?;
+            Some((edge, along.into_iter().map(|(_, p)| apply_point(&frame, p)).collect()))
+        };
+        solidcraft_kernel::face_edge_indices(&b.body, face).into_iter().filter_map(points).collect()
     }
 
     /// The surface the named `face` lies on, found on `model` as a dimension finds it and read
@@ -1138,6 +1304,69 @@ impl Document {
             .collect();
         let first = *kinds.first()?;
         kinds.iter().all(|k| *k == first).then_some(first)
+    }
+
+    /// The one face or edge `reference` finds on `model`, and what the exact model makes it
+    /// ([`ReferenceShape`]): what decides which tolerances fit it (#36558). Read off the body's
+    /// surfaces and curves, never its mesh. `None` when it isn't found as one face or edge, and for
+    /// a point.
+    pub fn reference_shape(&self, model: &Model, reference: Reference<'_>) -> Option<(ReferencePart, ReferenceShape)> {
+        let mut lookup = Lookup::new(self, model);
+        match reference {
+            Reference::Face(face) => {
+                let (body, frame) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
+                let b = lookup.state.bodies.get(body)?;
+                let [index] = *faces_named(b, &face.name).0.as_slice() else { return None };
+                let shape = match face_surface_kind(&b.body, index) {
+                    FaceSurfaceKind::Analytic(FaceSurface::Plane { normal, .. }) => ReferenceShape::FlatFace(apply_vector(&frame, normal.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Cylinder { axis, .. }) => ReferenceShape::CylinderFace(apply_vector(&frame, axis.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Cone { axis, .. }) => ReferenceShape::ConeFace(apply_vector(&frame, axis.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => ReferenceShape::SphereFace,
+                    FaceSurfaceKind::Analytic(FaceSurface::Torus { axis, .. }) => ReferenceShape::TorusFace(apply_vector(&frame, axis.vec())),
+                    // A spline surface may be flat: the kernel says, at the face's own tolerance.
+                    FaceSurfaceKind::Spline => match b.body.planar_face(index) {
+                        Some(plane) => ReferenceShape::FlatFace(apply_vector(&frame, plane.normal())),
+                        None => ReferenceShape::FreeformFace,
+                    },
+                    FaceSurfaceKind::Other => ReferenceShape::Unknown,
+                };
+                Some((ReferencePart { body, path: self.own_path(b, &face.path), edge: false, index }, shape))
+            }
+            Reference::Edge(edge) => {
+                let (body, frame) = lookup.body(&edge.body, edge.origin_feature, &edge.path).ok()?;
+                let index = match lookup.names(body).ok()?.matching(&edge.name)? {
+                    EdgeMatch::Edge(index) => index,
+                    EdgeMatch::Pieces(pieces) => match *pieces.as_slice() {
+                        [index] => index,
+                        _ => return None,
+                    },
+                };
+                let b = lookup.state.bodies.get(body)?;
+                let shape = match b.body.edge_curve_kind(index) {
+                    EdgeCurveKind::Line => b
+                        .body
+                        .edge_line(index)
+                        .map_or(ReferenceShape::Unknown, |line| ReferenceShape::StraightEdge(apply_vector(&frame, line.direction))),
+                    EdgeCurveKind::Circle { axis, .. } => ReferenceShape::RoundEdge(apply_vector(&frame, axis.vec())),
+                    _ => ReferenceShape::Unknown,
+                };
+                Some((ReferencePart { body, path: self.own_path(b, &edge.path), edge: true, index }, shape))
+            }
+            Reference::Point(_) => None,
+        }
+    }
+
+    /// `path`, or empty when it is the placement body `b` has without one (its component's first
+    /// occurrence, through its parents' first ones), so that both ways to name it are one.
+    fn own_path(&self, b: &ModelBody, path: &[u64]) -> Vec<u64> {
+        let mut component = self.model_body_component(b);
+        for id in path.iter().rev() {
+            match self.occurrence_of(component) {
+                Some(first) if first.id == *id => component = first.parent,
+                _ => return path.to_vec(),
+            }
+        }
+        if component == 0 { Vec::new() } else { path.to_vec() }
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
@@ -1278,7 +1507,7 @@ impl Document {
         // One round surface may be split across several faces.
         let mut rounds: Vec<(Curved, Vec<usize>)> = Vec::new();
         for (f, curved) in curved_of(b).into_iter().enumerate() {
-            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_) | Curved::Torus(_))) = curved else { continue };
+            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_) | Curved::Torus(_) | Curved::Cone(_))) = curved else { continue };
             if b.body.face_sense(f) != Some(true) {
                 continue;
             }
@@ -1319,6 +1548,20 @@ impl Document {
                     && high.is_none_or(|(_, at, _)| to > at + tol)
                 {
                     high = Some((faces[0], to, Some(i)));
+                }
+                continue;
+            }
+            if let Curved::Cone(cone) = surface {
+                let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
+                if let Ok(Some(from)) = cone_tangent(b, frame, *cone, faces, -along, tol)
+                    && low.is_none_or(|(_, at, _)| offset(from) < at - tol)
+                {
+                    low = Some((faces[0], offset(from), Some(i)));
+                }
+                if let Ok(Some(to)) = cone_tangent(b, frame, *cone, faces, along, tol)
+                    && high.is_none_or(|(_, at, _)| offset(to) > at + tol)
+                {
+                    high = Some((faces[0], offset(to), Some(i)));
                 }
                 continue;
             }
@@ -1531,6 +1774,14 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
+    /// Whether `reference` names, on `model`, the wall or a rim of one whole round hole or boss:
+    /// the faces a face's name finds are all walls of one, or the edges an edge's name finds are all
+    /// pieces of its rims ([`Lookup::whole_round`]). Its axis is then a derived feature of size a
+    /// frame can control (#35507). Else the status that says why not.
+    pub fn whole_round(&self, model: &Model, reference: Reference<'_>) -> std::result::Result<(), Status> {
+        Lookup::new(self, model).whole_round(reference)
+    }
+
     /// Whether every reference `point` depends on still finds the one thing it names on `model`.
     pub fn finds_one_point(&self, model: &Model, point: &ModelPoint) -> bool {
         let mut lookup = Lookup::new(self, model);
@@ -1683,6 +1934,7 @@ impl Document {
                 (body, vec![edge])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
+            CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let midpoint = matches!(pick, CornerPick::Midpoint(_));
@@ -1726,6 +1978,8 @@ impl Document {
     /// against it: it is saved as that edge with `extreme` (#28247), never as the point. A corner
     /// at the point comes first, and otherwise the corner's refusal stands. A section's view, or a
     /// detail of one, names where its cut crosses an edge instead, so it finds no outermost point.
+    /// A pick that names the edge and the side ([`CornerPick::Extreme`]) is that edge's outermost
+    /// point, whatever else is there.
     pub fn corner_reference_along(
         &self,
         model: &Model,
@@ -1735,6 +1989,21 @@ impl Document {
         drawn: impl Fn(&str) -> bool,
         along: Option<Vec3>,
     ) -> Result<ModelPoint> {
+        if let CornerPick::Extreme { edge, side } = pick {
+            require(view.is_none_or(|v| v.cut.is_none()), || {
+                "a section view, or a detail of one, takes no outermost point: pick it on another view".into()
+            })?;
+            let along = along.ok_or_else(|| DocError::Invalid(EXTREME_NEEDS_DIRECTION.into()))?;
+            let point = self.extreme_of(model, edge, path, along, *side)?;
+            // It is found as it will be read, so an arc that stops short of that side is refused.
+            if let Err(status) = Lookup::new(self, model).extreme(&point, *side, Some(along)) {
+                return Err(DocError::Invalid(match status {
+                    Status::Lost(why, _) | Status::Unmeasurable(why) | Status::Failed(why) => why,
+                    _ => "its edge isn't found as one circle or arc".into(),
+                }));
+            }
+            return Ok(ModelPoint::Body(point));
+        }
         match (self.corner_reference_on(model, pick, path, view, &drawn), pick, along) {
             (Err(why), CornerPick::Point(at), Some(along)) if view.is_none_or(|v| v.cut.is_none()) => {
                 self.extreme_at(model, *at, path, &drawn, along).ok_or(why)
@@ -2000,6 +2269,49 @@ pub enum RoundFace {
     Other,
 }
 
+/// What a face or an edge is made of on the exact model ([`Document::reference_shape`]), with the
+/// direction it has in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReferenceShape {
+    /// A flat face, with its normal; a spline surface the kernel finds flat is one.
+    FlatFace(Vec3),
+    /// A cylinder's face, whole or part, with its axis.
+    CylinderFace(Vec3),
+    /// A cone's face, with its axis.
+    ConeFace(Vec3),
+    SphereFace,
+    /// A torus's face, with its axis.
+    TorusFace(Vec3),
+    /// A face held as a spline surface that isn't flat. It can still be a cylinder's or a cone's
+    /// exact spline form.
+    FreeformFace,
+    /// A straight edge, with the way it runs.
+    StraightEdge(Vec3),
+    /// A circle, or an arc of one, with its axis.
+    RoundEdge(Vec3),
+    /// Another surface or curve, or one the kernel gives no kind of.
+    Unknown,
+}
+
+/// Which face or edge of which body a reference finds ([`Document::reference_shape`]): two
+/// references that find the same one are equal, whatever names they were saved with.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReferencePart {
+    body: usize,
+    path: Vec<u64>,
+    edge: bool,
+    index: usize,
+}
+
+/// Points of an edge on its own curve ([`Document::exact_edge_points`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgePoints {
+    /// Its two vertices, one point twice for a closed edge; `None` without them.
+    pub ends: Option<[Vec3; 2]>,
+    /// The point halfway along its parameter; `None` where its curve doesn't evaluate.
+    pub middle: Option<Vec3>,
+}
+
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeenCylinder {
@@ -2111,6 +2423,29 @@ fn torus_tangent(b: &ModelBody, frame: &Mat, torus: Torus, faces: &[usize], way:
     Ok(tangents.into_iter().map(|(_, point)| point).find(|&point| on(point)).map(|point| apply_point(frame, point)))
 }
 
+/// The furthest point on the outside cone `cone` (its `faces` on body `b`, placed by `frame`)
+/// along the unit direction `way` of the design's frame, when the cone's axis is square to `way`:
+/// the far end of the meridian in direction `way` that lies on `faces` (#34767).
+fn cone_tangent(b: &ModelBody, frame: &Mat, cone: Cone, faces: &[usize], way: Vec3, tol: f64) -> std::result::Result<Option<Vec3>, Status> {
+    let Some(to_body) = mat_inverse(frame) else { return Ok(None) };
+    let local_way = apply_vector(&to_body, way);
+    let Some((meridian, normal)) =
+        cad_geom::affine::cone_meridian(cone.axis.into(), cone.half_angle, local_way.into(), solidcraft_feature_drawing::round_reach::SQUARE)
+    else {
+        return Ok(None);
+    };
+    let bounds = b.body.exact_bounds().map_err(|e| Status::Unmeasurable(e.to_string()))?;
+    let Some(reach) = cad_geom::affine::bounds_reach(cone.apex.into(), bounds.min.into(), bounds.max.into()) else {
+        return Ok(None);
+    };
+    let rim = rim(b, faces);
+    let meridian = Vec3::from(meridian);
+    let Some((_near, far)) = ray_span_on_faces(b, cone.apex, meridian, Vec3::from(normal), reach, faces, &rim, tol)? else {
+        return Ok(None);
+    };
+    Ok(Some(apply_point(frame, cone.apex + meridian * far)))
+}
+
 /// A face a `faces` dimension measures to ([`Lookup::bound`]).
 enum Bound {
     Flat(OnPlane),
@@ -2118,6 +2453,7 @@ enum Bound {
     Sphere(OnSurface, Sphere),
     /// The outside of a torus, such as a turned barrel's curved side (#34092).
     Torus(OnSurface, Torus),
+    Cone(OnSurface, Cone),
 }
 
 impl Bound {
@@ -2125,18 +2461,19 @@ impl Bound {
         match self {
             Bound::Flat(flat) => flat.exact,
             Bound::Round(round) => round.exact,
-            Bound::Sphere(on, _) | Bound::Torus(on, _) => on.exact,
+            Bound::Sphere(on, _) | Bound::Torus(on, _) | Bound::Cone(on, _) => on.exact,
         }
     }
 
-    /// A reference point for choosing the opposite face's tangent: on a plane, on a cylinder's
-    /// axis or at a sphere's or torus's centre.
+    /// A reference point for choosing the opposite face's tangent: on a plane, on a cylinder's or
+    /// cone's axis, or at a sphere's or torus's centre.
     fn origin(&self) -> Vec3 {
         match self {
             Bound::Flat(flat) => flat.origin,
             Bound::Round(round) => round.cylinder.origin,
             Bound::Sphere(on, sphere) => apply_point(&on.frame, sphere.center),
             Bound::Torus(on, torus) => apply_point(&on.frame, torus.center),
+            Bound::Cone(on, cone) => apply_point(&on.frame, cone.apex),
         }
     }
 
@@ -2185,6 +2522,14 @@ impl Bound {
                 let side = self
                     .away_from(other, along, first, on, tangent(-along)?, tangent(along)?)
                     .ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no tangent square to the direction in this view on it", face.name)))?;
+                Ok((side, [side.0; 2]))
+            }
+            Bound::Cone(on, cone) => {
+                let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let tangent = |way| cone_tangent(b, &on.frame, *cone, &on.faces, way, on.tol).map(|point| point.map(|point| (point, way)));
+                let side = self.away_from(other, along, first, on, tangent(-along)?, tangent(along)?).ok_or_else(|| {
+                    Status::Unmeasurable(format!("face `{}` has no unique conical extreme square to the direction in this view", face.name))
+                })?;
                 Ok((side, [side.0; 2]))
             }
         }
@@ -2308,6 +2653,13 @@ impl Leads {
 /// `edge` without its `~k`: a blend names the edge it rounds as it was, whichever of several it was.
 fn untied(edge: &EdgeName) -> EdgeName {
     EdgeName { faces: edge.faces.clone(), tie: None }
+}
+
+/// The points of the two vertices of edge `edge` of `b`, in the body's own place; `None` without them.
+fn own_ends(b: &ModelBody, edge: usize) -> Option<[Vec3; 2]> {
+    let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
+    let [start, end] = b.body.topology().edge_vertices(edge)?.map(vertex);
+    Some([start?, end?])
 }
 
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed
@@ -2614,19 +2966,100 @@ impl<'a> Lookup<'a> {
         }
     }
 
+    /// [`Document::whole_round`]: the faces or edges `reference` finds, on its body, are walls of one
+    /// whole round hole or boss, or pieces of its rims, as the kernel finds them
+    /// ([`solidcraft_kernel::like_features`]: cylinder faces joined along edges and bounded only by
+    /// circles square to their axis at two levels, read from the body's exact surfaces and curves).
+    /// A half cylinder, a slot's end, a fillet, a cone, a sphere and a circle no such wall ends on
+    /// are none; nor is a wall the kernel holds only as a spline, or a mesh body. The edges are the
+    /// ones the name finds, never the lines drawn for them. A name that finds walls or rims of more
+    /// than one hole or boss is ambiguous, with them as its candidates.
+    pub(super) fn whole_round(&mut self, reference: Reference<'_>) -> std::result::Result<(), Status> {
+        let (i, picked, what) = match reference {
+            Reference::Face(face) => {
+                let (i, _) = self.body(&face.body, face.origin_feature, &face.path)?;
+                let b = self.state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let (found, _) = faces_named(b, &face.name);
+                if found.is_empty() {
+                    return Err(self.lost_face(i, &face.name));
+                }
+                (i, found, format!("face `{}` isn't the wall of a whole round hole or boss", face.name))
+            }
+            Reference::Edge(edge) => {
+                // From the name alone: the body's edges it finds, not the lines drawn for them.
+                let (i, _) = self.body(&edge.body, edge.origin_feature, &edge.path)?;
+                let pieces = match self.names(i)?.matching(&edge.name) {
+                    Some(EdgeMatch::Edge(e)) => vec![e],
+                    Some(EdgeMatch::Pieces(pieces)) => pieces,
+                    None => return Err(self.lost_edge(i, &edge.name)),
+                };
+                if pieces.is_empty() {
+                    return Err(self.lost_edge(i, &edge.name));
+                }
+                (i, pieces, format!("edge `{}` isn't a rim of a whole round hole or boss", edge.name))
+            }
+            Reference::Point(_) => return Err(Status::Unmeasurable("a point is no round hole or boss".into())),
+        };
+        let b = self.state.bodies.get(i).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let features = solidcraft_kernel::like_features(&b.body).map_err(|e| Status::Unmeasurable(format!("{what}: {e}")))?;
+        let face = matches!(reference, Reference::Face(_));
+        let of = |f: &solidcraft_kernel::RoundFeature| if face { f.faces.clone() } else { f.rims.clone() };
+        let held: Vec<Vec<usize>> = features.iter().flatten().map(of).collect();
+        if held.iter().any(|of| picked.iter().all(|p| of.contains(p))) {
+            Ok(())
+        } else if held.iter().filter(|of| picked.iter().any(|p| of.contains(p))).count() > 1
+            && picked.iter().all(|p| held.iter().any(|of| of.contains(p)))
+        {
+            // A name that finds walls or rims of more than one: which it means is for the pick to say.
+            let body = match reference {
+                Reference::Face(face) => face.body.clone(),
+                Reference::Edge(edge) => edge.body.clone(),
+                Reference::Point(_) => String::new(),
+            };
+            let candidate =
+                |index: usize| if face { Candidate::Face { body: body.clone(), index } } else { Candidate::Edge { body: body.clone(), index } };
+            Err(Status::Ambiguous(picked.iter().take(MAX_CANDIDATES).map(|p| candidate(*p)).collect()))
+        } else {
+            Err(Status::Unmeasurable(format!("{what} (a full turn of a cylinder between two circles square to its axis): give its size dimension")))
+        }
+    }
+
     /// The circle or arc `edge` names, as [`Lookup::arc`] reads it, and whether it was found exactly.
     /// The pieces of a split edge on one circle are still that circle, as [`Lookup::line`] keeps a
     /// line: read from the longest, so its points lie on what is left of it. Pieces on several
     /// circles are listed, and none is chosen.
     pub(super) fn whole_arc(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
         let found = self.edges(edge)?;
+        self.face_on_arc(edge, basis, &found)
+    }
+
+    /// Even a short split arc names its circle. A mark extends from its projected rim, while
+    /// radial dimensions and pitch circles still need the face-on reading in [`Lookup::whole_arc`].
+    pub(super) fn mark_circle(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<MarkCircle, Status> {
+        let found = self.edges(edge)?;
+        // Face-on, use exactly the radial dimension's reading. On a variable
+        // fillet the end tangents locate the terminal ball more accurately than a
+        // fitted circle through the edge. Only a missing reading needs projection.
+        let reason = match self.face_on_arc(edge, basis, &found) {
+            Ok((radius, points, exact)) => return Ok(MarkCircle { centre: points[0], radius, projected_radii: [radius; 2], exact }),
+            Err(reason) => reason,
+        };
+        if let Some(arc) = self.exact_circle(&found)
+            && let Some((centre, projected_radii)) = open_arc_for_mark(&arc, &found.frame, basis)
+        {
+            return Ok(MarkCircle { centre, radius: arc.radius, projected_radii, exact: found.exact });
+        }
+        Err(reason)
+    }
+
+    fn face_on_arc(&self, edge: &ModelEdge, basis: &Plane, found: &Edges) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
         if !found.whole && one_circle(&found.pieces).is_none() {
-            return Err(Status::Ambiguous(edge_candidates(&edge.body, &found)));
+            return Err(Status::Ambiguous(edge_candidates(&edge.body, found)));
         }
         let length = |line: &[Vec3]| line.windows(2).map(|w| w.first().zip(w.last()).map_or(0.0, |(a, b)| a.dist(*b))).sum::<f64>();
         let longest = found.pieces.iter().max_by(|a, b| length(&a.1).total_cmp(&length(&b.1)));
         let not_found = || Status::lost(format!("edge `{}` no longer exists", edge.name));
-        let (radius, points) = self.arc(edge, &found, longest.ok_or_else(not_found)?, basis)?;
+        let (radius, points) = self.arc(edge, found, longest.ok_or_else(not_found)?, basis)?;
         Ok((radius, points, found.exact))
     }
 
@@ -3037,24 +3470,18 @@ impl<'a> Lookup<'a> {
         let (first, rest) = found.pieces.split_first()?;
         let circle = edge_circle(&body.body, first.0)?;
         let tol = surface_tolerance(body);
-        let axis = Vec3::from(circle.axis);
-        let same = rest.iter().all(|&(index, _)| {
-            edge_circle(&body.body, index).is_some_and(|p| {
-                let p_axis = Vec3::from(p.axis);
-                p.center.dist(circle.center) <= tol
-                    && (p.radius - circle.radius).abs() <= tol
-                    && (axis.dist(p_axis) <= 1e-5 || axis.dist(-p_axis) <= 1e-5)
-            })
-        });
+        let same = rest.iter().all(|&(index, _)| edge_circle(&body.body, index).is_some_and(|piece| on_one_circle(&circle, &piece, tol)));
         same.then_some(circle)
     }
 
     /// The outermost point `point` names (#28247): of the circle or arc its one named edge is (or
     /// the one circle its pieces lie on), the point that lies least far (`Low`) or farthest
     /// (`High`) along the unit direction `along`, taken the way it was picked when the record saves
-    /// that (`extreme_along`, #36404), read from the exact curve. Unmeasurable where
-    /// there is no direction (a dimension measured aligned), where the direction runs along the
-    /// circle's axis (every point of it is as far), or where the edge doesn't reach that point.
+    /// that (`extreme_along`, #36404), read from the exact curve. Where the body splits the round
+    /// into several edges, the point may lie on one that runs on from the named one ([`runs_on`]):
+    /// the drawing shows them as one arc. Unmeasurable where there is no direction (a dimension
+    /// measured aligned), where the direction runs along the circle's axis (every point of it is as
+    /// far), or where none of those edges reaches that point.
     fn extreme(&mut self, point: &BodyPoint, side: Extreme, along: Option<Vec3>) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its outermost point names no edge"))?;
         let along = along.ok_or_else(|| {
@@ -3102,8 +3529,9 @@ impl<'a> Lookup<'a> {
             }
         }
         let tol = surface_tolerance(b);
-        let on = found.pieces.iter().any(|&(e, _)| solidcraft_kernel::edge_distance(&b.body, e, outermost).ok().flatten().is_some_and(|d| d <= tol));
-        if !on {
+        let holds = |e: usize| solidcraft_kernel::edge_distance(&b.body, e, outermost).ok().flatten().is_some_and(|d| d <= tol);
+        let named: Vec<usize> = found.pieces.iter().map(|&(e, _)| e).collect();
+        if !named.iter().any(|&e| holds(e)) && !runs_on(&b.body, &named, &circle, tol).into_iter().any(holds) {
             return Err(Status::Unmeasurable(format!("edge `{name}` doesn't reach its circle's outermost point along the direction measured")));
         }
         Ok((apply_point(&found.frame, outermost), found.exact))
@@ -3309,7 +3737,7 @@ impl<'a> Lookup<'a> {
     /// The flat face `face` names, or its outside round surface. Every face of the body on that
     /// surface must face out, so the tangent cannot come from a cavity.
     fn bound(&mut self, face: &ModelFace) -> std::result::Result<Bound, Status> {
-        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder, sphere or torus", face.name));
+        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder, cone, sphere or torus", face.name));
         match self.on_plane(face) {
             Ok(flat) => return Ok(Bound::Flat(flat)),
             Err(Status::Unmeasurable(_)) => {}
@@ -3319,19 +3747,23 @@ impl<'a> Lookup<'a> {
             Ok(round) => Bound::Round(round),
             Err(Status::Unmeasurable(_)) => match self.on_surface(face, "sphere", |c| if let Curved::Sphere(s) = c { Some(*s) } else { None }) {
                 Ok((on, sphere)) => Bound::Sphere(on, sphere),
-                Err(Status::Unmeasurable(_)) => {
-                    let (on, torus) = self
-                        .on_surface(face, "torus", |c| if let Curved::Torus(t) = c { Some(*t) } else { None })
-                        .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
-                    Bound::Torus(on, torus)
-                }
+                Err(Status::Unmeasurable(_)) => match self.on_surface(face, "torus", |c| if let Curved::Torus(t) = c { Some(*t) } else { None }) {
+                    Ok((on, torus)) => Bound::Torus(on, torus),
+                    Err(Status::Unmeasurable(_)) => {
+                        let (on, cone) = self
+                            .on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None })
+                            .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
+                        Bound::Cone(on, cone)
+                    }
+                    Err(other) => return Err(other),
+                },
                 Err(other) => return Err(other),
             },
             Err(other) => return Err(other),
         };
         let (body, faces) = match &bound {
             Bound::Round(on) => (on.body, &on.faces),
-            Bound::Sphere(on, _) | Bound::Torus(on, _) => (on.body, &on.faces),
+            Bound::Sphere(on, _) | Bound::Torus(on, _) | Bound::Cone(on, _) => (on.body, &on.faces),
             Bound::Flat(_) => return Ok(bound),
         };
         let b = self.state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
@@ -3480,6 +3912,14 @@ fn one_edge(pick: &EdgePick, on: &[(usize, usize)]) -> Result<(usize, usize)> {
 /// pick already reads as a line on the sheet.
 const EDGE_ON: f64 = 1e-6;
 
+/// An open arc may be foreshortened but must not collapse to a line. A full rim keeps
+/// the existing face-on rule, even if only part of it is visible.
+fn open_arc_for_mark(arc: &EdgeCircle, frame: &Mat, basis: &Plane) -> Option<(Vec3, [f64; 2])> {
+    let (centre, axis) = solidcraft_kernel::affine::placed_axis(frame, &crate::IDENTITY, arc.center.into(), Vec3::from(arc.axis).into()).ok()?;
+    let radii = cad_geom::circle_points::projected_arc_radii(axis.into(), arc.angle, arc.radius, basis, SAME_ANGLE, EDGE_ON)?;
+    Some((centre.into(), radii))
+}
+
 /// The longest arc of `sphere`'s contour on the view `seen` (both in `b`'s own frame) that lies on
 /// `faces` of `b`: its start angle and its sweep, or `None` when none does. The contour is cut where
 /// it crosses the faces' rim `rim` (the kernel's `outline_cuts`: one call for every rim edge, each
@@ -3599,6 +4039,49 @@ fn ray_on(
     Ok(longest_run(&pieces, false).map(|(start, length)| (start, start + length)))
 }
 
+/// The nearest start and furthest end along `apex + t * way` (`0..reach`) among stretches whose
+/// midpoint lies on one of `faces` of body `b`, cut in the plane through `apex` with normal
+/// `normal`.
+#[allow(clippy::too_many_arguments)]
+fn ray_span_on_faces(
+    b: &ModelBody,
+    apex: Vec3,
+    way: Vec3,
+    normal: Vec3,
+    reach: f64,
+    faces: &[usize],
+    rim: &[usize],
+    tol: f64,
+) -> std::result::Result<Option<(f64, f64)>, Status> {
+    if rim.len() > MAX_RIM_EDGES {
+        return Err(Status::Unmeasurable(format!("the cone's faces end at more than {MAX_RIM_EDGES} edges: give its angle another way")));
+    }
+    let ray = Curve::Line { start: apex.into(), end: (apex + way).into() };
+    let crossed = b
+        .body
+        .outline_cuts(faces, &ray, [0.0, reach], apex, normal)
+        .map_err(|why| Status::Unmeasurable(format!("the cone's faces end at an edge that doesn't read ({why}): give its angle another way")))?;
+    let mut cuts = vec![0.0, reach];
+    cuts.extend(crossed.into_iter().filter(|t| *t > 0.0 && *t < reach));
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|a, b| (*a - *b).abs() <= SAME_ANGLE * reach);
+    let mut span: Option<(f64, f64)> = None;
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if !(end - start > SAME_ANGLE * reach) {
+            continue;
+        }
+        let mid = apex + way * ((start + end) * 0.5);
+        if faces.iter().any(|&f| b.body.point_lies_on_face(f, mid, tol).is_ok_and(|p| p.is_some())) {
+            span = Some(match span {
+                Some((lo, hi)) => (lo.min(start), hi.max(end)),
+                None => (start, end),
+            });
+        }
+    }
+    Ok(span)
+}
+
 /// What a dimension of `kind` reads, where the kind says: `None` for a chain, which shows its
 /// members', and for a sphere, whose measure says (SØ or SR).
 fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
@@ -3626,7 +4109,7 @@ fn label_prefix(kind: LabelKind) -> &'static str {
         LabelKind::Radius => "R",
         LabelKind::Diameter => DIAMETER_SIGN,
         LabelKind::SphericalRadius => "SR",
-        LabelKind::SphericalDiameter => "SØ",
+        LabelKind::SphericalDiameter => SPHERICAL_DIAMETER,
     }
 }
 
@@ -3876,6 +4359,38 @@ fn lone_vertices(body: &solidcraft_kernel::Body, edges: &[usize]) -> Vec<usize> 
         }
     }
     lone.into_iter().filter_map(|v| usize::try_from(v).ok()).collect()
+}
+
+/// Whether round edges `a` and `b` of one body lie on one circle, within the body's `tol`.
+fn on_one_circle(a: &EdgeCircle, b: &EdgeCircle, tol: f64) -> bool {
+    let circle = |c: &EdgeCircle| -> ([f64; 3], [f64; 3], f64) { (c.center.into(), Vec3::from(c.axis).into(), c.radius) };
+    cad_geom::cylinder::circles_coincide(circle(a), circle(b), tol)
+}
+
+/// The edges of `body` that run on from `edges`, which lie on `circle`, end to end round that same
+/// circle: each shares a vertex with one of them or with another that does, by the body's topology.
+/// An arc of the circle across a gap shares none, so it isn't one of them.
+fn runs_on(body: &solidcraft_kernel::Body, edges: &[usize], circle: &EdgeCircle, tol: f64) -> Vec<usize> {
+    let topology = body.topology();
+    let mut seen: BTreeSet<usize> = edges.iter().copied().collect();
+    let mut ends: BTreeSet<u32> = edges.iter().filter_map(|&e| topology.edge_vertices(e)).flatten().collect();
+    let mut on = Vec::new();
+    loop {
+        let before = on.len();
+        for e in 0..topology.edge_count() {
+            let Some([a, b]) = topology.edge_vertices(e) else { continue };
+            if !(ends.contains(&a) || ends.contains(&b)) || !seen.insert(e) {
+                continue;
+            }
+            if edge_circle(body, e).is_some_and(|c| on_one_circle(circle, &c, tol)) {
+                on.push(e);
+                ends.extend([a, b]);
+            }
+        }
+        if on.len() == before {
+            return on;
+        }
+    }
 }
 
 /// One command's picks on the bodies placed through one occurrence path. Each body's edges are

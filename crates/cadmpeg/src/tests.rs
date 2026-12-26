@@ -2,6 +2,41 @@
 #![cfg(feature = "cadir")]
 use super::*;
 
+#[test]
+fn only_a_retained_byte_budget_refusal_identifies_the_import_memory_limit() {
+    use cadmpeg_core::decode::{ResourceDimension, ResourceFailure, ResourceLimit};
+    let bytes = vec![0; 1024 * 1024];
+    let policy = decode::policy(DEFAULT_MAX_BYTES);
+    let failure = |dimension, reason| {
+        let limit = ResourceLimit::new(dimension, reason, 536_870_912, 259_805_351, 360_854_798, "read");
+        decode::decode_error("part.FCStd", "fcstd", cadmpeg_core::CodecError::ResourceLimit(limit), &bytes, &policy)
+    };
+    let error = failure(ResourceDimension::RetainedBytes, ResourceFailure::BudgetExceeded);
+    assert!(matches!(error, ExchangeError::ImportMemory { required: 620_660_149, .. }));
+    assert!(error.to_string().contains("RetainedBytes: BudgetExceeded"));
+    assert!(matches!(failure(ResourceDimension::RetainedBytes, ResourceFailure::AllocationFailed), ExchangeError::Unreadable(_)));
+    assert!(matches!(failure(ResourceDimension::RecursionDepth, ResourceFailure::BudgetExceeded), ExchangeError::Unreadable(_)));
+}
+
+#[test]
+fn raising_the_import_limit_must_cover_the_request_within_the_input_allowance() {
+    use cadmpeg_core::decode::{DecodeArena, DecodeContext};
+    let policy = decode::policy(DEFAULT_MAX_BYTES);
+    let refuse = |input, required| {
+        let bytes = vec![0; input];
+        let arena = DecodeArena::new();
+        let (ctx, _) = DecodeContext::from_root_bytes(&bytes, &arena, &policy).unwrap();
+        // Charge the real budget without allocating the requested output.
+        let error = ctx.retain_bytes(required, "read").unwrap_err();
+        decode::decode_error("part.FCStd", "fcstd", error, &bytes, &policy)
+    };
+    // A 256 KiB input permits 16 MiB + 1000 times its length, below the 512 MiB policy.
+    assert!(matches!(refuse(256 << 10, (266 << 20) + 1), ExchangeError::Unreadable(_)));
+    // A 512 KiB input permits 516 MiB. Raising the policy helps only up to that boundary.
+    assert!(matches!(refuse(512 << 10, 516 << 20), ExchangeError::ImportMemory { .. }));
+    assert!(matches!(refuse(512 << 10, (516 << 20) + 1), ExchangeError::Unreadable(_)));
+}
+
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 /// The same box as a Rhino 7 file, its object named "Block" (`fixtures/make_block_3dm.py`).
@@ -291,7 +326,8 @@ fn a_creo_part_reads_as_one_solid() {
 #[test]
 fn a_creo_import_says_an_assumed_unit_and_an_open_part_first() {
     use solidcraft_kernel::IssueKind;
-    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &crate::creo::Chain::default()).unwrap().0;
+    let chain = crate::creo::Chain::default();
+    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
     let kinds = |imported: &Imported| {
         let made = solidcraft_kernel::records_import(&imported.records).unwrap();
         let kinds: Vec<IssueKind> = made.report.issues.iter().map(|i| i.kind).filter(|k| *k != IssueKind::File).collect();
@@ -303,14 +339,44 @@ fn a_creo_import_says_an_assumed_unit_and_an_open_part_first() {
     assert!(made.warnings[0].contains("taken as millimeters") && made.warnings[0].contains("25.4"), "{:?}", made.warnings);
     assert!(made.bodies[0].closed && made.bodies[0].refused.is_none());
 
-    let mut open = read();
+    let (mut open, sources) = read();
     open.records.bodies[0].sheet = true;
-    crate::creo::say_first(&mut open, "tetra.prt", false);
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
     let (found, made) = kinds(&open);
     assert_eq!(found, [IssueKind::UnitAssumed, IssueKind::ImportedAsSurfaces], "{:?}", made.warnings);
-    assert!(made.warnings[1].contains("tetra: came in as an open surface with 4 faces, not a solid"), "{:?}", made.warnings);
+    assert!(
+        made.warnings[1].contains("tetra: came in as an open surface, not a solid: all 4 faces found in the file were read, but they do not close"),
+        "{:?}",
+        made.warnings
+    );
     assert_eq!(made.bodies[0].refused.as_ref(), Some(&made.warnings[1]));
     assert!(!made.bodies[0].closed);
+}
+
+/// A part that came in without some of its faces: the note says how many of the faces in the file
+/// were read. The tetrahedron has four by its shape, and one is taken from what was read. A part
+/// placed twice counts once, and a face read as two pieces is one face.
+#[test]
+fn an_open_creo_part_says_how_many_of_its_file_s_faces_were_read() {
+    let chain = crate::creo::Chain::default();
+    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
+    let said = |imported: &Imported| imported.records.warnings.iter().find(|w| w.contains("open surface")).cloned().unwrap();
+
+    let (mut open, mut sources) = read();
+    open.records.bodies[0].sheet = true;
+    open.records.bodies[0].face_origin.pop();
+    let mut twice = open.clone();
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
+    let note = said(&open);
+    assert!(note.contains("not a solid: only 3 of the 4 faces found in the file could be read"), "{note}");
+
+    let again = twice.records.bodies[0].clone();
+    twice.records.bodies.push(again);
+    sources.push(sources[0].clone());
+    let piece = twice.records.bodies[0].face_origin[0];
+    twice.records.bodies[0].face_origin.push(piece);
+    crate::creo::say_first(&mut twice, "tetra.prt", &sources, &chain);
+    assert!(said(&twice).contains("only 3 of the 4 faces"), "{}", said(&twice));
 }
 
 /// A body said to be an open surface that the kernel then does not take (its placement is not
@@ -318,7 +384,8 @@ fn a_creo_import_says_an_assumed_unit_and_an_open_part_first() {
 #[test]
 fn a_creo_part_that_is_not_imported_is_not_said_to_be_a_surface() {
     use solidcraft_kernel::IssueKind;
-    let mut open = crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &crate::creo::Chain::default()).unwrap().0;
+    let chain = crate::creo::Chain::default();
+    let (mut open, sources) = crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
     open.records.bodies[0].sheet = true;
     open.records.bodies[0].name = "kept".into();
     let mut lost = open.records.bodies[0].clone();
@@ -327,7 +394,7 @@ fn a_creo_part_that_is_not_imported_is_not_said_to_be_a_surface() {
     placement[3][0] = f64::NAN;
     lost.placement = Some(placement);
     open.records.bodies.push(lost);
-    crate::creo::say_first(&mut open, "tetra.prt", false);
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
     let made = solidcraft_kernel::records_import(&open.records).unwrap();
     let of = |kind: IssueKind| made.report.issues.iter().filter(|i| i.kind == kind).map(|i| i.part.as_str()).collect::<Vec<_>>();
     assert_eq!(made.bodies.len(), 1);

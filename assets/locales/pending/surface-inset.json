@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "cmd.surface_inset": "إزاحة السطح للداخل"
+  },
+  "de": {
+    "cmd.surface_inset": "Fläche einrücken"
+  },
+  "en": {
+    "cmd.surface_inset": "Inset Surface"
+  },
+  "fr": {
+    "cmd.surface_inset": "Décaler la surface vers l’intérieur"
+  },
+  "he": {
+    "cmd.surface_inset": "הסטת משטח פנימה"
+  },
+  "ja": {
+    "cmd.surface_inset": "サーフェスの内側オフセット"
+  },
+  "ko": {
+    "cmd.surface_inset": "곡면 안쪽 오프셋"
+  },
+  "vi": {
+    "cmd.surface_inset": "Thu bề mặt vào trong"
+  },
+  "zh": {
+    "cmd.surface_inset": "曲面内缩"
+  }
+}

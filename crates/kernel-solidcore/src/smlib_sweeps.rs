@@ -78,11 +78,13 @@ pub(crate) struct Draft {
     pub corner: crate::DraftCorner,
 }
 
+pub(crate) use imp::first_sound;
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
-    loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
-    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
+    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
+    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
+    project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial,
+    sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -143,6 +145,21 @@ mod imp {
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
         crate::smlib_error(format!("SMLib {what}"), e)
+    }
+
+    /// A failed drafted extrusion that starts `from` along itself from its profile's plane, before
+    /// any foot: where a wall closes is said from the profile, which a caller's distance runs from
+    /// ([`solidcraft_smlib::sweeps::WallClosing::from_profile`]). With a foot, whose slope is
+    /// steeper than the taper asked for, it is not said.
+    fn draft_failed(e: solidcraft_smlib::Error, from: f64, d: Draft) -> KernelError {
+        let e = match e {
+            solidcraft_smlib::Error::Corner { why, at, closing } => {
+                let closing = closing.filter(|_| !(d.foot > 0.0)).and_then(|c| c.from_profile(from, d.taper));
+                solidcraft_smlib::Error::Corner { why, at, closing }
+            }
+            e => e,
+        };
+        failed("extrude", e)
     }
 
     fn corner(c: crate::DraftCorner) -> DraftCorner {
@@ -364,34 +381,26 @@ mod imp {
         Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
     }
 
-    /// [`body_of`] for a result valid by construction ([`crate::validation::step_certified`]):
-    /// checked only where the evaluation checks every step, and never left for the feature's end.
-    /// Its SMLib form is made now, from its record, as the check at the feature's end made it
-    /// (and kept it for the operations after): only the check is skipped, not the form. A record
-    /// SMLib's import refuses is not taken as proved: it goes to the check as [`body_of`]'s does.
+    /// [`body_of`] for a result valid by construction (a straight prism over a region proven
+    /// simple): checked at once where every step is ([`crate::validation::Step::Check`]: the rig
+    /// and the tests that ask for it keep proving the construction), and otherwise left to the
+    /// feature's end as proved ([`Body::left_proved`]), which makes its SMLib form there, beside
+    /// the evaluation, as the check made it, without the check.
     fn body_of_certified(brep: Brep, what: &str) -> Result<Body> {
         use crate::validation::Step;
+        let step = crate::validation::step();
         let body = crate::native::body_from_smlib(&brep)?;
         drop(brep);
-        if body.smlib().is_err() {
-            let step = crate::validation::step();
-            if step == Step::Check
-                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
-            {
-                return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
-            }
-            return Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body });
-        }
-        let step = crate::validation::step_certified();
         if step == Step::Check
             && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
-        // Valid by construction, its SMLib form the one every later operation takes: a blend of it
-        // takes it as checked instead of running the check this step skipped (check-once).
+        // Valid by construction: a blend of it takes it as checked instead of running the check this
+        // step skipped (check-once). Known before its SMLib form is made: a blend asks for that form
+        // first, and a record SMLib's import refuses gives it none.
         crate::validation::know(&body, |k| k.constructed = true);
-        Ok(body)
+        Ok(if step == Step::Defer { body.left_proved(&format!("SMLib {what}")) } else { body })
     }
 
     /// The body (a solid or a sheet) a schema 4 record describes, taken by SMLib as a
@@ -418,6 +427,43 @@ mod imp {
             .project_curves(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
             .map_err(|e| curves_error("curve projection", e))?;
         record_curves(out, "curve projection")
+    }
+
+    /// [`project_onto_face`], each curve with the parameters where it turns back at the face's
+    /// outline seen along `direction` (smlib_project_curves_with_turns).
+    pub(crate) fn project_onto_face_with_turns(
+        body: &Body,
+        face_at: Vec3,
+        plane: &Plane,
+        segs: &[Seg2],
+        direction: Vec3,
+    ) -> Result<Vec<crate::Turning>> {
+        let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+        let out = body
+            .smlib()?
+            .project_curves_with_turns(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .map_err(|e| curves_error("curve projection", e))?;
+        let (curves, turns): (Vec<_>, Vec<_>) = out.into_iter().map(|(c, interval, turns)| ((c, interval), turns)).unzip();
+        let curves = record_curves(curves, "curve projection")?;
+        Ok(curves.into_iter().zip(turns).map(|((curve, interval), turns)| crate::Turning { curve, interval, turns }).collect())
+    }
+
+    /// [`project_onto_face`] with each piece on the face continued past the face's edges on the
+    /// face's surface extended (smlib_project_curves_past_face): per piece, the face's curves,
+    /// their continuation (`None` where there is none) and whether it stops short of the curve's
+    /// end at the extension's limit, as record curves on their intervals.
+    pub(crate) fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[Seg2], direction: Vec3) -> Result<Vec<crate::PastFace>> {
+        let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+        let out = body
+            .smlib()?
+            .project_curves_past_face(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .map_err(|e| curves_error("curve projection", e))?;
+        out.into_iter()
+            .map(|(on_face, whole, cut)| {
+                let whole = whole.map(|w| record_curves(vec![w], "curve projection")).transpose()?.and_then(|mut w| w.pop());
+                Ok(crate::PastFace { on_face: record_curves(on_face, "curve projection")?, whole, cut })
+            })
+            .collect()
     }
 
     /// The face of `body` at `face_at` cut by the plane through `plane_point` square to `normal`,
@@ -850,8 +896,8 @@ mod imp {
             let knee = plane.offset(from + sign.signum() * foot);
             let lean = -(distance * d.taper.det_tan() / (distance - foot)).det_atan();
             let prism = Brep::extrude(&c, p(dir), foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
-            let slope =
-                Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true).map_err(|e| failed("extrude", e))?;
+            let slope = Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - foot, lean, corner(d.corner), true)
+                .map_err(|e| draft_failed(e, from, d))?;
             let brep = prism.boolean(&slope, solidcraft_smlib::BooleanOp::Union).map_err(|e| failed("extrude", e))?;
             let brep = brep.ok_or_else(|| failed("extrude", "nothing is left"))?;
             let body = body_of(brep, "extrude")?;
@@ -876,7 +922,10 @@ mod imp {
         // SMLib's draft is positive inward; the kernel's taper grows the profile.
         let lean = draft.map_or(0.0, |d| -d.taper);
         let rule = draft.map_or(DraftCorner::default(), |d| corner(d.corner));
-        let brep = Brep::extrude(&c, p(dir), distance, lean, rule, true).map_err(|e| failed("extrude", e))?;
+        let brep = Brep::extrude(&c, p(dir), distance, lean, rule, true).map_err(|e| match draft {
+            Some(d) => draft_failed(e, from * sign.signum(), d),
+            None => failed("extrude", e),
+        })?;
         // A straight prism over a region proven simple is a valid solid by construction.
         let certified = draft.is_none() && region.is_some_and(|r| cad_geom::simple_region::prism_proven(r, distance));
         let body = if certified { body_of_certified(brep, "extrude")? } else { body_of(brep, "extrude")? };
@@ -986,12 +1035,13 @@ mod imp {
             let lean = -(distance * d.taper.det_tan() / (distance - d.foot)).det_atan();
             let prism =
                 Brep::extrude(&curves(&base, pieces)?, p(dir), d.foot, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
-            let slope =
-                Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - d.foot, lean, corner(d.corner), true).map_err(|e| failed("extrude", e))?;
+            let slope = Brep::extrude(&curves(&knee, pieces)?, p(dir), distance - d.foot, lean, corner(d.corner), true)
+                .map_err(|e| draft_failed(e, from, d))?;
             let brep = prism.boolean(&slope, solidcraft_smlib::BooleanOp::Union).map_err(|e| failed("extrude", e))?;
             return brep.ok_or_else(|| failed("extrude", "nothing is left"));
         }
-        Brep::extrude(&curves(&base, pieces)?, p(dir), distance, -d.taper, corner(d.corner), true).map_err(|e| failed("extrude", e))
+        Brep::extrude(&curves(&base, pieces)?, p(dir), distance, -d.taper, corner(d.corner), true)
+            .map_err(|e| draft_failed(e, from * sign.signum(), d))
     }
 
     /// A drafted extrusion of a region with holes: SMLib's draft extrusion takes one loop, so the
@@ -1203,7 +1253,24 @@ mod imp {
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
     /// path's start is first carried there ([`at_path_start`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        sweep_from_start(&at_path_start(plane, pieces, path, translate)?, pieces, path, translate)
+        let plane = at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)?;
+        match sweep_from_start(&plane, pieces, path, translate) {
+            // A check left for the feature's end carries the reason, should it refuse.
+            Ok(body) if !translate => Ok(match folding_refusal(&plane, pieces, path) {
+                Some(fold) => body.noting_fold(fold),
+                None => body,
+            }),
+            // A fast run keeps its error: [`folded`]'s kind would leave out the certified run.
+            Err(e @ (KernelError::Wrapper { .. } | KernelError::Failed(_)))
+                if !translate && crate::rigor::rigor() == crate::rigor::Rigor::Certified =>
+            {
+                Err(match folding_refusal(&plane, pieces, path) {
+                    Some(fold) => crate::validation::folded(&fold, &e.to_string()),
+                    None => e,
+                })
+            }
+            other => other,
+        }
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1272,6 +1339,41 @@ mod imp {
         Ok(())
     }
 
+    /// Why a sweep that failed cannot be made, where the profile, turning with a free-form path,
+    /// reaches further towards the inside of a bend than the bend allows: it folds back through
+    /// itself there, which SMLib's check refuses in its own words (#30862). Names the place and
+    /// the sizes; `None` where no bend folds it. Used only for a sweep or a check that failed, so
+    /// no sweep the check passes is refused.
+    fn folding_refusal(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Option<String> {
+        let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
+        let bend = cad_geom::path::folding_bend(path, plane, &segs)?;
+        let mm = crate::blend::trimmed_mm;
+        let here = format!(
+            "the profile reaches too far into a bend in the path: at ({}, {}, {}) the path's radius is {} mm",
+            mm(bend.at.x),
+            mm(bend.at.y),
+            mm(bend.at.z),
+            mm(bend.radius)
+        );
+        // Square to the path, what may be reached is the radius; tilted, it is less.
+        Some(if (bend.allowed - bend.radius).abs() <= 1e-6 * bend.radius {
+            format!(
+                "{here} and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
+                mm(bend.reach)
+            )
+        } else if bend.reach > 1e-6 {
+            format!(
+                "{here} and the profile, tilted to the path as it is, reaches {} mm towards the inside of the bend, measured square to the path, where it may reach {} mm: keep it within that, or widen the bend",
+                mm(bend.reach),
+                mm(bend.allowed)
+            )
+        } else {
+            format!(
+                "{here} and the profile, tilted to the path as it is, folds back through itself there: draw it square to the path, or widen the bend"
+            )
+        })
+    }
+
     /// Whether `start`, a point of `plane` (to the sweep's tolerance), lies inside the profile
     /// `pieces` by the even-odd rule on their outlines sampled at 64 points a piece, or within a
     /// millionth of the profile's size of one of those points.
@@ -1308,10 +1410,9 @@ mod imp {
         Brep::sweep_placed(&c, &route, frame, true).map_err(|e| sweep_failed(path, e))
     }
 
-    /// SMLib's refusal of a sweep along `path`, in words where its status says why: an arc of the
-    /// path is swept as a turn about the arc's axis, and `SM_ERR_AXIS_INSIDE_FACE` (1025) is the
-    /// profile reaching across that axis, past the centre of the bend (#12126).
-    #[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+    /// SMLib's refusal of a sweep along `path`, in words where its cause says why: an arc of the
+    /// path is swept as a turn about the arc's axis, and the profile can reach across that axis,
+    /// past the centre of the bend (#12126).
     fn sweep_failed(path: &[crate::PathSeg], e: solidcraft_smlib::Error) -> KernelError {
         let tightest = path
             .iter()
@@ -1320,13 +1421,11 @@ mod imp {
                 _ => None,
             })
             .min_by(f64::total_cmp);
-        match (&e, tightest) {
-            (solidcraft_smlib::Error::Status(1025) | solidcraft_smlib::Error::Refused(solidcore_ops::Error::Status(1025)), Some(radius)) => {
-                KernelError::Invalid(format!(
-                    "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
-                    crate::blend::trimmed_mm(radius)
-                ))
-            }
+        match tightest {
+            Some(radius) if e.is_axis_inside_face() => KernelError::Invalid(format!(
+                "the profile reaches past the centre of a bend in the path: it must stay inside the radius of every bend it turns towards (the tightest bend here is {} mm)",
+                crate::blend::trimmed_mm(radius)
+            )),
             _ => failed("sweep", e),
         }
     }
@@ -1978,15 +2077,16 @@ mod imp {
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
     /// the path altogether is carried back the same way from the point of the path nearest it: it
-    /// travels beside the whole path, square to it, keeping its distance and side.
-    fn at_path_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
+    /// travels beside the whole path, square to it, keeping its distance and side. `segs` are the
+    /// profile's segments on `plane`: the solid sweep's outlines, or the surface sweep's chains.
+    pub(crate) fn at_path_start<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
         if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
             return Ok(*plane);
         }
-        let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
+        let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
         // Each crossing as (its point, the length along the path to it).
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
@@ -2234,7 +2334,7 @@ mod imp {
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
         let parallel = ctl.orientation == crate::SweepOrientation::Parallel;
-        let plane = &at_path_start(plane, &pieces, path, parallel)?;
+        let plane = &at_path_start(plane, pieces.iter().map(|x| &x.seg), path, parallel)?;
         if !parallel {
             turning_check(plane, &pieces, path)?;
         }
@@ -2958,6 +3058,109 @@ mod imp {
         connected: bool,
         homogeneous_spacing: bool,
     ) -> Result<Body> {
+        let build = |homogeneous| loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, homogeneous);
+        if homogeneous_spacing || !curves_spacing_matters(curves) {
+            return build(homogeneous_spacing);
+        }
+        // The check does not see a solid that is inside out. Of every loft that is asked by a
+        // ray first, which costs little; one taken instead always has its volume measured. Nor
+        // does it see walls that pass through each other, so that one must also have its sections
+        // and not cross itself.
+        let surely =
+            |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b, sections));
+        first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
+    }
+
+    /// Whether `body`, a loft through `sections`, has its material where they are: a point inside
+    /// each of them, moved off its plane by [`BESIDE_SECTION`], is in the body on both sides of an
+    /// inner section and on one side of the first and the last.
+    fn has_its_sections(body: &Body, sections: &[(Plane, Vec<Piece>)]) -> Result<bool> {
+        let mut beside = Vec::new();
+        for (plane, pieces) in sections {
+            let outer = Loop2 { segs: pieces.iter().map(|x| x.seg).collect() };
+            let inside = crate::surfaces::patch_region(plane, &Region2 { outer, holes: Vec::new() })?.point_inside_face(0)?;
+            let off = plane.normal() * BESIDE_SECTION;
+            beside.extend([inside - off, inside + off]);
+        }
+        let classes = body.classify_points(&beside)?;
+        let last = sections.len().saturating_sub(1);
+        Ok(classes.chunks(2).enumerate().all(|(i, sides)| {
+            let within = sides.iter().filter(|c| matches!(c, crate::PointClass::Inside)).count();
+            within == if i == 0 || i == last { 1 } else { 2 }
+        }))
+    }
+
+    /// Whether `body`, a loft through `sections`, passes through itself: an edge runs through a
+    /// face it is not on, or a cut at one of [`CUTS`] planes between two sections shows its walls
+    /// cross or run the wrong way round. A body that cannot be told of counts as one that does.
+    fn passes_through_itself(body: &Body, sections: &[(Plane, Vec<Piece>)]) -> bool {
+        let planes: Vec<Plane> = sections.iter().map(|(plane, _)| *plane).collect();
+        !matches!(crate::validity::crossing(body), Ok(None)) || !matches!(crate::validity::crosses_between(body, &planes, CUTS), Ok(false))
+    }
+
+    /// How many planes between two sections [`passes_through_itself`] cuts at. Of 40 lofts whose
+    /// walls cross, the shortest crossing went through a twentieth of the way between two; a wall
+    /// that turns back is cut as often between its turns.
+    const CUTS: u32 = 24;
+
+    /// How far beside a section's plane (mm) [`has_its_sections`] looks: well over the tolerance a
+    /// point on a face is taken at, and little beside the distance between two sections.
+    const BESIDE_SECTION: f64 = 1e-3;
+
+    /// Whether how a loft's sections are spaced ([`crate::LoftShape::homogeneous_spacing`]) can
+    /// change it: at least three of them, and a curve with weights.
+    fn curves_spacing_matters(sections: &[Vec<Curve>]) -> bool {
+        sections.len() > 2
+            && sections.iter().flatten().any(|c| match c {
+                Curve::Line { .. } => false,
+                Curve::Nurbs { points, .. } => points.iter().any(|q| (q[3] - 1.0).abs() > 1e-12),
+                _ => true,
+            })
+    }
+
+    /// The loft `build` makes with its sections spaced by points on them, or, where that fails or
+    /// is not `sound`, by their homogeneous control points as before #33625, if that one is
+    /// `surely` sound. Neither spacing is right for every loft: between sections of very different
+    /// curves or distances one can fold a wall, or give the skin a weight that is not positive,
+    /// where the other does not. With neither sound, what the first gave, or its error. A stop is
+    /// no answer, and ends both.
+    pub(crate) fn first_sound<T>(
+        build: impl Fn(bool) -> Result<T>,
+        sound: impl Fn(&T) -> Result<bool>,
+        surely: impl Fn(&T) -> Result<bool>,
+    ) -> Result<T> {
+        let said = |answer: Result<bool>| match answer {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            answer => Ok(answer.unwrap_or(false)),
+        };
+        let made = match build(false) {
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
+            Ok(made) if said(sound(&made))? => return Ok(made),
+            made => made,
+        };
+        match build(true) {
+            Err(e @ KernelError::Stopped(_)) => Err(e),
+            Ok(other) if said(surely(&other))? => Ok(other),
+            _ => made,
+        }
+    }
+
+    /// Whether the kernel's check passes `body`. It is kept with the body
+    /// ([`crate::validation::failing_check`]), so the feature's end doesn't run it again.
+    fn passes_its_check(body: &Body) -> Result<bool> {
+        Ok(!matches!(crate::validation::failing_check(body)?, solidcraft_kernel_api::Checked::Failed(_)))
+    }
+
+    /// [`loft_through`] with its sections spaced as `homogeneous_spacing` says.
+    fn loft_through_spaced(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        curves: &[Vec<Curve>],
+        degree: u32,
+        (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
+        connected: bool,
+        homogeneous_spacing: bool,
+    ) -> Result<Body> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
             let made =
                 crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, homogeneous_spacing)).map_err(|e| match e {
@@ -3025,13 +3228,20 @@ mod imp {
     /// law [`crate::loft_rails::railed`] gives a loft's rails: between each two sections they are
     /// the plain loft there moved so that the points the rails guide land on the rails. The
     /// sections' curves are brought to one form there, so a line pairs with an arc (#12512).
-    pub(crate) fn rail_curves(sections: &[(Plane, Vec<Piece>)], rails: &[Vec<Vec3>], fit: crate::RailFit, runs: bool) -> Result<Vec<Vec<Curve>>> {
+    /// `reversed` as [`crate::loft_rails::railed`] takes it.
+    pub(crate) fn rail_curves(
+        sections: &[(Plane, Vec<Piece>)],
+        reversed: bool,
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        runs: bool,
+    ) -> Result<Vec<Vec<Curve>>> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
         let secs = rail_sections(sections, runs)?;
         let all: Vec<Vec<Curve>> =
-            crate::loft_rails::railed(&secs, true, rails, fit)?.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
+            crate::loft_rails::railed(&secs, true, reversed, rails, fit)?.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
         Ok(all)
     }
 

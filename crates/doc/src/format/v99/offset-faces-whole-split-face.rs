@@ -10,6 +10,9 @@
 //! again, and it saves the marker back as it came.
 use serde_json::Value;
 
+/// Each feature by itself; one it changes has one of these words (see `README.md`).
+pub const EACH_FEATURE: &[&str] = &["offset_face"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     for feature in v.get_mut("features").and_then(Value::as_array_mut).into_iter().flatten() {
         let offset = feature.get("type").and_then(Value::as_str) == Some("offset_face");

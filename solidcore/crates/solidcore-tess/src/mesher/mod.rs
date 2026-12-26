@@ -53,6 +53,7 @@ pub(crate) mod division;
 pub(crate) mod edges;
 pub(crate) mod grid;
 pub(crate) mod guided;
+mod knots;
 pub(crate) mod motorcycle;
 pub(crate) mod pieces;
 pub(crate) mod poles;
@@ -184,6 +185,23 @@ pub(crate) enum Sides {
     Exhausted,
     /// An incident edge reached the node limit during optional shaping.
     EdgeNodes,
+    /// It does not ask to: the face is meshed as its columns ([`Columns::Shared`]).
+    Columns,
+}
+
+/// Whether the mesh path meshes a face as its columns ([`grid::columns`]): an extruded spline side
+/// whose shaped triangles cut across it, as past a bump far narrower than the side is high, where
+/// points added inside run out before they follow it (#38082). Columns need the same nodes on the
+/// side's two spline edges, and the faces beyond each edge split it for their own shape, so from
+/// then on each edge takes the other's nodes too ([`share_columns`]), as every face of it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Columns {
+    /// No: its triangles are its own, shaped.
+    Own,
+    /// Yes, its two spline edges sharing their nodes.
+    Shared,
+    /// Its edges could not be given the same nodes (one is at its limit): shaped after all.
+    Apart,
 }
 
 /// Rounds of putting the boundary sides the mesh path's shaping splits on their edges and
@@ -418,19 +436,25 @@ fn plan_with_stations(
     // The faces whose shaping split only sides on no edge: planned with their sides whole.
     let mut kept = vec![false; faces.len()];
     let mut capped = vec![false; faces.len()];
+    let mut columns = vec![Columns::Own; faces.len()];
     let mut todo: Vec<usize> = (0..faces.len()).collect();
-    for round in 0..=MAX_SPLIT_ROUNDS {
-        let last = round == MAX_SPLIT_ROUNDS;
+    // One round past the last that splits sides: for the faces found there to want their columns.
+    for round in 0..=MAX_SPLIT_ROUNDS + 1 {
+        let whole = round >= MAX_SPLIT_ROUNDS;
+        let last = round > MAX_SPLIT_ROUNDS;
         let done = crate::par::map(
             "face tessellation",
             &todo,
             curved >= PARALLEL_FACES,
             |&fi| {
+                let own = columns.get(fi) == Some(&Columns::Own);
                 let purpose = match shape {
                     Some(shape) => {
-                        let sides = if capped.get(fi) == Some(&true) {
+                        let sides = if columns.get(fi) == Some(&Columns::Shared) {
+                            Sides::Columns
+                        } else if capped.get(fi) == Some(&true) {
                             Sides::EdgeNodes
-                        } else if last {
+                        } else if whole {
                             Sides::Exhausted
                         } else if kept.get(fi).copied().unwrap_or(true) {
                             Sides::Kept
@@ -447,7 +471,16 @@ fn plan_with_stations(
                 // the edges again: on the reporter's ball screw, 17 faces asking round after round
                 // took the display plan from 0.28 s to 9 s, against 0.46 s with one round.
                 let may_split = shape.is_none() && round == 0;
-                plan_one(fi, purpose, &boundaries, may_split)
+                let planned = plan_one(fi, purpose, &boundaries, may_split)?;
+                // Asked of finished triangles only: a side that still splits its edges may yet
+                // follow its spline, and one that does keeps them.
+                let across = match (&planned.0, evals.get(fi), boundaries.get(fi)) {
+                    (Planned::Face(fp), Some(s), Some(fb)) if own && !last && shape.is_some() => {
+                        wants_columns(s, fb, fp, rules.tol)
+                    }
+                    _ => false,
+                };
+                Ok((planned, across))
             },
         );
         // The new nodes of each edge (curve parameters), in edge order.
@@ -456,8 +489,14 @@ fn plan_with_stations(
         let mut again: Vec<usize> = Vec::new();
         for (&fi, r) in todo.iter().zip(done) {
             let r = match r {
-                Ok((Planned::Face(fp), s)) => Ok((fp, s)),
-                Ok((Planned::Split(sides), _)) => {
+                Ok(((Planned::Face(fp), s), across)) => {
+                    if across && let Some(c) = columns.get_mut(fi) {
+                        *c = Columns::Shared;
+                        again.push(fi);
+                    }
+                    Ok((fp, s))
+                }
+                Ok(((Planned::Split(sides), _), _)) => {
                     let on = faces
                         .get(fi)
                         .map_or_else(Vec::new, |f| on_edges(f, &nodes, &sides));
@@ -514,29 +553,60 @@ fn plan_with_stations(
         moved.sort_unstable();
         moved.dedup();
         // The faces of an edge that has new nodes read their boundary again, and may split once more.
-        for &fi in &moved {
-            if let Some(k) = kept.get_mut(fi) {
-                *k = false;
+        // Then the sides meshed as columns give each of their edges the other's nodes: one pass for
+        // each such side, as a stack of them passes its nodes on from edge to edge.
+        let passes = if last {
+            0
+        } else {
+            columns.iter().filter(|c| **c == Columns::Shared).count()
+        };
+        let mut fresh = moved.clone();
+        for pass in 0..=passes {
+            for &fi in &fresh {
+                if let Some(k) = kept.get_mut(fi) {
+                    *k = false;
+                }
+                let rebuilt = match (faces.get(fi), evals.get(fi), params.get(fi)) {
+                    (Some(face), Some(eval), Some(map)) => {
+                        boundary(b, fi, face, eval, map, &nodes, &rules, purpose)
+                    }
+                    _ => Err(unsupported(format!("face {fi}: missing"))),
+                };
+                match rebuilt {
+                    Ok(fb) => {
+                        if let Some(slot) = boundaries.get_mut(fi) {
+                            *slot = fb;
+                        }
+                        again.push(fi);
+                    }
+                    Err(e) => {
+                        lost.push(fi);
+                        if let Some(slot) = slots.get_mut(fi) {
+                            *slot = Some(Err(e));
+                        }
+                    }
+                }
             }
-            let rebuilt = match (faces.get(fi), evals.get(fi), params.get(fi)) {
-                (Some(face), Some(eval), Some(map)) => {
-                    boundary(b, fi, face, eval, map, &nodes, &rules, purpose)
-                }
-                _ => Err(unsupported(format!("face {fi}: missing"))),
-            };
-            match rebuilt {
-                Ok(fb) => {
-                    if let Some(slot) = boundaries.get_mut(fi) {
-                        *slot = fb;
-                    }
-                    again.push(fi);
-                }
-                Err(e) => {
-                    lost.push(fi);
-                    if let Some(slot) = slots.get_mut(fi) {
-                        *slot = Some(Err(e));
-                    }
-                }
+            if pass < passes {
+                fresh = share_columns(b, &evals, &edge_faces, &columns, &boundaries, &mut nodes);
+            }
+            if pass == passes || fresh.is_empty() {
+                break;
+            }
+            moved.extend(&fresh);
+        }
+        moved.sort_unstable();
+        moved.dedup();
+        for (fi, c) in columns.iter_mut().enumerate() {
+            if passes > 0
+                && *c == Columns::Shared
+                && evals
+                    .get(fi)
+                    .zip(boundaries.get(fi))
+                    .is_some_and(|(s, fb)| !unmatched_sides(s, fb).is_empty())
+            {
+                *c = Columns::Apart;
+                again.push(fi);
             }
         }
         // The new nodes move chords: where two curves of a face run closer than their chords sag
@@ -746,7 +816,9 @@ fn plan_with_stations(
                 |&fi| {
                     let purpose = match shape {
                         Some(shape) => Purpose::Mesh(Shape {
-                            sides: if capped.get(fi) == Some(&true) {
+                            sides: if columns.get(fi) == Some(&Columns::Shared) {
+                                Sides::Columns
+                            } else if capped.get(fi) == Some(&true) {
                                 Sides::EdgeNodes
                             } else {
                                 Sides::Kept
@@ -929,6 +1001,69 @@ fn on_edges(f: &brep::Face, nodes: &[edges::Nodes], sides: &[SplitSide]) -> Vec<
         }
     }
     out
+}
+
+/// Whether plan `fp` of the face on `s` with boundary `fb` is an extruded spline side whose
+/// triangles cut across it by more than `tol` (past it as far as the edges' own chords may,
+/// [`edges::BETWEEN`]) and which has columns to take instead ([`Columns`]).
+fn wants_columns(s: &poles::Face, fb: &Boundary, fp: &FacePlan, tol: f64) -> bool {
+    let ([l], Some((spline, d))) = (fb.loops.as_slice(), knots::straight_side(s)) else {
+        return false;
+    };
+    grid::quad(&l.uv).is_some()
+        && knots::cuts_across(&spline, d, &fp.uv, &fp.triangles, edges::BETWEEN * tol)
+}
+
+/// Where the two spline edges of an extruded side lack each other's nodes ([`grid::unmatched`]),
+/// as sides of its boundary to split.
+fn unmatched_sides(s: &poles::Face, fb: &Boundary) -> Vec<SplitSide> {
+    let ([l], Some((_, d))) = (fb.loops.as_slice(), knots::straight_side(s)) else {
+        return Vec::new();
+    };
+    grid::unmatched(&l.uv, d)
+        .into_iter()
+        .filter_map(|(i, j, at)| {
+            Some(SplitSide {
+                from: *l.pts.get(i)?,
+                to: *l.pts.get(j)?,
+                at: vec![at],
+            })
+        })
+        .collect()
+}
+
+/// Give the two spline edges of every side meshed as its columns ([`Columns::Shared`]) each
+/// other's nodes, on the edges, so the faces beyond them take the nodes too and the mesh stays
+/// closed. Returns the faces of the edges that took any. An edge that cannot take its nodes keeps
+/// the ones it has.
+fn share_columns(
+    b: &brep::Brep,
+    evals: &[poles::Face],
+    edge_faces: &[Vec<usize>],
+    columns: &[Columns],
+    boundaries: &[Boundary],
+    nodes: &mut [edges::Nodes],
+) -> Vec<usize> {
+    let mut put: std::collections::BTreeMap<usize, Vec<f64>> = std::collections::BTreeMap::new();
+    for (fi, _) in columns.iter().enumerate().filter(|(_, c)| **c == Columns::Shared) {
+        let (Some(f), Some(s), Some(fb)) = (b.faces.get(fi), evals.get(fi), boundaries.get(fi)) else {
+            continue;
+        };
+        for (e, t) in on_edges(f, nodes, &unmatched_sides(s, fb)) {
+            put.entry(e).or_default().push(t);
+        }
+    }
+    let mut moved: Vec<usize> = Vec::new();
+    for (e, ts) in put {
+        let Some(n) = nodes.get_mut(e) else { continue };
+        let before = n.points.len();
+        if edges::insert_at(b, e, n, &ts).is_ok() && n.points.len() > before {
+            moved.extend(edge_faces.get(e).into_iter().flatten());
+        }
+    }
+    moved.sort_unstable();
+    moved.dedup();
+    moved
 }
 
 /// Every face's surface, size and boundary and every edge's nodes, as [`plan_at`] reads them
@@ -1205,6 +1340,37 @@ pub(crate) fn prepare(
     })
 }
 
+/// How far the node of `edge` at `t` may stand off the edge's curve for its vertices' own
+/// tolerances. An end node is the vertex's point, which the record lets stand off the curve's end
+/// by the vertex's tolerance (a repaired import whose curve stops short of its corner); a line's
+/// nodes run straight between its two vertices, so both tolerances reach along it in proportion.
+/// A curve's inner nodes lie on the curve: nothing is added.
+fn vertex_reach(b: &brep::Brep, edge: &brep::Edge, t: f64) -> f64 {
+    let tolerance = |end: usize| {
+        edge.vertices
+            .get(end)
+            .and_then(|&v| b.vertices.get(v as usize))
+            .map_or(0.0, |v| v.tolerance)
+            .max(0.0)
+    };
+    let [t0, t1] = edge.interval;
+    if matches!(edge.curve, Curve::Line { .. }) {
+        // An empty interval is all start: its quotient is no number.
+        let s = if t1 > t0 {
+            ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        tolerance(0) * (1.0 - s) + tolerance(1) * s
+    } else if t <= t0 {
+        tolerance(0)
+    } else if t >= t1 {
+        tolerance(1)
+    } else {
+        0.0
+    }
+}
+
 /// Face `fi`'s boundary, loop by loop: the shared edge nodes (each edge's last node is the next
 /// edge's first) and their parameters on the face's surface, from each edge use's exact pcurve
 /// at the node's curve parameter. A seam edge's two uses on one face have their own pcurves, so
@@ -1223,8 +1389,8 @@ pub(crate) fn prepare(
 /// constraints into the triangulation: a pass whose parameters agree with the first pass's to
 /// that rounding (1e-9 relative) takes the first's. Farther apart they are two places of the
 /// surface (a seam's two sides, a closed spline's ends). A pcurve that does not cover its edge's
-/// interval, or puts a node farther off the edge than the tolerances allow, is an error naming
-/// the face and edge: the record is wrong there.
+/// interval, or puts a node farther off the edge than the tolerances allow ([`vertex_reach`]
+/// included), is an error naming the face and edge: the record is wrong there.
 #[allow(clippy::too_many_arguments)] // a boundary's face, geometry and meshing purpose
 fn boundary(
     b: &brep::Brep,
@@ -1377,7 +1543,7 @@ fn boundary(
                         format!("node {k}: the surface does not evaluate at {q:?}"),
                     )
                 })?;
-                if !(on.dist(*p) <= accept) {
+                if !(on.dist(*p) <= accept + vertex_reach(b, edge, *t)) {
                     return Err(fail(
                         oe.edge,
                         format!(
@@ -2953,9 +3119,10 @@ fn edge_faces_map(b: &brep::Brep, edges: usize) -> (Vec<Vec<usize>>, Vec<Vec<usi
 
 /// Every curved edge's gap: the least distance, up to `reach`, from one of its nodes to a chord of
 /// another edge of a face it bounds, leaving out the edges that share a vertex with it (they
-/// meet it there); `reach` for a line and for an edge with nothing nearer. Each face's chords are
-/// indexed once ([`ChordIndex`]) and every curved edge of the face asks that index, so the work
-/// grows with the face's chords, not with their square (a plate with thousands of round holes).
+/// meet it there); `reach` for a line and for an edge with nothing nearer. Most edges have nothing
+/// near: only an edge whose box comes within `reach` of another's ([`near_edges`]) is measured.
+/// A face with such edges indexes their chords once ([`ChordIndex`]), so the work grows with the
+/// face's chords, not with their square (a plate with thousands of round holes).
 fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
     let mut gaps = vec![reach; nodes.len()];
     if reach.is_nan() || reach <= 0.0 {
@@ -2963,6 +3130,8 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
     }
     let curved = |e: usize| b.edges.get(e).is_some_and(|x| !matches!(x.curve, Curve::Line { .. }));
     let ends = |k: usize| b.edges.get(k).map_or(&[][..], |x| &x.vertices[..]);
+    let meet = |e: usize, k: usize| ends(k).iter().any(|v| ends(e).contains(v));
+    let boxes: Vec<EdgeBox> = nodes.iter().map(|n| EdgeBox::new(&n.points, reach)).collect();
     let (boundaries, _) = edge_faces_map(b, nodes.len());
     for es in &boundaries {
         let mut es = es.clone();
@@ -2971,18 +3140,85 @@ fn edge_gaps(b: &brep::Brep, nodes: &[edges::Nodes], reach: f64) -> Vec<f64> {
         if !es.iter().any(|&e| curved(e)) {
             continue;
         }
-        let index = ChordIndex::new(&es, nodes, reach);
-        for &e in es.iter().filter(|&&e| curved(e)) {
-            let own = ends(e);
-            let gap = index.nearest(nodes.get(e).map_or(&[][..], |n| &n.points[..]), reach, |k| {
-                k != e && !ends(k).iter().any(|v| own.contains(v))
-            });
+        // Each edge to measure, and every edge near one: the only chords that can be the nearest.
+        let mut near = std::collections::BTreeSet::new();
+        near_edges(&es, &boxes, curved, |e, k| {
+            if !(near.contains(&e) && near.contains(&k)) && !meet(e, k) {
+                near.extend([e, k]);
+            }
+        });
+        let near: Vec<usize> = near.into_iter().collect();
+        let asking: Vec<usize> = near.iter().copied().filter(|&e| curved(e)).collect();
+        if asking.is_empty() {
+            continue;
+        }
+        let index = ChordIndex::new(&near, nodes, reach);
+        for e in asking {
+            let gap = index.nearest(nodes.get(e).map_or(&[][..], |n| &n.points[..]), reach, |k| k != e && !meet(e, k));
             if let Some(slot) = gaps.get_mut(e) {
                 *slot = slot.min(gap);
             }
         }
     }
     gaps
+}
+
+/// The box of an edge's nodes, grown on every side by a little over half the search reach: the
+/// chords of two edges can come within the reach of each other only where their boxes meet.
+#[derive(Clone, Copy, Debug)]
+struct EdgeBox {
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl EdgeBox {
+    fn new(points: &[Vec3], reach: f64) -> EdgeBox {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in points {
+            for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip([p.x, p.y, p.z]) {
+                *l = l.min(x);
+                *h = h.max(x);
+            }
+        }
+        // The share past half covers the rounding of a distance measured at these coordinates.
+        let size = lo.iter().chain(&hi).fold(0.0f64, |m, x| if x.is_finite() { m.max(x.abs()) } else { m });
+        let grow = 0.5 * reach * (1.0 + 1e-6) + 1e-12 * size;
+        EdgeBox { lo: lo.map(|x| x - grow), hi: hi.map(|x| x + grow) }
+    }
+
+    fn meets(&self, o: &EdgeBox) -> bool {
+        self.lo.iter().zip(&o.hi).all(|(l, h)| l <= h) && o.lo.iter().zip(&self.hi).all(|(l, h)| l <= h)
+    }
+}
+
+/// Gives `pair` each pair of `edges`, at least one of them `curved`, whose boxes (indexed by
+/// edge) meet, once: the boxes in order along the axis they spread over most, each against those
+/// that start before it ends. Two straight edges are not even compared, and no pair is kept: a
+/// face may have thousands of short straight edges all within the reach of each other.
+fn near_edges(edges: &[usize], boxes: &[EdgeBox], curved: impl Fn(usize) -> bool, mut pair: impl FnMut(usize, usize)) {
+    let mut order: Vec<(usize, EdgeBox)> = edges.iter().filter_map(|&e| boxes.get(e).map(|x| (e, *x))).collect();
+    let along = |axis: usize, x: &EdgeBox| x.lo.get(axis).copied().unwrap_or(0.0);
+    let spread = |axis: usize| {
+        let (lo, hi) = order.iter().map(|(_, x)| along(axis, x)).filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+        hi - lo
+    };
+    let axis = (0..3).max_by(|&i, &j| spread(i).total_cmp(&spread(j))).unwrap_or(0);
+    order.sort_by(|(_, p), (_, q)| along(axis, p).total_cmp(&along(axis, q)));
+    let bent: Vec<(usize, EdgeBox)> = order.iter().copied().filter(|&(e, _)| curved(e)).collect();
+    // How many of `bent` come up to and with the edge at hand: a straight edge meets only the rest.
+    let mut passed = 0;
+    for (i, (e, p)) in order.iter().enumerate() {
+        let after = if curved(*e) {
+            passed += 1;
+            order.get(i + 1..)
+        } else {
+            bent.get(passed..)
+        };
+        let end = p.hi.get(axis).copied().unwrap_or(f64::INFINITY);
+        for (k, _) in after.unwrap_or_default().iter().take_while(|(_, q)| along(axis, q) <= end).filter(|(_, q)| p.meets(q)) {
+            pair(*e, *k);
+        }
+    }
 }
 
 /// Most cells one chord is filed under in a [`ChordIndex`]: a chord is filed every half cell
@@ -2993,7 +3229,7 @@ const MAX_CHORD_CELLS: f64 = 4096.0;
 /// A face's boundary chords, each filed under every cell of a grid it passes through (sampled
 /// every half cell along it). Cells are no smaller than the search reach and than the face's
 /// mean chord, so one long chord does not coarsen the cells of the short ones, and a point within
-/// `reach` of a chord lies within two cells of one of its filings.
+/// `reach` of a chord lies within `reach` and a quarter cell of one of its filings.
 struct ChordIndex {
     cell: f64,
     chords: Vec<(Vec3, Vec3, usize)>,
@@ -3049,6 +3285,15 @@ impl ChordIndex {
         ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64)
     }
 
+    /// The first and last cell along each axis that can hold a filing of a chord within `reach`
+    /// of `p`. A chord is filed every half cell, so its nearest point to `p` lies within a quarter
+    /// cell of a filing. Worked out in cells, of which the reach is at most one: a length could
+    /// overflow at a huge reach, and the range then be every cell there is.
+    fn cells_near(&self, p: Vec3, reach: f64) -> [(i64, i64); 3] {
+        let r = reach / self.cell + 0.2501;
+        [p.x, p.y, p.z].map(|x| ((x / self.cell - r).floor() as i64, (x / self.cell + r).floor() as i64))
+    }
+
     /// The least distance, up to `reach`, from one of `points` to a chord whose edge `keep` takes.
     fn nearest(&self, points: &[Vec3], reach: f64, keep: impl Fn(usize) -> bool) -> f64 {
         let to_chord = |p: Vec3, a: Vec3, b: Vec3| {
@@ -3067,11 +3312,11 @@ impl ChordIndex {
             for &(a, b, _) in self.long.iter().filter_map(|&c| self.chords.get(c)).filter(|ch| keep(ch.2)) {
                 gap = gap.min(to_chord(p, a, b));
             }
-            let (i, j, k) = Self::key(self.cell, p);
-            for di in -2..=2 {
-                for dj in -2..=2 {
-                    for dk in -2..=2 {
-                        for &c in self.grid.get(&(i + di, j + dj, k + dk)).map_or(&[][..], |v| &v[..]) {
+            let [x, y, z] = self.cells_near(p, reach);
+            for i in x.0..=x.1 {
+                for j in y.0..=y.1 {
+                    for k in z.0..=z.1 {
+                        for &c in self.grid.get(&(i, j, k)).map_or(&[][..], |v| &v[..]) {
                             if let Some(&(a, b, _)) = self.chords.get(c).filter(|ch| keep(ch.2)) {
                                 gap = gap.min(to_chord(p, a, b));
                             }
@@ -4485,6 +4730,7 @@ fn plan_face_split(
             h,
             turn: rules.turn,
             scale: speed,
+            strays: None,
         };
         let fill = cdt::Fill {
             seeds: &seeds,
@@ -4504,7 +4750,17 @@ fn plan_face_split(
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     // What limited the mesh path's shaping of the face, where it was shaped.
     let mut unshaped: Option<Vec<crate::ShapeLimit>> = None;
-    let (extra, triangles) = if let Purpose::Mesh(shape) = purpose
+    // An extruded spline side known to need them: its columns, on its edges' nodes alone.
+    let columns = match purpose {
+        Purpose::Mesh(shape) if shape.sides == Sides::Columns && ranges.len() == 1 && !seamed => {
+            knots::straight_side(s).and_then(|(_, d)| grid::columns(&uvs, &fixed, d))
+        }
+        _ => None,
+    };
+    let (extra, triangles) = if let Some(columns) = columns {
+        stats.structured += 1;
+        columns
+    } else if let Purpose::Mesh(shape) = purpose
         && !compact
     {
         // The mesh path: every face, planar ones too, by constrained Delaunay with seeds a side
@@ -4672,12 +4928,19 @@ fn plan_face_split(
             s.derivs(u, v).map(crate::vec::k3)
                 .map(|(p, su, sv)| (p, su.cross(sv).normalized()))
         };
+        // A ball has nothing between its points that their middle does not show.
+        let knot_lines = ball.is_none().then(|| knots::KnotLines::of(s));
+        let strays = |side: [[f64; 2]; 2], ends: [Vec3; 2]| {
+            let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0);
+            knot_lines.as_ref()?.strays(at, side, ends, tol)
+        };
         let sag = cdt::Sag {
             eval: &eval,
             tol,
             h,
             turn: rules.turn,
             scale: fast,
+            strays: Some(&strays),
         };
         let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, refine)
             .ok_or_else(|| fail("boundary crosses itself"))?;
@@ -4743,7 +5006,7 @@ fn plan_face_split(
             Sides::Split => None,
             Sides::Kept => Some(crate::ShapeLimit::SidesOnNoEdge),
             Sides::Exhausted => Some(crate::ShapeLimit::Rounds),
-            Sides::EdgeNodes => Some(crate::ShapeLimit::EdgeNodes),
+            Sides::EdgeNodes | Sides::Columns => Some(crate::ShapeLimit::EdgeNodes),
         };
         // How far a flat point lies off the surface: from the point of its parameters, or off a ball
         // itself, where those of a side's middle lie beside it near a pole, not under it.
@@ -4768,6 +5031,7 @@ fn plan_face_split(
             project: &project,
             off: &off,
             middle_off: &middle_off,
+            strays: &strays,
         };
         // Shaped whole: the fans kept as they are, the rings split in the face where they must,
         // the face's own boundary sides on their edges.
@@ -4856,6 +5120,7 @@ fn plan_face_split(
                 strip.map(|t| (Vec::new(), t)).or_else(|| {
                     grid::structured(
                         &uvs,
+                        &fixed,
                         &q,
                         &grid::interior(lu, bbox[0]),
                         &grid::interior(lv, bbox[1]),
@@ -4863,6 +5128,7 @@ fn plan_face_split(
                     .or_else(|| {
                         grid::structured(
                             &uvs,
+                            &fixed,
                             &q,
                             &grid::interior(division.lines(0).to_vec(), bbox[0]),
                             &grid::interior(division.lines(1).to_vec(), bbox[1]),
@@ -5007,14 +5273,14 @@ fn plan_face_split(
                 return Ok(Planned::Split(sides));
             }
         }
-        let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
+        let mut refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
         }
         // The mesh path's triangles are the surface's Delaunay ones, shaped in 3D: flips toward
         // the surface's normals, for shading, would undo their shape.
         if matches!(purpose, Purpose::Display) {
-            sag::flip_with_pos(s, tol, &poles, &refinement.pos, &all, &mut triangles);
+            refinement.flip(s, tol, &poles, &all, &mut triangles);
         }
         // Measure finished triangles with their held positions when a bound or a remaining
         // departure involving the shared boundary can leave them outside the tolerance.
@@ -5284,6 +5550,7 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
                     h: f.h,
                     turn: f.rules.turn,
                     scale: f.speed,
+                    strays: None,
                 };
                 cdt::triangulate(
                     &luv,

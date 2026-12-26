@@ -1,0 +1,58 @@
+{
+  "en": {
+    "forms.bridge.blend": "Blend",
+    "forms.bridge.blend_range": "Blend must be a number from 0 to 1.",
+    "forms.bridge.help": "Segments are the rows of faces across the gap. Blend 1 follows the faces at both openings, 0 runs straight. Twist turns the pairing by whole points.",
+    "forms.bridge.segments_range": "Segments must be a whole number from 1 to 64.",
+    "forms.bridge.twist_range": "Twist must be a whole number from -256 to 256."
+  },
+  "de": {
+    "forms.bridge.blend": "Angleichung",
+    "forms.bridge.blend_range": "Die Angleichung muss eine Zahl von 0 bis 1 sein.",
+    "forms.bridge.help": "Segmente sind die Flächenreihen über die Lücke. Angleichung 1 folgt den Flächen beider Öffnungen, 0 verläuft gerade. Verdrehung dreht die Zuordnung um ganze Punkte.",
+    "forms.bridge.segments_range": "Segmente müssen eine ganze Zahl von 1 bis 64 sein.",
+    "forms.bridge.twist_range": "Die Verdrehung muss eine ganze Zahl von -256 bis 256 sein."
+  },
+  "ar": {
+    "forms.bridge.blend": "مقدار المزج",
+    "forms.bridge.blend_range": "يجب أن يكون مقدار المزج عددًا من 0 إلى 1.",
+    "forms.bridge.help": "المقاطع هي عدد صفوف الأوجه عبر الفجوة. عند مقدار مزج 1 تتبع الصفوف اتجاه أوجه الفتحتين، وعند 0 تكون مستقيمة. يدير اللَيّ الاقتران بعدد صحيح من النقاط.",
+    "forms.bridge.segments_range": "يجب أن يكون عدد المقاطع عددًا صحيحًا من 1 إلى 64.",
+    "forms.bridge.twist_range": "يجب أن يكون اللَيّ عددًا صحيحًا من -256 إلى 256."
+  },
+  "he": {
+    "forms.bridge.blend": "מיזוג",
+    "forms.bridge.blend_range": "המיזוג חייב להיות מספר בין 0 ל-1.",
+    "forms.bridge.help": "מקטעים הוא מספר שורות הפאות לרוחב המרווח. במיזוג 1 השורות ממשיכות בכיוון הפאות של שני הפתחים, וב-0 הן ישרות. פיתול מסובב את ההתאמה במספר שלם של נקודות.",
+    "forms.bridge.segments_range": "מספר המקטעים חייב להיות מספר שלם בין 1 ל-64.",
+    "forms.bridge.twist_range": "הפיתול חייב להיות מספר שלם בין -256 ל-256."
+  },
+  "ja": {
+    "forms.bridge.blend": "ブレンド",
+    "forms.bridge.blend_range": "ブレンドは 0 から 1 までの数値にしてください。",
+    "forms.bridge.help": "セグメント数は、すき間に渡す面の列の数です。ブレンドが 1 のときは両方の開口部の面の向きに沿い、0 のときは直線になります。ねじれは、点の対応を点の数だけ回します。",
+    "forms.bridge.segments_range": "セグメント数は 1 から 64 までの整数にしてください。",
+    "forms.bridge.twist_range": "ねじれは -256 から 256 までの整数にしてください。"
+  },
+  "vi": {
+    "forms.bridge.blend": "Độ chuyển tiếp",
+    "forms.bridge.blend_range": "Độ chuyển tiếp phải là số từ 0 đến 1.",
+    "forms.bridge.help": "Số đoạn là số hàng mặt bắc qua khe hở. Với độ chuyển tiếp 1, các hàng đi theo hướng các mặt ở hai miệng hở; với 0, chúng đi thẳng. Xoắn xoay cách ghép cặp đi một số nguyên điểm.",
+    "forms.bridge.segments_range": "Số đoạn phải là số nguyên từ 1 đến 64.",
+    "forms.bridge.twist_range": "Xoắn phải là số nguyên từ -256 đến 256."
+  },
+  "zh": {
+    "forms.bridge.blend": "融合度",
+    "forms.bridge.blend_range": "融合度必须是 0 到 1 之间的数值。",
+    "forms.bridge.help": "分段数是跨过间隙的面的排数。融合度为 1 时，各排沿两个开口的面的方向延伸；为 0 时走直线。扭转将点的配对转过整数个点。",
+    "forms.bridge.segments_range": "分段数必须是 1 到 64 之间的整数。",
+    "forms.bridge.twist_range": "扭转必须是 -256 到 256 之间的整数。"
+  },
+  "ko": {
+    "forms.bridge.blend": "블렌드",
+    "forms.bridge.blend_range": "블렌드는 0에서 1까지의 수여야 합니다.",
+    "forms.bridge.help": "분할 수는 틈을 가로지르는 면의 줄 수입니다. 블렌드가 1이면 두 개구부의 면 방향을 따르고, 0이면 직선이 됩니다. 비틀림은 점의 짝을 점 단위로 돌립니다.",
+    "forms.bridge.segments_range": "분할 수는 1에서 64까지의 정수여야 합니다.",
+    "forms.bridge.twist_range": "비틀림은 -256에서 256까지의 정수여야 합니다."
+  }
+}

@@ -697,6 +697,27 @@ fn document_inspect_replies_match_its_schema() {
     assert!(r["bodies"].as_array().is_some_and(|b| b.iter().any(|b| b["removed_later"] == true)), "{r}");
 }
 
+/// A parameter's `value` in `document.inspect` means what it means in `parameters.list`: mm
+/// for a length and degrees for an angle, not the radians it is stored in; `display_value` is
+/// in its own unit (#33364).
+#[test]
+fn document_inspect_reports_parameters_as_parameters_list_does() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "parameters.add", json!({"name": "head_phi", "expression": "10 deg"}));
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "2 in", "unit": "in"}));
+    let r = run(&mut s, "document.inspect", json!({}));
+    matches::<DocumentInspectResult>("document.inspect", &r, false);
+    let listed = run(&mut s, "parameters.list", json!({}));
+    for (name, unit, value, shown) in [("head_phi", "deg", 10.0, 10.0), ("width", "in", 50.8, 2.0)] {
+        let p = r["params"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == name)).cloned().unwrap_or_default();
+        assert_eq!(p["unit"], unit, "{r}");
+        assert_eq!(p["value"].as_f64(), Some(value), "{name}: {r}");
+        assert_eq!(p["display_value"].as_f64(), Some(shown), "{name}: {r}");
+        let l = listed["parameters"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == name)).cloned().unwrap_or_default();
+        assert_eq!((&p["value"], &p["display_value"]), (&l["value"], &l["display_value"]), "{name}: {listed}");
+    }
+}
+
 /// `history` names the steps `edit.undo` and `edit.redo` would take, the next one first, without
 /// playing them; without it the reply is as it was.
 #[test]
@@ -1286,6 +1307,23 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     matches::<ClassifyPointsResult>(id, &warned, true);
     assert_eq!(s.doc, before);
     assert_eq!(s.design_token(), revision);
+}
+
+/// `model.faces` lists a flat face's normal with plain zeros in the axes it does not run along.
+#[test]
+fn model_faces_plane_normals_have_no_negative_zero() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius":2, "height":10, "base":[5,5,0], "operation":"cut", "targets":["Block"]}));
+    let r = run(&mut s, "model.faces", json!({"body":"Block"}));
+    let mut signed = Vec::new();
+    for face in r["faces"].as_array().unwrap() {
+        let Some(n) = face["plane_normal"].as_array() else { continue };
+        if n.iter().any(|c| c.as_f64().is_some_and(|x| x == 0.0 && x.is_sign_negative())) {
+            signed.push(format!("{}: {}", face["name"], face["plane_normal"]));
+        }
+    }
+    assert!(signed.is_empty(), "negative zero in plane_normal: {signed:?}");
 }
 
 /// A flat face's outward normal has plain zeros in its other two slots: the reply never

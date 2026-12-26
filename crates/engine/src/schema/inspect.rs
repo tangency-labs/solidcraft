@@ -336,8 +336,9 @@ pub struct KernelFeatureTime {
     pub id: u64,
     /// Its name in the timeline.
     pub name: String,
-    /// How long its last build took (ms). A design opened from a file keeps the times it was saved
-    /// with until the feature is built again; `null` when the feature has no result.
+    /// How long its last build took (ms); `null` when that is not known: the feature has no result,
+    /// or the design was opened from a file that keeps no times (all but a model cache too large
+    /// to hold every state) and the feature was not built since.
     pub ms: Option<f64>,
 }
 
@@ -1048,8 +1049,11 @@ pub struct DocumentParam {
     pub expression: String,
     /// `mm`, `deg` or empty (no unit).
     pub unit: String,
-    /// What the expression comes to; `null` when it doesn't evaluate.
+    /// What the expression comes to, in mm for a length and degrees for an angle; `null` when
+    /// it doesn't evaluate.
     pub value: Option<f64>,
+    /// Its value in its own unit, as the Parameters window shows it; `null` when it doesn't evaluate.
+    pub display_value: Option<f64>,
     /// Whether a dimension or feature made it, not the user.
     pub model: bool,
     pub comment: String,
@@ -1104,7 +1108,9 @@ pub struct TimelineEntry {
     /// A notice when a join kept touching bodies separate, with the edit to make one body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<super::features::FeatureNotice>,
-    /// How long it took to evaluate (ms); `null` when it has no result.
+    /// How long it took to evaluate (ms); `null` when it has no result, or the design was opened
+    /// from a file that keeps no times (all but a model cache too large to hold every state) and
+    /// the feature was not evaluated since.
     pub ms: Option<f64>,
 }
 
@@ -1689,6 +1695,28 @@ pub struct MeasuredItems {
     /// Three or more round items: their spacing, centre to centre.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spacing: Option<Spacing>,
+    /// One flat face of a solid or surface body, or such a face and a straight line that runs along
+    /// it: the face's second moments of area.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_moments: Option<AreaMoments>,
+}
+
+/// A flat face's second moments of area about axes in the face through its centroid.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct AreaMoments {
+    /// The face's centroid.
+    pub centroid: [f64; 3],
+    /// The direction of the X axis: along the picked line, else along the world's X as seen on the
+    /// face, or its Y on a face square to X.
+    pub x_axis: [f64; 3],
+    /// The direction of the Y axis: a quarter turn to the left of X, seen from outside the body.
+    pub y_axis: [f64; 3],
+    /// ∫ y² dA (mm⁴): bending about the X axis.
+    pub ixx_mm4: f64,
+    /// ∫ x² dA (mm⁴): bending about the Y axis.
+    pub iyy_mm4: f64,
+    /// ∫ x·y dA (mm⁴).
+    pub ixy_mm4: f64,
 }
 
 /// What the centres of three or more round items lie on, seen along their axis.

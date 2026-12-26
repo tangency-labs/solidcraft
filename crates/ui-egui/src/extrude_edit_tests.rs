@@ -190,6 +190,98 @@ fn a_history_step_cancels_the_editor_and_steps_from_the_design_marker() {
     assert_eq!(h.app.session.world_state().unwrap().body("Main").unwrap().mesh().bounds().max.z, 10.0);
 }
 
+/// The extrude `Depth` by the parameter `thickness` (10 mm) with a box after it.
+fn made_by_a_parameter() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"thickness","expression":"10 mm"})).unwrap();
+    let mut h = make_in(h, json!({"distance":"thickness"}));
+    h.app.run("solid.box", json!({"corner":[30,0,0],"length":2,"width":2,"height":2})).unwrap();
+    h
+}
+
+/// The whole design is shown (no editor's rollback left), and the extrude reaches `top`.
+fn assert_whole(h: &Harness, top: f64, why: &str) {
+    assert!(h.app.dialog.is_none() && h.app.editing_state.is_none(), "{why}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.marker, None, "{why}: the later features are back ({:?})", h.app.status);
+    let reached = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
+    assert_eq!(reached, top, "{why}");
+}
+
+// A parameter given another value while the editor was open left OK and Cancel refusing the
+// design as changed, with the history still rolled back (#38464).
+#[test]
+fn a_parameter_value_changed_under_an_open_editor_keeps_ok_cancel_and_undo() {
+    for ends in ["OK", "Cancel", "undo"] {
+        let mut h = made_by_a_parameter();
+        open(&mut h);
+        assert_eq!(h.app.session.doc.marker, Some(1), "Edit Feature rolls back to the extrude");
+        h.app.run("parameters.change", json!({"name":"thickness","expression":"15 mm"})).unwrap();
+        h.frames(8);
+        assert!(h.app.dialog.is_some(), "the editor stays open");
+        match ends {
+            "OK" => {
+                h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+                h.step(&json!({"key":"A","cmd":true})).unwrap();
+                h.step(&json!({"text":"thickness * 2"})).unwrap();
+                h.frames(3);
+                h.step(&json!({"widget":"OK"})).unwrap();
+                assert_whole(&h, 30.0, "OK");
+                h.app.run("edit.undo", json!({})).unwrap();
+                assert_whole(&h, 15.0, "the feature edit undone");
+            }
+            "Cancel" => {
+                h.step(&json!({"widget":"Cancel"})).unwrap();
+                assert_whole(&h, 15.0, "Cancel");
+            }
+            // Undo closes the editor first, then takes the value back.
+            _ => {}
+        }
+        h.app.start("edit.undo");
+        h.frames(8);
+        assert_whole(&h, 10.0, "the value undone");
+    }
+}
+
+// Deleting the edited feature drops its editor. The delete's undo step was taken on the editor's
+// rollback with the new value, and has to bring back the whole design (#38464).
+#[test]
+fn deleting_the_edited_feature_after_a_parameter_change_undoes_to_the_whole_design() {
+    let mut h = made_by_a_parameter();
+    open(&mut h);
+    h.app.run("parameters.change", json!({"name":"thickness","expression":"15 mm"})).unwrap();
+    h.app.run("timeline.delete", json!({"feature":"Depth"})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none() && h.app.editing_state.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 15.0, "the delete undone");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 10.0, "the value undone");
+}
+
+// A value changed while the editor is still being prepared: it opens on the new value, and Cancel does
+// not bring the old one back.
+#[test]
+fn a_parameter_value_changed_while_the_editor_opens_is_kept() {
+    let mut h = made_by_a_parameter();
+    let feature = h.app.session.doc.find_feature("Depth").unwrap().id;
+    // How an editor opened over an unfinished sketch is prepared.
+    h.app.prepare_feature_edit(feature, 1, None);
+    assert!(h.app.pending_feature_edit.is_some());
+    h.app.run("parameters.change", json!({"name":"thickness","expression":"15 mm"})).unwrap();
+    let began = std::time::Instant::now();
+    while h.app.pending_feature_edit.is_some() && began.elapsed() < std::time::Duration::from_secs(120) {
+        h.frame();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.frames(8);
+    assert!(h.app.dialog.is_some(), "the editor opens: {:?}", h.app.status);
+    assert_eq!(h.app.session.doc.marker, Some(1));
+    h.step(&json!({"widget":"Cancel"})).unwrap();
+    assert_whole(&h, 15.0, "Cancel");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 10.0, "the value undone");
+}
+
 // A design another build saved opens with that build's model and is rebuilt beside the window,
 // which takes the rebuild once idle. Taken under an editor opened meanwhile, it left OK and
 // Cancel refusing the design as changed, with the marker still rolled back (#29683). The rebuild
@@ -3476,7 +3568,7 @@ fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
 }
 
 /// An extrude made without picking profiles, from a square with a round hole, saves the default
-/// as a rule (`drawn_material`) that follows the sketch (#33362). Edited with its picks
+/// as a rule (`drawn_material_filled`) that follows the sketch (#33362). Edited with its picks
 /// unchanged, it keeps the rule, so a later redraw of the outline still builds; picking a profile
 /// saves that pick instead.
 #[test]
@@ -3492,13 +3584,13 @@ fn an_unchanged_edit_keeps_the_default_profile_rule() {
         let FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.find_feature("Depth").unwrap().kind else { panic!("extrude") };
         profiles.clone()
     };
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     open(&mut h);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material"}), "{:?}", commands[0]);
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material_filled"}), "{:?}", commands[0]);
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(4);
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     // Picking the plate's region again is a pick: it is saved as that pick.
     let id = h.app.session.doc.find_feature("Depth").unwrap().id;
     let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();

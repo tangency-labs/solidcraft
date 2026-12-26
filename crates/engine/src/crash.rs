@@ -143,6 +143,8 @@ thread_local! {
     static PENDING: RefCell<Vec<Panic>> = const { RefCell::new(Vec::new()) };
     /// The running command, or one it ran, failed with an internal error the kernel caught.
     static KERNEL_CAUGHT: Cell<bool> = const { Cell::new(false) };
+    /// Which panic messages the running [`expected`] call catches and handles.
+    static EXPECTED: Cell<Option<fn(&str) -> bool>> = const { Cell::new(None) };
 }
 
 /// A command on this thread failed with an internal error the kernel caught (`guard`, or a
@@ -582,6 +584,8 @@ fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
 /// The startup steps that are the graphics coming up (egui-wgpu's and the app's): a run that died
 /// in one died in the graphics driver, as far as anyone can tell.
 pub const GRAPHICS_STEPS: &[&str] = &[
+    // The app's own step around eframe making the window, its surface, adapter and device.
+    "window",
     "graphics instance",
     "window surface",
     "adapter request",
@@ -726,6 +730,20 @@ pub fn graphics(environment: &str) -> Option<Graphics> {
     Some(Graphics { api: api.to_string(), adapter: adapter.trim().to_string(), device_type, driver: driver.filter(|d| !d.is_empty()) })
 }
 
+/// Run `f`, which may panic with a message `is_expected` knows: a failure the caller catches and
+/// tells the user about itself (a system dialog that cannot be made), so no crash report is
+/// written for it. Any other panic is reported as usual.
+pub fn expected<T>(is_expected: fn(&str) -> bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<fn(&str) -> bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPECTED.with(|e| e.set(self.0));
+        }
+    }
+    let _restore = Restore(EXPECTED.with(|e| e.replace(Some(is_expected))));
+    f()
+}
+
 /// The panic hook. Returns true when the panic was recorded for a command or the kernel (which
 /// will catch it), so the default "thread panicked" message is not printed.
 fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
@@ -735,6 +753,11 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
     }
     let message = limited(info.payload_as_str().unwrap_or("(not a text message)"), MAX_MESSAGE);
     let location = info.location().map_or_else(|| "(unknown)".to_string(), |l| format!("{}:{}", l.file(), l.line()));
+    if EXPECTED.with(Cell::get).is_some_and(|known| known(&message)) {
+        solidcraft_geom::note!("SolidCraft: {message} ({location})");
+        IN_HOOK.store(false, Ordering::SeqCst);
+        return true;
+    }
     if graphics_device_lost(&message, &location, std::thread::current().name()) {
         // What met the loss survives it (the window's painter, a command), and the app starts
         // again as for any lost device: not a crash to report.
@@ -855,7 +878,9 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
     // thread that releases a lost device (#27752): that thread survives it and goes on releasing
     // (`window-gpu`'s `survive_lost_poll`). The same panic anywhere else ends the app and is a
     // crash to report.
-    let released = thread == Some(LOST_DEVICE_THREAD)
+    // The startup anti-aliasing check survives the same panic on the thread that builds the
+    // viewport pipelines (#35617).
+    let released = matches!(thread, Some(LOST_DEVICE_THREAD | PIPELINES_THREAD))
         && location.contains("wgpu_core.rs")
         && message.starts_with("Error in Device::poll:")
         && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
@@ -871,6 +896,9 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
 
 /// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
 const LOST_DEVICE_THREAD: &str = "lost device";
+
+/// The name of `viewport-gpu`'s thread that builds the pipelines and runs the startup check.
+const PIPELINES_THREAD: &str = "viewport pipelines";
 
 /// Marks a command running on this thread; panics inside it wait for [`command_done`].
 pub(crate) struct Scope(bool);

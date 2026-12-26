@@ -158,6 +158,41 @@ fn saving_keeps_fields_and_sections_this_version_doesnt_know() {
 }
 
 #[test]
+fn older_edits_keep_identification_on_the_same_output_without_a_finish() {
+    use crate::component_color::Tint;
+    let mut d = design();
+    let pad = d.features[1].id;
+    d.features[1].body_names = vec!["Stock".into()];
+    d.appearances.bodies.insert("Stock".into(), crate::appearance::Look::custom([30, 40, 50], 1.));
+    let grey = Tint { color: [130; 3], uniform: false };
+    d.identification.bodies.insert("Stock".into(), grey);
+    d.identification.features.insert(pad, [200, 30, 30]);
+
+    // Run the compatibility writer with exactly the fields the earlier reader understood.
+    let file = saved(&d);
+    let mut known = file.clone();
+    known.as_object_mut().unwrap().remove("identification").unwrap();
+    let mut foreign = super::NewerFile::default();
+    foreign.compare(&file, &known, "newer_file_feature", &[]);
+    for rename in [false, true] {
+        let mut old = Document::from_json(&known.to_string()).unwrap();
+        old.appearances.bodies.clear();
+        if rename {
+            old.features[1].body_names[0] = "Plate".into();
+            let other = old.add_feature(extrude(old.features[0].id), Some("Other")).unwrap();
+            old.feature_mut(other).unwrap().body_names = vec!["Stock".into()];
+        }
+        let mut edited = saved(&old);
+        assert!(edited.get("appearances").is_none());
+        assert!(foreign.restore_into(&mut edited).is_empty());
+        let reopened = Document::from_json(&edited.to_string()).unwrap();
+        assert_eq!(reopened.identification_body(if rename { "Plate" } else { "Stock" }), Some(grey));
+        assert_eq!(reopened.identification_body("Stock"), (!rename).then_some(grey));
+        assert_eq!(reopened.identification_feature(pad).unwrap().color, [200, 30, 30]);
+    }
+}
+
+#[test]
 fn a_section_that_doesnt_read_is_left_out_named_and_kept() {
     let mut file = saved(&design());
     file["format"] = json!(newer());
@@ -180,6 +215,19 @@ fn a_parameter_that_doesnt_read_is_left_out_named_and_kept() {
     assert!(opened.newer_file.as_ref().unwrap().not_understood.iter().any(|what| what.contains("`future`")));
     let names: Vec<_> = saved(&opened)["params"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
     assert!(names.contains(&json!("future")) && names.contains(&json!("depth")), "{names:?}");
+}
+
+/// A part's name is left out of the comparison only where this build reads the part.
+#[test]
+fn a_part_named_where_this_version_doesnt_read_it_is_kept() {
+    let mut file = saved(&design());
+    file["format"] = json!(newer());
+    file["features"][1]["records_blob"] = json!("blobs/1.records");
+    file["features"][1]["complex_blob"] = json!("blobs/2.complex");
+    let opened = Document::from_json(&file.to_string()).unwrap();
+    let said = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert_eq!(*said, ["field `features[Pad].complex_blob`", "field `features[Pad].records_blob`"]);
+    assert_eq!(saved(&opened)["features"][1], file["features"][1]);
 }
 
 #[test]
@@ -211,12 +259,18 @@ fn a_feature_this_version_reads_wrongly_is_kept_whole() {
 #[test]
 fn what_truly_cant_be_read_says_why() {
     for (text, says) in [
-        ("not json", "HDR resource admission"),
+        ("not json", "not a SolidCraft design: expected"),
+        ("", "not a SolidCraft design: EOF while parsing"),
+        ("{\"format\":\"solidcraft/70\",\"name\":\"cut sho", "not a SolidCraft design: EOF while parsing"),
+        // Cut short after a value the typed budget read already refuses (`null` and `3` are no render):
+        // still a text that ends early, not a refusal of the resource budgets.
+        ("{\"render\":null", "not a SolidCraft design: EOF while parsing"),
+        ("{\"render\":3", "not a SolidCraft design: EOF while parsing"),
         ("{\"format\":\"solidcraft/0\",\"name\":\"x\"}", "format 0"),
         ("{\"format\":\"someone-else/9\"}", "not a SolidCraft design (format `someone-else/9`)"),
     ] {
         let why = Document::from_json(text).unwrap_err().to_string();
-        assert!(why.contains(says), "{text}: {why}");
+        assert!(why.contains(says) && !why.contains("admission"), "{text}: {why}");
     }
     // Two features of one id are damage whatever build saved them.
     let mut file = saved(&design());

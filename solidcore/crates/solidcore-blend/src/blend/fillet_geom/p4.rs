@@ -2376,6 +2376,39 @@ impl FilletBrep {
         )
     }
 
+    /// The rails and their UV curves already end at the processed vertices.
+    /// A rail can snap to a knot independently of its mate. Bound the surface
+    /// by both finished intervals without trimming one rail to the other's end.
+    pub(super) fn trim_crossed_surface(&mut self, k: &Kernel, g: FilletGeomId) -> Result<()> {
+        let span = |side| -> Result<Extent1d> {
+            let rail = self
+                .geom(g)?
+                .rail(side)
+                .ok_or_else(|| no_rail(OP_FACE, g, side))?;
+            let curve = self
+                .brep()
+                .edge(rail)?
+                .curve
+                .as_ref()
+                .ok_or_else(|| edge_without_curve(OP_FACE, rail))?;
+            Ok(curve.natural_interval())
+        };
+        let (left, right) = (span(0)?, span(1)?);
+        let surface = self
+            .geom_mut(g)?
+            .fillet_surface_mut(None)?
+            .ok_or_else(|| SolidError::blend_solver(OP_FACE, no_surface(g)))?;
+        let mut domain = surface.natural_uv_domain_with_nurb(k)?;
+        // Both rails must still share a span on this surface.
+        let u = domain.u_interval();
+        let left = u.intersect(&left)?;
+        let right = u.intersect(&right)?;
+        left.intersect(&right)?;
+        let u = left.union(&right);
+        domain.set_u_interval(&u);
+        surface.trim_with_domain(k, &mut domain)
+    }
+
     #[allow(clippy::too_many_lines)] // one upstream routine
     fn make_face_brep_resolved<'s>(
         &mut self,
@@ -2387,6 +2420,14 @@ impl FilletBrep {
         surface_backend: FaceSurfaceBackend,
     ) -> Result<()> {
         // check state - must have a FilletSurface
+        // A trace between crossed seams can continue around the other side
+        // of the supports. Cap at the trimmed rail ends, never at
+        // the far end of that continuation.
+        if let Some(id) = self.geom(g)?.fillet_solver() {
+            if resolve(id, OP_FACE)?.crossed_seams.is_some() {
+                self.trim_crossed_surface(k, g)?;
+            }
+        }
         let uv_domain = self
             .geom(g)?
             .fillet_surface(None)?

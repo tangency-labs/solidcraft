@@ -153,6 +153,9 @@ pub struct ConfigConfigureParams {
     #[serde(default, deserialize_with = "folder_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "folder_keys_schema")]
     pub folders: Option<Vec<FolderKey>>,
+    /// Welds whose suppression to configure, each by the id weld.create returned. At most 500.
+    #[serde(default)]
+    pub welds: Option<Vec<u64>>,
 }
 
 /// Add a column to the configuration table, or delete one: give exactly one of `param`,
@@ -197,6 +200,9 @@ pub struct ConfigColumnParams {
     #[serde(default, deserialize_with = "some_folder_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FolderKey")]
     pub folder: Option<FolderKey>,
+    /// A weld, by the id weld.create returned: whether each row suppresses it (#24180 W36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weld: Option<u64>,
     /// Delete the column instead of adding it. Default: false.
     #[serde(default)]
     pub delete: Option<bool>,
@@ -621,10 +627,11 @@ fn target_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 /// `config.column` takes exactly one target, as the handler counts them. (A target given as
 /// `null` counts, and its reader refuses it.)
 fn exactly_one_target(schema: &mut Schema) {
-    let one: Vec<Value> = ["param", "feature", "joint", "occurrence", "material", "appearance", "component_appearance", "face_appearance", "folder"]
-        .iter()
-        .map(|key| serde_json::json!({"required": [key]}))
-        .collect();
+    let one: Vec<Value> =
+        ["param", "feature", "joint", "occurrence", "material", "appearance", "component_appearance", "face_appearance", "folder", "weld"]
+            .iter()
+            .map(|key| serde_json::json!({"required": [key]}))
+            .collect();
     schema.insert("oneOf".into(), Value::Array(one));
 }
 
@@ -858,6 +865,11 @@ pub struct ConfigTableRow {
     /// What went wrong the last time it was built in this session.
     #[serde(flatten)]
     pub problems: RowProblems,
+    /// Not built since the design or this row's cells last changed, so its problems may be out
+    /// of date; `config.rebuild_all`, `config.preview` or `config.activate` clears it. Left out
+    /// when false, as for every row of a design opened and not changed since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 /// What a configuration row's rebuild left wrong, `<name>: <message>` each, from the last time
