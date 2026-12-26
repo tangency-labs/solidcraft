@@ -7,12 +7,13 @@
 //! A loop that ran entirely along deleted faces is dropped for a hole's rim or a boss's
 //! footprint, or restored at the moved corners for a face enclosed by rounds. A corner on the
 //! gap moves to where its planes meet the neighbours across the gap (a fillet's tangent points
-//! go to the sharp corner), and the stretch of loop that bordered deleted faces closes with a
-//! straight edge between the moved corners. A corner left on one neighbour only, with nowhere
-//! to move (the apex of a V notch or groove), drops out of that edge. Where the gap is left
-//! between neighbours on one plane, that plane extends across it: the region is filled and the
-//! faces on the plane become one. If the planes cannot close the gap, a chain of curved fillet
-//! faces can also be taken off together where the kernel can restore their sharp edges, and a
+//! go to the sharp corner; the nearest such corner, or, for rounds alone that it does not close,
+//! the one where the faces beside the rounds meet, [`flanks`]), and the stretch of loop that
+//! bordered deleted faces closes with a straight edge between the moved corners. A corner left on
+//! one neighbour only, with nowhere to move (the apex of a V notch or groove), drops out of that
+//! edge. Where the gap is left between neighbours on one plane, that plane extends across it: the
+//! region is filled and the faces on the plane become one. If the planes cannot close the gap, a
+//! chain of curved fillet faces can also be taken off together where the kernel can restore their sharp edges, and a
 //! flat face whose curved neighbour cannot move (a top between a groove's wall and a round or
 //! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet. So
 //! does a round that fillet removal cannot take (the middle of a tangent chain of rounds, whose
@@ -1306,8 +1307,8 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
             None => Err(refused()),
         };
     }
-    match guard("delete face", || heal(gap?, &rec, &del, &BTreeSet::new(), size, body)) {
-        Err(e @ KernelError::Invalid(_)) if round_chain(&rec, &del) => delete_fillet_chain(body, &del)?.ok_or(e),
+    let closed = match guard("delete face", || heal(gap?, &rec, &del, &BTreeSet::new(), size, body)) {
+        Err(e @ KernelError::Invalid(_)) if round_chain(&rec, &del) => delete_fillet_chain(body, &del).and_then(|healed| healed.ok_or(e)),
         // One round the healer cannot close (an upright round in a pocket's corner whose
         // foot ends on the bottom round, that round's arc on the wall running on round its
         // circle to the sharp corner): fillet removal, its refusal leaving the healer's.
@@ -1316,8 +1317,67 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
             Err(stop) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(stop),
             _ => Err(e),
         },
-        outcome => outcome?,
+        outcome => outcome.flatten(),
+    };
+    match closed {
+        Err(e) if !matches!(e, KernelError::Internal(_)) && !stopped() => heal_to_flanks(body, &rec, &del, size)?.ok_or(e),
+        closed => closed,
     }
+}
+
+/// The planar heal of a pick of rounds alone ([`all_rounds`]) between flat faces, each gap corner
+/// where the faces on either side of the rounds meet ([`flanks`]), for a pick the nearest corners
+/// do not close. The nearest corner is a wrong one where a pocket or boss is no deeper than twice
+/// the round of its floor or top, or no wider than twice its corner rounds (#38568): its walls'
+/// feet went to their other end, and the grown pick then took the walls as emptied
+/// ([`Growth::Emptied`]). A round removed always leaves the faces beside it larger, so those
+/// corners are the pick's own answer. That does not hold for a flat face: a pick with a chamfer, a
+/// wall or a floor in it, or one that leaves a curved face beside the gap, is not healed here and
+/// goes on as it did (a wall under a chamfer has the outline of a chamfer, and would be taken off
+/// as one instead of with its pocket). `None` for those, where no corner goes elsewhere than to
+/// the nearest, or where the heal or its check refuses; a stop is passed on.
+fn heal_to_flanks(body: &Body, rec: &Brep, del: &BTreeSet<usize>, size: f64) -> Result<Option<Body>> {
+    let healed = guard("delete face", || {
+        if !all_rounds(body, rec, del)? {
+            return Ok(None);
+        }
+        let gap = Gap::solve(rec, del, size, body, Corners::Flanks)?;
+        if !gap.off_nearest || !gap.neighbours.iter().all(|f| gap.planes.contains_key(f)) {
+            return Ok(None);
+        }
+        heal(gap, rec, del, &BTreeSet::new(), size, body)?.map(Some)
+    });
+    match healed {
+        Err(e) if !stopped() => {
+            log::debug!("delete_faces: closing at the corners beside the rounds failed: {e}");
+            Ok(None)
+        }
+        healed => healed,
+    }
+}
+
+/// Whether every face of `del` is a round: curved, and running on smoothly
+/// ([`crate::blend::smooth_joins`]) across two or more of its edges into faces on other surfaces.
+/// A hole's or a post's wall meets the faces beside it at a corner, and a piece of a split wall
+/// runs on into its own surface alone.
+fn all_rounds(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<bool> {
+    let tol = (body.size().max(1e-9) * 1e-7).max(1e-9) * 100.0;
+    for &f in del {
+        let own = surf_of(rec, f);
+        if matches!(own, Some(Surf::Plane { .. })) {
+            return Ok(false);
+        }
+        let other = |g: usize| g != f && !matches!((&own, surf_of(rec, g)), (Some(a), Some(b)) if a.same(&b, tol));
+        let edges: Vec<usize> = crate::offset::face_edges(rec, f)
+            .into_iter()
+            .map(|e| e as usize)
+            .filter(|&e| rec.edges.get(e).is_some_and(|x| faces_of(x).into_iter().any(other)))
+            .collect();
+        if crate::blend::smooth_joins(body, &edges)?.into_iter().filter(|smooth| *smooth).count() < 2 {
+            return Ok(false);
+        }
+    }
+    Ok(!del.is_empty())
 }
 
 /// Deleted faces that are pieces of split planar faces, each joined (through other deleted pieces
@@ -2879,8 +2939,11 @@ struct Gap {
     /// round goes they stretch past the mitre to the planes it ran along, which cut them at a
     /// slant: their closing edges there are those planes' sections of them.
     mitred: BTreeMap<usize, Wrap>,
-    /// Where each gap vertex goes: the nearest corner on all of its remaining planes.
+    /// Where each gap vertex goes: a corner on all of its remaining planes, the nearest or the one
+    /// beside the rounds ([`Corners`]).
     moved: HashMap<u32, Vec3>,
+    /// Whether a gap vertex goes elsewhere than to the nearest corner.
+    off_nearest: bool,
     /// For a gap corner that stays, where the corners at the other end of its gap edges along a
     /// stretching cone go: a plane's closing edge from it reaches up to them.
     slides: HashMap<u32, Vec<Vec3>>,
@@ -2896,8 +2959,85 @@ struct Gap {
     stuck: Option<usize>,
 }
 
+/// Which corner a gap vertex goes to where several lie on all of its remaining planes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Corners {
+    /// The nearest.
+    Nearest,
+    /// The one where the faces on either side of the deleted rounds meet ([`flanks`]), the nearest
+    /// where that names none. Only for a pick of rounds ([`heal_to_flanks`]).
+    Flanks,
+}
+
+/// Per vertex on the outline of a flat neighbour, that face and the faces its outline runs along
+/// before and after the vertex once the deleted rounds are gone: the face across a kept edge, or
+/// the face on the far side of a deleted round ([`far_side`]). An edge along a deleted round with
+/// no such side (a corner patch, a round's end) shrinks to the corner of the two sides around it,
+/// so it is passed over. The three faces meet at the vertex's sharp corner.
+fn flanks(
+    asm: &Assembly,
+    efaces: &HashMap<u32, Vec<usize>>,
+    del: &BTreeSet<usize>,
+    neighbours: &BTreeSet<usize>,
+    planes: &HashMap<usize, (Vec3, f64)>,
+) -> HashMap<u32, Vec<[usize; 3]>> {
+    let mut found: HashMap<u32, Vec<[usize; 3]>> = HashMap::new();
+    for f in neighbours.iter().copied().filter(|f| planes.contains_key(f)) {
+        let Some(face) = asm.faces.get(f).and_then(Option::as_ref) else { continue };
+        let mut across: HashMap<usize, Option<usize>> = HashMap::new();
+        for l in &face.loops {
+            // The sides in loop order, each with the index of its edge.
+            let mut sides: Vec<(usize, usize)> = Vec::new();
+            for (k, u) in l.iter().enumerate() {
+                let Some(fs) = efaces.get(&u.edge) else { continue };
+                let side = match fs.iter().find(|g| del.contains(g)) {
+                    Some(&d) => *across.entry(d).or_insert_with(|| far_side(asm, efaces, del, d, f)),
+                    None => fs.iter().copied().find(|g| *g != f),
+                };
+                sides.extend(side.map(|g| (k, g)));
+            }
+            for (k, u) in l.iter().enumerate() {
+                let Some((v, _)) = asm.ends(u) else { continue };
+                // The loop is closed: past its last side comes the first.
+                let i = sides.partition_point(|(j, _)| *j < k);
+                let after = sides.get(i).or(sides.first());
+                let before = i.checked_sub(1).and_then(|i| sides.get(i)).or(sides.last());
+                if let (Some(&(_, a)), Some(&(_, b))) = (before, after)
+                    && a != b
+                {
+                    found.entry(v).or_default().push([f, a, b]);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The kept face on the far side of deleted round `d` from its neighbour `f`: the one face across
+/// `d`'s edges that touch no edge it shares with `f`. That is a round's other support where `f` is
+/// one of the two (its ends touch both); a flat face between two others reads the same, so only a
+/// pick of rounds asks ([`all_rounds`]). `None` where there is none or more than one, or it is
+/// deleted too.
+fn far_side(asm: &Assembly, efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, d: usize, f: usize) -> Option<usize> {
+    let [l] = &asm.faces.get(d)?.as_ref()?.loops[..] else { return None };
+    let across = |u: &AUse| efaces.get(&u.edge).and_then(|fs| fs.iter().copied().find(|g| *g != d));
+    let near: HashSet<u32> = l.iter().filter(|u| across(u) == Some(f)).filter_map(|u| asm.ends(u)).flat_map(|(a, b)| [a, b]).collect();
+    let far: BTreeSet<Option<usize>> =
+        l.iter().filter(|u| asm.ends(u).is_some_and(|(a, b)| !near.contains(&a) && !near.contains(&b))).map(across).collect();
+    let mut far = far.into_iter();
+    match (far.next(), far.next()) {
+        (Some(Some(g)), None) if !del.contains(&g) => Some(g),
+        _ => None,
+    }
+}
+
 impl Gap {
+    /// The gap closed at the nearest corners.
     fn new(rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> Result<Gap> {
+        Gap::solve(rec, del, size, body, Corners::Nearest)
+    }
+
+    fn solve(rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body, pick: Corners) -> Result<Gap> {
         let mut asm = Assembly::keeping_vertex_loops(rec)?;
         // Edge and vertex → faces.
         let mut efaces: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -3096,6 +3236,11 @@ impl Gap {
                 _ => None,
             })
         };
+        let sides = match pick {
+            Corners::Nearest => HashMap::new(),
+            Corners::Flanks => flanks(&asm, &efaces, del, &neighbours, &planes),
+        };
+        let mut off_nearest = false;
         for v in &gap_vertices {
             let Some(fs) = vfaces.get(v) else { continue };
             let keep: Vec<usize> = fs.iter().copied().filter(|x| !del.contains(x)).collect();
@@ -3166,9 +3311,17 @@ impl Gap {
                     .collect();
                 fits = cone::corners_ahead(p, &fits, &pts);
             }
-            let best = fits.iter().min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
-            if let Some(c) = best {
-                moved.insert(*v, *c);
+            let nearest = fits.iter().copied().min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
+            let flank = sides
+                .get(v)
+                .into_iter()
+                .flatten()
+                .filter_map(|[f, a, b]| corner_of(kept_plane(*f)?, kept_plane(*a)?, kept_plane(*b)?))
+                .filter(|c| near_gap.contains(*c) && keep.iter().all(|x| on(*c, *x)))
+                .min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
+            if let Some(c) = flank.or(nearest) {
+                off_nearest |= nearest.is_none_or(|n| n.dist(c) > size * 1e-6);
+                moved.insert(*v, c);
             } else if keep.iter().any(stretches) {
                 untaken.extend(keep.iter().copied().filter(stretches));
             } else if keep.len() == 1 {
@@ -3289,7 +3442,24 @@ impl Gap {
                 untaken.insert(m);
             }
         }
-        Ok(Gap { asm, efaces, neighbours, planes, kept_whole, wraps, movers, cones, mitred, moved, slides, dropped, merged_into, untaken, stuck })
+        Ok(Gap {
+            asm,
+            efaces,
+            neighbours,
+            planes,
+            kept_whole,
+            wraps,
+            movers,
+            cones,
+            mitred,
+            moved,
+            off_nearest,
+            slides,
+            dropped,
+            merged_into,
+            untaken,
+            stuck,
+        })
     }
 
     /// The planar neighbours the solve shrinks to nothing: every loop had three or more distinct

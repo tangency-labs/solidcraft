@@ -727,6 +727,173 @@ fn a_pick_that_heals_alone_adds_no_faces() {
     assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
 }
 
+/// The faces of `body` that `keep` takes, given each one's point and normal (`None`: a curved
+/// face), deleted in one step; the number of faces the delete added to the pick.
+fn delete_where(s: &mut Session, body: &str, keep: impl Fn([f64; 3], Option<[f64; 3]>) -> bool) -> usize {
+    let listed = run(s, "model.faces", json!({"body": body}));
+    let xyz = |v: &Value| v.as_array().map(|_| [0, 1, 2].map(|k| v[k].as_f64().unwrap_or(f64::NAN)));
+    let picked = |f: &&Value| keep(xyz(&f["point"]).unwrap_or([f64::NAN; 3]), xyz(&f["plane_normal"]));
+    let picks: Vec<Value> = listed["faces"].as_array().into_iter().flatten().filter(picked).map(|f| f["point"].clone()).collect();
+    assert!(!picks.is_empty(), "{listed}");
+    let r = run(s, "face.delete", json!({"body": body, "faces": picks}));
+    let id = r["feature"].as_u64().unwrap();
+    s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|g| g.faces.len())).unwrap_or(0)
+}
+
+/// Every curved face of `body` (its rounds) deleted in one step, which adds no face to the pick.
+fn delete_rounds(s: &mut Session, body: &str) {
+    assert_eq!(delete_where(s, body, |_, normal| normal.is_none()), 0, "only the picked faces go");
+}
+
+/// The body is closed, of `volume` and with `count` faces.
+fn is_sharp(s: &mut Session, body: &str, volume: f64, count: usize, what: &str) {
+    let measured = run(s, "inspect.measure", json!({"bodies": [body]}));
+    let of = &measured["bodies"][0];
+    assert_eq!(of["closed"], json!(true), "{what}: {measured}");
+    let got = of["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!((got - volume).abs() < 1e-6 * volume, "{what}: {got}, want {volume}");
+    assert_eq!(faces(s, body), count, "{what}");
+}
+
+/// #38568: a 102 x 82 x 22 block with a 48 x 78 pocket 20 deep, one wall of it only `low` high
+/// with a 2 wide ledge on it. The wall's two R6 corner rounds and the R3 round of the floor go
+/// together and leave the sharp pocket: 102 * 82 * 22 - 48 * 78 * 20 - 2 * 78 * (20 - low), the
+/// block's 6 faces, the pocket's floor, 4 walls and ledge, and the wall over the ledge. Up to
+/// twice the floor's round (6) the whole pocket was filled to the ledge, the low wall and the
+/// floor deleted with the rounds.
+#[test]
+fn a_pockets_corner_and_floor_rounds_come_off_together_beside_a_low_wall() {
+    for low in [4.0, 6.0, 8.0] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 102, "width": 82, "height": 22, "corner": [-1, -1, -2], "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 48, "width": 78, "height": 21, "corner": [1, 1, 0], "operation": "cut", "targets": ["Part"]}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 78, "height": 21, "corner": [49, 1, low], "operation": "cut", "targets": ["Part"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[49, 1, low / 2.0], [49, 79, low / 2.0]], "radius": 6, "body": "Part"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[49, 39, 0]], "radius": 3, "body": "Part"}));
+        delete_rounds(&mut s, "Part");
+        let sharp = 102.0 * 82.0 * 22.0 - 48.0 * 78.0 * 20.0 - 2.0 * 78.0 * (20.0 - low);
+        is_sharp(&mut s, "Part", sharp, 13, &format!("low wall {low}"));
+    }
+}
+
+/// The same with no low wall (#38568): a 48 x 78 pocket in a 68 x 98 block 10 thick under it, or
+/// a 48 x 78 boss on a 68 x 98 x 10 plate, 3.5 or 5 deep or high, with R6 corners and R3 round its
+/// floor or top. The rounds go together and leave the sharp pocket or boss, 11 faces. The whole
+/// pocket was filled, the whole boss taken away.
+#[test]
+fn the_rounds_of_a_shallow_pocket_or_boss_come_off_and_leave_it() {
+    let (plate, inside) = (68.0 * 98.0, 48.0 * 78.0);
+    for h in [3.5, 5.0] {
+        for boss in [false, true] {
+            let mut s = crate::session();
+            // The pocket's floor or the boss's top is at z = 0.
+            let (sharp, mid) = if boss { (plate * 10.0 + inside * h, -h / 2.0) } else { (plate * (10.0 + h) - inside * h, h / 2.0) };
+            if boss {
+                run(&mut s, "solid.box", json!({"length": 68, "width": 98, "height": 10, "corner": [-10, -10, -10.0 - h], "body_name": "Part"}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 48, "width": 78, "height": h, "corner": [0, 0, -h], "operation": "join", "targets": ["Part"]}),
+                );
+            } else {
+                run(&mut s, "solid.box", json!({"length": 68, "width": 98, "height": 10.0 + h, "corner": [-10, -10, -10], "body_name": "Part"}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 48, "width": 78, "height": h + 1.0, "corner": [0, 0, 0], "operation": "cut", "targets": ["Part"]}),
+                );
+            }
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 0, mid], [48, 0, mid], [48, 78, mid], [0, 78, mid]], "radius": 6, "body": "Part"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[48, 39, 0]], "radius": 3, "body": "Part"}));
+            delete_rounds(&mut s, "Part");
+            is_sharp(&mut s, "Part", sharp, 11, &format!("boss {boss}, {h}"));
+        }
+    }
+}
+
+/// A slot 10 wide, narrower than twice the R6 corner rounds at its one rounded end, 78 long and
+/// 20 deep in a 30 x 98 x 30 block, with an R3 round at that end's floor (#38568): the sharp slot,
+/// 30 * 98 * 30 - 10 * 78 * 20, where the slot was filled.
+#[test]
+fn the_rounds_of_a_pocket_narrower_than_two_corner_rounds_come_off_and_leave_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 98, "height": 30, "corner": [-10, -10, -10], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 78, "height": 21, "corner": [0, 0, 0], "operation": "cut", "targets": ["Part"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 10], [10, 78, 10]], "radius": 6, "body": "Part"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 39, 0]], "radius": 3, "body": "Part"}));
+    delete_rounds(&mut s, "Part");
+    is_sharp(&mut s, "Part", 30.0 * 98.0 * 30.0 - 10.0 * 78.0 * 20.0, 11, "slot");
+}
+
+/// Every face of a shallow rounded pocket picked, walls and floor too, still fills it: the plain
+/// block, 68 x 98 x 15.
+#[test]
+fn a_shallow_rounded_pocket_picked_whole_is_still_filled() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 68, "width": 98, "height": 15, "corner": [-10, -10, -10], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 48, "width": 78, "height": 6, "corner": [0, 0, 0], "operation": "cut", "targets": ["Part"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 2.5], [48, 0, 2.5], [48, 78, 2.5], [0, 78, 2.5]], "radius": 6, "body": "Part"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[48, 39, 0]], "radius": 3, "body": "Part"}));
+    // The pocket's faces are those with a point off the block's own planes.
+    let on_block = |p: [f64; 3]| [(0, -10.0), (0, 58.0), (1, -10.0), (1, 88.0), (2, -10.0), (2, 5.0)].iter().any(|(k, d)| (p[*k] - d).abs() < 1e-9);
+    assert_eq!(faces(&s, "Part"), 6 + 4 + 1 + 4 + 8, "the block, the pocket's walls, floor, corner rounds and floor rounds");
+    delete_where(&mut s, "Part", |p, _| !on_block(p));
+    is_sharp(&mut s, "Part", 68.0 * 98.0 * 15.0, 6, "filled");
+}
+
+/// A flat face in the pick keeps it a pick of the pocket or boss (#38568): a wall or a floor
+/// between two chamfers that stay has the outline of a chamfer, but is not taken off as one. On a
+/// 108 x 138 block or plate with 30 under a pocket or boss of 48 x 78 x 20, the picked faces take
+/// the rest along: the plain block, 108 * 138 * 50, or plate, 108 * 138 * 30.
+#[test]
+fn a_pick_with_a_wall_or_a_floor_in_it_takes_the_whole_chamfered_pocket_or_boss() {
+    // Which faces of the 48 x 78 pocket or boss are picked, its floor or top at z = 0.
+    let of_it = |p: [f64; 3]| (-1e-6..=48.0 + 1e-6).contains(&p[0]) && (-1e-6..=78.0 + 1e-6).contains(&p[1]);
+    let upright = |n: [f64; 3]| n[2].abs() < 1e-9;
+    let square = |n: [f64; 3]| n.iter().any(|c| c.abs() > 1.0 - 1e-9);
+    // (what, boss, corners chamfered 6, floor or top chamfered 3, walls picked, corners picked, floor picked)
+    let cases = [
+        ("a boss's walls and top", true, false, true, true, false, true),
+        ("a pocket's walls and floor", false, false, true, true, false, true),
+        ("a pocket's floor and corner chamfers", false, true, true, false, true, true),
+        ("a pocket's four walls", false, true, false, true, false, false),
+    ];
+    for (what, boss, corners, foot, walls, corner_picks, floor) in cases {
+        let mut s = crate::session();
+        let mid = if boss { -10.0 } else { 10.0 };
+        if boss {
+            run(&mut s, "solid.box", json!({"length": 108, "width": 138, "height": 30, "corner": [-30, -30, -50], "body_name": "Part"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 48, "width": 78, "height": 20, "corner": [0, 0, -20], "operation": "join", "targets": ["Part"]}),
+            );
+        } else {
+            run(&mut s, "solid.box", json!({"length": 108, "width": 138, "height": 50, "corner": [-30, -30, -30], "body_name": "Part"}));
+            run(&mut s, "solid.box", json!({"length": 48, "width": 78, "height": 21, "corner": [0, 0, 0], "operation": "cut", "targets": ["Part"]}));
+        }
+        if corners {
+            run(&mut s, "solid.chamfer", json!({"edges": [[0, 0, mid], [48, 0, mid], [48, 78, mid], [0, 78, mid]], "distance": 6, "body": "Part"}));
+        }
+        if foot {
+            let mut edges = vec![[48, 39, 0], [0, 39, 0], [24, 0, 0], [24, 78, 0]];
+            if corners {
+                edges.extend([[3, 3, 0], [45, 3, 0], [45, 75, 0], [3, 75, 0]]);
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 3, "body": "Part"}));
+        }
+        let added = delete_where(&mut s, "Part", |p, n| {
+            n.is_some_and(|n| {
+                let wall = upright(n) && square(n);
+                let corner = upright(n) && !square(n);
+                of_it(p) && (walls && wall || corner_picks && corner || floor && p[2].abs() < 1e-9 && square(n) && !wall)
+            })
+        });
+        assert!(added > 0, "{what}: the rest goes along");
+        is_sharp(&mut s, "Part", 108.0 * 138.0 * if boss { 30.0 } else { 50.0 }, 6, what);
+    }
+}
+
 /// A hex bolt head: a hexagon of circumradius 10 extruded 8, cut to a cone that is as wide as
 /// the hexagon's inner circle (radius 10 · √3 / 2) at the top, which leaves six cone faces at the
 /// corners and a round top touching all six sides. With the six faces' pick points.
