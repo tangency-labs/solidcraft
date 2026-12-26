@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("align")
         .contract(&ALIGN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names]; from: [x,y,z] | \"origin\" | {snap: vertex|edge_mid|face_center|circle_center, at: [x,y,z]} | from_face: [x,y,z] | from_plane: XY|XZ|YZ|plane name or id|{origin, normal} | from_frame: a joint origin as joint.create takes one, or {sketch, point|curve}; to, to_face, to_plane, to_frame: the same (a plane or frame is found again when the design changes: the bodies follow it); a face or face_center faces along its normal, a circle_center along its axis out of its body, a plane or frame along its normal or z, a point, vertex or edge_mid no way; flip?: bool (two facing sides meet, or point the same way; one: flip turns the bodies half round about an axis square to its way; none: flip refused); match_axes?: [tx, ty, tz, rx, ry, rz] (six booleans to match both frames along selected local directions of the From frame); axes?: [x, y, z] (two points only: the world axes the move keeps); angle?: expr (a turn about the target's direction); coaxial?: bool (two round sides, circle_center snaps or frames: the bodies come onto the target's axis, turning the least way, and keep their place along it)", feature_common_doc!())),
+        .params(concat!("bodies: [names]; from: [x,y,z] | \"origin\" | {snap: vertex|edge_mid|face_center|circle_center, at: [x,y,z]} | from_face: [x,y,z] | from_plane: XY|XZ|YZ|plane name or id|{origin, normal} | from_frame: a joint origin as joint.create takes one, {sketch, point|curve} or {construct_point: name or id}; to, to_face, to_plane, to_frame: the same (a plane or frame is found again when the design changes: the bodies follow it); a face or face_center faces along its normal, a circle_center along its axis out of its body, a plane or frame along its normal or z, a point, vertex or edge_mid no way; flip?: bool (two facing sides meet, or point the same way; one: flip turns the bodies half round about an axis square to its way; none: flip refused); match_axes?: [tx, ty, tz, rx, ry, rz] (six booleans to match both frames along selected local directions of the From frame); axes?: [x, y, z] (two points only: the world axes the move keeps); angle?: expr (a turn about the target's direction); coaxial?: bool (two round sides, circle_center snaps or frames: the bodies come onto the target's axis, turning the least way, and keep their place along it)", feature_common_doc!())),
     CommandSpec::new("solid.remove", "Remove", crate::checked!("solid.remove", remove)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("delete")
@@ -1349,9 +1349,19 @@ pub(crate) fn frame_axes_match(p: &Value, cmd: &str) -> Result<Option<[bool; 6]>
     Ok(Some(axes))
 }
 
-/// An Align side's frame (#6257), `<key>_frame`: a joint origin as `joint.create` takes one, or a
-/// sketch point or the centre of a sketch circle, arc or ellipse (`{sketch, point|curve}`), on the
-/// moved bodies' component (all of them on one, placed once). It takes the place of `<key>`,
+/// The construction point of an Align `{construct_point}` frame, by its id or name. `None` when it
+/// is not text.
+pub(crate) fn construct_frame_key(v: &Value) -> Option<&str> {
+    str_(v, "construct_point").map(str::trim).filter(|n| !n.is_empty())
+}
+
+/// What a `{construct_point}` frame that names no point says after its key.
+pub(crate) const CONSTRUCT_FRAME: &str = "`construct_point` must be a construction point's id or name";
+
+/// An Align side's frame (#6257), `<key>_frame`: a joint origin as `joint.create` takes one, a
+/// sketch point or the centre of a sketch circle, arc or ellipse (`{sketch, point|curve}`), or a
+/// construction point (`{construct_point}`, #39319), on the moved bodies' component (all of them
+/// on one, placed once). It takes the place of `<key>`,
 /// `<key>_face` and `<key>_plane`, and is checked to resolve now.
 fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<Option<AlignFrame>> {
     let cmd = "solid.align";
@@ -1370,6 +1380,13 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
                 None => return Err(bad(cmd, format!("`{fk}`: a sketch frame takes `point` or `curve` (an id of 1 to {MAX_SKETCH_ID} characters)"))),
             };
             (frame, s.doc.feature(sketch).map_or(0, |f| f.component))
+        }
+        None if v.get("construct_point").is_some() => {
+            let key = construct_frame_key(v).ok_or_else(|| bad(cmd, format!("`{fk}`: {CONSTRUCT_FRAME}")))?;
+            let point = super::construct::construction_feature(s, key, "construction point", cmd)?
+                .filter(|f| matches!(f.kind, FeatureKind::ConstructionPoint { .. }))
+                .ok_or_else(|| bad(cmd, format!("`{fk}`: no construction point `{key}`")))?;
+            (AlignFrame::ConstructionPoint { feature: point.id.into() }, point.component)
         }
         None => {
             // On its part, in the part's own coordinates: the same in every copy of a

@@ -10464,7 +10464,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         return;
     }
     // Oriented frame picks remember the face that supplied the point (#11476).
-    let snaps = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::takes_snaps(d) || crate::dialogs_align::frames::picking(d));
+    let snaps = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::takes_snaps(d) || crate::pick_frame::picking(d));
     let mut from_face = crate::dialogs_assembly::face_point_source(app, snaps, &sel);
     let Some(mut d) = app.dialog.take() else { return };
     let mut sel = sel;

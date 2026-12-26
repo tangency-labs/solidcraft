@@ -4178,6 +4178,57 @@ fn align_by_frames_follows_its_target() {
     assert!(r.model.results.iter().any(|x| x.error.as_deref().is_some_and(|e| e.contains("degenerate"))), "the Align reports its frame");
 }
 
+/// A construction point is a frame whose z is its component's Z: the bodies follow it when it
+/// moves, in the saved design too (#39319).
+#[test]
+fn align_follows_a_construction_point() {
+    // B is 10 x 20 x 10 at (50, 0, 20). Construction point C is on the sketch point (20, X), D at
+    // (0, 0, 5).
+    let target = || {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "X", "expression": "0 mm"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [50, 0, 20], "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.point", json!({"point": [20, "X"], "id": "p"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "S", "point": "p"}, "name": "C"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [0, 0, 5]}, "name": "D"}));
+        s
+    };
+    let bottom = json!({"face": [55, 10, 20]});
+    // The bottom face (z down, centre (55, 10, 20)) onto C (z up): no turn, its centre on C.
+    let mut s = target();
+    run(&mut s, "solid.align", json!({"bodies": ["B"], "from_frame": bottom, "to_frame": {"construct_point": "C"}}));
+    assert_bounds(&mut s, "B", [15., -10., 0.], [25., 10., 10.]);
+    run(&mut s, "parameters.change", json!({"name": "X", "expression": "30 mm"}));
+    assert_bounds(&mut s, "B", [15., 20., 0.], [25., 40., 10.]);
+    let mut r = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_bounds(&mut r, "B", [15., 20., 0.], [25., 40., 10.]);
+    // By its id, with both frames matched: B moves by D - C = (-20, 0, 5), and by (-20, -30, 5)
+    // once C is at (20, 30, 0).
+    let mut s = target();
+    let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id.to_string();
+    let (c, d) = (id(&s, "C"), id(&s, "D"));
+    let both = json!({"from_frame": {"construct_point": c}, "to_frame": {"construct_point": d}, "flip": true});
+    let mut matched = both.clone();
+    matched["bodies"] = json!(["B"]);
+    matched["match_axes"] = json!([true, true, true, true, true, true]);
+    run(&mut s, "solid.align", matched);
+    assert_bounds(&mut s, "B", [30., 0., 25.], [40., 20., 35.]);
+    run(&mut s, "parameters.change", json!({"name": "X", "expression": "30 mm"}));
+    assert_bounds(&mut s, "B", [30., -30., 25.], [40., -10., 35.]);
+    // Refused: no such point, a construction plane, and a point of another component.
+    let mut s = target();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Up"}));
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 2, 3]}, "name": "Inner"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for (point, why) in [("Nope", "no construction point `Nope`"), ("Up", "no construction point `Up`"), ("Inner", "another component")] {
+        let e = s.execute("solid.align", &json!({"bodies": ["B"], "from_frame": bottom, "to_frame": {"construct_point": point}})).unwrap_err();
+        assert!(e.to_string().contains(why), "{point}: {e}");
+    }
+}
+
 /// A groove of 120 turns coiled round a plain cylinder is cut (#32635). The groove meets the
 /// cylinder in hundreds of short curves, and following them was stopped by a bound on the steps
 /// of all of them together, fixed for a few dozen.

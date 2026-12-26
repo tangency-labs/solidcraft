@@ -87,7 +87,7 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
         {
             return Err("the To pick is on a body that moves: pick the target on another body".into());
         }
-        return frames::command(app, d, p, *components, angle);
+        return frames::command(app, d, p, *components, &moved, angle);
     }
     // Round to round (Gabe, round 3): with both picks ends (a rim, or an end face for its rim) the
     // picked ends meet; with a side face on either, coaxial only: the part keeps its place along
@@ -139,11 +139,9 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
             (Some(sel), "plane") if key == "to" && !*components && !matches!(sel, Sel::Face { .. } | Sel::Plane { .. }) => {
                 return Err("Onto Plane takes a planar face or a plane".into());
             }
-            // A sketch point or circle is a frame whatever the snap: the bodies follow it
-            // when it moves (#6257).
-            (Some(sel @ (Sel::SketchPoint { .. } | Sel::SketchCurve { .. })), _) if !*components => {
-                p[format!("{key}_frame")] = construct_ref(app, sel)?
-            }
+            // A sketch circle is a frame whatever the snap: the bodies follow it when it moves
+            // (#6257).
+            (Some(sel @ Sel::SketchCurve { .. }), _) if !*components => p[format!("{key}_frame")] = construct_ref(app, sel)?,
             // The joint origin the Joint dialog makes of the pick, found again by name.
             (Some(sel @ (Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. })), "origin")
                 if !*components && !matches!(sel, Sel::Vertex { body, .. } if body.is_empty()) =>
@@ -167,6 +165,15 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
             (Some(Sel::Vertex { point, .. }), _) => p[key] = pt(*point),
             // A component's origin, where its placement now stands (#32392).
             (Some(Sel::ConstructionPoint { name, .. }), _) if s.origin_point(name).is_some() => p[key] = json!(s.origin_point(name).map(pt)),
+            // A sketch point (#6257) or a construction point (#39319) is a frame the bodies follow
+            // when it moves. Where the command takes no frame, it counts where it is shown.
+            (Some(sel @ (Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } | Sel::ConstructionPoint { .. })), _) => {
+                if !*components && follows_point(s, sel, &moved) {
+                    p[format!("{key}_frame")] = construct_ref(app, sel)?;
+                } else {
+                    p[key] = pt(shown_point(app, sel).ok_or(tr!("align.frame_pick"))?);
+                }
+            }
             // A plane stays a plane, so the bodies follow it when it moves.
             (Some(Sel::Plane { name, feature }), _) => p[format!("{key}_plane")] = json!(Sel::pick_key(name, *feature)),
             _ => return Err("pick faces, edges, vertices, planes or sketch points".into()),
@@ -311,7 +318,7 @@ fn is_round(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Whether edge `index` of `body` is a circle by its exact curve, whatever the display mesh draws.
-fn is_circle(s: &Session, body: &str, index: usize) -> bool {
+pub(crate) fn is_circle(s: &Session, body: &str, index: usize) -> bool {
     use solidcraft_engine::kernel;
     let st = crate::open_meshing::session_world(s);
     st.body(body).is_some_and(|b| matches!(kernel::guard("align edge circle", || Ok(kernel::edge_circle(&b.body, index))), Ok(Some(_))))
@@ -325,13 +332,41 @@ fn is_cylinder(s: &Session, body: &str, index: usize) -> bool {
     })
 }
 
+/// Whether the command takes a frame on component `on` for bodies `moved`: all of them are in it,
+/// and it is placed once.
+fn takes_frame(s: &Session, on: u64, moved: &[String]) -> bool {
+    let st = crate::open_meshing::session_world(s);
+    moved.iter().all(|m| st.body(m).map(|b| s.doc.model_body_component(b)) == Some(on))
+        && (on == 0 || s.doc.occurrences.iter().filter(|o| o.component == on).count() == 1)
+}
+
+/// Whether the bodies `moved` can follow a picked sketch or construction point: a point of a part
+/// that is placed more than once (a [`Sel::PlacedSketchPoint`] always is) has no frame.
+fn follows_point(s: &Session, sel: &Sel, moved: &[String]) -> bool {
+    let feature = match sel {
+        Sel::SketchPoint { id } => id.split_once(':').and_then(|(sketch, _)| sketch.parse().ok()),
+        Sel::ConstructionPoint { name, feature } => feature.or_else(|| s.doc.find_feature(name).map(|f| f.id)),
+        _ => None,
+    };
+    feature.and_then(|id| s.doc.feature(id)).is_some_and(|f| takes_frame(s, f.component, moved))
+}
+
+/// Where a picked sketch or construction point is shown, in the world. `None` for any other pick.
+fn shown_point(app: &SolveApp, sel: &Sel) -> Option<Vec3> {
+    let st = crate::open_meshing::session_world(&app.session);
+    match sel {
+        Sel::SketchPoint { id } => crate::canvas::sketch_point_at(app, &st, id),
+        Sel::PlacedSketchPoint { sketch, id, path } => st.placed_sketch_point(*sketch, path, id).map(|(at, _)| at),
+        Sel::ConstructionPoint { name, feature } => crate::dialogs::point_of_pick(&app.session, name, *feature),
+        _ => None,
+    }
+}
+
 /// `param` as a frame on `body`, with the placement it was picked on, when the command takes a
 /// frame there for bodies `moved`.
 fn frame_on(s: &Session, body: &str, moved: &[String], mut param: Value) -> Option<Value> {
     let st = crate::open_meshing::session_world(s);
-    let component = |name: &str| st.body(name).map(|b| s.doc.model_body_component(b));
-    let on = component(body)?;
-    if moved.iter().any(|m| component(m) != Some(on)) || (on != 0 && s.doc.occurrences.iter().filter(|o| o.component == on).count() != 1) {
+    if !takes_frame(s, st.body(body).map(|b| s.doc.model_body_component(b))?, moved) {
         return None;
     }
     if let (Some(path), Value::Object(m)) = (crate::dialogs_assembly::placement_of_body(s, body), &mut param)

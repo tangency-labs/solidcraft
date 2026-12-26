@@ -1482,6 +1482,8 @@ pub enum AlignFrame {
     SketchPoint { sketch: SketchId, point: String },
     /// The centre of a sketch circle, arc or ellipse; z along the sketch's normal.
     SketchCurve { sketch: SketchId, curve: String },
+    /// A construction point; z along its component's Z, as in a joint origin at that point.
+    ConstructionPoint { feature: FeatureId },
 }
 
 impl AlignFrame {
@@ -1497,13 +1499,15 @@ impl AlignFrame {
     /// All three directions of an oriented pick. A sketch supplies its own
     /// in-plane axes, including when its plane is later repositioned.
     pub fn placement(&self, doc: &Document, st: &crate::ModelState) -> Result<crate::Mat> {
-        let id = match self {
+        let x = match self {
             Self::Origin { origin } => return crate::joints::resolve_for_align(doc, st, origin, false),
-            Self::SketchPoint { sketch, .. } | Self::SketchCurve { sketch, .. } => sketch.0,
+            Self::SketchPoint { sketch, .. } | Self::SketchCurve { sketch, .. } => {
+                Some(st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.plane.x)
+            }
+            Self::ConstructionPoint { .. } => None,
         };
         let (p, z) = self.resolve(doc, st)?;
-        let plane = st.sketch(id).ok_or_else(|| DocError::Unknown(format!("sketch {id}")))?.plane;
-        crate::joints::frame_of(p, z, Some(plane.x)).ok_or_else(|| DocError::Invalid("Align needs a valid sketch plane".into()))
+        crate::joints::frame_of(p, z, x).ok_or_else(|| DocError::Invalid("Align needs a valid sketch plane".into()))
     }
 
     /// The frame's origin and unit z in the model state `st` (its component's coordinates).
@@ -1529,6 +1533,10 @@ impl AlignFrame {
                 };
                 (ss.plane.to_world(centre.ok_or_else(|| DocError::Invalid(format!("sketch curve `{curve}` has no centre")))?), ss.plane.normal())
             }
+            AlignFrame::ConstructionPoint { feature } => match st.construct.iter().find(|c| c.feature == feature.0).map(|c| &c.geom) {
+                Some(crate::construct::ConstructGeom::Point(p)) => (*p, Vec3::Z),
+                _ => return Err(DocError::Unknown(format!("construction point `{}`", doc.feature_label(feature.0)))),
+            },
         };
         match z.normalized() {
             Some(z) if o.is_finite() => Ok((o, z)),
