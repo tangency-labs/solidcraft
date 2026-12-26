@@ -800,10 +800,10 @@ fn the_ground_shadow_follows_a_preview_of_the_evaluated_design() {
     h.settle();
     let commands = [("solid.remove".to_string(), json!({"bodies": ["Body2"]}))];
     let colors = crate::preview::Colors::from_tokens(&Tokens::get());
-    let built = crate::preview::compute(&h.app.session, &commands, colors).unwrap();
+    let built = crate::preview::compute_whole(&h.app.session, &commands, colors, &[]).unwrap();
     assert_eq!((built.replaced, built.casts), (vec!["Body2".to_string()], Some(Vec::new())), "a deleted body casts nothing");
     let commands = [("solid.box".to_string(), json!({"length": 5, "width": 20, "height": 10, "corner": [10, 0, 0], "operation": "cut"}))];
-    let built = crate::preview::compute(&h.app.session, &commands, colors).unwrap();
+    let built = crate::preview::compute_whole(&h.app.session, &commands, colors, &[]).unwrap();
     assert!(built.replaced.contains(&"Body1".to_string()));
     let casts = built.casts.unwrap();
     let width: f64 = casts.iter().map(|b| b.size().x).sum();
