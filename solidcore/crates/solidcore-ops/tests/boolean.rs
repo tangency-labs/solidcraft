@@ -21381,6 +21381,318 @@ fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     }
 }
 
+/// tangency-labs/solidcraft#38927: two walls 4 thick, h high, that share one corner of their
+/// footprints, their end corners a few millionths off each other's outer sides (points rounded
+/// to four digits). Each end face stands within the tolerance of the other wall's side all over
+/// the 4 x h strip between them, at every h, so they are coincident (docs/booleans.md §5, §6):
+/// from h = 40 the strips were read as two planes crossing, the union was refused ("deleted
+/// face 3") and the cut had no outside.
+///
+/// The issue's walls mirror each other in x = 0. Each has the area 452.54428, by the shoelace
+/// formula: |(80, 80.0001) x (2.8284, -2.8284)| = 2.8284 * 160.0001. They overlap in the kite
+/// between their common corner (0, 40), their end corners (+-2.8284, 37.1716) and the point
+/// their inner sides cross in, (0, 37.1716 - 2.8284 * 80.0001 / 80): 2.8284 times its height
+/// 5.6568035355, 15.9997. The other walls lie along x and y from the origin, 80 long, one end
+/// corner moved out by e: that wall has the area 320 + 2e, the other 320, and they overlap in
+/// 16, less 2|e| for a corner moved in. What a coincident strip adds or drops is a triangle
+/// under 4 long and 1e-5 wide, 2e-5 h; an e past the tolerance is resolved well within that.
+///
+/// The last pair is 0.3 and 8 thick with its corners rounded apart. The thick wall's end stands
+/// 8.7e-6 to 1.008e-5 off the thin wall's side, past the coincidence tolerance at one corner,
+/// and the thin wall's end 3.3e-6 to 4.9e-6 off the thick one's side. By the shoelace formula
+/// the walls have the areas 17.8368679393 and 1011.4976314128, and they overlap in
+/// (-54.47686, 18.54797), (-61.43755, 14.60478) and the two points the thin wall's inner side
+/// crosses the thick wall's sides in,
+/// (-61.289684169, 14.343760568) and (-54.328992912, 18.286948350): 2.399948611788. The strips
+/// add or drop at most 8 x 1.01e-5 + 0.3 x 5e-6 = 8.3e-5.
+#[test]
+fn two_walls_meeting_at_a_rounded_corner() {
+    use solidcore_record::Vec3;
+    type Outline = [[f64; 2]; 4];
+    all_fixes();
+    let wall = |outline: &Outline, plane: &Plane, h: f64| {
+        let points = outline.map(|[x, y]| Vec2 { x, y });
+        let region = Region2 {
+            outer: Loop2::polygon(&points),
+            holes: vec![],
+        };
+        extrude_planar_regions(plane, &[region], 0.0, h).unwrap()
+    };
+    let tilted = Plane {
+        origin: Vec3::new(11.0, -7.0, 3.0),
+        x: Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0),
+        y: Vec3::new(-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0),
+    };
+    let mut wrong = Vec::new();
+    let mut try_walls =
+        |what: &str, walls: [(Outline, f64, f64); 2], common: f64, slack: f64, h: f64| {
+            for (order, [(a, area_a, out), (b, area_b, _)]) in
+                [("as drawn", walls), ("swapped", [walls[1], walls[0]])]
+            {
+                for (place, plane) in [("upright", &Plane::XY), ("tilted", &tilted)] {
+                    for (op, area) in [
+                        (BooleanOp::Union, area_a + area_b - common),
+                        (BooleanOp::Subtract, area_a - common),
+                        (BooleanOp::Intersect, common),
+                    ] {
+                        let want = area * h;
+                        // a corner out past the tolerance leaves a cut its sliver, a second solid
+                        let crumb = matches!(op, BooleanOp::Subtract) && out > 1e-5;
+                        let solids = 1 + usize::from(crumb);
+                        let label = format!("{what}, {h} high, {order}, {place}, {op:?}");
+                        match boolean(wall(&a, plane, h), wall(&b, plane, h), op) {
+                            Ok(Some(got)) => {
+                                let report = got.check(CheckLevel::All).unwrap();
+                                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                                let near = (v - want).abs() <= slack * h + 1e-9 * want;
+                                if !report.is_valid() || n != solids || !near {
+                                    wrong.push(format!(
+                                        "{label}: {n} solids of {v}, not {solids} of {want}: {}",
+                                        report.text
+                                    ));
+                                }
+                            }
+                            other => wrong.push(format!("{label}: {other:?}")),
+                        }
+                    }
+                }
+            }
+        };
+    let left = [
+        [-80.0, -40.0001],
+        [-77.1716, -42.8285],
+        [2.8284, 37.1716],
+        [0.0, 40.0],
+    ];
+    let right = [
+        [80.0, -40.0001],
+        [0.0, 40.0],
+        [-2.8284, 37.1716],
+        [77.1716, -42.8285],
+    ];
+    let area = 2.8284 * 160.0001;
+    let kite = 2.8284 * (40.0 - 37.1716 + 2.8284 * 80.0001 / 80.0);
+    for h in [10.0, 30.0, 40.0, 100.0, 400.0] {
+        try_walls(
+            "the issue's walls",
+            [(left, area, 0.0), (right, area, 0.0)],
+            kite,
+            2e-5,
+            h,
+        );
+    }
+    for e in [1e-7, 1e-6, 2.5e-6, 5e-6, 9.9e-6, 2.5e-5, 1e-4] {
+        for e in [e, -e] {
+            for h in [20.0, 100.0, 400.0] {
+                let common = 16.0 + 2.0 * f64::min(e, 0.0);
+                let along_x = |e: f64| [[80.0, 0.0], [80.0, 4.0], [-e, 4.0], [0.0, 0.0]];
+                let along_y = |e: f64| [[0.0, 0.0], [4.0, -e], [4.0, 80.0], [0.0, 80.0]];
+                let moved = 320.0 + 2.0 * e;
+                let walls = [(along_x(e), moved, e), (along_y(0.0), 320.0, 0.0)];
+                try_walls(&format!("the first moved by {e}"), walls, common, 2e-5, h);
+                let walls = [(along_x(0.0), 320.0, 0.0), (along_y(e), moved, e)];
+                try_walls(&format!("the second moved by {e}"), walls, common, 2e-5, h);
+            }
+        }
+    }
+    let thin = [
+        [-106.20905, -10.75799],
+        [-106.06118, -11.01901],
+        [-54.32899, 18.28695],
+        [-54.47686, 18.54798],
+    ];
+    let thick = [
+        [-54.47686, 18.54797],
+        [-61.43755, 14.60478],
+        [0.88319, -95.4066],
+        [7.84388, -91.46341],
+    ];
+    for h in [10.0, 50.0, 100.0, 400.0] {
+        let walls = [
+            (thin, 17.836_867_939_3, 0.0),
+            (thick, 1_011.497_631_412_8, 0.0),
+        ];
+        let common = 2.399_948_611_788;
+        try_walls("the thin and the thick wall", walls, common, 8.3e-5, h);
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// tangency-labs/solidcraft#40612: a wall stands on the side of another, one of its corners a
+/// hair inside that side and the next one on it or a hair off it. Between 1e-5 (the tolerance of
+/// coincidence) and 2e-5 (of intersection) inside, the join was refused ("faces do not read in
+/// order round it").
+///
+/// The first pair is the issue's, from points rounded to four digits, 100 high. By the shoelace
+/// formula the walls have the areas 486.24104 and 344.14459763; the second one's corner
+/// (38.1651, 28.6239) lies 1.0641e-5 inside the first one's side, and they overlap in a triangle
+/// of 7.886e-6, so the join holds 100 (486.24104 + 344.14459763) = 83038.563763 less 0.0008.
+///
+/// The others stand square: A is 100 x 4 (area 400) below y = 0, B is 4 wide and reaches up to
+/// y = 60 from the corners (0, -d) and (4, e). B is a trapezoid of area 4 (60 + (d - e) / 2), and
+/// its bottom crosses y = 0 at x = 4 d / (d + e), so the two overlap in a triangle of area
+/// 2 d^2 / (d + e). Taking the thin strip for a contact changes a result by less than the strip:
+/// 4 x 2e-5 a unit of height. Each pair is built in both orders, mirrored, tilted, turned and far
+/// from the origin, with walls of one height and of two.
+#[test]
+fn a_wall_with_a_corner_a_hair_inside_the_wall_it_stands_on() {
+    use solidcore_record::Vec3;
+    type Outline = [[f64; 2]; 4];
+    all_fixes();
+    let wall = |outline: &Outline, plane: &Plane, h: f64| {
+        let region = Region2 {
+            outer: Loop2::polygon(&outline.map(|[x, y]| Vec2 { x, y })),
+            holes: vec![],
+        };
+        extrude_planar_regions(plane, &[region], 0.0, h).unwrap()
+    };
+    let tilted = Plane {
+        origin: Vec3::new(11.0, -7.0, 3.0),
+        x: Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0),
+        y: Vec3::new(-2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0),
+    };
+    let turned = Plane {
+        origin: Vec3::new(600.0, -450.0, 0.0),
+        x: Vec3::new(0.8, 0.6, 0.0),
+        y: Vec3::new(-0.6, 0.8, 0.0),
+    };
+    let planes = [
+        ("upright", &Plane::XY),
+        ("tilted", &tilted),
+        ("turned", &turned),
+    ];
+    let mut wrong = Vec::new();
+    // each wall with its area and height, and the area the two have in common
+    let mut try_pair = |what: &str, walls: [(Outline, f64, f64); 2], common: f64| {
+        for (order, [(a, area_a, ha), (b, area_b, hb)]) in
+            [("as drawn", walls), ("swapped", [walls[1], walls[0]])]
+        {
+            let both = common * ha.min(hb);
+            for (place, plane) in planes {
+                for (op, want) in [
+                    (BooleanOp::Union, area_a * ha + area_b * hb - both),
+                    (BooleanOp::Subtract, area_a * ha - both),
+                    (BooleanOp::Intersect, both),
+                ] {
+                    let label = format!("{what}, {ha} and {hb} high, {order}, {place}, {op:?}");
+                    let slack = 8e-5 * ha.min(hb) + 1e-9 * want;
+                    match boolean(wall(&a, plane, ha), wall(&b, plane, hb), op) {
+                        Ok(Some(got)) => {
+                            let report = got.check(CheckLevel::All).unwrap();
+                            let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                            let near = (v - want).abs() <= slack;
+                            if !report.is_valid() || n != 1 || !near {
+                                wrong.push(format!("{label}: {n} solids of {v}, not {want}"));
+                            }
+                        }
+                        // walls that only touch have nothing in common
+                        Ok(None) if op == BooleanOp::Intersect && want <= slack => {}
+                        other => wrong.push(format!("{label}: {other:?}")),
+                    }
+                }
+            }
+        }
+    };
+    let first = [
+        [0.0, 0.0],
+        [2.4, -3.2],
+        [99.6481, 69.7363],
+        [97.2481, 72.9363],
+    ];
+    let second = [
+        [38.1651, 28.6239],
+        [41.8601, 31.3952],
+        [-37.2597, 65.1917],
+        [-40.9548, 62.4204],
+    ];
+    try_pair(
+        "the issue's walls",
+        [(first, 486.241_04, 100.0), (second, 344.144_597_63, 100.0)],
+        7.886e-6,
+    );
+    // the issue's two other pairs share a corner: the second one's end lies along the first one's
+    // side, 1.1e-5 off it at the end's other corner. By the shoelace formula, of the walls and of
+    // the quadrilateral they have in common (clipped in exact fractions)
+    try_pair(
+        "the issue's second pair",
+        [
+            (
+                [
+                    [0.0, 0.0],
+                    [43.6987, 25.2295],
+                    [41.6987, 28.6936],
+                    [-4.0, 2.3094],
+                ],
+                206.454_522_225,
+                10.0,
+            ),
+            (
+                [
+                    [0.0, 0.0],
+                    [10.0, 5.7735],
+                    [-97.8059, 68.0153],
+                    [-102.8059, 59.355],
+                ],
+                1_215.970_149_71,
+                7.0,
+            ),
+        ],
+        46.188_000_879,
+    );
+    try_pair(
+        "the issue's third pair",
+        [
+            (
+                [
+                    [0.0, 0.0],
+                    [112.9461, 84.7099],
+                    [109.3461, 89.5099],
+                    [-3.6, 4.8],
+                ],
+                847.096_92,
+                100.0,
+            ),
+            (
+                [
+                    [0.0, 0.0],
+                    [4.8, 3.6],
+                    [-72.7801, 107.0397],
+                    [-77.5801, 103.4397],
+                ],
+                775.798_92,
+                70.0,
+            ),
+        ],
+        35.999_963_805,
+    );
+    let below = [[-50.0, -4.0], [50.0, -4.0], [50.0, 0.0], [-50.0, 0.0]];
+    for d in [1e-7, 1e-6, 9e-6, 1.1e-5, 1.5e-5, 1.9e-5, 2.5e-5, 1e-4, 1e-3] {
+        for e in [0.0, 2.3e-5] {
+            let area = 4.0 * (60.0 + (d - e) / 2.0);
+            let common = 2.0 * d * d / (d + e);
+            let above = [[0.0, -d], [4.0, e], [4.0, 60.0], [0.0, 60.0]];
+            let mirrored = [[0.0, e], [4.0, -d], [4.0, 60.0], [0.0, 60.0]];
+            for (ha, hb) in [(40.0, 40.0), (100.0, 28.0)] {
+                for (side, above) in [("left", above), ("right", mirrored)] {
+                    let what = format!("the {side} corner {d} in, the other {e} out");
+                    try_pair(&what, [(below, 400.0, ha), (above, area, hb)], common);
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// Stacked B-spline extrusions sharing the same generator domain must merge across their seam
 /// even when an end control leg is short enough that the 2% cover-domain pad would push the
 /// polynomial continuation past a fold (`cover_coincident_surface_deferring_trims`).

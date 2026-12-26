@@ -1,0 +1,1 @@
+split: two flat faces that touch along a strip up to 0.00002 mm thick are one patch, so a wall with a corner that far inside another's side joins it (#40612)
