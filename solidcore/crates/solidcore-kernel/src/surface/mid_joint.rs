@@ -18,7 +18,9 @@
 //! four exact rational quadratic quarters ([`ellipse_in_frame`]); a round sheet's end is carried
 //! along the axis to the joint ([`along_axis_to_plane`], [`onto_cylinder`]). A flat sheet ends
 //! on such a circle through exact regions about it ([`circle_joint_bands`]), and reaches all the
-//! way round the wall only when it covers the whole band beside it ([`band_coverage`]).
+//! way round the wall only when it covers the whole band beside it ([`band_coverage`]). A wall
+//! standing across a curved plate meets it in an arc: its foot is moved onto the circle
+//! ([`foot_onto_circle`]).
 //!
 //! A sheet is a polygon of straight edges in one plane, as a list of 3D corners in order.
 //! Planes and lines meet within the kernel's angular tolerance ([`Tolerances::ang_tol_rad`]) and
@@ -597,6 +599,8 @@ const ALONG: &str = "surface::mid_joint::along_axis_to_plane";
 const ONTO: &str = "surface::mid_joint::onto_cylinder";
 const RIM: &str = "surface::mid_joint::circle_off_plane";
 const BANDS: &str = "surface::mid_joint::circle_joint_bands";
+const PATCH: &str = "surface::mid_joint::region_across_cylinder";
+const FOOT: &str = "surface::mid_joint::foot_onto_circle";
 const COVER: &str = "surface::mid_joint::band_coverage";
 
 /// An ellipse in space: its centre and two semi-axes at right angles (a circle when they are
@@ -1109,6 +1113,163 @@ pub fn circle_joint_bands(c: &JointCircle) -> Result<JointBands> {
             disc(c.inner)
         },
     })
+}
+
+/// The region of a plane square to a cylinder of `radius`, read about its axis, that a flat patch
+/// covers to cut the whole cylinder there: the square whose sides stand two radii from the axis, as
+/// far again past the cylinder as the cylinder is from the axis.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a radius that is not positive, or so large that the square is
+/// not finite.
+pub fn region_across_cylinder(radius: f64) -> Result<Region2> {
+    let half = 2.0 * radius;
+    if !(half.is_finite() && half > 0.0) {
+        return Err(SolidError::InvalidInput {
+            operation: PATCH,
+            reason: "the radius must be positive and finite",
+        });
+    }
+    let [a, b, c, d] = [(-half, -half), (half, -half), (half, half), (-half, half)]
+        .map(|(x, y)| Point2::new(x, y));
+    let segs = [(a, b), (b, c), (c, d), (d, a)].map(|(a, b)| Seg2::Line { a, b });
+    Ok(Region2 {
+        outer: Loop2 {
+            segs: segs.to_vec(),
+        },
+        holes: Vec::new(),
+    })
+}
+
+/// A flat sheet whose foot ends on a joint circle ([`foot_onto_circle`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Foot {
+    /// The sheet's regions, the foot moved.
+    pub regions: Vec<Region2>,
+    /// The two ends of the foot on the circle.
+    pub ends: [Point2; 2],
+}
+
+/// The flat sheet `regions` with its foot moved onto circle `c`: a wall standing across a curved
+/// plate. The plate is a round wall that does not go all the way round, so its face meets the
+/// sheet in arcs of its own radius (the wall's inner or outer) that are one part of an outline,
+/// with a straight side at each end. The sides run on, or stop short, to where they meet the
+/// circle, and one arc of it joins them: with `m` the corner from the centre and `d` the side's
+/// unit direction, the corner moves along `d` by the root nearer zero of
+/// `t^2 + 2 (m . d) t + (m . m - radius^2) = 0`. `None` where no outline has such a foot, more
+/// than one has, a side beside it is curved or does not reach the circle, or a side or the arc
+/// would turn round. `tol` is how near a centre and a radius are to be the plate's.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a circle [`circle_joint_bands`] refuses, or a tolerance that
+/// is not finite and at least zero.
+pub fn foot_onto_circle(regions: &[Region2], c: &JointCircle, tol: f64) -> Result<Option<Foot>> {
+    circle_joint_bands(c)?;
+    if !(tol.is_finite() && tol >= 0.0) {
+        return Err(SolidError::InvalidInput {
+            operation: FOOT,
+            reason: "the tolerance must be finite, zero or more",
+        });
+    }
+    // the start and sweep of an arc of the plate's face
+    let foot = |s: &Seg2| match *s {
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } if (center - c.centre).length() <= tol
+            && ((radius - c.inner).abs() <= tol || (radius - c.outer).abs() <= tol) =>
+        {
+            Some((start, sweep))
+        }
+        _ => None,
+    };
+    let mut found = None;
+    for (r, region) in regions.iter().enumerate() {
+        let segs = &region.outer.segs;
+        let before = segs.iter().cycle().skip(segs.len().saturating_sub(1));
+        for (i, (s, last)) in segs.iter().zip(before).enumerate() {
+            if foot(s).is_some() && foot(last).is_none() && found.replace((r, i)).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    let Some((r, first)) = found else {
+        return Ok(None);
+    };
+    let Some(region) = regions.get(r) else {
+        return Ok(None);
+    };
+    // the outline from the foot's first arc on: the foot, the side after it, .., the side before
+    let segs = &region.outer.segs;
+    let turned: Vec<Seg2> = segs
+        .iter()
+        .cycle()
+        .skip(first)
+        .take(segs.len())
+        .copied()
+        .collect();
+    let arcs: Vec<(f64, f64)> = turned.iter().map_while(&foot).collect();
+    let rest = turned.get(arcs.len()..).unwrap_or_default();
+    let (
+        Some(&(start, _)),
+        [Seg2::Line { a: b0, b: far }, between @ .., Seg2::Line { a: from, b: a0 }],
+    ) = (arcs.first(), rest)
+    else {
+        return Ok(None);
+    };
+    let onto = |away: Point2, corner: Point2| {
+        let side = corner - away;
+        let length = side.length();
+        let d = side * (1.0 / length);
+        let m = corner - c.centre;
+        let b = m.dot(d);
+        let q = (m.length() - c.radius) * (m.length() + c.radius);
+        let root = (b * b - q).sqrt();
+        let t = -q / if b < 0.0 { b - root } else { b + root };
+        // a side of no length, one that never meets the circle and one turned round all fail
+        (length > 0.0 && length + t > tol).then(|| corner + d * t)
+    };
+    let (Some(a1), Some(b1)) = (onto(*from, *a0), onto(*far, *b0)) else {
+        return Ok(None);
+    };
+    let angle = |p: Point2| det::atan2(p.y - c.centre.y, p.x - c.centre.x);
+    // how far round `p` lies from angle `from`, the short way
+    let round = |p: Point2, from: f64| {
+        let d = angle(p) - from;
+        d - TAU * (d / TAU).round()
+    };
+    let sweep: f64 = arcs.iter().map(|(_, sweep)| sweep).sum();
+    let moved = sweep + round(b1, start + sweep) - round(a1, start);
+    if !(moved * sweep > 0.0 && moved.abs() < TAU) {
+        return Ok(None);
+    }
+    let mut outer = vec![
+        Seg2::Arc {
+            center: c.centre,
+            radius: c.radius,
+            start: angle(a1),
+            sweep: moved,
+        },
+        Seg2::Line { a: b1, b: *far },
+    ];
+    outer.extend(between.iter().copied());
+    outer.push(Seg2::Line { a: *from, b: a1 });
+    let regions = regions.iter().enumerate().map(|(k, x)| Region2 {
+        outer: if k == r {
+            Loop2 {
+                segs: outer.clone(),
+            }
+        } else {
+            x.outer.clone()
+        },
+        holes: x.holes.clone(),
+    });
+    Ok(Some(Foot {
+        regions: regions.collect(),
+        ends: [a1, b1],
+    }))
 }
 
 /// The area `regions` cover: each region's outer loop's area less its holes', summed (loops
@@ -3091,6 +3252,94 @@ mod tests {
     }
 
     #[test]
+    fn the_foot_of_a_wall_across_a_curved_plate_ends_on_the_plates_halfway_circle() {
+        // A plate of radii 200 and 204 about the origin, and a wall 90 wide across it: standing on
+        // its outside up to y = 230, or hanging from its inside down to y = 150. Between x = -45
+        // and 45 the area under the circle of radius r is r^2 asin(45 / r) + 45 sqrt(r^2 - 45^2),
+        // so each sheet, its foot on r = 202, is the strip less that area, or that area less it.
+        let half = 45.0_f64;
+        let high = |r: f64| (r * r - half * half).sqrt();
+        let under = |r: f64| r * r * det::asin(half / r) + half * high(r);
+        let c = JointCircle {
+            centre: Point2::new(0.0, 0.0),
+            radius: 202.0,
+            inner: 200.0,
+            outer: 204.0,
+        };
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+            a: Point2::new(a[0], a[1]),
+            b: Point2::new(b[0], b[1]),
+        };
+        let right = |r: f64| det::acos(half / r);
+        // the foot from left to right in two arcs, up the right side, back along the top, down
+        let sheet = |r: f64, level: f64| {
+            let sweep = right(r) - 0.5 * std::f64::consts::PI;
+            let arc = |start: f64| Seg2::Arc {
+                center: c.centre,
+                radius: r,
+                start,
+                sweep,
+            };
+            vec![
+                arc(std::f64::consts::PI - right(r)),
+                arc(0.5 * std::f64::consts::PI),
+                line([half, high(r)], [half, level]),
+                line([half, level], [-half, level]),
+                line([-half, level], [-half, high(r)]),
+            ]
+        };
+        let region = |segs: Vec<Seg2>| Region2 {
+            outer: Loop2 { segs },
+            holes: Vec::new(),
+        };
+        for (r, level, want) in [
+            (204.0, 230.0, 90.0 * 230.0 - under(202.0)),
+            (200.0, 150.0, under(202.0) - 90.0 * 150.0),
+        ] {
+            // whichever segment the outline starts at
+            for turn in 0..5 {
+                let mut segs = sheet(r, level);
+                segs.rotate_left(turn);
+                let foot = foot_onto_circle(&[region(segs)], &c, 1e-6)
+                    .unwrap()
+                    .unwrap();
+                let area = regions_area(&foot.regions).unwrap().abs();
+                assert!((area - want).abs() < 1e-8, "{area} against {want}");
+                for (end, x) in foot.ends.iter().zip([-half, half]) {
+                    assert!(
+                        (end.x - x).abs() < 1e-9 && (end.y - high(202.0)).abs() < 1e-9,
+                        "{end:?}"
+                    );
+                }
+            }
+        }
+        let none = |regions: &[Region2], c: &JointCircle| {
+            foot_onto_circle(regions, c, 1e-6).unwrap().is_none()
+        };
+        // no arc of the plate's radii, two sheets with one, and a curved side beside the foot
+        let whole = region(sheet(204.0, 230.0));
+        assert!(none(&[region(sheet(210.0, 230.0))], &c));
+        assert!(none(&[whole.clone(), whole.clone()], &c));
+        let mut bent = sheet(204.0, 230.0);
+        bent[2] = Seg2::Conic {
+            a: Point2::new(half, high(204.0)),
+            apex: Point2::new(half + 1.0, 215.0),
+            b: Point2::new(half, 230.0),
+            w: 1.0,
+        };
+        assert!(none(&[region(bent)], &c));
+        // sides 90 apart never meet a circle of radius 40
+        let small = JointCircle {
+            radius: 40.0,
+            inner: 30.0,
+            ..c
+        };
+        assert!(none(std::slice::from_ref(&whole), &small));
+        assert!(foot_onto_circle(std::slice::from_ref(&whole), &c, f64::NAN).is_err());
+        assert!(foot_onto_circle(&[whole], &JointCircle { radius: 1.0, ..c }, 1e-6).is_err());
+    }
+
+    #[test]
     fn a_tubes_joint_bands_are_exact_circles_of_the_walls_radii() {
         use std::f64::consts::PI;
         let b = circle_joint_bands(&tube_circle()).unwrap();
@@ -3155,6 +3404,25 @@ mod tests {
         let b = circle_joint_bands(&c).unwrap();
         assert!(band_coverage(&[], &b.outside, f64::NAN).is_err());
         assert!(area_left(&[], -1.0).is_err());
+    }
+
+    #[test]
+    fn the_region_across_a_cylinder_reaches_past_it_on_every_side() {
+        for radius in [1e-3, 202.0, 1e6] {
+            let r = region_across_cylinder(radius).unwrap();
+            // The square's sides are as far from the axis as its corners' coordinates: 2 radii.
+            assert_eq!((r.outer.segs.len(), r.holes.len()), (4, 0));
+            for s in &r.outer.segs {
+                let Seg2::Line { a, b } = *s else {
+                    panic!("{s:?}")
+                };
+                let from_axis = (a.x * b.y - b.x * a.y).abs() / (b - a).length();
+                assert!((from_axis - 2.0 * radius).abs() <= 1e-12 * radius);
+            }
+        }
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(region_across_cylinder(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

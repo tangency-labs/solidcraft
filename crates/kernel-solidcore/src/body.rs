@@ -3178,6 +3178,16 @@ impl Body {
         crate::surface_untrim::face_point(self, face)
     }
 
+    /// [`Body::point_inside_face`] for every face, in face order, with the kernel's points read once
+    /// for the whole body: ask this, not that, for more than one face of a body. `Err` where one
+    /// face has no such point.
+    pub fn points_inside_faces(&self) -> Result<Vec<Vec3>> {
+        if self.mesh.is_some() {
+            return (0..self.face_count()).map(|face| self.point_inside_face(face)).collect();
+        }
+        crate::surface_untrim::face_points(self)
+    }
+
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
     pub fn with_cylinder_certificate(mut self, producer: u64) -> Result<Self> {
         if producer == 0 {
@@ -5816,8 +5826,8 @@ impl Body {
     /// The whole surface halfway through the analytic wall `thickness` thick whose record face
     /// `face` holds (near) `inside`, as a new surface body, and the point halfway across from
     /// `inside` ([`solidcore_ops::offset_wall::mid_surface`]): the concentric sphere, the coaxial
-    /// cone of the same half-angle (over the faces `span`, a thickness past them each way), or the
-    /// torus of the same ring. `None` for a face that is not a sphere, cone or torus.
+    /// cylinder or cone of the same half-angle (over the faces `span`, a thickness past them each way), or the
+    /// torus of the same ring. `None` for a face that is not a sphere, cylinder, cone or torus.
     ///
     /// # Errors
     /// [`KernelError::Failed`] for a mesh body, an index past the faces, a thickness or point the

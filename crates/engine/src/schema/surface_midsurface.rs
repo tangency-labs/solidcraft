@@ -310,7 +310,9 @@ pub struct MidsurfaceJoint {
     pub pairs: Vec<usize>,
     /// A flat wall and a round wall, or two round walls: `circle` (proposed: the flat wall is
     /// square to the round wall's axis, and a build of both pairs joins the sheets on the circle
-    /// where the flat wall's halfway plane meets the round wall's halfway cylinder), `tangent`
+    /// where the flat wall's halfway plane meets the round wall's halfway cylinder), `arc` (as
+    /// `circle`, for a flat wall standing across a round wall that does not go all the way round, a
+    /// wall across a curved plate: joined on the circle's part between the plate's ends), `tangent`
     /// (the faces meet smoothly, as a bend and its leg: the sheets meet on the tangent line, no
     /// joint to make) or `not_joined` (see `why`). This is the analysis, made before any pairs are
     /// chosen: whether a build made the joint is in that build's warning (a build that leaves
@@ -357,15 +359,15 @@ pub struct MidsurfaceJoint {
     /// joined by "; ". Every joint line that holds both pairs the note names carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// For `circle`: the proposed joint circle's centre, on the round wall's axis in the flat
+    /// For `circle` and `arc`: the proposed joint circle's centre, on the round wall's axis in the flat
     /// wall's halfway plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre: Option<[f64; 3]>,
-    /// For `circle`: the proposed joint circle's radius, the round wall's halfway radius, mm.
+    /// For `circle` and `arc`: the proposed joint circle's radius, the round wall's halfway radius, mm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f64>,
     /// For `not_joined` and `unread`: why, in words (a flat wall along the round wall's axis or across it at a
-    /// slant, a round wall that does not go all the way round its axis, and two round walls
+    /// slant, a round wall that does not go all the way round its axis and stands on a flat one, and two round walls
     /// meeting, are not joined yet; a round wall that is not built; two flat walls meeting at a
     /// slant, with the angle between their halfway planes in degrees, or whose sheets the build
     /// leaves apart; a freeform wall meeting another wall, whose sheet keeps its own edges; the

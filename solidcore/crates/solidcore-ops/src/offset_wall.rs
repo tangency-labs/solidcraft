@@ -313,10 +313,10 @@ pub fn offset_sheet_bound(
 
 /// The whole surface halfway through the analytic wall `thickness` thick whose face `face` of
 /// `body` holds (near) `inside` ([`solidcore::query::offset_wall::wall_mid_revolution`]: the
-/// concentric sphere, the coaxial cone of the same half-angle, or the torus of the same ring, a
-/// cone's over the faces `span` and one thickness past them), made by turning its profile once
+/// concentric sphere, the coaxial cylinder, the coaxial cone of the same half-angle, or the torus of the same ring, a
+/// cylinder's or cone's over the faces `span` and one thickness past them), made by turning its profile once
 /// about its axis ([`crate::sweep::revolve`], no caps): a new surface body, with the point halfway
-/// across from `inside`. `None` for a face that is not a sphere, cone or torus, or one the kernel
+/// across from `inside`. `None` for a face that is not a sphere, cylinder, cone or torus, or one the kernel
 /// cannot read there.
 ///
 /// # Errors

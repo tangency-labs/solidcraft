@@ -1219,6 +1219,7 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|j| {
                 let (kind, centre, radius, why) = match &j.kind {
                     mid::JointKind::Circle { centre, radius } => ("circle", Some(*centre), Some(*radius), None),
+                    mid::JointKind::Arc { centre, radius } => ("arc", Some(*centre), Some(*radius), None),
                     mid::JointKind::Tangent => ("tangent", None, None, None),
                     mid::JointKind::Open(why) => ("not_joined", None, None, Some(why.clone())),
                 };
