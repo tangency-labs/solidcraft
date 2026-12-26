@@ -7234,8 +7234,115 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     pattern::run(s, p, false)
 }
 
-/// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
-fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
+/// A curve or point of a pattern copy the caller picked, as it stands before a move.
+struct PickedCopy {
+    /// The id the caller picked.
+    picked: String,
+    /// The pattern's originals.
+    originals: String,
+    /// One of the relations that place the copy.
+    relation: String,
+    points: Vec<(usize, Vec2)>,
+    /// A circle's or ellipse's own radius.
+    radius: Option<(usize, f64)>,
+    /// Whether the caller also picked a point this one copies.
+    with_original: bool,
+}
+
+/// The radius a circle or ellipse holds outside its points.
+fn own_radius(sk: &Sketch, c: usize) -> Option<f64> {
+    match sk.curves.get(c)?.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => Some(r),
+        _ => None,
+    }
+}
+
+/// The curves and points of pattern copies among the picked ones, each judged by itself: the copy
+/// of one original can move while the copy of another stays.
+fn picked_copies(sk: &Sketch, (cs, ps): (&[usize], &[usize])) -> Vec<PickedCopy> {
+    if sk.patterns.is_empty() {
+        return Vec::new();
+    }
+    let picked: std::collections::HashSet<&str> = cs
+        .iter()
+        .filter_map(|c| sk.curves.get(*c).map(|x| x.id.as_str()))
+        .chain(ps.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.as_str())))
+        .collect();
+    let named: std::collections::HashSet<usize> = involved_points(sk, cs, ps).into_iter().collect();
+    let curves: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    let points: std::collections::HashMap<&str, usize> = sk.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
+    let mut out = Vec::new();
+    for pattern in &sk.patterns {
+        for copy in &pattern.instances {
+            // Each point of the copy, with whether the point it copies was picked too.
+            let copied: std::collections::HashMap<usize, bool> = copy
+                .points
+                .iter()
+                .filter_map(|(p, q)| Some((*points.get(q.as_str())?, points.get(p.as_str()).is_some_and(|p| named.contains(p)))))
+                .collect();
+            let mut add = |id: &str, qs: Vec<usize>, radius: Option<(usize, f64)>| {
+                out.push(PickedCopy {
+                    picked: id.to_owned(),
+                    originals: pattern.entities.join("`, `"),
+                    relation: copy.constraints.first().cloned().unwrap_or_default(),
+                    with_original: qs.iter().any(|q| copied.get(q) == Some(&true)),
+                    points: qs.into_iter().filter_map(|q| Some((q, sk.point(q)?))).collect(),
+                    radius,
+                });
+            };
+            for id in copy.curves.iter().filter(|id| picked.contains(id.as_str())) {
+                let Some(&c) = curves.get(id.as_str()) else { continue };
+                let Some(curve) = sk.curves.get(c) else { continue };
+                add(id, curve.kind.point_ids(), own_radius(sk, c).map(|r| (c, r)));
+            }
+            for (_, id) in copy.points.iter().filter(|(_, id)| picked.contains(id.as_str())) {
+                if let Some(&q) = points.get(id.as_str()) {
+                    add(id, vec![q], None);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a move says of the pattern copies it left where their pattern puts them.
+struct StayedCopies {
+    /// The ids the caller picked that stayed.
+    ids: Vec<String>,
+    warning: String,
+}
+
+/// A list of ids for a message, each once, in order.
+fn quoted_ids<'a>(ids: impl Iterator<Item = &'a str>) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    ids.filter(|id| seen.insert(*id)).collect::<Vec<_>>().join("`, `")
+}
+
+/// Move the points of the entities (in place) through `f`; circle radii scale by `k`. `picked`
+/// is what the caller named: a pattern copy among them that the pattern puts straight back, its
+/// originals left where they are, is not reported as moved. When nothing else picked moves (and
+/// `moved_elsewhere` says no text or 3D curve did) the call is refused; otherwise the rest
+/// moves and the answer names the copies that stayed.
+#[allow(clippy::too_many_arguments)]
+fn transform_in_place(
+    sk: &mut Sketch,
+    cs: &[usize],
+    ps: &[usize],
+    picked: (&[usize], &[usize]),
+    f: &dyn Fn(Vec2) -> Vec2,
+    k: f64,
+    moved_elsewhere: bool,
+    cmd: &str,
+) -> Result<Option<StayedCopies>> {
+    let copies = picked_copies(sk, picked);
+    // Where the picked geometry stands now, to tell afterwards whether any of it moved.
+    let picked_points: Vec<(usize, Vec2)> = if copies.is_empty() {
+        Vec::new()
+    } else {
+        involved_points(sk, picked.0, picked.1).into_iter().filter_map(|q| Some((q, sk.point(q)?))).collect()
+    };
+    let picked_radii: Vec<(usize, f64)> =
+        if copies.is_empty() { Vec::new() } else { picked.0.iter().filter_map(|&c| Some((c, own_radius(sk, c)?))).collect() };
     let mut pts = involved_points(sk, cs, ps);
     // A point the sketch holds fixed, or one it projects from a body or another sketch, follows
     // its source: it cannot move by itself. The refusal names the point and says which of the
@@ -7274,7 +7381,54 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
         }
     }
     sk.follow_pattern_seeds();
-    Ok(())
+    let stayed: Vec<&PickedCopy> = copies
+        .iter()
+        .filter(|copy| {
+            let asked = copy.points.iter().any(|&(_, at)| (f(at) - at).len() > TOL) || copy.radius.is_some_and(|(_, r)| (r * k - r).abs() > TOL);
+            let changed = copy.points.iter().any(|&(q, at)| sk.point(q).is_some_and(|now| now.dist(at) > TOL))
+                || copy.radius.is_some_and(|(c, r)| own_radius(sk, c).is_some_and(|now| (now - r).abs() > TOL));
+            // Picked with its original, a point the move leaves alone (a pivot) is not held back.
+            asked && !changed && !copy.with_original
+        })
+        .collect();
+    let Some(first) = stayed.first() else { return Ok(None) };
+    let rest_moved = moved_elsewhere
+        || picked_points.iter().any(|&(q, at)| sk.point(q).is_some_and(|now| now.dist(at) > TOL))
+        || picked_radii.iter().any(|&(c, r)| own_radius(sk, c).is_some_and(|now| (now - r).abs() > TOL));
+    if !rest_moved {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{}` is a pattern copy and stays where its pattern puts it: pick the original (`{}`) instead, or delete the pattern relation `{}` \
+                 to make the copies ordinary geometry",
+                first.picked, first.originals, first.relation
+            ),
+        ));
+    }
+    // One relation frees the copies of one pattern: name one for each pattern that held some back.
+    let relations = {
+        let mut seen = std::collections::BTreeSet::new();
+        stayed.iter().filter(|c| seen.insert(c.originals.as_str())).map(|c| c.relation.as_str()).collect::<Vec<_>>()
+    };
+    let originals = quoted_ids(stayed.iter().map(|c| c.originals.as_str()));
+    let relations = quoted_ids(relations.into_iter());
+    let picked_ids = quoted_ids(stayed.iter().map(|c| c.picked.as_str()));
+    let mut ids: Vec<String> = stayed.iter().map(|c| c.picked.clone()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let (what, relation) = if ids.len() == 1 {
+        ("is a pattern copy and stayed where its pattern puts it", "relation")
+    } else {
+        (
+            "are pattern copies and stayed where their pattern puts them",
+            if stayed.iter().any(|c| c.relation != first.relation) { "relations" } else { "relation" },
+        )
+    };
+    let warning = format!(
+        "`{picked_ids}` {what}; the rest moved. To move the copies too, pick the original (`{originals}`), or delete the pattern {relation} \
+         `{relations}` to make the copies ordinary geometry"
+    );
+    Ok(Some(StayedCopies { ids, warning }))
 }
 
 /// Turn the constraints tied to the sketch axes with geometry rotated by `angle` (radians), when
@@ -7503,6 +7657,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                     removed_constraints: None,
                     sketch: info,
                     created: None,
+                    warning: None,
                     param_warnings: Vec::new(),
                 },
             );
@@ -7514,6 +7669,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
     let target = if drawn.is_empty() { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let mut released = Vec::new();
     let mut added = Vec::new();
+    let mut warning = None;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) =
             if planar.is_empty() && !drawn.is_empty() { (Vec::new(), Vec::new()) } else { entities(sk, &json!({"entities": planar}), cmd)? };
@@ -7597,6 +7753,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
         }
+        let picked = (cs.clone(), ps.clone());
         with_ellipse_axes(sk, &mut cs);
         let mut groups = groups;
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -7607,7 +7764,8 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let held = holding(sk, &involved_points(sk, &cs, &ps), false);
-        transform_in_place(sk, &cs, &ps, &f, 1.0, cmd)?;
+        let elsewhere = !text_curves.is_empty() || !moved_drawn.is_empty();
+        let stayed = transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, 1.0, elsewhere, cmd)?;
         // Broken external holds must not make the rectangle's replacement relations look redundant.
         released = release_broken(sk, &held);
         if !sk.sync_group_texts() {
@@ -7620,7 +7778,13 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             sk.hold_added(&groups, &before);
         }
         cs.extend(text_curves);
-        Ok((ids_of(sk, &cs), point_ids(sk, &own), Vec::new()))
+        let (mut ids, mut own) = (ids_of(sk, &cs), point_ids(sk, &own));
+        if let Some(stayed) = stayed {
+            ids.retain(|id| !stayed.ids.contains(id));
+            own.retain(|id| !stayed.ids.contains(id));
+            warning = Some(stayed.warning);
+        }
+        Ok((ids, own, Vec::new()))
     })?;
     let (out, moved_points, drawn_copies) = out;
     s.doc_mut().prune_model_params();
@@ -7641,6 +7805,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                 removed_constraints: None,
                 sketch: info,
                 created: None,
+                warning,
                 param_warnings: Vec::new(),
             },
         );
@@ -7648,7 +7813,17 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
     let curves: Vec<String> = out.into_iter().chain(drawn_copies).chain(moved_ids).collect();
     reply(
         cmd,
-        MoveResult { curves, released, added, promoted: None, removed_constraints: None, sketch: info, created: None, param_warnings: Vec::new() },
+        MoveResult {
+            curves,
+            released,
+            added,
+            promoted: None,
+            removed_constraints: None,
+            sketch: info,
+            created: None,
+            warning,
+            param_warnings: Vec::new(),
+        },
     )
 }
 
@@ -7695,6 +7870,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let mut released = Vec::new();
+    let mut warning = None;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) = entities(sk, p, cmd)?;
         let c = if p.get("center").is_some() { point_or_ref(sk, p, "center", cmd)? } else { Vec2::ZERO };
@@ -7709,6 +7885,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         if stretched && !links.is_empty() {
             return Err(bad(cmd, "a different width and height cannot keep a text; scale it evenly with `factor`"));
         }
+        let picked = (cs.clone(), ps.clone());
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -7729,7 +7906,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, super::sketch_create::TextTarget::InPlace)?);
         }
         let axes = stretched_ellipse_axes(sk, &ellipses, &f, cmd)?;
-        transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        let stayed = transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, k, !text_curves.is_empty(), cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
         if !sk.sync_group_texts() {
@@ -7750,10 +7927,15 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             sk.remove_points(&lone);
         }
         cs.extend(text_curves);
-        Ok(ids_of(sk, &cs))
+        let mut ids = ids_of(sk, &cs);
+        if let Some(stayed) = stayed {
+            ids.retain(|id| !stayed.ids.contains(id));
+            warning = Some(stayed.warning);
+        }
+        Ok(ids)
     })?;
     s.doc_mut().prune_model_params();
-    reply(cmd, TransformResult { curves: out, released, sketch: info, param_warnings: Vec::new() })
+    reply(cmd, TransformResult { curves: out, released, sketch: info, warning, param_warnings: Vec::new() })
 }
 
 /// A different width and height cannot keep a group's captured shape or a driving dimension
@@ -8031,6 +8213,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.scale";
     let k =
         p.get("factor").and_then(Value::as_f64).filter(|k| scale_in_range(*k)).ok_or_else(|| bad(cmd, scale_problem("factor", p.get("factor"))))?;
+    let mut warning = None;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, mut ps) = entities(sk, p, cmd)?;
         let b = if p.get("base").is_some() { point_or_ref(sk, p, "base", cmd)? } else { Vec2::ZERO };
@@ -8038,6 +8221,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // A text scales from its source, as Transform scales it, instead of its outline points
         // being refused as projected.
         let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
+        let picked = (cs.clone(), ps.clone());
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -8050,7 +8234,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         for link in links {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, 0.0, k, super::sketch_create::TextTarget::InPlace)?);
         }
-        transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
+        let stayed = transform_in_place(sk, &cs, &ps, (&picked.0, &picked.1), &f, k, !text_curves.is_empty(), cmd)?;
         sk.scale_group_lengths(&groups, k)?;
         if !sk.sync_group_texts() {
             return Err(bad(cmd, "group text pose or size would be out of range"));
@@ -8060,10 +8244,15 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         release_broken(sk, &held);
         cs.extend(text_curves);
-        Ok(ids_of(sk, &cs))
+        let mut ids = ids_of(sk, &cs);
+        if let Some(stayed) = stayed {
+            ids.retain(|id| !stayed.ids.contains(id));
+            warning = Some(stayed.warning);
+        }
+        Ok(ids)
     })?;
     s.doc_mut().prune_model_params();
-    reply(cmd, ScaleResult { curves: out, sketch: info, param_warnings: Vec::new() })
+    reply(cmd, ScaleResult { curves: out, sketch: info, warning, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]
