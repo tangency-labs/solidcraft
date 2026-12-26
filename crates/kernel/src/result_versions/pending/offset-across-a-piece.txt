@@ -1,1 +1,0 @@
-offset: Offset Face, Transform Face: a flat face moved partly over a separate piece of the body, or along one, keeps that piece, and a piece the moved block comes to touch is joined to it; it was taken away from the volume or left apart (#38490, #38145)

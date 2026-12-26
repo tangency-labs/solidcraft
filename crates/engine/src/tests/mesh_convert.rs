@@ -527,16 +527,60 @@ fn assert_box_of_6000(s: &Session, case: &str) {
 
 /// #38555: the repair cuts a notch of 1/3 x (4.35 x 10 / 2) x 10 = 72.5 mm3 into this box and the
 /// repaired mesh is refused for its open edges, so the mesh is converted as it was given: the
-/// whole box, 30 x 20 x 10 = 6000 mm3, as without the repair, never 5927.5 mm3 on nine faces.
-/// Reopened, the saved step gives the same.
+/// whole box, 30 x 20 x 10 = 6000 mm3, as without the repair, never 5927.5 mm3 on nine faces, and
+/// the step says that the repair was not used (#40802). Reopened, the saved step gives the same.
 #[test]
 fn a_box_the_repair_would_notch_converts_whole_with_and_without_repair() {
     for repair in [false, true] {
         let mut s = mesh_of_facets(&BOX_THE_REPAIR_NOTCHES);
         run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
-        assert_box_of_6000(&s, &format!("repair {repair}"));
         let cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
-        assert_box_of_6000(&cold, &format!("repair {repair}, reopened"));
+        for (s, case) in [(&s, "converted"), (&cold, "reopened")] {
+            assert_box_of_6000(s, &format!("repair {repair}, {case}"));
+            let said = s.model.results.last().unwrap().warning.as_deref();
+            let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
+            assert_eq!(said, repair.then_some(without), "repair {repair}, {case}");
+        }
+    }
+}
+
+/// The twelve facets of the box from `lo` to `hi`, turned outward.
+fn box_facets(lo: [f64; 3], hi: [f64; 3]) -> Vec<[[f64; 3]; 3]> {
+    let at = |x: usize, y: usize, z: usize| [[lo[0], hi[0]][x], [lo[1], hi[1]][y], [lo[2], hi[2]][z]];
+    let [a, b, c, d] = [at(0, 0, 0), at(1, 0, 0), at(1, 1, 0), at(0, 1, 0)];
+    let [e, f, g, h] = [at(0, 0, 1), at(1, 0, 1), at(1, 1, 1), at(0, 1, 1)];
+    let sides = [[a, d, c, b], [e, f, g, h], [a, b, f, e], [b, c, g, f], [c, d, h, g], [d, a, e, h]];
+    sides.iter().flat_map(|[p, q, r, s]| [[*p, *q, *r], [*p, *r, *s]]).collect()
+}
+
+/// The box the repair notches with an 8 x 8 mm post through it, 5 mm out of both sides: 6000 mm3
+/// and 1280 mm3, which share 640 mm3. The step says that the repair was not used, and with it what
+/// became of the overlap: united, 6640 mm3, there is nothing more to say; a design from before
+/// parts were united keeps 7280 mm3 and says so; and 256 loose cubes of 1 mm3 are more parts than
+/// are united, so 7536 mm3 may be too high.
+#[test]
+fn a_conversion_without_the_repair_also_says_what_became_of_overlapping_parts() {
+    let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
+    let kept = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
+    let left = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
+    for (older, cubes, volume, said) in
+        [(false, 0, 6640., without.to_string()), (true, 0, 7280., format!("{without} {kept}")), (false, 256, 7536., format!("{without} {left}"))]
+    {
+        let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
+        facets.extend(box_facets([3., 4., -5.], [11., 12., 15.]));
+        for i in 0..cubes {
+            let [x, y] = [f64::from(i % 16) * 3., 40. + f64::from(i / 16) * 3.];
+            facets.extend(box_facets([x, y, 0.], [x + 1., y + 1., 1.]));
+        }
+        let mut doc = (*mesh_of_facets(&facets).doc).clone();
+        let convert = json!({"type": "mesh_convert", "body": "Mesh", "tolerance": "0.05 mm", "repair": true, "parts_apart": older});
+        doc.add_feature(serde_json::from_value(convert).unwrap(), None).unwrap();
+        let s = Session::new(doc);
+        let result = s.model.results.last().unwrap();
+        assert!(result.error.is_none(), "older {older}, {cubes} cubes: {:?}", result.error);
+        assert_eq!(result.warning.as_deref(), Some(said.as_str()), "older {older}, {cubes} cubes");
+        let got = solidcraft_kernel::measure(&s.model.state().body("Mesh").unwrap().body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "older {older}, {cubes} cubes: {got} of {volume}");
     }
 }
 
@@ -572,6 +616,7 @@ fn a_repaired_mesh_that_converts_is_the_one_converted() {
     assert!(s.execute("mesh.convert", &json!({"body": "Mesh"})).is_err(), "the doubled facet is refused as given");
     run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
     assert_box_of_6000(&s, "repaired");
+    assert_eq!(s.model.results.last().unwrap().warning, None, "the repair was used");
 }
 
 /// The box the repair notches, with a facet of its bottom given twice. The repair drops the second
@@ -2575,6 +2620,28 @@ fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
     let mut s = imported_box();
     let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
     assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
+}
+
+/// A mesh body's one facet is the whole mesh, so Extrude and Revolve on a flat side of it blamed a
+/// curved face and pointed at Offset Face, which refuses a mesh body too. They name the mesh body
+/// and Convert Mesh.
+#[test]
+fn extrude_and_revolve_on_a_mesh_face_are_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let before = s.doc.to_json();
+    for (command, params) in [
+        ("solid.extrude", json!({"face": [5, 10, 30], "distance": 3})),
+        ("solid.extrude", json!({"face": [5, 10, 30], "face_body": "Mesh", "distance": 3, "operation": "new"})),
+        ("solid.extrude", json!({"faces": [[5, 10, 30]], "distance": 3})),
+        ("solid.revolve", json!({"face": [5, 10, 30], "axis": "X"})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(
+            error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"),
+            "{command} {params}: {error}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{command} {params}");
+    }
 }
 
 /// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
