@@ -2722,6 +2722,7 @@ impl OffsetExecutive {
         // (not upstream, solidcraft#18252) the recesses the move covers, before any reach
         if self.operation() == OffsetOperation::LocalOperation {
             self.find_covered_recesses(kernel, original)?;
+            self.find_left_recesses(kernel, original)?;
         }
         let faces = bp1::faces(original, None)?;
         for id in faces {
@@ -3084,6 +3085,7 @@ impl OffsetExecutive {
             self.rebuild_cut_open_steps(kernel, original, notifications)?;
             // (not upstream, solidcraft#18252) the recesses the move covers, closed
             self.rebuild_covered_recesses(kernel, original, notifications)?;
+            self.rebuild_left_recesses(kernel, original, notifications)?;
 
             // (not upstream, the executor's own split flags are the only path since
             // #2981: fork tangency-labs/smlib 5d428ae, 7ff0a94, 2e1bb8c): close the
@@ -3438,13 +3440,21 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
+            // (solidcraft#38155) So is an inset with a face of several loops rebuilt beside its
+            // seam, one of whose loops can still cross itself: the one region the merge closed
+            // could then be a sliver outside the body, and the difference gave the body back
+            // unhollowed. Refused, the shell is tried again with the seam turned clear of the
+            // holes (`shell_trying_clearances`). `merge::leaves_doubled_edge` is not asked there:
+            // it reads the merge before `make_manifold` drops the loose pieces, and could refuse a
+            // sound cavity.
             //
             // A pocket the merge did not close leaves its pieces with one region on both sides,
             // and they are dropped: any shell that drops a piece looks behind it.
             let along_walls = self.rebuilt_with_seam
                 || self.outer_loop_cut
                 || self.inset()
-                    && (!self.round_ends.faces.is_empty()
+                    && (self.rebuilt_beside_seam
+                        || !self.round_ends.faces.is_empty()
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
@@ -5526,11 +5536,22 @@ impl OffsetExecutive {
                     }
                     None => (&trim_domain, &kept_trims),
                 };
-                let _ = choose_extended_domain(
+                // Keep EFF_ZERO when deciding whether a trim fits the original surface (so a
+                // face with a wider extension still upgrades when a trim strays past the original
+                // domain), while tolerating domain-scaled floating-point ULP rounding
+                // (`extension_domain.scaled_zero()`) before refusing TrimPastExtension (#34865).
+                // Only in an operation run again after a refusal (`Kernel::with_exact_plane_lift`).
+                let extension_tol = if kernel.lifts_exactly_onto_planes() {
+                    crate::geom::tol::ScaledZero::scaled_zero(&extension_domain)
+                } else {
+                    crate::math::EFF_ZERO
+                };
+                let _ = choose_extended_domain_with_extension_tol(
                     trim_domain,
                     &original_domain,
                     &extension_domain,
                     crate::math::EFF_ZERO,
+                    extension_tol,
                     || {
                         let restored = crate::geom::context::Context::with_notification_context(
                             kernel,
@@ -6749,7 +6770,14 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
-        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
+        // cavity is its core's
+        let clipped =
+            match crate::offset::screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?
+            {
+                Some(core) => Some(core),
+                None => super::consumed::regularize(kernel, &attributed, faces, t)?,
+            };
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
@@ -7465,6 +7493,7 @@ enum ExtendedDomainChoice {
     Extension,
 }
 
+#[cfg(test)]
 fn choose_extended_domain(
     trim: &Extent2d,
     original: &Extent2d,
@@ -7472,10 +7501,28 @@ fn choose_extended_domain(
     tolerance: f64,
     restore_original: impl FnOnce() -> Result<()>,
 ) -> Result<ExtendedDomainChoice> {
-    if trim.is_contained_by(original, tolerance) {
+    choose_extended_domain_with_extension_tol(
+        trim,
+        original,
+        extension,
+        tolerance,
+        tolerance,
+        restore_original,
+    )
+}
+
+fn choose_extended_domain_with_extension_tol(
+    trim: &Extent2d,
+    original: &Extent2d,
+    extension: &Extent2d,
+    original_tolerance: f64,
+    extension_tolerance: f64,
+    restore_original: impl FnOnce() -> Result<()>,
+) -> Result<ExtendedDomainChoice> {
+    if trim.is_contained_by(original, original_tolerance) {
         restore_original()?;
         Ok(ExtendedDomainChoice::Original)
-    } else if trim.is_contained_by(extension, tolerance) {
+    } else if trim.is_contained_by(extension, extension_tolerance) {
         Ok(ExtendedDomainChoice::Extension)
     } else {
         restore_original()?;
@@ -8224,6 +8271,53 @@ mod tests {
             }),
             Err(SolidError::Unported { .. })
         ));
+
+        // #34865: on a large domain [0, 20000]^2 where 1 ULP (3.64e-12) exceeds EFF_ZERO, a
+        // 1-ULP overshoot past a zero-margin extension stays accepted under extension.scaled_zero(),
+        // while a genuine overshoot past extension.scaled_zero() still refuses TrimPastExtension,
+        // and a trim 9e-12 past a smaller original with a wider extension still upgrades.
+        let large = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0);
+        let large_tol = crate::geom::tol::ScaledZero::scaled_zero(&large);
+        let one_ulp_past = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0_f64.next_up());
+        assert_eq!(
+            choose_extended_domain_with_extension_tol(
+                &one_ulp_past,
+                &large,
+                &large,
+                tolerance,
+                large_tol,
+                || Ok(()),
+            )
+            .unwrap(),
+            ExtendedDomainChoice::Extension
+        );
+        let far_past = Extent2d::from_bounds(0.0, 0.0, 20_000.0, 20_000.0 + 10.0 * large_tol);
+        assert_status(
+            choose_extended_domain_with_extension_tol(
+                &far_past,
+                &large,
+                &large,
+                tolerance,
+                large_tol,
+                || Ok(()),
+            ),
+            SM_ERR,
+        );
+        let box_orig = Extent2d::from_bounds(0.0, 0.0, 60.0, 40.0);
+        let box_ext = Extent2d::from_bounds(-10.0, -10.0, 70.0, 50.0);
+        let slight_over = Extent2d::from_bounds(0.0, 0.0, 60.0 + 9e-12, 40.0);
+        assert_eq!(
+            choose_extended_domain_with_extension_tol(
+                &slight_over,
+                &box_orig,
+                &box_ext,
+                tolerance,
+                crate::geom::tol::ScaledZero::scaled_zero(&box_ext),
+                || Ok(()),
+            )
+            .unwrap(),
+            ExtendedDomainChoice::Extension
+        );
     }
 
     #[test]
