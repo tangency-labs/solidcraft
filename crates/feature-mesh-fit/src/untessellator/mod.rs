@@ -61,7 +61,8 @@ impl Reconstruction {
     /// The same mesh in the next choice of faces, for a caller whose kernel does not build [`Reconstruction::brep`]:
     /// with no round read by the rows of facets beside it ([`refine::round_beside_bands`]), then with single rows of
     /// facets left on the spheres they were fitted ([`refine::single_rows`]), last with the rows beside flat ends as facets
-    /// ([`refine::flat_ends`]). None when there is no other.
+    /// ([`refine::flat_ends`]); each with a round kept in two uneven rows is followed by the same with its two cones
+    /// ([`refine::without_made_rounds`]). None when there is no other.
     ///
     /// A choice may stand further off the mesh than the ones before it, so its volume may differ from the mesh's by no
     /// more than theirs may.

@@ -445,7 +445,8 @@ pub struct Painted {
     /// The next choice, for a caller whose kernel does not build this one: the same painting without the rounds read by
     /// the rows of facets beside them (refine::round_beside_bands), then without the single rows read as straight
     /// (refine::single_rows), each also with the thin triangles of a flat end left with the round that held them
-    /// (refine::end_slivers); last, with the rows beside flat ends as facets. Only where a step changed something.
+    /// (refine::end_slivers); last, with the rows beside flat ends as facets. Only where a step changed something. After
+    /// each that keeps a round in two uneven rows, the same with the round as two cones (refine::without_made_rounds).
     pub or_else: Option<Box<Painted>>,
 }
 
@@ -690,7 +691,12 @@ fn paint_watched(mesh: &Mesh, watch: &Watch, progress: &mut dyn FnMut(usize, usi
         // bands are the cones, and a torus that may as well be two is marked for the conversion to say so
         super::refine::part_uneven_bands(mesh, &mut groups, &mut owner);
         let unpainted = owner.iter().filter(|o| **o < 0).count();
-        let or_else = painted.map(Box::new);
+        let mut or_else = painted.map(Box::new);
+        // a round the mesh shows, in two uneven rows, may be refused by the kernel where its two cones are not
+        if let Some((groups, owner)) = super::refine::without_made_rounds(mesh, &groups, &owner) {
+            let supergroups = supergroups.clone();
+            or_else = Some(Box::new(Painted { groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups, or_else }));
+        }
         painted = Some(Painted { groups, owner, fills, second_opinions: seconds, absorbed, unpainted, joined, supergroups, or_else });
     }
     let Some(painted) = painted else { return Err(super::watch::Error::Refused("the mesh has no faces to paint".into())) };

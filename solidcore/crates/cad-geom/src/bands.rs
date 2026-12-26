@@ -157,6 +157,86 @@ pub fn half_step(
         .reduce(f64::max)
 }
 
+/// The circles of two rows of facets that share one, each a height and a radius ([`two_circles`]):
+/// the first row's other circle, the shared one (the nearest two), and the second row's other one.
+#[must_use]
+pub fn in_a_row(first: [(f64, f64); 2], second: [(f64, f64); 2]) -> [(f64, f64); 3] {
+    let apart = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs().max((a.1 - b.1).abs());
+    let [a, b] = first;
+    let [c, d] = second;
+    [[a, b, d], [b, a, d], [a, b, c], [b, a, c]]
+        .into_iter()
+        .zip([c, c, d, d])
+        .min_by(|(x, near_x), (y, near_y)| apart(x[1], *near_x).total_cmp(&apart(y[1], *near_y)))
+        .map_or([a, b, d], |(circles, _)| circles)
+}
+
+/// How far the middle one of three `circles` round one axis, each a height and a radius, is from the
+/// ball centred on that axis that the outer two are on. Any three circles are on some torus, but
+/// only those of a ball are on one ball. `None` when no one ball has the outer two.
+#[must_use]
+pub fn off_ball([p, m, q]: [(f64, f64); 3]) -> Option<f64> {
+    let up = q.0 - p.0;
+    // the centre's height above the first circle, as far from both outer ones
+    let centre = (up * up + q.1 * q.1 - p.1 * p.1) / (2.0 * up);
+    let from_centre = |c: (f64, f64)| {
+        let h = c.0 - p.0 - centre;
+        (h * h + c.1 * c.1).sqrt()
+    };
+    // the two distances' difference from that of their squares: from the far centre of outer circles
+    // level but for rounding, the distances themselves round to one number
+    let h = m.0 - p.0;
+    let squares = h * (h - 2.0 * centre) + (m.1 - p.1) * (m.1 + p.1);
+    let off = squares.abs() / (from_centre(m) + from_centre(p));
+    off.is_finite().then_some(off)
+}
+
+/// How far the middle one of three `circles` round one axis, each a height and a radius, is from the
+/// round that goes on smoothly at the first from a face of unit `normal` there ([`rim_normal`]) and
+/// ends at the last. Three circles alone are on some torus, but only a rounded edge's are on the one
+/// its neighbour runs into. `None` when that round is a straight line.
+#[must_use]
+pub fn off_smooth_round([p, m, q]: [(f64, f64); 3], normal: (f64, f64)) -> Option<f64> {
+    let (up, out) = (q.0 - p.0, q.1 - p.1);
+    // the centre is on the normal, as far from the last circle as from the first
+    let to_centre = (up * up + out * out) / (2.0 * (normal.0 * up + normal.1 * out));
+    let (h, r) = (m.0 - p.0, m.1 - p.1);
+    let (from_h, from_r) = (h - normal.0 * to_centre, r - normal.1 * to_centre);
+    // from the squares, as in off_ball: the centre is as far off when the last circle is straight ahead
+    let squares = h * h + r * r - 2.0 * to_centre * (normal.0 * h + normal.1 * r);
+    let off = squares.abs() / ((from_h * from_h + from_r * from_r).sqrt() + to_centre.abs());
+    off.is_finite().then_some(off)
+}
+
+/// The unit normal, along the unit `axis` and away from it, that `normal_at` gives where a side of
+/// `facet` is on `circle` (a height and a radius round the line through `origin`) within `tol`.
+/// `None` when no side is on it, or the normal there points round the axis.
+#[must_use]
+pub fn rim_normal(
+    facet: [[f64; 3]; 3],
+    circle: (f64, f64),
+    normal_at: impl Fn([f64; 3]) -> [f64; 3],
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> Option<(f64, f64)> {
+    let mut on = facet.into_iter().filter(|&p| {
+        let (h, r) = meridian(p, origin, axis);
+        (h - circle.0).abs() <= tol && (r - circle.1).abs() <= tol
+    });
+    let (Some(p), Some(_)) = (on.next(), on.next()) else {
+        return None;
+    };
+    let normal = normal_at(p);
+    let (h, r) = meridian(p, origin, axis);
+    let v = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+    let along = dot(normal, axis);
+    let away = (dot(normal, v) - along * h) / r;
+    let length = (along * along + away * away).sqrt();
+    // a face round the same axis has all of its normal in this half-plane
+    (length > 0.5).then(|| (along / length, away / length))
+}
+
 /// The height of `p` along the unit `axis` from `origin`, and its distance from that line.
 fn meridian(p: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> (f64, f64) {
     let v = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
@@ -656,6 +736,65 @@ mod tests {
         let sixth = std::f64::consts::FRAC_PI_6;
         assert!((half_turn(circles, 5.0) - sixth).abs() < 1e-12);
         assert!((half_turn(circles, 1.0) - 3.0 * sixth).abs() < 1e-12);
+    }
+
+    /// On the ball of radius 5 about (0, 0), as heights and radii: (0, 5), (3, 4) and the pole (5, 0). Its
+    /// outer two leave the ball centred on the axis no choice, and (3, 3) is 5 - √18 inside it.
+    #[test]
+    fn only_the_circles_of_a_ball_are_on_one_ball() {
+        let ball = [(0.0, 5.0), (3.0, 4.0), (5.0, 0.0)];
+        assert_eq!(in_a_row([ball[0], ball[1]], [ball[2], ball[1]]), ball);
+        assert_eq!(in_a_row([ball[1], ball[0]], [ball[1], ball[2]]), ball);
+        assert!(off_ball(ball).unwrap() < 1e-12);
+        let cones = [ball[0], (3.0, 3.0), ball[2]];
+        assert!((off_ball(cones).unwrap() - (5.0 - 18.0_f64.sqrt())).abs() < 1e-12);
+        assert!(off_ball([(1.0, 5.0), (3.0, 4.0), (1.0, 2.0)]).is_none());
+    }
+
+    /// The round of radius 5 about height 0 and radius 10 leaves a flat face at (5, 10), passes (4, 13) and
+    /// meets a cylinder at (0, 15). One leaving a flat face at (0, 15) for (5, 10) is about (5, 15), √5 from
+    /// (4, 13); one leaving a cone at (5, 10) straight towards (0, 15) is no round.
+    #[test]
+    fn only_a_rounded_edge_goes_on_smoothly() {
+        let round = [(5.0, 10.0), (4.0, 13.0), (0.0, 15.0)];
+        let back = [round[2], round[1], round[0]];
+        assert!(off_smooth_round(round, (1.0, 0.0)).unwrap() < 1e-12);
+        assert!(off_smooth_round(back, (0.0, 1.0)).unwrap() < 1e-12);
+        assert!(
+            (off_smooth_round(back, (1.0, 0.0)).unwrap() - (5.0 - 5.0_f64.sqrt())).abs() < 1e-12
+        );
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        assert!(off_smooth_round(round, (half, half)).is_none());
+    }
+
+    /// A ring raised 2 on a flat face, back on it at radius 25 but for rounding: the ball and the smooth round
+    /// through its outer circles are both that flat face, and the middle circle is 2 off it.
+    #[test]
+    fn a_ring_that_ends_level_is_on_no_round() {
+        for level in [1e-15, -1e-15, 1e-9] {
+            let ring = [(0.0, 10.0), (2.0, 20.0), (level, 25.0)];
+            assert!((off_ball(ring).unwrap() - 2.0).abs() < 1e-6, "{level}");
+            assert!(
+                (off_smooth_round(ring, (1.0, 0.0)).unwrap() - 2.0).abs() < 1e-6,
+                "{level}"
+            );
+        }
+    }
+
+    /// The side from (3, 4, 2) to (4, 3, 2) is on the circle of height 2 and radius 5 round z, the third
+    /// corner is not: a flat face's normal there is along the axis, a cylinder's straight away from it.
+    #[test]
+    fn the_normal_at_a_rim_is_along_or_away_from_the_axis() {
+        let facet = [[0.0, 0.0, 2.0], [3.0, 4.0, 2.0], [4.0, 3.0, 2.0]];
+        let at = |circle, normal_at: fn([f64; 3]) -> [f64; 3]| {
+            rim_normal(facet, circle, normal_at, [0.0; 3], [0.0, 0.0, 1.0], 1e-9)
+        };
+        assert_eq!(at((2.0, 5.0), |_| [0.0, 0.0, 1.0]), Some((1.0, 0.0)));
+        let (along, away) = at((2.0, 5.0), |p| [p[0] / 5.0, p[1] / 5.0, 0.0]).unwrap();
+        assert!(along.abs() < 1e-12 && (away - 1.0).abs() < 1e-12);
+        assert!(at((2.0, 0.0), |_| [0.0, 0.0, 1.0]).is_none());
+        // round the axis, as a face cutting the band off sideways has it
+        assert!(at((2.0, 5.0), |p| [-p[1] / 5.0, p[0] / 5.0, 0.0]).is_none());
     }
 
     /// Round z, the side from (5, 0, 0) to (0, 5, 0) turns a quarter, so half of it is π/4; the other

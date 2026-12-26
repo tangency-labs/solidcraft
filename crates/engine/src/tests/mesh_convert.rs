@@ -2921,6 +2921,82 @@ fn reconstruct_keeps_a_ball_cap_closed_at_the_pole() {
     assert!(notes.is_empty(), "{notes:?}");
 }
 
+/// #38776: rounds whose two rows turn unevenly, meshed 72 round, came back as two cones and a message.
+///
+/// The cap of a ball of radius 40, heights 31.635, 34.641 and the pole: `π h² (3 · 40 - h) / 3` with `h` 8.365 is
+/// 8180.14 mm³, and its two cones have 6931.38.
+///
+/// A shaft whose top edge is rounded by `m` 10 about radius `M` 15 and height 20, from the flat top in rows of 34° and
+/// 16° to a sharp rim on the wall, `u` 10 cos 50° above the round's middle: the wall's cylinder `π r² (20 + u)` and
+/// `π ((M² + m²)(m - u) - (m³ - u³) / 3 + M (m² 50° - u √(m² - u²)))`, the integral of `π (M + √(m² - x²))²` from `u` to
+/// `m`, together 47303.36 mm³, and with two cones 47086.91.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_rounds_meshed_in_uneven_rows() {
+    let (n, h) = (72u32, 40.0 - 31.635);
+    let cap = (vec![(31.635, 24.4792), (34.641, 20.0)], Some(40.0), "sphere", 1, PI * h * h * (120.0 - h) / 3.0, 8_180.14);
+    let on = |angle: f64| {
+        let (sin, cos) = angle.to_radians().det_sin_cos();
+        (20.0 + 10.0 * cos, 15.0 + 10.0 * sin)
+    };
+    let (rim, wall) = on(50.0);
+    let (u, out) = (rim - 20.0, wall - 15.0);
+    let round = 325.0 * (10.0 - u) - (1000.0 - u * u * u) / 3.0 + 15.0 * (100.0 * 50.0_f64.to_radians() - u * out);
+    let shaft = (vec![(0.0, wall), on(50.0), on(34.0), on(0.0)], None, "cylinder", 2, PI * (wall * wall * rim + round), 47_303.36);
+    for (rings, pole, beside, planes, exact, derived) in [cap, shaft] {
+        assert!((exact - derived).abs() < 0.01, "{exact}");
+        let mut positions = Vec::new();
+        for &(z, r) in &rings {
+            for i in 0..n {
+                let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+                positions.extend([r * cos, r * sin, z]);
+            }
+        }
+        // the middle of the flat bottom, and the pole or the middle of the flat top
+        let (low, high) = (rings[0].0, pole.unwrap_or(rings[rings.len() - 1].0));
+        positions.extend([0.0, 0.0, low, 0.0, 0.0, high]);
+        let last = u32::try_from(rings.len() - 1).unwrap() * n;
+        let (bottom, top) = (last + n, last + n + 1);
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            let k = (i + 1) % n;
+            for a in (0..last).step_by(n as usize) {
+                let b = a + n;
+                triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+            }
+            triangles.extend([bottom, k, i, top, last + i, last + k]);
+        }
+        let mesh = MeshData {
+            name: "Mesh".into(),
+            positions: positions.into(),
+            triangles: triangles.into(),
+            color: None,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        };
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "round.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh());
+            assert!(solid.validity().is_empty());
+            let measurement = solidcraft_kernel::measure(solid).unwrap();
+            let types = &measurement.merged.face_types;
+            // a torus is counted as another kind of face
+            assert_eq!((types.get("plane"), types.get(beside), types.get("cone")), (Some(&planes), Some(&1), None), "{types:?}");
+            assert_eq!(types.values().sum::<usize>(), if pole.is_some() { 2 } else { 4 }, "{types:?}");
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+}
+
 /// #38379: `reconstruct-three-cones-0.70.0.sc`, saved by SolidCraft 0.70.0, holds the issue's three cones meshed 72
 /// round, inserted and converted with Reconstruct. 0.70.0 took the upper two bands as one curved face, not a cone each:
 /// a solid of 4 faces and 4360.04 mm³, its saved volume. The design is shown so, then the recheck says it came out
