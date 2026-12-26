@@ -3030,13 +3030,24 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "picked edges"));
             }
             s.flush_deferred_edits();
-            nf.edge_names = solidcraft_doc::sheet::sheet_edge_names_for(
-                &s.doc,
-                &s.model.state_before(id),
-                body,
-                nf.component,
-                &solidcraft_doc::plain(&points(a)),
-            );
+            let before = s.model.state_before(id);
+            let mut names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &before, body, nf.component, &solidcraft_doc::plain(&points(a)));
+            // A point sent as it was saved means the pick's own edge while that edge is there, as
+            // for the window (#31498): another edge may lie at the point by now.
+            if let FeatureKind::SheetFlange { body: was, .. } = &f.kind
+                && body == was
+            {
+                for (name, point) in names.iter_mut().zip(points(a)) {
+                    let saved = b.iter().position(|w| w.point.0.dist(point.0) < 1e-9).and_then(|k| f.edge_names.get(k));
+                    if let Some(saved) = saved.filter(|n| {
+                        let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
+                        !n.is_empty() && on.any(|m| solidcraft_doc::naming::find_edge(m, n, point.0).is_ok())
+                    }) {
+                        *name = saved.clone();
+                    }
+                }
+            }
+            nf.edge_names = names;
         }
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the

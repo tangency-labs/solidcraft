@@ -57,7 +57,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Mirror => Some("solid.mirror"),
         Kind::Loft { .. } => Some("solid.loft"),
         Kind::Sweep { .. } => Some("solid.sweep"),
-        Kind::Midplane => Some("construct.plane.midplane"),
+        Kind::Midplane { .. } => Some("construct.plane.midplane"),
         Kind::MeshConvert { .. } => Some("mesh.convert"),
         Kind::MeshReduce { .. } => Some("mesh.reduce"),
         Kind::MeshSectionStack { .. } => Some("mesh.section_stack"),
@@ -1929,7 +1929,7 @@ fn names_construction(d: &Dialog) -> bool {
             | Kind::AnglePlane { .. }
             | Kind::TangentPlane { .. }
             | Kind::PathPlane { .. }
-            | Kind::Midplane
+            | Kind::Midplane { .. }
             | Kind::Construct { .. }
     )
 }
