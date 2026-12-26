@@ -7531,6 +7531,7 @@ fn interference_window_unmarks_a_saved_occurrence_pair_and_not_a_session_one() {
     h.step(&json!({"widget": "Compute"})).unwrap();
     h.settle();
     assert!(h.widget("Unmark").is_none(), "nothing saved to unmark");
+    assert!(says_why_it_is_meant(&h, "for now"), "the session's reason, under the list");
     assert!(h.widget("Accept").is_none(), "it is meant to meet already");
 }
 
@@ -7553,6 +7554,7 @@ fn interference_window_unmarks_a_pair_saved_and_declared_for_the_session() {
     assert!(h.widget(too).is_some(), "the session declaration is named");
     assert!(h.widget("Declared intended for this session only (inspect.interference exclude_pairs); not saved in the design").is_none());
     assert!(h.widget("Unmark").is_some(), "the saved contact can be unmarked");
+    assert!(h.widget("Accepted: pressed").is_some() && says_why_it_is_meant(&h, "for now"), "both reasons");
     h.step(&json!({"widget": "Unmark"})).unwrap();
     h.settle();
     assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the saved contact is removed");
@@ -7625,6 +7627,12 @@ fn selected_clash(h: &crate::scenario::Harness) -> String {
     };
     let pairs = crate::dialogs_clash::pairs(r, crate::dialogs_clash::kept(&h.app));
     decide.picked(&pairs).map(|i| pairs[i].label()).unwrap_or_default()
+}
+
+/// Whether the selected pair's controls give `reason` as the one it was declared with for the
+/// session: beside the label, not only in the list.
+fn says_why_it_is_meant(h: &crate::scenario::Harness, reason: &str) -> bool {
+    h.widget("Why it is meant").is_some_and(|label| h.widgets(reason).iter().any(|value| (value[1] - label[1]).abs() < 4.0))
 }
 
 fn clash_row(pair: &str) -> Option<egui::Rect> {

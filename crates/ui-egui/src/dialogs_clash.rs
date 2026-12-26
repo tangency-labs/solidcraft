@@ -355,6 +355,9 @@ impl Decide {
         let saved = &pair.row["saved"];
         let session = pair.row["session"].as_bool() == Some(true);
         if session {
+            // The reason given for the session. A contact saved too has its own, in the decision above.
+            let why = pair.row["reason"].as_str().unwrap_or_default();
+            host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
             // Meant to meet for this session (`inspect.interference`): when a contact is saved too,
             // Unmark removes that one only.
             let (id, text) = if saved.is_null() {
