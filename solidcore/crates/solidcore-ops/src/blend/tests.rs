@@ -684,21 +684,10 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     }
 }
 
-/// Another call's edit of the body right after the picks' places were read, before the rims are
-/// rounded on a copy: the places would name edges of the body as it was, so the blend is
-/// refused for it. A bar's top rim and the foot of a post on it that touches that side.
-#[test]
+/// The edges of `body` at the height `high` whose points there have a y over `over`.
 #[allow(clippy::disallowed_methods)] // finds the picks, not ops geometry
-fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
-    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
-        .unwrap();
-    let bar = crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
-    let post = crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap();
-    let body = crate::boolean::boolean(bar, post, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
-    // the edges at the bar's top on the post's half: the long rim and the post's foot
-    let picks = measure_body("top_edges", &body, |k, b| {
+fn edges_at(body: &Body, high: f64, over: f64) -> Vec<usize> {
+    measure_body("edges_at", body, |k, b| {
         let mut picks = Vec::new();
         for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
             let along = edge::interval(b, e)?;
@@ -708,7 +697,7 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
             let mut level = true;
             for s in [0.25, 0.5, 0.75] {
                 let at = curve.evaluate_point(k, along.evaluate(s))?;
-                level &= (at.z - 10.0).abs() < 1e-6 && at.y > -1e-6;
+                level &= (at.z - high).abs() < 1e-6 && at.y > over;
             }
             if level {
                 picks.push(i);
@@ -716,7 +705,66 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
         }
         Ok(picks)
     })
-    .unwrap();
+    .unwrap()
+}
+
+/// tangency-labs/solidcraft#41317: a post on a disc that touches its edge, the disc's edge and the
+/// post's foot rounded together. The foot's round fails after the rims are made. The two turns are
+/// built twice, the second time split where the contact crosses the post's seam, and not twice more
+/// without stops on knot lines, which took a hundred times as long. A blend after it that builds does
+/// so at once.
+#[test]
+fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let on = |base: Body, post: Body| {
+        crate::boolean::boolean(base, post, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let turns = |run: &dyn Fn()| {
+        let before = RIMS_TURNS.with(std::cell::Cell::get);
+        run();
+        RIMS_TURNS.with(std::cell::Cell::get) - before
+    };
+    let disc = on(
+        crate::make_cylinder([0.0; 3], 13.427, 12.168).unwrap(),
+        crate::make_cylinder([0.0, 13.427 - 5.094, 11.168], 5.094, 7.566).unwrap(),
+    );
+    let picks = edges_at(&disc, 12.168, -20.0);
+    let round = |b: &Body, picks: &[usize], r: f64| {
+        blend(b, Blend::Round, picks, &[r], &[], Corners::Filled).map(|_| ())
+    };
+    let refused = std::cell::RefCell::new(Vec::new());
+    for _ in 0..2 {
+        let built = turns(&|| refused.borrow_mut().push(round(&disc, &picks, 1.5)));
+        assert_eq!(built, 2, "{refused:?}");
+    }
+    let refused = refused.into_inner();
+    assert!(refused[0].is_err(), "it builds now: take another part");
+    assert_eq!(refused[0], refused[1]);
+    let bar = on(
+        crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap(),
+        crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap(),
+    );
+    let picks = edges_at(&bar, 10.0, -1e-6);
+    assert_eq!(turns(&|| round(&bar, &picks, 1.0).unwrap()), 1);
+}
+
+/// Another call's edit of the body right after the picks' places were read, before the rims are
+/// rounded on a copy: the places would name edges of the body as it was, so the blend is
+/// refused for it. A bar's top rim and the foot of a post on it that touches that side.
+#[test]
+fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let bar = crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
+    let post = crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap();
+    let body = crate::boolean::boolean(bar, post, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the edges at the bar's top on the post's half: the long rim and the post's foot
+    let picks = edges_at(&body, 10.0, -1e-6);
     let each = vec![1.0; picks.len()];
     let asked = Asked {
         order: None,

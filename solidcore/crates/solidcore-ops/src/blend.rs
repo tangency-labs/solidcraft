@@ -4126,7 +4126,8 @@ fn blend_impl(
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
 /// line in it, what it makes without such stops ([`without_knot_stops`], #37198): a stop beside a
 /// round's rail can leave a curve that later steps do not get on with. Where that is refused
-/// too, the first refusal stands.
+/// too, the first refusal stands. A refusal of [`rims_before_feet`] stands as it is
+/// ([`refused_by_rims`]).
 fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     let ends = |e: &Error| {
         matches!(
@@ -4134,8 +4135,11 @@ fn or_without_knot_stops(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
             Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
         )
     };
+    note_refused_by_rims(false);
     match noting_knot_stops(&run) {
-        (Err(refused), true) if !ends(&refused) && !trimming_at_end_rims() => {
+        (Err(refused), true)
+            if !ends(&refused) && !trimming_at_end_rims() && !refused_by_rims() =>
+        {
             match without_knot_stops(&run) {
                 Err(e) if !ends(&e) => Err(refused),
                 made => made,
@@ -4500,6 +4504,8 @@ fn blend_impl_tried(
     }
     let mut kept_refused = false;
     let mut next = 0;
+    // (what refused the blend asked, not what a size tried below comes to)
+    let _asked = RefusedByRims(refused_by_rims());
     while let Some(&size) = sizes_tried.get(next) {
         next += 1;
         // on a copy: a blend that builds changes the body it is given
@@ -5514,16 +5520,18 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// a blend makes take to cover their own distance to their faces and edges (#33644): the second
 /// try gives it to every corner, the first only to those of a blend that ends past the start of
 /// a foot round. The second try's result passes the checks every blend's does, and where it does
-/// not build the first refusal stands. A blend inside a blend is part of its try.
+/// not build the first refusal stands. A blend inside a blend is part of its try. A refusal of
+/// [`rims_before_feet`] stands as it is ([`refused_by_rims`]).
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if trace_try() != TraceTry::Outside || trimming_at_end_rims() {
         return run();
     }
+    note_refused_by_rims(false);
     let refused = match in_trace_try(TraceTry::First, &run) {
         (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
             return Err(e)
         }
-        (Err(e), TraceTry::LeftShort) => e,
+        (Err(e), TraceTry::LeftShort) if !refused_by_rims() => e,
         (made, _) => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
@@ -8022,6 +8030,44 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`rims_before_feet`] has built its two turns on this thread (unit tests only).
+    static RIMS_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Whether the last blend refused on this thread was refused by [`rims_before_feet`].
+    static REFUSED_BY_RIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the refusal at hand is of a round [`rims_before_feet`] planned.
+///
+/// Such a blend is not tried again without the stops on knot lines ([`or_without_knot_stops`]) or
+/// with its traces closed onto their ends ([`or_with_trace_ends_closed`]): each of those would build
+/// both turns twice more, and a size reduced to fit asks that for up to 22 sizes
+/// (tangency-labs/solidcraft#41317). Of the rims touching a foot measured there, none is built by
+/// either where the tries inside [`blend_impl_in`] refuse it. Those stay: a post on a disc's edge can
+/// build only with the foot's round split where its contact crosses the post's seam.
+fn refused_by_rims() -> bool {
+    REFUSED_BY_RIMS
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+}
+
+fn note_refused_by_rims(by: bool) {
+    let _ = REFUSED_BY_RIMS.try_with(|r| r.set(by));
+}
+
+/// What [`refused_by_rims`] says once this is dropped.
+struct RefusedByRims(bool);
+
+impl Drop for RefusedByRims {
+    fn drop(&mut self) {
+        note_refused_by_rims(self.0);
+    }
+}
+
 /// The rounds of `asked` built in two turns where a convex rim among them touches the concave
 /// foot of a wall on its face and runs on past it, the foot asked too ([`touching_rim_plan`]):
 /// the rims of a bar and the foot of a post as wide as the bar, away from the bar's end. The
@@ -8043,13 +8089,7 @@ fn rims_before_feet(
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
     const CALL: &str = "blend_rims_before_feet";
-    let Asked {
-        order,
-        edges,
-        each,
-        edge_turns,
-        split,
-    } = asked;
+    let Asked { order, edges, .. } = asked;
     // the picks' places, with the body's count of edits: the copies below must be of the body as
     // it was here, or the places would name other edges
     let picked = read_held(CALL, body, |_, held| {
@@ -8084,6 +8124,33 @@ fn rims_before_feet(
     let Some(first) = first else {
         return Ok(None);
     };
+    let made = rims_then_feet(body, asked, options, (&places, seen), &first);
+    note_refused_by_rims(made.is_err());
+    made.map(Some)
+}
+
+/// The two turns of [`rims_before_feet`]: the picks at `places` of `body` as it was when it had been
+/// open to change `seen` times, those `first` says before the others.
+///
+/// # Errors
+/// As [`rims_before_feet`].
+fn rims_then_feet(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+    (places, seen): (&[usize], u64),
+    first: &[bool],
+) -> Result<Blended> {
+    const CALL: &str = "blend_rims_before_feet";
+    let Asked {
+        edges,
+        each,
+        edge_turns,
+        split,
+        ..
+    } = asked;
+    #[cfg(test)]
+    RIMS_TURNS.with(|n| n.set(n.get() + 1));
     let (out, copied) = body.copy_counted()?;
     if copied != seen {
         return Err(Error::ChangedMeanwhile);
@@ -8240,11 +8307,11 @@ fn rims_before_feet(
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(Blended {
+    Ok(Blended {
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
-    }))
+    })
 }
 
 /// (#27832) The rounds of `asked` built in two turns where their chain passes a vertex at
