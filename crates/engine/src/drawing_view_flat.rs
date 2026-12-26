@@ -6,7 +6,9 @@
 //! is seen from, as visible lines, and in the bottom one, or inside the sheet, as hidden lines. A bend
 //! line bent up is a chain line (long dash, dot), one bent down a double-chain line (long dash, two
 //! dots), both narrow ([`bend_dashes_mm`]). No model is evaluated.
+//! Its cuts with no width, rolls' lines and formed beads (#39391) are drawn as its DXF draws them ([`marks`]).
 
+use cad_geom::loop_lines::join_stretches;
 use cad_values::{Seg2, Vec2};
 use serde_json::Value;
 use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
@@ -35,7 +37,20 @@ pub struct Flat {
     pub model: Aabb2,
     /// Each press-in hardware hole's feature, copy and centre (#20112), in the order the reply lists them.
     hardware: Vec<(u64, u32, Vec2)>,
+    /// Its other lines ([`marks`]).
+    marks: Vec<Mark>,
 }
+
+/// A line of the flat that is no loop of its material and no bend line, and the kind of line it is drawn as.
+#[derive(Clone, Debug)]
+struct Mark {
+    path: Vec<Seg2>,
+    closed: bool,
+    kind: LineKind,
+}
+
+/// How near, in the flat's millimetres, two lines are one line, which the view draws once.
+const ONE_LINE_MM: f64 = 1e-6;
 
 impl Flat {
     /// The centre, on the view's plane, of hole `copy` (from 0) of press-in hardware feature `feature`: none
@@ -79,7 +94,42 @@ pub fn flat_from(reply: &Value, turn: QuarterTurn, rotation: f64, cmd: &str) -> 
             })
             .collect()
     });
-    Ok(Flat { loops: outlines.into_iter().chain(cut_outs).collect(), pockets, bends, model, hardware })
+    let edges: Vec<Seg2> = outlines.iter().chain(&cut_outs).flatten().copied().collect();
+    let marks = marks(reply, &edges, &turn).map_err(unread)?;
+    Ok(Flat { loops: outlines.into_iter().chain(cut_outs).collect(), pockets, bends, model, hardware, marks })
+}
+
+/// The flat's lines beside its loops and bend lines, in the line types of its DXF (`sheet.export_dxf`): each
+/// cut with no width (`slits`, a tear relief's) a visible line, as it is on OUTLINE; each roll's lines
+/// (`roll_lines`) narrow and solid, as on ROLL; and each formed bead's centre line and footprint (`beads`)
+/// narrow and dashed, as on FORM_UP and FORM_DOWN. Where a cut or a roll's line is there twice, or runs along
+/// `edges`, the loops' own, it is drawn once. The name of the list that can't be read, when one can't.
+fn marks(reply: &Value, edges: &[Seg2], turn: &Turn) -> std::result::Result<Vec<Mark>, &'static str> {
+    // The reply leaves an empty list out.
+    let rows = |key: &'static str| reply.get(key).map_or(Ok(&[] as &[Value]), |rows| rows.as_array().map(Vec::as_slice).ok_or(key));
+    let between = |a: Option<&Value>, b: Option<&Value>| Some([point(a?, turn)?, point(b?, turn)?]);
+    let ends = |row: &Value| between(row.get("start"), row.get("end"));
+    let slits = rows("slits")?.iter().map(|cut| between(cut.get(0), cut.get(1))).collect::<Option<Vec<_>>>().ok_or("slits")?;
+    let rolls = rows("roll_lines")?.iter().map(ends).collect::<Option<Vec<_>>>().ok_or("roll_lines")?;
+    let along = |edge: &Seg2, line: &Seg2| [line.start(), line.mid(), line.end()].iter().all(|p| edge.distance_to(*p) <= ONE_LINE_MM);
+    let mut out = Vec::new();
+    for (lines, kind) in [(slits, LineKind::Visible), (rolls, LineKind::Thin)] {
+        for [a, b] in join_stretches(lines, ONE_LINE_MM) {
+            let line = Seg2::Line { a, b };
+            // Within one edge, or with edges along parts of it: `uncovered_by` answers the second.
+            if !edges.iter().any(|edge| along(edge, &line)) {
+                let pieces = line.uncovered_by(edges, ONE_LINE_MM);
+                out.extend(pieces.into_iter().map(|piece| Mark { path: vec![piece], closed: false, kind }));
+            }
+        }
+    }
+    for bead in rows("beads")? {
+        let footprint = bead.get("footprint").and_then(|corners| points(corners, turn)).ok_or("beads")?;
+        let [a, b] = ends(bead).ok_or("beads")?;
+        out.push(Mark { path: vec![Seg2::Line { a, b }], closed: false, kind: LineKind::Hidden });
+        out.push(Mark { path: closed(&footprint), closed: true, kind: LineKind::Hidden });
+    }
+    Ok(out)
 }
 
 /// A [`QuarterTurn`] on the flat's own plane, then its view's turn: each point through the turn's
@@ -177,7 +227,7 @@ fn pocket_loops(pocket: &Value, cut_outs: &[Vec<Seg2>], turn: &Turn) -> Option<V
 
 /// `flat` through `frame` as the paper scene group of the view `object`, in line `group`: each loop one
 /// closed visible stroke, a hidden pocket's narrow and dashed, then each bend line one narrow dashed
-/// stroke, a long dash at its middle.
+/// stroke, a long dash at its middle, then its other lines ([`marks`]).
 pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup) -> Group {
     let pockets = flat.pockets.iter().map(|(segs, hidden)| (segs, if *hidden { LineKind::Hidden } else { LineKind::Visible }));
     let loops = flat.loops.iter().map(|segs| (segs, LineKind::Visible)).chain(pockets).filter_map(|(segs, kind)| {
@@ -191,7 +241,12 @@ pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup)
         let pattern = Some(chain_line(bend_dots(up), group, path.iter().map(Seg2::length).sum()));
         Some(Item::Stroke { path, closed: false, width_mm: LineKind::Thin.width_mm(group), pattern })
     });
-    Group { object, kind: ObjectKind::View, items: loops.chain(bends).collect() }
+    let marks = flat.marks.iter().filter_map(|mark| {
+        let path: Vec<Seg2> = mark.path.iter().map(|seg| frame.seg_to_paper(seg)).filter_map(drawable).collect();
+        let pattern = mark.kind.dashes_mm(group).map(|lengths| Dashes { lengths_mm: lengths.to_vec(), phase_mm: 0.0 });
+        (!path.is_empty()).then_some(Item::Stroke { path, closed: mark.closed, width_mm: mark.kind.width_mm(group), pattern })
+    });
+    Group { object, kind: ObjectKind::View, items: loops.chain(bends).chain(marks).collect() }
 }
 
 /// The bend notes of `flat` through `frame` (RFC 0025 §4.6): each of `notes`' texts, by its bend's

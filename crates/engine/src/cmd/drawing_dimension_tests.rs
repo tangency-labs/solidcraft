@@ -7252,6 +7252,35 @@ fn a_flat_pattern_view_dimensions_its_flat() {
     }
 }
 
+/// A flat with tear reliefs, whose cuts the view draws (#39391), measures its edges and bend line as before:
+/// a cut is no edge of it, though each lies in line with a side of the flange. By hand
+/// ([`crate::cmd::drawing_view::tests::torn_sheet`]): the sheet is 40 across, the flange 40 − 2 · 10 = 20, and
+/// its free edge is 13 + π/2 (1 + 0.5) / 2 = 14.178097 from the bend line. Saved and opened again, each reads
+/// and lies the same.
+#[test]
+fn a_flat_with_tear_reliefs_keeps_its_dimensions() {
+    let mut s = crate::cmd::drawing_view::tests::torn_sheet(10.0, 10.0);
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "2:1", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    let free = 71.0 + std::f64::consts::PI * 0.75;
+    let mut added = Vec::new();
+    for (a, b, want) in [
+        (json!({"edge": [30, 0]}), json!({"edge": [30, 40]}), 40.0),
+        (json!({"edge": [66, 10]}), json!({"edge": [66, 30]}), 20.0),
+        (json!({"edge": [free, 20]}), json!({"bend": 1}), 13.0 + std::f64::consts::PI * 0.375),
+    ] {
+        let made = add_flat(&mut s, view, json!({"flat_distance": {"a": a, "b": b}}));
+        assert!(made["status"] == "ok" && (value_of(&made) - want).abs() < 1e-6, "{want}: {made}");
+        added.push(made["dimension"].clone());
+    }
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "torn-flat-dimensions.sc");
+    for d in &added {
+        let [was, now] = [&mut s, &mut opened].map(|s| run(s, INSPECT, json!({"dimension": d})));
+        assert_eq!((&was["value"], &was["layout"], &was["status"]), (&now["value"], &now["layout"], &now["status"]), "{d}");
+    }
+}
+
 /// A flat pattern dimension placed with no offset lies outside the flat, 10 mm on paper past its
 /// outline on the nearer side, at 1:1 and 1:2: the blank's length between the flat's bottom and top
 /// edges, measured at their middle (x = 50 of a flat 100 wide), sits 50 + 10 mm from there at

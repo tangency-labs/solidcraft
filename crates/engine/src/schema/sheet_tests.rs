@@ -1047,8 +1047,8 @@ fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<
     }
 }
 
-/// Every key of a flat pattern's reply is in its output schema: the rolls of a rolled sheet
-/// and the panel of a bore into a rim included.
+/// Every key of a flat pattern's reply is in its output schema: the rolls of a rolled sheet, the
+/// panel of a bore into a rim and the cuts of tear reliefs (#39391) included.
 #[test]
 fn a_flat_pattern_reply_has_no_key_its_schema_leaves_out() {
     let schema = output_schema_for::<FlatPatternResult>();
@@ -1067,13 +1067,13 @@ fn a_flat_pattern_reply_has_no_key_its_schema_leaves_out() {
     ] {
         quiet(&mut rolled, id, p);
     }
-    for (what, mut s) in [("rolled", rolled), ("worked", worked_sheet())] {
+    // A flange set back from both ends of its edge, torn there.
+    let mut torn = sheet();
+    let flange = json!({"edges": [[50, 0, 2.5]], "height": 20, "start_setback": 10, "end_setback": 10, "bend_relief_shape": "tear"});
+    quiet(&mut torn, "sheet.flange", flange);
+    for (what, mut s, list, count) in [("rolled", rolled, "roll_table", 1), ("worked", worked_sheet(), "bores", 1), ("torn", torn, "slits", 2)] {
         let f = quiet(&mut s, "sheet.flat_pattern", json!({}));
-        if what == "rolled" {
-            assert_eq!(f["roll_table"].as_array().map(Vec::len), Some(1), "{f}");
-        } else {
-            assert_eq!(f["bores"].as_array().map(Vec::len), Some(1), "{f}");
-        }
+        assert_eq!(f[list].as_array().map(Vec::len), Some(count), "{what}: {f}");
         let mut missing = Vec::new();
         undescribed(schema, schema, &f, "$", &mut missing);
         assert_eq!(missing, Vec::<String>::new(), "{what}: {f}");

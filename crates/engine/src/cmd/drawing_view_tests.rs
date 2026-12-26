@@ -6100,6 +6100,248 @@ fn a_flat_view_is_the_same_after_saving_and_opening() {
     assert_eq!((lines, status.name()), (was, before.name()));
 }
 
+/// A sheet 60 x 40 mm and 1 mm thick, K 0.5 and inside radius 1, before a drawing of it is made.
+fn small_sheet() -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "T", "thickness": 1, "bend_radius": 1, "k_factor": 0.5, "relief_depth": 0.5,
+        "bend_relief_shape": "tear", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "P", "body_name": "Plate"}));
+    s
+}
+
+/// [`small_sheet`] with a flange 15 high on its edge x = 60, set back `start` and `end` from the
+/// edge's ends, a tear relief at each end that is set back, and an open drawing of it.
+///
+/// Its flat by hand: the bend starts R + T = 2 inside the edge, at x = 58, and is
+/// π/2 (1 + 0.5 · 1) = 2.356194 wide, and 15 − 2 = 13 of the flange are left past it. So the bend line is
+/// at x = 59.178097 and the free edge at x = 73.356194. A tear runs from the edge to the relief's depth,
+/// 0.5, past the bend: x = 57.5 to 60, along the flange's side.
+pub(crate) fn torn_sheet(start: f64, end: f64) -> Session {
+    let mut s = small_sheet();
+    run(&mut s, "sheet.flange", json!({"edges": [[60, 20, 0]], "height": 15, "start_setback": start, "end_setback": end}));
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// [`small_sheet`] with a bead 1.5 deep and 8 wide formed along y = 20 from x = 12 to 40, and an open
+/// drawing of it.
+fn beaded_sheet() -> Session {
+    let mut s = small_sheet();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 1, "name": "Bead"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 20], [40, 20]], "ids": ["c1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let bead = json!({"sketch": "Bead", "curves": ["c1"], "depth": 1.5, "width": 8, "base_radius": 1, "crown_radius": 1, "end_length": 4});
+    run(&mut s, "sheet.bead", bead);
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// A half roll of outside radius 50, 1 mm thick and 40 long, with flat ends 30 and 20 long when `flats`,
+/// and an open drawing of it.
+fn rolled_sheet(flats: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": 1, "bend_radius": 1, "k_factor": 0.5, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    let mut made = vec![run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [50, 0], "sweep": 180}))];
+    if flats {
+        made.push(run(&mut s, "sketch.line", json!({"points": [[50, 0], [50, -30]]})));
+        made.push(run(&mut s, "sketch.line", json!({"points": [[-50, 0], [-50, -20]]})));
+    }
+    let curves: Vec<Value> = made.iter().map(|m| m["created"]["curves"][0].clone()).collect();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": curves, "distance": 40, "name": "Half", "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// Flat view `id`'s strokes, as [`flat_strokes`] has them, each with whether it is closed and its width.
+fn flat_lines(s: &Session, id: u64) -> Vec<(Vec<cad_values::Seg2>, bool, f64, Option<Vec<f64>>)> {
+    let d = s.drawing("test").unwrap();
+    let built = crate::drawing_scene::build(s, d, d.view(id).unwrap().sheet).unwrap();
+    let stroke = |item: &solidcraft_geom::paper::Item| match item {
+        solidcraft_geom::paper::Item::Stroke { path, closed, width_mm, pattern } => {
+            Some((path.clone(), *closed, *width_mm, pattern.as_ref().map(|p| p.lengths_mm.clone())))
+        }
+        _ => None,
+    };
+    built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items).filter_map(stroke).collect()
+}
+
+/// That `path` is lines through `corners` in order, either way round, within 1e-6 mm.
+fn runs_through(path: &[cad_values::Seg2], corners: &[Vec2]) -> bool {
+    let ends = |seg: &cad_values::Seg2| if let cad_values::Seg2::Line { a, b } = seg { [*a, *b] } else { panic!("not a line: {seg:?}") };
+    let drawn: Vec<Vec2> = path.first().map(|seg| ends(seg)[0]).into_iter().chain(path.iter().map(|seg| ends(seg)[1])).collect();
+    let back: Vec<Vec2> = drawn.iter().rev().copied().collect();
+    let same = |points: &[Vec2]| points.len() == corners.len() && points.iter().zip(corners).all(|(p, q)| p.dist(*q) < 1e-6);
+    same(&drawn) || same(&back)
+}
+
+/// A tear relief's cuts are on the flat view (#39391), one side or both: each one visible line where the
+/// flat has it ([`torn_sheet`]), after the outline and the bend line, which stay the view's first two.
+#[test]
+fn a_tear_reliefs_cuts_are_visible_lines_on_a_flat_view() {
+    let bend_x = 58.0 + std::f64::consts::PI * 0.375;
+    let free = 58.0 + std::f64::consts::PI * 0.75 + 13.0;
+    for (start, end, tears) in [(10.0, 10.0, vec![10.0, 30.0]), (10.0, 0.0, vec![10.0]), (0.0, 0.0, vec![])] {
+        let mut s = torn_sheet(start, end);
+        for (scale, times, turn) in [("1:1", 1.0, 0), ("2:1", 2.0, 0), ("1:1", 1.0, 90)] {
+            let what = format!("set back {start} and {end}, {scale}, {turn} degrees");
+            let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": scale, "position_mm": [200, 150], "turn": turn}));
+            let at = |x: f64, y: f64| {
+                let from = (Vec2::new(x, y) - Vec2::new(free / 2.0, 20.0)) * times;
+                Vec2::new(200.0, 150.0) + if turn == 90 { Vec2::new(-from.y, from.x) } else { from }
+            };
+            let lines = flat_lines(&s, id);
+            assert_eq!(lines.len(), 2 + tears.len(), "{what}: {lines:?}");
+            let (visible, narrow) = (LineKind::Visible.width_mm(LineGroup::DEFAULT), LineKind::Thin.width_mm(LineGroup::DEFAULT));
+            assert!(lines[0].1 && lines[0].2 == visible && lines[0].3.is_none(), "{what}: the outline: {:?}", lines[0]);
+            let bend = [at(bend_x, start), at(bend_x, 40.0 - end)];
+            assert!(lines[1].2 == narrow && lines[1].3.is_some() && runs_through(&lines[1].0, &bend), "{what}: the bend line: {:?}", lines[1]);
+            for y in &tears {
+                let cut = [at(57.5, *y), at(60.0, *y)];
+                let drawn = lines[2..].iter().filter(|l| !l.1 && l.2 == visible && l.3.is_none() && runs_through(&l.0, &cut)).count();
+                assert_eq!(drawn, 1, "{what}: the cut at y = {y}: {lines:?}");
+            }
+        }
+    }
+}
+
+/// A formed bead is on the flat view as the flat's DXF has it (#39391): its centre line and its footprint,
+/// narrow and dashed. The footprint reaches past the bead's 8 mm by its base bends' tangent lengths,
+/// R tan(θ/2) with R = 1: across, its flanks stand at 45°, so 4 + 0.414214 either side of y = 20; along,
+/// the ends climb 1.5 over 4, θ = 20.556045°, so 0.181335 past x = 12 and x = 40.
+#[test]
+fn a_beads_centre_line_and_footprint_are_dashed_on_a_flat_view() {
+    let mut s = beaded_sheet();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]}));
+    let lines = flat_lines(&s, id);
+    assert_eq!(lines.len(), 3, "the outline, the centre line and the footprint: {lines:?}");
+    let at = |x: f64, y: f64| Vec2::new(200.0, 150.0) + Vec2::new(x, y) - Vec2::new(30.0, 20.0);
+    let (across, along) = (4.0 + 0.5f64.sqrt() / (1.0 + 0.5f64.sqrt()), 1.5 / (4.0 + (4.0f64 * 4.0 + 1.5 * 1.5).sqrt()));
+    let (x0, x1, y0, y1) = (12.0 - along, 40.0 + along, 20.0 - across, 20.0 + across);
+    let dashes = LineKind::Hidden.dashes_mm(LineGroup::DEFAULT).map(|d| d.to_vec());
+    assert!(dashes.is_some());
+    for (path, _, width, pattern) in &lines[1..] {
+        assert!(*width == LineKind::Hidden.width_mm(LineGroup::DEFAULT) && *pattern == dashes, "{path:?}: {width} mm, {pattern:?}");
+    }
+    assert!(!lines[1].1 && runs_through(&lines[1].0, &[at(12.0, 20.0), at(40.0, 20.0)]), "the centre line: {:?}", lines[1]);
+    let footprint = [at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1), at(x0, y0)];
+    assert!(lines[2].1 && runs_through(&lines[2].0, &footprint), "the footprint: {:?}, want {footprint:?}", lines[2]);
+}
+
+/// A roll's lines are on the flat view as the flat's DXF has them (#39391), narrow and solid: where it
+/// starts and ends, and halfway. The neutral surface is at mid-thickness, 49.5 from the axis, so the roll is
+/// π · 49.5 = 155.508836 wide between flats of 30 and 20. Without the flats the first and last lines are the
+/// outline's own edges, which are drawn once, so only the middle one is added.
+#[test]
+fn a_rolls_lines_are_narrow_and_solid_on_a_flat_view() {
+    let wide = std::f64::consts::PI * 49.5;
+    for (flats, total, at_x) in [(true, wide + 50.0, vec![30.0, 30.0 + wide / 2.0, 30.0 + wide]), (false, wide, vec![wide / 2.0])] {
+        let mut s = rolled_sheet(flats);
+        let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]}));
+        let lines = flat_lines(&s, id);
+        assert_eq!(lines.len(), 1 + at_x.len(), "flats {flats}: {lines:?}");
+        let narrow = LineKind::Thin.width_mm(LineGroup::DEFAULT);
+        assert!(lines[1..].iter().all(|l| !l.1 && l.2 == narrow && l.3.is_none()), "flats {flats}: {lines:?}");
+        // How far each lies from the 30 mm flat's end of the blank, which is the one the roll's lines are read
+        // from, whichever way the flat lies: lines across the short side, 40 long.
+        let outline = line_box(lines[0].0.iter());
+        let size = outline.max - outline.min;
+        let sideways = size.x > size.y;
+        assert!((size.x.max(size.y) - total).abs() < 1e-6 && (size.x.min(size.y) - 40.0).abs() < 1e-6, "flats {flats}: {size:?}");
+        let mut offsets: Vec<f64> = Vec::new();
+        for (path, ..) in &lines[1..] {
+            let line = line_box(path.iter());
+            let (thick, long, off) = if sideways {
+                (line.max.x - line.min.x, line.max.y - line.min.y, line.min.x - outline.min.x)
+            } else {
+                (line.max.y - line.min.y, line.max.x - line.min.x, line.min.y - outline.min.y)
+            };
+            assert!(thick.abs() < 1e-6 && (long - 40.0).abs() < 1e-6, "flats {flats}: across the roll: {line:?}");
+            offsets.push(off);
+        }
+        offsets.sort_by(f64::total_cmp);
+        let near = |want: &[f64]| offsets.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+        let mirrored: Vec<f64> = at_x.iter().rev().map(|x| total - x).collect();
+        assert!(near(&at_x) || near(&mirrored), "flats {flats}: {offsets:?}, want {at_x:?} from one end");
+    }
+}
+
+/// A cut the flat has twice, or in stretches that overlap or meet, is one line, and one along the outline
+/// or a cut-out's edge, or of no length, adds none (#39391).
+#[test]
+fn a_cut_there_twice_is_drawn_once_on_a_flat_view() {
+    let mut s = small_sheet();
+    let mut reply = flat_pattern(&mut s);
+    // A square cut-out from (40, 5) to (50, 15), for a cut along its lower edge.
+    let ring = [[[40, 5], [50, 5]], [[50, 5], [50, 15]], [[50, 15], [40, 15]], [[40, 15], [40, 5]]];
+    reply["cutout_shapes"] = json!([{"segments": ring.map(|line| json!({"line": line}))}]);
+    let count = |slits: Value| {
+        let mut reply = reply.clone();
+        reply["slits"] = slits;
+        let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, 0.0, FLAT).unwrap();
+        let frame = crate::drawing_view::frame(Plane::XY, "1:1".parse().unwrap(), &flat.model, Vec2::new(200.0, 150.0), FLAT).unwrap();
+        crate::drawing_view::flat_group(&flat, &frame, 1, LineGroup::DEFAULT).items.len() - 2
+    };
+    assert_eq!(count(json!([])), 0);
+    assert_eq!(count(json!([[[10, 10], [20, 10]], [[10, 20], [20, 20]]])), 2, "two cuts");
+    assert_eq!(count(json!([[[10, 10], [20, 10]], [[20, 10], [10, 10]]])), 1, "one cut twice");
+    assert_eq!(count(json!([[[10, 10], [20, 10]], [[15, 10], [30, 10]], [[30, 10], [35, 10]]])), 1, "one line in stretches");
+    assert_eq!(count(json!([[[5, 0], [25, 0]], [[60, 40], [60, 0]]])), 0, "along the outline");
+    assert_eq!(count(json!([[[42, 5], [50, 5]]])), 0, "along the cut-out");
+    assert_eq!(count(json!([[[10, 10], [10, 10]]])), 0, "no length");
+}
+
+/// Every list the flat pattern reports is one the flat view draws, or one named here with the reason it
+/// doesn't (#39391): a list added to `sheet.flat_pattern` fails this until it is put in one of the two. A
+/// list the view draws is one it can't do without reading: a row of nothing in it is refused by name.
+#[test]
+fn a_flat_view_draws_every_list_of_the_flat_pattern_or_says_why_not() {
+    const DRAWN: [&str; 7] = ["outline", "cutout_shapes", "pockets", "bends", "roll_lines", "beads", "slits"];
+    const NOT_DRAWN: [(&str, &str); 10] = [
+        ("outline_shapes", "the outline again, in a summary"),
+        ("cutouts", "cutout_shapes again, as points"),
+        ("perforations", "counts and sizes; the holes come from the feature"),
+        ("hardware", "its holes are cut-outs; callouts read it"),
+        ("bores", "into the sheet's rim, not its faces"),
+        ("bend_zones", "boxes round the bends, whose lines are drawn"),
+        ("roll_table", "the rolls' sizes, whose lines are drawn"),
+        ("flat_size_mm", "a size"),
+        ("blank_size_mm", "a size"),
+        ("param_warnings", "about the call"),
+    ];
+    fn is_list(node: &Value) -> bool {
+        let named = |t: &Value| t == "array";
+        named(&node["type"])
+            || node["type"].as_array().is_some_and(|types| types.iter().any(named))
+            || node["anyOf"].as_array().is_some_and(|branches| branches.iter().any(is_list))
+    }
+    let schema = output_schema_for::<crate::schema::sheet::FlatPatternResult>();
+    let described = schema.as_value()["properties"].as_object().unwrap();
+    let mut lists: BTreeSet<String> = described.iter().filter(|(_, node)| is_list(node)).map(|(key, _)| key.clone()).collect();
+    let field = json!({"diameter": 5, "pitch": 10});
+    let mut torn = torn_sheet(10.0, 10.0);
+    let reply = flat_pattern(&mut torn);
+    for mut s in [torn, beaded_sheet(), rolled_sheet(true), perforated_sheet([80.0, 60.0], true, Some(field))] {
+        let reply = flat_pattern(&mut s);
+        lists.extend(reply.as_object().unwrap().iter().filter(|(_, v)| v.is_array()).map(|(key, _)| key.clone()));
+    }
+    let known: BTreeSet<String> = DRAWN.iter().copied().chain(NOT_DRAWN.iter().map(|(key, _)| *key)).map(String::from).collect();
+    assert_eq!(lists, known, "draw a new list on the flat view (`drawing_view_flat`), or say here why it isn't drawn");
+    crate::drawing_view::flat_from(&reply, QuarterTurn::None, 0.0, FLAT).unwrap();
+    for key in DRAWN {
+        let mut broken = reply.clone();
+        broken[key] = json!([null]);
+        let error = crate::drawing_view::flat_from(&broken, QuarterTurn::None, 0.0, FLAT).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains(&format!("`{key}`")), "{key}: {error}");
+    }
+}
+
 /// A flat sheet of `size`, 1.5 mm thick, with a hole 16 mm across in its middle when `hole`, perforated
 /// as `field` says, and an open drawing of it.
 fn perforated_sheet(size: [f64; 2], hole: bool, field: Option<Value>) -> Session {
