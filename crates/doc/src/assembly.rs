@@ -1705,6 +1705,23 @@ impl Document {
         path
     }
 
+    /// Whether a component's first placement ([`Self::first_path`]) is known to be the one it was made
+    /// with, so that its bodies' own names (`Pin`, [`Self::world_body_name`]) never meant another
+    /// placement's. [`Self::add_component`] gives that one the id after the component's, and no id is given
+    /// twice. With another id it follows one that was deleted, or was made apart from its component, as in a
+    /// linked or copied assembly: the design doesn't keep which.
+    pub(crate) fn has_its_original_placement(&self, component: u64) -> bool {
+        let mut c = component;
+        for _ in 0..1000 {
+            if c == 0 {
+                return true;
+            }
+            let Some(o) = self.occurrence_of(c).filter(|o| c.checked_add(1) == Some(o.id)) else { return false };
+            c = o.parent;
+        }
+        false
+    }
+
     /// The occurrence path of the first placement of a component that is placed now: the one
     /// the world shows its sketches and construction geometry at ([`crate::world_state`]). The
     /// active configuration can suppress a component's first placement and leave a later one

@@ -215,7 +215,7 @@ impl Place<'_> {
         match point {
             PointRef::Fixed(p) => Ok(p),
             PointRef::Vertex { at, edges, given } => {
-                construct::measured_vertex(&*self.picked_on(given)?, at, edges.as_deref()).map_err(|e| self.lost(e, "vertex"))
+                construct::measured_vertex(&self.s.doc, &*self.picked_on(given)?, at, edges.as_deref()).map_err(|e| self.lost(e, "vertex"))
             }
             PointRef::Construction(feature) => self.construction_point(feature),
             PointRef::Datum(datum) => self.origin_point(&datum),
