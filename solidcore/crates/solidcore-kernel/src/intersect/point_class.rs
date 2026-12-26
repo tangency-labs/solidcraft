@@ -2315,11 +2315,23 @@ fn merge_vertex_neighborhood(
     }
 }
 
+/// The share of its own tolerance a split point may be moved to a seam without its neighbourhood
+/// growing by enough to matter (`goes_to_seam`). A spline edge on a face lies far nearer the seam
+/// than this (about 1e-8 at a tolerance of 1e-5); the wall of a groove a hair beside the other
+/// body's wall does not.
+const SEAM_MOVE_SHARE: f64 = 0.1;
+
 /// Whether a split point at `zone_tol_3d`, `gap` away from a seam point at `src_zone_tol_3d`, is
-/// moved to the seam: always, except where its own tolerance covers the seam point's neighbourhood
-/// and the operation leaves such vertices on their edges (`ContactReadings::on_loose_edges`).
+/// moved to the seam: always, except where one of two holds and the operation leaves such
+/// vertices on their edges (`ContactReadings::on_loose_edges`):
+/// - its own tolerance covers the seam point's neighbourhood: the edge is loose;
+/// - the way is more than [`SEAM_MOVE_SHARE`] of its own tolerance: the vertex's neighbourhood
+///   grows over it, and where the two bodies' walls run a hair apart it then takes in the wall
+///   beside, and edges that are two are read as one.
 fn goes_to_seam(k: &Kernel, zone_tol_3d: f64, src_zone_tol_3d: f64, gap: f64) -> bool {
-    !covers(zone_tol_3d, src_zone_tol_3d, gap) || !k.contact_readings().keeps_on_loose_edge()
+    let doubtful =
+        covers(zone_tol_3d, src_zone_tol_3d, gap) || gap > SEAM_MOVE_SHARE * zone_tol_3d;
+    !doubtful || !k.contact_readings().keeps_on_loose_edge()
 }
 
 /// Whether a neighbourhood of radius `zone_tol_3d` holds one of radius `other_zone_tol_3d` whose
