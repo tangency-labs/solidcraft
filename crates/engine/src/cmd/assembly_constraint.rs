@@ -295,13 +295,18 @@ fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, Stri
     Ok(o)
 }
 
+/// The part before the number in the rule's saved name.
+pub(super) fn default_name_prefix(c: Constraint) -> String {
+    let mut label = c.name().replace('_', " ");
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    label
+}
+
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.
 fn default_name(s: &Session, c: Constraint) -> String {
-    let word = c.name().replace('_', " ");
-    let mut label = word.clone();
-    if let Some(first) = label.get(..1) {
-        label = first.to_ascii_uppercase() + label.get(1..).unwrap_or("");
-    }
+    let label = default_name_prefix(c);
     let names: std::collections::BTreeSet<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
     let n = (1..=s.doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{label}{n}").as_str())).unwrap_or(1);
     format!("{label}{n}")

@@ -72,6 +72,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::surface::surface::Surface;
+use crate::topology::brep::p2::RayFireResult;
 use crate::topology::edge;
 use crate::topology::vertex;
 use crate::topology::vertexuse;
@@ -389,7 +390,8 @@ pub fn find_infinite_region(
             let mut fire = |b: &mut Brep, start: Point3, direction: Vec3| {
                 brep_ray_fire(k, query, b, start, direction, tolerance, &mut state)
             };
-            if !fire(b, ray_start, direction)? {
+            let mut hit = fire(b, ray_start, direction)?.map(|hit| (hit, direction));
+            if hit.is_none() {
                 // Native retries use edges[0], not the closest sampled edge.
                 let edge_id = *required(edges.first(), "missing first ray edge")?;
                 let record = b.edge(edge_id)?;
@@ -398,12 +400,23 @@ pub fn find_infinite_region(
                     required(record.curve.as_ref(), "ray target edge without curve")?.clone();
                 let interval = record.interval;
                 let point = curve.evaluate_point(k, interval.evaluate(0.789))?;
-                if !fire(b, ray_start, point - ray_start)? {
+                let ray = point - ray_start;
+                hit = fire(b, ray_start, ray)?.map(|hit| (hit, ray));
+                if hit.is_none() {
                     let point = curve.evaluate_point(k, interval.evaluate(0.189))?;
                     let start = bounds.min() - (bounds.max() - bounds.min()) * 0.5;
-                    if !fire(b, start, point - start)? {
-                        return Err(failure(TopologyFailure::RayFoundNoRegion));
-                    }
+                    let ray = point - start;
+                    hit = fire(b, start, ray)?.map(|hit| (hit, ray));
+                }
+            }
+            let Some((hit, ray)) = hit else {
+                return Err(failure(TopologyFailure::RayFoundNoRegion));
+            };
+            if meets_clearly(k, b, &hit, ray)? == Some(false) {
+                if let Some(region) =
+                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
+                {
+                    return Ok(Some(region));
                 }
             }
         }
@@ -520,8 +533,139 @@ fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
     crate::topology::brep::p1::edges(b, None)
 }
 
+/// How many more rays [`region_by_clear_rays`] fires.
+const CLEAR_RAYS: usize = 24;
+
+/// Not upstream (solidcraft#38764): whether `ray` meets the curved faces at its `hit` on `b` at
+/// a clear angle (`SECTOR_CLEAR_ANGLE`, as the sectors of an edge are read). The rays of
+/// [`find_infinite_region`] aim at edges, and the side a ray comes from is read by steps back
+/// along it: beside a curved face it runs almost along, they can read the face's other side. A
+/// plane does not bend back towards the ray and is not asked. `None` where it cannot be told.
+///
+/// # Errors
+///
+/// Those of the topology queries and evaluations with no upstream status.
+fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result<Option<bool>> {
+    let found = &hit.intersection;
+    let (faces, point) = match found.object() {
+        Some(EntityRef::Face(f)) => (vec![f], None),
+        Some(EntityRef::Edge(e)) => {
+            let Some(curve) = b.edge(e)?.curve.as_ref() else {
+                return Ok(None);
+            };
+            let point = curve.evaluate_point(k, found.t_param());
+            (
+                edge::faces(b, e, None)?,
+                crate::error::native_failure(point)?,
+            )
+        }
+        Some(EntityRef::Vertex(v)) => (vertex::faces(b, v)?, Some(b.vertex(v)?.point)),
+        _ => return Ok(None),
+    };
+    let Ok(ray) = ray.unitize() else {
+        return Ok(None);
+    };
+    let clear = crate::math::det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    for f in faces {
+        let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+            return Ok(None);
+        };
+        if matches!(
+            surface.kind(),
+            crate::surface::surface::SurfaceKind::Plane(_)
+        ) {
+            continue;
+        }
+        let uv = match point {
+            Some(p) => {
+                let foot = crate::query::api_queries::surface_closest_point(k, surface, p);
+                crate::error::native_failure(foot)?.and_then(|foot| foot.uvs.first().copied())
+            }
+            None => Some(found.uv_param()),
+        };
+        let Some(uv) = uv else { return Ok(None) };
+        let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default();
+        let Some(d) = crate::error::native_failure(surface.evaluate(k, uv, 1, 1, flags))? else {
+            return Ok(None);
+        };
+        let (Some(&du), Some(&dv)) = (
+            d.get(1).and_then(|r| r.first()),
+            d.first().and_then(|r| r.get(1)),
+        ) else {
+            return Ok(None);
+        };
+        let Ok(normal) = du.cross(dv).unitize() else {
+            return Ok(None);
+        };
+        if normal.dot(ray).abs() < clear {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
+}
+
+/// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as nearly
+/// all of up to [`CLEAR_RAYS`] rays that meet `b` at a clear angle ([`meets_clearly`]) read it.
+/// They aim at points spread evenly over those of `edges` at `parameters`. One alone does not
+/// decide: a few clear rays are read wrong too, at an edge whose faces meet almost flat, and their
+/// targets lie side by side. `None` where no region has more than three quarters of the clear
+/// rays: where the walls of a body cross they disagree (6 to 3 on a loft that pinches through
+/// itself), and most of them prove nothing. They are fired at a copy: a ray fire may add UV trim
+/// curves, and what is built from `b` later would come out differently for having been asked.
+///
+/// # Errors
+///
+/// A cancellation; those of the copy, the evaluations, and of the rays with no upstream status.
+fn region_by_clear_rays(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &Brep,
+    edges: &[EdgeId],
+    parameters: &[f64],
+    start: Point3,
+) -> Result<Option<RegionId>> {
+    let mut copy = b.clone_standing_for_self()?;
+    let query = BrepQuery::new(query.effective_identity());
+    let targets: Vec<(EdgeId, f64)> = edges
+        .iter()
+        .flat_map(|&e| parameters.iter().map(move |&parameter| (e, parameter)))
+        .collect();
+    let fired = targets.len().min(CLEAR_RAYS);
+    let tolerance = b.tolerance();
+    let mut votes: Vec<(RegionId, usize)> = Vec::new();
+    let mut clear = 0;
+    for ray in 0..fired {
+        k.check_cancelled(OP)?;
+        let target = (ray * targets.len()).checked_div(fired);
+        let Some(&(e, parameter)) = target.and_then(|i| targets.get(i)) else {
+            continue;
+        };
+        let record = b.edge(e)?;
+        let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+        let aim = curve.evaluate_point(k, record.interval.evaluate(parameter))? - start;
+        let Ok(aim) = aim.unitize() else { continue };
+        let hit = query.ray_fire_live(k, &mut copy, start, aim, tolerance, None);
+        let Some(hit) = crate::error::native_failure(hit)? else {
+            continue;
+        };
+        let Some(region) = hit.region else { continue };
+        if meets_clearly(k, &copy, &hit, aim)? != Some(true) {
+            continue;
+        }
+        clear += 1;
+        match votes.iter_mut().find(|(voted, _)| *voted == region) {
+            Some((_, count)) => *count += 1,
+            None => votes.push((region, 1)),
+        }
+    }
+    Ok(votes
+        .into_iter()
+        .find(|&(_, count)| 4 * count > 3 * clear)
+        .map(|(region, _)| region))
+}
+
 /// `this->RayFire(start, direction, tolerance, pRegion, sPC)` (unit `topology.brep_p2`)
-/// on `query`'s cache: `Ok(true)` with the region in `state` on success, `Ok(false)` on
+/// on `query`'s cache: the hit, with the region in `state`, on success, `None` on
 /// an ordinary failure (the caller tries its next ray). Errors with no upstream status
 /// propagate, as for the shell ray fires. The intersection is not read
 /// after the ray fires, so `state.classification` stays as it was.
@@ -533,15 +677,13 @@ fn brep_ray_fire<O>(
     direction: Vec3,
     tolerance: f64,
     state: &mut crate::topology::shell::ShellRayState<O>,
-) -> Result<bool> {
+) -> Result<Option<RayFireResult>> {
     let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
-    match crate::error::native_failure(fired)? {
-        Some(hit) => {
-            state.region = hit.region;
-            Ok(true)
-        }
-        None => Ok(false),
+    let hit = crate::error::native_failure(fired)?;
+    if let Some(hit) = &hit {
+        state.region = hit.region;
     }
+    Ok(hit)
 }
 
 fn ray_direction(direction: Vec3) -> Result<Vec3> {
@@ -3911,6 +4053,47 @@ mod tests {
         );
         assert_eq!(
             find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+            outside
+        );
+    }
+
+    /// A ray that meets a cylinder's wall 8 degrees from its tangent does not meet it clearly; one
+    /// straight at the wall does, and so does one that runs almost along the flat end
+    /// (tangency-labs/solidcraft#38764). The clear rays find the outside of the cylinder from a
+    /// point beside it.
+    #[test]
+    fn a_ray_almost_along_a_curved_wall_is_not_a_clear_one() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let along = 10.0 * det::cos(8.0 * std::f64::consts::PI / 180.0);
+        for (start, direction, clear) in [
+            ([-30.0, along, 9.0], [1.0, 0.0, 0.0], false),
+            ([-30.0, 1.0, 9.0], [1.0, 0.0, 0.0], true),
+            ([-30.0, 1.0, 22.0], [1.0, 0.0, -2.0 / 31.0], true),
+        ] {
+            let ([x, y, z], [dx, dy, dz]) = (start, direction);
+            let (start, ray) = (Point3::new(x, y, z), Vec3::new(dx, dy, dz));
+            let ray = ray.unitize().unwrap();
+            let tolerance = b.tolerance();
+            let hit = query
+                .ray_fire_live(&k, &mut b, start, ray, tolerance, None)
+                .unwrap();
+            assert_eq!(hit.region, outside, "{start:?}");
+            assert_eq!(
+                meets_clearly(&k, &b, &hit, ray).unwrap(),
+                Some(clear),
+                "{start:?}"
+            );
+        }
+        let edges = brep_edges(&b).unwrap();
+        let start = Point3::new(30.0, 30.0, 40.0);
+        assert_eq!(
+            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
             outside
         );
     }

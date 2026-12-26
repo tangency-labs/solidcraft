@@ -105,8 +105,9 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
                 .chain(sketch.wire_point_exprs());
             pending.extend(text_and_points.flat_map(|(_, e)| solidcraft_doc::expr::references(e)));
             for equation in &sketch.equations {
-                pending
-                    .extend(equation.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|n| n != equation.variable()));
+                for (what, e) in equation.list() {
+                    pending.extend(solidcraft_doc::expr::references(e).into_iter().filter(|n| !equation.hides(what, n)));
+                }
             }
             texts.extend(sketch.text_word_exprs().into_iter().flat_map(|e| solidcraft_doc::text_params::references(e)));
         }
@@ -201,6 +202,23 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
     let written = format!("({}) * {scale} mm", e.trim_start().strip_prefix('=').unwrap_or(e));
     // As long as an expression may be.
     (written.len() <= 4096).then_some(written)
+}
+
+/// The configuration cell `cell`, a length typed in a design in `units`, written with that unit in
+/// it, for [`Document::preserve_configuration_units`]; `values` are its row's parameter values.
+/// None where the text stays: it reads the same in every unit, or has no place for the unit.
+pub(super) fn cell_with_unit(cell: &str, units: &str, values: &BTreeMap<String, solidcraft_doc::expr::Value>) -> Option<String> {
+    use solidcraft_doc::expr;
+    let Some((expr::Kind::Length, scale)) = expr::unit_info(units.trim()) else { return None };
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
+    // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
+    // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
+    let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
+        expr::differs_between_design_units(cell, &look)
+    } else {
+        expr::eval_with_units_given(cell, &look).is_some()
+    };
+    if stays { None } else { length_with_unit(cell, units, scale, values) }
 }
 
 /// A length typed as a sum or a parameter with no unit (`w`, `1+1`) is read in its design's
