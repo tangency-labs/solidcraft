@@ -25,6 +25,12 @@
 //!   the picked one runs on into smoothly that never meets the moved edge.
 //! - The face is built again from its loops' 3D curves on its own surface, facing the way it
 //!   did, and checked valid.
+//! - A closed edge on a face with a seam (the rim of a whole cylinder, of a cone, of any surface
+//!   that closes on itself) moves whole: its loop comes to it along the seam and leaves it along
+//!   the same seam, so both uses of the seam are cut where the moved edge crosses it
+//!   ([`seam_met`]), and the moved edge starts and ends there. Its geodesics need not run along
+//!   the seam (a rim cut at a slant), so that crossing is not always the end of the moved edge:
+//!   the closed curve is then started at it instead ([`started_at`]).
 //!
 //! Too far, refused by its kind with the longest distance that builds ([`shrink_trim`]): the
 //! moved edge passes a neighbour's far end (it reaches the face's far side), the neighbours meet
@@ -56,6 +62,7 @@ use crate::geom::tol::USE_DEFAULT;
 use crate::intersect::api_intersectors::curve_crossings;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::primitive::api_curves::create_line_segment;
@@ -126,7 +133,8 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 ///   twice (a seam), a face whose outer loop does not run round it counter-clockwise about its
 ///   normal, an edge curve that cannot be offset, a picked edge with a corner within it, an inner
 ///   corner at the moved edge's end or a smooth one whose next edge never meets it ([`side_met`]),
-///   a face rebuilt that is not valid for any other reason;
+///   a closed edge that turns at the seam of its surface, an edge that ends on the seam with the
+///   face going on beside it, a face rebuilt that is not valid for any other reason;
 /// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the curve, intersection and face constructors.
 pub fn shrink_trim(
@@ -576,6 +584,160 @@ fn side_met(
     Ok(None)
 }
 
+/// The places in `round` (the loop from the edge after a picked closed edge round to the one
+/// before it) of the two uses of each edge the loop comes to the closed edge along and leaves it
+/// along again, from the closed edge on: the seam of a surface that closes on itself. Empty where
+/// the edges either side of the picked one are not one edge.
+fn seam_uses(round: &[Use]) -> Vec<(usize, usize)> {
+    (0..round.len())
+        .zip((0..round.len()).rev())
+        .take_while(|(i, j)| {
+            i < j
+                && round
+                    .get(*i)
+                    .zip(round.get(*j))
+                    .is_some_and(|(a, b)| a.edge == b.edge)
+        })
+        .collect()
+}
+
+/// Where a closed moved edge cuts the seam it runs round to again.
+struct SeamCut {
+    /// The two uses of the seam edge cut ([`seam_uses`]): the one after the picked edge in the
+    /// loop, and the one before it.
+    uses: (usize, usize),
+    point: Point3,
+    /// The parameter on the seam edge.
+    on_seam: f64,
+    /// The parameter on the moved edge; `None` at the end it closes at.
+    on_moved: Option<f64>,
+}
+
+/// Where the closed moved edge `moved`, which closes at `end`, cuts the seam `uses` of the loop
+/// `round`: the first of its edges it crosses, walking away from the picked edge, the ones passed
+/// (shorter than the distance) dropped. Of several crossings with one edge the farthest along it:
+/// the seam bounds nothing, and what is left of it has to lie on the face that is left, clear of
+/// the moved edge. `None` where it crosses none past the tolerance from the seam's far end: the
+/// edge has moved past it.
+fn seam_met(
+    k: &Kernel,
+    round: &[Use],
+    uses: &[(usize, usize)],
+    moved: &Curve,
+    end: Point3,
+    tol: f64,
+) -> Result<Option<SeamCut>> {
+    for &(i, j) in uses {
+        let Some(u) = round.get(i) else { continue };
+        let near = shared_end(u, false);
+        let far = u.end(k)?;
+        let mut found: Vec<(Point3, f64, Option<f64>)> = meetings(k, &u.curve, moved, tol)?
+            .into_iter()
+            .map(|(p, t, on)| (p, t, Some(on)))
+            .collect();
+        // the moved edge's own end lies on the seam where its geodesic runs along it: the crossing
+        // is that end, not a parameter within the tolerance of it
+        let foot = u.curve.drop_point(
+            k,
+            &u.interval,
+            end,
+            None,
+            tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if foot.success && foot.distance <= tol {
+            found.retain(|(p, ..)| (*p - end).length() > 2.0 * tol);
+            found.push((end, foot.parameter, None));
+        }
+        let farthest = found
+            .into_iter()
+            .filter(|(p, ..)| (*p - far).length() > tol)
+            .max_by(|a, b| (a.1 - near).abs().total_cmp(&(b.1 - near).abs()));
+        if let Some((point, on_seam, on_moved)) = farthest {
+            return Ok(Some(SeamCut {
+                uses: (i, j),
+                point,
+                on_seam,
+                on_moved,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The outer loop of the face whose closed edge `picked` moved to `moved` on a face with a seam
+/// (module docs): `round` the loop from the edge after it round to the one before it, `seam` the
+/// uses of the seam in it ([`seam_uses`]). The seam is cut at both its uses where the moved edge
+/// crosses it, and the edges between them are kept whole.
+fn moved_round_a_seam(
+    k: &Kernel,
+    picked: &Use,
+    round: &[Use],
+    seam: &[(usize, usize)],
+    moved: Curve,
+    [start, end]: [Point3; 2],
+    tol: f64,
+) -> Result<Vec<NewCurve>> {
+    // each end is its own geodesic's: where the edge turns at the seam they part
+    if (end - start).length() > tol {
+        return Err(unsupported(
+            "it closes on itself with a corner on the seam of its surface",
+        ));
+    }
+    let Some(cut) = seam_met(k, round, seam, &moved, start, tol)? else {
+        return Err(too_far(ExtendRefusal::PastFarSide));
+    };
+    let (after, before) = cut.uses;
+    let (Some(first), Some(last)) = (round.get(after), round.get(before)) else {
+        return Err(SolidError::invalid_input(OP, "the seam cut"));
+    };
+    let curve = match cut.on_moved {
+        Some(t) => started_at(k, &moved, t)?,
+        None => moved,
+    };
+    let mut curves: Vec<NewCurve> = Vec::new();
+    for u in round.iter().take(before).skip(after + 1) {
+        // reached or crossed, it is the face's far side
+        if !meetings(k, &curve, &u.curve, tol)?.is_empty() {
+            return Err(too_far(ExtendRefusal::PastFarSide));
+        }
+        curves.push(NewCurve {
+            from: Some(u.edge),
+            curve: u.curve.copy(k)?,
+            orientation: u.orientation(),
+        });
+    }
+    curves.push(kept(k, last, true, cut.point, cut.on_seam, tol)?);
+    curves.push(NewCurve {
+        from: Some(picked.edge),
+        curve,
+        orientation: picked.orientation(),
+    });
+    curves.push(kept(k, first, false, cut.point, cut.on_seam, tol)?);
+    Ok(curves)
+}
+
+/// The closed curve `c` started at its parameter `at` instead: the same points, run from there
+/// through its old start round to there again (a conic as its B-spline).
+fn started_at(k: &Kernel, c: &Curve, at: f64) -> Result<Curve> {
+    let ivl = c.natural_interval();
+    let mut pieces: Vec<BSplineCurve> = Vec::new();
+    for (a, z) in [(at, ivl.max()), (ivl.min(), at)] {
+        let mut piece = c.copy(k)?;
+        let mut span = Extent1d::from_raw(a, z);
+        piece.trim(k, &mut span, TrimMode::Silent)?;
+        let part = piece
+            .bspline_part(k)?
+            .ok_or_else(|| unsupported("a closed edge whose offset has no B-spline form"))?;
+        pieces.push(part.into_owned());
+    }
+    Ok(Curve::from(BSplineCurve::create_by_joining(
+        &mut pieces,
+        None,
+    )?))
+}
+
 /// Face `f` of `b` pulled back `distance` from its edge `e` (module docs), one step of
 /// [`shrink_trim`]; a distance too far refused as `ExtendRefused`, naming none.
 fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result<TrimExtension> {
@@ -771,6 +933,20 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         }
     };
 
+    // the loop from the edge after the picked one round to the one before it, and the seam a closed
+    // edge is joined to it by
+    let round: Vec<Use> = outer
+        .iter()
+        .cycle()
+        .skip(at + 1)
+        .take(n - 1)
+        .cloned()
+        .collect();
+    let seam = if (v1 - v0).length() <= tol {
+        seam_uses(&round)
+    } else {
+        Vec::new()
+    };
     let mut curves: Vec<NewCurve> = Vec::new();
     if n == 1 {
         // a closed edge: no neighbours, the moved edge alone; where it meets a hole the pull-back
@@ -787,14 +963,17 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             curve: moved,
             orientation: picked.orientation(),
         });
+    } else if !seam.is_empty() {
+        curves = moved_round_a_seam(k, &picked, &round, &seam, moved, [m0, m1], tol)?;
+        // nor does it meet a hole
+        for u in loops.iter().skip(1).flatten() {
+            for c in curves.iter().filter(|c| c.from == Some(e)) {
+                if !meetings(k, &c.curve, &u.curve, tol)?.is_empty() {
+                    return Err(too_far(ExtendRefusal::PastFarSide));
+                }
+            }
+        }
     } else {
-        let round: Vec<Use> = outer
-            .iter()
-            .cycle()
-            .skip(at + 1)
-            .take(n - 1)
-            .cloned()
-            .collect();
         // each side cut on the first edge the moved edge meets, walking round the loop away
         // from the picked edge: its neighbour, or past a neighbour shorter than the distance (a
         // chamfer or a round at the corner) the edge beyond, the edges passed dropped
@@ -837,6 +1016,15 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         let (Some(before), Some(after)) = (round.get(i0).cloned(), round.get(i1).cloned()) else {
             return Err(SolidError::invalid_input(OP, "the edges cut"));
         };
+        // a seam (an edge the loop runs along twice) is cut at both its uses or not at all: cut at
+        // one, the other would run on past the cut
+        let is_seam = |i: &Use| round.iter().filter(|u| u.edge == i.edge).count() > 1;
+        let one_seam = before.edge == after.edge && (c1.point - c0.point).length() <= tol;
+        if (is_seam(&before) || is_seam(&after)) && !one_seam {
+            return Err(unsupported(
+                "it ends on the seam where its surface closes on itself, and the edge on the other side of the seam stays",
+            ));
+        }
         // the cuts in the loop's order along the moved edge: the other way round, the
         // neighbours meet each other before the distance
         let (a, z) = (c0.on_moved.unwrap_or(mt0), c1.on_moved.unwrap_or(mt1));
@@ -845,7 +1033,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             // along the run (the long line's parameters are not the edge's)
             (c1.point - c0.point).dot(away1) > tol
         } else {
-            (z - a) * sense > 0.0 && (c1.point - c0.point).length() > tol
+            (z - a) * sense > 0.0 && (one_seam || (c1.point - c0.point).length() > tol)
         };
         if !ordered {
             return Err(too_far(ExtendRefusal::PastFarSide));

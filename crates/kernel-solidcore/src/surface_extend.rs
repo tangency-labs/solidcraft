@@ -1767,10 +1767,13 @@ fn pulled_back(body: &Body, record: &brep::Brep, at: &[Vec3], distance: f64, mod
             // stopped while asking is a stop, not that refusal.
             let at = match &e {
                 solidcraft_smlib::Error::Unported(_) if one.is_none() => {
-                    first_refused(&middles, |p| match sheet.shrink_sheet(&[[p.x, p.y, p.z]], reach, distance) {
-                        Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
-                        Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
-                        _ => Ok(false),
+                    // untraced: a trace's failed call is the one that was asked for
+                    solidcraft_smlib::trace::scoped(None, || {
+                        first_refused(&middles, |p| match sheet.shrink_sheet(&[[p.x, p.y, p.z]], reach, distance) {
+                            Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
+                            Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
+                            _ => Ok(false),
+                        })
                     })?
                 }
                 _ => one,
@@ -4558,6 +4561,20 @@ mod tests {
         assert_eq!(first_refused(&points, |_| Ok(false)).unwrap(), None);
         let e = first_refused(&points, |p| if p.x < 1.5 { Ok(false) } else { Err(KernelError::Stopped("extend".into())) }).unwrap_err();
         assert!(matches!(e, KernelError::Stopped(_)), "{e:?}");
+    }
+
+    /// An L pulled back at two edges, the second ending at its inner corner: refused, naming that
+    /// one, and a trace holds the one call that was asked for, not the tries alone that found
+    /// which edge it was.
+    #[test]
+    fn the_search_for_the_refused_edge_is_not_traced() {
+        let l = floor(&[[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [10.0, 10.0], [10.0, 20.0], [0.0, 20.0]]);
+        let run = solidcraft_smlib::trace::Run::new();
+        let at = [Vec3::new(20.0, 5.0, 0.0), Vec3::new(15.0, 10.0, 0.0)];
+        let e = run.within(|| extend_surface(&l, &at, &with(ExtendMode::Natural, ExtendLimit::Distance(-2.0), true))).unwrap_err().to_string();
+        assert!(e.contains("[15, 10, 0]") && e.contains("inner corner"), "{e}");
+        let calls = run.take().into_iter().filter(|e| matches!(e, solidcraft_smlib::trace::Event::Call { op: "shrink_sheet", .. })).count();
+        assert_eq!(calls, 1);
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.

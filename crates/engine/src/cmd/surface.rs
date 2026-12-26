@@ -10824,6 +10824,156 @@ mod tests {
         assert!((area(&s, "Sheet") - 280.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
     }
 
+    /// The sheet `name` of `curves` drawn in `plane` and made by `op` (a surface extrusion or
+    /// revolution) with its parameters `more`.
+    fn drawn_sheet(
+        s: &mut Session,
+        name: &str,
+        plane: serde_json::Value,
+        curves: &[(&str, serde_json::Value)],
+        op: &str,
+        mut more: serde_json::Value,
+    ) {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        for (id, curve) in curves {
+            run(s, id, curve.clone());
+        }
+        run(s, "sketch.finish", json!({}));
+        more["sketch"] = json!(name);
+        more["body_name"] = json!(name);
+        run(s, op, more);
+    }
+
+    /// The tube of radius 10, 20 high, drawn in a plane turned out of all three axes: its rim is one
+    /// closed edge, and the loop of its face comes to it and leaves it along the seam. Either rim
+    /// pulled back 5 leaves 15 of its height, 2 pi 10 15 = 300 pi, picked across from the seam or
+    /// at its end, and both leave 200 pi. Pushed out 5 again it is 400 pi, as it is after Undo; and
+    /// a reopened design rebuilds the same. Pulled back its height or more it reaches the other rim:
+    /// refused, naming the longest that builds.
+    #[test]
+    fn extend_by_a_negative_distance_pulls_a_tube_s_rim_back() {
+        let pi = std::f64::consts::PI;
+        // the plane's axes, and the way it is extruded, x cross y
+        let (o, x, y, z) =
+            (Vec3::new(3.0, -4.0, 5.0), Vec3::new(2.0, 2.0, 1.0) / 3.0, Vec3::new(-2.0, 1.0, 2.0) / 3.0, Vec3::new(1.0, -2.0, 2.0) / 3.0);
+        let at = |a: f64, b: f64, h: f64| {
+            let p = o + x * a + y * b + z * h;
+            json!([p.x, p.y, p.z])
+        };
+        let tube = || {
+            let mut s = Session::default();
+            let plane = json!({"origin": [o.x, o.y, o.z], "x_dir": [x.x, x.y, x.z], "y_dir": [y.x, y.y, y.z]});
+            let circle = ("sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+            drawn_sheet(&mut s, "Tube", plane, &[circle], "surface.extrude", json!({"distance": 20}));
+            assert!((area(&s, "Tube") - 400.0 * pi).abs() < 1e-6, "{}", area(&s, "Tube"));
+            s
+        };
+        for (picks, want) in [
+            (json!([at(0.0, 10.0, 20.0)]), 300.0 * pi),
+            (json!([at(10.0, 0.0, 20.0)]), 300.0 * pi),
+            (json!([at(0.0, 10.0, 0.0)]), 300.0 * pi),
+            (json!([at(0.0, 10.0, 20.0), at(0.0, 10.0, 0.0)]), 200.0 * pi),
+        ] {
+            let mut s = tube();
+            run(&mut s, "surface.extend", json!({"body": "Tube", "edges": picks, "distance": -5}));
+            assert!((area(&s, "Tube") - want).abs() < 1e-6 * want, "{picks}: {}", area(&s, "Tube"));
+        }
+        let mut s = tube();
+        run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [at(0.0, 10.0, 20.0)], "distance": -5}));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Tube") - 300.0 * pi).abs() < 1e-3, "{}", area(&cold, "Tube"));
+        run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [at(0.0, 10.0, 15.0)], "distance": 5}));
+        assert!((area(&s, "Tube") - 400.0 * pi).abs() < 1e-3, "{}", area(&s, "Tube"));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Tube") - 400.0 * pi).abs() < 1e-6, "{}", area(&s, "Tube"));
+        let before = s.doc.features.len();
+        for d in [-20.0, -25.0] {
+            let e = s.execute("surface.extend", &json!({"body": "Tube", "edges": [at(0.0, 10.0, 20.0)], "distance": d})).unwrap_err().to_string();
+            assert!(e.contains("cannot be pulled back") && e.contains("it would reach the far side of the face"), "{d}: {e}");
+            assert!(e.contains("it builds at a distance of -19.9999"), "{d}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// The rims of other faces that close on themselves, each pulled back by its own closed form:
+    /// - a closed spline extruded 20: its rulings are geodesics square to the rim, so 5 off
+    ///   either rim leaves 15 / 20 of the area;
+    /// - a cone from radius 10 up to its point at 20, its rulings l = sqrt(500) long: 5 up them the
+    ///   radius is 10 (l - 5) / l, and what is left is a cone of area pi 10 (l - 5)^2 / l;
+    /// - a half sphere of radius 10: 5 up its meridians is half a radian, the cap above it 2 pi 10
+    ///   (10 - 10 sin 0.5);
+    /// - a ring's outside, r = 4 + 10 cos t and z = 10 + 10 sin t for t from -0.6 to 0.6: the area
+    ///   from a to b is 2 pi 10 (4 (b - a) + 10 (sin b - sin a)), and 3 off its top is t = 0.3;
+    /// - a tube cut at a slant by z = 20 + 0.3 x: the strip between the rim and its parallel is
+    ///   its length, the ellipse's of semiaxes 10 and sqrt(109), times 5 (the unrolled rim turns
+    ///   by nothing over a whole turn).
+    #[test]
+    fn extend_by_a_negative_distance_pulls_the_rims_of_closed_faces_back() {
+        let pi = std::f64::consts::PI;
+        let turned = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        let check = |s: &mut Session, name: &str, pick: [f64; 3], d: f64, want: f64| {
+            run(s, "surface.extend", json!({"body": name, "edges": [pick], "distance": -d}));
+            let got = area(s, name);
+            assert!((got - want).abs() < 1e-5 * want, "{name} at {pick:?}: {got} against {want}");
+        };
+        for h in [0.0, 20.0] {
+            let mut s = Session::default();
+            let blob = ("sketch.spline.fit_point", json!({"points": [[10, 0], [0, 7], [-12, 0], [0, -8]], "periodic": true}));
+            drawn_sheet(&mut s, "Blob", json!("XY"), &[blob], "surface.extrude", json!({"distance": 20}));
+            let was = area(&s, "Blob");
+            check(&mut s, "Blob", [0.0, 7.0, h], 5.0, 0.75 * was);
+        }
+        let mut s = Session::default();
+        let slant = ("sketch.line", json!({"points": [[10, 0], [0, 20]], "closed": false}));
+        drawn_sheet(&mut s, "Cone", turned.clone(), &[slant], "surface.revolve", json!({"curves": ["l1"], "axis": "Z"}));
+        let l = 500f64.sqrt();
+        check(&mut s, "Cone", [0.0, 10.0, 0.0], 5.0, pi * 10.0 * (l - 5.0) * (l - 5.0) / l);
+        let mut s = Session::default();
+        let quarter = ("sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "sweep": 90, "id": "a1"}));
+        drawn_sheet(&mut s, "Dome", turned.clone(), &[quarter], "surface.revolve", json!({"curves": ["a1"], "axis": "Z"}));
+        check(&mut s, "Dome", [0.0, 10.0, 0.0], 5.0, 200.0 * pi * (1.0 - 0.5f64.det_sin()));
+        let mut s = Session::default();
+        let (c, n) = (0.6f64.det_cos(), 0.6f64.det_sin());
+        let start = [4.0 + 10.0 * c, 10.0 - 10.0 * n];
+        let arc = ("sketch.arc.center_point", json!({"center": [4, 10], "start": start, "sweep": 1.2f64.to_degrees(), "id": "a1"}));
+        drawn_sheet(&mut s, "Ring", turned, &[arc], "surface.revolve", json!({"curves": ["a1"], "axis": "Z"}));
+        let zone = |b: f64| 20.0 * pi * (4.0 * (b + 0.6) + 10.0 * (b.det_sin() + n));
+        assert!((area(&s, "Ring") - zone(0.6)).abs() < 1e-5 * zone(0.6), "{}", area(&s, "Ring"));
+        check(&mut s, "Ring", [0.0, 4.0 + 10.0 * c, 10.0 + 10.0 * n], 3.0, zone(0.3));
+        let mut s = Session::default();
+        let circle = ("sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        drawn_sheet(&mut s, "Tube", json!("XY"), &[circle], "surface.extrude", json!({"distance": 30}));
+        run(&mut s, "surface.trim", json!({"body": "Tube", "plane": {"origin": [0, 0, 20], "normal": [-0.3, 0, 1]}, "keep": [[0, 10, 2]]}));
+        // periodic, so the mean over 64 even steps is the integral's to rounding
+        let round = (0..64).map(|i| (100.0 + 9.0 * (f64::from(i) * pi / 32.0).det_cos().det_powi(2)).sqrt()).sum::<f64>() * pi / 32.0;
+        check(&mut s, "Tube", [0.0, 10.0, 20.0], 5.0, 400.0 * pi - 5.0 * round);
+    }
+
+    /// A turned spline has no closed form, but what its rims lose is separate: with s and t the
+    /// strips off its bottom and top, (A - s) + (A - t) = A + (A - s - t). Each strip is 3 wide
+    /// between the least and greatest radius of the profile near it.
+    #[test]
+    fn extend_by_a_negative_distance_pulls_a_turned_spline_s_rims_back() {
+        let pulled = |picks: serde_json::Value| {
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            let profile = ("sketch.spline.fit_point", json!({"points": [[8, 0], [11, 7], [9, 14], [12, 20]]}));
+            drawn_sheet(&mut s, "Vase", plane, &[profile], "surface.revolve", json!({"curves": ["s1"], "axis": "Z"}));
+            let whole = area(&s, "Vase");
+            run(&mut s, "surface.extend", json!({"body": "Vase", "edges": picks, "distance": -3}));
+            (whole, area(&s, "Vase"))
+        };
+        let (bottom, top) = (json!([0, 8, 0]), json!([0, 12, 20]));
+        let (whole, a) = pulled(json!([bottom]));
+        let (_, b) = pulled(json!([top]));
+        let (_, both) = pulled(json!([bottom, top]));
+        assert!((a + b - whole - both).abs() < 1e-5 * whole, "{a} + {b} against {whole} + {both}");
+        let strip = |r: f64| 2.0 * std::f64::consts::PI * r * 3.0;
+        assert!(whole - a > strip(8.0) && whole - a < strip(11.5), "{whole} {a}");
+        assert!(whole - b > strip(8.5) && whole - b < strip(12.0), "{whole} {b}");
+    }
+
     /// A distance past the offset's limit is refused naming the limit, and the design is left as
     /// it was. Before, Offset Face and an outward Shell said only "offset distance".
     #[test]

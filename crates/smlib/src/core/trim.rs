@@ -184,7 +184,7 @@ type Worded = fn(&'static str, solidcore_ops::Error, Option<String>) -> Error;
 /// The edges of `sheet` a point can pick, in the order the capi met them: one face's loops in its
 /// loop order, so a pick at a corner keeps the edge it always kept; another sheet's edges in the
 /// body's order.
-fn candidates(call: &'static str, sheet: &Body, order: &solidcore_ops::Order, worded: Worded) -> Result<Vec<usize>> {
+pub(super) fn candidates(call: &'static str, sheet: &Body, order: &solidcore_ops::Order, worded: Worded) -> Result<Vec<usize>> {
     if order.faces.len() == 1 {
         Ok(ops_as(call, &[("sheet", sheet)], worded, || sheet.face_loops(order, 0))?.concat())
     } else {
@@ -232,20 +232,10 @@ pub(crate) fn shrink_sheet(sheet: &Body, points: &[[f64; 3]], tol: f64, distance
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
-    let candidates: Vec<usize> = if order.faces.len() == 1 {
-        ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.face_loops(&order, 0))?.concat()
-    } else {
-        (0..order.edges.len()).collect()
-    };
+    let candidates = candidates(CALL, sheet, &order, extend_error)?;
     let mut edges = Vec::with_capacity(points.len());
     for (i, point) in points.iter().enumerate() {
-        let mut distances = Vec::with_capacity(candidates.len());
-        for &e in &candidates {
-            let at = ops_as(CALL, &[("sheet", sheet)], extend_error, || sheet.edge_closest_point(&order, e, *point))?;
-            distances.push(at.map(|c| c.distance));
-        }
-        let picked = nearest_within(distances, tol).ok_or(Error::NoMatch { point: i })?;
-        let edge = *candidates.get(picked).ok_or(Error::NoMatch { point: i })?;
+        let edge = nearest_edge(CALL, sheet, &order, &candidates, *point, tol, extend_error)?.ok_or(Error::NoMatch { point: i })?;
         if edges.contains(&edge) {
             return Err(Error::Argument);
         }
@@ -338,7 +328,7 @@ fn corner_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
 /// too short to move the edge (within the body's tolerance, or below
 /// the side's resolution) is [`Error::NoEffect`]; the rest as solidcore-ops' calls are worded
 /// ([`refused`]).
-fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+pub(super) fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     match e {
         Ops::Argument => Error::Argument,
