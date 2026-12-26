@@ -1595,7 +1595,7 @@ impl QueryBrep for &Brep {
         objects: &mut UvLineObjects<Self>,
     ) -> Result<Extent2d> {
         // the UV trim curves the call makes stay on a copy, as the classification's do
-        let mut copy = objects.b.clone_sharing_surface_caches();
+        let mut copy = objects.b.clone_for_query();
         calculate_uv_domain_from_uv_trim_curves(k, &mut copy, f)
     }
 

@@ -658,8 +658,8 @@ pub fn intersect_faces(
 /// surface caches and tolerances the intersection makes or raises stay on the copies. The
 /// same B-rep passed twice ([`core::ptr::eq`]) is one copy ([`FaceBodies::One`]), as
 /// [`intersect_faces`] takes it. What the copies share with the B-reps is only caches of
-/// values they give alike: the edge curves' memos, the cache slots of nested surfaces (an
-/// offset's or a STEP surface's base) and of edge curves' surfaces.
+/// values they give alike: the edge curves' geometry memos and the cache slots of edge
+/// curves' surfaces.
 ///
 /// # Errors
 ///

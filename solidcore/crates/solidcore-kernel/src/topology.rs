@@ -96,7 +96,7 @@ use crate::surface::surface::Surface;
 /// A copy-on-write handle to a big arena of a [`Brep`]: `Clone` is a deep copy (as for
 /// a plain `Arena`), [`Shared::share`] is a refcount bump, and the first write through
 /// `DerefMut` of a shared handle copies the arena, so every writer behaves as on an
-/// unshared one. Used by [`Brep::clone_sharing_surface_caches`] for the arenas a query's
+/// unshared one. Used by [`Brep::clone_for_query`] for the arenas a query's
 /// snapshot only reads.
 #[derive(Debug)]
 struct Shared<T>(Arc<T>);
@@ -726,7 +726,9 @@ pub fn scheme_owner_identity(
 /// - [`brep::p3::brep_copy`] (`SmApiBrepCopy`): an independent body to operate on,
 ///   edit or save. It owns its geometry under its own naming; its arena ids are new.
 ///   ([`brep::p3::api_brep_copy`] notifies it through the caller's environment.)
-/// - [`Brep::clone_standing_for_self`]: a private copy that stands for this B-rep,
+/// - [`Brep::clone_sharing_surface_caches`]: a read-only view that borrows this B-rep
+///   while sharing its face caches.
+/// - [`Brep::clone_standing_for_self`]: an editable copy with private face caches,
 ///   with the same ids, key and naming, and geometry that keeps its owners. Use it
 ///   for a scratch copy a query addresses by this B-rep's ids.
 /// - [`Brep::clone_standing_for_self_keeping_definitions`]: the same, for a working copy
@@ -1524,21 +1526,29 @@ impl Brep {
         }
     }
 
-    /// A private copy of this B-rep that stands for the B-rep itself (a query's scratch
-    /// copy where upstream works on the B-rep): its face surfaces share the cache slots
-    /// of this B-rep's ([`Surface::share_cache_slot_of`]), so that the surface caches the
-    /// query makes or reuses on the copy are the B-rep's surfaces' own, as upstream's
-    /// are. They also keep their owners (and the face tolerance cached on them), so
-    /// that `GetFace()` of the copy's surfaces finds the face as upstream's in-place
-    /// queries do (`SmTol::GetZoneTol3d(pSurface)` reads the face tolerance); the geometry's
-    /// copy constructor would start every surface without cache or owner.
+    /// A read-only copy with the same face owners and shared surface cache slots.
+    /// The borrow keeps the original fixed too. Equal face ids alone do not imply
+    /// equal boundaries once either body can be edited.
     #[must_use]
-    pub fn clone_sharing_surface_caches(&self) -> Self {
+    pub fn clone_sharing_surface_caches(&self) -> impl core::ops::Deref<Target = Self> + '_ {
+        Box::new(self.query_copy(Self::stand_surface_for))
+    }
+
+    /// Scratch for queries that take a mutable B-rep, even just to make UV trims.
+    /// Keep the edge arenas copy-on-write and restore face owners and tolerances,
+    /// leaving each surface's new cache slot private to this copy.
+    pub(crate) fn clone_for_query(&self) -> Self {
+        self.query_copy(|copy, original| {
+            face::p2::RescueSurfaceOwner::new(original).restore(copy);
+        })
+    }
+
+    fn query_copy(&self, prepare: fn(&mut Surface, &Surface)) -> Self {
         let mut copy = self.copy(true);
         for (id, face) in self.faces.iter() {
             if let (Some(original), Ok(face_copy)) = (face.surface.as_ref(), copy.face_mut(id)) {
                 if let Some(surface) = face_copy.surface.as_mut() {
-                    Self::stand_surface_for(surface, original);
+                    prepare(surface, original);
                 }
             }
         }
@@ -1557,7 +1567,7 @@ impl Brep {
     /// A private copy of this B-rep that stands for the B-rep itself where upstream
     /// queries the B-rep in place (a `const` query that still makes missing UV trim
     /// curves on it): its edge curves, face surfaces and UV trim curves are exact copies
-    /// that keep their owners (and the surfaces share their cache slots), so the copy's
+    /// that keep their owners, with fresh face cache slots, so the copy's
     /// geometry still names its own edges and faces (the geometry's copy constructor
     /// resets every owner, and a B-rep cache made from such a copy holds no curve or
     /// surface).
@@ -1601,11 +1611,14 @@ impl Brep {
         }
         for (id, face) in self.faces.iter() {
             if let Some(surface) = face.surface.as_ref() {
-                let made = if keep_definitions {
+                let mut made = if keep_definitions {
                     surface.clone_for_evaluation_keeping_definition()?
                 } else {
                     surface.clone_for_evaluation()?
                 };
+                // An evaluation copy aliases the original. A body copy can change
+                // its boundary even when the surface itself never changes.
+                made.detach_for_edit();
                 copy.face_mut(id)?.surface = Some(made);
             }
         }
@@ -1623,9 +1636,9 @@ impl Brep {
     /// what this B-rep's holds ([`Surface::copy_cache_slot_of`]: its trimmed surface
     /// cache, copied when the trial or this B-rep first uses the face's slot,
     /// [`Surface::defer_cache_copy_of`]), so that the trial starts from this B-rep's cache state and
-    /// no cache built on the edited copy reaches this B-rep's face surfaces. Nested
-    /// surfaces (an offset's or a STEP surface's base) and the surfaces of edge curves
-    /// still share their slots.
+    /// no cache built on the edited copy reaches this B-rep's face surfaces. Its
+    /// bases start with empty slots, as on a standing copy; the surfaces of edge
+    /// curves still share their slots.
     ///
     /// # Errors
     ///
@@ -1650,18 +1663,11 @@ impl Brep {
     /// [`Brep::clone_for_trial`], keeping the face surfaces' definitions when
     /// `keep_definitions` says so.
     fn trial_copy(&self, keep_definitions: bool) -> Result<Self> {
-        let mut copy = self.standing_copy(keep_definitions)?;
-        let ids: Vec<FaceId> = copy.faces.ids().collect();
-        for &id in &ids {
-            if let Some(surface) = copy.face_mut(id)?.surface.as_mut() {
-                surface.detach_for_edit();
-            }
-        }
-        for id in ids {
-            if let (Some(surface), Some(original)) = (
-                copy.face(id)?.surface.as_ref(),
-                self.face(id)?.surface.as_ref(),
-            ) {
+        let copy = self.standing_copy(keep_definitions)?;
+        for (id, face) in self.faces.iter() {
+            if let (Some(surface), Some(original)) =
+                (copy.face(id)?.surface.as_ref(), face.surface.as_ref())
+            {
                 surface.defer_cache_copy_of(original)?;
             }
         }
@@ -2849,6 +2855,96 @@ impl Brep {
 mod tests {
     use super::*;
     use crate::math::Vec3;
+
+    #[test]
+    fn edited_copies_keep_their_own_face_boundaries_in_either_query_order() {
+        use crate::kernel::Kernel;
+        use crate::primitive::api_primitives::create_box;
+        use crate::query::face::p2::{face_cache_tree, face_surface_cache};
+        use std::collections::BTreeSet;
+
+        fn split(k: &mut Kernel, b: &mut Brep, e: EdgeId) {
+            let span = b.edge(e).unwrap().interval;
+            let mid = (span.min() + span.max()) * 0.5;
+            b.set_editing_enabled(true);
+            crate::heal::stitch::p1::make_vertex_split_edge(k, b, e, mid).unwrap();
+            b.set_editing_enabled(false);
+        }
+
+        fn check(k: &Kernel, b: &mut Brep, f: FaceId, count: usize) {
+            let live: BTreeSet<_> = face::p4::upward_edgeuses(b, f, false, None)
+                .unwrap()
+                .into_iter()
+                .map(EntityRef::Edgeuse)
+                .collect();
+            assert_eq!(live.len(), count);
+            let mut lease = face_surface_cache(k, b, f).unwrap();
+            face_cache_tree(k, b, f, &mut lease.cache).unwrap();
+            let base = lease.cache.base();
+            assert!(base.have_t_surface_cache);
+            let cached: BTreeSet<_> = base
+                .patches()
+                .iter()
+                .map(|patch| &patch.aux)
+                .chain(base.auxs())
+                .flat_map(|aux| aux.edgeuse_list.iter().copied())
+                .collect();
+            lease.release();
+            let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+            assert!(surface.has_trim_cache());
+            assert_eq!(cached, live);
+        }
+
+        let mut k = Kernel::default();
+        for copy_first in [false, true] {
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let f = b.face_list()[0];
+            for e in topology_traverser::face_edges(&b, f).unwrap() {
+                split(&mut k, &mut b, e);
+            }
+            let e = topology_traverser::face_edges(&b, f).unwrap()[0];
+            b.face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .delete_trim_cache();
+            let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
+            split(&mut k, &mut copy, e);
+            if copy_first {
+                check(&k, &mut copy, f, 9);
+                check(&k, &mut b, f, 8);
+            } else {
+                check(&k, &mut b, f, 8);
+                check(&k, &mut copy, f, 9);
+            }
+        }
+    }
+
+    #[test]
+    fn only_read_only_copies_share_face_slots() {
+        let mut k = crate::kernel::Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+            .unwrap();
+        let read = b.clone_sharing_surface_caches();
+        let copies = [
+            read.clone_standing_for_self().unwrap(),
+            read.clone_standing_for_self_keeping_definitions().unwrap(),
+            read.clone_for_trial().unwrap(),
+            read.clone_for_trial_keeping_definitions().unwrap(),
+            read.clone_for_query(),
+        ];
+        for (id, face) in b.faces().iter() {
+            let original = face.surface.as_ref().unwrap();
+            let shared = read.face(id).unwrap().surface.as_ref().unwrap();
+            assert!(shared.shares_cache_slot_with(original));
+            for copy in &copies {
+                let private = copy.face(id).unwrap().surface.as_ref().unwrap();
+                assert!(!private.shares_cache_slot_with(original));
+                assert!(!private.shares_made_kind_with(original));
+            }
+        }
+    }
 
     /// The write stamps hold through reads and move on every write: an accessor's
     /// mutable borrow (even one that changes nothing), a setter, a new record, a rollback

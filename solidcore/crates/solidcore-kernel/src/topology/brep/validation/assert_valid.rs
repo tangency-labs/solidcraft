@@ -735,7 +735,7 @@ fn check_once(
     let mut pointer_reports = AssertArray::new();
     let before = b.write_stamps();
     let mut faces_whole = true;
-    let (pointers, exclusion_failed) = validate_pointers_traced(
+    let (pointers, checks_failed) = validate_pointers_traced(
         k,
         b,
         Some(&mut pointer_reports),
@@ -748,7 +748,7 @@ fn check_once(
     )?;
     let pointers_repeat = !(k.memoize_curve_caches
         && pointers.is_passed()
-        && !exclusion_failed
+        && !checks_failed
         && faces_whole
         && !pointer_reports.reports().iter().any(is_failure)
         && b.write_stamps() == before);

@@ -634,7 +634,7 @@ pub(crate) fn face_inside_region(
     }
     let uv_domain = source.face(f)?.uv_domain;
     let tau = source.face(f)?.tolerance;
-    let mut scratch = source.clone_sharing_surface_caches();
+    let mut scratch = source.clone_for_query();
     let mut found: Option<RegionId> = None;
     for iu in 0..5u32 {
         for iv in 0..5u32 {

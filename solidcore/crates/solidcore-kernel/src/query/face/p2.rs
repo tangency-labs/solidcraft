@@ -132,8 +132,7 @@
 //!   vertices are intersected (upstream: a null dereference or the same unported
 //!   callee). A vertex without a face use is unresolved (upstream dereferences null).
 //! - **`IntersectTSBound`** fetches the face surface's trimmed cache itself
-//!   ([`face_surface_cache`] on the classification snapshot, whose face surfaces share
-//!   the B-rep's cache slots: [`Brep::clone_sharing_surface_caches`]); when it is up to
+//!   ([`face_surface_cache`] on the private classification snapshot). When it is up to
 //!   date the cached branch visits only the vertex uses and edge uses of the leaf nodes
 //!   the curve's box meets, under a context mark
 //!   ([`crate::geom::context::Context::claim_mark`]), and makes a visited edge use's
@@ -418,7 +417,7 @@ pub struct FaceSurfaceCache {
 
 impl FaceSurfaceCache {
     /// Ends the use of the cache: the surface's own trimmed cache goes back into its
-    /// cache slot (shared with every copy of the surface), with what the use did to it
+    /// cache slot (shared with its evaluation copies), with what the use did to it
     /// (a tree built on demand, a face containment computed); any other cache is
     /// dropped.
     pub fn release(self) {
@@ -2669,11 +2668,9 @@ impl CurveOnClassifyCache {
         self.eager_boundary = eager;
     }
 
-    /// The B-rep as the queries sharing this state have left it: a copy of `b` (sharing
-    /// its surface caches) made on first use.
+    /// The private copy of `b` made on first use, as earlier queries left it.
     pub(crate) fn snapshot(&mut self, b: &Brep) -> &mut Brep {
-        self.snapshot
-            .get_or_insert_with(|| b.clone_sharing_surface_caches())
+        self.snapshot.get_or_insert_with(|| b.clone_for_query())
     }
 
     /// Copy back what the classification's lazy queries left on its snapshot that
@@ -3023,8 +3020,7 @@ pub(crate) struct SnapshotObjects<'g, G> {
 }
 
 impl<'g, G> SnapshotObjects<'g, G> {
-    /// `inner` over `brep`, classifying on `snapshot` (a copy of `brep` sharing its
-    /// surface caches, [`Brep::clone_sharing_surface_caches`]).
+    /// `inner` over `brep`, classifying on its private query copy `snapshot`.
     pub(crate) fn new(inner: &'g G, brep: &'g Brep, snapshot: &'g mut Brep) -> Self {
         Self {
             inner,
@@ -3493,7 +3489,7 @@ pub fn curve_on_classify_cached<O: ClassObject>(
         boundaries,
         eager_boundary,
     } = cache;
-    let snap = snapshot.get_or_insert_with(|| b.clone_sharing_surface_caches());
+    let snap = snapshot.get_or_insert_with(|| b.clone_for_query());
     let seam_free = cc.seam_hint() == Some((objects.face(f), false));
     let boundary_index = if k.memoize_curve_caches
         && seam_free

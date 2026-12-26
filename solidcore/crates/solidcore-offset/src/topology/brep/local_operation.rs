@@ -7585,7 +7585,7 @@ mod tests {
             let (mut b, face, s, at) = make(&mut k);
             b.add_attribute(EntityRef::Face(face), Attribute::long(7, 1, Behavior::Copy))
                 .unwrap();
-            // caches built on `b`'s surfaces before the call (the copy shares their slots)
+            // validate a standing copy with private face cache slots
             validation::soundness(&mut k, &mut b.clone_standing_for_self().unwrap()).unwrap();
             let before = format!("{b:?}");
             let (r, stores) = with_notifications(&mut b, |b, notes| {

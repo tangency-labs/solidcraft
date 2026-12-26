@@ -812,7 +812,7 @@ pub(crate) fn set_uv_trim_curve_with_mate(
         return Ok(None);
     }
     // Installing a missing trim does not replace geometry a completed tree
-    // read. It can also happen on a validation copy sharing the cache slot.
+    // read, so the face's cached trim tree stays valid without invalidation.
     if old_present {
         for member in [Some(eu), mate_eu].into_iter().flatten() {
             invalidate_face_tree(b, member)?;

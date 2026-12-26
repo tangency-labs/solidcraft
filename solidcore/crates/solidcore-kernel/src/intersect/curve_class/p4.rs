@@ -534,7 +534,7 @@ fn edgeuse_evaluate_binormal<O: ClassObject, G: ClassGeometry<O>>(
     if !eu1::is_loop_edgeuse(b, eu)? {
         return Ok(());
     }
-    let mut scratch = b.clone_sharing_surface_caches();
+    let mut scratch = b.clone_for_query();
     match topo_eu3::evaluate_binormal(
         k,
         &mut scratch,
@@ -607,7 +607,7 @@ fn vertexuse_compute_uv_sector<O: ClassObject, G: ClassGeometry<O>>(
     let io = if let Some(sector) = topo_vertexuse::compute_uv_sector_read_only(k, b, vu)? {
         sector.io
     } else {
-        let mut scratch = b.clone_sharing_surface_caches();
+        let mut scratch = b.clone_for_query();
         topo_vertexuse::compute_uv_sector(k, &mut scratch, vu, false)?.io
     };
     let eu_handle = |eu: Option<EdgeuseId>| -> Result<Option<O>> {
