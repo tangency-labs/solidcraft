@@ -45137,8 +45137,11 @@ fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
         ([50.0, 35.0], 8.0, -0.25_f64, 5.0, 0.8, 0.36, 26),
         ([30.0, 35.0], 10.0, 1.0, 6.0, 1.0, 0.45, 26),
         ([0.0, 30.0], 8.0, 0.5, 7.5, 0.8, 0.36, 38),
+        // builds in the second try, and there only without the stops at knot lines
+        ([50.0, 30.0], 15.0, 1.0, 5.0, 1.5, 0.6075, 26),
+        ([50.0, 30.0], 15.0, 1.0, 5.0, 1.5, 0.6615, 26),
     ] {
-        let what = format!("{half:?} draft {draft}");
+        let what = format!("{half:?} draft {draft} round {r}");
         let draft = draft.to_radians();
         let b = half[1];
         let corners: Vec<[f64; 2]> = if half[0] > 0.0 {

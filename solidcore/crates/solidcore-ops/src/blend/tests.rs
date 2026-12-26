@@ -739,9 +739,10 @@ fn a_second_try_ends_with_its_work_or_a_cancellation() {
     assert_eq!(checks.get(), 0);
 }
 
-/// Of the retries inside a blend only the one at a looser tolerance runs in the second try.
+/// Of the retries inside a blend only the one at a looser tolerance runs in the second try of one
+/// whose traces stopped on no knot line.
 #[test]
-fn a_second_try_starts_no_other_retry() {
+fn a_second_try_starts_only_the_retries_it_needs() {
     let runs = std::cell::Cell::new(0);
     let blend = || -> Result<Blended> {
         or_without_knot_stops(|| {
