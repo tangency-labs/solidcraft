@@ -37,6 +37,10 @@ const VERSION: &str = "solidcraft-container/1";
 const LEGACY_VERSION: &str = "solvecraft-container/1";
 const PREVIEW_VERSION: &str = "solidcraft-preview/2";
 const FORM_DRAFT_ENTRY: &str = "recovery/form.json";
+/// The folders of a container that are SolidCraft's. What it has no use for there (an unused blob, a
+/// stale cache, a name plugin data can't have) doesn't stay ([`is_own_entry`]).
+const OWN_FOLDERS: [&str; 6] =
+    ["blobs/", "cache/", "drawings/", "provenance/", solidcraft_doc::plugin_data::PREFIX, solidcraft_doc::markup_image::PREFIX];
 /// Maximum expanded size of the editor source in a recovery package.
 pub const MAX_FORM_DRAFT_BYTES: usize = 64 << 20;
 /// The most entries of a design file: what a ZIP without ZIP64 can say. Each different mesh is one,
@@ -389,9 +393,41 @@ pub fn write_design_container_with_thumbnail(
 }
 
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
-/// not open it again, since that may be the fault being reported. Saving uses the writers above.
+/// not open it again, since that may be the fault being reported. Another program's data in the
+/// design's file ([`Document::other_entries`], or a newer build's parts outside SolidCraft's
+/// folders) stays out: no fault needs it, and the person reporting may not know it is there.
+/// Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Report, None)
+}
+
+/// A design file's bytes for a report: as they are, but without another program's data, as
+/// [`write_design_container_as_is`] leaves it out. `None` when it can't be taken out.
+pub fn design_file_for_report(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    match without_other_entries(&bytes) {
+        Ok(None) => Some(bytes),
+        Ok(Some(less)) => Some(less),
+        Err(_) => None,
+    }
+}
+
+/// The design container `bytes` with only SolidCraft's own entries, `None` when it has no others or
+/// is not a design container that opens.
+fn without_other_entries(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    if !is_design_container(bytes) {
+        return Ok(None);
+    }
+    let Ok(mut reader) = PackageReader::new(Cursor::new(bytes)) else { return Ok(None) };
+    let names = reader.part_names();
+    if !reader.has_part("document.json") || names.iter().all(|name| is_own_entry(name)) {
+        return Ok(None);
+    }
+    let mut writer = PackageWriter::new();
+    for name in names.iter().filter(|name| is_own_entry(name)) {
+        let data = reader.limited_part(name, part_limit(name))?;
+        writer.part(name, &data, true)?;
+    }
+    writer.finish().map(Some)
 }
 
 /// Design file bytes, refused when this build would not open them again (a value a command let
@@ -465,6 +501,8 @@ pub fn write_design_container_with_provenance(
 
 enum ContainerContents<'a> {
     Design,
+    /// The design without another program's data ([`write_design_container_as_is`]).
+    Report,
     Recovery(Option<&'a [u8]>),
     Signed(&'a ProvenanceSave<'a>),
 }
@@ -656,6 +694,10 @@ fn write_container(
         if matches!(contents, ContainerContents::Signed(_)) && name.starts_with("provenance/") {
             continue;
         }
+        // In a newer build's file another program's data is among these parts.
+        if matches!(contents, ContainerContents::Report) && !is_own_entry(name) {
+            continue;
+        }
         writer.part(name, bytes, true)?;
     }
     drawing::write(&mut writer, doc)?;
@@ -665,12 +707,19 @@ fn write_container(
     for (name, data) in &doc.markup_images {
         writer.part(&format!("{}{name}", solidcraft_doc::markup_image::PREFIX), data, false)?;
     }
+    if !matches!(contents, ContainerContents::Report) {
+        for (name, data) in &doc.other_entries {
+            if let Some(data) = data {
+                writer.part(name, data, true)?;
+            }
+        }
+    }
     // The signature binds every authoritative part written above (never the optional caches), and
     // is written before them so their budget sees its bytes.
     match contents {
         ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::Recovery(None) => {}
+        ContainerContents::Design | ContainerContents::Report | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
@@ -2289,6 +2338,24 @@ fn hydrate_markup_images<R: Read + Seek>(doc: &mut Document, reader: &mut Packag
     }
 }
 
+/// Whether a design container's entry of this name is SolidCraft's: one of its files, or anything in
+/// one of its folders. Any other is another program's data.
+fn is_own_entry(name: &str) -> bool {
+    matches!(name, "document.json" | "container.json" | FORM_DRAFT_ENTRY) || OWN_FOLDERS.iter().any(|folder| name.starts_with(folder))
+}
+
+/// Another program's data in the container of a design this build knows: kept as it came, so a save
+/// writes it back (#39725). It is no sign of a newer SolidCraft, whose design says so in its format.
+/// An entry that can't be read is noted as such; the design opens all the same.
+fn hydrate_other_entries<R: Read + Seek>(doc: &mut Document, reader: &mut PackageReader<R>) {
+    for name in reader.part_names() {
+        if !is_own_entry(&name) {
+            let data = reader.limited_part(&name, part_limit(&name)).ok().map(solidcraft_doc::blob::Blob::from);
+            doc.other_entries.insert(name, data);
+        }
+    }
+}
+
 /// An optional, self-declared generator label or record.
 fn is_generator_metadata(value: &Value) -> bool {
     value.is_string() || value.is_object()
@@ -2339,20 +2406,9 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
     let newer_container = !is_known_container(&container);
-    // Recognizing generator must not lose extension parts that previously went through
-    // the newer-file preservation path. A generator by itself needs no such path.
-    let unknown_parts = !newer_container
-        && container.get("generator").is_some()
-        && reader.part_names().iter().any(|name| {
-            !matches!(name.as_str(), "document.json" | "container.json" | provenance::ENTRY)
-                && !name.starts_with("blobs/")
-                && !name.starts_with("cache/")
-                && !name.starts_with("drawings/")
-                && plugin_part(name).is_none()
-        });
     let generator = container.get("generator").filter(|value| is_generator_metadata(value)).cloned();
     let text = std::str::from_utf8(&bytes).map_err(invalid)?;
-    let newer = newer_container || unknown_parts || solidcraft_doc::format::says_newer(text);
+    let newer = newer_container || solidcraft_doc::format::says_newer(text);
 
     let check_empty_mesh = |mesh: &MeshData| {
         if !mesh.positions.is_empty() || !mesh.triangles.is_empty() {
@@ -2361,7 +2417,7 @@ fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bo
         Ok(())
     };
     let mut doc = if newer {
-        read_newer_document(reader, &bytes, container, newer_container, unknown_parts, record_bodies, &check_empty_mesh)?
+        read_newer_document(reader, &bytes, container, newer_container, record_bodies, &check_empty_mesh)?
     } else {
         read_known_document(reader, &bytes, text, record_bodies, &check_empty_mesh)?
     };
@@ -2416,6 +2472,7 @@ fn read_known_document<R: Read + Seek>(
     let mut records_parts = RecordsParts::new(false, record_bodies);
     hydrate_plugin_data(&mut doc, reader);
     hydrate_markup_images(&mut doc, reader);
+    hydrate_other_entries(&mut doc, reader);
     for (index, feature) in doc.features.iter_mut().enumerate() {
         let fref = refs.features.get(&index);
         match &mut feature.kind {
@@ -2468,7 +2525,6 @@ fn read_newer_document<R: Read + Seek>(
     bytes: &[u8],
     container: Value,
     newer_container: bool,
-    unknown_parts: bool,
     record_bodies: usize,
     check_empty_mesh: &impl Fn(&MeshData) -> Result<()>,
 ) -> Result<Document> {
@@ -2501,11 +2557,9 @@ fn read_newer_document<R: Read + Seek>(
     if !doc.drawings.is_empty() {
         return Err(invalid("ambiguous drawings in document.json and in their own entries"));
     }
-    if (newer_container || unknown_parts) && doc.newer_file.is_none() {
+    if newer_container && doc.newer_file.is_none() {
         let current = solidcraft_doc::format::FORMAT;
-        let says =
-            if newer_container { container.get("format").and_then(Value::as_str).unwrap_or("a later container") } else { "unknown container parts" }
-                .to_string();
+        let says = container.get("format").and_then(Value::as_str).unwrap_or("a later container").to_string();
         let file = solidcraft_doc::newer_file::newer_file(&solidcraft_doc::format::Newer {
             format: current,
             reads_up_to: current,
@@ -6121,6 +6175,10 @@ mod tests {
         // And again: nothing is lost on the way round, the design's own blobs included.
         let twice = crate::read_design(&write_design_container(&opened).unwrap()).unwrap();
         assert_eq!(twice, opened);
+        // A report leaves out what may be another program's, and keeps what the design names (#39725).
+        let report = parts(&write_design_container_as_is(&opened).unwrap());
+        assert!(!report.contains_key("future/notes.bin"));
+        assert_eq!(report[&blob], payload);
 
         // A payload in an encoding this build doesn't have costs its feature, not the design.
         let mut entries = entries.clone();
@@ -7535,11 +7593,76 @@ mod tests {
             entries.insert("container.json".into(), serde_json::to_vec(&header).unwrap());
             entries.insert("extra/note.txt".into(), b"keep me".to_vec());
             let opened = crate::read_design(&package(&entries)).unwrap();
-            assert!(opened.newer_file.is_some());
+            // Another program's data alone doesn't make it a newer SolidCraft's file (#39725).
+            assert_eq!(opened.newer_file.is_none(), header == json!({"format": VERSION, "generator": "ExampleTool"}), "{header}");
             let resaved = parts(&write_design_container(&opened).unwrap());
             assert_eq!(serde_json::from_slice::<Value>(&resaved["container.json"]).unwrap(), header);
             assert_eq!(resaved["extra/note.txt"], b"keep me");
         }
+    }
+
+    /// Another program's data in a design's file is kept through a save, a recovery copy and a
+    /// second save, and said once (#39725). A report about the design leaves it out, whether it is
+    /// written from the open design or is a copy of the file.
+    #[test]
+    fn entries_of_other_programs_are_kept_by_saves_and_left_out_of_reports() {
+        let doc = document();
+        let own = parts(&write_design_container(&doc).unwrap());
+        let mut entries = own.clone();
+        entries.insert("extra/data.bin".into(), b"hello".to_vec());
+        entries.insert("NOTES.txt".into(), Vec::new());
+        // In SolidCraft's own folder, and nothing names it: it doesn't stay.
+        entries.insert(format!("blobs/{}.mesh", digest(b"orphan")), b"orphan".to_vec());
+        let file = package(&entries);
+
+        let opened = crate::read_design(&file).unwrap();
+        assert!(opened.newer_file.is_none());
+        assert_eq!(opened.features, doc.features);
+        assert_eq!(
+            opened.other_entry_notices(),
+            ["The file holds data SolidCraft doesn't know: `NOTES.txt`, `extra/data.bin`. Saving as .sc keeps it."]
+        );
+        let mut kept: Vec<String> = own.keys().cloned().chain(["extra/data.bin".into(), "NOTES.txt".into()]).collect();
+        kept.sort();
+        let saved = write_design_container(&opened).unwrap();
+        for bytes in
+            [&saved, &write_recovery_container(&opened, Some(b"{}")).unwrap(), &write_design_container(&crate::read_design(&saved).unwrap()).unwrap()]
+        {
+            let again = parts(bytes);
+            assert_eq!(again["extra/data.bin"], b"hello");
+            assert!(again["NOTES.txt"].is_empty());
+            assert_eq!(again.into_keys().filter(|name| name != FORM_DRAFT_ENTRY).collect::<Vec<_>>(), kept);
+            assert_eq!(crate::read_design(bytes).unwrap(), opened);
+        }
+
+        let report = parts(&write_design_container_as_is(&opened).unwrap());
+        assert_eq!(report.keys().collect::<Vec<_>>(), own.keys().collect::<Vec<_>>());
+        assert_eq!(parts(&design_file_for_report(saved).unwrap()), report);
+        // A file with nothing of another program's is attached byte for byte, a damaged one too.
+        for bytes in [package(&own), doc.to_json().into_bytes(), b"PK\x03\x04 cut short".to_vec()] {
+            assert_eq!(design_file_for_report(bytes.clone()), Some(bytes));
+        }
+    }
+
+    /// Another program's entry that can't be read doesn't stop the design from opening, as before;
+    /// it is said that a save leaves it out, and the others stay (#39725).
+    #[test]
+    fn an_unreadable_entry_of_another_program_is_said_and_the_design_opens() {
+        let doc = Document::new("Plate");
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        entries.insert("extra/bad.bin".into(), b"twelve bytes".to_vec());
+        entries.insert("extra/good.bin".into(), b"good".to_vec());
+        let mut bytes = package(&entries);
+        let offset = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().by_name("extra/bad.bin").unwrap().data_start().unwrap() as usize;
+        bytes[offset] ^= 0xff;
+        let opened = crate::read_design(&bytes).unwrap();
+        let notices = opened.other_entry_notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].contains("`extra/good.bin`") && !notices[0].contains("bad"), "{notices:?}");
+        assert!(notices[1].contains("`extra/bad.bin`. It can't be read, and saving leaves it out."), "{notices:?}");
+        let saved = parts(&write_design_container(&opened).unwrap());
+        assert_eq!(saved["extra/good.bin"], b"good");
+        assert!(!saved.contains_key("extra/bad.bin"));
     }
 
     #[test]

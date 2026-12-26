@@ -1562,6 +1562,17 @@ mod tests {
         assert!(summary.signer.as_deref().is_some_and(|signer| signer.contains("SolidCraft Test")), "{:?}", summary.signer);
     }
 
+    /// Another program's entry that a signed save keeps is signed with the design (#39725): the file
+    /// is valid as written, and no longer covered once that entry changes.
+    #[test]
+    fn a_signature_covers_another_programs_entry() {
+        let file = replace_entry(&write_design_container(&Document::new("Plate")).unwrap(), "extra/data.bin", b"hello");
+        let bytes = signed(&read_design(&file).unwrap(), &TestSigner::new(7), &ProvenanceChain::default());
+        assert_eq!(read_entries(&bytes)["extra/data.bin"], b"hello");
+        assert_eq!(report(&bytes).unwrap().status, ProvenanceStatus::Valid);
+        assert_eq!(report(&replace_entry(&bytes, "extra/data.bin", b"other")).unwrap().status, ProvenanceStatus::NotCovered);
+    }
+
     #[test]
     fn a_chain_whose_start_was_removed_is_not_kept_for_the_next_save() {
         let signer = TestSigner::new(7);

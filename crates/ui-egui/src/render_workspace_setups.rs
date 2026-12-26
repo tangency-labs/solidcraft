@@ -523,6 +523,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 weld_touches: _,
                 body_name_log: _,
                 container_generator: _,
+                other_entries: _,
                 kernel: _,
                 deleted_feature_names: _,
                 // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.

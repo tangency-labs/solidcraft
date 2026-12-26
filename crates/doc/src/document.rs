@@ -8465,6 +8465,11 @@ pub struct Document {
     /// This is informational, not verified provenance, and is not part of document.json.
     #[serde(skip)]
     pub container_generator: Option<serde_json::Value>,
+    /// The entries of the design's container that SolidCraft doesn't know, by name: another
+    /// program's data, kept as it came on container saves (#39725). `None` for one that couldn't be
+    /// read, which a save leaves out ([`Document::other_entry_notices`]). Shared, as plugin data is.
+    #[serde(skip)]
+    pub other_entries: std::collections::BTreeMap<String, Option<crate::blob::Blob>>,
     /// Per weld id, the parts its beads touch, by body name, as the view last built them: a spot
     /// picked on its top sheet ties the sheet under it too ([`Document::welded_to`]). Never
     /// saved; shared by this design's copies (a cache of the built beads, not an input).
@@ -9311,6 +9316,7 @@ impl Document {
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
+            other_entries: Default::default(),
             weld_touches: Default::default(),
             render: Default::default(),
             format: default_format(),
@@ -9807,6 +9813,7 @@ impl Document {
             body_name_log: _,
             newer_file,
             container_generator,
+            other_entries,
             render,
             format,
             format_pending,
@@ -9916,6 +9923,7 @@ impl Document {
             && *load_warnings == other.load_warnings
             && *newer_file == other.newer_file
             && *container_generator == other.container_generator
+            && *other_entries == other.other_entries
             && *format == other.format
             && *format_pending == other.format_pending
             && *certify_geometry == other.certify_geometry
@@ -10694,6 +10702,24 @@ impl Document {
             kinds.push("review pictures");
         }
         kinds
+    }
+
+    /// What to tell whoever opens a design whose file holds entries SolidCraft doesn't know
+    /// ([`Document::other_entries`]): which ones a save keeps, then which ones it can't.
+    pub fn other_entry_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        for (kept, outcome) in [(true, "Saving as .sc keeps it"), (false, "It can't be read, and saving leaves it out")] {
+            let names: Vec<&String> = self.other_entries.iter().filter(|(_, data)| data.is_some() == kept).map(|(name, _)| name).collect();
+            if names.is_empty() {
+                continue;
+            }
+            // A name in a file from elsewhere may be long, or hold line breaks.
+            let shown: Vec<String> =
+                names.iter().take(5).map(|name| format!("`{}`", name.chars().take(80).collect::<String>().escape_debug())).collect();
+            let more = if names.len() > shown.len() { format!(" and {} more", names.len() - shown.len()) } else { String::new() };
+            notices.push(format!("The file holds data SolidCraft doesn't know: {}{more}. {outcome}.", shown.join(", ")));
+        }
+        notices
     }
 
     /// The design as the text of a `.json` file. The same design always gives the same text, and a

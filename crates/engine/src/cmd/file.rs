@@ -3301,6 +3301,7 @@ fn opened_design(
                 .iter()
                 .cloned()
                 .chain(s.doc.plugin_data.warnings())
+                .chain(s.doc.other_entry_notices())
                 .chain(linked)
                 .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
                 .chain(kept)
@@ -4049,20 +4050,21 @@ fn write_bytes(
     };
     // A newer SolidCraft's file keeps what this version can't read, and its format number. What
     // couldn't go back, because the design was changed around it, is said.
-    if s.doc.newer_file.is_some() {
-        let mut lost = solidcraft_doc::newer_file::not_kept(&s.doc);
-        if format == "json" && s.doc.newer_file.as_ref().is_some_and(|file| file.needs_container()) {
-            lost.push("the parts of the file beside the design, which plain JSON has no room for: save as .sc to keep them".to_string());
-        }
+    let newer = s.doc.newer_file.as_ref();
+    let mut lost = if newer.is_some() { solidcraft_doc::newer_file::not_kept(&s.doc) } else { Vec::new() };
+    let beside = newer.is_some_and(|file| file.needs_container()) || s.doc.other_entries.values().any(Option::is_some);
+    if format == "json" && beside {
+        lost.push("the parts of the file beside the design, which plain JSON has no room for: save as .sc to keep them".to_string());
+    }
+    if newer.is_some() {
         out.kept_format = Some(s.doc.format.clone());
-        if !lost.is_empty() {
-            out.warnings.get_or_insert_with(Vec::new).extend(
-                lost.iter().map(|what| {
-                    if host_save { format!("Not kept: {what}.") } else { format!("Not kept: {what}. The previous file is `{path}.bak`.") }
-                }),
-            );
-            out.not_kept = Some(lost);
-        }
+    }
+    if !lost.is_empty() {
+        out.warnings.get_or_insert_with(Vec::new).extend(
+            lost.iter()
+                .map(|what| if host_save { format!("Not kept: {what}.") } else { format!("Not kept: {what}. The previous file is `{path}.bak`.") }),
+        );
+        out.not_kept = Some(lost);
     }
     notes.extend(s.doc.plugin_data.summary_warning());
     if !host_save && let Some(temp) = solidcraft_io::vfs::agent_path_in_temp_dir(path) {
@@ -4275,6 +4277,7 @@ impl Session {
         let mut warnings: Vec<String> = super::design_link::component_link_open_warning(&doc, path)
             .into_iter()
             .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
+            .chain(doc.other_entry_notices())
             .collect();
         for warning in restore_linked_inputs(&mut doc, Some(path), validation, super::component_link::LinkedRead::All) {
             log::warn!("{path}: {warning}");
@@ -10551,6 +10554,40 @@ Shape { geometry Box { size 2 2 2 } }",
             assert!(written["features"].as_array().unwrap().contains(&future));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program's data in a design's file (#39725): opening names it, Save and Save As keep
+    /// it, and a save as plain JSON, which has no room for it, says it is not kept.
+    #[test]
+    fn another_programs_data_in_a_design_is_named_and_kept_by_saves() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        let mut zip = zip::ZipWriter::new_append(std::io::Cursor::new(solidcraft_io::write_design_container(&s.doc).unwrap())).unwrap();
+        zip.start_file("extra/data.bin", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"hello").unwrap();
+        std::fs::write(at("part.sc"), zip.finish().unwrap().into_inner()).unwrap();
+        let kept = |path: &str| {
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+            let mut data = Vec::new();
+            archive.by_name("extra/data.bin").unwrap().read_to_end(&mut data).unwrap();
+            data
+        };
+
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": at("part.sc")})).unwrap();
+        assert!(reply.get("newer_file").is_none(), "{reply}");
+        assert!(reply["warnings"].to_string().contains("`extra/data.bin`. Saving as .sc keeps it."), "{reply}");
+        opened.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        let saved = opened.execute("file.save", &json!({})).unwrap();
+        assert!(saved.get("not_kept").is_none() && saved.get("kept_format").is_none(), "{saved}");
+        assert_eq!(kept(&at("part.sc")), b"hello");
+        opened.execute("file.save_as", &json!({"path": at("copy.sc")})).unwrap();
+        assert_eq!(kept(&at("copy.sc")), b"hello");
+        let plain = opened.execute("file.save_as", &json!({"path": at("plain.json")})).unwrap();
+        assert!(plain["not_kept"][0].as_str().unwrap().contains("plain JSON has no room"), "{plain}");
     }
 
     /// #5467: a script, the CLI or the control channel never gets a prompt. A Save over a file

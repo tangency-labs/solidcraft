@@ -268,6 +268,11 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
         left_out.push(format!("{} canvases (reference images)", doc.canvases.len()));
         flat.canvases.clear();
     }
+    // Another program's data may be anything, history too, and nobody can look inside it here.
+    if !doc.other_entries.is_empty() {
+        left_out.push(format!("data of another program in the design's file ({} entries)", doc.other_entries.len()));
+        flat.other_entries.clear();
+    }
     if !doc.welds.is_empty() {
         left_out.push(format!("{} weld symbols", doc.welds.len()));
         flat.welds.clear();

@@ -6375,6 +6375,20 @@ fn package_without_history_keeps_joints_for_brep_and_refuses_unknown_bodies() {
     assert!(flattened(&linked, &FlattenOptions::default()).is_err());
 }
 
+/// Packaging without history leaves out another program's data in the design's file (#39725): it may
+/// hold the history. The reply says so, and the design itself keeps it.
+#[test]
+fn package_without_history_leaves_out_another_programs_data() {
+    use crate::cmd::package_flatten::{FlattenOptions, flattened};
+
+    let mut s = flatten_assembly();
+    s.doc_mut().other_entries.insert("extra/data.bin".into(), Some(b"hello".into()));
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.session.doc.other_entries.is_empty());
+    assert!(out.left_out.iter().any(|l| l.contains("another program")), "{:?}", out.left_out);
+    assert_eq!(s.doc.other_entries.len(), 1);
+}
+
 /// Packaging without history takes the welds and the weld sequence with it (#29436): a flattened
 /// copy never keeps a weld_sequence pointing at welds it no longer has.
 #[test]

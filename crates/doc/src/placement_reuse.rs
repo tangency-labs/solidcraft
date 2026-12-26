@@ -1413,6 +1413,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         plugin_screens: _,
         // Container provenance is informational and cannot affect geometry.
         container_generator: _,
+        // Another program's data beside the design: no feature reads it.
+        other_entries: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
         // Weld graphics and their sequence do not feed feature evaluation.

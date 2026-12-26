@@ -9694,6 +9694,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         markup_images,
         linked_bodies_left_out,
         container_generator,
+        other_entries,
         kernel,
         // The names of deleted features change only with the features.
         deleted_feature_names: _,
@@ -9703,6 +9704,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *markup_images == b.markup_images
         && *linked_bodies_left_out == b.linked_bodies_left_out
         && *container_generator == b.container_generator
+        && *other_entries == b.other_entries
         && *kernel == b.kernel
         && *render == b.render
         && *format == b.format
