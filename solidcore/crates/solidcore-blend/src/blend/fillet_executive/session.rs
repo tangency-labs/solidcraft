@@ -127,6 +127,7 @@ mod trace_reach;
 mod trim_at_creases;
 pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
+pub(in crate::blend) use two_offsets::edge_section;
 
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
@@ -134,8 +135,30 @@ thread_local! {
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`with_features_kept_in_fills`] is running on this thread.
+    static FEATURES_KEPT_IN_FILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f`, with [`FilletSession::set_keep_features_in_fills`] on in every blend it makes from the
+/// start (solidcraft#36808). For a caller whose blend was made without it and lost a boss or a
+/// hole.
+pub fn with_features_kept_in_fills<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            FEATURES_KEPT_IN_FILLS.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(FEATURES_KEPT_IN_FILLS.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_features_kept_in_fills`] is running on this thread.
+pub(super) fn features_kept_in_fills() -> bool {
+    FEATURES_KEPT_IN_FILLS.with(std::cell::Cell::get)
 }
 
 /// Where this thread has chamfered a closed rim with one offset

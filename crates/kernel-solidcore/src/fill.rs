@@ -31,7 +31,7 @@ use crate::body::Body;
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
-use crate::surfaces::nearest_record_edge;
+use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
 use solidcore_nurbs::loop_dome::dome_loop;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
@@ -79,7 +79,7 @@ fn rechart_tensor_at_depth(
         let piece = pieces.get(k)?;
         let edge = record.edges.get(piece.edge)?;
         let edge_use = rim.iter().find(|edge_use| edge_use.edge as usize == piece.edge)?;
-        let t = on_record(edge.interval[0], edge.interval[1], piece.interval, piece.forward, t);
+        let t = on_record(edge, piece.interval, piece.forward, t);
         solidcore_ops::pcurve::eval(&edge_use.pcurve, t)
     };
     let attempted = rechart::fit(source, &edges, wire, &boundary_uv, tolerance).and_then(|(fill, deviation)| {
@@ -224,7 +224,7 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
-        let (_, e) = nearest_record_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_rim_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
         if let Some(slot) = orders.get_mut(k) {
             *slot = *g;
@@ -404,10 +404,7 @@ fn loop_pieces(record: &b::Brep, chain: &[(usize, bool)]) -> Result<Vec<Piece>> 
         let [a, z] = edge.interval;
         // A break that falls on one of the curve's own knots (a conic's quarter points) is that
         // knot exactly: a piece must not start a rounding error off one.
-        let own: Vec<f64> = match edge.parameters() {
-            b::Curve::Spline { knots, .. } | b::Curve::RationalSpline { knots, .. } => knots.clone(),
-            _ => Vec::new(),
-        };
+        let own = own_knots(edge);
         let at = |i: usize| {
             if i == 0 {
                 a
@@ -427,13 +424,34 @@ fn loop_pieces(record: &b::Brep, chain: &[(usize, bool)]) -> Result<Vec<Piece>> 
     Ok(out)
 }
 
-/// The general fill's parameter `t` along a piece `[plo, phi]` of a record edge on `[a, z]`, run
-/// the loop's way (`forward`) or back, in the record edge's own parameter: the edge's, reflected
-/// where the loop runs against it, a piece's end or middle exactly.
-fn on_record(a: f64, z: f64, [plo, phi]: [f64; 2], forward: bool, t: f64) -> f64 {
+/// The general fill's parameter `t` along a piece `[plo, phi]` of a record edge, run the loop's way
+/// (`forward`) or back, in the record edge's own parameter: the edge's, reflected where the loop
+/// runs against it, a piece's end, one of the curve's own knots, or the piece's middle exactly. The
+/// fill cuts an edge on its own knot where one is at the cut, and the reflection rounds: an edge
+/// that ended a rounding error off its curve's knot is one SMLib refuses (a curve of unclamped
+/// ends), so the knot goes before the middle.
+fn on_record(edge: &b::Edge, [plo, phi]: [f64; 2], forward: bool, t: f64) -> f64 {
+    let [a, z] = edge.interval;
     let near = 1e-9 * (1.0 + (z - a).abs() + a.abs().max(z.abs()));
     let t = if forward { t } else { reflected(a, z, t) };
-    [plo, phi, 0.5 * (plo + phi)].into_iter().find(|s| (s - t).abs() <= near).unwrap_or(t)
+    if let Some(end) = [plo, phi].into_iter().find(|s| (s - t).abs() <= near) {
+        return end;
+    }
+    // The rounding of the edge's reflection and of the fill's reflection back.
+    let rounding = 8.0 * f64::EPSILON * (a.abs() + z.abs());
+    let own = own_knots(edge).iter().copied().find(|k| (k - t).abs() <= rounding);
+    own.unwrap_or_else(|| {
+        let middle = 0.5 * (plo + phi);
+        if (middle - t).abs() <= near { middle } else { t }
+    })
+}
+
+/// The knots of an edge's curve in its own parameter (none for a curve that has no such list).
+fn own_knots(edge: &b::Edge) -> &[f64] {
+    match edge.parameters() {
+        b::Curve::Spline { knots, .. } | b::Curve::RationalSpline { knots, .. } => knots,
+        _ => &[],
+    }
 }
 
 /// `t` on an edge's interval `[a, z]` reflected about its middle: the loop's parameter along an
@@ -791,7 +809,7 @@ fn picked_loop(record: &b::Brep, at: &[Vec3], reach: f64) -> Result<Vec<(usize, 
         if !p.is_finite() {
             return Err(KernelError::Invalid(format!("no edge at {p}")));
         }
-        let (_, e) = nearest_record_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_rim_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         if !picked.contains(&e) {
             picked.push(e);
         }
@@ -1158,10 +1176,9 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                 IsoSide::Edge { edge: k, from, to, uv, ref via } => {
                     let &Piece { edge: e, forward, interval: [plo, phi] } = chain.get(k).ok_or_else(|| fail("side"))?;
                     let edge = record.edges.get(e).ok_or_else(|| fail("edge reference"))?;
-                    let [a, z] = edge.interval;
                     // The patch's parameter runs the loop's way: the edge's own, reflected where the
                     // loop runs against it; a side's ends are its piece's ends or middle, exactly.
-                    let tau = |t: f64| on_record(a, z, [plo, phi], forward, t);
+                    let tau = |t: f64| on_record(edge, [plo, phi], forward, t);
                     let (tf, tt) = (tau(from), tau(to));
                     let (lo, hi, along) = if tf < tt { (tf, tt, true) } else { (tt, tf, false) };
                     let key = (e, lo.to_bits(), hi.to_bits());
@@ -1206,8 +1223,7 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                                     SpokeEnd::Loop { edge: k, t } => {
                                         let &Piece { edge: e, forward, interval: [plo, phi] } = chain.get(k).ok_or_else(|| fail("spoke"))?;
                                         let edge = record.edges.get(e).ok_or_else(|| fail("edge reference"))?;
-                                        let [a, z] = edge.interval;
-                                        vertex_on(record, &mut vertices, &mut vertex_of, &mut middle_of, e, on_record(a, z, [plo, phi], forward, t))?
+                                        vertex_on(record, &mut vertices, &mut vertex_of, &mut middle_of, e, on_record(edge, [plo, phi], forward, t))?
                                     }
                                 };
                             }
@@ -1627,6 +1643,86 @@ mod tests {
         }
         let made = assemble(Parts { vertices, edges, faces, tolerance: 1e-6 }, false).unwrap();
         crate::native::body_from_smlib(&solidcraft_smlib::Brep::from_record(&made.brep, true).unwrap()).unwrap()
+    }
+
+    /// The paraboloid z = (x² + y²)/40 over a square 48 wide, one biquadratic face, with a hole whose
+    /// six sides stand over a regular hexagon 10 from the axis to its corners: each side a
+    /// quadratic B-spline on the interval `intervals` gives (in turn), with a knot at the
+    /// middle of it. Every curve is on the face exactly, and the loop's corners are met by one tangent
+    /// plane. With it, a point on each of the hole's sides.
+    fn bowl_with_a_hole(intervals: [[f64; 3]; 2]) -> (Body, Vec<Vec3>) {
+        const HALF: f64 = 24.0;
+        let height = |p: Vec2, q: Vec2| (p.x * q.x + p.y * q.y) / 40.0;
+        // Over a straight line in plan the height is quadratic: the control points are its polar
+        // form's values, L(s)·L(t)/40, over the points L((s + t)/2) of the line.
+        let ends = [(0.0, 0.0), (0.0, 0.5), (0.5, 1.0), (1.0, 1.0)];
+        let on = |a: Vec2, b: Vec2| {
+            ends.map(|(s, t)| {
+                let p = a.lerp(b, 0.5 * (s + t));
+                [p.x, p.y, height(a.lerp(b, s), a.lerp(b, t))]
+            })
+        };
+        let square: Vec<Vec2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|&(x, y)| Vec2::new(x * HALF, y * HALF)).collect();
+        let hexagon: Vec<Vec2> = regular(6, 0.3).iter().map(|p| *p * 0.5).collect();
+        let (mut vertices, mut edges, mut given) = (Vec::new(), Vec::new(), Vec::new());
+        for ring in [&square, &hexagon] {
+            let (n, base) = (ring.len(), vertices.len());
+            for k in 0..n {
+                let (a, b) = (ring[k], ring[(k + 1) % n]);
+                let [from, middle, to] = if n == 6 { intervals[k % 2] } else { [0.0, 0.5, 1.0] };
+                let knots = vec![from, from, from, middle, to, to, to];
+                let points = on(a, b).to_vec();
+                let flat = points.iter().map(|p| [(p[0] + HALF) / (2.0 * HALF), (p[1] + HALF) / (2.0 * HALF)]).collect();
+                vertices.push([a.x, a.y, height(a, a)]);
+                given.push(b::Curve2::Spline { knots: knots.clone(), points: flat });
+                edges.push(PartEdge {
+                    nurbs: None,
+                    curve: b::Curve::Spline { knots, points },
+                    interval: [from, to],
+                    vertices: [(base + k) as u32, (base + (k + 1) % n) as u32],
+                });
+            }
+        }
+        // x² on [−24, 24] has the control values 24², −24², 24² (its polar form x·y at the ends).
+        let (at, square_of) = ([-HALF, 0.0, HALF], [HALF * HALF, -HALF * HALF, HALF * HALF]);
+        let net = (0..3).map(|i| (0..3).map(|j| [at[i], at[j], (square_of[i] + square_of[j]) / 40.0]).collect()).collect();
+        let unit = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let side = |k: usize, forward: bool| PartUse { edge: k as u32, forward, given: Some(given[k].clone()) };
+        // The normal is up: round the outside counter-clockwise, round the hole clockwise.
+        let loops = vec![(0..4).map(|k| side(k, true)).collect(), (4..10).rev().map(|k| side(k, false)).collect()];
+        let face = PartFace { surface: b::Surface::Spline { u_knots: unit.clone(), v_knots: unit, points: net }, forward: true, loops };
+        let made = assemble(Parts { vertices, edges, faces: vec![face], tolerance: 1e-6 }, false).unwrap();
+        let body = crate::native::body_from_smlib(&solidcraft_smlib::Brep::from_record(&made.brep, true).unwrap()).unwrap();
+        let rim = (0..6)
+            .map(|k| {
+                let p = hexagon[k].lerp(hexagon[(k + 1) % 6], 0.5);
+                p.extend(height(p, p))
+            })
+            .collect();
+        (body, rim)
+    }
+
+    /// A six-sided hole whose edges are splines with a knot at their middle, on intervals whose
+    /// middle, taken by halving, is a rounding error off that knot: patched G1, each edge is cut
+    /// exactly at its own knot (SMLib refuses an edge that ends a rounding error off one), and
+    /// the patch sews onto the face, leaving only that face's four outer edges free.
+    #[test]
+    fn a_rim_of_edges_with_a_knot_beside_their_middle_is_patched_and_sewn() {
+        let intervals = [[0.1, 0.4, 0.7], [1.1, 2.4, 3.7]];
+        assert!(intervals.iter().all(|[a, m, z]| 0.5 * (a + z) != *m), "the knot is off the halved interval");
+        let (open, rim) = bowl_with_a_hole(intervals);
+        let spec = super::PatchSpec { continuity: super::Continuity::G1, ..super::PatchSpec::default() };
+        let (fill, report) = super::patch_edges_report(&open, &rim, &spec).unwrap();
+        assert_eq!(fill.face_count(), 6, "a patch to a corner");
+        assert!(report.normal_excess_deg <= super::PATCH_ANGLE_TOL_DEG, "{report:?}");
+        let halves: Vec<[f64; 2]> = record(&fill).edges.iter().filter(|e| e.uses.len() == 1).map(|e| e.interval).collect();
+        assert_eq!(halves.len(), 12);
+        for [a, m, z] in intervals {
+            assert_eq!(halves.iter().filter(|h| **h == [a, m]).count(), 3, "{halves:?}");
+            assert_eq!(halves.iter().filter(|h| **h == [m, z]).count(), 3, "{halves:?}");
+        }
+        let sewn = stitch(&[&open, &fill], 0.0).unwrap();
+        assert_eq!(record(&sewn).edges.iter().filter(|e| e.uses.len() == 1).count(), 4, "only the outer rim is free");
     }
 
     #[test]

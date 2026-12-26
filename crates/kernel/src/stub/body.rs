@@ -472,6 +472,22 @@ impl Body {
         refused("the face at a point")
     }
 
+    /// The face each of `pts` lies on.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_at_points(&self, _pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
+        refused("the faces at points")
+    }
+
+    /// The face within `tol` of each of `pts`, with its distance.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_and_dists_at(&self, _pts: &[Vec3], _tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
+        refused("the faces within reach of points")
+    }
+
     /// Each edge as a polyline.
     ///
     /// # Errors
@@ -1869,6 +1885,18 @@ impl<'a> DistanceShape<'a> {
         DistanceShape { mesh_transform, ..Self::new(body, mesh, chord) }
     }
 
+    /// [`DistanceShape::with_triangle_set`] with a hierarchy another shape may hold too: the stub
+    /// keeps neither.
+    pub fn with_shared_triangle_set<S>(
+        body: &'a Body,
+        mesh: &'a solidcraft_kernel_api::Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: std::sync::Arc<S>,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_triangle_set(body, mesh, mesh_transform, set, chord)
+    }
+
     /// Rough heap footprint of what this shape holds: nothing past the borrowed mesh in the stub.
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
@@ -2084,6 +2112,17 @@ pub fn interiors_disjoint(_a: &Body, _b: &Body) -> Option<bool> {
 /// Always, in the stub build: it measures no body.
 pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Result<Option<BodyDistance>> {
     refused("the distance between bodies")
+}
+
+/// Stub of the bounded gap query between placed B-rep bodies.
+pub fn solid_gap_at(
+    _a: (&Body, &[[f64; 4]; 4]),
+    _b: (&Body, &[[f64; 4]; 4]),
+    _precision: f64,
+    _cutoff: f64,
+    _remaining: &mut usize,
+) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
+    refused("the gap between solids")
 }
 
 /// [`body_distance`] once its mesh query has found `m` (`DistanceShape::mesh_closest`).
@@ -2578,6 +2617,20 @@ impl Body {
     /// # Errors
     /// None in the stub build.
     pub fn with_rounds_of(self, _before: &Body, _edges: Vec<(usize, f64)>, _turn: crate::FilletTurn) -> Result<Body> {
+        Ok(self)
+    }
+
+    /// The body a move carried this one's rounds from: none known, in the stub build.
+    #[must_use]
+    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        None
+    }
+
+    /// The same body: the stub knows no rounds to carry with a move.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_rounds_moved_from(self, _from: &Body, _matrix: [[f64; 4]; 4]) -> Result<Body> {
         Ok(self)
     }
 

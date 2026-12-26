@@ -137,6 +137,9 @@ pub struct WeldBeads {
     early: BTreeSet<u64>,
     /// What the user is still to be told of those.
     news: Vec<WeldNews>,
+    /// Welds sized by expressions that cannot take their parameters' values now, each with why
+    /// ([`Session::weld_not_following`]).
+    not_following: BTreeMap<u64, String>,
 }
 
 impl WeldBeads {
@@ -1405,9 +1408,24 @@ impl Session {
         carried
     }
 
-    /// Why weld `id` has no beads on the model as last drawn, if it has none.
+    /// Why weld `id` has no beads on the model as last drawn, if it has none, or why it stands at
+    /// its last numbers ([`Session::weld_not_following`]).
     pub fn weld_problem(&self, id: u64) -> Option<String> {
-        self.weld_beads.lock().ok()?.built.get(&id).and_then(|b| b.beads.as_ref().err().cloned())
+        let built = self.weld_beads.lock().ok()?.built.get(&id).and_then(|b| b.beads.as_ref().err().cloned());
+        built.or_else(|| self.weld_not_following(id))
+    }
+
+    /// Why weld `id`, sized by expressions, cannot take its parameters' values as they are now and
+    /// keeps its last numbers (#24180 W35); none for a weld that follows them.
+    pub fn weld_not_following(&self, id: u64) -> Option<String> {
+        self.weld_beads.lock().ok()?.not_following.get(&id).cloned()
+    }
+
+    /// Keep the welds that cannot take their parameters' values, each with why.
+    pub(crate) fn keep_welds_not_following(&self, welds: BTreeMap<u64, String>) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.not_following = welds;
+        }
     }
 
     /// The weld whose bead the view drew as body `name`.
