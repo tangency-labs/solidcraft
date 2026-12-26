@@ -417,6 +417,7 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("FORM", AccentRamp::Form, Some("form")),
     tab_style("SHEET METAL", AccentRamp::Sheet, None),
     tab_style("WELDMENTS", AccentRamp::Main, None),
+    tab_style("NESTING", AccentRamp::Sheet, None),
     tab_style("ASSEMBLE", AccentRamp::Main, None),
     tab_style(ASSEMBLE_MODE_TAB, AccentRamp::Main, None),
     tab_style("INSERT", AccentRamp::Main, None),
@@ -808,8 +809,11 @@ pub struct SpecialtyTab {
     pub icon: &'static str,
 }
 
-pub const SPECIALTY_TABS: &[SpecialtyTab] =
-    &[SpecialtyTab { tab: "SHEET METAL", icon: "sheet" }, SpecialtyTab { tab: "WELDMENTS", icon: "frame_member" }];
+pub const SPECIALTY_TABS: &[SpecialtyTab] = &[
+    SpecialtyTab { tab: "SHEET METAL", icon: "sheet" },
+    SpecialtyTab { tab: "WELDMENTS", icon: "frame_member" },
+    SpecialtyTab { tab: "NESTING", icon: "sheet" },
+];
 
 /// A tab's row in the toolbar menu: the icon of the command that leads the tab (Model › Create ›
 /// Extrude, Inspect › Measure, View › Views and so on).

@@ -219,6 +219,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sheet.hem",
     "sheet.jog",
     "sheet.manage_rules",
+    "sheet.nest",
     "sheet.path_flange",
     "sheet.perforate",
     "sheet.recognize",

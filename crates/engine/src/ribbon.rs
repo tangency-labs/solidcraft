@@ -476,6 +476,8 @@ pub const SECTIONS: &[Section] = &[
     },
     Section { tab: "WELDMENTS", panel: "MODIFY", promoted: 1, ids: &["frame.rotate_member", "frame.trim"] },
     Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },
+    // Dedicated 2D sheet-metal nesting tab right beside Weldments.
+    Section { tab: "NESTING", panel: "NESTING", promoted: 1, ids: &["sheet.nest"] },
 ];
 
 const LEGACY_SURFACE_CREATE: Section =

@@ -236,6 +236,7 @@ pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
 pub(crate) mod motion_study_job;
+pub mod nesting_panel;
 pub mod occurrence_drag;
 pub mod occurrence_rotate;
 #[cfg(test)]
@@ -1190,6 +1191,8 @@ pub struct SolveApp {
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
+    /// The 2D Sheet Nesting Studio window, when open.
+    pub nesting_panel: Option<nesting_panel::NestingPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
     /// Context menus, rename box and Properties window.
     pub menu: context_menu::MenuState,
@@ -1771,6 +1774,7 @@ impl SolveApp {
             sketch_report: None,
             design_report: None,
             bom: None,
+            nesting_panel: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
             gesture: mouse_gesture::State::default(),
@@ -4574,6 +4578,10 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
+        if id == "sheet.nest" {
+            self.nesting_panel = Some(nesting_panel::NestingPanel::default());
+            return;
+        }
         if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
             forms_prototype::start_source(self, id);
             return;
@@ -7347,6 +7355,7 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        nesting_panel::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());
