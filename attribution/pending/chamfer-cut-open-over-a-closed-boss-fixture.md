@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-cut-open-over-a-closed-boss-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a step with a boss over a hole from below and a hole across its chamfered foot, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
