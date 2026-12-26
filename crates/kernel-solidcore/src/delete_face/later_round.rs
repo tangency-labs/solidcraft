@@ -136,7 +136,8 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
             None => every.push(Later { faces, radius: r }),
         }
     }
-    if every.len() > 1 || every.first().is_some_and(|l| l.faces != first.faces) {
+    let others = every.len() > 1 || every.first().is_some_and(|l| l.faces != first.faces);
+    if others {
         // They go back in the order they were made in, where the timeline knows it.
         every.sort_by_key(|l| made_at(body, &l.faces));
         // One that ends in the selection in a face not told to be its corner stays on, and would be
@@ -148,12 +149,15 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
             .any(|(_, f)| !del.contains(&f) && !off(f) && !matches!(surf_of(rec, f), Some(Surf::Plane { .. })));
         if !left_on
             && let Some(Through::Healed(healed)) = alone(|| heal_with_rounds_off(body, rec, del, &every))?
-            && !ends_flat(&healed)
+            && !ends_anew(&healed)
         {
             return Ok(Some(Through::Healed(healed)));
         }
     }
-    heal_with_rounds_off(body, rec, del, &[first])
+    // This way the others stay on. Where one is then closed off beside a picked corner instead of
+    // running on into it, a piece of it is missing in a body that checks valid.
+    let healed = heal_with_rounds_off(body, rec, del, &[first])?;
+    Ok(healed.filter(|h| !(others && matches!(h, Through::Healed(b) if ends_anew(b)))))
 }
 
 /// Later rounds of one radius that end in the selection: their faces and the radius.
@@ -163,11 +167,11 @@ struct Later {
     radius: f64,
 }
 
-/// Whether `healed` has a flat face that comes from none of the body's: the end of a round put back
-/// that stops short of a corner it ran through.
-fn ends_flat(healed: &Body) -> bool {
+/// Whether `healed` has a flat or free-form face that comes from none of the body's: the end of a round
+/// that stops short of a corner it ran through, cut off flat or closed by a patch.
+fn ends_anew(healed: &Body) -> bool {
     let new = |f: usize| healed.history().is_some_and(|h| h.faces.get(f).is_some_and(|p| p.origins.is_empty()));
-    (0..healed.face_count()).any(|f| new(f) && matches!(surf_of(healed.record(), f), Some(Surf::Plane { .. })))
+    (0..healed.face_count()).any(|f| new(f) && matches!(surf_of(healed.record(), f), None | Some(Surf::Plane { .. })))
 }
 
 /// The timeline position of the last feature that made one of `faces` of `body`, where

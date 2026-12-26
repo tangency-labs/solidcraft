@@ -430,6 +430,32 @@ fn an_l_shaped_pockets_corner_rounds_between_two_later_rounds_are_not_built_wron
     assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
 }
 
+/// The same with other sizes and a fourth corner picked, which leaves only two sharp ones. The floor's
+/// round was left on along the inner corner, and closed off there 7.794 short of it: 16.718 mm³
+/// missing in a body that checked valid.
+#[test]
+fn an_l_shaped_pockets_floor_round_is_not_closed_off_short_of_its_inner_corner() {
+    let (w, h, a, b, r) = (60.181, 43.75, 23.049, 21.919, 7.794);
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 90.181, "width": 73.75, "height": 24.395, "body_name": "P"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [w, 0], [w, b], [a, b], [a, h], [0, h]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 14.395, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 0, 7], [w, 0, 7], [a, b, 7], [0, h, 7]], "radius": r}));
+    for (z, radius) in [(14.395, 2.314), (0.0, 2.667)] {
+        let edges = [[w / 2.0, 0.0, z], [w, b / 2.0, z], [41.615, b, z], [a, 32.8345, z], [a / 2.0, h, z], [0.0, h / 2.0, z]];
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": edges, "radius": radius}));
+    }
+    let before = volume(&mut s, "P");
+    // r (1 - 1/sqrt 2) off both walls
+    let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let picks = [[d, d, 7.0], [w - d, d, 7.0], [a + d, b + d, 7.0], [d, h - d, 7.0]];
+    let refused = s.execute("face.delete", &json!({"body": "P", "faces": picks})).unwrap_err().to_string();
+    assert!(refused.contains("the corner of a round made after it"), "{refused}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
 /// #40019: that part saved by the released 0.71.0, 2.721 mm³ short in one corner. Opened now, the
 /// rebuild says that it came out differently and keeps it as saved, and Undo shows it whole.
 #[test]
