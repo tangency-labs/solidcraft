@@ -2264,6 +2264,26 @@ pub fn loft_section_point(
     .map_err(argument_or_status)
 }
 
+/// [`loft_section_point`] for a point known no closer than `reach`, as where a guide rail
+/// followed along a polyline crosses the section: a vertex of the section within `reach` of the
+/// point found, along its piece, is the point (the kernel's
+/// `sweep::loft_sections::points::section_point_within`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite.
+pub fn loft_section_point_within(
+    section: &LoftSection,
+    point: [f64; 3],
+    reach: f64,
+) -> Result<Option<(LoftSectionPoint, f64)>> {
+    solidcore::sweep::loft_sections::points::section_point_within(
+        &kernel_section(section),
+        v3(point),
+        reach,
+    )
+    .map_err(argument_or_status)
+}
+
 /// What a loft end's arrows are drawn from, and the directions they stand in (the kernel's
 /// `sweep::loft_sections::handles`).
 pub use solidcore::sweep::loft_sections::handles::{

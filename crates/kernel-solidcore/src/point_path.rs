@@ -14,13 +14,14 @@
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
 use cad_geom::det::DetMath;
 use solidcore_record::brep;
-use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
+use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec3};
 use solidcraft_geom::bspline::{HPoint, segment};
 use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::op_values::SpaceLoftPoint;
 
 use crate::body::Body;
+use crate::build::PATH_CHORD;
 use crate::{KernelError, PathSeg, Result, SweepOptions};
 
 /// A sweep path through 3D sketch curves and its pieces: kernel-api's
@@ -47,11 +48,57 @@ pub fn piece_points(piece: &PointPiece) -> Vec<Vec3> {
         PointPiece::Spans(segs) => {
             let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
             for s in segs {
-                pts.extend(s.points_after_start(1e-2));
+                pts.extend(s.points_after_start(PATH_CHORD));
             }
             pts
         }
     }
+}
+
+/// How many chords a guide rail's curve is followed in at least ([`guide_rail_points`]).
+const RAIL_CHORDS: usize = 4;
+
+/// A guide rail's points: [`point_path_points`], but each curve in at least [`RAIL_CHORDS`]
+/// chords, and the point where one curve ends and the next begins twice. A rail is taken to meet a
+/// section as far off as its chords bulge from its curves, read from how the chords turn
+/// (`cad_geom::path::chord_bulges`), which a curve in one or two chords does not show; and a turn
+/// from one curve to the next, such as two lines at a slight angle, is no bend of either.
+pub fn guide_rail_points(path: &PointPath) -> Vec<Vec3> {
+    let mut rail: Vec<Vec3> = Vec::new();
+    for piece in &path.pieces {
+        let curves: Vec<Vec<Vec3>> = match piece {
+            PointPiece::Spans(segs) => segs.iter().map(rail_curve).collect(),
+            _ => vec![piece_points(piece)],
+        };
+        for curve in curves {
+            // The end of the curve before stands for this one's start.
+            match rail.last().copied() {
+                Some(end) => rail.extend(std::iter::once(end).chain(curve.into_iter().skip(1))),
+                None => rail = curve,
+            }
+        }
+    }
+    rail
+}
+
+/// A segment's points: a line's two ends, a curve in at least [`RAIL_CHORDS`] chords, each within
+/// [`PATH_CHORD`] of it. A curve that takes fewer is drawn finer until it has them (pinned by
+/// `a_rails_curve_drawn_in_more_chords_stays_within_them`); one that never does is straight to
+/// within a few nanometres, where any points of it do.
+fn rail_curve(s: &PathSeg) -> Vec<Vec3> {
+    // A quarter of the distance takes about twice the chords.
+    let finer = std::iter::successors(Some(PATH_CHORD), |tol| Some(tol / 4.0)).take(12);
+    let drawn = finer.map(|tol| s.points_after_start(tol)).find(|after| after.len() >= RAIL_CHORDS || is_line(s));
+    let after = drawn.unwrap_or_else(|| {
+        let inside = (1..RAIL_CHORDS).filter_map(|i| s.along(i as f64 / RAIL_CHORDS as f64)).map(|(p, _)| p);
+        inside.chain(std::iter::once(s.end())).collect()
+    });
+    std::iter::once(s.start()).chain(after).collect()
+}
+
+/// Whether the segment is a line (a sketch line on its plane too).
+fn is_line(seg: &PathSeg) -> bool {
+    matches!(seg, PathSeg::Line { .. } | PathSeg::Curve { seg: Seg2::Line { .. }, .. })
 }
 
 /// The piece's exact segments in the direction of travel: a spline of three or more fit points

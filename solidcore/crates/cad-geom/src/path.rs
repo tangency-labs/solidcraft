@@ -645,6 +645,69 @@ impl PathSpan {
     }
 }
 
+/// How far each chord of the polyline `points` may lie from the curve it follows, as the turns
+/// between the chords tell: 0 on straight lines and at the corners between them, which are the
+/// path itself, and at most `within`, what the polyline was drawn to
+/// ([`PathSpan::points_after_start`]).
+///
+/// A curve of even bend turning by an angle `t` from the middle of one chord to the middle of the
+/// next, `a` and `b` long, lies `t * l * l / (4 * (a + b))` off a chord `l` long. A turn that puts it
+/// more than twice `within` off is a corner, and tells nothing of the chords beside it. The bend of a
+/// curve changes along it, so a chord takes three times the most that its own turns and the next
+/// ones along the same curve tell. That covered every chord of 4000 random cubics followed in four
+/// chords or more (one or two chords cannot show an S-shaped curve's bends). Two lines that meet at
+/// a slight angle turn like a curve's chords, so a path's curves are asked for one by one.
+#[must_use]
+pub fn chord_bulges(points: &[Vec3], within: f64) -> Vec<f64> {
+    let chords: Vec<Vec3> = points
+        .iter()
+        .zip(points.iter().skip(1))
+        .map(|(a, b)| *b - *a)
+        .collect();
+    let turns: Vec<Option<f64>> = chords
+        .iter()
+        .zip(chords.iter().skip(1))
+        .map(|(a, b)| {
+            let turn = crate::det::atan2(
+                len3(cross3(*a, *b)),
+                crate::vector::dot((*a).into(), (*b).into()),
+            );
+            let (la, lb) = (len3(*a), len3(*b));
+            let bulge = turn * la.max(lb) * la.max(lb) / (4.0 * (la + lb));
+            (bulge <= 2.0 * within).then_some(bulge)
+        })
+        .collect();
+    let turn = |k: Option<usize>| k.and_then(|k| turns.get(k).copied().flatten());
+    (0..chords.len())
+        .map(|k| {
+            let (before, after) = (turn(k.checked_sub(1)), turn(Some(k)));
+            let most = [
+                before,
+                after,
+                before.and_then(|_| turn(k.checked_sub(2))),
+                after.and_then(|_| turn(k.checked_add(1))),
+            ];
+            let most = most.into_iter().flatten().fold(0.0, f64::max);
+            (3.0 * most).min(within)
+        })
+        .collect()
+}
+
+/// How far from where a curve crosses a plane its polyline may cross it, along the plane: the
+/// polyline's chord `a`..`b` crosses there and lies within `tol` of the curve
+/// ([`chord_bulges`]), so it is `tol` over the sine of the angle between the chord
+/// and the plane of normal `normal` (within the curve's own bend over that length). It stops at
+/// ten times `tol`, for a chord within 6 degrees of the plane and for one with no direction: the
+/// curve may then cross farther off, and is not found to, rather than any point of the plane being
+/// taken for the crossing.
+#[must_use]
+pub fn crossing_reach(tol: f64, a: Vec3, b: Vec3, normal: Vec3) -> f64 {
+    let square = unit3(b - a)
+        .zip(unit3(normal))
+        .map_or(0.0, |(d, n)| crate::vector::dot(n.into(), d.into()).abs());
+    tol / square.max(0.1)
+}
+
 /// Whether `path` runs square to `normal` all the way: at `samples + 1` evenly spaced stations of
 /// every span ([`PathSpan::along`]), its direction of travel is within `tol` (the sine of the
 /// angle) of square to the normal. `false` for an empty path, a zero normal, or a span that does
@@ -799,6 +862,116 @@ mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A polyline within 0.01 crosses a plane up to 0.01 away where its chord is square to it,
+    /// twice that at 30 degrees, and ten times at most: along the plane, or with no direction.
+    #[test]
+    fn a_slanted_chord_crosses_farther_along_the_plane() {
+        let up = Vec3::new(0.0, 0.0, 2.0);
+        let reach = |x: f64, z: f64| crossing_reach(0.01, Vec3::ZERO, Vec3::new(x, 0.0, z), up);
+        assert!((reach(0.0, -3.0) - 0.01).abs() < 1e-15);
+        assert!((reach(3.0_f64.sqrt(), 1.0) - 0.02).abs() < 1e-12);
+        for (x, z) in [(1.0, 0.0), (1.0, 1e-9), (0.0, 0.0)] {
+            assert!((reach(x, z) - 0.1).abs() < 1e-12, "{x} {z}");
+        }
+    }
+
+    /// Every chord of an arc's, an S-shaped cubic's and a 3D cubic's polyline is told at least the
+    /// distance its curve is really off it (measured on the curve), and no more than the 0.01 it was
+    /// drawn to. A finer polyline is told less: one 0.0001 off its arc at most 0.0003. Straight lines
+    /// are exact, on their own, across a corner, and beside an arc they meet at a corner or run into.
+    #[test]
+    fn a_polylines_turns_tell_how_far_its_curves_are_off_it() {
+        let v = Vec3::new;
+        let arc = |r: f64, angle: f64| PathSpan::Arc {
+            a: v(r, 0.0, 0.0),
+            center: Vec3::ZERO,
+            axis: v(0.0, 0.0, 1.0),
+            angle,
+        };
+        let cubic = |c: [Vec3; 4]| PathSpan::Bezier(SpaceBezier::cubic(c).unwrap());
+        let drawn = |s: &PathSpan| {
+            let mut points = vec![s.start()];
+            points.extend(s.points_after_start(0.01));
+            points
+        };
+        for (what, span, told) in [
+            ("an arc", arc(92.3, 0.9), 0.01),
+            ("a tight arc", arc(0.3, 2.0), 0.01),
+            ("a gentle arc", arc(3.0, 0.32), 0.01),
+            (
+                "an S",
+                cubic([
+                    v(0.0, 0.0, 0.0),
+                    v(3.0, 2.0, 0.0),
+                    v(6.0, -2.0, 0.0),
+                    v(9.0, 0.0, 0.0),
+                ]),
+                0.01,
+            ),
+            (
+                "a curve in space",
+                cubic([
+                    v(0.0, 0.0, 0.0),
+                    v(4.0, 3.0, 1.0),
+                    v(2.0, 6.0, 5.0),
+                    v(9.0, 1.0, 7.0),
+                ]),
+                0.01,
+            ),
+        ] {
+            let points = drawn(&span);
+            let bulges = chord_bulges(&points, 0.01);
+            assert_eq!(bulges.len() + 1, points.len(), "{what}");
+            let length = span.length().unwrap();
+            let fine: Vec<Vec3> = (0..=20_000)
+                .map(|i| span.along(f64::from(i) / 20_000.0).unwrap().0)
+                .collect();
+            for ((a, b), bulge) in points.iter().zip(points.iter().skip(1)).zip(&bulges) {
+                let (d, l) = (*b - *a, len3(*b - *a));
+                // The curve's points between the chord's ends, by how far they are from both.
+                let off = fine
+                    .iter()
+                    .filter(|p| len3(**p - *a) < l && len3(**p - *b) < l)
+                    .map(|p| len3(cross3(*p - *a, d)) / l)
+                    .fold(0.0, f64::max);
+                assert!(off > 0.0, "{what}, {length} long: no point over a chord");
+                assert!(
+                    off <= *bulge + 1e-9 && *bulge <= told,
+                    "{what}: {off} off a chord told {bulge}"
+                );
+            }
+        }
+        // The first arc in ten times the chords: 0.000097 off them, told no more than 0.0003.
+        let fine: Vec<Vec3> = (0..=310)
+            .map(|i| arc(92.3, 0.9).along(f64::from(i) / 310.0).unwrap().0)
+            .collect();
+        assert!(
+            chord_bulges(&fine, 0.01)
+                .iter()
+                .all(|b| *b > 9.7e-5 && *b < 3e-4)
+        );
+        assert_eq!(
+            chord_bulges(&[v(1.005, 0.0, 0.0), v(1.005, 0.0, 1.0)], 0.01),
+            [0.0]
+        );
+        let bent = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 0.0, 0.0),
+            v(20.0, 0.0, 0.0),
+            v(20.0, 5.0, 0.0),
+        ];
+        assert_eq!(chord_bulges(&bent, 0.01), [0.0; 3]);
+        // The arc from (92.3, 0, 0) going +y, after a line square to it and one running into it.
+        for from in [v(50.0, 0.0, 0.0), v(92.3, -40.0, 0.0)] {
+            let mut points = vec![from];
+            points.extend(drawn(&arc(92.3, 0.9)));
+            let bulges = chord_bulges(&points, 0.01);
+            assert_eq!(bulges.first(), Some(&0.0), "{from:?}");
+            assert!(bulges.iter().skip(1).all(|b| *b > 0.0097), "{from:?}");
+        }
+        assert!(chord_bulges(&[], 0.01).is_empty());
+    }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
     /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond

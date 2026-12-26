@@ -3344,7 +3344,8 @@ mod imp {
 
     /// The solidcore loft through `sections` (each a plane's origin and normal with its curves,
     /// paired as solidcore takes them) guided by 3…16 `rails` (each a polyline through every
-    /// section), as its record: capped into a solid, or an open skin. Its guided edges are
+    /// section; a point standing twice, [`crate::guide_rail_points`], counts once), as its record:
+    /// capped into a solid, or an open skin. Its guided edges are
     /// certified within 10⁻⁴ of the loft's size (at least 10⁻⁶, solidcore's relative tolerance),
     /// the rule the one or two rails' loft uses too; the rails pass through every section, so
     /// their points stand for the loft's.
@@ -3359,7 +3360,8 @@ mod imp {
         let rail_curves: Vec<SkinCurve> = rails
             .iter()
             .map(|r| {
-                let points: Vec<[f64; 3]> = r.iter().map(|p| [p.x, p.y, p.z]).collect();
+                let mut points: Vec<[f64; 3]> = r.iter().map(|p| [p.x, p.y, p.z]).collect();
+                points.dedup();
                 solidcore_ops::sweep::railed::polyline_rail(&points).map_err(|e| KernelError::Invalid(e.to_string()))
             })
             .collect::<Result<_>>()?;

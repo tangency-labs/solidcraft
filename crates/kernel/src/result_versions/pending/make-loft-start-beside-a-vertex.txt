@@ -1,0 +1,1 @@
+make: a loft whose rail or smooth start runs just beside a vertex of a section starts at the vertex, so its walls stay whole, and a guide rail's curve is followed in four chords or more (#17241)

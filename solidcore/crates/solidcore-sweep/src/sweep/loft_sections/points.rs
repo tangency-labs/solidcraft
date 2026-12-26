@@ -7,6 +7,7 @@
 //! | Rust                      | Upstream |
 //! |---------------------------|----------|
 //! | [`section_point_nearest`] | (none)   |
+//! | [`section_point_within`]  | (none)   |
 //! | [`profile_point`]         | (none)   |
 //! | [`profile_fraction`]      | (none)   |
 //! | [`paired_points`]         | (none)   |
@@ -15,8 +16,8 @@
 //! per piece or knot span.
 
 use super::{
-    match_loft_section_runs, nearest_closely, open::match_open_loft_sections, runs,
-    section_ends_meet, LoftSection, MatchedSection, SectionPoint, MIN_EDGE, OP,
+    length, length_to, match_loft_section_runs, nearest_closely, open::match_open_loft_sections,
+    runs, section_ends_meet, LoftSection, MatchedSection, SectionPoint, MIN_EDGE, OP,
 };
 use crate::error::{Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3};
@@ -66,6 +67,46 @@ pub fn section_point_nearest(
             (gap * gap + height * height).sqrt(),
         )
     }))
+}
+
+/// [`section_point_nearest`] for a point known no closer than `reach`, as where a guide rail
+/// followed along a polyline crosses a section: the end of its piece where the point found lies
+/// within `reach` of it along the piece (the nearer of the two), so a rail drawn through a
+/// section's vertex meets the section at that vertex, not a few micrometres beside it (#17241).
+/// The distance is that of the point found. Pinned by
+/// `a_point_within_the_reach_of_a_vertex_is_that_vertex`.
+///
+/// # Errors
+/// `InvalidInput` for a point that is not finite or a `reach` that is not a number.
+pub fn section_point_within(
+    section: &LoftSection,
+    point: Vec3,
+    reach: f64,
+) -> Result<Option<(SectionPoint, f64)>> {
+    if reach.is_nan() {
+        return Err(not_finite());
+    }
+    let Some((found, gap)) = section_point_nearest(section, point)? else {
+        return Ok(None);
+    };
+    let fraction = section.segs.get(found.piece).map_or(found.fraction, |s| {
+        let before = length_to(s, found.fraction);
+        let after = length(s) - before;
+        if before.min(after) > reach {
+            found.fraction
+        } else if before <= after {
+            0.0
+        } else {
+            1.0
+        }
+    });
+    Ok(Some((
+        SectionPoint {
+            piece: found.piece,
+            fraction,
+        },
+        gap,
+    )))
 }
 
 /// The piece and its own parameter of `fraction` of a curve drawn as `n` pieces of equal share:

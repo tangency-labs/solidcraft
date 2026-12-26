@@ -390,7 +390,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => at,
             };
             // The hold line as the points the round meets `a` along, from the feature's frame.
-            let mut line = super::rail_polylines_within(doc, st, std::slice::from_ref(line), f.component, near, HOLD_LINE_CHORD)?
+            let mut line = super::rail_polylines_within(doc, st, std::slice::from_ref(line), f.component, near, Some(HOLD_LINE_CHORD))?
                 .into_iter()
                 .next()
                 .unwrap_or_default();

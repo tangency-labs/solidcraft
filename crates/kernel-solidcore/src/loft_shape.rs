@@ -267,6 +267,15 @@ pub fn loft_section_point(plane: &Plane, segs: &[Seg2], point: Vec3) -> Result<O
     Ok(found.map(|(p, d)| (LoftPoint { piece: p.piece, fraction: p.fraction }, d)))
 }
 
+/// The point of a loft section nearest `point`, a point known no closer than `reach`: a vertex of
+/// the section that near the point found, along its piece, is the point (solidcore's
+/// `solidcore_ops::sweep::loft_section_point_within`).
+pub(crate) fn loft_section_point_within(plane: &Plane, segs: &[Seg2], point: Vec3, reach: f64) -> Result<Option<LoftPoint>> {
+    let section = solidcore_ops::sweep::LoftSection { plane: *plane, segs: segs.to_vec() };
+    let found = solidcore_ops::sweep::loft_section_point_within(&section, point.into(), reach).map_err(|e| query_error("loft section point", e))?;
+    Ok(found.map(|(p, _)| LoftPoint { piece: p.piece, fraction: p.fraction }))
+}
+
 /// The length along a loft section's outline polyline `points` at each of its points, from 0 at
 /// the first, and whether it closes (solidcore's `solidcore_ops::sweep::loft_outline_lengths`).
 pub fn loft_outline_lengths(points: &[Vec3]) -> (Vec<f64>, bool) {

@@ -113,6 +113,12 @@ const SAME_SHARE: f64 = 1e-9;
 /// `SM_ZONE_TOL_3D`): two lone vertices that would land closer than this to each other pair, and
 /// cuts of one segment are kept at least this far apart and from its ends where it has room.
 const MIN_EDGE: f64 = 1e-5;
+/// How near a vertex of a smooth closed section its start is taken as that vertex, as a share of
+/// the section's length (`started_at`). Any start does for such a section, while one cut just
+/// beside a vertex leaves a piece a few micrometres long: a knot span so short that the skin's
+/// derivatives jump across it, which splits the wall there into strips and can leave the solid
+/// open (#17241). Pinned by `a_start_just_beside_a_vertex_is_that_vertex`.
+const START_SHARE: f64 = 1e-4;
 /// How close a curved segment's parameter is found for a length along it, as a share of the
 /// segment's length ([`param_at`]).
 const LENGTH_TOL: f64 = 1e-12;
@@ -4544,15 +4550,17 @@ fn nearest_place(l: &Traced, q: Vec2) -> Option<(usize, f64)> {
 }
 
 /// The closed loop `l` started at the parameter `t` of its segment `e`: cut there unless it is
-/// a vertex (or within [`MIN_EDGE`] of one along the loop); the start is a feature of its own.
+/// a vertex (or within [`START_SHARE`] of the loop's length of one along it, and never less than
+/// [`MIN_EDGE`]); the start is a feature of its own.
 fn started_at(l: &Traced, e: usize, t: f64) -> Option<Traced> {
     let n = l.segs.len();
-    // A point within the zone tolerance of a vertex is that vertex.
     let seg = l.segs.get(e)?;
     let (along, whole) = (length_to(seg, t), length(seg));
-    let t = if along < MIN_EDGE {
+    let reach = MIN_EDGE.max(START_SHARE * l.segs.iter().map(length).sum::<f64>());
+    // The nearer end of a piece within the reach of both.
+    let t = if along < reach && along <= whole - along {
         0.0
-    } else if whole - along < MIN_EDGE {
+    } else if whole - along < reach {
         1.0
     } else {
         t
@@ -6253,6 +6261,117 @@ mod tests {
                 "{was:?} turned to {now:?}"
             );
         }
+    }
+
+    /// Two smooth closed splines through eight points each, the second turned so that its start
+    /// rule's point lies `off` along it from its own vertex, before it or after it: with a rail
+    /// through the first's start and that point, and with the start nearest the first's alone.
+    /// Within [`START_SHARE`] of the loop's length the start is the vertex, so both sections keep
+    /// their eight pieces and none is shorter than the spline's own; ten times farther the start
+    /// is a cut of its own (#17241: a piece 0.00009 mm long left the loft open).
+    #[test]
+    fn a_start_just_beside_a_vertex_is_that_vertex() {
+        let ring = |r: f64, turn: f64| -> Vec<Seg2> {
+            let at_fit = |i: usize| from_angle(turn + PI / 4.0 * i as f64) * r;
+            let slope = |i: usize| (at_fit(i + 1) - at_fit(i + 7)) * 0.5;
+            (0..8)
+                .map(|i| Seg2::Cubic {
+                    p0: at_fit(i),
+                    p1: at_fit(i) + slope(i) * (1.0 / 3.0),
+                    p2: at_fit(i + 1) - slope(i + 1) * (1.0 / 3.0),
+                    p3: at_fit(i + 1),
+                })
+                .collect()
+        };
+        let joins = vec![vec![true; 8]; 2];
+        let shortest = |m: &LoftMatch| {
+            m.sections
+                .iter()
+                .flat_map(|s| s.segs.iter().map(length))
+                .fold(f64::INFINITY, f64::min)
+        };
+        for off in [2e-5, 1e-4, 1e-3, 4e-3] {
+            for side in [1.0, -1.0] {
+                // The loops are 63 and 88 mm long: the reach on the second is 0.0088 mm.
+                let given = [
+                    at(0.0, ring(10.0, 0.0)),
+                    at(20.0, ring(14.0, side * off / 14.0)),
+                ];
+                let (point, _) =
+                    points::section_point_nearest(&given[1], Vec3::new(14.0, 0.0, 20.0))
+                        .unwrap()
+                        .unwrap();
+                let start = SectionPoint {
+                    piece: 0,
+                    fraction: 0.0,
+                };
+                for rails in [vec![vec![start, point]], Vec::new()] {
+                    let m = match_loft_section_runs(&given, &joins, &[], &rails, 1000).unwrap();
+                    sound(&m.sections);
+                    let counts: Vec<usize> = m.sections.iter().map(|s| s.segs.len()).collect();
+                    assert_eq!(
+                        counts,
+                        [8, 8],
+                        "{off} on side {side}, {} rails",
+                        rails.len()
+                    );
+                    assert!(shortest(&m) > 7.0, "{off} on side {side}: {}", shortest(&m));
+                }
+            }
+        }
+        let given = [at(0.0, ring(10.0, 0.0)), at(20.0, ring(14.0, 0.1 / 14.0))];
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 1000).unwrap();
+        sound(&m.sections);
+        assert!((shortest(&m) - 0.1).abs() < 0.03, "{}", shortest(&m));
+    }
+
+    /// A point within the reach of a piece's end is that end, on either side of a vertex and to
+    /// the nearer end of a piece shorter than the reach; farther off it stays where it is.
+    #[test]
+    fn a_point_within_the_reach_of_a_vertex_is_that_vertex() {
+        let square = at(
+            5.0,
+            poly(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+        );
+        let found = |x: f64, y: f64, reach: f64| {
+            points::section_point_within(&square, Vec3::new(x, y, 5.0), reach)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            found(10.0, 0.009, 0.01).0,
+            SectionPoint {
+                piece: 1,
+                fraction: 0.0
+            }
+        );
+        assert_eq!(
+            found(9.991, 0.0, 0.01).0,
+            SectionPoint {
+                piece: 0,
+                fraction: 1.0
+            }
+        );
+        let (away, gap) = found(9.98, -0.5, 0.01);
+        assert_eq!(away.piece, 0);
+        assert!((away.fraction - 0.998).abs() < 1e-12 && (gap - 0.5).abs() < 1e-12);
+        // Past the middle of a piece whose both ends are within the reach.
+        assert_eq!(
+            found(6.0, 0.0, 20.0).0,
+            SectionPoint {
+                piece: 0,
+                fraction: 1.0
+            }
+        );
+        assert_eq!(
+            found(4.0, 0.0, 20.0).0,
+            SectionPoint {
+                piece: 0,
+                fraction: 0.0
+            }
+        );
+        let nowhere = points::section_point_within(&square, Vec3::new(4.0, 0.0, 5.0), f64::NAN);
+        assert!(nowhere.is_err(), "{nowhere:?}");
     }
 
     /// A 60 x 30 rectangle on z = 0 and a closed spline of five smooth cubic spans (one drawn

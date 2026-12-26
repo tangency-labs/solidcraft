@@ -26652,9 +26652,11 @@ pub(crate) fn sweep_control(
     orientation: &crate::SweepOrientation,
     twist: &Option<crate::Expr>,
     scale: &Option<crate::Expr>,
-    rails: Vec<Vec<Vec3>>,
+    mut rails: Vec<Vec<Vec3>>,
     rail_fit: crate::RailFit,
 ) -> Result<kernel::SweepOptions> {
+    // As many stations as its rails have points, each once ([`kernel::guide_rail_points`]).
+    rails.iter_mut().for_each(Vec::dedup);
     let orientation = match *orientation {
         crate::SweepOrientation::Perpendicular => kernel::SweepOrientation::Perpendicular,
         crate::SweepOrientation::Parallel => kernel::SweepOrientation::Parallel,
@@ -26691,17 +26693,18 @@ pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) ->
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
 /// nearest `start` (the start of the path, the loft's first section).
 pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
-    rail_polylines_within(doc, st, rails, consumer, start, 1e-2)
+    rail_polylines_within(doc, st, rails, consumer, start, None)
 }
 
-/// [`rail_polylines`], each planar curve within `chord` (mm) of the lines between its points.
+/// [`rail_polylines`], or with a `chord` (mm) plain polylines, each point once and each planar curve within it of the
+/// lines between its points: a line that is only followed meets no section, so its bends need not show.
 pub(crate) fn rail_polylines_within(
     doc: &Document,
     st: &ModelState,
     rails: &[crate::SweepRail],
     consumer: u64,
     start: Vec3,
-    chord: f64,
+    chord: Option<f64>,
 ) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
@@ -26723,14 +26726,18 @@ pub(crate) fn rail_polylines_within(
                 let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
-            match path_points(&curves, start)? {
-                Some(path) => Ok(kernel::point_path_points(&path)),
-                None => {
-                    let segs = path_segments_at(&curves, start, None)?;
+            let path = path_points(&curves, start)?;
+            let segments = || path_segments_at(&curves, start, None);
+            Ok(match (path, chord) {
+                (Some(path), None) => kernel::guide_rail_points(&path),
+                (None, None) => kernel::guide_rail_points(&kernel::PointPath { pieces: vec![kernel::PointPiece::Spans(segments()?)] }),
+                (Some(path), Some(_)) => kernel::point_path_points(&path),
+                (None, Some(chord)) => {
+                    let segs = segments()?;
                     let from = segs.first().map(kernel::PathSeg::start);
-                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+                    from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect()
                 }
-            }
+            })
         })
         .collect()
 }

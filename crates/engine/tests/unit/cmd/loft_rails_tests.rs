@@ -120,6 +120,63 @@ fn a_railed_loft_refuses_an_end_angle() {
     assert!(s.model.state().bodies.is_empty());
 }
 
+/// Three closed splines along a rail that passes the middle one's first point within a rounding to
+/// 0.001 mm, as the sketches of #17241 do: refused as "SMLib's result is not a closed solid"
+/// before. The loft is one wall between two ends, stands in a tilted place away from the origin as
+/// it does upright, and is modelled on: what a slot through its wall takes off and what it leaves
+/// make the whole, and the slotted part comes back closed from its STEP file.
+#[test]
+fn a_loft_of_splined_rings_along_a_rail_beside_their_points_is_slotted() {
+    let made = |tilted: bool, y: f64, z: f64, slot: Option<&str>| {
+        // The frame's axes are exact thirds.
+        let axes = if tilted { [[2.0, -2.0, 1.0], [1.0, 2.0, 2.0], [-2.0, -1.0, 2.0]] } else { [[3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0]] };
+        let to = |v: [f64; 3]| [0, 1, 2].map(|k| (axes[0][k] * v[0] + axes[1][k] * v[1] + axes[2][k] * v[2]) / 3.0);
+        let at = |v: [f64; 3]| {
+            let p = to(v);
+            if tilted { [p[0] + 140.0, p[1] - 60.0, p[2] + 35.0] } else { p }
+        };
+        let mut s = crate::session();
+        let mut sketch = |name: &str, origin: [f64; 3], x: [f64; 3], up: [f64; 3], cmd: &str, p: Value| {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": at(origin), "x_dir": to(x), "y_dir": to(up)}}));
+            run(&mut s, cmd, p);
+            run(&mut s, "sketch.finish", json!({}));
+        };
+        let (right, along, up) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let spline = "sketch.spline.fit_point";
+        sketch("Ring1", [0.0; 3], right, up, spline, json!({"points": [[0, 4.5], [-5, 0], [0, -3.5], [5, 0]], "periodic": true}));
+        let middle = json!([[0, z], [-7, 6.2], [-6.85, 0], [-4.4, -4.3], [0, -6.7], [5.1, -3.75], [6.85, 0], [6.4, 9.2]]);
+        sketch("Ring2", [0.0, y, 0.0], right, up, spline, json!({"points": middle, "periodic": true}));
+        sketch("Ring3", [0.0, 72.5, 0.0], right, up, spline, json!({"points": [[0, 7.5], [-2.05, 0], [0, -5.65], [2.05, 0]], "periodic": true}));
+        sketch("Lead", [0.0; 3], along, up, spline, json!({"points": [[0, 4.5], [11.5, 9.5], [16, 15.8], [31, 17], [72.5, 7.5]]}));
+        if slot.is_some() {
+            sketch("Slot", [0.0, 0.0, -20.0], right, along, "sketch.rectangle.two_point", json!({"p0": [-1.5, 20], "p1": [1.5, 45]}));
+        }
+        let sections = json!([{"sketch": "Ring1"}, {"sketch": "Ring2"}, {"sketch": "Ring3"}]);
+        run(&mut s, "solid.loft", json!({"sections": sections, "rails": [{"sketch": "Lead", "curves": ["s1"]}], "body_name": "Horn"}));
+        if let Some(operation) = slot {
+            run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 60, "operation": operation, "bodies": ["Horn"]}));
+        }
+        s
+    };
+    // Where along the rail the middle ring stands, and the rail's height there.
+    for (y, z) in [(52.0, 12.617), (53.5, 12.264)] {
+        let upright = measure(&made(false, y, z, None), "Horn").volume;
+        let mut horn = made(true, y, z, None);
+        assert_eq!(face_names(&mut horn, "Horn").len(), 3, "{y}");
+        let whole = measure(&horn, "Horn").volume;
+        assert!((whole - upright).abs() < 1e-7 * whole, "{y}: {whole} tilted, {upright} upright");
+        let slotted = made(true, y, z, Some("cut"));
+        let (left, taken) = (measure(&slotted, "Horn").volume, measure(&made(true, y, z, Some("intersect")), "Horn").volume);
+        assert!(taken > 0.05 * whole && (left + taken - whole).abs() < 1e-7 * whole, "{y}: {left} and {taken} of {whole}");
+        let state = slotted.world_state().unwrap();
+        let text = solidcraft_kernel::step_export(&[&state.body("Horn").unwrap().body], "horn").unwrap();
+        let back = solidcraft_kernel::step_import(&text).unwrap();
+        assert!(back.bodies.len() == 1 && back.bodies[0].closed, "{y}: {:?}", back.warnings);
+        let volume = solidcraft_kernel::measure(&back.bodies[0].body).unwrap().volume;
+        assert!((volume - left).abs() < 1e-7 * left, "{y}: {volume} read back, {left} written");
+    }
+}
+
 /// A sheet lofted between the two lines with the arc rail from one end: the lines between grow
 /// about their middles, 2r long; area 2∫r dz.
 #[test]
