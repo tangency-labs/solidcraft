@@ -2,7 +2,7 @@
 //! to hide and show it, and its menu edits or deletes it. In the viewport, a planar face's menu
 //! starts a section on it (or adds its plane), and a cut face's menu edits or turns off its plane.
 
-use egui::pos2;
+use egui::{pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -720,8 +720,10 @@ fn section_view_on_a_face_starts_a_section_on_its_plane() {
     let preview = crate::viewport::section_planes(&h.app);
     let [cut] = preview[..] else { panic!("one plane: {preview:?}") };
     assert!((cut.normal - cad_values::Vec3::Z).len() < 1e-9 && (cut.origin.z - 20.0).abs() < 1e-9, "the top face's outward plane: {cut:?}");
-    // The arrow dragged down into the box: a positive distance, the cut where it was let go.
-    h.step(&json!({"drag": [{"handle": "arrow"}, {"world": [20, 15, 12]}]})).unwrap();
+    // The arrow dragged down into the box, by 8 mm as the view shows them: a positive distance.
+    let ([x0, y0], [x1, y1]) = (h.at(&json!({"world": [20, 15, 20]})).unwrap(), h.at(&json!({"world": [20, 15, 12]})).unwrap());
+    let tip = crate::scenario::handle_at("arrow").expect("the arrow");
+    h.step(&json!({"drag": [[tip.x, tip.y], [f64::from(tip.x) + x1 - x0, f64::from(tip.y) + y1 - y0]]})).unwrap();
     h.frames(2);
     let (offset, ..) = section_dialog(&h);
     let dragged = crate::length_input::eval(&h.app.session.doc, &offset, solidcraft_engine::doc::expr::Kind::Length).unwrap();
@@ -1986,4 +1988,290 @@ fn section_follow_binds_a_multi_reference_cut_to_the_picked_occurrence() {
     assert_eq!(a.support.path, [part["occurrence"].as_u64().unwrap()]);
     assert!((only_cut(&h).0.z - 18.).abs() < 1e-8);
     assert_eq!(h.app.session.doc.occurrences, poses);
+}
+
+/// A 60 x 40 x 30 box cut at X = 20, in the open Section Analysis dialog at Distance -20 mm: 0.25 mm
+/// a pixel at the cut, seen `degrees` off the straight view at it, in a parallel or a perspective view.
+fn section_seen(degrees: f64, perspective: bool) -> Harness {
+    let mut h = harness();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 30})).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
+    h.app.start("inspect.section");
+    set_offset(&mut h, "-20 mm");
+    look(&mut h, degrees, perspective);
+    h
+}
+
+fn look(h: &mut Harness, degrees: f64, perspective: bool) {
+    use cad_geom::det::DetMath;
+    let (s, c) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+    let cut = cad_values::Vec3::new(20.0, 20.0, 15.0);
+    let mut cam = h.app.cam.looking_from(cad_values::Vec3::new(c, -s * 0.8, s * 0.6));
+    (cam.target, cam.distance, cam.fov) = (cut, 150.0, if perspective { 0.7 } else { 0.0 });
+    h.app.cam = cam;
+    h.frames(3);
+    h.app.cam.distance *= 0.25 / pixel(h);
+    h.frames(3);
+    // Screen points are f32: near x = 640 they are 6e-5 apart, of the 4 a millimetre covers.
+    assert!((pixel(h) - 0.25).abs() < 2e-5, "{} mm a pixel", pixel(h));
+}
+
+/// The length one pixel covers at the cut.
+fn pixel(h: &Harness) -> f64 {
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    crate::gizmo::mm_per_px(&proj, cad_values::Vec3::new(20.0, 20.0, 15.0)).unwrap()
+}
+
+fn distance_text(h: &Harness) -> String {
+    section_dialog(h).0
+}
+
+fn millimetres(h: &Harness, text: &str) -> f64 {
+    crate::length_input::eval(&h.app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length).unwrap()
+}
+
+fn button(h: &mut Harness, at: egui::Pos2, pressed: bool) {
+    let event = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    h.frame_with(vec![egui::Event::PointerMoved(at)]);
+    h.frame_with(vec![event]);
+}
+
+/// Moves the pointer to `at`, off the grid with `free` (Ctrl held).
+fn move_to(h: &mut Harness, at: egui::Pos2, free: bool) {
+    let modifiers = if free { egui::Modifiers::CTRL } else { Default::default() };
+    h.frame_with_modifiers(vec![egui::Event::PointerMoved(at)], modifiers);
+}
+
+/// Up and to the left, the way an arrow that points at the viewer is drawn, as Move's are.
+const UP_LEFT: egui::Vec2 = egui::Vec2::new(-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2);
+
+/// Looking straight at a cut, its Distance arrow is a short one up and to the left: dragging it
+/// 100 pixels that way at 0.25 mm a pixel makes Distance 25 mm larger, in both projections. It was
+/// a dot; in perspective the second pixel took the cut to the eye.
+#[test]
+fn a_section_moves_while_looking_straight_at_it() {
+    for perspective in [false, true] {
+        for degrees in [0.0, 5.0, 180.0] {
+            for free in [false, true] {
+                let mut h = section_seen(degrees, perspective);
+                let base = h.at(&json!({"world": [0, 20, 15]})).unwrap();
+                let tip = crate::scenario::handle_at("arrow").expect("the arrow");
+                let drawn = tip - pos2(base[0] as f32, base[1] as f32);
+                assert!((drawn.normalized() - UP_LEFT).length() < 1e-3 && drawn.length() > 40.0, "{degrees} degrees: {drawn:?}");
+                button(&mut h, tip, true);
+                for k in 1..=20 {
+                    move_to(&mut h, tip + UP_LEFT * (k as f32 * 5.0), free);
+                    assert_eq!(crate::scenario::handle_at("arrow"), Some(tip), "the arrow stays as it was pressed");
+                }
+                button(&mut h, tip + UP_LEFT * 100.0, false);
+                let moved = millimetres(&h, &distance_text(&h)) + 20.0;
+                assert!((moved - 25.0).abs() < 1e-2, "perspective {perspective}, {degrees} degrees, free {free}: moved {moved}");
+            }
+        }
+    }
+}
+
+/// From straight at the cut to square to the arrow, one pixel of a drag never takes the cut
+/// further than 6 pixels cover, however the arrow's length changes on the way: 80 and more
+/// before, near the straight view. The first pixel is no exception with the press up to 10 pixels
+/// beside the tip, whose way to the tip the drag used to add.
+#[test]
+fn no_pixel_of_a_section_drag_is_worth_more_than_six() {
+    for perspective in [false, true] {
+        let mut h = section_seen(0.0, perspective);
+        for degrees in [0.0, 1.0, 5.0, 9.5, 10.5, 15.0, 30.0, 54.7, 90.0] {
+            for beside in [vec2(0.0, 0.0), vec2(9.5, 0.0), vec2(-6.0, 7.5)] {
+                for back in [false, true] {
+                    set_offset(&mut h, "-20 mm");
+                    look(&mut h, degrees, perspective);
+                    let tip = crate::scenario::handle_at("arrow").expect("the arrow");
+                    let base = h.at(&json!({"world": [0, 20, 15]})).unwrap();
+                    let way = (tip - pos2(base[0] as f32, base[1] as f32)).normalized() * if back { -1.0 } else { 1.0 };
+                    let press = tip + beside;
+                    button(&mut h, press, true);
+                    let mut last = millimetres(&h, &distance_text(&h));
+                    assert_eq!(last, -20.0, "the press alone changes nothing");
+                    let mut most = 0.0_f64;
+                    for k in 1..=40 {
+                        move_to(&mut h, press + way * k as f32, true);
+                        let now = millimetres(&h, &distance_text(&h));
+                        most = most.max((now - last).abs());
+                        last = now;
+                    }
+                    button(&mut h, press + way * 40.0, false);
+                    let case = format!("perspective {perspective}, {degrees} degrees, {beside:?} beside the tip, back {back}");
+                    assert!(most <= 6.0 * 0.25 + 1e-2, "{case}: a pixel took the cut {most} mm");
+                    assert!((last + 20.0).abs() > 0.5 * 40.0 * 0.25, "{case}: 40 pixels took the cut only to {last}");
+                }
+            }
+        }
+    }
+}
+
+/// Seen from the side, the arrow's end stays as far from the pointer as it was pressed, in
+/// perspective too, and 60 pixels along it in the isometric view are 13 mm on the grid, as before.
+#[test]
+fn a_section_arrow_seen_from_the_side_stays_with_the_pointer() {
+    for perspective in [false, true] {
+        for degrees in [20.0, 54.7, 90.0] {
+            let mut h = section_seen(degrees, perspective);
+            let tip = crate::scenario::handle_at("arrow").expect("the arrow");
+            let base = h.at(&json!({"world": [0, 20, 15]})).unwrap();
+            let way = (tip - pos2(base[0] as f32, base[1] as f32)).normalized();
+            let press = tip + vec2(4.0, -3.0);
+            button(&mut h, press, true);
+            for k in 1..=30 {
+                move_to(&mut h, press + way * k as f32, true);
+            }
+            let end = crate::scenario::handle_at("arrow").expect("the arrow");
+            assert!((end - (tip + way * 30.0)).length() < 0.1, "perspective {perspective}, {degrees} degrees: {end:?} for {:?}", tip + way * 30.0);
+            button(&mut h, press + way * 30.0, false);
+        }
+    }
+    let mut h = section_seen(0.0, false);
+    h.app.cam = h.app.cam.looking_from(cad_values::Vec3::new(1.0, -1.0, 1.0));
+    (h.app.cam.target, h.app.cam.distance) = (cad_values::Vec3::new(30.0, 20.0, 15.0), 150.0);
+    h.frames(3);
+    let tip = crate::scenario::handle_at("arrow").expect("the arrow");
+    let base = h.at(&json!({"world": [0, 20, 15]})).unwrap();
+    let way = (tip - pos2(base[0] as f32, base[1] as f32)).normalized();
+    button(&mut h, tip, true);
+    for k in 1..=12 {
+        move_to(&mut h, tip + way * (5.0 * k as f32), false);
+    }
+    button(&mut h, tip + way * 60.0, false);
+    assert_eq!(millimetres(&h, &distance_text(&h)), -33.0, "{}", distance_text(&h));
+}
+
+/// A press beside the tip without movement leaves Distance as it was typed, and so does a drag
+/// back to where it began, off the grid too. One drag is one Undo step of the dialog.
+#[test]
+fn a_section_drag_back_to_its_start_gives_the_distance_typed() {
+    for (degrees, perspective) in [(0.0, false), (0.0, true), (1.0, true), (54.7, false), (54.7, true)] {
+        let mut h = section_seen(degrees, perspective);
+        set_offset(&mut h, "-20.37 mm + 1/8 mm");
+        h.frames(3);
+        let press = crate::scenario::handle_at("arrow").expect("the arrow") + vec2(7.0, 6.0);
+        button(&mut h, press, true);
+        h.frames(3);
+        assert_eq!(distance_text(&h), "-20.37 mm + 1/8 mm", "{degrees} degrees: the press alone");
+        for free in [false, true] {
+            move_to(&mut h, press + vec2(-60.0, -40.0), free);
+            assert_ne!(distance_text(&h), "-20.37 mm + 1/8 mm", "{degrees} degrees: the drag moves the cut");
+            move_to(&mut h, press, free);
+            assert_eq!(distance_text(&h), "-20.37 mm + 1/8 mm", "{degrees} degrees, free {free}: back at the press");
+        }
+        for k in 1..=10 {
+            move_to(&mut h, press + vec2(-6.0, -4.0) * k as f32, false);
+        }
+        button(&mut h, press + vec2(-60.0, -40.0), false);
+        h.frames(2);
+        assert_ne!(distance_text(&h), "-20.37 mm + 1/8 mm");
+        h.step(&json!({"key": "Z", "cmd": true})).unwrap();
+        h.frames(2);
+        assert_eq!(distance_text(&h), "-20.37 mm + 1/8 mm", "{degrees} degrees: one Undo takes the drag back");
+        assert!(h.app.dialog.is_some() && !h.app.session.doc.features.is_empty(), "and nothing else");
+    }
+}
+
+/// A slice's thickness arrow goes the same way: a wall follows the pointer, from straight ahead as
+/// from the side, so 40 pixels at 0.25 mm add twice 10 mm. Nothing jumps at the press, which the
+/// arrow used to take for the wall's place, and back at the start the thickness is the one typed.
+#[test]
+fn a_slices_thickness_is_dragged_from_straight_ahead() {
+    let thickness = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Section { thickness, .. }) => thickness.clone(),
+        kind => panic!("the section dialog: {kind:?}"),
+    };
+    for perspective in [false, true] {
+        for degrees in [0.0, 1.0, 90.0] {
+            let mut h = section_seen(degrees, perspective);
+            if let Some(crate::dialogs::Kind::Section { slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                (*slice, *thickness) = (true, "6.5 mm".into());
+            }
+            h.frames(3);
+            let case = format!("perspective {perspective}, {degrees} degrees");
+            let distance = distance_text(&h);
+            let end = crate::scenario::handle_at("arrow_thickness").expect("the thickness arrow");
+            let centre = h.at(&json!({"world": [20, 20, 15]})).unwrap();
+            // The end is beside the wall's own place: the arrow runs beside the Distance arrow.
+            let way = if degrees < 10.0 { UP_LEFT } else { vec2((end.x - centre[0] as f32).signum(), 0.0) };
+            let press = end - way * 3.0;
+            button(&mut h, press, true);
+            h.frames(2);
+            assert_eq!(thickness(&h), "6.5 mm", "{case}: the press alone");
+            move_to(&mut h, press + way, true);
+            let one = millimetres(&h, &thickness(&h)) - 6.5;
+            assert!((one - 0.5).abs() < 0.03, "{case}: one pixel out adds {one}");
+            move_to(&mut h, press + way * 40.0, true);
+            let out = millimetres(&h, &thickness(&h)) - 6.5;
+            assert!((out - 20.0).abs() < 0.5, "{case}: 40 pixels out add {out}");
+            move_to(&mut h, press - way * 100.0, true);
+            assert_eq!(millimetres(&h, &thickness(&h)), 0.0, "{case}: never below zero");
+            move_to(&mut h, press, true);
+            assert_eq!(thickness(&h), "6.5 mm", "{case}: back at the press");
+            button(&mut h, press, false);
+            assert_eq!(distance_text(&h), distance, "{case}: the cut stays");
+            if degrees > 10.0 {
+                continue;
+            }
+            // Straight ahead, the rings' centre beside both arrows still takes its own press.
+            let centre = pos2(centre[0] as f32, centre[1] as f32);
+            button(&mut h, centre, true);
+            for k in 1..=5 {
+                move_to(&mut h, centre + vec2(4.0, 4.0) * k as f32, true);
+            }
+            button(&mut h, centre + vec2(20.0, 20.0), false);
+            assert_eq!((distance_text(&h), thickness(&h)), (distance, "6.5 mm".into()), "{case}: a drag on the rings' centre");
+            assert!(h.app.dialog.as_ref().is_some_and(|d| d.extra.contains_key("pivot")), "{case}: the centre moves");
+        }
+    }
+}
+
+/// A press that comes in one frame with the pointer's move, as a finger's does, takes the thickness
+/// arrow where it lands on it. On the rings' centre beside the arrow it never does, whether the
+/// pointer was on the arrow before or not: only the place of the press counts.
+#[test]
+fn a_slices_thickness_arrow_takes_a_press_by_where_it_lands() {
+    let thickness = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Section { thickness, .. }) => thickness.clone(),
+        kind => panic!("the section dialog: {kind:?}"),
+    };
+    // The pointer is at the first place, then goes to the second with the button down, and on by
+    // 40 pixels at 0.25 mm. The end it takes moves its wall, so the slab grows by twice that.
+    let drag = |h: &mut Harness, from: egui::Pos2, to: egui::Pos2, way: egui::Vec2| {
+        move_to(h, from, false);
+        h.frames(2);
+        let press = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(to), press]);
+        for k in 1..=10 {
+            move_to(h, to + way * 4.0 * k as f32, true);
+        }
+        let grown = millimetres(h, &thickness(h)) - 6.5;
+        button(h, to + way * 40.0, false);
+        grown
+    };
+    for (degrees, perspective) in [(0.0, false), (0.0, true), (90.0, false)] {
+        let sliced = || {
+            let mut h = section_seen(degrees, perspective);
+            if let Some(crate::dialogs::Kind::Section { slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                (*slice, *thickness) = (true, "6.5 mm".into());
+            }
+            h.frames(3);
+            let end = crate::scenario::handle_at("arrow_thickness").expect("the thickness arrow");
+            let centre = h.at(&json!({"world": [20, 20, 15]})).unwrap();
+            (h, end, pos2(centre[0] as f32, centre[1] as f32))
+        };
+        let case = format!("perspective {perspective}, {degrees} degrees");
+        let (mut h, end, centre) = sliced();
+        let way = if degrees < 10.0 { UP_LEFT } else { vec2((end.x - centre.x).signum(), 0.0) };
+        let away = centre + vec2(150.0, 90.0);
+        let grown = drag(&mut h, away, end - way * 3.0, way);
+        assert!((grown - 20.0).abs() < 0.5, "{case}: from elsewhere onto the arrow: {grown}");
+        for (from, what) in [(away, "from elsewhere"), (end - way * 3.0, "from the arrow")] {
+            let (mut h, ..) = sliced();
+            assert_eq!(drag(&mut h, from, centre, way), 0.0, "{case}: {what} onto the rings' centre");
+        }
+    }
 }

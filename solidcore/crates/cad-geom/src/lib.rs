@@ -23,6 +23,7 @@ pub mod annotation;
 pub mod arc_bands;
 pub mod arc_fit;
 pub mod arc_plane;
+pub mod axis_drag;
 pub mod axis_geom;
 pub mod bands;
 pub mod bend_side;
