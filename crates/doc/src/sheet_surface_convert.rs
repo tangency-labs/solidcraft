@@ -199,7 +199,6 @@ pub struct SurfaceConversion {
     /// The flat's pieces, cut once for both the flat and the folded solid.
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
-    rip_origins: Vec<Option<ConvertedEdge>>,
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -2831,7 +2830,6 @@ fn read_surfaces(
     // rip's plane is kept, by its ends and toward its `a` panel, and each bend's edge, for the
     // bends' ends below.
     let (mut joints, mut edges) = (Vec::new(), Vec::new());
-    let mut rip_origins = Vec::new();
     for &(e, x, y, role) in &roles {
         // A ring of smooth seams (a tube) can't lie flat: it opens where the walk closed it, at a
         // seam the walk did not cross. (A ring of bends is the user's to open: where its seam
@@ -2975,9 +2973,9 @@ fn read_surfaces(
                 edges: (pa, pb),
                 turns: turns.collect(),
                 lap: Lap::Miter { gap: rule.gap },
+                source: source_edge(e),
             })
         };
-        rip_origins.push(source_edge(e));
         joints.push(Joint { a: anchor_a, b: anchor_b, kind });
         edges.push(mid);
     }
@@ -3033,7 +3031,6 @@ fn read_surfaces(
             k_factor: None,
             keeps_overhang: [[false; 2]; 2],
         };
-        rip_origins.push(None);
         modelled_radii.push((joints.len(), m.inside));
         bend_of.push((mi, joints.len()));
         joints.push(Joint {
@@ -3114,7 +3111,6 @@ fn read_surfaces(
         let kept = |j: usize| gone.binary_search(&j).is_err();
         let moved = |j: usize| j - gone.partition_point(|&g| g < j);
         edges = edges.into_iter().enumerate().filter(|(j, _)| kept(*j)).map(|(_, e)| e).collect();
-        rip_origins = rip_origins.into_iter().enumerate().filter(|(j, _)| kept(*j)).map(|(_, o)| o).collect();
         modelled_radii = modelled_radii.into_iter().filter(|(j, _)| kept(*j)).map(|(j, r)| (moved(j), r)).collect();
         uncovered = uncovered.into_iter().filter(|(j, ..)| kept(*j)).map(|(j, r, s0, s1)| (moved(j), r, s0, s1)).collect();
     }
@@ -3327,7 +3323,6 @@ fn read_surfaces(
         cut_corners,
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,
-        rip_origins,
     };
     // Converting, each face takes the rule's thickness on its material's side, whatever lies
     // behind it, so two panels' material may meet (a thin block's two sides, each the rule's
@@ -4200,7 +4195,7 @@ impl SurfaceConversion {
         if let Some(p) = self.pieces.get() {
             return Ok(p);
         }
-        let cut = crate::sheet_surface::pieces(&self.development, &self.origins, &self.rip_origins, &mut FlatWork::new())?;
+        let cut = crate::sheet_surface::pieces(&self.development, &self.origins, &self.sheet.joints, &mut FlatWork::new())?;
         Ok(self.pieces.get_or_init(|| cut))
     }
 
@@ -4507,13 +4502,6 @@ pub struct ConvertedBoundary {
     pub origins: RegionOrigins,
 }
 
-/// A conversion rip and its exact source edge, captured at the joint's construction event.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ConvertedRip {
-    pub joint: Joint,
-    pub source: ConvertedEdge,
-}
-
 /// A sheet metal body made from surfaces (#6748), as the model keeps it: its sheet of panels and
 /// joints, the master every later feature changes; where each panel lies in space, for the panels
 /// that the body's faces placed; and its flat pattern as last laid out, which
@@ -4655,9 +4643,6 @@ pub struct SurfaceSheet {
     /// Original converted boundaries carried through explicit parent events, by panel key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub converted_boundaries: BTreeMap<String, ConvertedBoundary>,
-    /// Rips derived from an original converted edge, by the sheet's joint index.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub converted_rips: BTreeMap<usize, ConvertedRip>,
     /// What each face of its body was made for, as it was last built (see [`SheetFace`]): what it
     /// reports to the model, which names its faces from it (#7990). Never a name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5104,21 +5089,6 @@ impl SurfaceSheet {
         (0..self.sheet.panels.len()).map(|i| self.panel_origins(i)).collect()
     }
 
-    pub(crate) fn rip_origin_seeds(&self) -> Vec<Option<ConvertedEdge>> {
-        self.sheet.joints.iter().enumerate().map(|(i, joint)| self.converted_rips.get(&i).filter(|r| &r.joint == joint).map(|r| r.source)).collect()
-    }
-
-    /// Call only with source sets transported through the actual joint parent events.
-    pub(crate) fn remember_rip_origins(&mut self, origins: &[Option<ConvertedEdge>]) {
-        self.converted_rips = self
-            .sheet
-            .joints
-            .iter()
-            .enumerate()
-            .filter_map(|(i, joint)| Some((i, ConvertedRip { joint: joint.clone(), source: origins.get(i).copied().flatten()? })))
-            .collect();
-    }
-
     /// A converted body's sheet as the model keeps it, for the body `body` under the rule `rule`,
     /// and its folded solid. `feature` is the Convert, and `names` the model's names for the faces
     /// of the body it converted, by their places in it: each panel's key is the Convert's and the
@@ -5176,7 +5146,6 @@ impl SurfaceSheet {
             hardware: Vec::new(),
             sketch_curves: Vec::new(),
             converted_boundaries: BTreeMap::new(),
-            converted_rips: BTreeMap::new(),
             parts: Vec::new(),
             recipes,
             holes: Vec::new(),
@@ -5185,7 +5154,6 @@ impl SurfaceSheet {
         for (i, source) in c.origins.iter().enumerate() {
             sheet.remember_panel_origins(i, source.clone());
         }
-        sheet.remember_rip_origins(&c.rip_origins);
         let pieces = &c.pieces()?.geometry;
         // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
         let cuts = crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
@@ -5417,7 +5385,6 @@ impl SurfaceSheet {
             hardware: Vec::new(),
             sketch_curves,
             converted_boundaries: BTreeMap::new(),
-            converted_rips: BTreeMap::new(),
             parts: Vec::new(),
             recipes,
             holes: Vec::new(),
@@ -5788,7 +5755,7 @@ impl SurfaceSheet {
             false,
         );
         let seeds = if keep_origins { self.panel_origin_seeds() } else { Vec::new() };
-        let pieces = crate::sheet_surface::pieces(&dev, &seeds, &self.rip_origin_seeds(), &mut work)?;
+        let pieces = crate::sheet_surface::pieces(&dev, &seeds, &self.sheet.joints, &mut work)?;
         let Regions { geometry: pieces, origins: piece_origins } = pieces;
         // A flange on a hole's edge must lie clear in the hole when laid flat.
         let cuts = crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;

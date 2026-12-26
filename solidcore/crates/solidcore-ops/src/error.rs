@@ -222,6 +222,13 @@ pub enum Error {
         /// The middle of the edge that would be left sharp.
         at: Option<[f64; 3]>,
     },
+    /// A round of an end edge of a narrow strip whose two long edges are rounded with it, where
+    /// their rounds take the strip away and leave some of what the end edge's own round would
+    /// take: that end edge.
+    StripEndLeftOver {
+        /// The middle of the end edge.
+        at: Option<[f64; 3]>,
+    },
     /// Chamfers of the two long edges of a narrow strip that would take away all the material a
     /// boss stands on.
     ChamferUnderBoss {
@@ -916,6 +923,7 @@ impl Error {
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
             Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::StripEndLeftOver { .. } => "StripEndLeftOver",
             Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
@@ -1086,6 +1094,7 @@ impl Error {
             // names no measure yet; a revolve's turn: another angle, which the refusal names, or
             // a whole turn
             Error::StripEdgeLeftSharp { .. }
+            | Error::StripEndLeftOver { .. }
             | Error::ChamferUnderBoss { .. }
             | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
@@ -2339,6 +2348,13 @@ impl std::fmt::Display for Error {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::StripEndLeftOver { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the long edges of the narrow face it ends: their rounds take that face away and leave a piece of this edge sharp; leave this edge out, or use a smaller radius")
             }
             Error::ChamferUnderBoss { at } => {
                 write!(f, "the chamfer would take away all the material under the boss")?;
@@ -3997,6 +4013,7 @@ mod remedy_tests {
                 None,
             ),
             (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::StripEndLeftOver { at: Some(p) }, SOME_SIZE),
             (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),

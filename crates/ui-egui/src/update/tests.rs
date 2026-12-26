@@ -2645,6 +2645,27 @@ fn a_quit_with_nothing_at_work_or_without_prompts_asks_nothing() {
     assert!(at_quit::settled(&app));
 }
 
+/// A lost graphics device or a system stop closes the app while the question waits, or while the
+/// look for it still runs: nobody can answer, and the programs at work are left running.
+#[test]
+fn a_forced_close_ends_a_quit_that_waits_for_an_answer() {
+    for asked in [true, false] {
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        at_quit::set_root(&mut app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+        app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
+        app.docs.quit_chosen = true;
+        app.quit_requested = true;
+        if asked {
+            at_quit::decide(&mut app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 12)] }));
+        }
+        assert_eq!(at_quit::asking(&app), asked);
+        assert!(!at_quit::settled(&app), "the chosen quit waits");
+        app.force_close();
+        assert!(!at_quit::asking(&app) && at_quit::settled(&app), "the forced close does not");
+        assert!(at_quit::take_ending(&mut app).is_none(), "nothing is ended");
+    }
+}
+
 /// The question shows in a clean view too: the quit waits for its answer.
 #[test]
 fn the_quit_question_shows_in_a_clean_view() {

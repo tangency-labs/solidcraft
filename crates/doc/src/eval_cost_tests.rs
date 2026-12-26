@@ -3998,6 +3998,70 @@ fn a_cut_compares_a_face_it_kept_with_its_own_face_first() {
     assert!((volume(&model, "A") - (plate - holes)).abs() < 1e-3 * plate, "{}", volume(&model, "A"));
 }
 
+/// The check stops at the first face on a new surface, and looks at the tool's faces first: a
+/// hole cut into a plate with 30 holes compares each of the plate's 6 flat faces with its own
+/// face, then the new wall with each of the plate's faces, and no kept hole's wall (#35894).
+#[test]
+fn a_cut_stops_comparing_at_the_first_new_face() {
+    let n = 30;
+    let mut doc = Document::new("holes");
+    block(&mut doc, "A", Vec3::ZERO, [10.0 * n as f64 + 20.0, 10.0, 2.0]);
+    for k in 0..n {
+        doc.add_feature(cutter(Vec3::new(10.0 * k as f64 + 10.0, 5.0, 0.0), 2.0, 2.0), Some("Hole")).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state().body("A").unwrap().body.face_count();
+    assert_eq!(before, 6 + n);
+    let last = doc.add_feature(cutter(Vec3::new(10.0 * n as f64 + 10.0, 5.0, 0.0), 2.0, 2.0), Some("Hole")).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    let result = model.result(last).unwrap();
+    assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    assert!(work.surface_compares > 0 && work.surface_compares <= 6 + before, "{} compares for {before} faces", work.surface_compares);
+}
+
+/// Slots through a plate that share their walls' planes with earlier slots leave no face on a new
+/// surface, and still say nothing when they take material; a tool that only touches the plate,
+/// or lies in a slot already cut, takes none and says so (#35894).
+#[test]
+fn slots_on_shared_planes_warn_only_when_they_take_nothing() {
+    let slot = |doc: &mut Document, x: f64, y: f64, z: f64| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, y, z)),
+            length: "3".into(),
+            width: "5".into(),
+            height: "12".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, Some("Slot")).unwrap()
+    };
+    let mut doc = Document::new("slots");
+    block(&mut doc, "A", Vec3::ZERO, [40.0, 20.0, 10.0]);
+    // Two by two: the last slot's walls lie on the x planes of the second and the y planes of the
+    // third.
+    let mut cuts = Vec::new();
+    for (x, y) in [(5.0, 3.0), (20.0, 3.0), (5.0, 12.0), (20.0, 12.0)] {
+        cuts.push(slot(&mut doc, x, y, -1.0));
+    }
+    // The last slot again, through air only; and a tool standing on the top face.
+    let empty = [slot(&mut doc, 20.0, 12.0, -1.0), slot(&mut doc, 30.0, 3.0, 10.0)];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for id in cuts {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    }
+    for id in empty {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(result.warning.as_deref().is_some_and(|w| w.contains("the cut removes no material")), "{:?}", result.warning);
+    }
+    // 40 x 20 x 10 less four slots of 3 x 5 through the 10 mm.
+    assert!((volume(&model, "A") - (8000.0 - 4.0 * 150.0)).abs() < 1e-6, "{}", volume(&model, "A"));
+}
+
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
 /// times: a design and its state, made without evaluating it.
 fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copies: usize) -> (Document, ModelState) {
@@ -6350,6 +6414,33 @@ fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     }
 }
 
+/// Only the boxes outside the crossing group can be cut together (#40521).
+#[test]
+fn split_apart_stops_when_crossing_tools_cannot_be_grouped() {
+    let piece = |x: f64| kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 30.0, 4.0, 4.0)).unwrap();
+    let tools: Vec<_> = (0..24).map(|i| piece(f64::from(i))).collect();
+    // Four unions settle all eight crossing tools, even beside two isolated tools.
+    let (split, small) = measure(|| super::split_apart(&tools[..8]));
+    assert!(split.is_none());
+    assert_eq!(small.apart_unions, 4);
+    let mut mixed = tools[..8].to_vec();
+    mixed.extend([piece(100.0), piece(200.0)]);
+    let (split, work) = measure(|| super::split_apart(&mixed));
+    let (apart, meeting) = split.unwrap();
+    assert_eq!(apart, [8, 9]);
+    assert_eq!(meeting, (0..8).collect::<Vec<_>>());
+    assert_eq!(work.apart_unions, 4);
+    // An odd group needs a deferred pair to identify the last crossing tool.
+    mixed.remove(0);
+    let (split, odd) = measure(|| super::split_apart(&mixed));
+    assert_eq!(split.unwrap().0, [7, 8]);
+    assert_eq!(odd.apart_unions, 4);
+    // For 24 tools the boxes alone exceed the budget (276 pairs against a limit of 192).
+    let (split, dense) = measure(|| super::split_apart(&tools));
+    assert!(split.is_none());
+    assert_eq!(dense.apart_unions, 0);
+}
+
 /// A tool of two pieces whose second piece crosses another tool is not apart from it, though
 /// their union also comes out in two pieces: the apart tests count the tools' pieces, both the
 /// pair test and the union of a whole group. Apart from every other tool, a tool of two pieces
@@ -7599,6 +7690,32 @@ fn multi_target_join_keeps_a_target_when_contact_is_undecided() {
     assert_eq!((body.lumps().unwrap().len(), body.face_count(), body.edge_count()), (2, 12, 24));
     assert!((kernel::measure(body).unwrap().volume - 72.0).abs() < 1e-9);
     assert_eq!(state.body("Distant").unwrap().body.face_count(), 6);
+}
+
+/// Contact proved for one target and undecided for another: the tool goes into the proved one,
+/// and the other stays its own body, whichever comes first (#35653).
+#[test]
+fn multi_target_join_merges_no_target_over_an_undecided_contact() {
+    let size = Vec3::new(2.0, 3.0, 6.0);
+    let block_at = |x: f64| {
+        let corner = Vec3::new(x, 0.0, 0.0);
+        kernel::box_solid(corner, corner + size).unwrap()
+    };
+    // As above, the gap from `near` to the tool equals the contact reach to rounding.
+    let (near, proved, tool) = (block_at(0.0), block_at(3.0), block_at(2.0014));
+    assert!(near.meets(&tool).unwrap_err().to_string().contains("is undecided"));
+    assert!(proved.meets(&tool).unwrap());
+
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Near".into(), near, 1));
+    state.bodies.push(ModelBody::new("Proved".into(), proved, 2));
+    let joined = super::join(&mut state, vec![crate::lineage::Traced::unnamed(tool)], &[0, 1]).unwrap();
+    assert_eq!(joined.names, ["Proved"]);
+    assert_eq!(state.bodies.len(), 2);
+    assert_eq!(state.body("Near").unwrap().body.face_count(), 6);
+    // x from 2.0014 to 5: the tool and the block it overlaps.
+    let volume = kernel::measure(&state.body("Proved").unwrap().body).unwrap().volume;
+    assert!((volume - 2.9986 * 18.0).abs() < 1e-9, "{volume}");
 }
 
 /// A tool that touches only a newly joined bridge must meet the remade target. This checks
@@ -13763,6 +13880,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 measured_spacing: true,
                 omit_construction: false,
                 measured_ends: true,
+                steady_halves: true,
             },
             None,
         )
