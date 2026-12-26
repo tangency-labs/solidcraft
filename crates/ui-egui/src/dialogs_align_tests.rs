@@ -564,6 +564,10 @@ fn the_eased_move_ends_exactly_at_the_computed_placement() {
         h.frames(1);
         let (easing, pose) = h.app.preview.align_ease();
         eased |= easing;
+        if easing && pose.is_some() {
+            let shown = h.app.preview.slot.lock().unwrap();
+            assert!(shown.as_ref().is_none_or(|s| s.ghost.is_empty()), "nothing is left where the peg was while it glides");
+        }
         if !easing && pose.is_some() && !h.app.preview.busy {
             break;
         }

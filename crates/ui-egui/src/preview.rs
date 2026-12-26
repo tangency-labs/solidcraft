@@ -1550,8 +1550,8 @@ fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
         app.preview.show(key, Ok(built));
         return;
     };
-    // Its own look, nothing left where it was.
-    let colors = Colors { cut_tint: false, ..colors(app) };
+    // Its own look, nothing left where it was (`Colors::replaced_ghost`, off for an Align).
+    let colors = colors(app);
     let mut moving = std::mem::take(&mut app.preview.moving);
     let shown = moving.compute_world(app, &bodies, pose, colors);
     app.preview.moving = moving;

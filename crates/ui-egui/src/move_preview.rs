@@ -179,7 +179,7 @@ impl Cached {
         bounds
     }
 
-    /// A layer's scenes: the ghost of where the bodies are (none for a copy), which stays, and the bodies where they stand, which the GPU draws moved. The
+    /// A layer's scenes: the ghost of where the bodies are (none for a copy or an Align), which stays, and the bodies where they stand, which the GPU draws moved. The
     /// layer draws them in their own look, outlined as picked (`draw`): the highlight leaves them
     /// to the layer (`dialogs_move::drawn_as_layer`), so a change of the move builds no triangles
     /// (#17804).
@@ -189,7 +189,7 @@ impl Cached {
         let mut bounds = Aabb3::EMPTY;
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
             draw(&mut moving, mesh, look, &IDENTITY, colors, Some(self.hidden_edges), &mut bounds);
-            if !copy && !colors.wireframe() {
+            if !copy && colors.replaced_ghost && !colors.wireframe() {
                 ghost(&mut still, mesh, before);
             }
         }
@@ -482,7 +482,7 @@ impl MovePreview {
         let mut bounds = Aabb3::EMPTY;
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
             draw(&mut scene, mesh, look, m, colors, Some(cache.hidden_edges), &mut bounds);
-            if !copy && !colors.wireframe() {
+            if !copy && colors.replaced_ghost && !colors.wireframe() {
                 ghost(&mut scene, mesh, before);
             }
         }
@@ -615,7 +615,7 @@ mod tests {
 
     /// On a GPU a Move's bodies are a layer: their triangles where they stand, drawn moved by the
     /// motion that puts them where building them moved did, with the same extent, and the ghost
-    /// left where they are. A copy leaves no ghost, and neither does the cut tint turned off.
+    /// left where they are. A copy leaves no ghost.
     #[test]
     fn a_move_on_a_gpu_is_a_layer_of_the_bodies_where_they_stand() {
         let (plain, gpu, c) = (plate_and_pin(), on_gpu(plate_and_pin()), colors(&plate_and_pin()));
@@ -649,6 +649,26 @@ mod tests {
         let (still, _) =
             MovePreview::default().compute(&gpu, &cmds, Colors { cut_tint: false, ..c }).unwrap().unwrap().layer.unwrap().scenes.unwrap();
         assert!(!still.ghost.is_empty());
+    }
+
+    /// While Align glides its part into place, nothing is left where the part was, on a GPU or
+    /// not; a Move of the same part keeps its ghost.
+    #[test]
+    fn an_align_in_motion_leaves_no_ghost() {
+        let motion = rigid(Vec3::new(12.0, -8.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0);
+        for (tool, ghosted) in [("solid.align", false), ("solid.move", true)] {
+            let (mut plain, mut gpu) = (plate_and_pin(), on_gpu(plate_and_pin()));
+            for (app, layered) in [(&mut plain, false), (&mut gpu, true)] {
+                app.start(tool);
+                assert!(app.dialog.is_some(), "{tool} opens");
+                let c = crate::preview::colors(app);
+                let built = MovePreview::default().compute_world(app, &["Pin".to_string()], motion, c).expect("taken here").expect("built");
+                assert_eq!(built.layer.is_some(), layered, "{tool}");
+                let (still, moving) = built.layer.map_or((built.scene, None), |l| l.scenes.map(|(still, moving)| (still, Some(moving))).unwrap());
+                assert_eq!(!still.ghost.is_empty(), ghosted, "{tool}, as a layer: {layered}");
+                assert!(!moving.as_ref().unwrap_or(&still).tris.is_empty(), "{tool}: the part itself is drawn");
+            }
+        }
     }
 
     /// Bodies with nothing to draw have no extent, where they stand, moved or turned, and are
