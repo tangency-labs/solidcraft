@@ -218,11 +218,13 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inputs: &[SelInput]) -> bool {
     let picked = inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    let enter = host.show([Field::expr("tiny", tr!("check_body.tiny"), &mut c.tiny, "").with_help(tr!("check_body.tiny_help"))]);
+    // After the field, which may have changed just now: no answer is drawn beside a limit it is not
+    // about.
     forget_other_checks(app, c, picked);
     if let Some(report) = &mut c.report {
         report.take_replies(app);
     }
-    let enter = host.show([Field::expr("tiny", tr!("check_body.tiny"), &mut c.tiny, "").with_help(tr!("check_body.tiny_help"))]);
 
     let tiny = tiny_mm(app, &c.tiny);
     let nothing = nothing_to_check(app, picked);

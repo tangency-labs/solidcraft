@@ -442,6 +442,48 @@ fn repair_part_is_offered_for_what_it_heals() {
     assert_eq!(h.app.session.doc.features.len(), features, "nothing is repaired on its own");
 }
 
+/// A limit counts from the frame it is typed in: neither the answer for the last one nor its list is
+/// drawn beside it, and a check that runs for the last one is stopped. The pad is 0.01 mm thick, so
+/// it is tiny below 0.05 mm and not below 0.005 mm.
+#[test]
+fn a_typed_limit_drops_the_answer_in_the_same_frame() {
+    // All that is in the field replaced, in one frame.
+    let typed = |h: &mut Harness, text: &str| {
+        tap(h, "dialog:widget:Tiny is below");
+        let all = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        h.frame_with(vec![all, egui::Event::Text(text.into())]);
+        assert_eq!(state(h).tiny, text);
+    };
+    let mut h = Harness::new();
+    padded(&mut h, "Block", 0.0);
+    open(&mut h, &["Block"]);
+    typed(&mut h, "0.005 mm");
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert!(says(&h, "Sound"));
+
+    typed(&mut h, "0.05 mm");
+    assert!(!says(&h, "Sound") && scenario::rect_of(CHECK).is_some(), "sound was about 0.005 mm");
+    press(&mut h, CHECK);
+    ended(&mut h);
+    assert!(says(&h, "Usable, 8 notes") && scenario::rect_of("dialog:row:tiny:0").is_some());
+
+    typed(&mut h, "0.005 mm");
+    assert!(!says(&h, "Usable, 8 notes") && scenario::rect_of("dialog:row:tiny:0").is_none(), "the notes were about 0.05 mm");
+    press(&mut h, CHECK);
+    ended(&mut h);
+    let run = Arc::new(Run { shared: Arc::default(), progress: Arc::default(), page: Mutex::new(None) });
+    let progress = run.progress.clone();
+    // A check that is still at its first body, however fast this machine is.
+    if let Some(Kind::CheckBody(CheckBody { report: Some(r), .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        (r.run, r.answered) = (Some(run), 0);
+    }
+    h.frame();
+    assert!(says(&h, "Cancel") && !progress.is_cancelled());
+    typed(&mut h, "0.05 mm");
+    assert!(progress.is_cancelled() && state(&h).report.is_none(), "the worker is told to stop");
+}
+
 /// A limit the command would refuse is said in the window, and nothing is checked with it.
 #[test]
 fn a_limit_out_of_range_checks_nothing() {
