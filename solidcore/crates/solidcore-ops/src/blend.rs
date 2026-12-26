@@ -122,7 +122,7 @@ use crate::body::{
     finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
 };
 use crate::error::{reads_alike, status};
-use crate::session::{answer, measure_body, read_body, with_body};
+use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
@@ -7478,6 +7478,14 @@ fn touching_faces_first(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// An edit of the body made once, right after [`rims_before_feet`] read the picks' places, as
+    /// another thread's could be (unit tests only).
+    static AFTER_RIM_PLACES: std::cell::Cell<Option<fn(&Body)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The rounds of `asked` built in two turns where a convex rim among them touches the concave
 /// foot of a wall on its face and runs on past it, the foot asked too ([`touching_rim_plan`]):
 /// the rims of a bar and the foot of a post as wide as the bar, away from the bar's end. The
@@ -7491,7 +7499,8 @@ fn touching_faces_first(
 /// nothing is planned.
 ///
 /// # Errors
-/// The plan's; a turn's refusal, which is the blend's: no other construction builds that vertex.
+/// The plan's; a turn's refusal, which is the blend's: no other construction builds that vertex;
+/// [`Error::ChangedMeanwhile`], `body` as the other call left it, where another call edited it.
 fn rims_before_feet(
     body: &Body,
     asked: Asked<'_>,
@@ -7505,9 +7514,27 @@ fn rims_before_feet(
         edge_turns,
         split,
     } = asked;
-    let Some(places) = native_places(body, order, edges)? else {
+    // the picks' places, with the body's count of edits: the copies below must be of the body as
+    // it was here, or the places would name other edges
+    let picked = read_held(CALL, body, |_, held| {
+        let native = held.edge_list();
+        let edge_order = order.map_or(native, |o| o.edges.as_slice());
+        let places: Option<Vec<usize>> = edges
+            .iter()
+            .map(|&i| {
+                let e = edge_order.get(i)?;
+                native.iter().position(|n| n == e)
+            })
+            .collect();
+        Ok(places.map(|places| (places, held.edits())))
+    })?;
+    let Some((places, seen)) = picked else {
         return Ok(None);
     };
+    #[cfg(test)]
+    if let Some(edit) = AFTER_RIM_PLACES.with(std::cell::Cell::take) {
+        edit(body);
+    }
     let first = measure_body(CALL, body, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
@@ -7521,7 +7548,11 @@ fn rims_before_feet(
     let Some(first) = first else {
         return Ok(None);
     };
-    let (out, seen) = body.copy_counted()?;
+    let (out, copied) = body.copy_counted()?;
+    if copied != seen {
+        return Err(Error::ChangedMeanwhile);
+    }
+    let plain = out.copy()?;
     let (mut at, mut sizes, mut turns) = (Vec::new(), Vec::new(), Vec::new());
     for (i, (&place, &size)) in places.iter().zip(each).enumerate() {
         if first.get(i) == Some(&true) {
@@ -7565,7 +7596,7 @@ fn rims_before_feet(
     let others: Vec<usize> = (0..places.len())
         .filter(|&i| first.get(i) == Some(&false))
         .collect();
-    let of = measure_body(CALL, body, |k, b| {
+    let of = measure_body_taken(CALL, plain, |k, b| {
         let native = b.edge_list().to_vec();
         let picked: Option<Vec<EdgeId>> = others
             .iter()
