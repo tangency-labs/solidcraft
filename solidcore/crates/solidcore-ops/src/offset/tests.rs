@@ -25257,6 +25257,10 @@ fn revolved_top_moved(top: crate::sweep::Curve, degrees: f64, d: f64) -> f64 {
 /// 1e-5 mm, over an area under `50 angle 33`, so the volume to within `0.02 angle`.
 #[test]
 fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
+    // the part itself, 2 pi times the integral of r z under the spline, and its top's area, 2 pi times
+    // that of r along it, both by quadrature
+    const UNMOVED: f64 = 106_421.899_939;
+    const TOP: f64 = 4972.075_6;
     let spline = || crate::sweep::Curve::Nurbs {
         degree: 3,
         points: [
@@ -25270,8 +25274,15 @@ fn a_part_turns_spline_top_moves_as_its_share_of_the_full_turn() {
         .to_vec(),
         knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
     };
+    all_fixes();
+    let still = revolved_under(spline(), 2.0 * PI);
+    assert_eq!(still.solid_count().unwrap(), 1);
+    assert!(rel(volume(&still), UNMOVED) < 1e-7, "{}", volume(&still));
     for d in [1.0, -1.0, 0.01] {
         let full = revolved_top_moved(spline(), 360.0, d) / 2.0 / PI;
+        // it is the top that moved, by `d`: about its area times `d` more
+        let more = (full * 2.0 * PI - UNMOVED) / (TOP * d);
+        assert!((0.98..1.02).contains(&more), "by {d}: {more}");
         for degrees in [30.0_f64, 90.0, 155.0, 180.0, 270.0] {
             let angle = degrees / 180.0 * PI;
             let (got, want) = (revolved_top_moved(spline(), degrees, d), full * angle);
@@ -25517,9 +25528,17 @@ fn a_rings_groove_that_would_reach_the_bottom_or_a_hollow_stays_refused() {
     let bottom = r.centre() - 12.0;
     let hollowed = || {
         let hollow = make_sphere([25.0, 0.0, bottom - 1.25], 0.5).unwrap();
-        crate::boolean::boolean(r.body(360.0), hollow, crate::BooleanOp::Subtract)
+        let b = crate::boolean::boolean(r.body(360.0), hollow, crate::BooleanOp::Subtract)
             .unwrap()
-            .unwrap()
+            .unwrap();
+        // the hollow is there: a refusal alone would not say so
+        let want = 2.0 * PI * r.volume(0.0, 0.0) - 4.0 / 3.0 * PI * 0.125;
+        assert!(
+            (volume(&b) - want).abs() < 1e-3,
+            "{} for {want}",
+            volume(&b)
+        );
+        b
     };
     for d in [-1.0, -2.5] {
         refused(&hollowed(), d);
