@@ -1535,6 +1535,11 @@ impl Joint {
         // straight, else where the strips do.
         let inside = eb.ruling.dot(ea.tangent) - ea.ruling.dot(eb.tangent) < -1e-9;
         if inside && !(a.line && b.line) {
+            // So blunt a corner that the far edges end within the strips' tolerance of each other:
+            // there is nothing to cut, and strips so nearly one can't cut each other.
+            if ea.top.dist(eb.top) <= eps * 1e3 {
+                return Ok(Joint::Shared { at: vertex, top: (ea.top + eb.top) * 0.5 });
+            }
             return Ok(Joint::Cut { at: vertex, incoming: ea.top, outgoing: eb.top });
         }
         let refuse = |what: &str| KernelError::Invalid(format!("{what} at the corner at {vertex}"));
@@ -2321,6 +2326,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Edges that meet almost smoothly, turning by 1e-5 rad towards the strips: a strip 1 wide
+    /// overlaps its neighbour by 1e-5, less than their tolerance, so they share their side.
+    #[test]
+    fn strips_at_an_almost_smooth_inside_corner_share_their_side() {
+        let spans = [[(0.0, 0.0), (10.0, 3.0), (20.0, 0.0), (30.0, 0.0)], [(30.0, 0.0), (40.0, 1e-4), (50.0, 3.0), (60.0, 0.0)]];
+        assert!((corner_turn(&spans[0], &spans[1]) - 1e-5).abs() < 1e-9);
+        let b = wall(&spans, false);
+        let at = spans.map(|s| cubic(&s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0));
+        let mut inside = 0;
+        for flip in [false, true] {
+            let r = Ruled { distance: 1.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Round, face: None };
+            let up = if flip { PI } else { 0.0 };
+            let side = side_of(&ruled_surface(&b, &at[..1], &r).unwrap(), &spans[..1], 1.0, up);
+            if side * up.det_cos() < 0.0 {
+                continue;
+            }
+            inside += 1;
+            let s = ruled_surface(&b, &at, &r).unwrap();
+            assert_eq!((s.face_count(), shared(&s)), (2, 1));
+            let want = strip_area(&spans, 1.0, up, side);
+            assert!(rel(area(&s), want) < 1e-3, "{} mm², not {want}", area(&s));
+        }
+        assert_eq!(inside, 1);
     }
 
     /// Round a lens of two curves, on the inside: both strips are cut back at both corners, by one
