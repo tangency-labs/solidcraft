@@ -69,6 +69,21 @@ pub(crate) fn count_constraint_scan() {
     CONSTRAINT_SCANS.with(|c| c.set(c.get() + 1));
 }
 
+thread_local! {
+    static CONSTRAINT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ARRAY_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The solver works out how far one constraint is from being met, on this thread.
+pub(crate) fn count_constraint_check() {
+    CONSTRAINT_CHECKS.with(|c| c.set(c.get() + 1));
+}
+
+/// A copy of a sketch's points or curves on this thread.
+pub(crate) fn count_array_copy() {
+    ARRAY_COPIES.with(|c| c.set(c.get() + 1));
+}
+
 /// Run `f` with the constructive seed on or off, without the seed-on/seed-off comparison (for
 /// tests that measure the difference).
 pub(crate) fn seeded<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -2110,9 +2125,23 @@ fn large_sketch_solves_fast() {
     eprintln!("large sketch: {ms} ms");
 }
 
+/// The work of one solve, counted: the same on every machine, however busy.
+#[derive(Debug)]
+struct TurnWork {
+    /// How often the solver worked out how far a constraint is from being met.
+    checks: usize,
+    /// The variables LM worked on, summed over its iterations.
+    lm: usize,
+    /// The variables of the largest system LM solved.
+    largest: usize,
+    /// Copies of the sketch's points or curves.
+    copies: usize,
+}
+
 /// `n` line symmetries in one fixed axis, each source line fixed at its start, dimensioned to
-/// 10 and turned from vertical to 60 degrees; returns the time of that solve.
-fn turn_mirrored_lines(n: usize) -> std::time::Duration {
+/// 10 and turned from vertical to 60 degrees; returns the work of that solve.
+fn turn_mirrored_lines(n: usize) -> TurnWork {
+    use crate::solver::lm_work;
     use ConstraintKind::*;
     let mut sk = Sketch::new();
     let axis = sk.add_line(v(0.0, 0.0), v(0.0, 1.0), None, None, None).unwrap();
@@ -2136,10 +2165,9 @@ fn turn_mirrored_lines(n: usize) -> std::time::Duration {
             *value = 60f64.to_radians();
         }
     }
-    // CPU time: other tests running beside this one stretch wall-clock time, not this.
-    let t = solidcraft_testkit::CpuClock::start();
+    let _ = (CONSTRAINT_CHECKS.take(), ARRAY_COPIES.take(), lm_work::take(), lm_work::take_largest());
     let rep = solve_after_value_edit(&mut sk, &old);
-    let took = t.elapsed();
+    let work = TurnWork { checks: CONSTRAINT_CHECKS.take(), lm: lm_work::take(), largest: lm_work::take_largest(), copies: ARRAY_COPIES.take() };
     assert!(rep.ok(), "{rep:?}");
     for c in &sk.constraints {
         if let SymmetricLines { b, .. } = c.kind {
@@ -2148,19 +2176,22 @@ fn turn_mirrored_lines(n: usize) -> std::time::Duration {
             assert!((len - 10.0).abs() < 1e-9, "mirrored line length {len}");
         }
     }
-    took
+    work
 }
 
-/// Turning many mirrored sources at once costs about the same per symmetry at any count: eight
-/// times the symmetries take well under 32 times as long. The best of ten: beside the whole suite's
-/// other tests the best of three was once 33 times, on a machine where it is 8 times.
+/// Turning many mirrored sources at once costs the same per symmetry at any count: with eight times
+/// the symmetries the solver checks constraints and iterates eight times as often (twice that is
+/// allowed for; work that grows with the square is 64 times), in systems no larger, and copies the
+/// sketch no more often.
 #[test]
 fn many_line_symmetries_solve_in_linear_time() {
-    let best = |n: usize| (0..10).map(|_| turn_mirrored_lines(n)).min().unwrap_or_default();
-    let small = best(40).max(std::time::Duration::from_millis(1));
-    let large = best(320);
-    eprintln!("line symmetries: 40 in {small:?}, 320 in {large:?}");
-    assert!(large < small * 32, "40 symmetries in {small:?}, 320 in {large:?}");
+    let (small, large) = (turn_mirrored_lines(40), turn_mirrored_lines(320));
+    eprintln!("line symmetries: 40 take {small:?}, 320 take {large:?}");
+    assert!(small.checks >= 40 && small.lm >= 40 && small.largest > 0 && small.copies > 0, "counted: {small:?}");
+    assert!(large.checks <= 16 * small.checks, "40 symmetries: {small:?}, 320: {large:?}");
+    assert!(large.lm <= 16 * small.lm, "40 symmetries: {small:?}, 320: {large:?}");
+    assert_eq!(large.largest, small.largest, "each symmetry is solved on its own. 40 symmetries: {small:?}, 320: {large:?}");
+    assert_eq!(large.copies, small.copies, "40 symmetries: {small:?}, 320: {large:?}");
 }
 
 #[test]
@@ -5896,6 +5927,114 @@ fn text_on_a_path_joins_a_group_only_with_its_path_and_edit_contents_tracks_text
     assert!(sk.groups[0].texts.is_empty());
     assert!(!sk.groups[0].curves.contains(&outside_text_curve));
     assert!(sk.validate_groups().is_ok());
+}
+
+/// Closed-path text (circle, including odd chord counts, and ellipse) inside a sketch group
+/// anchors in the group's own frame so turning the group turns the text by the exact angle, while
+/// ungrouped text on the same curve stays at the top and Ungroup returns grouped text to the top
+/// (#36957).
+#[test]
+fn closed_path_text_in_a_group_anchors_in_the_groups_own_frame() {
+    let geom_points = |geom: &[LinkGeom]| -> Vec<Vec2> {
+        geom.iter()
+            .flat_map(|g| match g {
+                LinkGeom::Point(p) => vec![*p],
+                LinkGeom::Line(a, b) => vec![*a, *b],
+                LinkGeom::Circle(c, _) => vec![*c],
+                LinkGeom::Arc { c, a, b } => vec![*c, *a, *b],
+                LinkGeom::Conic { a, apex, b, .. } => vec![*a, *apex, *b],
+                LinkGeom::Ellipse { c, major, .. } => vec![*c, *major],
+                LinkGeom::Spline { pts, .. } => pts.clone(),
+            })
+            .collect()
+    };
+
+    let assert_points_match = |got: &[Vec2], expected: &[Vec2], rot: cad_geom::rigid::Rigid2, ctx: &str| {
+        assert!(!expected.is_empty(), "{ctx}: expected non-empty outline");
+        assert_eq!(got.len(), expected.len(), "{ctx}: outline point count mismatch");
+        let max_err = got.iter().zip(expected).map(|(p, p0)| p.dist(rot.point(*p0))).fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-11, "{ctx}: max_err={max_err}");
+    };
+    let identity = cad_geom::rigid::Rigid2::turn(0.0);
+
+    for (radius, reverse) in [(20.0, false), (21.0, false), (20.0, true)] {
+        let mut sk = Sketch::new();
+        let circle = sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
+        let circle_id = sk.curves[circle].id.clone();
+        let style = TextStyle { path: Some(circle_id.clone()), reverse, ..Default::default() };
+        let grouped_src = LinkSource::Text {
+            text: "AB".into(),
+            at: v(0.0, 0.0),
+            height: 5.0,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: style.clone(),
+            exprs: Default::default(),
+        };
+        let initial_geom = sk.text_source_geometry(&grouped_src).unwrap();
+        let initial_pts = geom_points(&initial_geom);
+        let grouped_link = sk.add_link(LinkKind::Text, grouped_src.clone(), &initial_geom).unwrap();
+        let grouped_curve = sk.curves[sk.link_curves(&grouped_link)[0]].id.clone();
+
+        // A second text on the same circle stays outside the group and must stay at sketch top.
+        let free_link = sk.add_link(LinkKind::Text, grouped_src.clone(), &initial_geom).unwrap();
+
+        let made = sk.make_group(&[circle_id.clone(), grouped_curve], GroupScale::Fixed, None, None).unwrap();
+        let axis_idx = sk.curve_index(&made.axis).unwrap();
+        let (o_idx, x_idx) = sk.curves[axis_idx].kind.ends().unwrap();
+        let o0 = sk.point(o_idx).unwrap();
+        let x0 = sk.point(x_idx).unwrap();
+
+        for deg in [30.0_f64, 90.0, 180.0, -60.0] {
+            let turn = deg.to_radians();
+            let rot = cad_geom::rigid::Rigid2::turn(turn);
+            sk.points[o_idx].pos = rot.point(o0);
+            sk.points[x_idx].pos = rot.point(x0);
+
+            let (turned_geom, _) = sk.saved_text_source_geometry_for(&grouped_link, &grouped_src).unwrap();
+            assert_points_match(&geom_points(&turned_geom), &initial_pts, rot, &format!("r={radius} reverse={reverse} deg={deg}"));
+
+            let (free_geom, _) = sk.saved_text_source_geometry_for(&free_link, &grouped_src).unwrap();
+            assert_points_match(&geom_points(&free_geom), &initial_pts, identity, "ungrouped text on grouped circle must stay at top");
+        }
+
+        // Ungroup returns the text to the top of the circle.
+        sk.ungroup(&made.group).unwrap();
+        let (after_ungroup, _) = sk.saved_text_source_geometry_for(&grouped_link, &grouped_src).unwrap();
+        assert_points_match(&geom_points(&after_ungroup), &initial_pts, identity, "ungrouped text returns to top");
+    }
+
+    // Closed non-circle curve (ellipse): turning the group turns its text by the exact angle.
+    let mut sk = Sketch::new();
+    let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let m = sk.add_point(v(24.0, 0.0), None).unwrap();
+    let ellipse = sk.add_curve(CurveKind::Ellipse { c, m, r: 14.0 }, None).unwrap();
+    let ellipse_id = sk.curves[ellipse].id.clone();
+    let src = LinkSource::Text {
+        text: "AB".into(),
+        at: v(0.0, 0.0),
+        height: 4.0,
+        angle: 0.0,
+        font: None,
+        color: None,
+        style: TextStyle { path: Some(ellipse_id.clone()), ..Default::default() },
+        exprs: Default::default(),
+    };
+    let initial_geom = sk.text_source_geometry(&src).unwrap();
+    let initial_pts = geom_points(&initial_geom);
+    let link = sk.add_link(LinkKind::Text, src.clone(), &initial_geom).unwrap();
+    let text_curve = sk.curves[sk.link_curves(&link)[0]].id.clone();
+    let made = sk.make_group(&[ellipse_id, text_curve], GroupScale::Fixed, None, None).unwrap();
+    let axis_idx = sk.curve_index(&made.axis).unwrap();
+    let (o_idx, x_idx) = sk.curves[axis_idx].kind.ends().unwrap();
+    let (o0, x0, m0) = (sk.point(o_idx).unwrap(), sk.point(x_idx).unwrap(), sk.point(m).unwrap());
+    let rot = cad_geom::rigid::Rigid2::turn(75.0_f64.to_radians());
+    sk.points[o_idx].pos = rot.point(o0);
+    sk.points[x_idx].pos = rot.point(x0);
+    sk.points[m].pos = rot.point(m0);
+    let (turned_geom, _) = sk.saved_text_source_geometry_for(&link, &src).unwrap();
+    assert_points_match(&geom_points(&turned_geom), &initial_pts, rot, "ellipse text turned with group");
 }
 
 /// Saved `GroupText` entries round-trip through JSON and reject non-finite or bad data.
