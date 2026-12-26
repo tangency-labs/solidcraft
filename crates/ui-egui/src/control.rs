@@ -2713,22 +2713,26 @@ fn occurrence(s: &solidcraft_engine::Session, v: &Value) -> Result<u64, String> 
 }
 
 /// Save a screenshot PNG; without a `path`, in the temporary folder ([`vfs::temp_dir`], which in
-/// the browser keeps it in memory: std's would panic there).
-pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>) -> Value {
+/// the browser keeps it in memory: std's would panic there). `written` gets the file's bytes.
+pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>, written: impl FnOnce(&[u8])) -> Value {
     let [w, h] = image.resolution();
     let path = path.map(str::to_string).unwrap_or_else(|| vfs::temp_dir().join("solidcraft-shot.png").to_string_lossy().to_string());
     match write_screenshot(image, &path) {
-        Ok(()) => json!({"ok": true, "result": {"path": path, "width": w, "height": h}}),
+        Ok(bytes) => {
+            written(&bytes);
+            json!({"ok": true, "result": {"path": path, "width": w, "height": h}})
+        }
         Err(e) => json!({"ok": false, "error": e}),
     }
 }
 
 /// Write `image` to `path` in the format its extension names (a PNG for `.png`), through
 /// [`vfs`] like every other save: the disk natively, a download or browser storage in the web
-/// app (#7192).
-pub(crate) fn write_screenshot(image: &egui::ColorImage, path: &str) -> Result<(), String> {
+/// app (#7192). Gives the bytes written.
+pub(crate) fn write_screenshot(image: &egui::ColorImage, path: &str) -> Result<Vec<u8>, String> {
     let bytes = solidcraft_control_egui::screenshot::encode(image, path)?;
-    vfs::write(path, &bytes).map_err(|e| e.to_string())
+    vfs::write(path, &bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// A background tab saved its design file: posted to the control watch and recent files once the
@@ -7150,11 +7154,14 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&out).unwrap();
         let image = egui::ColorImage::new([4, 3], vec![egui::Color32::GREEN; 12]);
         let path = root.join("shot.png").to_string_lossy().to_string();
-        assert_eq!(save_screenshot(&image, Some(&path)), json!({"ok": true, "result": {"path": path, "width": 4, "height": 3}}));
+        let mut written = Vec::new();
+        let reply = save_screenshot(&image, Some(&path), |file| written = file.to_vec());
+        assert_eq!(reply, json!({"ok": true, "result": {"path": path, "width": 4, "height": 3}}));
+        assert_eq!(written, std::fs::read(&path).unwrap());
         let png = image::load_from_memory_with_format(&std::fs::read(&path).unwrap(), image::ImageFormat::Png).unwrap().into_rgba8();
         assert_eq!((png.dimensions(), png.get_pixel(0, 0).0), ((4, 3), [0, 255, 0, 255]));
         let outside = out.join("shot.png").to_string_lossy().to_string();
-        let v = vfs::scoped(Some(vfs::PathScope::new([root.clone()])), || save_screenshot(&image, Some(&outside)));
+        let v = vfs::scoped(Some(vfs::PathScope::new([root.clone()])), || save_screenshot(&image, Some(&outside), |_| panic!("nothing was written")));
         assert!(v["ok"] == false && v["error"].as_str().is_some_and(|e| e.contains("outside the folders this agent may use")), "{v}");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing written outside");
         let _ = std::fs::remove_dir_all(&base);
@@ -7198,7 +7205,7 @@ pub(crate) mod tests {
     fn a_screenshot_without_a_path_goes_to_the_vfs_temporary_folder() {
         let image = egui::ColorImage::new([4, 3], vec![egui::Color32::GREEN; 12]);
         let path = vfs::temp_dir().join("solidcraft-shot.png");
-        let reply = save_screenshot(&image, None);
+        let reply = save_screenshot(&image, None, |_| ());
         assert_eq!(reply, json!({"ok": true, "result": {"path": path.to_string_lossy(), "width": 4, "height": 3}}));
         assert!(path.is_file());
     }

@@ -369,6 +369,7 @@ fn assistant(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
             status: Some(ToolStatus::Failed),
             input: None,
             output: Some("Use a smaller radius".into()),
+            pictures: Vec::new(),
         },
         Item::Approval { id: 1, title: "Export plate.step".into(), tool: "export".into(), answer: None },
     ];

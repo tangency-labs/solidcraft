@@ -10,6 +10,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::Picture;
+
 /// One advertised value, with an optional human-readable group label.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -807,6 +809,8 @@ pub enum Incoming {
         thought: bool,
         text: String,
     },
+    /// A picture in the agent's answer.
+    Picture(Picture),
     /// A new tool call, or news about one (`title`/`status` when they changed).
     Tool {
         id: String,
@@ -815,6 +819,10 @@ pub enum Incoming {
         status: Option<ToolStatus>,
         input: Option<Value>,
         output: Option<String>,
+        /// The pictures it returned, when this news has any.
+        pictures: Option<Vec<Picture>>,
+        /// The first bytes of a picture the agent left the middle out of ([`cut_picture`]).
+        cut: Option<Vec<u8>>,
         /// Which of Claude Code's own tools it is (`_meta.claudeCode.toolName`), when the Claude
         /// adapter says.
         claude_tool: Option<String>,
@@ -869,10 +877,71 @@ pub enum Incoming {
 
 /// The longest text kept from one tool call's output.
 const MAX_OUTPUT: usize = 2000;
+/// The most content items read from one tool call's output.
+const MAX_CONTENT: usize = 16;
+/// The most pictures shown for one tool call; each one is named in its text as well.
+const MAX_PICTURES: usize = 8;
+
+/// A content block, or the one a tool call content item wraps (`{type: "content", content}`).
+fn content_block(c: &Value) -> Option<&Value> {
+    if c.get("type").and_then(Value::as_str) == Some("content") { c.get("content") } else { Some(c) }
+}
+
+/// A picture in a content block.
+enum Shown {
+    /// The data of an `image` or a `resource`.
+    Sent(Picture),
+    /// The file on this computer that an image or a `resource_link` names.
+    File(String),
+}
+
+fn content_picture(c: &Value) -> Option<Shown> {
+    let block = content_block(c)?;
+    let (holder, data) = match block.get("type").and_then(Value::as_str) {
+        Some("image" | "resource_link") => (block, "data"),
+        Some("resource") => (block.get("resource")?, "blob"),
+        _ => return None,
+    };
+    let text = |k: &str| holder.get(k).and_then(Value::as_str);
+    let sent = text("mimeType").zip(text(data)).and_then(|(mime, data)| super::backend::read_picture(mime, data));
+    sent.map(|bytes| Shown::Sent(Picture::new(bytes, ""))).or_else(|| super::markdown::picture_path(text("uri")?).map(Shown::File))
+}
+
+/// The pictures a tool call returned: in its content or, from Codex, in the MCP result it passes on
+/// as `rawOutput`, as it came or packed into a text ([`packed_result`]).
+fn tool_pictures(u: &Value) -> Option<Vec<Picture>> {
+    let read = |content: &Value| -> Option<Vec<Picture>> {
+        let shown = content.as_array()?.iter().take(MAX_CONTENT).filter_map(content_picture).take(MAX_PICTURES);
+        let pictures: Vec<Picture> = shown
+            .map(|shown| match shown {
+                Shown::Sent(picture) => picture,
+                Shown::File(path) => Picture::linked(&path),
+            })
+            .collect();
+        (!pictures.is_empty()).then_some(pictures)
+    };
+    ["/content", "/rawOutput/result/content"]
+        .iter()
+        .find_map(|at| read(u.pointer(at)?))
+        .or_else(|| read(serde_json::from_str::<Value>(packed_result(u)?).ok()?.get("content")?))
+}
+
+/// The MCP result Codex packs, as JSON, into the one text block of a call its code mode made. It
+/// leaves the middle out of one over 1 MiB, with a note between the halves (codex-acp 2.17.0).
+fn packed_result(u: &Value) -> Option<&str> {
+    let [block] = u.pointer("/rawOutput/result/content")?.as_array()?.as_slice() else { return None };
+    block.get("text")?.as_str().filter(|text| text.starts_with(r#"{"content":["#))
+}
+
+/// The first bytes of a picture that came with its middle left out ([`packed_result`]).
+fn cut_picture(u: &Value) -> Option<Vec<u8>> {
+    let data = packed_result(u)?.strip_prefix(r#"{"content":[{"type":"image","data":""#)?;
+    let (head, _) = data.split_once('…')?;
+    super::backend::base64_head(head)
+}
 
 fn content_text(c: &Value) -> Option<String> {
-    // A content block, or a tool call content item wrapping one (`{type: "content", content}`).
-    let block = if c.get("type").and_then(Value::as_str) == Some("content") { c.get("content")? } else { c };
+    let block = content_block(c)?;
     match block.get("type").and_then(Value::as_str) {
         Some("text") => block.get("text").and_then(Value::as_str).map(str::to_string),
         Some("image") => Some("[image]".into()),
@@ -884,7 +953,7 @@ fn content_text(c: &Value) -> Option<String> {
 }
 
 fn tool_output(u: &Value) -> Option<String> {
-    let parts: Vec<String> = u.get("content")?.as_array()?.iter().take(16).filter_map(content_text).collect();
+    let parts: Vec<String> = u.get("content")?.as_array()?.iter().take(MAX_CONTENT).filter_map(content_text).collect();
     if parts.is_empty() {
         return None;
     }
@@ -955,10 +1024,16 @@ pub fn parse(line: &str) -> Option<Incoming> {
 fn update(u: &Value, session: &str) -> Incoming {
     let s = |k: &str| u.get(k).and_then(Value::as_str).map(str::to_string);
     match u.get("sessionUpdate").and_then(Value::as_str) {
-        Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => match u.get("content").and_then(content_text) {
-            Some(text) => Incoming::Text { thought: kind == "agent_thought_chunk", text },
-            None => Incoming::Ignored,
-        },
+        Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
+            let (thought, content) = (kind == "agent_thought_chunk", u.get("content"));
+            match content.filter(|_| !thought).and_then(content_picture) {
+                Some(Shown::Sent(picture)) => return Incoming::Picture(picture),
+                // Named as in the answer's text: the chat decides there whether it may read it.
+                Some(Shown::File(path)) => return Incoming::Text { thought, text: super::markdown::picture_reference(&path) },
+                None => {}
+            }
+            content.and_then(content_text).map_or(Incoming::Ignored, |text| Incoming::Text { thought, text })
+        }
         Some("tool_call" | "tool_call_update") => match s("toolCallId") {
             Some(id) => Incoming::Tool {
                 id,
@@ -968,6 +1043,8 @@ fn update(u: &Value, session: &str) -> Incoming {
                 // ACP's `rawInput`: the arguments the tool was called with.
                 input: u.get("rawInput").filter(|v| v.is_object()).cloned(),
                 output: tool_output(u),
+                pictures: tool_pictures(u),
+                cut: cut_picture(u),
                 claude_tool: u.pointer("/_meta/claudeCode/toolName").and_then(Value::as_str).map(str::to_string),
             },
             None => Incoming::Ignored,
@@ -1540,6 +1617,8 @@ mod tests {
                 status: Some(ToolStatus::Completed),
                 input: None,
                 output: Some("ok".into()),
+                pictures: None,
+                cut: None,
                 claude_tool: None,
             })
         );
@@ -1566,6 +1645,77 @@ mod tests {
         let u = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "content": [{"type": "content", "content": {"type": "text", "text": long}}]});
         let Incoming::Tool { output: Some(o), .. } = update(&u, "s") else { panic!() };
         assert!(o.len() <= MAX_OUTPUT + 3 && o.ends_with('…'));
+    }
+
+    #[test]
+    fn pictures_are_read_from_tool_results_and_answers() {
+        let png = |n: u8| [b"\x89PNG\r\n\x1a\n\0\0\0".as_slice(), &[n]].concat();
+        let block = |n: u8| json!({"type": "image", "mimeType": "image/png", "data": super::super::backend::base64(&png(n))});
+        let wrapped = |block: Value| json!({"type": "content", "content": block});
+        let tool = |content: Vec<Value>| {
+            let u = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed", "content": content});
+            let Incoming::Tool { output, pictures, .. } = update(&u, "s") else { panic!("a tool call") };
+            (output, pictures)
+        };
+        let resource = json!({"type": "resource", "resource": {"uri": "file:///a.png", "mimeType": "image/png", "blob": super::super::backend::base64(&png(2))}});
+        let (output, pictures) = tool(vec![wrapped(json!({"type": "text", "text": "front"})), wrapped(block(1)), wrapped(resource)]);
+        assert_eq!(output.as_deref(), Some("front\n[image]"), "the text still says where a picture was");
+        assert_eq!(pictures, Some(vec![Picture::new(png(1), ""), Picture::new(png(2), "")]));
+
+        let (output, pictures) = tool(vec![wrapped(json!({"type": "image", "mimeType": "image/png", "data": "nonsense"}))]);
+        assert_eq!((output.as_deref(), pictures), (Some("[image]"), None), "what can't be shown stays a word");
+        assert_eq!(tool(vec![wrapped(json!({"type": "text", "text": "ok"}))]).1, None);
+        assert_eq!(tool((0..20).map(|n| wrapped(block(n))).collect()).1.map(|p| p.len()), Some(MAX_PICTURES));
+
+        // Codex: a picture it looked at is a link to the file, a picture it made may be both, and an
+        // MCP tool's result comes whole as the raw output.
+        let link = |uri: &str| wrapped(json!({"type": "resource_link", "name": "x", "uri": uri}));
+        assert_eq!(
+            tool(vec![link("/tmp/seen.png"), link("/tmp/notes.txt"), link("https://a.b/c.png")]).1,
+            Some(vec![Picture::linked("/tmp/seen.png")])
+        );
+        let made = |data: &str| wrapped(json!({"type": "image", "mimeType": "image/png", "data": data, "uri": "/tmp/made.png"}));
+        let sent = super::super::backend::base64(&png(4));
+        assert_eq!(tool(vec![made(&sent)]).1, Some(vec![Picture::new(png(4), "")]));
+        assert_eq!(tool(vec![made("too much to send")]).1, Some(vec![Picture::linked("/tmp/made.png")]));
+        let raw = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed",
+            "rawOutput": {"result": {"content": [{"type": "text", "text": "front"}, block(5)], "structuredContent": null}, "error": null}});
+        let Incoming::Tool { pictures, .. } = update(&raw, "s") else { panic!("a tool call") };
+        assert_eq!(pictures, Some(vec![Picture::new(png(5), "")]));
+
+        // Its code mode packs that result into one text, and cuts the middle out of a big one.
+        let packed = |text: &str| {
+            let u = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed",
+                "rawOutput": {"result": {"content": [{"type": "text", "text": text}], "structuredContent": null}, "error": null}});
+            let Incoming::Tool { pictures, cut, .. } = update(&u, "s") else { panic!("a tool call") };
+            (pictures, cut)
+        };
+        let whole = format!(r#"{{"content":[{},{{"type":"text","text":"front"}}]}}"#, block(6));
+        assert_eq!(packed(&whole), (Some(vec![Picture::new(png(6), "")]), None));
+        assert_eq!(packed(r#"{"bodies":["Body1"]}"#), (None, None));
+        let big: Vec<u8> = (0..60_000u32).map(|n| (n % 251) as u8).collect();
+        let data = super::super::backend::base64(&big);
+        let cut = |head: usize| {
+            packed(&format!(r#"{{"content":[{{"type":"image","data":"{}…1421825 chars truncated…{}"}}]}}"#, &data[..head], &data[70_000..]))
+        };
+        assert_eq!(cut(40_003), (None, Some(big[..30_000].to_vec())), "whole groups of four up to the cut");
+        assert_eq!(cut(400), (None, None), "too little to tell pictures apart");
+
+        let said = |kind: &str| update(&json!({"sessionUpdate": kind, "content": block(3)}), "s");
+        assert_eq!(said("agent_message_chunk"), Incoming::Picture(Picture::new(png(3), "")));
+        let file = json!({"type": "resource_link", "uri": "file:///tmp/my%20file.png", "name": "file"});
+        assert_eq!(
+            update(&json!({"sessionUpdate": "agent_message_chunk", "content": file}), "s"),
+            Incoming::Text { thought: false, text: "![](</tmp/my file.png>)".into() },
+            "a file is named, for the chat to decide whether it reads it"
+        );
+        for (uri, path) in [("file:///tmp/a%3Eb%2520.png", "/tmp/a>b%20.png"), ("/tmp/(1) <a>.png", "/tmp/(1) <a>.png")] {
+            let link = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "resource_link", "uri": uri, "name": "file"}});
+            let Incoming::Text { text, .. } = update(&link, "s") else { panic!("a text") };
+            let named = super::super::markdown::Span::Image { alt: String::new(), path: path.into() };
+            assert_eq!(super::super::markdown::spans(&text), [named], "{text}");
+        }
+        assert_eq!(said("agent_thought_chunk"), Incoming::Text { thought: true, text: "[image]".into() });
     }
 
     #[test]

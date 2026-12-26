@@ -437,9 +437,12 @@ fn toggle_pressed_on(ctx: &egui::Context, keys: &[String], windows: bool) -> boo
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const THUMB_MAX: (f32, f32) = (150.0, 56.0);
+pub(super) const THUMB_MAX: (f32, f32) = (150.0, 56.0);
 #[cfg(not(target_arch = "wasm32"))]
 const PREVIEW_MAX: (f32, f32) = (560.0, 380.0);
+/// The agent's own pictures: big enough to read without opening the viewer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const AGENT_PICTURE_MAX: (f32, f32) = (420.0, 260.0);
 
 /// Show or hide the panel (a folded panel unfolds first).
 pub fn toggle(app: &mut SolveApp) {
@@ -835,41 +838,62 @@ fn shorten(s: &str, max: usize) -> String {
 /// The pictures of a message as small thumbnails in a row. Hovering one shows it bigger for as long
 /// as the pointer stays; a click returns its place in the row, to open the viewer there.
 #[cfg(not(target_arch = "wasm32"))]
-fn picture_strip(ui: &mut egui::Ui, n: usize, pictures: &[Picture]) -> Option<usize> {
-    let t = Tokens::get();
+fn picture_strip(ui: &mut egui::Ui, n: usize, pictures: &[Picture], max: (f32, f32)) -> Option<usize> {
+    if pictures.is_empty() {
+        return None;
+    }
     let mut clicked = None;
     ui.horizontal_wrapped(|ui| {
         for (i, picture) in pictures.iter().enumerate() {
-            let texture = match picture.texture(ui.ctx()) {
-                Shown::Ready(texture) => texture,
-                // Being decoded: a spinner the size of a thumbnail's corner, until it is in.
-                Shown::Loading => {
-                    ui.add(egui::Spinner::new().size(t.space_24));
-                    continue;
-                }
-                // Not a readable picture: its name, or the plain caption.
-                Shown::Failed => {
-                    let caption = if picture.note.is_empty() { tr!("ui.agent_chat_view_attached").to_string() } else { picture.note.clone() };
-                    ui.label(RichText::new(caption).color(t.text_dim).size(t.font_small));
-                    continue;
-                }
-            };
-            let size = fit(texture.resolution_vec2(), vec2(THUMB_MAX.0, THUMB_MAX.1));
-            let thumb = ui.add(egui::Image::new((texture.id(), size)).corner_radius(t.radius_sm).sense(Sense::click()));
-            solidcraft_ui_registry::publish_handle(&format!("agent_chat:picture:{n}:{i}"), thumb.rect.center());
-            let hover_max = (ui.ctx().content_rect().size() * 0.5).min(vec2(PREVIEW_MAX.0, PREVIEW_MAX.1));
-            let thumb = thumb.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_ui(|ui| {
-                ui.add(egui::Image::new((texture.id(), fit(texture.resolution_vec2(), hover_max))).corner_radius(t.radius_sm));
-                if !picture.note.is_empty() {
-                    ui.label(&picture.note);
-                }
-            });
-            if thumb.clicked() {
+            let thumb = picture_thumb(ui, &format!("agent_chat:picture:{n}:{i}"), picture, max);
+            if thumb.is_some_and(|t| t.clicked()) {
                 clicked = Some(i);
             }
         }
     });
     clicked
+}
+
+/// One picture at most `max` big, published as `handle`: a spinner until its size is known, words
+/// when it can't be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn picture_thumb(ui: &mut egui::Ui, handle: &str, picture: &Picture, max: (f32, f32)) -> Option<egui::Response> {
+    let thumb = draw_picture(ui, picture, vec2(max.0.min(ui.max_rect().width()), max.1), Sense::click())?;
+    solidcraft_ui_registry::publish_handle(handle, thumb.rect.center());
+    let hover_max = (ui.ctx().content_rect().size() * 0.5).min(vec2(PREVIEW_MAX.0, PREVIEW_MAX.1));
+    Some(thumb.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_ui(|ui| {
+        draw_picture(ui, picture, hover_max, Sense::hover());
+        if !picture.note.is_empty() {
+            ui.label(&picture.note);
+        }
+    }))
+}
+
+/// `picture` in the room its size takes within `max`. It is decoded once that is on screen, with a
+/// spinner there until it is.
+#[cfg(not(target_arch = "wasm32"))]
+fn draw_picture(ui: &mut egui::Ui, picture: &Picture, max: egui::Vec2, sense: Sense) -> Option<egui::Response> {
+    let t = Tokens::get();
+    let size = match picture.look() {
+        Look::Sized(pixels) => fit(pixels.map(|side| side as f32).into(), max),
+        Look::Coming => {
+            ui.add(egui::Spinner::new().size(t.space_24));
+            return None;
+        }
+        Look::Unreadable => {
+            ui.label(RichText::new(picture.unreadable()).color(t.text_dim).size(t.font_small));
+            return None;
+        }
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, ui.is_enabled(), &picture.note));
+    if ui.is_rect_visible(rect) {
+        match picture.texture(ui.ctx()) {
+            Some(texture) => egui::Image::new((texture.id(), size)).corner_radius(t.radius_sm).paint_at(ui, rect),
+            None => egui::Spinner::new().paint_at(ui, Rect::from_center_size(rect.center(), size.min(egui::Vec2::splat(t.space_24)))),
+        }
+    }
+    Some(response)
 }
 
 /// `size` scaled to fit in `max`, keeping its shape (never below one point).
@@ -907,19 +931,11 @@ fn gallery_window(chat: &mut AgentChat, ctx: &egui::Context) {
             ui.label(RichText::new(format!("{} / {}", gallery.at + 1, count)).color(t.text_dim));
         });
         if let Some(picture) = gallery.pictures.get(gallery.at) {
-            match picture.texture(ui.ctx()) {
-                Shown::Ready(texture) => {
-                    let resp = ui.add(egui::Image::new((texture.id(), fit(texture.resolution_vec2(), max))).corner_radius(t.radius_sm));
-                    solidcraft_ui_registry::publish_rect("agent_chat:gallery_picture", resp.rect);
-                }
-                Shown::Loading => {
-                    ui.add(egui::Spinner::new().size(t.space_24));
-                }
-                Shown::Failed => {
-                    ui.label(RichText::new(tr!("ui.agent_chat_view_attached")).color(t.text_dim));
-                }
+            let drawn = draw_picture(ui, picture, max, Sense::hover());
+            if let Some(drawn) = &drawn {
+                solidcraft_ui_registry::publish_rect("agent_chat:gallery_picture", drawn.rect);
             }
-            if !picture.note.is_empty() {
+            if !picture.note.is_empty() && (drawn.is_some() || picture.note != picture.unreadable()) {
                 ui.add(egui::Label::new(&picture.note).wrap());
             }
         }
@@ -3038,8 +3054,11 @@ struct MeasuredBlock {
 #[derive(Clone, Debug, Default)]
 pub(super) struct TranscriptLayoutCache {
     key: Option<TranscriptLayoutKey>,
+    /// The slots of items taken out from between others, in order: no item gets one again.
+    gaps: Vec<u64>,
     blocks: std::collections::HashMap<u64, MeasuredBlock>,
     tool_payload_revs: std::collections::HashMap<u64, u64>,
+    pub(super) answer_pictures: super::pictures::AnswerPictures,
     pub(super) selected_slots: Option<(u64, u64)>,
     selecting_drag: bool,
     pub(super) focused_slot: Option<(Id, u64)>,
@@ -3056,8 +3075,10 @@ pub(super) struct TranscriptLayoutCache {
 impl TranscriptLayoutCache {
     pub(super) fn clear(&mut self) {
         self.key = None;
+        self.gaps.clear();
         self.blocks.clear();
         self.tool_payload_revs.clear();
+        self.answer_pictures = super::pictures::AnswerPictures::default();
         self.selected_slots = None;
         self.selecting_drag = false;
         self.focused_slot = None;
@@ -3067,6 +3088,20 @@ impl TranscriptLayoutCache {
         }
         self.scroll_id = None;
         self.last_laid_out_blocks = 0;
+    }
+
+    /// The slot of the item at `at` of a conversation that dropped `evicted` items, the gaps
+    /// included: heights, pictures and what is folded are kept by it.
+    pub(super) fn slot(&self, evicted: u64, at: usize) -> u64 {
+        let first = evicted.saturating_sub(self.gaps.len() as u64) + at as u64;
+        self.gaps.iter().fold(first, |slot, gap| slot + u64::from(*gap <= slot))
+    }
+
+    /// The item at `at` goes and counts as dropped; the others keep their slots.
+    pub(super) fn leave_out(&mut self, evicted: u64, at: usize) {
+        let slot = self.slot(evicted, at);
+        self.gaps.insert(self.gaps.partition_point(|gap| *gap < slot), slot);
+        self.blocks.remove(&slot);
     }
 
     pub(super) fn bump_tool_payload(&mut self, slot: u64) {
@@ -3080,6 +3115,7 @@ impl TranscriptLayoutCache {
     pub(super) fn invalidate_from(&mut self, from_slot: u64) {
         self.blocks.retain(|&slot, _| slot < from_slot);
         self.tool_payload_revs.retain(|&slot, _| slot < from_slot);
+        self.answer_pictures.keep(0..from_slot);
     }
 
     #[cfg(test)]
@@ -3111,6 +3147,14 @@ struct ConversationAcc {
     clear_quote: bool,
 }
 
+/// What the height of `pictures` depends on.
+#[cfg(not(target_arch = "wasm32"))]
+fn hash_pictures(pictures: &[Picture], h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    pictures.len().hash(h);
+    pictures.iter().for_each(|picture| picture.look().hash(h));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, range: std::ops::Range<usize>, current: &Revision) -> Option<u64> {
     use std::hash::{Hash, Hasher};
@@ -3123,14 +3167,14 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
 
     let mut group_open = true;
     if count >= 2 && chat.items[range.clone()].iter().any(|item| !tool_pinned_visible(item)) {
-        let group_slot = chat.evicted_items + range.start as u64;
+        let group_slot = chat.slot(range.start);
         let group_id = Id::unique(("agent_chat_tools", group_slot));
         group_open = ctx.data(|d| d.get_temp::<bool>(group_id)).unwrap_or(false);
         group_open.hash(&mut h);
     }
 
     for k in range {
-        let slot = chat.evicted_items + k as u64;
+        let slot = chat.slot(k);
         let stamp = chat.stamp(k);
         stamp.known().hash(&mut h);
         stamp.took.map(|(ms, ok)| (ms.to_bits(), ok)).hash(&mut h);
@@ -3139,12 +3183,7 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
                 0u8.hash(&mut h);
                 text.hash(&mut h);
                 image.hash(&mut h);
-                pictures.len().hash(&mut h);
-                for picture in pictures {
-                    // Still being decoded: a spinner now, a taller thumbnail once it is in.
-                    let texture = picture.decode.texture.get()?;
-                    texture.as_ref().map(egui::TextureHandle::resolution).hash(&mut h);
-                }
+                hash_pictures(pictures, &mut h);
                 context.groups.len().hash(&mut h);
                 context.items.len().hash(&mut h);
                 chat.gone.sent.get(&k).hash(&mut h);
@@ -3159,9 +3198,11 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
                     let id = Id::unique(("agent_chat_thought", slot));
                     let open = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(!view.thinking_folded);
                     open.hash(&mut h);
+                } else {
+                    chat.transcript_cache.answer_pictures.hash(slot, &mut h);
                 }
             }
-            Item::Tool { title, kind, status, input, output, .. } => {
+            Item::Tool { title, kind, status, input, output, pictures, .. } => {
                 2u8.hash(&mut h);
                 status.map(|s| s as u8).hash(&mut h);
                 if !group_open && !tool_pinned_visible(&chat.items[k]) {
@@ -3171,6 +3212,7 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
                 title.hash(&mut h);
                 kind.hash(&mut h);
                 (input.is_some(), output.is_some()).hash(&mut h);
+                hash_pictures(pictures, &mut h);
                 let tool_id = Id::unique(("sc_agent_tool", slot));
                 let details = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, tool_id, false);
                 let openness = details.openness(ctx);
@@ -3201,6 +3243,7 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
                 }
                 answer.hash(&mut h);
                 plan.hash(&mut h);
+                chat.transcript_cache.answer_pictures.hash(slot, &mut h);
             }
             Item::Approval { id, title, tool, answer } => {
                 if answer.is_none() || chat.held.iter().any(|held| held.id == *id && held.review.is_some()) {
@@ -3228,6 +3271,10 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
                 text.hash(&mut h);
                 error.hash(&mut h);
             }
+            Item::Pictures(pictures) => {
+                8u8.hash(&mut h);
+                hash_pictures(pictures, &mut h);
+            }
         }
     }
     Some(h.finish())
@@ -3250,7 +3297,7 @@ fn draw_conversation_block(
     let all_selected = chat.all_selected;
     let mut focused = false;
     let n = range.start;
-    let slot = chat.evicted_items + n as u64;
+    let slot = chat.slot(n);
     let md_slot = slot as usize;
     let stamp = chat.stamp(n);
 
@@ -3272,7 +3319,7 @@ fn draw_conversation_block(
                 if !open && !tool_pinned_visible(next) {
                     continue;
                 }
-                if let Item::Tool { title, kind, status, input, output, .. } = next {
+                if let Item::Tool { title, kind, status, input, output, pictures, .. } = next {
                     let words = summary::summary(title, input.as_ref(), output.as_deref(), *status == Some(ToolStatus::Completed), units);
                     let call = ToolCall {
                         title,
@@ -3285,8 +3332,11 @@ fn draw_conversation_block(
                         now,
                         live: busy,
                     };
-                    let item_slot = chat.evicted_items + (n + offset) as u64;
+                    let item_slot = chat.slot(n + offset);
                     tool_card(ui, n + offset, item_slot, &call);
+                    if let Some(at) = picture_strip(ui, n + offset, pictures, AGENT_PICTURE_MAX) {
+                        acc.open_gallery = Some(Gallery { pictures: pictures.clone(), at });
+                    }
                 }
             }
         });
@@ -3297,7 +3347,6 @@ fn draw_conversation_block(
         return focused;
     }
 
-    let evicted = chat.evicted_items;
     match &chat.items[n] {
         Item::User { text, image, pictures, context, files, quotes } => {
             // A picture-only prompt has no text to copy: no action rather than an empty copy (#10675).
@@ -3311,7 +3360,7 @@ fn draw_conversation_block(
                     acc.hovered = Some(Hovered::Group { sent: true, at: n, group });
                 }
                 if !pictures.is_empty() {
-                    if let Some(at) = picture_strip(ui, n, pictures) {
+                    if let Some(at) = picture_strip(ui, n, pictures, THUMB_MAX) {
                         acc.open_gallery = Some(Gallery { pictures: pictures.clone(), at });
                     }
                 } else if *image {
@@ -3341,7 +3390,7 @@ fn draw_conversation_block(
             crate::scenario::publish_rect(&format!("agent_chat:bubble:{n}"), bubble.response.rect);
             if copyable {
                 let drawn = egui::Rect::from_x_y_ranges(before.x_range(), before.min.y..=ui.cursor().min.y);
-                let resp = ui.interact(drawn, Id::unique(("agent_chat_msg", evicted + n as u64)), Sense::hover());
+                let resp = ui.interact(drawn, Id::unique(("agent_chat_msg", slot)), Sense::hover());
                 copy_message_menu(ui, &resp, n, text, false);
             }
         }
@@ -3374,8 +3423,12 @@ fn draw_conversation_block(
             } else {
                 let before = ui.cursor();
                 let link = ui_kit::assistant_prose(ui, |ui| {
-                    super::markdown_view::show_with_entities(ui, md_slot, text, all_selected, Some(&view.entity_index))
+                    let pictures = &mut chat.transcript_cache.answer_pictures;
+                    super::markdown_view::show_with_entities(ui, md_slot, text, all_selected, Some(&view.entity_index), pictures)
                 });
+                if let Some(at) = link.picture {
+                    acc.open_gallery = chat.transcript_cache.answer_pictures.gallery(slot, at);
+                }
                 if let Some(entity) = link.hovered {
                     acc.hovered = Some(Hovered::Entity(entity));
                 }
@@ -3403,6 +3456,11 @@ fn draw_conversation_block(
             }
         }
         Item::Tool { .. } => {}
+        Item::Pictures(pictures) => {
+            if let Some(at) = picture_strip(ui, n, pictures, AGENT_PICTURE_MAX) {
+                acc.open_gallery = Some(Gallery { pictures: pictures.clone(), at });
+            }
+        }
         Item::Plan(entries) => {
             for (c, s) in entries {
                 let (color, filled) = match s.as_str() {
@@ -3426,9 +3484,13 @@ fn draw_conversation_block(
                         let shown = ui_kit::assistant_tool_detail(ui, |ui| {
                             ui.set_min_width(ui.available_width().max(0.0));
                             ui_kit::assistant_prose(ui, |ui| {
-                                super::markdown_view::show_with_entities(ui, md_slot, plan, all_selected, Some(&view.entity_index))
+                                let pictures = &mut chat.transcript_cache.answer_pictures;
+                                super::markdown_view::show_with_entities(ui, md_slot, plan, all_selected, Some(&view.entity_index), pictures)
                             })
                         });
+                        if let Some(at) = shown.inner.picture {
+                            acc.open_gallery = chat.transcript_cache.answer_pictures.gallery(slot, at);
+                        }
                         if let Some(entity) = shown.inner.hovered {
                             acc.hovered = Some(Hovered::Entity(entity));
                         }
@@ -3621,6 +3683,11 @@ fn draw_conversation_block(
     focused
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn any_drawn(pictures: &[Picture]) -> bool {
+    pictures.iter().any(|p| matches!(p.look(), Look::Sized(_)))
+}
+
 /// Whether laying out the block starting at item `n` emits at least one keyboard Tab stop (`Sense::FOCUSABLE`).
 #[cfg(not(target_arch = "wasm32"))]
 fn block_has_tab_stop(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, n: usize, current: &Revision, screen_reader: bool) -> bool {
@@ -3638,13 +3705,16 @@ fn block_has_tab_stop(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, n
         };
     }
     match &chat.items[n] {
-        Item::User { text, pictures, .. } => !text.is_empty() || pictures.iter().any(|p| p.decode.texture.get().is_some_and(Option::is_some)),
+        Item::User { text, pictures, .. } => !text.is_empty() || any_drawn(pictures),
+        Item::Pictures(pictures) => any_drawn(pictures),
         Item::Agent { thought, text } => *thought || !text.is_empty(),
         Item::Tool { .. } => true,
         Item::Plan(_) | Item::Notice { .. } => false,
         Item::Permission { options, answer, plan, .. } => {
             (answer.is_none() && !options.is_empty())
-                || plan.as_deref().is_some_and(|p| super::markdown_view::has_tab_stop(ctx, (chat.evicted_items + n as u64) as usize, p))
+                || plan
+                    .as_deref()
+                    .is_some_and(|p| super::markdown_view::has_tab_stop(ctx, chat.slot(n) as usize, p, &chat.transcript_cache.answer_pictures))
         }
         Item::Approval { id, answer, .. } => answer.is_none() || chat.held.iter().any(|held| held.id == *id && held.review.is_some()),
         Item::Changes { revision, history, undone, .. } => {
@@ -3708,10 +3778,11 @@ fn conversation_in_viewport(
         chat.transcript_cache.blocks.clear();
     }
 
-    let min_slot = chat.evicted_items;
-    let max_slot = min_slot + chat.items.len() as u64;
+    let (min_slot, max_slot) = (chat.slot(0), chat.slot(chat.items.len()));
+    chat.transcript_cache.gaps.retain(|gap| *gap > min_slot);
     chat.transcript_cache.blocks.retain(|&slot, _| slot >= min_slot && slot < max_slot);
     chat.transcript_cache.tool_payload_revs.retain(|&slot, _| slot >= min_slot && slot < max_slot);
+    chat.transcript_cache.answer_pictures.keep(min_slot..max_slot);
 
     let has_sel_before = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
     let (primary_pressed, primary_down, primary_released, shift, press_origin) = ui.input(|i| {
@@ -3765,7 +3836,7 @@ fn conversation_in_viewport(
         } else {
             idx + 1
         };
-        blocks_meta.push((idx, end, chat.evicted_items + idx as u64));
+        blocks_meta.push((idx, end, chat.slot(idx)));
         idx = end;
     }
 
@@ -4589,10 +4660,11 @@ fn is_tool_run_item(item: &Item) -> bool {
     matches!(item, Item::Tool { .. })
 }
 
-/// Failed tool calls and tool calls waiting for approval stay visible even when their run is collapsed.
+/// Failed tool calls, tool calls waiting for approval and those that returned pictures stay visible
+/// even when their run is collapsed.
 #[cfg(not(target_arch = "wasm32"))]
 fn tool_pinned_visible(item: &Item) -> bool {
-    matches!(item, Item::Tool { status: Some(ToolStatus::Failed | ToolStatus::Pending), .. })
+    matches!(item, Item::Tool { status, pictures, .. } if matches!(status, Some(ToolStatus::Failed | ToolStatus::Pending)) || !pictures.is_empty())
 }
 
 /// Single-click header for a run of two or more consecutive tool calls; returns whether it toggled.

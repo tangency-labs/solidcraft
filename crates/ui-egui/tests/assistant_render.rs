@@ -40,6 +40,7 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
                     status: Some(ToolStatus::Completed),
                     input: None,
                     output: Some("plate_width = 80 mm".into()),
+                    pictures: Vec::new(),
                 },
                 Item::Tool {
                     id: "fillet".into(),
@@ -48,6 +49,7 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
                     status: Some(ToolStatus::Failed),
                     input: None,
                     output: Some("The requested radius is too large. Try a smaller radius.".into()),
+                    pictures: Vec::new(),
                 },
                 Item::Agent {
                     thought: false,

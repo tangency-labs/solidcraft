@@ -8,6 +8,7 @@
 
 use serde_json::Value;
 
+use super::Picture;
 pub use super::acp::{AuthMethod, PermissionOption, ToolStatus};
 pub use super::acp::{ConfigChoice, ConfigOption};
 
@@ -104,7 +105,16 @@ pub enum Event {
         status: Option<ToolStatus>,
         input: Option<Value>,
         output: Option<String>,
+        /// The pictures it returned, when this news has any.
+        pictures: Option<Vec<Picture>>,
     },
+    /// The first bytes of a picture call `id` returned, the rest left out on the way.
+    CutPicture {
+        id: String,
+        head: Vec<u8>,
+    },
+    /// Pictures the agent put in its answer.
+    Pictures(Vec<Picture>),
     /// Its plan, replaced whole: each entry with its status.
     Plan(Vec<(String, String)>),
     /// It asks before running something of its own; answered with [`ChatBackend::answer_permission`].
@@ -312,6 +322,111 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+fn base64_digit(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Whether `data` is canonical non-empty standard base64 (RFC 4648) with at most two trailing `=`.
+fn is_valid_base64(data: &str) -> bool {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let padding = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let payload_len = bytes.len() - padding;
+    if payload_len == 0 || !bytes[..payload_len].iter().all(|&b| base64_digit(b).is_some()) {
+        return false;
+    }
+    if padding > 0 {
+        let Some(last) = base64_digit(bytes[payload_len - 1]) else { return false };
+        let mask = if padding == 2 { 0x0f } else { 0x03 };
+        if last & mask != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Decodes up to `max_bytes` leading bytes of a validated standard base64 string.
+fn decode_base64_prefix(data: &str, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_bytes);
+    for chunk in data.as_bytes().as_chunks::<4>().0 {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let Some(d0) = base64_digit(chunk[0]) else { break };
+        let Some(d1) = base64_digit(chunk[1]) else { break };
+        let pad = if chunk[2] == b'=' {
+            2
+        } else if chunk[3] == b'=' {
+            1
+        } else {
+            0
+        };
+        let d2 = if pad < 2 { base64_digit(chunk[2]).unwrap_or(0) } else { 0 };
+        let d3 = if pad == 0 { base64_digit(chunk[3]).unwrap_or(0) } else { 0 };
+        let n = (u32::from(d0) << 18) | (u32::from(d1) << 12) | (u32::from(d2) << 6) | u32::from(d3);
+        let take = (3 - pad).min(max_bytes - out.len());
+        for i in 0..take {
+            out.push(((n >> (16 - i * 8)) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn matches_image_header(mime_type: &str, header: &[u8]) -> bool {
+    match mime_type {
+        "image/png" => header.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => header.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a"),
+        "image/webp" => header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP".as_slice()),
+        _ => false,
+    }
+}
+
+/// A picture in a message, checked but still in base64: its MIME type as the protocols spell it and
+/// its data. `None` when it is no PNG, JPEG, GIF or WebP, longer than `max` characters, or not the
+/// kind of picture it says it is.
+pub fn picture_data<'a>(mime: &str, data: &'a str, max: usize) -> Option<(&'static str, &'a str)> {
+    let mime = match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        _ => return None,
+    };
+    let data = data.trim();
+    (data.len() <= max && is_valid_base64(data) && matches_image_header(mime, &decode_base64_prefix(data, 12))).then_some((mime, data))
+}
+
+/// A picture in a message as its encoded bytes, when the conversation can show it ([`picture_data`]).
+pub fn read_picture(mime: &str, data: &str) -> Option<Vec<u8>> {
+    let (_, data) = picture_data(mime, data, super::MAX_PICTURE_BYTES / 3 * 4)?;
+    Some(decode_base64_prefix(data, data.len() / 4 * 3))
+}
+
+/// Fewest first bytes that tell one picture from another: a PNG starts with its size and settings.
+const MIN_HEAD: usize = 4 << 10;
+
+/// The bytes of base64 text that was cut off somewhere, when they are enough to know a picture by.
+pub fn base64_head(data: &str) -> Option<Vec<u8>> {
+    let head = decode_base64_prefix(data, data.len() / 4 * 3);
+    (head.len() >= MIN_HEAD).then_some(head)
+}
+
 /// A message's parts as ACP content blocks.
 pub fn content_blocks(parts: &[PromptPart]) -> Vec<Value> {
     parts
@@ -336,6 +451,25 @@ mod tests {
         {
             assert_eq!(base64(i.as_bytes()), o);
         }
+    }
+
+    #[test]
+    fn a_picture_is_read_only_when_it_is_the_kind_it_says() {
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain(0..=255).collect();
+        for cut in 0..3 {
+            let bytes = &png[..png.len() - cut];
+            assert_eq!(read_picture("image/png", &base64(bytes)).as_deref(), Some(bytes), "every padding decodes whole");
+        }
+        let data = base64(&png);
+        assert_eq!(read_picture(" IMAGE/PNG ", &format!("{data}\n")), Some(png.clone()));
+        assert_eq!(read_picture("image/jpeg", &data), None, "a PNG that says it is a JPEG");
+        assert_eq!(read_picture("image/svg+xml", &data), None);
+        assert_eq!(read_picture("image/png", ""), None);
+        assert_eq!(read_picture("image/png", &data[1..]), None, "not base64");
+        assert_eq!(read_picture("image/png", &format!("{}é===", &data[..data.len() - 5])), None);
+        let mut big = png;
+        big.resize(super::super::MAX_PICTURE_BYTES + 3, 0);
+        assert_eq!(read_picture("image/png", &base64(&big)), None, "over the size the chat keeps");
     }
 
     #[test]

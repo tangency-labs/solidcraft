@@ -47,7 +47,7 @@ const MAX_DECODE_SIDE: u32 = 20_000;
 const THUMB: u32 = 64;
 
 /// Pictures the agents read as they are; BMP and TIFF are sent as PNG.
-const PICTURE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
+pub(super) const PICTURE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
 /// Text sent in full; SVG goes as its source, which the agents read well.
 const TEXT_EXTS: &[&str] = &["svg", "txt", "md", "markdown", "json", "csv", "tsv", "yaml", "yml", "toml", "xml", "log", "ini", "cfg"];
 
@@ -303,6 +303,22 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// A picture file the agent named, open; `None` for anything but a file of at most
+/// [`MAX_PICTURE_BYTES`].
+pub(super) fn open_picture_file(path: &std::path::Path) -> Option<std::fs::File> {
+    // Asked before opening: opening a pipe waits for its other end.
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.is_file() && meta.len() <= MAX_PICTURE_BYTES { std::fs::File::open(path).ok() } else { None }
+}
+
+/// The bytes of the file [`open_picture_file`] opens.
+pub(super) fn read_picture_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    open_picture_file(path)?.take(MAX_PICTURE_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// A picture from a file's bytes: decoded within limits, and sent as it came when the agents read
 /// that format (PNG, JPEG, GIF, WebP), it is at most [`MAX_SIDE`] on a side and at most
 /// [`MAX_SENT_BYTES`]; otherwise re-encoded (see [`encoded`]).
@@ -389,6 +405,19 @@ fn encoded(name: String, img: image::DynamicImage, limit: usize) -> Result<Attac
         }
         img = img.resize((img.width() / 2).max(1), (img.height() / 2).max(1), image::imageops::FilterType::Triangle);
     }
+}
+
+/// `image` as a JPEG of at most [`MAX_SIDE`] a side.
+pub(super) fn reduced(image: &egui::ColorImage) -> Option<Vec<u8>> {
+    let [w, h] = image.resolution();
+    let (w, h) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let full = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, image.as_raw())?;
+    let scale = (f64::from(MAX_SIDE) / f64::from(w.max(h).max(1))).min(1.0);
+    let side = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+    let small = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(&full, side(w), side(h))).to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&small).ok()?;
+    Some(jpeg)
 }
 
 /// No pixel is see-through (a screenshot or a photo, even when stored with an alpha channel).

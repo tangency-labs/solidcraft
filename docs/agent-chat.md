@@ -562,6 +562,41 @@ load servers you configured for them:
   the Assistant's changes. **Hide highlight** clears the highlight. Closing Assistant,
   changing the design, switching tabs or undoing also clears it.
 - **Tool cards:** each tool call shows as a card with its state; click it to see what it returned.
+- **The agent's pictures** show in the conversation. Hover and click work as for **Attach view**.
+  - One a tool returned (a picture of the view, say) shows under the call's card, also while the
+    other calls around it are folded. PNG, JPEG, GIF and WebP are shown: from a coding agent's call
+    at most eight of up to 4 MB, from an endpoint's at most four of up to 3.75 MB. Others stay a
+    word in the call's result. Codex leaves the middle out of a result over 1 MB. For a picture of
+    the window, SolidCraft shows the one it took for that call, reduced to 2048 pixels; any other
+    picture that big stays a word.
+  - A picture file on this computer that a call links to shows there as well. It is read when the
+    call links it, and once more when the call ends if it was read before that, in case the call
+    wrote it meanwhile. A later version of the file never takes its place; one over 4 MB is kept
+    reduced to 2048 pixels. One that isn't there yet is read when the call links it again.
+  - A picture file the answer names (`![caption](/path/to/picture.png)`, or a link to a picture
+    file) shows under its caption, in headings and tables too. The path must be absolute and on this
+    computer: a picture on the web shows as a link and is never fetched, and an address of another
+    computer (`//host/…`) is never opened. A network drive that is mounted here is read like a local
+    folder. A path with `%20` in it is tried as written, then with a space.
+  - A file an answer names is drawn by itself only where the agent may read without asking you. The
+    agent is the one running in the chat; while none runs, the one that ran in it last. For a
+    coding agent that is the chat's working folder, your **Allowed folders** (unless your
+    organization sets the permissions), the system's temporary folder, and what you sent by path.
+    For an endpoint's model it is the working folder and the allowed folders, and only with **Allow
+    everything** or an **Always allow** for `canvas.insert`, the command it reads a picture file
+    with. Links are followed first, so a link out of such a folder counts as the file it leads to.
+    Any other file shows the path of the file that would be read and **Show picture**, which draws
+    that one file in this chat.
+  - When what the agent may read changes, each file that isn't drawn yet is looked at again.
+  - The file an answer names is read again when its picture is decoded again (see below): one deleted
+    meanwhile stays on show until then. One that can't be read is tried once more when the message is
+    answered.
+  - The conversation keeps the newest 64 pictures the agent sent or its tools returned. One answer
+    draws at most 64 files; the others show as their path.
+  - A picture is decoded only when its place in the conversation is on screen. Its size, from the
+    file's header, holds that place. The 16 drawn last keep their decoded pixels, as do all on
+    screen; an older one is decoded again when you scroll back to it. Three threads read and decode
+    the pictures of every chat.
 - **Formatted text:** the agent's answers show as Markdown: headings, lists, quotes, tables, code
   blocks (with **Copy**), bold, italic, `code` and links (web links only; each link is a button
   that opens it in your browser). A wide table scrolls sideways; one without the `|---|` line

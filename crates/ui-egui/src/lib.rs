@@ -7980,7 +7980,19 @@ impl SolveApp {
     fn collect_screenshots(&mut self, ctx: &egui::Context) {
         self.refuse_out_of_scope_shots();
         let report = issue_report::pending(self) || review_pins::pending(self);
-        let shots = self.shots.collect(ctx, now_ms(), report, control::save_screenshot);
+        let kept = std::cell::RefCell::new(Vec::new());
+        let shots = self.shots.collect(ctx, now_ms(), report, |image, path, turn| {
+            control::save_screenshot(image, path, |file| {
+                if let Some(turn) = turn
+                    && let Some(shot) = agent_chat::Shot::of(ctx, image, file)
+                {
+                    kept.borrow_mut().push((turn.clone(), shot));
+                }
+            })
+        });
+        for (turn, shot) in kept.into_inner() {
+            agent_chat::keep_shot(self, &turn, shot);
+        }
         for (token, image) in shots {
             review_pins::receive(self, token, image.clone());
             issue_report::receive(self, token, image);

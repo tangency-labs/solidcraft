@@ -34,7 +34,7 @@ const ENV_REMOVE: &[&str] = &["SOLIDCRAFT_CONTROL_TOKEN"];
 
 /// Cleanup finishes before a replacement starts. Neither operation holds the window thread.
 struct Restart {
-    result: Receiver<Result<AgentProcess, String>>,
+    result: Receiver<Result<AgentProcess<Incoming>, String>>,
     worker: std::thread::JoinHandle<()>,
     cancelled: Arc<AtomicBool>,
 }
@@ -60,8 +60,14 @@ impl Restart {
     }
 }
 
+/// Start the agent. Its lines are read off the window thread.
+fn start_process(argv: &[String], cwd: &std::path::Path, wake: &Arc<dyn Fn() + Send + Sync>) -> Result<AgentProcess<Incoming>, String> {
+    let wake = wake.clone();
+    AgentProcess::reading(argv, cwd, ENV_REMOVE, |line| acp::parse(&line), move || wake())
+}
+
 pub struct AcpBackend {
-    proc: Option<AgentProcess>,
+    proc: Option<AgentProcess<Incoming>>,
     argv: Vec<String>,
     /// Native path for spawning, before the ACP path below is translated for WSL.
     process_cwd: std::path::PathBuf,
@@ -104,8 +110,7 @@ impl AcpBackend {
     /// Start `argv` and say hello (`initialize`); the session follows when the agent answers.
     pub fn start(argv: &[String], ctx: StartContext) -> Result<AcpBackend, String> {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
-        let process_wake = wake.clone();
-        let proc = AgentProcess::spawn(argv, &ctx.cwd, ENV_REMOVE, move || process_wake())?;
+        let proc = start_process(argv, &ctx.cwd, &wake)?;
         let process_cwd = ctx.cwd.clone();
         // An agent inside WSL is told the same folder and bridge as WSL shows them (#5546).
         let (cwd, bridge) =
@@ -265,9 +270,12 @@ impl AcpBackend {
                 }
             }
             Incoming::Text { thought, text } => out.push(Event::Text { thought, text }),
-            Incoming::Tool { id, title, kind, status, input, output, claude_tool } => {
+            Incoming::Picture(picture) => out.push(Event::Pictures(vec![picture])),
+            Incoming::Tool { id, title, kind, status, input, output, pictures, cut, claude_tool } => {
                 let unasked = self.calls.update(&id, claude_tool.as_deref(), status);
-                out.push(Event::Tool { id, title, kind, status, input, output });
+                let cut = cut.map(|head| Event::CutPicture { id: id.clone(), head });
+                out.push(Event::Tool { id, title, kind, status, input, output, pictures });
+                out.extend(cut);
                 if let Some(tool) = unasked {
                     out.push(Event::Unasked { tool });
                 }
@@ -343,11 +351,7 @@ impl AcpBackend {
         for _ in 0..512 {
             let Some(proc) = &self.proc else { break };
             match proc.from_agent.try_recv() {
-                Ok(FromAgent::Line(l)) => {
-                    if let Some(m) = acp::parse(&l) {
-                        self.handle(m, &mut out);
-                    }
-                }
+                Ok(FromAgent::Line(m)) => self.handle(m, &mut out),
                 Ok(FromAgent::Exited(tail)) => {
                     out.push(self.finish_exit(tail));
                     break;
@@ -424,9 +428,7 @@ impl ChatBackend for AcpBackend {
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            let process_wake = wake.clone();
-            let next = AgentProcess::spawn(&argv, &cwd, ENV_REMOVE, move || process_wake());
-            let _ = tx.send(next);
+            let _ = tx.send(start_process(&argv, &cwd, &wake));
             wake();
         }) {
             Ok(worker) => self.restart = Some(Restart { result, worker, cancelled }),
@@ -749,7 +751,7 @@ done
     #[test]
     fn quitting_after_a_disconnect_during_a_restart_waits_for_the_old_agent() {
         let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
-        let script = "trap '' TERM; echo ready; while :; do sleep 1; done";
+        let script = "trap '' TERM; echo '{}'; while :; do sleep 1; done";
         let mut backend = AcpBackend::start(&["sh".into(), "-c".into(), script.into()], ctx).unwrap();
         let old = backend.pid().unwrap();
         // It ignores the request to stop only from here on.

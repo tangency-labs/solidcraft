@@ -1,5 +1,5 @@
 //! A small Markdown reader for assistant replies: paragraphs, headings, lists, quotes, fenced
-//! code, rules, and bold, italic, code and link spans. Tables are kept as preformatted text.
+//! code, rules, and bold, italic, code, link and picture spans. Tables are kept as preformatted text.
 //!
 //! It takes untrusted text and never fails: anything it does not understand stays text, and the
 //! amount of work and output is bounded.
@@ -27,6 +27,11 @@ pub enum Span {
     Link {
         label: String,
         url: String,
+    },
+    /// A picture file on this computer, by its absolute path; a picture on the web is a link.
+    Image {
+        alt: String,
+        path: String,
     },
 }
 
@@ -305,21 +310,18 @@ pub fn spans(s: &str) -> Vec<Span> {
                 continue;
             }
         }
-        // Link.
-        if c[i] == '['
-            && let Some(close) = c[i + 1..].iter().position(|x| *x == ']').map(|p| p + i + 1)
-            && c.get(close + 1) == Some(&'(')
-            && let Some(end) = c[close + 2..].iter().position(|x| *x == ')').map(|p| p + close + 2)
-        {
-            let label: String = c[i + 1..close].iter().collect();
-            let url: String = c[close + 2..end].iter().collect::<String>().trim().to_string();
+        // Picture or link.
+        let image = c[i] == '!';
+        if let Some((label, target, end)) = link_at(&c, i + usize::from(image)) {
             flush(&mut out, &mut text);
-            let lower = url.to_ascii_lowercase();
+            let lower = target.to_ascii_lowercase();
             let web = lower.starts_with("https://") || lower.starts_with("http://");
-            if web && url.len() <= MAX_URL && !url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-                out.push(Span::Link { label, url });
+            if web && target.len() <= MAX_URL && !target.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                out.push(Span::Link { label, url: target });
+            } else if let Some(path) = local_path(&target).filter(|p| image || is_picture(p)) {
+                out.push(Span::Image { alt: label, path });
             } else {
-                out.push(Span::Text(label));
+                out.push(Span::Text(if image && label.is_empty() { target } else { label }));
             }
             i = end + 1;
             continue;
@@ -335,6 +337,110 @@ pub fn spans(s: &str) -> Vec<Span> {
     }
     flush(&mut out, &mut text);
     out
+}
+
+/// The `[label](target)` at `at`: its label, its target, and the place of its `)`. A target may stand
+/// in `<…>`, and a path may hold brackets of its own and be followed by a `"title"`. A path whose
+/// brackets are not all closed is still coming in: no link yet.
+fn link_at(c: &[char], at: usize) -> Option<(String, String, usize)> {
+    if c.get(at) != Some(&'[') {
+        return None;
+    }
+    let close = at + 1 + c[at + 1..].iter().position(|x| *x == ']')?;
+    if c.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let from = close + 2;
+    let label = c[at + 1..close].iter().collect();
+    let bracket = |from: usize| c[from..].iter().position(|x| *x == ')').map(|p| p + from);
+    if c.get(from) == Some(&'<')
+        && let Some(quoted) = c[from..].iter().position(|x| *x == '>').map(|p| p + from)
+        && let Some(end) = bracket(quoted)
+    {
+        return Some((label, c[from + 1..quoted].iter().collect(), end));
+    }
+    let mut end = bracket(from)?;
+    let mut target: String = c[from..end].iter().collect::<String>().trim().to_string();
+    if local_path(&target).is_some() {
+        let mut depth = 0_usize;
+        let closes = |x: &char| {
+            match x {
+                '(' => depth += 1,
+                ')' if depth == 0 => return true,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            false
+        };
+        end = from + c[from..].iter().take(MAX_URL).position(closes)?;
+        target = c[from..end].iter().collect::<String>().trim().to_string();
+        if let Some((path, _)) = target.strip_suffix('"').and_then(|t| t.split_once(" \"")) {
+            target = path.trim_end().to_string();
+        }
+    }
+    Some((label, target, end))
+}
+
+/// The absolute path a link target names on this computer: a path, or a `file:` address of one. A
+/// path to another computer (`//host/…`, `\\host\…`) is none: opening it would sign in there.
+fn local_path(target: &str) -> Option<String> {
+    let path = match target.get(..7).filter(|scheme| scheme.eq_ignore_ascii_case("file://")) {
+        Some(_) => {
+            let path = percent_decode(target[7..].strip_prefix("localhost").unwrap_or(&target[7..]));
+            // `file:///C:/a.png` is `C:/a.png`.
+            path.strip_prefix('/').filter(|p| has_drive(p)).map(str::to_string).unwrap_or(path)
+        }
+        None => target.to_string(),
+    };
+    let slash = |at: usize| matches!(path.as_bytes().get(at), Some(b'/' | b'\\'));
+    let absolute = has_drive(&path) || (path.starts_with('/') && !slash(1));
+    (absolute && path.len() <= MAX_URL && !path.chars().any(char::is_control)).then_some(path)
+}
+
+/// Whether `path` starts with a Windows drive (`C:\` or `C:/`).
+fn has_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+/// The picture file on this computer that `target` names.
+pub(super) fn picture_path(target: &str) -> Option<String> {
+    local_path(target).filter(|path| is_picture(path))
+}
+
+/// The Markdown that shows the picture file at `path`, one [`picture_path`] gave. A `>` in it would
+/// end the `<…>`, so such a path goes as an address.
+pub(super) fn picture_reference(path: &str) -> String {
+    if path.contains('>') { format!("![](<file://{}>)", path.replace('%', "%25").replace('>', "%3E")) } else { format!("![](<{path}>)") }
+}
+
+/// The paths a local `path` may stand for: itself, else what it says with its `%20` and the like
+/// decoded.
+pub(super) fn readings(path: &str) -> impl Iterator<Item = String> {
+    [Some(path.to_string()), local_path(&percent_decode(path)).filter(|decoded| decoded != path)].into_iter().flatten()
+}
+
+fn is_picture(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| super::attach::PICTURE_EXTS.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+}
+
+/// `%20` and the like as the characters they stand for; what is no such escape stays.
+fn percent_decode(s: &str) -> String {
+    let digit = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16)).and_then(|d| u8::try_from(d).ok());
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(b) = bytes.get(i) {
+        if *b == b'%'
+            && let (Some(high), Some(low)) = (digit(bytes.get(i + 1)), digit(bytes.get(i + 2)))
+        {
+            out.push(high << 4 | low);
+            i += 3;
+        } else {
+            out.push(*b);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The index of the next run of exactly `n` `ch` at or after `from`.
@@ -365,6 +471,7 @@ pub fn plain(spans: &[Span]) -> String {
         .map(|s| match s {
             Span::Text(t) | Span::Bold(t) | Span::Italic(t) | Span::Code(t) => t.clone(),
             Span::Link { label, url } => format!("{label} ({url})"),
+            Span::Image { alt, path } => if alt.is_empty() { path } else { alt }.clone(),
         })
         .collect()
 }
@@ -467,6 +574,49 @@ mod tests {
     }
 
     #[test]
+    fn pictures_on_this_computer_are_pictures() {
+        let image = |alt: &str, path: &str| Span::Image { alt: alt.into(), path: path.into() };
+        for (md, path) in [
+            ("![a](/tmp/x.png)", "/tmp/x.png"),
+            ("![a](</tmp/my file.png>)", "/tmp/my file.png"),
+            ("![a](/tmp/my file.png)", "/tmp/my file.png"),
+            ("![a](/tmp/view (2).png)", "/tmp/view (2).png"),
+            ("![a](/tmp/x.png \"Front view\")", "/tmp/x.png"),
+            ("![a](/tmp/no_extension_here)", "/tmp/no_extension_here"),
+            ("![a](file:///tmp/my%20file.png)", "/tmp/my file.png"),
+            ("![a](file://localhost/tmp/50%.png)", "/tmp/50%.png"),
+            (r"![a](C:\pics\x.png)", r"C:\pics\x.png"),
+            ("![a](<file:///C:/pics/x.png>)", "C:/pics/x.png"),
+            ("[a](<file:///tmp/x.PNG>)", "/tmp/x.PNG"),
+        ] {
+            assert_eq!(spans(md), vec![image("a", path)], "{md}");
+        }
+        assert_eq!(spans("see ![](/a.png), then"), vec![t("see "), image("", "/a.png"), t(", then")]);
+        assert_eq!(spans("![a](https://example.com/x.png)"), vec![Span::Link { label: "a".into(), url: "https://example.com/x.png".into() }]);
+        for text in
+            ["![a](x.png)", "![a](//host/x.png)", r"![a](\\host\x.png)", "![a](/\\host/x.png)", "![a](file://host/x.png)", "[a](/tmp/notes.txt)"]
+        {
+            assert_eq!(spans(text), vec![t("a")], "{text}");
+        }
+        assert_eq!(spans("![](x.png)"), vec![t("x.png")], "nothing vanishes");
+        assert_eq!(spans("stop! [a"), vec![t("stop! [a")]);
+        // While an answer streams in, a path is no picture before its last bracket is there.
+        let whole = "![a](/tmp/view (2).png)";
+        for end in 1..whole.len() {
+            assert!(!spans(&whole[..end]).iter().any(|s| matches!(s, Span::Image { .. })), "{}", &whole[..end]);
+        }
+        assert_eq!(plain(&spans("![front](/a.png) ![](/b.png)")), "front /b.png");
+    }
+
+    #[test]
+    fn a_path_is_read_as_written_then_decoded() {
+        let of = |path: &str| readings(path).collect::<Vec<_>>();
+        assert_eq!(of("/tmp/my%20file.png"), ["/tmp/my%20file.png", "/tmp/my file.png"]);
+        assert_eq!(of("/tmp/50%.png"), ["/tmp/50%.png"]);
+        assert_eq!(of("/%2Fhost/x.png"), ["/%2Fhost/x.png"], "never another computer's");
+    }
+
+    #[test]
     fn code_blocks_keep_everything() {
         let b = parse("```\n# not a heading\n- not a list\n```");
         assert_eq!(b, vec![Block::Code { lang: String::new(), text: "# not a heading\n- not a list".into() }]);
@@ -478,7 +628,7 @@ mod tests {
     #[test]
     fn hostile_input_is_bounded_and_never_panics() {
         let mut seed = 0x1234_5678_u32;
-        let alphabet: Vec<char> = "*_`[]()#->|\\~ \n\t1.ä🌍a".chars().collect();
+        let alphabet: Vec<char> = "*_`[]()#->|\\~ \n\t1.ä🌍a!</%\":".chars().collect();
         for _ in 0..300 {
             let mut s = String::new();
             for _ in 0..200 {

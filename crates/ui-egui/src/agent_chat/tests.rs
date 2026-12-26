@@ -448,8 +448,17 @@ fn streamed_text_joins_and_tool_updates_change_their_call() {
             status: Some(ToolStatus::Pending),
             input: None,
             output: None,
+            pictures: None,
         },
-        Event::Tool { id: "t".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: Some("ok".into()) },
+        Event::Tool {
+            id: "t".into(),
+            title: None,
+            kind: None,
+            status: Some(ToolStatus::Completed),
+            input: None,
+            output: Some("ok".into()),
+            pictures: None,
+        },
     ] {
         c.on_event(e);
     }
@@ -4061,7 +4070,15 @@ fn an_unresponsive_cancel_exit_keeps_the_queue_and_completed_changes() {
     let completed = app.session.doc.clone();
     let statuses = [Some(ToolStatus::Completed), Some(ToolStatus::Failed), Some(ToolStatus::Pending), Some(ToolStatus::InProgress), None];
     for (id, status) in statuses.into_iter().enumerate() {
-        script.report(Event::Tool { id: id.to_string(), title: Some("search".into()), kind: None, status, input: None, output: None });
+        script.report(Event::Tool {
+            id: id.to_string(),
+            title: Some("search".into()),
+            kind: None,
+            status,
+            input: None,
+            output: None,
+            pictures: None,
+        });
     }
     poll(&mut app, &ctx);
     send(&mut app, &ctx, "later".into());
@@ -7275,10 +7292,498 @@ fn a_messages_pictures_open_in_a_viewer() {
     h.call("ui.key", json!({"key": "Escape"}));
     h.frames(3);
     assert!(h.app.agent_chat.gallery.is_none(), "Esc closes the viewer");
+    // One that can't be read is named here as in the conversation.
+    let broken = Picture::new(b"no picture".to_vec(), "");
+    h.app.agent_chat.gallery = Some(Gallery { pictures: vec![broken.clone()], at: 0 });
+    h.frames(3);
+    assert!(h.widget(&broken.unreadable()).is_some() && h.widget("View attached").is_none());
     // New chat closes it with the conversation.
     h.app.agent_chat.gallery = Some(Gallery { pictures: vec![Picture::new(test_png([0, 0, 0, 255], 4), "")], at: 0 });
     super::new_chat(&mut h.app);
     assert!(h.app.agent_chat.gallery.is_none());
+}
+
+fn tool_event(id: &str, pictures: Option<Vec<Picture>>) -> Event {
+    Event::Tool {
+        id: id.into(),
+        title: Some(format!("look {id}")),
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: Some("[image]".into()),
+        pictures,
+    }
+}
+
+fn agent_pictures(chat: &AgentChat) -> Vec<Vec<Picture>> {
+    let of = |i: &Item| if let Item::Tool { pictures, .. } | Item::Pictures(pictures) = i { Some(pictures.clone()) } else { None };
+    chat.items.iter().filter_map(of).collect()
+}
+
+/// A picture a tool returned is drawn under its card while the other calls of the run stay folded,
+/// and one in the agent's answer stands on its own; both open in the viewer (#23593).
+#[test]
+fn the_agents_pictures_are_drawn_and_open_in_the_viewer() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.agent_chat", json!({"open": true}));
+    let (shot, said) = (Picture::new(test_png([200, 30, 30, 255], 640), ""), Picture::new(test_png([30, 30, 200, 255], 16), ""));
+    let chat = &mut h.app.agent_chat;
+    chat.items.clear();
+    chat.on_event(tool_event("a", None));
+    chat.on_event(tool_event("b", Some(vec![shot.clone()])));
+    chat.on_event(tool_event("c", None));
+    chat.on_event(Event::Pictures(vec![said.clone()]));
+    h.frames(2);
+    assert!(until_decoded(&mut h, &shot) && until_decoded(&mut h, &said), "both were decoded");
+    assert!(h.widget("look a").is_none() && h.widget("look c").is_none(), "the run is folded");
+    assert!(h.widget("look b").is_some(), "the call with a picture is not");
+    for (at, n) in [("agent_chat:picture:1:0", 640), ("agent_chat:picture:3:0", 16)] {
+        let p = solidcraft_ui_registry::handle_at(at).unwrap_or_else(|| panic!("{at} is drawn"));
+        h.call("ui.click", json!({"x": p.x, "y": p.y}));
+        h.frames(4);
+        let shown = h.app.agent_chat.gallery.as_ref().and_then(|g| g.pictures[g.at].drawn_texture());
+        assert_eq!(shown.map(|t| t.resolution()[0]), Some(n), "{at} opens the viewer on its picture");
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(3);
+    }
+    let state = h.call("ui.agent_chat", json!({}));
+    assert_eq!((&state["result"]["items"][1]["pictures"], &state["result"]["items"][3]["pictures"]), (&json!(1), &json!(1)));
+}
+
+/// A chat with an agent program that answered `text`, in the panel.
+fn chat_with_answer(text: String) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.agent_chat", json!({"open": true}));
+    let chat = &mut h.app.agent_chat;
+    (chat.running_id, chat.running_kind) = ("claude-test".into(), Some(agents::Kind::Acp));
+    chat.items.clear();
+    chat.on_event(Event::Text { thought: false, text });
+    h
+}
+
+/// The pictures drawn for the first answer.
+fn drawn_files(h: &crate::scenario::Harness) -> Vec<Picture> {
+    h.app.agent_chat.transcript_cache.answer_pictures.gallery(0, 0).map(|g| g.pictures).unwrap_or_default()
+}
+
+/// A picture file an answer names is drawn under its caption and opens in the viewer; one that
+/// can't be read says which it is (#23593).
+#[test]
+fn a_picture_file_in_an_answer_is_drawn() {
+    let dir = std::env::temp_dir().join(format!("sc-answer-picture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let file = dir.join("two hinges (1).png");
+    std::fs::write(&file, test_png([200, 30, 30, 255], 640)).expect("a picture");
+    let (encoded, gone) = (file.to_string_lossy().replace(' ', "%20"), dir.join("gone.png").to_string_lossy().into_owned());
+    let mut h = chat_with_answer(format!("### Option 1\n\n![Sliding pin]({encoded})\n\n1. ![Missing]({gone})\n"));
+    assert!(until(&mut h, |h| drawn_files(h).len() == 2), "both are looked for");
+    let [shown, missing] = drawn_files(&h).try_into().expect("two pictures");
+    assert!(until_decoded(&mut h, &shown));
+    assert_eq!((shown.look(), missing.look()), (Look::Sized([640, 4]), Look::Unreadable), "a path with %20 is found");
+    assert!(h.widget("Sliding pin").is_some(), "the caption stays");
+    assert!(h.widget(&format!("{gone}: not a picture this can read")).is_some());
+    click_handle(&mut h, "agent_chat:answer_picture:0:0");
+    assert_eq!(h.app.agent_chat.gallery.as_ref().map(|g| (g.pictures.len(), g.at)), Some((2, 0)), "the viewer has the answer's pictures");
+    assert!(solidcraft_ui_registry::rect_of("agent_chat:gallery_picture").is_some(), "the picture is drawn big");
+    super::new_chat(&mut h.app);
+    assert!(drawn_files(&h).is_empty(), "a new chat lets them go");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pictures in a heading and in a table's header are drawn as in any other text (#23593).
+#[test]
+fn a_picture_in_a_heading_or_a_table_header_is_drawn() {
+    let file = std::env::temp_dir().join(format!("sc-heading-picture-{}.png", std::process::id()));
+    std::fs::write(&file, test_png([200, 30, 30, 255], 64)).expect("a picture");
+    let path = file.to_string_lossy();
+    let mut h = chat_with_answer(format!("## Front ![]({path})\n\n| ![Side]({path}?.png) | Size |\n|---|---|\n| a | 2 |\n"));
+    assert!(until(&mut h, |h| drawn_files(h).len() == 2), "both are looked for");
+    let shown = drawn_files(&h);
+    assert!(until_decoded(&mut h, &shown[0]));
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:answer_picture:0:0").is_some(), "the heading's is drawn");
+    assert!(h.widget(&format!("{path}?.png: not a picture this can read")).is_some(), "the header's says it is not there");
+    let _ = std::fs::remove_file(&file);
+}
+
+/// [`chat_with_answer`] of an endpoint's model that may read pictures without asking: only in the
+/// chat's working folder and the allowed folders.
+fn chat_with_models_answer(text: String) -> crate::scenario::Harness {
+    let mut h = chat_with_answer(text);
+    h.app.agent_chat.running_kind = Some(agents::Kind::Api);
+    agents::remember(&mut h.app.preferences, "claude-test", "canvas.insert");
+    h
+}
+
+/// A picture in a folder of its own beside the chat's working folder, at its resolved path.
+fn outside_picture(folder: &str) -> std::path::PathBuf {
+    let folder = std::env::temp_dir().join(format!("sc-{folder}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let file = folder.join("outside.png");
+    std::fs::write(&file, test_png([30, 30, 200, 255], 512)).expect("a picture");
+    std::fs::canonicalize(file).expect("its resolved path")
+}
+
+/// An answer can name any file on the computer. One outside the folders its agent may read is not
+/// opened: the path it leads to shows with a button that draws that one file, in this chat (#23593).
+#[test]
+fn a_picture_outside_the_agents_folders_asks_first() {
+    let outside = outside_picture("asks-first");
+    let link = super::working_dir().join(format!("sc-link-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).expect("a link");
+    let direct = super::pictures::shown(&outside);
+    let named = if cfg!(unix) { link.display().to_string() } else { direct.clone() };
+    let mut h = chat_with_models_answer(format!("![Front](<{named}>)"));
+    assert!(until(&mut h, |h| h.widget("Show picture").is_some()), "a link out of the folder counts as the file it leads to");
+    assert!(h.widget(&direct).is_some(), "the file the click reads stands there");
+    assert_eq!(h.widget(&named).is_none(), named != direct, "not the link the agent wrote");
+    h.app.agent_chat.on_event(Event::Text { thought: false, text: format!("\n\n![Again](<{direct}>)") });
+    assert!(until(&mut h, |_| solidcraft_ui_registry::handle_at("agent_chat:show_picture:0:1").is_some()));
+    assert!(drawn_files(&h).is_empty(), "nothing is read");
+    click_handle(&mut h, "agent_chat:show_picture:0:0");
+    assert!(until(&mut h, |h| drawn_files(h).len() == 2), "drawn wherever the answers name it");
+    let shown = drawn_files(&h);
+    assert!(until_decoded(&mut h, &shown[0]) && shown[0].look() != Look::Unreadable);
+    assert!(h.widget("Show picture").is_none());
+    super::new_chat(&mut h.app);
+    h.app.agent_chat.on_event(Event::Text { thought: false, text: format!("![Front](<{direct}>)") });
+    assert!(until(&mut h, |h| h.widget("Show picture").is_some()), "another chat asks again");
+    let _ = std::fs::remove_file(&link);
+    std::fs::remove_dir_all(outside.parent().expect("a folder")).expect("removed");
+}
+
+/// A file is judged again when what the agent may read changes: one in a folder allowed later is
+/// drawn without a click (#23593).
+#[test]
+fn a_picture_in_a_folder_allowed_later_is_drawn() {
+    let inside = super::working_dir().join(format!("sc-allowed-picture-{}.png", std::process::id()));
+    std::fs::write(&inside, test_png([200, 30, 30, 255], 64)).expect("a picture");
+    let outside = outside_picture("allowed-later");
+    let asks = |at: usize| solidcraft_ui_registry::handle_at(&format!("agent_chat:show_picture:0:{at}")).is_some();
+    let drawn = |h: &crate::scenario::Harness| drawn_files(h).iter().map(Picture::look).collect::<Vec<_>>();
+    let mut h = chat_with_models_answer(format!("![In](<{}>)\n\n![Out](<{}>)", inside.display(), super::pictures::shown(&outside)));
+    assert!(until(&mut h, |h| asks(1) && drawn(h) == [Look::Sized([64, 4])]) && !asks(0), "outside its folders it asks");
+    h.app.preferences.agent_allowed_paths = vec![outside.parent().expect("a folder").display().to_string()];
+    assert!(until(&mut h, |h| drawn(h) == [Look::Sized([64, 4]), Look::Sized([512, 4])]));
+    std::fs::remove_file(&inside).expect("removed");
+    std::fs::remove_dir_all(outside.parent().expect("a folder")).expect("removed");
+}
+
+/// Where an answer's pictures are drawn by themselves: an agent program's own folders and what the
+/// user sent it; for an endpoint's model only what the chat's permissions let it read.
+#[test]
+fn an_answers_pictures_are_read_only_where_the_agent_may_read() {
+    solidcraft_engine_app::install();
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    let (work, allowed, sent) = (super::working_dir(), std::path::PathBuf::from("/allowed"), std::path::PathBuf::from("/sent/front.png"));
+    assert!(work.starts_with(std::env::temp_dir()), "a test's own, not the user's");
+    app.preferences.agent_allowed_paths = vec!["/allowed".into()];
+    app.agent_chat.by_path = vec![sent.clone()];
+    app.agent_chat.backend = Some(Box::new(Script::default()));
+    app.agent_chat.agent_id = Some("picked meanwhile".into());
+    app.agent_chat.running_id = "mine".into();
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    let may_read = super::picture_folders;
+    let folders = may_read(&app);
+    for folder in [&work, &allowed, &sent, &std::env::temp_dir()] {
+        assert!(folders.contains(folder), "{folder:?}");
+    }
+    for kind in [Some(agents::Kind::Api), Some(agents::Kind::Anthropic), None] {
+        app.agent_chat.running_kind = kind;
+        assert!(may_read(&app).is_empty(), "{kind:?} asks before each file");
+        app.preferences.ai_permissions = agents::Mode::All;
+        assert_eq!(may_read(&app), [work.clone(), allowed.clone()], "{kind:?}: what a request may read");
+        app.preferences.ai_permissions = agents::Mode::Edits;
+    }
+    agents::remember(&mut app.preferences, "mine", "canvas.insert");
+    assert_eq!(may_read(&app).len(), 2, "always allowed");
+    app.policy = crate::policy::Policy::from_json(r#"{"AiPermissions": "ask"}"#);
+    crate::policy::enforce(&mut app);
+    assert!(may_read(&app).is_empty(), "the organization's permissions hold");
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    assert!(!may_read(&app).contains(&allowed), "as for the agent's own reads");
+}
+
+/// A file the answer names before it is written is looked for once more when the turn ends.
+#[test]
+fn an_answers_missing_picture_is_looked_for_again_when_the_turn_ends() {
+    let file = std::env::temp_dir().join(format!("sc-late-picture-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let mut h = chat_with_answer(format!("![Late]({})", file.display()));
+    start_turn(&mut h.app, "draw it".into(), false, None, Vec::new());
+    let look = |h: &crate::scenario::Harness| drawn_files(h).first().map(Picture::look);
+    assert!(until(&mut h, |h| look(h) == Some(Look::Unreadable)));
+    std::fs::write(&file, test_png([200, 30, 30, 255], 64)).expect("a picture");
+    h.frames(5);
+    assert_eq!(look(&h), Some(Look::Unreadable), "not read over and over");
+    end_turn(&mut h.app);
+    assert!(until(&mut h, |h| look(h) == Some(Look::Sized([64, 4]))));
+    std::fs::remove_file(&file).expect("removed");
+}
+
+/// The newest picture of a tool once `event` came and what it links is read.
+fn picture_after(chat: &mut AgentChat, event: Event) -> Picture {
+    chat.on_event(event);
+    let (ctx, began) = (egui::Context::default(), std::time::Instant::now());
+    while !chat.coming.is_empty() && began.elapsed() < std::time::Duration::from_secs(20) {
+        chat.read_pictures(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    agent_pictures(chat).pop().and_then(|mut of| of.pop()).expect("a picture")
+}
+
+/// The file a tool's result links is read when the result arrives and kept: a later version of it
+/// never shows. One that is not there yet is read when the call links it again (#23593).
+#[test]
+fn a_linked_picture_is_kept_as_it_was_when_the_tool_returned() {
+    let file = std::env::temp_dir().join(format!("sc-linked-picture-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let linked = || Some(vec![Picture::linked(&file.to_string_lossy())]);
+    let mut chat = AgentChat::default();
+    let arrives = |chat: &mut AgentChat| {
+        let picture = picture_after(chat, tool_event("a", linked()));
+        (picture.look(), picture.bytes().to_vec())
+    };
+    assert_eq!(arrives(&mut chat), (Look::Unreadable, Vec::new()), "not there yet");
+    let [first, second] = [32, 48].map(|width| test_png([200, 30, 30, 255], width));
+    std::fs::write(&file, &first).expect("a picture");
+    assert_eq!(arrives(&mut chat), (Look::Sized([32, 4]), first.clone()), "read when linked again");
+    std::fs::write(&file, &second).expect("a later picture");
+    assert_eq!(arrives(&mut chat).1, first, "never the later version");
+    chat.on_event(tool_event("b", linked()));
+    chat.coming.clear();
+    assert_eq!(agent_pictures(&chat).len(), 2);
+    std::fs::remove_file(&file).expect("removed");
+}
+
+/// A call may replace the file it linked before it ends: it is read once more when it does, and the
+/// first picture stays when that finds nothing new (#23593).
+#[test]
+fn a_linked_picture_is_read_once_more_when_its_call_ends() {
+    let file = std::env::temp_dir().join(format!("sc-relinked-picture-{}.png", std::process::id()));
+    let linked = || Some(vec![Picture::linked(&file.to_string_lossy())]);
+    let news = |status: ToolStatus, pictures: Option<Vec<Picture>>| {
+        let mut event = tool_event("a", pictures);
+        if let Event::Tool { status: at, .. } = &mut event {
+            *at = Some(status);
+        }
+        event
+    };
+    let [first, second, third] = [32, 48, 64].map(|width| test_png([200, 30, 30, 255], width));
+    for (end, pictures) in [(ToolStatus::Completed, linked()), (ToolStatus::Completed, None), (ToolStatus::Failed, None)] {
+        let mut chat = AgentChat::default();
+        std::fs::write(&file, &first).expect("a picture");
+        assert_eq!(picture_after(&mut chat, news(ToolStatus::InProgress, linked())).bytes(), first);
+        std::fs::write(&file, &second).expect("the call's own later picture");
+        assert_eq!(picture_after(&mut chat, news(ToolStatus::InProgress, None)).bytes(), first, "not while it runs");
+        assert_eq!(picture_after(&mut chat, news(end, pictures.clone())).bytes(), second, "{end:?} {pictures:?}");
+        std::fs::write(&file, &third).expect("a later picture");
+        assert_eq!(picture_after(&mut chat, news(end, pictures)).bytes(), second, "never one from after the call");
+    }
+    for gone in [false, true] {
+        let mut chat = AgentChat::default();
+        std::fs::write(&file, &first).expect("a picture");
+        let shown = picture_after(&mut chat, news(ToolStatus::InProgress, linked()));
+        if gone {
+            std::fs::remove_file(&file).expect("removed");
+        }
+        let after = picture_after(&mut chat, news(ToolStatus::Completed, None));
+        assert!(after.shares_texture(&shown), "it stays as it is: gone {gone}");
+    }
+}
+
+/// Only an ordinary file is read: a folder or a device is no picture, and none of them waits.
+#[cfg(unix)]
+#[test]
+fn only_ordinary_files_are_read_as_pictures() {
+    for path in ["/", "/dev/zero", "/no/such/file.png"] {
+        assert_eq!(attach::read_picture_file(std::path::Path::new(path)), None, "{path}");
+    }
+}
+
+/// News about a call that repeats its picture keeps the decoded one, news without pictures leaves
+/// them, and only the newest pictures of a long conversation are kept.
+#[test]
+fn the_agents_pictures_are_replaced_only_by_others_and_bounded() {
+    let picture = |n: usize| Picture::new(test_png([n as u8, 0, 0, 255], 1), "");
+    let mut chat = AgentChat::default();
+    let first = picture(1);
+    chat.on_event(tool_event("a", Some(vec![first.clone()])));
+    chat.on_event(tool_event("a", Some(vec![picture(1)])));
+    chat.on_event(tool_event("a", None));
+    assert!(agent_pictures(&chat)[0][0].shares_texture(&first), "the same picture is not decoded again");
+    chat.on_event(tool_event("a", Some(vec![picture(2)])));
+    assert_eq!(agent_pictures(&chat), [vec![picture(2)]]);
+
+    chat.on_event(Event::Pictures(vec![picture(3)]));
+    chat.on_event(Event::Pictures(vec![picture(4)]));
+    assert_eq!(agent_pictures(&chat), [vec![picture(2)], vec![picture(3), picture(4)]], "pictures in a row share one place");
+    for n in 0..super::MAX_AGENT_PICTURES - 1 {
+        chat.on_event(tool_event(&format!("t{n}"), Some(vec![picture(n)])));
+    }
+    let kept = agent_pictures(&chat);
+    assert_eq!(kept[..3], [vec![], vec![picture(4)], vec![picture(0)]], "the oldest went");
+    assert_eq!(kept.iter().map(Vec::len).sum::<usize>(), super::MAX_AGENT_PICTURES);
+
+    // The place of the answer's own pictures goes with its last one; the later items keep their numbers.
+    chat.last = Some(("draw it".into(), false, Some(2), Vec::new(), String::new()));
+    let (total, first_slot) = (chat.items.len(), chat.evicted_items);
+    chat.on_event(tool_event("new", Some(vec![picture(5)])));
+    assert_eq!(agent_pictures(&chat)[..2], [vec![], vec![picture(0)]]);
+    assert_eq!((chat.items.len(), chat.times.len(), chat.evicted_items), (total, total, first_slot + 1));
+    assert_eq!(chat.last.as_ref().and_then(|(_, _, at, ..)| *at), Some(1), "a message after it is found again");
+}
+
+/// The place of an answer's oldest pictures goes from between the other items: those before and
+/// after it keep their heights, their pictures, and what the user opened (#23593).
+#[test]
+fn the_items_around_an_evicted_picture_stay_as_they_were() {
+    let file = std::env::temp_dir().join(format!("sc-kept-picture-{}.png", std::process::id()));
+    std::fs::write(&file, test_png([200, 30, 30, 255], 64)).expect("a picture");
+    let mut h = chat_with_answer(format!("![Own](<{}>)", file.display()));
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    let said = |text: &str| Event::Text { thought: false, text: text.into() };
+    let old = Event::Pictures(vec![Picture::new(test_png([1, 2, 3, 255], 8), "")]);
+    for event in [tool_event("before", None), said("One"), old, tool_event("after", None), said("Two")] {
+        h.app.agent_chat.on_event(event);
+    }
+    assert!(until(&mut h, |h| drawn_files(h).first().is_some_and(|own| own.drawn_texture().is_some())));
+    let is_open = |n: usize| solidcraft_ui_registry::handle_at(&format!("agent_chat:tool:{n}:copy:result")).is_some();
+    for n in [1, 4] {
+        click_handle(&mut h, &format!("agent_chat:tool:{n}"));
+        h.frames(12);
+        assert!(is_open(n), "{n} is open");
+    }
+    let (mut heights, own) = (h.app.agent_chat.transcript_cache.heights(), drawn_files(&h));
+
+    let many = (0..super::MAX_AGENT_PICTURES).map(|n| Picture::new(test_png([n as u8, 0, 0, 255], 1), "")).collect();
+    h.app.agent_chat.on_event(tool_event("new", Some(many)));
+    assert!(matches!(&h.app.agent_chat.items[3], Item::Tool { id, .. } if id == "after"), "the old picture's place is gone");
+    assert!(heights.remove(&3).is_some());
+    assert_eq!(h.app.agent_chat.transcript_cache.heights(), heights, "every other height is known at once");
+    assert!(drawn_files(&h)[0].shares_texture(&own[0]), "and the answer's picture");
+    for (slot, n) in [(1, 1), (4, 3)] {
+        h.app.agent_chat.transcript_cache.scroll_to_slot = Some(slot);
+        h.frames(6);
+        assert!(is_open(n), "slot {slot} stays open");
+        assert_eq!(h.app.agent_chat.transcript_cache.heights().get(&slot), heights.get(&slot));
+    }
+    std::fs::remove_file(&file).expect("removed");
+}
+
+/// A picture is decoded only where it is on screen, and its place keeps its size when its texture
+/// goes: many of them neither decode one another out nor lay the conversation out again (#23593).
+#[test]
+fn pictures_are_decoded_only_on_screen_and_keep_their_place() {
+    let mut h = narrow_chat();
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    let mut tall = Vec::new();
+    let image = image::DynamicImage::new_rgb8(200, 200);
+    image.write_to(&mut std::io::Cursor::new(&mut tall), image::ImageFormat::Png).expect("a PNG");
+    let pictures: Vec<Picture> = (0..40).map(|_| Picture::new(tall.clone(), "")).collect();
+    h.app.agent_chat.items = pictures.iter().map(|picture| Item::Pictures(vec![picture.clone()])).collect();
+    let held = || pictures.iter().map(|picture| picture.drawn_texture().is_some()).collect::<Vec<_>>();
+    assert!(until(&mut h, |_| held().contains(&true)));
+    h.frames(20);
+    let (first, laid_out) = (held(), h.app.agent_chat.transcript_cache.last_laid_out_blocks);
+    let count = |held: &[bool]| held.iter().filter(|held| **held).count();
+    assert!(count(&first) < 12 && laid_out < 12, "only what is on screen: {first:?}, {laid_out} laid out");
+    h.frames(20);
+    assert_eq!(held(), first, "and nothing more while it stands still");
+    let heights = h.app.agent_chat.transcript_cache.heights();
+    assert_eq!(heights.len(), 40);
+    for slot in (0..40).step_by(3) {
+        h.app.agent_chat.transcript_cache.scroll_to_slot = Some(slot);
+        assert!(until(&mut h, |_| held()[slot as usize]), "{slot} is decoded when it is reached");
+    }
+    assert!(count(&held()) <= 16, "{:?}", held());
+    assert_eq!(h.app.agent_chat.transcript_cache.heights(), heights, "no place changed");
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(0);
+    assert!(until(&mut h, |_| held()[0]), "one that gave its texture up is decoded again");
+}
+
+/// A picture of the window with `seed`'s noise, and the file it is written as.
+fn window_picture(seed: u32) -> (Arc<egui::ColorImage>, Vec<u8>) {
+    let noise: Vec<u8> = (0..1000 * 1000).map(|n: u32| (n.wrapping_mul(2_654_435_761 ^ seed) >> 24) as u8).collect();
+    let image = egui::ColorImage::from_gray([1000, 1000], &noise);
+    let file = solidcraft_control_egui::screenshot::encode(&image, "shot.png").unwrap();
+    (Arc::new(image), file)
+}
+
+/// Codex leaves the middle out of a big picture its tool returned. The chat shows the one it took
+/// for that call, known by the bytes that did arrive, and none when no picture starts with them.
+/// The picture is found while it is still being reduced.
+#[test]
+fn a_window_picture_that_arrives_cut_is_shown_from_the_one_taken() {
+    let (mut app, _tx) = app_in_a_turn();
+    let ctx = egui::Context::default();
+    let turn = app.agent_chat.active_turn().expect("a turn");
+    let taken: Vec<_> = (1..=super::MAX_SHOTS as u32 + 1).map(window_picture).collect();
+    let shot = |(image, file): &(Arc<egui::ColorImage>, Vec<u8>)| super::Shot::of(&ctx, image, file);
+    for taken in &taken {
+        super::keep_shot(&mut app, &turn, shot(taken).expect("too big to arrive whole"));
+    }
+    let mut arrives = |id: &str, file: &[u8]| {
+        let chat = &mut app.agent_chat;
+        chat.on_event(tool_event(id, None));
+        chat.on_event(Event::CutPicture { id: id.into(), head: file[..file.len() / 2].to_vec() });
+        while !chat.coming.is_empty() {
+            chat.read_pictures(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        agent_pictures(chat).pop().unwrap()
+    };
+    let reduced = |n: usize| vec![Picture::new(attach::reduced(&taken[n].0).unwrap(), "")];
+    assert_eq!(arrives("last", &taken[super::MAX_SHOTS].1), reduced(super::MAX_SHOTS));
+    assert_eq!(arrives("second", &taken[1].1), reduced(1), "an earlier picture, not the newest");
+    assert_eq!(arrives("oldest", &taken[0].1), [], "no longer kept");
+    assert_eq!(arrives("other", &window_picture(77).1), [], "never the wrong picture");
+
+    end_turn(&mut app);
+    assert!(app.agent_chat.shots.is_empty(), "let go when the message is answered");
+    super::keep_shot(&mut app, &turn, shot(&taken[0]).unwrap());
+    assert!(app.agent_chat.shots.is_empty(), "nobody asked");
+    let small = Arc::new(egui::ColorImage::from_gray([300, 100], &[255; 300 * 100]));
+    let file = solidcraft_control_egui::screenshot::encode(&small, "shot.png").unwrap();
+    assert!(shot(&(small, file)).is_none(), "it arrives whole");
+}
+
+/// A picture of the window belongs to the chat that asked for it, also when the user has gone to
+/// another design meanwhile (#23593).
+#[test]
+fn a_window_picture_goes_to_the_chat_that_asked_for_it() {
+    let (mut app, _tx) = app_in_a_turn();
+    let turn = app.agent_chat.active_turn().expect("a turn");
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+    start_turn(&mut app, "the other design's".into(), false, None, Vec::new());
+    let (image, file) = window_picture(1);
+    let shot = super::Shot::of(&egui::Context::default(), &image, &file).unwrap();
+    super::keep_shot(&mut app, &turn, shot);
+    assert!(app.agent_chat.shots.is_empty(), "the shown chat did not ask");
+    assert_eq!(app.docs.background_slots().map(|slot| slot.agent_chat.shots.len()).collect::<Vec<_>>(), [1]);
+}
+
+/// The window's picture is kept at most [`attach::MAX_SIDE`] a side, a smaller one at its size.
+#[test]
+fn a_window_picture_is_reduced_to_the_size_the_chat_draws() {
+    let reduced = |w: usize, h: usize| {
+        let image = egui::ColorImage::from_rgb([w, h], &[200, 30, 30].repeat(w * h));
+        super::pictures::decode_picture(&attach::reduced(&image).unwrap()).unwrap()
+    };
+    let small = reduced(6720, 2836);
+    assert_eq!(small.resolution(), [2048, 864]);
+    assert!(small.pixels()[0].r().abs_diff(200) < 4 && small.pixels()[0].g().abs_diff(30) < 4, "{:?}", small.pixels()[0]);
+    assert_eq!(reduced(320, 200).resolution(), [320, 200]);
+}
+
+/// A picture larger than the ones the chat sends is scaled down when it is drawn.
+#[test]
+fn a_large_picture_is_scaled_down_to_draw() {
+    let side = attach::MAX_SIDE;
+    let size = |w| super::pictures::decode_picture(&test_png([9, 9, 9, 255], w)).map(|i| i.resolution());
+    assert_eq!(size(side), Some([side as usize, 4]));
+    assert_eq!(size(side * 2), Some([side as usize, 2]));
 }
 
 /// A message's picture is kept on exactly the message it was taken for: not an earlier one that
@@ -7322,7 +7827,7 @@ fn the_picture_goes_to_the_message_it_was_taken_for() {
         chat.items
             .iter()
             .filter_map(|i| match i {
-                Item::User { pictures, .. } => Some(pictures.iter().map(|p| p.bytes.len()).sum()),
+                Item::User { pictures, .. } => Some(pictures.iter().map(|p| p.bytes().len()).sum()),
                 _ => None,
             })
             .collect()
@@ -8134,17 +8639,22 @@ fn encoded(format: image::ImageFormat, width: u32) -> Vec<u8> {
     out
 }
 
-/// Frames until a picture is decoded (it is, in the background, on first draw), at most two seconds.
-fn until_decoded(h: &mut crate::scenario::Harness, picture: &Picture) -> bool {
-    for _ in 0..200 {
+/// Frames until `done`, at most ten seconds: the pictures are read and decoded in the background.
+fn until(h: &mut crate::scenario::Harness, done: impl Fn(&crate::scenario::Harness) -> bool) -> bool {
+    for _ in 0..1000 {
         h.frames(1);
-        if picture.decode.texture.get().is_some() {
+        if done(h) {
             h.frames(2);
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     false
+}
+
+/// Frames until a picture that is on screen is drawn, or known to be unreadable.
+fn until_decoded(h: &mut crate::scenario::Harness, picture: &Picture) -> bool {
+    until(h, |_| picture.drawn_texture().is_some() || picture.look() == Look::Unreadable)
 }
 
 /// Pictures in any format the attachments take are drawn: JPEG and GIF as well as PNG, decoded off
@@ -8166,7 +8676,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
         });
         h.frames(2);
         assert!(until_decoded(&mut h, &picture), "{format:?} was decoded");
-        let texture = picture.decode.texture.get().and_then(|t| t.as_ref()).unwrap_or_else(|| panic!("{format:?} is a texture"));
+        let texture = picture.drawn_texture().unwrap_or_else(|| panic!("{format:?} is a texture"));
         assert_eq!(texture.resolution()[0], width as usize, "{format:?} keeps its width");
         assert!(solidcraft_ui_registry::handle_at("agent_chat:picture:0:0").is_some(), "{format:?} has its thumbnail");
     }
@@ -8181,8 +8691,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
         context: Context::default(),
         quotes: Vec::new(),
     });
-    assert!(until_decoded(&mut h, &broken));
-    assert!(matches!(broken.decode.texture.get(), Some(None)), "it could not be read");
+    h.frames(2);
     assert!(h.widget("fake.png").is_some(), "its name stands in for the thumbnail");
 }
 
@@ -8306,6 +8815,7 @@ fn no_tool_turn_warning_does_not_follow_a_tool_call() {
         status: Some(ToolStatus::Failed),
         input: None,
         output: None,
+        pictures: None,
     });
     app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
     end_turn(&mut app);
@@ -8498,6 +9008,7 @@ fn a_tool_card_shows_its_summary_and_keeps_the_json_behind_details() {
         status: Some(ToolStatus::Completed),
         input: Some(input.clone()),
         output: Some(output.into()),
+        pictures: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Tool {
         id: "u".into(),
@@ -8506,6 +9017,7 @@ fn a_tool_card_shows_its_summary_and_keeps_the_json_behind_details() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        pictures: Vec::new(),
     });
     h.frames(3);
     let group = handle_at(&format!("agent_chat:tools:{n}")).expect("tool group header");
@@ -8544,6 +9056,7 @@ fn tool_details_copy_complete_arguments_and_results() {
             status: Some(status),
             input: Some(input),
             output: Some(output.clone()),
+            pictures: Vec::new(),
         }];
         h.frames(4);
         assert!(handle_at("agent_chat:tool:0:copy:arguments").is_none(), "collapsed details have no Copy action");
@@ -8576,6 +9089,7 @@ fn tool_details_copy_only_present_fields_including_an_empty_result() {
             status: Some(ToolStatus::InProgress),
             input,
             output,
+            pictures: Vec::new(),
         }];
         h.frames(4);
         let card = handle_at("agent_chat:tool:0").expect("tool card");
@@ -8605,6 +9119,7 @@ fn a_screenshot_card_hides_the_path_until_details() {
         status: Some(ToolStatus::Completed),
         input: Some(json!({"path": path})),
         output: Some(path.into()),
+        pictures: Vec::new(),
     });
     h.frames(3);
     assert!(h.widget("Screenshot").is_some(), "the card says what it did");
@@ -8631,6 +9146,7 @@ fn a_single_tool_call_stays_flat_without_a_group_header() {
         status: Some(ToolStatus::Completed),
         input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
         output: None,
+        pictures: Vec::new(),
     });
     h.frames(3);
     assert!(handle_at(&format!("agent_chat:tools:{n}")).is_none(), "single tool call has no group toggle");
@@ -8657,6 +9173,7 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
         status: Some(ToolStatus::Completed),
         input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
         output: None,
+        pictures: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Tool {
         id: "t2".into(),
@@ -8665,6 +9182,7 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
         status: Some(ToolStatus::Failed),
         input: Some(json!({"path": "/home/me/block.solidcraft"})),
         output: None,
+        pictures: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Tool {
         id: "t3".into(),
@@ -8673,6 +9191,7 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        pictures: Vec::new(),
     });
     h.frames(3);
 
@@ -8698,6 +9217,7 @@ fn consecutive_tool_calls_collapse_with_live_count_failures_and_active_command()
         status: Some(ToolStatus::InProgress),
         input: Some(json!({"command": "solid.fillet", "params": {"edges": [[0, 0, 0]], "radius": 2}})),
         output: None,
+        pictures: Vec::new(),
     });
     h.frames(3);
     assert!(handle_at(&format!("agent_chat:tool:{n}")).is_none(), "collapsed state survives streamed tool additions");
@@ -8748,6 +9268,7 @@ fn pending_tool_call_stays_visible_when_run_is_collapsed() {
         status: Some(ToolStatus::Completed),
         input: Some(json!({"command": "solid.extrude", "params": {"sketch": "Sketch1", "distance": 10}})),
         output: None,
+        pictures: Vec::new(),
     });
     h.app.agent_chat.items.push(Item::Tool {
         id: "wait".into(),
@@ -8756,6 +9277,7 @@ fn pending_tool_call_stays_visible_when_run_is_collapsed() {
         status: Some(ToolStatus::Pending),
         input: Some(json!({"path": "/home/me/block.solidcraft"})),
         output: None,
+        pictures: Vec::new(),
     });
     h.frames(3);
 
@@ -9670,6 +10192,7 @@ fn each_message_and_tool_card_shows_when_it_came_in() {
         status: Some(ToolStatus::InProgress),
         input: None,
         output: None,
+        pictures: None,
     });
     h.frames(2);
     assert_eq!(h.app.agent_chat.times.len(), h.app.agent_chat.items.len(), "every item has its time");
@@ -9682,7 +10205,15 @@ fn each_message_and_tool_card_shows_when_it_came_in() {
     let exact = times::exact(&h.app.agent_chat.stamp(0)).unwrap();
     assert!(exact.ends_with(" UTC") && exact.len() == "2026-11-04 14:17:05 UTC".len(), "{exact}");
     // Once done, the card says when it came instead.
-    script.report(Event::Tool { id: "t1".into(), title: None, kind: None, status: Some(ToolStatus::Completed), input: None, output: None });
+    script.report(Event::Tool {
+        id: "t1".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        pictures: None,
+    });
     h.frames(2);
     assert!(drawn(&h, "running for 4 min") == 0);
     assert!(drawn(&h, "4 min ago") >= 3, "the done card says when it came in");
@@ -10105,9 +10636,11 @@ fn markdown_snapshot_keeps_attachments_and_filters_chat_cards() {
             status: Some(ToolStatus::Completed),
             input: None,
             output: Some("tool-result".into()),
+            pictures: Vec::new(),
         },
         Item::Notice { text: "The agent stopped.".into(), error: true },
         Item::Agent { thought: false, text: "The plate fits.".into() },
+        Item::Pictures(vec![Picture::new(b"secret-answer-bytes".to_vec(), "")]),
     ];
 
     for include_tools in [false, true] {
@@ -10119,6 +10652,7 @@ fn markdown_snapshot_keeps_attachments_and_filters_chat_cards() {
         assert!(!snapshot.contains("file.save"), "held operations stay out");
         assert_eq!(snapshot.contains("tool-result"), include_tools);
         assert_eq!(snapshot.contains("The agent stopped."), include_tools);
+        assert!(snapshot.contains("## Assistant\n\n[image]\n"), "an answer's picture leaves its place");
         if include_tools {
             let call = snapshot.find("## Tool call: Read dimensions").expect("the labelled tool");
             let notice = snapshot.find("## Notice (error)").expect("the labelled notice");
@@ -10140,8 +10674,17 @@ fn markdown_snapshot_keeps_complete_tools_and_distinguishes_unavailable_fields()
             status: Some(ToolStatus::Completed),
             input: Some(input.clone()),
             output: Some(result.clone()),
+            pictures: Vec::new(),
         },
-        Item::Tool { id: "second".into(), title: String::new(), kind: String::new(), status: None, input: None, output: Some(String::new()) },
+        Item::Tool {
+            id: "second".into(),
+            title: String::new(),
+            kind: String::new(),
+            status: None,
+            input: None,
+            output: Some(String::new()),
+            pictures: Vec::new(),
+        },
         Item::Tool {
             id: "third".into(),
             title: String::new(),
@@ -10149,6 +10692,7 @@ fn markdown_snapshot_keeps_complete_tools_and_distinguishes_unavailable_fields()
             status: Some(ToolStatus::InProgress),
             input: Some(Value::Null),
             output: None,
+            pictures: Vec::new(),
         },
     ];
 
@@ -10364,6 +10908,7 @@ fn markdown_snapshot_popped_out_header_saves_with_chosen_tool_details() {
         status: Some(ToolStatus::Completed),
         input: None,
         output: Some("Detached tool result".into()),
+        pictures: Vec::new(),
     });
     let path = h.dir.join("detached.md");
     let destination = path.to_string_lossy().into_owned();
@@ -12238,6 +12783,7 @@ fn populate_transcript(h: &mut crate::scenario::Harness, total_items: usize) {
                 status: Some(ToolStatus::Completed),
                 input: Some(json!({"diameter": 6.6, "depth": 12.0})),
                 output: Some(format!("Hole pattern item {n} complete")),
+                pictures: Vec::new(),
             },
             _ => Item::Agent { thought: false, text: format!("Completed step #{n} with **bold** status and summary line for viewport test.") },
         };
@@ -12310,6 +12856,7 @@ fn tool_details_selection_and_open_state_survive_offscreen_scroll() {
         status: Some(ToolStatus::Completed),
         input: None,
         output: Some("Selectable tool output alpha_bravo_charlie".into()),
+        pictures: Vec::new(),
     });
     for n in 2..120 {
         h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Spacer reply line {n}") });
@@ -12417,6 +12964,7 @@ fn eviction_while_scrolled_up_preserves_open_tool_state_and_cached_heights() {
                 status: Some(ToolStatus::Completed),
                 input: None,
                 output: Some("eviction-stable-detail-payload".into()),
+                pictures: Vec::new(),
             });
         } else {
             h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Row {n}") });
@@ -12461,6 +13009,7 @@ fn toggling_tool_group_and_card_remeasures_cleanly_without_overlap() {
             status: Some(ToolStatus::Completed),
             input: None,
             output: Some(format!("Group tool {n} output")),
+            pictures: Vec::new(),
         });
     }
     h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Anchor reply after tool group".into() });
@@ -12602,6 +13151,7 @@ fn virtualization_matches_full_layout_geometry_on_every_block_type() {
         status: Some(status),
         input: Some(json!({"length": 10})),
         output: Some("Built".into()),
+        pictures: Vec::new(),
     };
     let mut items = vec![
         Item::User {
@@ -12819,6 +13369,13 @@ fn tab_and_shift_tab_cross_settled_non_focusable_blocks_when_culled() {
         let item = match n {
             51 => Item::Notice { text: "Settled notice with no tab stop".into(), error: false },
             53 => Item::Plan(vec![("Verify bolt spacing".into(), "completed".into())]),
+            55 => Item::Permission {
+                key: 1,
+                title: "Plan".into(),
+                options: Vec::new(),
+                answer: Some("Approved".into()),
+                plan: Some("## ![Front](/no/such/file.png)".into()),
+            },
             _ => Item::Agent { thought: false, text: format!("Interactive message {n}") },
         };
         h.app.agent_chat.items.push(item);
@@ -12889,6 +13446,19 @@ fn tab_and_shift_tab_cross_settled_non_focusable_blocks_when_culled() {
         Some(52),
         "Shift+Tab must cross settled Plan back to previous interactive block"
     );
+
+    // And across an answered question (55) whose plan shows only a picture that can't be read.
+    let unreadable = |h: &crate::scenario::Harness| {
+        let plan = h.app.agent_chat.transcript_cache.answer_pictures.gallery(55, 0);
+        plan.is_some_and(|plan| plan.pictures.iter().map(Picture::look).eq([Look::Unreadable]))
+    };
+    assert!(until(&mut h, unreadable));
+    for next in [54, 56] {
+        h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+        h.frames(6);
+        tab(&mut h, egui::Modifiers::NONE);
+        assert_eq!(h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s), Some(next));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -12912,6 +13482,7 @@ fn open_offscreen_tool_details_remeasures_on_payload_update_via_revision() {
         status: Some(ToolStatus::Completed),
         input: Some(json!({"step": 1})),
         output: Some("1234567890".into()),
+        pictures: Vec::new(),
     });
     for n in 2..120 {
         h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Spacer reply {n}") });
@@ -12938,6 +13509,7 @@ fn open_offscreen_tool_details_remeasures_on_payload_update_via_revision() {
         status: None,
         input: None,
         output: Some("1\n2\n3\n4\n5\n".into()),
+        pictures: None,
     });
     h.frames(3);
     let after_height = h.app.agent_chat.transcript_cache.heights()[&1];
@@ -13023,6 +13595,7 @@ fn bench_assistant_chat_scroll_frames() {
                     status: Some(ToolStatus::Completed),
                     input: Some(big_in.clone()),
                     output: Some(big_out.clone()),
+                    pictures: Vec::new(),
                 });
             }
         }

@@ -70,16 +70,17 @@ pub(super) fn finish_cleanups() {
     }
 }
 
-pub enum FromAgent {
-    Line(String),
+pub enum FromAgent<M = String> {
+    Line(M),
     /// stdout closed: the agent ended. Its last stderr lines, for the panel.
     Exited(Vec<String>),
 }
 
-pub struct AgentProcess {
+/// `M`: what a line of its output is read as.
+pub struct AgentProcess<M = String> {
     child: ProcessHandle,
     to_agent: Option<Sender<String>>,
-    pub from_agent: Receiver<FromAgent>,
+    pub from_agent: Receiver<FromAgent<M>>,
 }
 
 /// Ends the process from another thread than the one that talks to it.
@@ -209,14 +210,23 @@ fn end_tree(mut child: Child) {
 }
 
 impl AgentProcess {
-    /// Start `argv` (program first) in `cwd`; `wake` is called whenever a line arrives.
+    /// [`Self::reading`], for lines taken as they are.
+    pub fn spawn(argv: &[String], cwd: &std::path::Path, env_remove: &[&str], wake: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+        Self::reading(argv, cwd, env_remove, Some, wake)
+    }
+}
+
+impl<M: Send + 'static> AgentProcess<M> {
+    /// Start `argv` (program first) in `cwd`. `read` reads each line it writes, on the thread that
+    /// takes its output (`None`: nothing to pass on); `wake` is called whenever a line arrives.
     /// `env_remove`: variables the agent must not inherit.
-    pub fn spawn(
+    pub fn reading(
         argv: &[String],
         cwd: &std::path::Path,
         env_remove: &[&str],
+        read: impl Fn(String) -> Option<M> + Send + 'static,
         wake: impl Fn() + Send + Sync + 'static,
-    ) -> Result<AgentProcess, String> {
+    ) -> Result<Self, String> {
         let Some((program, args)) = argv.split_first() else { return Err("no agent command".into()) };
         let mut cmd = super::discover::command_for(std::path::Path::new(program));
         cmd.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -250,7 +260,7 @@ impl AgentProcess {
                 }
             }
         });
-        let (tx, from_agent) = channel::<FromAgent>();
+        let (tx, from_agent) = channel::<FromAgent<M>>();
         let wake = std::sync::Arc::new(wake);
         let output = crate::worker::spawn("agent output", move || {
             let mut reader = BufReader::new(stdout);
@@ -266,7 +276,8 @@ impl AgentProcess {
                         }
                     }
                     Ok(_) => {
-                        if tx.send(FromAgent::Line(String::from_utf8_lossy(&buf).into_owned())).is_err() {
+                        let Some(line) = read(String::from_utf8_lossy(&buf).into_owned()) else { continue };
+                        if tx.send(FromAgent::Line(line)).is_err() {
                             return;
                         }
                         wake();
@@ -289,7 +300,9 @@ impl AgentProcess {
         }
         Ok(AgentProcess { child: ProcessHandle(std::sync::Arc::new(std::sync::Mutex::new(Some(child)))), to_agent: Some(to_agent), from_agent })
     }
+}
 
+impl<M> AgentProcess<M> {
     pub fn send(&self, msg: &serde_json::Value) {
         if let Some(t) = &self.to_agent {
             let _ = t.send(msg.to_string());
@@ -317,7 +330,7 @@ impl AgentProcess {
     }
 }
 
-impl Drop for AgentProcess {
+impl<M> Drop for AgentProcess<M> {
     fn drop(&mut self) {
         self.shutdown(false);
     }
