@@ -351,6 +351,7 @@ mod libraries;
 mod library_copy;
 mod limit_warnings;
 mod machinability;
+mod nest;
 mod markups;
 pub use markups::marked_body;
 pub mod mass_properties;
@@ -1050,6 +1051,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
+    v.extend(nest::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());

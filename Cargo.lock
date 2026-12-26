@@ -7597,6 +7597,7 @@ dependencies = [
  "solidcraft-engine-app",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
+ "solidcraft-feature-fabrication",
  "solidcraft-feature-forms",
  "solidcraft-feature-frames",
  "solidcraft-feature-weld",
