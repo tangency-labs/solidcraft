@@ -6122,17 +6122,21 @@ pub fn shell_brep_simple_reporting(
     };
     // (the rules for a touching wall are a second try at the whole shell already)
     if !kernel.touching_wall_rules() {
-        let kept = super::second_try::within_its_work(kernel, |kernel| {
-            let Some(made) = shell_without_slivers(kernel, original, options, faces)? else {
-                return Ok(None);
-            };
-            let shell = &made.shell;
-            let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-                && wall_room::wall_kept(kernel, original, shell, faces, wall)?
-                && super::part_wall::too_near(kernel, original, shell, faces, wall, &parts)?
-                    .is_none();
-            Ok(whole.then_some(made))
-        })?;
+        let kept = super::second_try::within_its_work(
+            kernel,
+            super::part_wall::SECOND_TRY_POLLS,
+            |kernel| {
+                let Some(made) = shell_without_slivers(kernel, original, options, faces)? else {
+                    return Ok(None);
+                };
+                let shell = &made.shell;
+                let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+                    && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+                    && super::part_wall::too_near(kernel, original, shell, faces, wall, &parts)?
+                        .is_none();
+                Ok(whole.then_some(made))
+            },
+        )?;
         if let Some(made) = kept.flatten() {
             return Ok(made);
         }
