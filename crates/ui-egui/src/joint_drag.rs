@@ -41,6 +41,7 @@ use solidcraft_engine::doc::joints::JointKind;
 use solidcraft_engine::doc::{Document, Mat, ModelState, apply_point, apply_vector, joints, mat_inverse, mat_mul};
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::schema::joints::ExpressionStop;
 use solidcraft_engine::{ComputedCommands, DragPreview};
 
 use crate::SolveApp;
@@ -73,6 +74,8 @@ pub struct Drag {
     frames: Frames,
     /// Which joints of its chain move (the Navigation Bar's Drag, as the drag began).
     scope: joints::ReachScope,
+    /// The status line has said which expression keeps a joint of it where it is: once a drag.
+    told: bool,
 }
 
 /// How a drag's frames reach the design.
@@ -272,6 +275,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             ahead: None,
             frames: Frames::Applied { step: None, behind: false },
             scope: crate::drag_scope::reach_scope(app),
+            told: false,
         });
         return true;
     }
@@ -368,7 +372,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     app.viewport.hover = None;
     let scope = crate::drag_scope::reach_scope(app);
     app.viewport.joint_drag =
-        Some(Drag { occurrence, path: Vec::new(), shown_path, local, origin: at, normal, pivot, pointer, ahead: None, frames, scope });
+        Some(Drag { occurrence, path: Vec::new(), shown_path, local, origin: at, normal, pivot, pointer, ahead: None, frames, scope, told: false });
     true
 }
 
@@ -545,12 +549,13 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             d.pointer = reach;
         }
         if let Some(aimed) = aimed {
+            let mut kept = Vec::new();
             if let Frames::Shown(sh) = &mut d.frames {
-                show(app, d.occurrence, &d.path, d.local, d.scope, sh, aimed);
+                kept = show(app, d.occurrence, &d.path, d.local, d.scope, sh, aimed);
             } else if let Frames::Checked(ch) = &mut d.frames {
                 let mut params = reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed, d.scope);
                 params["frame_checks"] = json!(frame_checks());
-                ch.behind = check(app, ch, &params);
+                (ch.behind, kept) = check(app, ch, &params);
                 // A turn about the pivot stopped short on its checks: the next frames reach for the
                 // rest of it, with the pointer still too.
                 d.ahead = (ch.behind && d.pivot.is_some()).then_some(aimed);
@@ -559,7 +564,8 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                 if app.session.doc.assembly.contact_enabled {
                     params["frame_checks"] = json!(frame_checks());
                 }
-                let (pushed, short) = apply(app, params, step.is_some());
+                let (pushed, short);
+                (pushed, short, kept) = apply(app, params, step.is_some());
                 *behind = short;
                 // The step the first frame that moved put on top; later frames put that one back.
                 let undo = &app.session.undo;
@@ -567,6 +573,11 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                 // A turn about the pivot stopped short on its checks: the next frames reach for the
                 // rest of it, with the pointer still too.
                 d.ahead = (*behind && d.pivot.is_some()).then_some(aimed);
+            }
+            if let Some(stop) = kept.first().filter(|_| !d.told) {
+                d.told = true;
+                let text = tr!(app, "ui.joint_drag_kept_by_expression", joint = &stop.joint, expression = &stop.expression);
+                app.set_localized_status(text, false);
             }
         } else if let Frames::Applied { behind, .. } = &mut d.frames {
             // No frame runs, so none is left to go on with.
@@ -597,19 +608,20 @@ fn shown_base(frames: &Frames) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTr
 
 /// Run one frame of a drag with contact sets on, `joint.reach` with `params`, on the drag's copy
 /// of the design and show it. Returns whether the frame moved the part and stopped short, so that
-/// the next goes on from there ([`apply`]).
-fn check(app: &mut SolveApp, ch: &mut Checked, params: &Value) -> bool {
+/// the next goes on from there, and the values expressions kept it from moving ([`apply`]).
+fn check(app: &mut SolveApp, ch: &mut Checked, params: &Value) -> (bool, Vec<ExpressionStop>) {
     let before = ch.frames.computed_doc().clone();
     let reply = ch.frames.execute_step("joint.reach", params).map_err(|e| e.to_string());
     let after = ch.frames.computed_doc().clone();
     let moved = reply.is_ok() && !Arc::ptr_eq(&before, &after);
     let behind = moved && reply.as_ref().is_ok_and(|r| r["moved"] == true && stopped_short(r));
+    let kept = reply.as_ref().map(kept_in).unwrap_or_default();
     app.session.drag_preview = Some(DragPreview { design: ch.design.clone(), moves: moves(&ch.design, &after) });
     ch.observed = None;
     ch.error = None;
     // As for a shown frame: a pose of newer inputs is not this one.
     if ch.document_id != app.session.document_id || ch.revision != app.session.design_revision() {
-        return behind;
+        return (behind, kept);
     }
     match reply {
         Ok(_) => {
@@ -619,15 +631,22 @@ fn check(app: &mut SolveApp, ch: &mut Checked, params: &Value) -> bool {
         }
         Err(error) => ch.error = Some(error),
     }
-    behind
+    (behind, kept)
 }
 
-/// Solve one frame on the drag's copy of the design and show it.
-fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: joints::ReachScope, sh: &mut Shown, aim: Aim) {
+/// The values a `joint.reach` reply says expressions kept from moving.
+fn kept_in(reply: &Value) -> Vec<ExpressionStop> {
+    reply.get("stopped_by_expression").and_then(|kept| serde_json::from_value(kept.clone()).ok()).unwrap_or_default()
+}
+
+/// Solve one frame on the drag's copy of the design and show it. Returns the values it would have
+/// moved that expressions set.
+fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: joints::ReachScope, sh: &mut Shown, aim: Aim) -> Vec<ExpressionStop> {
     let start = values(&sh.pose);
     let reach = joints::Reach { occurrence, path: path.to_vec(), point: local, to: aim.to, axis: aim.z.map(|z| (Vec3::Z, z)), joints: None, scope };
     // A reach that can't move (a limit, a loop) leaves the pose where it was.
     let reached = solidcraft_engine::cmd::reach_preview(&mut sh.pose, &app.session.model.state(), &reach, &mut sh.carry);
+    let kept = reached.as_ref().map(|r| solidcraft_engine::cmd::kept_by_expressions(&sh.pose, r)).unwrap_or_default();
     sh.last = Some((start, aim));
     app.session.drag_preview = Some(DragPreview { design: sh.design.clone(), moves: moves(&sh.design, &sh.pose) });
     sh.observed = None;
@@ -635,7 +654,7 @@ fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: j
     // Visibility and uncaptured moves can change the public baseline without replacing doc.
     // Never relabel a continuing drag's old solve as a pose of those newer inputs.
     if sh.document_id != app.session.document_id || sh.revision != app.session.design_revision() {
-        return;
+        return kept;
     }
     match reached {
         Ok(reached) => {
@@ -647,6 +666,7 @@ fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: j
         // A failed reach can still replace placements. Its old report is not that shown pose.
         Err(error) => sh.error = Some(error),
     }
+    kept
 }
 
 /// Run one frame on the design: `joint.reach` with `params`. One undo step for the whole drag:
@@ -654,8 +674,8 @@ fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: j
 /// history would make lose its oldest steps frame by frame). `pushed`: that step is on top
 /// already; returns whether it is now, and whether the frame moved the part and stopped short on
 /// its `frame_checks` or on the intersections or work one drive may make ([`stopped_short`]), so
-/// that the next goes on from there.
-fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
+/// that the next goes on from there; and the values expressions kept it from moving.
+fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool, Vec<ExpressionStop>) {
     let own = if pushed { app.session.undo.pop() } else { None };
     // A frame that changes the design adds an undo step (a full history drops its oldest for it,
     // so its length says nothing).
@@ -673,7 +693,8 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
         }
         None => moved,
     };
-    (pushed, behind)
+    let kept = reply.as_ref().map(kept_in).unwrap_or_default();
+    (pushed, behind, kept)
 }
 
 /// Whether a frame's `joint.reach` reply stopped short on its contact checks, or on the
@@ -949,6 +970,37 @@ mod tests {
             modifiers: Default::default(),
         });
         play(h);
+    }
+
+    /// #38737: a joint whose value an expression sets stays under a drag, and the status line names
+    /// the joint and the expression, once a drag, with contact sets on too.
+    #[test]
+    fn dragging_a_part_an_expression_holds_says_which() {
+        for contact in [false, true] {
+            let (mut h, end, a, b) = hinged_arm();
+            run(&mut h, "contact.enable_sets", json!({"enabled": contact}));
+            run(&mut h, "parameters.add", json!({"name": "open", "expression": "0 deg"}));
+            run(&mut h, "joint.delete", json!({"joint": "Hinge"}));
+            let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [0, 0, 1]});
+            run(
+                &mut h,
+                "joint.create",
+                json!({"type": "revolute", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Hinge", "values": ["open"]}),
+            );
+            press_and_move(&mut h, a, b);
+            let frames = &h.app.viewport.joint_drag.as_ref().expect("a joint drag").frames;
+            assert_eq!(matches!(frames, super::Frames::Checked(_)), contact);
+            let said = |h: &Harness| h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+            assert!(said(&h).contains("Hinge") && said(&h).contains("open"), "{:?}", said(&h));
+            // A later frame of the same drag doesn't say it again.
+            let revision = h.app.notice_frame.status_revision;
+            h.app.synthetic.push(egui::Event::PointerMoved(a + (b - a) * 0.5));
+            play(&mut h);
+            assert_eq!(h.app.notice_frame.status_revision, revision, "said once: {:?}", said(&h));
+            release(&mut h, b);
+            assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
+            assert!(said(&h).contains("Hinge"), "still there after the release: {:?}", said(&h));
+        }
     }
 
     /// Dragged by its far end a quarter turn round, the arm turns there in one undo step, and undo

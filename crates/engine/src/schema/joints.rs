@@ -3281,6 +3281,17 @@ pub struct LimitStop {
     pub limit: LimitSide,
 }
 
+/// A value a reach would have moved, which an expression keeps where it is.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct ExpressionStop {
+    /// The joint, by name.
+    pub joint: String,
+    /// The coordinate the expression sets (angle, distance, …), by name.
+    pub value: Option<String>,
+    /// The expression, as it was typed.
+    pub expression: String,
+}
+
 /// The closed loop that stopped a reach.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReachLoopStop {
@@ -3323,6 +3334,10 @@ pub struct ReachResult {
     pub stopped_by_limit: Option<Vec<LimitStop>>,
     /// The closed loop that stopped it (its chain alone gets closer); `null` when none.
     pub stopped_by_loop: Option<ReachLoopStop>,
+    /// The values on its way that expressions set, short of the point: a reach doesn't move them
+    /// (`joint.drive` does, and drops the expression). Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_by_expression: Vec<ExpressionStop>,
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
     /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
