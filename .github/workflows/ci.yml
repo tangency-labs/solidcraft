@@ -2635,6 +2635,21 @@ jobs:
           path: solidcore/tests.tar.zst
           retention-days: 1
           compression-level: 0
+      # Here, because this job has just built what both need (the libraries for the doctests; the archive
+      # step builds every example too): 18 seconds, where a job of their own compiled the workspace twice.
+      # Not on a pull request: its batch runs them before it lands.
+      - name: Doctests (goldens profile)
+        if: github.event_name != 'pull_request'
+        run: cargo test --workspace --exclude goldens --profile goldens --doc
+      # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
+      - name: Solids report (primitives example)
+        if: github.event_name != 'pull_request'
+        run: |
+          set +e
+          bin/goldens/examples/primitives --json reports/solids/solids.json
+          rc=$?
+          set -e
+          [ "$rc" -le 1 ] && test -s reports/solids/solids.json
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
         working-directory: .
@@ -2703,17 +2718,21 @@ jobs:
             --partition "count:$SHARD/6" --no-fail-fast
 
   solidcore-tests-extras:
-    name: SolidCore tests (doctests and solids report)
+    name: SolidCore tests (profile feature)
     needs: [changes, checks, clippy]
     # Not on a pull request: its batch runs this before it lands.
     if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    # 8 vCPU: mostly one crate at a time compiles here; 16 were only 33 seconds faster.
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     defaults:
       run:
         working-directory: solidcore
     env:
       CARGO_INCREMENTAL: 0
+      # Unoptimised (cargo's test profile): these 109 tests take about a minute, an optimised kernel takes
+      # longer than that to compile. Overflow checks and debug assertions are on, as in the goldens profile.
+      CARGO_PROFILE_DEV_DEBUG: 0
       SOLIDCORE_REQUIRE_UPSTREAM: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2723,7 +2742,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: "solidcore -> bin"
-          key: solidcore-tests-extras
+          key: solidcore-tests-profile
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - name: Upstream sources (TestFiles)
         run: |
@@ -2737,9 +2756,6 @@ jobs:
           git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT" \
             || git -C upstream fetch origin
           git -C upstream checkout --detach "$UPSTREAM_COMMIT"
-
-      - name: Doctests (goldens profile)
-        run: cargo test --workspace --exclude goldens --profile goldens --doc
       # The tests of the `profile` feature (the profiler's own, and the ones that count a kernel's
       # calls through it) build only with it, so the archive the shards run leaves them out. Only
       # the test targets that hold them, so the rest of the workspace's tests are not built twice:
@@ -2750,18 +2766,10 @@ jobs:
           tool: cargo-nextest@0.9.150
       - name: Tests of the profile feature
         run: |
-          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-ops --features profile --test ops \
+          cargo nextest run --no-tests=fail -p solidcore-ops --features profile --test ops \
             -E 'test(/^(check_cost|proof_reuse|profile_hook|prism)::/)'
-          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-kernel --features profile --lib \
+          cargo nextest run --no-tests=fail -p solidcore-kernel --features profile --lib \
             -E 'test(/^profile::/) | test(/::the_memo_off_switch_runs_every_search$/)'
-      # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
-      - name: Solids report (primitives example)
-        run: |
-          set +e
-          cargo run --profile goldens -p solidcore --example primitives -- --json reports/solids/solids.json
-          rc=$?
-          set -e
-          [ "$rc" -le 1 ] && test -s reports/solids/solids.json
 
   solidcore-tests:
     name: SolidCore checks (tests)
@@ -2779,7 +2787,7 @@ jobs:
           # One check a line: a failed `a && b` that is not the last line does not stop the step.
           test "$BUILD" = success
           test "$SHARDS" = success
-          # A pull request leaves the doctests and the solids report to its batch.
+          # A pull request leaves the profile feature's tests to its batch.
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then test "$EXTRAS" = skipped; else test "$EXTRAS" = success; fi
       # Every SolidCore job passed on a fixed commit (a merge group, a batch, main): keep the result
       # under its key, for a later run with exactly the same solidcore/ tree and CI (Select checks).
