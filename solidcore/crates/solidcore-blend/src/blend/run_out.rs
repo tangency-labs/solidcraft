@@ -3193,6 +3193,43 @@ fn reversed(section: RunOutSection) -> RunOutSection {
     }
 }
 
+/// Plan for equal-distance chamfers cut as their half-spaces.
+pub struct ChamferCutPlan {
+    /// The cut at each picked edge, in pick order.
+    pub runs: Vec<RunOut>,
+    /// Pair checks still needed after the cuts are clipped to the original body.
+    pub separation: Option<ChamferCutSeparation>,
+}
+
+/// Chamfer pairs with nearby infinite prisms and no shared vertex.
+pub struct ChamferCutSeparation {
+    picks: Vec<(StraightWedge, f64)>,
+    tolerance: f64,
+}
+
+impl ChamferCutSeparation {
+    /// Indices of the pairs that need a proof their clipped pieces are separate.
+    pub fn pairs(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
+        self.picks.iter().enumerate().flat_map(move |(i, (a, da))| {
+            self.picks
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .filter_map(move |(j, (b, db))| {
+                    (!a.vertices.iter().any(|v| b.vertices.contains(v))
+                        && chamfer_sections_near(a, b, [*da, *db], self.tolerance))
+                    .then_some([i, j])
+                })
+        })
+    }
+}
+
+/// Whether two distinct chamfer prisms might meet, before clipping them to the body.
+fn chamfer_sections_near(a: &StraightWedge, b: &StraightWedge, size: [f64; 2], tol: f64) -> bool {
+    let apart = line_distance(a.start, a.along, b.start, b.along);
+    apart <= size[0] + size[1] + tol && !one_prism([a, b], size, apart, tol)
+}
+
 /// The run-outs of equal chamfers of convex `edges` (distances `each`) the executives refused,
 /// where the part is convex wherever the cut reaches: `None` where that is not the case.
 ///
@@ -3203,9 +3240,9 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// prism trims the further face along the plane, the chamfer the faces' planes and its distance
 /// define, which the executives refuse where the rail leaves its face and the blend ends on more
 /// than one face. A plan is made only where each edge's band lies on its own two faces along
-/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and two edges' sections
-/// come near each other (as [`plan`]) only where the edges meet at a vertex and `meeting` allows
-/// it.
+/// its middle ([`band_on_its_faces`]) and every face at its ends is flat. Where the infinite
+/// prisms of distinct cuts may meet, the caller must prove that the pieces clipped to the body
+/// are separate, except at a shared vertex where `meeting` allows a mitre.
 ///
 /// Chamfers that meet at a vertex are cut together ([`RunOut::cut_together`]): each one's piece is
 /// found in the part as it was, and the part is left with what is within every chamfer's plane.
@@ -3233,7 +3270,7 @@ pub fn plan_chamfer_cut(
     edges: &[EdgeId],
     each: &[f64],
     meeting: bool,
-) -> Result<Option<Vec<RunOut>>> {
+) -> Result<Option<ChamferCutPlan>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -3244,7 +3281,7 @@ pub fn plan_chamfer_cut(
         return Ok(None);
     }
     let tolerance = (size * 1e-9).max(1e-9);
-    let mut wedges = Vec::new();
+    let mut picks = Vec::new();
     let mut plans = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
@@ -3268,20 +3305,23 @@ pub fn plan_chamfer_cut(
         {
             return Ok(None);
         }
-        wedges.push(w);
+        picks.push((w, d));
         plans.push(p);
     }
     let mut together = Vec::new();
-    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
-        for (j, ((c, pc), &dc)) in wedges.iter().zip(&plans).zip(each).enumerate().skip(i + 1) {
-            let apart = line_distance(a.start, a.along, c.start, c.along);
-            if apart <= pa.reach + pc.reach + tolerance
-                && !one_prism([a, c], [da, dc], apart, tolerance)
-            {
-                if !meeting || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+    let mut check_separation = false;
+    for (i, (a, da)) in picks.iter().enumerate() {
+        for (j, (b, db)) in picks.iter().enumerate().skip(i + 1) {
+            if !chamfer_sections_near(a, b, [*da, *db], tolerance) {
+                continue;
+            }
+            if a.vertices.iter().any(|v| b.vertices.contains(v)) {
+                if !meeting {
                     return Ok(None);
                 }
                 together.extend([i, j]);
+            } else {
+                check_separation = true;
             }
         }
     }
@@ -3290,7 +3330,10 @@ pub fn plan_chamfer_cut(
             p.cut_together = true;
         }
     }
-    Ok(Some(plans))
+    Ok(Some(ChamferCutPlan {
+        runs: plans,
+        separation: check_separation.then_some(ChamferCutSeparation { picks, tolerance }),
+    }))
 }
 
 /// The run-outs of rounds of radius `each` on convex `edges` that end on planes square to them,

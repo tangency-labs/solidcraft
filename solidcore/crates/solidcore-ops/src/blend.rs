@@ -11321,6 +11321,7 @@ fn blend_running_out(
                 _ => return Ok(Ok(None)),
             }
         }
+        let mut separation = None;
         let planned = match which {
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             // bands that overlap on a strip are the strip plans' to hold to what they take
@@ -11338,7 +11339,10 @@ fn blend_running_out(
                 RunOutKind::Chamfer => None,
             },
             RunOutPlan::ChamferCut { meeting } => match kind {
-                RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each, meeting)?,
+                RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each, meeting)?.map(|p| {
+                    separation = p.separation;
+                    p.runs
+                }),
                 RunOutKind::Round => None,
             },
             RunOutPlan::PastNarrowSide { keep_edges, rims } => {
@@ -11349,11 +11353,16 @@ fn blend_running_out(
             return Ok(Ok(None));
         };
         let expect = blend_expect(k, b, contract)?.judged_by(judge);
-        Ok(Ok::<_, Error>(Some((plans, expect))))
+        Ok(Ok::<_, Error>(Some((plans, expect, separation))))
     })??;
-    let Some((plans, expect)) = planned else {
+    let Some((plans, expect, separation)) = planned else {
         return Ok(None);
     };
+    if let Some(separation) = separation {
+        if !chamfer_cuts_are_apart(&snapshot, &plans, separation.pairs())? {
+            return Ok(None);
+        }
+    }
     // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
     // a piece loose: what stood on the floor of a pocket in the strip it takes off, say
     let whole = if kind == RunOutKind::Chamfer && matches!(which, RunOutPlan::PastNarrowSide { .. })
@@ -12215,6 +12224,48 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
         }
     }
     Ok(pieces)
+}
+
+/// Prove each pair separate on the original body. A gap on one axis between the enclosing
+/// boxes proves the clipped pieces cannot touch. Cache each box for the other pairs.
+fn chamfer_cuts_are_apart(
+    body: &Body,
+    plans: &[solidcore::blend::run_out::RunOut],
+    pairs: impl Iterator<Item = [usize; 2]>,
+) -> Result<bool> {
+    use std::collections::hash_map::Entry;
+
+    let mut boxes = HashMap::new();
+    for [a, b] in pairs {
+        for index in [a, b] {
+            if let Entry::Vacant(slot) = boxes.entry(index) {
+                let Some(plan) = plans.get(index) else {
+                    return Ok(false);
+                };
+                let Some(within) = crate::boolean::boolean(
+                    body.copy()?,
+                    Prism::of(plan).body(plan)?,
+                    crate::BooleanOp::Intersect,
+                )?
+                else {
+                    return Ok(false);
+                };
+                let pieces = blend_pieces(&within, plan)?;
+                let [piece] = pieces.as_slice() else {
+                    return Ok(false);
+                };
+                slot.insert(piece.ray_bounds()?);
+            }
+        }
+        let Some((a, b)) = boxes.get(&a).zip(boxes.get(&b)) else {
+            return Ok(false);
+        };
+        let gap = solidcore::query::contact::boxes_apart(*a, *b);
+        if gap <= 0.0 || !gap.is_finite() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Run-out `p` closed along the narrow face it runs past
