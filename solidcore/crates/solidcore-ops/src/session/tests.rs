@@ -1477,6 +1477,40 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert_eq!(runs.take(), [false]);
 }
 
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
+    }
+}
+
 /// #37299: an operation that is refused with an edge's two crossings of a face kept apart, or whose
 /// answer is disproved, is done once more with one vertex for both, on this thread and on the ones it
 /// works on. The first answer is given where none were kept apart, where it stands and is not
