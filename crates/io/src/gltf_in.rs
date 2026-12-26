@@ -805,7 +805,12 @@ impl<'d> Reader<'d, '_, '_> {
         0u8.hash(&mut h);
         let Some(node) = self.node(index) else { return Ok(0) };
         node.mesh().map(|m| m.index()).hash(&mut h);
-        self.instancing.get(&index).hash(&mut h);
+        if let Some(ext) = self.instancing.get(&index) {
+            1u8.hash(&mut h);
+            (ext.translation, ext.rotation, ext.rotation_normalized, ext.scale).hash(&mut h);
+        } else {
+            0u8.hash(&mut h);
+        }
         hash_mat(rest, &mut h);
         if depth < 8 {
             for child in node.children() {
@@ -954,7 +959,7 @@ impl<'d> Reader<'d, '_, '_> {
                 singular += 1;
                 continue;
             }
-            if let Some((place, rest)) = split_rigid(&inst_local).filter(|_| depth < MAX_COMPONENT_DEPTH && self.plan.slots.len() < MAX_COMPONENTS) {
+            if let Some((place, rest)) = split_rigid(&inst_local).filter(|_| depth < MAX_COMPONENT_DEPTH) {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 1u8.hash(&mut h);
                 mesh_index.hash(&mut h);
@@ -964,7 +969,7 @@ impl<'d> Reader<'d, '_, '_> {
                     && !self.open.contains(&slot)
                 {
                     self.plan.places.push(PlanPlace { slot, parent, transform: place, name: None });
-                } else {
+                } else if self.plan.slots.len() < MAX_COMPONENTS {
                     let slot = self.plan.slots.len();
                     let slot_name = mesh_name_opt.clone().or_else(|| node_name_opt.clone()).unwrap_or_else(|| format!("Node {index}"));
                     self.plan.slots.push(slot_name);
@@ -972,6 +977,8 @@ impl<'d> Reader<'d, '_, '_> {
                     self.plan.places.push(PlanPlace { slot, parent, transform: place, name: None });
                     self.keys.insert(key, slot);
                     self.node_meshes(index, Some(slot), &rest)?;
+                } else {
+                    self.node_meshes(index, parent, &inst_local)?;
                 }
             } else {
                 self.node_meshes(index, parent, &inst_local)?;
