@@ -2744,6 +2744,67 @@ fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opp
     assert_eq!(s.doc.assembly.mirrors.len(), 1);
 }
 
+/// Paste New of a subassembly that holds a mirrored placement copies the mirror too, when the
+/// mirror's plane and source are in the copy; otherwise the reply says the copy no longer follows.
+#[test]
+fn a_pasted_subassembly_keeps_its_mirrored_part_following_the_copy() {
+    let mut s = Session::default();
+    let (rig, _) = created(&mut s, "Rig");
+    let (_, plate) = created(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5}));
+    run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [30, 10, 0]}));
+    run(&mut s, "component.activate", json!({"component": rig}));
+    // With Rig active, the plane is Rig's own YZ plane.
+    run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": "YZ", "as": "instance"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 200, 0]}));
+    assert_eq!(pasted["notices"], json!([]), "{pasted}");
+    let copy = pasted["component"].as_u64().unwrap();
+    let children: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == copy).map(|o| o.id).collect();
+    let [new_plate, new_image] = children[..] else { panic!("two placements in the copy: {children:?}") };
+    assert_eq!(s.doc.assembly.mirrors.len(), 2);
+    let (bbox, _) = placed(&mut s, new_image);
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["min"][1], 210.0);
+    run(&mut s, "occurrence.move", json!({"occurrence": new_plate, "translate": [10, 0, 0]}));
+    let (bbox, _) = placed(&mut s, new_image);
+    near(&bbox["min"][0], -80.0);
+    near(&bbox["max"][0], -40.0);
+    // The original's mirrored plate stays where it is.
+    let image = s.doc.assembly.mirrors[0].occurrence;
+    let (bbox, _) = placed(&mut s, image);
+    near(&bbox["min"][0], -70.0);
+    near(&bbox["min"][1], 10.0);
+
+    // A mirror in the design's own YZ plane is not part of Rig: the copy is free, and says so.
+    s.doc_mut().assembly.mirrors.truncate(1);
+    s.doc_mut().assembly.mirrors[0].frame = 0;
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 400, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1);
+    let notices = pasted["notices"].to_string();
+    assert!(notices.contains("no longer follows its mirror"), "{notices}");
+
+    // Nor is another part's origin plane, though the mirror's frame is Rig's.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (_, other) = created(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    s.doc_mut().assembly.mirrors.clear();
+    run(&mut s, "component.activate", json!({"component": rig}));
+    run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": format!("o:{other}/origin/YZ"), "as": "instance"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 600, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
+
+    // Nor is an offset by a dimension of the other part's box.
+    let outside = s.doc.features.iter().rev().find_map(|f| f.param_names.first().cloned()).unwrap();
+    let base = Box::new(solidcraft_doc::PlaneRef::Origin { name: "YZ".into() });
+    s.doc_mut().assembly.mirrors[0].plane = solidcraft_doc::PlaneRef::Offset { base, distance: outside.as_str().into() };
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 800, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
+}
+
 /// The Mirror window sends a picked face as the plane: a component is mirrored across it as a
 /// Mirror of bodies is, not refused for wanting a normal.
 #[test]
