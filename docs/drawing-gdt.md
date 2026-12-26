@@ -213,3 +213,49 @@ stacked frame, model evaluation, document persistence or UI/engine command is
 introduced. Tangent-plane/free-state modifiers, unequal profiles, common datums,
 auxiliary plane indicators and ISO 5459:2024's advanced datum operators also await
 separate validated grammar. Unknown variants fail rather than being approximated.
+
+## What is asked of a hole or a face
+
+`annotation.query` answers "what must this hole meet?" with each dimension, tolerance and
+datum feature once. Ask by a point on the model or a saved face or edge name (`on`), by the
+step that made it (`feature`), or by component, annotation plane, kind or state. Several
+conditions narrow the result. It reads the design and changes nothing. A name that doesn't say
+which step made a face, as in a design of more than 400 steps, counts for the step that made the
+body, and so does the end of a dimension on the outline of a whole body, which names no face or
+edge. On a body's section a dimension is on the faces cut there, as a hole's diameter on its wall.
+
+Asking for a hole's wall or its rim asks for the whole hole: its size on the rim, the
+tolerances on that size and on the wall, and every datum those name. A datum that comes in
+only because a tolerance names it says so in `through`. A flat face gives what is on that face
+and the distances from it to another flat face, such as a wall's thickness or a step's depth, not
+the holes that open in it. A distance to a hole's centre is on the hole, also when the plane shows
+the whole face the hole opens in. Of a part placed more than once, ask for one placement with
+`path`: what is saved in the part is on each of them, and what an assembly's plane has on one is on
+that one only, also when the part was copied later or the face or edge is gone.
+
+Each entry has an `id` that lasts:
+
+| `id` | Is |
+|---|---|
+| `frame/7` | tolerance 7 |
+| `datum/5` | datum feature 5 |
+| `dimension/4/k1` | dimension `k1` on annotation plane 4 |
+
+It is made of the ids the design already saves. It stays the same when steps move, a body or
+datum letter gets another name, or the design is saved and opened, and a deleted one isn't given
+again. It holds inside one design.
+
+An entry whose face or edge is gone stays in the answer, with its `status` and the findings
+of `annotation.check`. `suppressed` means that a suppressed or rolled back step made it, so it
+comes back with the step, and `lost` that the model no longer has it. A size on one edge then keeps
+the number it was saved with. A dimension between two places gives no number while either is gone,
+and `notes` says so: the design may since have saved one end where it is now and the other where it
+was. Two places on one face that was projected whole are saved together, so that number stays.
+Where a later step cut the face or edge in pieces, asking for any piece finds what was saved on
+the whole.
+
+The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window
+shows. A dimension's `upper` and `lower` are worked out from its tolerance, but not yet for a fit
+code such as H7. A dimension with a quantity (`4×`) is one entry, and the design saves only the
+one feature it measures. `standard` is a name and where it comes from, so another family of
+standards fits the same reply.
