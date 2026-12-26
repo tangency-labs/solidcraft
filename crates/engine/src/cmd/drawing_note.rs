@@ -244,18 +244,20 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             note.align = Some(align);
             changed.push("align".to_string());
         }
+        let before = note.leaders.clone();
+        // A branch taken out takes its bends with it, also when the same one is added again.
+        if !removed.is_empty() {
+            note.drop_runs(&removed);
+        }
         if let Some(branches) = branches.filter(|branches| *branches != note.branches) {
             note.branches = branches;
-            // A branch taken out takes its bends with it.
-            note.drop_runs(&removed);
             changed.push("branches".to_string());
         }
         if let Some(leaders) = request.set.leaders {
-            let before = note.leaders.clone();
             run_leaders(note, &leaders, EDIT)?;
-            if note.leaders != before {
-                changed.push("leaders".to_string());
-            }
+        }
+        if note.leaders != before {
+            changed.push("leaders".to_string());
         }
         Ok(changed)
     })?;

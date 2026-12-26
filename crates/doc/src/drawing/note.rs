@@ -209,6 +209,11 @@ impl LeaderRun {
     }
 }
 
+/// Whether all of `leaders` run straight without a bend, as they do when a note saves none.
+fn all_straight(leaders: &[LeaderRun]) -> bool {
+    leaders.iter().all(|run| *run == LeaderRun::default())
+}
+
 /// One note of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -239,8 +244,9 @@ pub struct Note {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
     /// How its leaders run, by their numbers: 0 is its anchor's, then its branches' in order. Shorter
-    /// when the rest run straight without a bend, and empty when they all do ([`Note::set_run`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// when the rest run straight without a bend, and empty when they all do ([`Note::set_run`]). Saved
+    /// only when one of them bends or curves.
+    #[serde(default, skip_serializing_if = "all_straight")]
     pub leaders: Vec<LeaderRun>,
     /// The press-in hardware hole it reads (#20112): its text is then the hardware record's now
     /// ([`super::hardware_callout`]), and `content` is the text it last had, kept for when the hole is lost.

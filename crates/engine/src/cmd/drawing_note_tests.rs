@@ -1275,6 +1275,15 @@ fn each_leader_has_its_own_bends_and_a_wrong_run_is_refused() {
     assert_eq!(record(&mut s), json!([{}, {"bends": [[-20.0, 9.0]], "shape": "curve"}]));
     run(&mut s, EDIT, json!({"note": id, "set": {"branches": {"remove": [0]}}}));
     assert_eq!(record(&mut s), Value::Null, "its bends went with it");
+    // So they do when the same branch is added again: it is a new one, and runs straight.
+    let bent = json!({"branches": {"add": [corner([80, 0, 30])]}, "leaders": [{"leader": 1, "bends": [[-20, 9]]}]});
+    run(&mut s, EDIT, json!({"note": id, "set": bent}));
+    assert_eq!(record(&mut s), json!([{}, {"bends": [[-20.0, 9.0]]}]));
+    let same = json!({"note": id, "set": {"branches": {"remove": [0], "add": [corner([80, 0, 30])]}}});
+    assert_eq!(run(&mut s, EDIT, same.clone())["changed"], json!(["leaders"]));
+    assert_eq!(record(&mut s), Value::Null);
+    let steps = s.undo.len();
+    assert_eq!((run(&mut s, EDIT, same)["changed"].clone(), s.undo.len()), (json!([]), steps), "nothing left to change");
     let before = saved(&s);
     let free = |leaders: Value| json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": "x", "leaders": leaders});
     let none = "its anchor has no leader to bend: it points at no edge and no corner";

@@ -378,6 +378,10 @@ fn a_leaders_bends_and_curve_save_and_an_older_note_has_none() {
     of.set_run(0, LeaderRun::default());
     assert!(of.leaders.is_empty());
     assert_eq!(fewer.to_json().unwrap(), older);
+    // So does a list that names each of them as straight: it isn't saved.
+    let of = Arc::make_mut(fewer.notes.get_mut(at).unwrap());
+    of.leaders = vec![LeaderRun::default()];
+    assert_eq!(fewer.to_json().unwrap(), older);
     // What is refused, and why.
     let id = ids::encode(on_edge);
     let runs = |of: &str, runs: Value| refused(&d, |v| note(v, of)["leaders"] = runs);
