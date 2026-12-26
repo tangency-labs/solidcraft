@@ -350,6 +350,8 @@ pub(crate) fn visible(app: &SolveApp) -> bool {
         && app.tool.is_none()
         && app.session.active_sketch.is_none()
         && app.applying.is_none()
+        // Its axes stand where the design has the part, not where a release computing shows it.
+        && app.released.is_none()
         && !app.home.open
 }
 
@@ -799,8 +801,7 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
 pub(crate) fn end_drag(app: &mut SolveApp) {
     let Some(mut mode) = app.viewport.joint_handles.take() else { return };
     if let Some(d) = mode.drag.take() {
-        app.session.drag_preview = None;
-        app.viewport.joint_motions = None;
+        let shown_frame = app.session.drag_preview.take();
         match d.frames {
             Frames::Shown(sh) => {
                 if Arc::ptr_eq(&sh.design, &app.session.doc)
@@ -815,24 +816,28 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
                     }
                     let mut params = turn_params(&reach, &d.world);
                     params["from"] = solidcraft_engine::cmd::reach_from(&sh.design, &joints::joint_values(&sh.pose.assembly));
-                    let result = app.run("joint.reach", params.clone());
-                    crate::issue_report::ticket::record_released(app, "joint.reach", &params, &result);
+                    app.session.drag_preview = shown_frame;
+                    // The mode is back first: the reach, which may land later, refreshes its handles.
+                    app.viewport.joint_handles = Some(mode);
+                    crate::joint_drag::release(app, "joint.reach", params, (sh.design, sh.world, sh.pending));
+                    return;
                 } else if Arc::ptr_eq(&sh.design, &app.session.doc)
                     && let Some(reached) = sh.last_value
                     && (reached - d.initial).abs() > 1e-10
                     && let Some(joint) = app.session.doc.assembly.joints.iter().find(|j| j.id == d.axis.joint)
                 {
                     let value = if joint.kind.is_angle(d.axis.index) { reached.to_degrees() } else { reached };
-                    let reply =
-                        app.run("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
-                    if let Ok(reply) = reply
-                        && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
-                    {
-                        app.set_status(why, false);
-                    }
+                    let params = json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true});
+                    app.session.drag_preview = shown_frame;
+                    // The mode is back first: the drive, which may land later, refreshes its handles.
+                    app.viewport.joint_handles = Some(mode);
+                    crate::joint_drag::release(app, "joint.drive", params, (sh.design, sh.world, sh.pending));
+                    return;
                 }
+                app.viewport.joint_motions = None;
             }
             Frames::Applied { checkpoint, .. } => {
+                app.viewport.joint_motions = None;
                 if let Some(checkpoint) = checkpoint {
                     let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint,"forget":true}));
                 }
@@ -841,6 +846,20 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
         mode.refresh(app);
     }
     app.viewport.joint_handles = Some(mode);
+}
+
+/// A release's command ran ([`crate::joint_drag::release`]): say what stopped a `joint.drive`
+/// short, and put the handles where it left the part.
+pub(crate) fn driven(app: &mut SolveApp, result: &Result<serde_json::Value, String>) {
+    if let Ok(reply) = result
+        && let Some(why) = crate::dialogs_assembly::drive_stop(reply)
+    {
+        app.set_status(why, false);
+    }
+    if let Some(mut mode) = app.viewport.joint_handles.take() {
+        mode.refresh(app);
+        app.viewport.joint_handles = Some(mode);
+    }
 }
 
 /// Draws the Move handles: each axis with its dashed line and arrows or, during a drag, only the
@@ -1719,6 +1738,78 @@ mod tests {
         assert!(h.app.session.drag_preview.is_none());
         assert!(!Arc::ptr_eq(&h.app.session.doc, &before_doc), "release applies the drive to the live document");
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole handle drag");
+    }
+
+    /// A handle's release that takes long to compute lands as a part drag's does
+    /// ([`crate::joint_drag::release`]): the last frame stays, the handles come back with it.
+    #[test]
+    fn a_slow_handle_release_computes_off_the_window_thread() {
+        let (mut h, joint) = assembly("slider", Vec3::X, false);
+        move_with_handles(&mut h);
+        h.frames(3);
+        let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+        let proj = projection(&h);
+        let start = a.origin + a.axis * radius(&proj, &a).unwrap() * 0.7;
+        let (from, to) = (proj.to_screen(start).unwrap(), proj.to_screen(start + a.axis * 10.).unwrap());
+        let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly).get(&joint).and_then(|q| q.first()).copied();
+        let (undo, at_rest) = (h.app.session.undo.len(), value(&h));
+        pointer(&mut h, from, true);
+        move_to(&mut h, to);
+        let (gate, held) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(held)));
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        pointer(&mut h, to, false);
+        h.frames(2);
+        assert!(h.app.released.is_some() && !active(&h.app) && !visible(&h.app));
+        assert!(h.app.session.drag_preview.is_some(), "the last frame stays shown");
+        assert_eq!(value(&h), at_rest);
+        gate.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.released.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the release did not land");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        assert!(h.app.session.drag_preview.is_none() && visible(&h.app));
+        assert_ne!(value(&h), at_rest);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let moved = &h.app.viewport.joint_handles.as_ref().unwrap().axes[0];
+        assert!(moved.origin.dist(a.origin) > 1.0, "the handles stand where the part now is");
+    }
+
+    /// The turn of a planar joint by its handle computes off the window thread as well.
+    #[test]
+    fn a_slow_planar_turn_computes_off_the_window_thread() {
+        let (mut h, joint) = assembly("planar", Vec3::Z, false);
+        move_with_handles(&mut h);
+        h.frames(3);
+        let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
+        let r = radius(&projection(&h), &axis).unwrap();
+        let (from, to) = (angle_point(&h, &axis, r, 135.), angle_point(&h, &axis, r, 175.));
+        let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly)[&joint][2].to_degrees();
+        let (undo, at_rest) = (h.app.session.undo.len(), value(&h));
+        pointer(&mut h, from, true);
+        move_to(&mut h, to);
+        let (gate, held) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(held)));
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        pointer(&mut h, to, false);
+        h.frames(2);
+        assert!(h.app.released.is_some() && !active(&h.app) && !visible(&h.app));
+        assert!(h.app.session.drag_preview.is_some(), "the last frame stays shown");
+        assert_eq!(value(&h), at_rest);
+        gate.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.released.is_some() {
+            assert!(std::time::Instant::now() < deadline, "the release did not land");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        assert!(h.app.session.drag_preview.is_none() && visible(&h.app));
+        assert!(((value(&h) - at_rest).abs() - 40.).abs() < 1., "{}", value(&h));
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        let mode = h.app.viewport.joint_handles.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&mode.doc, &h.app.session.doc), "the handles stand where the part now is");
     }
 
     /// Undo during a handle drag whose frames run on the design (contact sets on) takes the drag
