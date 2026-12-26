@@ -976,6 +976,63 @@ fn two_chamfers_made_after_a_chamfer_at_their_corner_are_the_corner_s_mitre() {
     assert_eq!(b.counts().unwrap()[0], 9);
 }
 
+/// The 40 x 30 x 20 block with its top edges over x = 40 and y = 30 chamfered 0.5 together, then
+/// the first chamfer's upper edge rounded at `r`, alone and with the block's lower edge at
+/// y = 0, far from it. The round's contact lies `L = r tan(pi / 8) + 1/2` in from the wall
+/// x = 40, and above `r = 1.7071` it runs past the chamfer: at 1.75 it meets the wall 0.0001
+/// below the chamfer's lower edge. Where the second chamfer ends the round, that leaves an edge
+/// as short on the wall y = 30, and the round was refused there at some of these sizes and built
+/// at others.
+///
+/// With `J` the integral of `sqrt(r^2 - w^2)` from 0 to `L` and `c = 1/2 - r`, the round takes
+/// the section `r L - J - 1/8` over 30, less where the second chamfer had cut the block: the
+/// integral of the depth above that chamfer's lower edge over the section. The other round takes
+/// `40 r^2 (1 - pi / 4)`. Alone, a round over about 1.723 rolls onto the chamfer's lower edge
+/// instead, another solid, which was never refused; with the other round 1.745 still is.
+#[test]
+fn a_round_a_little_past_a_chamfer_builds_where_another_chamfer_ends_it() {
+    all_fixes();
+    let alone = [1.7, 1.708, 1.715, 1.72].map(|r| (r, 1));
+    let with_the_lower = [1.7, 1.708, 1.72, 1.73, 1.75, 1.755, 1.77, 1.78, 1.85].map(|r| (r, 2));
+    for (r, rounds) in alone.into_iter().chain(with_the_lower) {
+        let b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+        let tops = [[40.0, 15.0, 20.0], [20.0, 30.0, 20.0]].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &tops, &[0.5; 2], &[], Corners::Filled).unwrap();
+        let before = b.volume(1e-12).unwrap();
+        let picked = [[39.5, 14.75, 20.0], [20.0, 0.0, 0.0]].map(|p| edge_at(&b, p));
+        blend(
+            &b,
+            Blend::Round,
+            &picked[..rounds],
+            &vec![r; rounds],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{r}, {rounds}: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{r}, {rounds}"
+        );
+        if r > 1.7071 {
+            let a = r * std::f64::consts::FRAC_PI_8.tan();
+            let (l, c) = (a + 0.5, 0.5 - r);
+            let j = 0.5 * (l * (r * r - l * l).sqrt() + r * r * (l / r).asin());
+            let section = r * l - j - 0.125;
+            let above = a / 8.0 + 1.0 / 48.0
+                - 0.5 * (c * c * l + 2.0 * c * j + r * r * l - l * l * l / 3.0);
+            let other = (rounds - 1) as f64 * 40.0 * r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+            let (want, got) = (
+                30.0 * section - above + other,
+                before - b.volume(1e-12).unwrap(),
+            );
+            assert!(
+                (got - want).abs() <= 1e-6 * want,
+                "{r}, {rounds}: {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// The round of radius 2 on the box's edge along x, then the chamfer of distance 2 on the edge
 /// along y, then on the edge along z: expected the same solid as the round and the two chamfers
 /// together, nine faces.

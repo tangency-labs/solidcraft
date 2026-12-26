@@ -704,7 +704,9 @@ struct MovedEdges {
 /// take away. Nothing moves (the imprint then draws the section to the edge, as before)
 /// when: the edge is not straight, or the crease's piece is not enclosed within `tol` of
 /// its line (a bound over the whole piece, [`distance_to_line_bound`]); either end has no
-/// meet within `on_tol`; or a move would leave an edge already moved off its new vertex.
+/// meet within `on_tol`; or a move would leave off its new vertex an edge already moved, or one
+/// the trim keeps (it bounds neither of `e`'s faces: beside a second chamfer that ends on `e`,
+/// that chamfer's far edge).
 #[allow(clippy::too_many_arguments)]
 fn move_edge_onto_crease(
     k: &Kernel,
@@ -772,6 +774,7 @@ fn move_edge_onto_crease(
     if !matches!(distance_to_line_bound(&piece, ea, eb), Some(d) if d + straightness <= tol) {
         return Ok(false);
     }
+    let moved_faces = edge::faces(b, e, None)?;
     // what each moved vertex does to the edges through it, decided before anything moves
     let mut trims: Vec<(EdgeId, Curve, Point3, Point3)> = Vec::new();
     for &(v, _, q) in &ends {
@@ -787,6 +790,14 @@ fn move_edge_onto_crease(
             if !through {
                 if record.moved.contains(&e2) {
                     // an edge already on its crease would be left off its own vertex
+                    return Ok(false);
+                }
+                // the trim takes off the strip of `f` past the crease and the face beyond
+                // `e`: an edge at the vertex that bounds neither stays, off its new point
+                let beside_moved = edge::faces(b, e2, None)?
+                    .iter()
+                    .any(|g| moved_faces.contains(g));
+                if !beside_moved {
                     return Ok(false);
                 }
                 // left for the trim to take off (checked once it has)
