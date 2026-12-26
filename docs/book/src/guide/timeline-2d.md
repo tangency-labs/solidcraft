@@ -180,7 +180,7 @@ You can put features in named groups:
    Selection**.
 3. **Fold and open**:
    - An open group shows a bracket with its name over its steps in the group row. When the name is
-     too long for the bracket, it ends in an ellipsis (`...`). Hover over it to see the full name
+     too long for the bracket, it ends in an ellipsis (`…`). Hover over it to see the full name
      and the number of features.
    - Click the group's bracket once to fold the group into a single **group card**. Don't
      double-click it: the second click lands on the folded card and opens the group again.
