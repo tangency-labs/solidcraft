@@ -6922,6 +6922,130 @@ fn variable_ordered_edge(b: &Body) -> (Order, usize) {
     (order, edge)
 }
 
+/// A hold line sets where a round meets one face. On the box 0..20, the top face z = 20 and the
+/// back face y = 20 meet square in the edge y = z = 20 along x. A ball of radius r on that edge
+/// has its centre at (x, 20 - r, 20 - r) and touches the top at (x, 20 - r, 20): the hold line
+/// (x, 18 - x / 10, 20) on the top is r = 2 + x / 10, so the law runs straight from 2 at x = 0
+/// (position 0, the end nearest the start) to 4 at x = 20. Rounded with that law, the round's
+/// rails end at the line's ends on the top, (0, 18, 20) and (20, 16, 20), and at (0, 20, 18)
+/// and (20, 20, 16) on the back.
+#[test]
+fn a_hold_line_gives_the_law_whose_round_meets_it() {
+    all_fixes();
+    let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edge = edge_at(&b, [10.0, 20.0, 20.0]);
+    let hold = [[0.0, 18.0, 20.0], [10.0, 17.0, 20.0], [20.0, 16.0, 20.0]];
+    let top = [10.0, 10.0, 20.0];
+    let law = solidcore_ops::hold_line_radii(&b, &[edge], [-5.0, 20.0, 20.0], &hold, top).unwrap();
+    assert_eq!(law.len(), solidcore::blend::fillet_law::HOLD_SAMPLES);
+    assert_eq!(
+        (law.first().map(|p| p[0]), law.last().map(|p| p[0])),
+        (Some(0.0), Some(1.0))
+    );
+    // the line lies the radius from the edge
+    for &[s, r, reach] in &law {
+        assert!((r - (2.0 + 2.0 * s)).abs() <= 1e-9, "{s} {r}");
+        assert!((reach - r).abs() <= 1e-9, "{s} {r} {reach}");
+    }
+    // from the other end the law is the same line, read from x = 20
+    let back = solidcore_ops::hold_line_radii(&b, &[edge], [25.0, 20.0, 20.0], &hold, top).unwrap();
+    for &[s, r, _] in &back {
+        assert!((r - (4.0 - 2.0 * s)).abs() <= 1e-9, "{s} {r}");
+    }
+    let (r0, r1) = (law[0][1], law[law.len() - 1][1]);
+    solidcore_ops::fillet_variable_chain_from(
+        &b,
+        &[edge],
+        [-5.0, 20.0, 20.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[r0, r1],
+    )
+    .unwrap();
+    for point in [
+        [0.0, 18.0, 20.0],
+        [20.0, 16.0, 20.0],
+        [0.0, 20.0, 18.0],
+        [20.0, 20.0, 16.0],
+    ] {
+        vertex_at(&b, point);
+    }
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// A hold line running past both ends of the edge is cut there: on the box of
+/// [`a_hold_line_gives_the_law_whose_round_meets_it`] the line y = 18 - x / 10 drawn from x = -2
+/// to 22 gives the same law, r = 2 + 2 s, from 0 to 1.
+#[test]
+fn a_hold_line_past_the_ends_of_the_edge_is_cut_there() {
+    all_fixes();
+    let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edge = edge_at(&b, [10.0, 20.0, 20.0]);
+    let law = solidcore_ops::hold_line_radii(
+        &b,
+        &[edge],
+        [-5.0, 20.0, 20.0],
+        &[[-2.0, 18.2, 20.0], [22.0, 15.8, 20.0]],
+        [10.0, 10.0, 20.0],
+    )
+    .unwrap();
+    assert_eq!(law.first().map(|p| p[0]), Some(0.0));
+    assert_eq!(law.last().map(|p| p[0]), Some(1.0));
+    for [s, r, _] in law {
+        assert!((r - (2.0 + 2.0 * s)).abs() <= 1e-6, "{s} {r}");
+    }
+}
+
+/// The hold line is held to the face asked for, not the nearer one: the line y = 16, z = 17 is
+/// 3 from the top (z = 20) and 4 from the back (y = 20). On the top its foot is (x, 16, 20), a
+/// ball of radius 4; on the back (x, 20, 17), a ball of radius 3.
+#[test]
+fn a_hold_line_is_held_to_the_face_asked_for() {
+    all_fixes();
+    let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edge = edge_at(&b, [10.0, 20.0, 20.0]);
+    let hold = [[0.0, 16.0, 17.0], [20.0, 16.0, 17.0]];
+    for (on, want) in [([10.0, 10.0, 20.0], 4.0), ([10.0, 20.0, 10.0], 3.0)] {
+        let law =
+            solidcore_ops::hold_line_radii(&b, &[edge], [-5.0, 20.0, 20.0], &hold, on).unwrap();
+        for [s, r, _] in law {
+            assert!((r - want).abs() <= 1e-9, "{on:?} {s} {r}");
+        }
+    }
+}
+
+/// A hold line no law follows is refused with why: one that stops well short of an end of the
+/// edge, one on the edge itself (no ball between the faces) and one that turns back.
+#[test]
+fn a_hold_line_no_law_follows_is_refused_with_why() {
+    all_fixes();
+    let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+    let edge = edge_at(&b, [10.0, 20.0, 20.0]);
+    let refused = |hold: &[[f64; 3]]| match solidcore_ops::hold_line_radii(
+        &b,
+        &[edge],
+        [-5.0, 20.0, 20.0],
+        hold,
+        [10.0, 10.0, 20.0],
+    ) {
+        Err(Error::Unsupported(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    assert!(refused(&[[0.0, 18.0, 20.0], [10.0, 17.0, 20.0]]).contains("short of the end"));
+    assert!(refused(&[[0.0, 20.0, 20.0], [20.0, 20.0, 20.0]]).contains("touches the other face"));
+    assert!(refused(&[
+        [0.0, 18.0, 20.0],
+        [15.0, 17.0, 20.0],
+        [5.0, 17.0, 20.0],
+        [20.0, 16.0, 20.0]
+    ])
+    .contains("turns back"));
+    assert!(matches!(
+        solidcore_ops::hold_line_radii(&b, &[edge], [0.0; 3], &[[0.0; 3]], [0.0; 3]),
+        Err(Error::Argument)
+    ));
+}
+
 #[test]
 fn a_record_ordered_variable_round_keeps_its_selected_edge() {
     all_fixes();

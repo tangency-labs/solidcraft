@@ -13867,20 +13867,50 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    let once = || fillet_variable_chain_once(body, edges, start, degree, knots, radii, section);
-    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    variable_chain(body, edges, start, (degree, knots, radii), &|law| {
+        Ok(law.with_section(section))
+    })
 }
 
-/// [`fillet_variable_chain_from_section`]'s one attempt.
-fn fillet_variable_chain_once(
+/// [`fillet_variable_chain_from`] with a law read off the chain, a hold line's
+/// ([`hold_line_radii`]): each radius belongs to the edges' own parameter
+/// ([`FilletLaw::measured_along_its_edge`]).
+///
+/// # Errors
+/// As [`fillet_variable_chain_from`].
+pub fn fillet_measured_chain_from(
     body: &Body,
     edges: &[usize],
     start: [f64; 3],
     degree: usize,
     knots: &[f64],
     radii: &[f64],
-    section: RoundSection,
+) -> Result<()> {
+    variable_chain(body, edges, start, (degree, knots, radii), &|law| {
+        Ok(law.measured_along_its_edge())
+    })
+}
+
+/// The round of [`fillet_variable_chain_from`], each edge's law as `with` makes it.
+fn variable_chain(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+) -> Result<()> {
+    let once = || variable_chain_once(body, edges, start, (degree, knots, radii), with);
+    let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
+    or_with_corners_after_the_trim(body, run, once)
+}
+
+/// [`variable_chain`]'s one attempt.
+fn variable_chain_once(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
@@ -13929,12 +13959,8 @@ fn fillet_variable_chain_once(
                     };
                     let laws = laws
                         .into_iter()
-                        .map(|law| {
-                            law.with_section(section)
-                                .with_run_on(run_on)
-                                .with_proof_work(work)
-                        })
-                        .collect();
+                        .map(|law| Ok(with(law)?.with_run_on(run_on).with_proof_work(work)))
+                        .collect::<solidcore::Result<Vec<_>>>()?;
                     let expect = blend_expect(k, b, contract)?;
                     let (r0, r1) = (
                         radii.first().copied().unwrap_or(0.0),
@@ -13965,6 +13991,62 @@ fn fillet_variable_chain_once(
             })
         })
     })
+}
+
+/// The points of the rolling-ball law along the chain `edges` (indices into the body's native
+/// edge list, one open chain between the same two faces, 0 at its end nearest `start`) whose
+/// round touches one of the two, the face whose surface is nearer the point `on`, along the hold
+/// line `hold`: the kernel's [`FilletLaw::hold_line_radii`], each `[position, radius, reach]`
+/// (`reach` how far the line lies from the chain there), in order of position from 0 to 1, for
+/// the law of [`fillet_variable_chain_from`]. Each point of `hold` is taken to the nearest point
+/// of the face's surface.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an edge index out of range or named twice, or a point that
+/// is not finite; [`Error::Unsupported`] naming why for a hold line no law follows (edges not
+/// one open chain between two faces, a line touching the other face, turning back along the
+/// chain or stopping short of an end of it, a ball that finds no radius); the kernel's refusals
+/// of the closest points and the edges' curves.
+pub fn hold_line_radii(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    hold: &[[f64; 3]],
+    on: [f64; 3],
+) -> Result<Vec<[f64; 3]>> {
+    let finite = |p: &[f64; 3]| p.iter().all(|x| x.is_finite());
+    if edges.is_empty()
+        || !finite(&start)
+        || !finite(&on)
+        || hold.len() < 2
+        || !hold.iter().all(finite)
+    {
+        return Err(Error::Argument);
+    }
+    read_body("hold_line_radii", body, |k, b| {
+        let list = b.edge_list();
+        let mut ids = Vec::new();
+        for &i in edges {
+            let Some(&e) = list.get(i) else {
+                return Ok(Err(Error::Argument));
+            };
+            if ids.contains(&e) {
+                return Ok(Err(Error::Argument));
+            }
+            ids.push(e);
+        }
+        let pts: Vec<Vec3> = hold.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+        let at = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        Ok(
+            match FilletLaw::hold_line_radii(k, b, &ids, at(start), &pts, at(on))? {
+                Ok(law) => Ok(law
+                    .iter()
+                    .map(|p| [p.position, p.radius, p.reach])
+                    .collect()),
+                Err(why) => Err(Error::Unsupported(why)),
+            },
+        )
+    })?
 }
 
 /// Runs `f` with a variable round's trace held past the edge ([`RunOn::Held`]), and where that
