@@ -1088,7 +1088,9 @@ fn a_click_snapped_to_the_grid_does_not_fix_the_arcs_start() {
     let end = h.app.tool.as_ref().and_then(|t| t.pts.first()).map(|p| p.0).expect("the chain's last point");
     assert!(end.dist(cad_values::Vec2::new(3.0, 0.0)) < 1e-6, "snapped to the grid: {end:?}");
     let (point, pointer) = (screen(&mut h, [3.0, 0.0]), screen(&mut h, [3.0, 0.45]));
-    assert!((point.1 - pointer.1).abs() > 8.0, "the pointer is off the point: {point:?} {pointer:?}");
+    // On the point is within 8 screen points both across and down; the sketch is seen at an angle.
+    let off = (point.0 - pointer.0).abs().max((point.1 - pointer.1).abs());
+    assert!(off > 8.0, "the pointer is off the point: {point:?} {pointer:?}");
     switch_kind(&mut h);
     assert_eq!(label(&h), Some("Perpendicular Arc"), "for now, from where the pointer is");
     move_to(&mut h, [6.0, 0.45]);
@@ -1134,33 +1136,50 @@ fn away_from_the_point_the_arcs_start_follows_the_pointer() {
     assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(12.5, 0.0)) < 1e-6 && square_between(&sk, 0, 1), "{:?}", last_arc(&sk));
 }
 
-/// A zoom with the pointer still moves the point under it, or away from it. That neither drops a
-/// chosen start nor chooses one.
+/// A pan, zoom or orbit with the pointer still brings the point under it, or takes it away. That
+/// neither drops a chosen start nor chooses one.
 #[test]
-fn a_zoom_with_the_pointer_still_leaves_the_arcs_start_alone() {
-    fn zoom(h: &mut Harness, distance: f64) {
-        h.app.cam.distance = distance;
-        h.frames(3);
-    }
+fn moving_the_view_leaves_the_arcs_start_alone() {
     let mut h = chain_by_direction();
     switch_kind(&mut h);
     move_to(&mut h, [0.0, 5.0]);
-    zoom(&mut h, 2400.0);
+    // Aimed at (0, -5), the view has the point where (0, 5) was: under the pointer.
+    h.app.cam.target.y = -5.0;
+    h.frames(3);
     assert_eq!(label(&h), Some("Perpendicular Arc"), "the point has come under the pointer");
-    zoom(&mut h, 120.0);
+    h.app.cam.target.y = 0.0;
+    h.frames(3);
     click_at(&mut h, [20.0, 10.0]);
     assert!(square_between(&sketch(&h), 0, 1), "{:?}", h.app.status);
 
-    let mut h = chain_by_direction();
-    switch_kind(&mut h);
-    move_to(&mut h, [0.3, 0.3]);
-    assert_eq!(label(&h), Some("Arc"));
-    zoom(&mut h, 12.0);
-    assert_eq!(label(&h), Some("Arc"), "the point has gone from under the pointer");
-    move_to(&mut h, [0.2, 0.5]);
-    assert_eq!(label(&h), Some("Perpendicular Arc"));
-    move_to(&mut h, [0.8, 0.2]);
-    assert_eq!(label(&h), Some("Tangent Arc"), "the zoom was no way off the point, so nothing is chosen yet");
+    for view in ["pan", "zoom", "orbit"] {
+        let mut h = chain_by_direction();
+        // Aimed 10 mm beside the point, which each of the three then moves on the screen.
+        h.app.cam.target.x = 10.0;
+        h.settle();
+        switch_kind(&mut h);
+        move_to(&mut h, [0.3, 0.3]);
+        assert_eq!(label(&h), Some("Arc"), "{view}");
+        let before = screen(&mut h, [0.0, 0.0]);
+        match view {
+            "pan" => h.app.cam.target.x = 20.0,
+            "zoom" => h.app.cam.distance = 60.0,
+            _ => h.app.cam.yaw += 1.0,
+        }
+        h.frames(3);
+        let after = screen(&mut h, [0.0, 0.0]);
+        assert!((before.0 - after.0).abs().max((before.1 - after.1).abs()) > 20.0, "{view} moves the point: {before:?} {after:?}");
+        assert_eq!(label(&h), Some("Arc"), "{view}: the pointer has not moved");
+        move_to(&mut h, [0.0, 5.0]);
+        assert_eq!(label(&h), Some("Perpendicular Arc"), "{view}");
+        move_to(&mut h, [5.0, 1.0]);
+        assert_eq!(label(&h), Some("Tangent Arc"), "{view} was no way off the point, so nothing is chosen yet");
+        // From the point in the new view, the way off counts.
+        for at in [[0.0, 0.0], [0.0, 5.0], [5.0, 1.0]] {
+            move_to(&mut h, at);
+        }
+        assert_eq!(label(&h), Some("Perpendicular Arc"), "{view}");
+    }
 }
 
 /// Esc or a right-click ends a chain on arcs as it ends one on lines, without the arc that was

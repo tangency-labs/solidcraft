@@ -53,8 +53,22 @@ pub struct LineChain {
     drag: Option<ArcDrag>,
     /// How the next arc leaves the last point.
     leaving: Leaving,
-    /// Where the pointer was when it last had a say in `leaving` (screen points).
-    pointer: Option<Pos2>,
+    /// The pointer and the view when `leaving` was last worked out.
+    seen: Option<Seen>,
+}
+
+/// Where the pointer was (screen points), and in which view of the sketch.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    pointer: Pos2,
+    cam: crate::Camera,
+    rect: egui::Rect,
+}
+
+impl Seen {
+    fn new(proj: &Proj, pointer: Pos2) -> Self {
+        Seen { pointer, cam: proj.cam, rect: proj.rect }
+    }
 }
 
 /// How the next arc leaves the chain's last point.
@@ -224,31 +238,30 @@ fn choose_next(app: &mut SolveApp, arc: Option<bool>) -> bool {
 
 /// The pointer is at `p`: going from the last point to off it chooses how the next arc starts,
 /// and coming back drops that. Where the pointer hasn't been on the point, the start follows it.
-/// Only the pointer's own moves count: with it still, a zoom that takes the point away from under
-/// it, or puts it there, changes nothing.
+/// Only the pointer's own moves in a view that stays as it is count: a zoom, a pan or an orbit
+/// that takes the point away from the pointer, or brings it there, neither chooses nor drops.
 pub fn follow_direction(app: &mut SolveApp, proj: &Proj, p: Pos2) {
-    let Some((before, last)) = app.tool.as_ref().filter(|t| in_arc_mode(t)).map(|t| (t.chain.leaving, t.chain.pointer)) else { return };
+    let Some((before, last)) = app.tool.as_ref().filter(|t| in_arc_mode(t)).map(|t| (t.chain.leaving, t.chain.seen)) else { return };
     let by_direction = app.preferences.line_arc_by_direction;
-    if by_direction && last == Some(p) {
-        return;
-    }
-    let leaving = if by_direction {
-        let point = last_point_on_screen(app, proj);
-        let on = |at: Pos2| point.is_some_and(|point| on_point(point, at));
-        let start = || start_toward(app, proj, p).unwrap_or_default();
-        match before {
-            _ if on(p) => Leaving::OnPoint,
-            Leaving::Chosen(_) => before,
-            // It left from the point as that is on screen now, not by a zoom before this move.
-            Leaving::OnPoint if last.is_some_and(on) => Leaving::Chosen(start()),
-            Leaving::OnPoint | Leaving::Following(_) => Leaving::Following(start()),
-        }
-    } else {
-        Leaving::default()
+    let on = last_point_on_screen(app, proj).is_some_and(|point| on_point(point, p));
+    let still = last.is_some_and(|last| last.pointer == p);
+    let same_view = last.is_some_and(|last| last.cam == proj.cam && last.rect == proj.rect);
+    let start = || start_toward(app, proj, p).unwrap_or_default();
+    let leaving = match before {
+        _ if !by_direction => Leaving::default(),
+        Leaving::OnPoint if on => before,
+        // The view took the point away: `seen` keeps the old view, so the next move is no way off.
+        Leaving::OnPoint if still => return,
+        _ if still => before,
+        Leaving::Chosen(_) if !same_view => before,
+        _ if on => Leaving::OnPoint,
+        Leaving::Chosen(_) => before,
+        Leaving::OnPoint if same_view => Leaving::Chosen(start()),
+        Leaving::OnPoint | Leaving::Following(_) => Leaving::Following(start()),
     };
     if let Some(t) = app.tool.as_mut() {
         t.chain.leaving = leaving;
-        t.chain.pointer = by_direction.then_some(p);
+        t.chain.seen = by_direction.then(|| Seen::new(proj, p));
     }
 }
 
@@ -336,7 +349,7 @@ pub fn start_drag(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
         if by_direction {
             // The press was on the point, so the drag leaves from it.
             t.chain.leaving = Leaving::OnPoint;
-            t.chain.pointer = Some(press);
+            t.chain.seen = Some(Seen::new(proj, press));
         }
     }
     let hint = if by_direction { tr!(app, "ui.line_arc_direction_hint") } else { tr!(app, "ui.line_arc_drag_hint") };
