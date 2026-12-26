@@ -5282,6 +5282,29 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
     }
+    if matches!(
+        &f.kind,
+        FeatureKind::Hole { .. }
+            | FeatureKind::DeleteFace { .. }
+            | FeatureKind::Shell { .. }
+            | FeatureKind::Dome { .. }
+            | FeatureKind::SplitFace { .. }
+            | FeatureKind::SurfaceTrim { .. }
+            | FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::SurfaceFair { .. }
+            | FeatureKind::SurfaceMorph { .. }
+            | FeatureKind::SurfaceOffset { .. }
+            | FeatureKind::SurfaceUntrim { .. }
+    ) || matches!(&f.kind, FeatureKind::Split { plane, plane_trim, tool, .. }
+        if tool.is_some()
+            || plane_trim.as_ref().map_or_else(|| plane_reads_geometry(plane), |trim| trim.planes.iter().any(plane_reads_geometry)))
+    {
+        // Saved features that name a face of a body by a point rebuild once: the face a point is on is
+        // now found by the exact distance to the body's trimmed faces, not by its display mesh, which
+        // beside a thin curved wall can lie nearer the wall's other side (a rebuild that keeps a
+        // saved result's face says so only when it differs).
+        "face-pick-exact-34521".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty()) {
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
@@ -45194,6 +45217,26 @@ mod fingerprint_tests {
             let current = fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps);
             assert_eq!(current != old.finish(), rebuild, "{}", f.name);
         }
+    }
+
+    /// A trim on a plane between two picked faces finds them by their points, so a saved one
+    /// rebuilds once now that the pick is exact (#34521).
+    #[test]
+    fn a_plane_trim_on_picked_faces_rebuilds() {
+        let mut doc = Document::new("trim fingerprints");
+        let face = |z: f64| serde_json::json!({"type":"face","at":[0.0, 0.0, z]});
+        let plane = serde_json::json!({"type":"midplane","a":face(0.0),"b":face(10.0)});
+        let trim = serde_json::json!({"type":"split","body":"Body1","plane":{"type":"origin","name":"YZ"},"plane_trim":{"planes":[plane]}});
+        let steps = ImportDigests::default();
+        let id = doc.add_feature(serde_json::from_value(trim).unwrap(), None).unwrap();
+        let f = doc.feature(id).unwrap();
+        // The old key for a feature with no parameter reads.
+        let mut old = std::collections::hash_map::DefaultHasher::new();
+        0u64.hash(&mut old);
+        false.hash(&mut old);
+        None::<u64>.hash(&mut old);
+        feature_json(f, &steps).hash(&mut old);
+        assert_ne!(fingerprint(&doc, 0, f, &BTreeMap::new(), false, &steps), old.finish());
     }
 
     /// A parameter's mass power is part of the fingerprint of a feature that uses it (#4811), and

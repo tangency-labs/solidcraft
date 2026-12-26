@@ -1772,6 +1772,25 @@ fn a_rib_on_a_slanted_wall_saved_by_0_63_0_says_it_came_out_differently() {
     assert!(volume(&mut opened) - saved > 1.0, "{} then {saved}", volume(&mut opened));
 }
 
+/// `thin-cup-delete-before-34521.sc` was saved by a 0.67.0 build from before this change: a conical
+/// cup with 0.4 mm walls (outer radius 100 down to 60 over 40 mm) and Delete Face typed at a point on
+/// its inner wall (height 39, radius 60.6, 14.6 degrees round). That build took the point for the
+/// outer wall's, whose display mesh lay nearer, so it deleted the outer wall. Opened now, the rebuild
+/// says the cup came out differently, keeps it as saved, and Undo shows the inner wall deleted.
+#[test]
+fn a_delete_face_on_a_thin_wall_saved_before_the_exact_pick_says_it_came_out_differently() {
+    let area = |s: &mut Session| measure(s)["total"]["area_mm2"].as_f64().unwrap_or(f64::NAN);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thin-cup-delete-before-34521.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = area(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Cup came out differently"), "{said}");
+    assert!((area(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(area(&mut opened) - saved > 100.0, "the inner wall is deleted: {saved} then {}", area(&mut opened));
+}
+
 /// An Emboss on a picked face keeps the name of the face's body, and a design file refuses a
 /// name with a control character there. Body names took one (`Lid<TAB>Top`), so the design saved
 /// with the emboss was refused ("this design would not open again"). A body name with a control
