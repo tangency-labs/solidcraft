@@ -12364,6 +12364,144 @@ mod tests {
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "{}", area(&s, "Floor"));
     }
 
+    /// At z = 18 only a point of the extended wall meets the plate (#40143).
+    /// At z = 14 the wall meets the plate along the top 4 mm of its end.
+    #[test]
+    fn mutual_trim_warns_when_an_extension_ends_in_a_notch() {
+        for (top, y, reverse) in [(18, 30, false), (18, 28, true), (14, 30, false)] {
+            let mut s = Session::default();
+            let plate = json!({"origin": [30, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+            let wall = json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+            let notch = json!([[0, 7], [25, 7], [25, top], [35, top], [35, 7], [60, 7], [60, 24], [0, 24]]);
+            for (name, plane, points) in [("Plate", plate, notch), ("Wall", wall, json!([[0, 7], [25, 7], [25, 18], [0, 18]]))] {
+                let sketch = format!("S{name}");
+                run(&mut s, "sketch.create", json!({"name": sketch, "plane": plane}));
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": sketch, "body_name": name}));
+            }
+            let plate_picks = json!([[30, 5, 12], [30, 55, 12]]);
+            let trim = if reverse {
+                json!({"body": "Plate", "with": "Wall", "keep": plate_picks, "keep_with": [5, y, 12], "extend": true, "stitch": false})
+            } else {
+                json!({"body": "Wall", "with": "Plate", "keep": [5, y, 12], "keep_with": plate_picks, "extend": true, "stitch": false})
+            };
+            let reply = run(&mut s, "surface.trim", trim);
+            let (plate, wall) = (area(&s, "Plate"), area(&s, "Wall"));
+            assert!((plate - f64::from(60 * 17 - 10 * (top - 7))).abs() < 1e-6, "{plate}");
+            assert!((wall - 330.0).abs() < 1e-6, "{wall}");
+            if top == 18 {
+                let warning = reply["warning"].as_str().unwrap_or_default();
+                for (side, gap) in [(25, y - 25), (35, 35 - y)] {
+                    let note = format!("the side of `Plate` at [30, {side}, 12.5] stops {gap} mm short of extended `Wall`");
+                    assert!(warning.contains(&note), "{reply}, Plate {plate}, Wall {wall}");
+                }
+                assert_eq!(warning.matches("stops").count(), 2, "{warning}");
+            } else {
+                assert!(reply["warning"].is_null(), "{reply}");
+            }
+        }
+    }
+
+    fn trim_wall_to_plate(points: Value, arc: Option<Value>, hole: bool, bottom: i32, reverse: bool, picks: Value) -> Value {
+        let mut s = Session::default();
+        let plate = json!({"origin": [30, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+        run(&mut s, "sketch.create", json!({"name": "P", "plane": plate}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": arc.is_none()}));
+        if let Some(arc) = arc {
+            run(&mut s, "sketch.arc.three_point", arc);
+        }
+        if hole {
+            run(&mut s, "sketch.circle.center", json!({"center": [15, 14], "radius": 2}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "P", "profiles": [0], "body_name": "Plate"}));
+        let wall = json!({"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        let mut outline = [[0, bottom], [25, bottom], [25, 18], [0, 18]];
+        if reverse {
+            outline.reverse();
+        }
+        run(&mut s, "sketch.create", json!({"name": "W", "plane": wall}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "W", "body_name": "Wall"}));
+        let trim = json!({"body": "Wall", "with": "Plate", "keep": [5, 30, 12], "keep_with": picks, "extend": true, "stitch": false});
+        run(&mut s, "surface.trim", trim)
+    }
+
+    fn check_notch_sides(reply: &Value) {
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        for side in [25, 35] {
+            let note = format!("the side of `Plate` at [30, {side}, 12.5] stops 5 mm short of extended `Wall`");
+            assert!(warning.contains(&note), "{reply}");
+        }
+        assert_eq!(warning.matches("stops").count(), 2, "{reply}");
+    }
+
+    #[test]
+    fn mutual_trim_measures_past_a_rounded_outer_corner() {
+        let points = json!([[0, 22], [0, 7], [25, 7], [25, 18], [35, 18], [35, 7], [60, 7], [60, 24], [2, 24]]);
+        let d = 2.0_f64.sqrt();
+        let arc = json!({"start": [2, 24], "through": [2.0 - d, 22.0 + d], "end": [0, 22]});
+        check_notch_sides(&trim_wall_to_plate(points, Some(arc), false, 7, false, json!([[30, 5, 12], [30, 55, 12]])));
+    }
+
+    #[test]
+    fn mutual_trim_measures_a_notch_beside_a_round_hole() {
+        let points = json!([[0, 7], [25, 7], [25, 18], [35, 18], [35, 7], [60, 7], [60, 24], [0, 24]]);
+        check_notch_sides(&trim_wall_to_plate(points, None, true, 7, false, json!([[30, 5, 12], [30, 55, 12]])));
+    }
+
+    #[test]
+    fn mutual_trim_measures_the_sides_of_a_semicircular_notch() {
+        let points = json!([[41, 7], [60, 7], [60, 24], [0, 24], [0, 7], [19, 7]]);
+        let arc = json!({"start": [19, 7], "through": [30, 18], "end": [41, 7]});
+        let reply = trim_wall_to_plate(points, Some(arc), false, 7, false, json!([[30, 5, 12], [30, 55, 12]]));
+        // At half the radius above the centre, each half chord is 11 sqrt(3) / 2.
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.matches("9.526279 mm short").count(), 2, "{reply}");
+    }
+
+    #[test]
+    fn mutual_trim_measures_only_the_height_shared_with_the_plate() {
+        let points = json!([[0, 7], [25, 7], [25, 18], [35, 18], [35, 7], [60, 7], [60, 24], [0, 24]]);
+        check_notch_sides(&trim_wall_to_plate(points, None, false, -10, false, json!([[30, 5, 12], [30, 55, 12]])));
+    }
+
+    #[test]
+    fn mutual_trim_stops_at_a_triangle_tip() {
+        let reply = trim_wall_to_plate(json!([[0, 7], [30, 12.5], [0, 18]]), None, false, 7, false, json!([30, 5, 12]));
+        assert_eq!(reply["warning"], "extended `Wall` touches `Plate` only at [30, 30, 12.5], leaving an open gap");
+    }
+
+    #[test]
+    fn mutual_trim_uses_the_nearer_side_of_a_step_in_either_direction() {
+        for reverse in [false, true] {
+            let points = json!([[0, 7], [25, 7], [25, 12.5], [20, 12.5], [20, 18], [35, 18], [35, 7], [60, 7], [60, 24], [0, 24]]);
+            check_notch_sides(&trim_wall_to_plate(points, None, false, 7, reverse, json!([[30, 5, 12], [30, 55, 12]])));
+        }
+    }
+
+    /// The extended wall meets the floor along its edge, except when the wall starts
+    /// beyond y = 10. Then the gap is along the edge, not the 3 mm the wall grew.
+    #[test]
+    fn mutual_trim_checks_the_extent_of_the_kept_floor() {
+        for y in [0, 9, 10, 12] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+            sheet(&mut s, "YZ", "Wall", [f64::from(y), 3.0], [f64::from(y + 10), 10.0]);
+            let trim = json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, y + 5, 5], "extend": true});
+            let reply = run(&mut s, "surface.trim", trim);
+            if y == 10 {
+                assert_eq!(reply["warning"], "extended `Wall` touches `Floor` only at [0, 10, 0], leaving an open gap");
+            } else if y == 12 {
+                assert_eq!(reply["warning"], "the side of `Floor` at [0, 10, 0] stops 2 mm short of extended `Wall`");
+            } else {
+                assert!(reply["warning"].is_null(), "{reply}");
+            }
+        }
+    }
+
     /// The half tube of [`half_tube`] never comes to the flat sheet on y = -20 however far round
     /// it goes: with `extend` the trim is refused for that, naming the 10 π = 31.416 that fits
     /// before the tube meets itself (#38414).

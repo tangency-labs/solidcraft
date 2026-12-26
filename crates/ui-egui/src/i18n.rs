@@ -391,6 +391,60 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Translate a single Mutual Trim extension-gap warning clause when it matches one of the three
+/// English forms emitted by `crates/doc/src/eval_surface.rs`.
+fn mutual_trim_extension_gap_clause(locale: Locale, clause: &str) -> Option<String> {
+    if let Some(rest) = clause.strip_prefix("the side of `").and_then(|s| s.strip_suffix('`'))
+        && let Some((before_name, name)) = rest.rsplit_once(" mm short of extended `")
+        && let Some((other, mid)) = before_name.split_once("` at ")
+        && let Some((point, gap)) = mid.rsplit_once(" stops ")
+        && !other.is_empty()
+        && !name.is_empty()
+        && !gap.is_empty()
+        && point.starts_with('[')
+        && point.ends_with(']')
+    {
+        let (other, name) = (locale.given_name(other), locale.given_name(name));
+        return Some(tr!(locale, "diagnostic.mutual_trim_side_stops_short", other = &other, point = point, gap = gap, name = &name));
+    }
+    if let Some(rest) = clause.strip_prefix("extended `").and_then(|s| s.strip_suffix(", leaving an open gap"))
+        && let Some((bodies, point)) = rest.rsplit_once("` only at ")
+        && let Some((name, other)) = bodies.split_once("` touches `")
+        && !name.is_empty()
+        && !other.is_empty()
+        && point.starts_with('[')
+        && point.ends_with(']')
+    {
+        let (name, other) = (locale.given_name(name), locale.given_name(other));
+        return Some(tr!(locale, "diagnostic.mutual_trim_touches_point", name = &name, other = &other, point = point));
+    }
+    if let Some(rest) = clause.strip_prefix("there is an open gap between extended `").and_then(|s| s.strip_suffix('`'))
+        && let Some((name, other)) = rest.split_once("` and `")
+        && !name.is_empty()
+        && !other.is_empty()
+    {
+        let (name, other) = (locale.given_name(name), locale.given_name(other));
+        return Some(tr!(locale, "diagnostic.mutual_trim_open_gap", name = &name, other = &other));
+    }
+    None
+}
+
+/// Translate Mutual Trim extension-gap warnings joined by `; `, keeping any other clauses intact.
+fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
+    let mut changed = false;
+    let parts: Vec<String> = text
+        .split("; ")
+        .map(|clause| match mutual_trim_extension_gap_clause(locale, clause) {
+            Some(translated) => {
+                changed = true;
+                translated
+            }
+            None => clause.to_string(),
+        })
+        .collect();
+    changed.then(|| parts.join("; "))
+}
+
 /// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
 /// `text`, wherever it stands: one side of a surface can have one and the next another.
 fn boundary_turns_back(locale: Locale, text: &str) -> Option<String> {
@@ -708,6 +762,9 @@ impl LocaleNames for Locale {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
         }
         if let Some(message) = delete_face_grew(self, text) {
+            return message;
+        }
+        if let Some(message) = mutual_trim_extension_gap(self, text) {
             return message;
         }
         if let Some(message) = sheet_recognition_refusal(self, text) {
@@ -1181,6 +1238,32 @@ mod tests {
             let unknown = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; another reason");
             assert_eq!(super::tr_engine_error(&unknown), unknown);
         }
+    }
+
+    #[test]
+    fn mutual_trim_extension_gap_warnings_are_translated() {
+        install();
+        let de = Locale::for_language("de");
+        let en = Locale::for_language("en");
+        let joined = "the side of `Plate` at [30, 25, 12.5] stops 5 mm short of extended `Wall`; the side of `Plate` at [30, 35, 12.5] stops 5 mm short of extended `Wall`";
+        assert_eq!(en.diagnostic(joined), joined);
+        assert_eq!(
+            de.diagnostic(joined),
+            "Die Seite von `Plate` bei [30, 25, 12.5] endet 5 mm vor dem verlängerten `Wall`; Die Seite von `Plate` bei [30, 35, 12.5] endet 5 mm vor dem verlängerten `Wall`"
+        );
+        let touch = "extended `Body1` touches `Body2` only at [0, 10, 0], leaving an open gap";
+        assert_eq!(en.diagnostic(touch), touch);
+        assert_eq!(
+            de.diagnostic(touch),
+            format!(
+                "Das verlängerte `{}` berührt `{}` nur bei [0, 10, 0] und lässt eine offene Lücke",
+                de.given_name("Body1"),
+                de.given_name("Body2")
+            )
+        );
+        let fallback = "there is an open gap between extended `Wall` and `Plate`";
+        assert_eq!(en.diagnostic(fallback), fallback);
+        assert_eq!(de.diagnostic(fallback), "Zwischen dem verlängerten `Wall` und `Plate` bleibt eine offene Lücke");
     }
 
     /// #16164: the refusal to move a point the sketch holds fixed, or projects from a body, says

@@ -5566,6 +5566,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // where it is shown, rebuild once.
         "mutual-trim-shown-frame".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::SurfaceTrim { with: Some(_), with_more, extend: true, stitch: false, .. } if with_more.is_empty()) {
+        // A saved trim may lack the warning that its extension ends in open space.
+        "mutual-trim-extension-gap".hash(&mut h);
+    }
     if matches!(
         f.kind,
         FeatureKind::SurfaceFillet { trim: crate::FilletTrim::None, .. } | FeatureKind::SurfaceChamfer { trim: crate::FilletTrim::None, .. }
