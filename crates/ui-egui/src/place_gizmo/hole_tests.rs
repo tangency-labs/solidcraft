@@ -1198,3 +1198,38 @@ fn the_depth_arrow_follows_a_pulled_parameter() {
     assert!(was.distance(before) < 0.5, "12 mm at first: {was:?} {before:?}");
     assert!(now.distance(typed) < 0.5 && now.distance(before) > 10.0, "16 mm now: {now:?} {typed:?} {before:?}");
 }
+
+/// A body the hole leaves alone further along its axis is not where it comes out: neither one that
+/// Target Bodies leave out nor a hidden one.
+#[test]
+fn a_recess_leaves_room_in_the_bodies_the_hole_cuts() {
+    let mut h = holed(|_| ());
+    h.app.dialog = None;
+    let plate = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, -40], "body_name": "Below"})).unwrap();
+    let seats = |k: &mut Kind| {
+        let Kind::Hole { kind, diameter, cb_diameter, cb_depth, opts, .. } = k else { return };
+        (*kind, *diameter, *cb_diameter, *cb_depth) = (1, "6 mm".into(), "11 mm".into(), "4 mm".into());
+        (opts.all, opts.far, opts.far_diameter, opts.far_depth) = (true, 1, "9 mm".into(), "3 mm".into());
+    };
+    let down = Vec3::new(0.0, 0.0, -20.0);
+    // Through both, the far seat is under the lower one.
+    again(&mut h, seats);
+    pull(&mut h, "cb_depth", down);
+    assert_eq!(size(&mut h, "cb_depth"), "24 mm");
+
+    again(&mut h, seats);
+    let input = h.app.dialog.as_mut().and_then(|d| d.inputs.iter_mut().find(|i| i.label == crate::dialogs::targets::TARGETS));
+    input.expect("Target Bodies").items = vec![Sel::Body { name: plate }];
+    h.settle();
+    pull(&mut h, "cb_depth", down);
+    assert_eq!(size(&mut h, "cb_depth"), "6 mm");
+    ok(&mut h);
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("browser.visibility", json!({"items": ["Below"], "visible": false})).unwrap();
+    again(&mut h, seats);
+    pull(&mut h, "cb_depth", down);
+    assert_eq!(size(&mut h, "cb_depth"), "6 mm");
+    ok(&mut h);
+}
