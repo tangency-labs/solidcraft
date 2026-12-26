@@ -118,6 +118,22 @@ fn all_dimension_kinds_pass_when_matching_exact_kernel() {
                 "record": { "decimals": 1, "kind": { "angle": { "a": { "body": "Plate", "name": "e_bot" }, "b": { "body": "Plate", "name": "e_diag" }, "reading": "projected", "other_side": false } } }
             },
             {
+                "dimension": "d_angle_hole_axis",
+                "view": "v_side",
+                "status": "ok",
+                "value": 90.0,
+                "text": "90.0°",
+                "record": { "decimals": 1, "kind": { "angle": { "a": { "axis": { "body": "Plate", "name": "f_hole" } }, "b": { "body": "Plate", "name": "e_bot" }, "reading": "projected" } } }
+            },
+            {
+                "dimension": "d_angle_cone_axis",
+                "view": "v_side",
+                "status": "ok",
+                "value": 90.0,
+                "text": "90.0°",
+                "record": { "decimals": 1, "kind": { "angle": { "a": { "axis": { "body": "Plate", "name": "f_cone" } }, "b": { "body": "Plate", "name": "e_bot" }, "reading": "projected" } } }
+            },
+            {
                 "dimension": "d_radial",
                 "view": "v_front",
                 "status": "ok",
@@ -205,7 +221,7 @@ fn all_dimension_kinds_pass_when_matching_exact_kernel() {
 
     let report = check_bundle(&bundle);
     assert!(report.passed, "all exact dimensions should pass: {:?}", report.results);
-    assert_eq!(report.checked_count, 14);
+    assert_eq!(report.checked_count, 16);
     assert_eq!(report.failure_count, 0);
 }
 

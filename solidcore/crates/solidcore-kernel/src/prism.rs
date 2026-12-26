@@ -2,10 +2,12 @@
 //! plane, a sheet read as planar regions, a prism body's measures and its placement. The prism
 //! itself is `solidcore-sweep`'s.
 
+pub mod inset;
 pub mod measure;
 pub mod placement;
 pub mod profile;
 pub mod reach;
 pub mod read;
 pub mod section;
+pub mod section_measure;
 pub mod sheet;

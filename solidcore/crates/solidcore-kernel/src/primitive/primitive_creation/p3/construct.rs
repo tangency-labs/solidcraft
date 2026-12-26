@@ -93,8 +93,8 @@ use crate::surface::surface::{
     Surface,
 };
 use crate::sweep::skin_ends::{
-    end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
-    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd,
+    end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -821,6 +821,55 @@ fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
     )
 }
 
+/// A linear function's B-spline coefficients are its values at the Greville
+/// abscissae. Compare every coefficient, not samples of the skin: by partition
+/// of unity the largest discrepancy bounds the change everywhere. Keep the
+/// section basis untouched, including the knot maps used for face tracing.
+fn reduce_affine_skin(surface: &mut BSplineSurface) -> Result<()> {
+    use crate::nurbs::math::gamma;
+    use crate::nurbs::srf_basic;
+
+    let Some(net) = surface.gw_nurb() else {
+        return Ok(());
+    };
+    // A single Bezier span has no breaks to remove. Keep its degree so
+    // adjacent panels retain matching bases for shared-edge edits.
+    if net.n() <= net.p() || net.is_rational() || net.p() == 0 {
+        return Ok(());
+    }
+    let (Some(first), Some(last)) = (net.rows().next(), net.rows().last()) else {
+        return Ok(());
+    };
+    // Free skins are clamped on [0,1]. Limit the reduction to roundoff
+    // relative to the local run, never the distance to the world origin.
+    let knots = net.u_knots();
+    if !knots.iter().take(net.p() + 1).all(|&u| u == 0.0)
+        || !knots.iter().rev().take(net.p() + 1).all(|&u| u == 1.0)
+    {
+        return Ok(());
+    }
+    for (i, row) in net.rows().enumerate().skip(1).take(net.n() - 1) {
+        let t = surface.greville_abscissa(SurfParamType::U, i)?;
+        for ((a, b), p) in first.iter().zip(last).zip(row) {
+            let d = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+            let r = Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z) - d * t;
+            let limit = gamma(32) * d.length();
+            if !(limit.is_finite() && r.length() <= limit) {
+                return Ok(());
+            }
+        }
+    }
+    let ruled = srf_basic::Surface::new(
+        vec![first.to_vec(), last.to_vec()],
+        1,
+        net.q(),
+        vec![0.0, 0.0, 1.0, 1.0],
+        net.v_knots().to_vec(),
+    )?;
+    *surface = BSplineSurface::from_nurb(ruled, false);
+    Ok(())
+}
+
 fn skin_point_bounds(p: Point3, slack: f64) -> [Ivl; 3] {
     [p.x, p.y, p.z].map(|x| Ivl::from(x).add_ulp(Ivl::new(-slack, slack)))
 }
@@ -970,7 +1019,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             new_faces,
             None,
         )
@@ -986,7 +1035,7 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
@@ -996,7 +1045,7 @@ impl PrimitiveCreation {
     /// # Errors
     ///
     /// Those of [`PrimitiveCreation::create_skin_from_faces`]; for a square end, those of
-    /// [`crate::sweep::skin_ends::end_tangents_of`] (sections that are not planar faces, an
+    /// [`crate::sweep::skin_ends::end_tangents_of`] (sections that are not planar, an
     /// end with no side to leave to) and of
     /// [`crate::sweep::skin_ends::skin_with_end_tangents`].
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
@@ -1009,7 +1058,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
-        matched: bool,
+        starts: SkinStarts,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -1126,7 +1175,7 @@ impl PrimitiveCreation {
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 let circle = loop_circle_centre(&composite);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !matched {
+                if align && !starts.matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -1136,16 +1185,21 @@ impl PrimitiveCreation {
                             reverse,
                         )?;
                     }
-                } else if let (false, Some(centre), Some(Some(previous_centre))) =
-                    (matched, circle, previous_circles.get(j))
-                {
+                } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
+                    starts.matched,
+                    starts.align_circle_seams,
+                    circle,
+                    previous_circles.get(j),
+                ) {
                     // (not upstream) a circle after a circle has no corner to pair: where it
                     // starts is only where it was drawn from. Started at another angle than the
                     // circle before, its wall would twist (a bore between two circles drawn from
                     // +x and +y, found by SCX's truth catalogue), so it is started again at the
                     // angle the circle before starts at (`circle_turned_to`, towards the circle
                     // before's start moved by the step between the centres). A circle started
-                    // there already keeps its curve as it is.
+                    // there already keeps its curve as it is. With `align_circle_seams` false the
+                    // circle keeps its start, as drawn (a ruled skin between circles drawn a
+                    // quarter turn apart: a hyperboloid).
                     if let Some(previous) = previous_loops.get(j) {
                         let from = previous.evaluate_point(previous.natural_interval().min())?;
                         let target = centre + (from - *previous_centre);
@@ -1193,6 +1247,11 @@ impl PrimitiveCreation {
         // ask nothing of the sections.
         let end_tangents = if ends == [SkinEnd::Free; 2] {
             [None, None]
+        } else if faces.is_empty() {
+            // Open (or non-planar wire) profiles have no faces: certify planes and arc-length
+            // centroids directly on the profile curves (tangency-labs/solidcore#3738).
+            let tol = a.brep(brep)?.tolerance();
+            open_end_tangents(a.kernel(brep)?, profiles, ends, tol)?
         } else {
             // (not upstream) the end sections and their neighbours with their integrated
             // centroids, as upstream takes them: a square end compares a centre's height with
@@ -1243,6 +1302,7 @@ impl PrimitiveCreation {
                     degree,
                     approx_tol,
                     params,
+                    starts.homogeneous_spacing,
                     want_maps,
                 );
             }
@@ -1254,6 +1314,7 @@ impl PrimitiveCreation {
                     degree,
                     deriv_surfs: Some([None, None]),
                     section_params: params,
+                    homogeneous_spacing: starts.homogeneous_spacing,
                     ..Default::default()
                 },
                 want_maps,
@@ -1360,7 +1421,13 @@ impl PrimitiveCreation {
                 let mut chord_ends = Vec::new();
                 for curves in &layer_curves {
                     chord_ends.push(skinned_surface_with_chord_ends(
-                        curves, left, degree, approx_tol, None, want_maps,
+                        curves,
+                        left,
+                        degree,
+                        approx_tol,
+                        None,
+                        starts.homogeneous_spacing,
+                        want_maps,
                     )?);
                 }
                 surfaces = chord_ends;
@@ -1388,6 +1455,7 @@ impl PrimitiveCreation {
                     leaves,
                     approx_tol,
                     made_at.as_deref(),
+                    starts.homogeneous_spacing,
                     want_maps,
                 )?;
                 // Not upstream: a conditioned wall that folds is refused in every mode.
@@ -1397,6 +1465,9 @@ impl PrimitiveCreation {
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).
         for (surface, _) in &mut surfaces {
+            if free_ends {
+                reduce_affine_skin(surface)?;
+            }
             if let Some(refined) = refined_across_sections(a.kernel(brep)?, surface)? {
                 *surface = refined;
             }
@@ -2597,6 +2668,103 @@ mod tests {
     use crate::curve::line::Line;
     use crate::geom::extent1d::Extent1d;
     use crate::kernel::Kernel;
+
+    #[test]
+    fn affine_sections_need_one_span_but_an_interior_bow_needs_its_rows() {
+        let k = Kernel::default();
+        for (count, taper, bow) in [
+            (4, 0.0, 0.0),
+            (5, 0.0, 0.0),
+            (16, 0.0, 0.0),
+            (50, 0.0, 0.0),
+            (50, 2.0, 0.0),
+            (50, 2.0, 1e-6),
+        ] {
+            let curves: Vec<_> = (0..count)
+                .map(|i| {
+                    let t = f64::from(i) / f64::from(count - 1);
+                    let y = -18.0 + 8.0 * t;
+                    let z = 120.0 * t;
+                    let change = if i == count / 2 { bow } else { 0.0 };
+                    canonical(
+                        2,
+                        &[
+                            Vec3::new(-20.0, y, z),
+                            Vec3::new(0.0, y + 4.0 + taper * t + change, z),
+                            Vec3::new(20.0, y, z),
+                        ],
+                        &[3, 3],
+                        &[0.0, 1.0],
+                        None,
+                    )
+                })
+                .collect();
+            let mut surface = BSplineSurface::create_skinned_surface(
+                &k,
+                &curves,
+                SkinnedSurfaceOptions {
+                    degree: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let before = surface.control_point_net().unwrap();
+            reduce_affine_skin(&mut surface).unwrap();
+            let after = surface.control_point_net().unwrap();
+            if bow == 0.0 && count > 4 {
+                assert_eq!(after.u_count, 2);
+                assert_eq!(after.v_count, 3);
+                assert_eq!(after.points[..3], before.points[..3]);
+                assert_eq!(after.points[3..], before.points[before.points.len() - 3..]);
+            } else {
+                assert_eq!(after.points, before.points);
+            }
+        }
+    }
+
+    #[test]
+    fn a_taper_to_a_rotated_tip_can_be_ruled_but_a_steady_twist_is_not() {
+        use crate::math::det;
+        let k = Kernel::default();
+        let angle = 5.0_f64.to_radians();
+        for twist in [false, true] {
+            let curves: Vec<_> = (0..50)
+                .map(|i| {
+                    let t = f64::from(i) / 49.0;
+                    let (c, s) = if twist {
+                        let scale = 1.4 - t;
+                        (scale * det::cos(angle * t), scale * det::sin(angle * t))
+                    } else {
+                        (
+                            1.4 * (1.0 - t) + 0.4 * t * det::cos(angle),
+                            0.4 * t * det::sin(angle),
+                        )
+                    };
+                    let points = [(-20.0, 0.0), (0.0, 4.0), (20.0, 0.0)].map(|(x, y)| {
+                        Vec3::new(c * x - s * y, -18.0 + 8.0 * t + s * x + c * y, 120.0 * t)
+                    });
+                    canonical(2, &points, &[3, 3], &[0.0, 1.0], None)
+                })
+                .collect();
+            let mut surface = BSplineSurface::create_skinned_surface(
+                &k,
+                &curves,
+                SkinnedSurfaceOptions {
+                    degree: 3,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let original = surface.control_point_net().unwrap();
+            reduce_affine_skin(&mut surface).unwrap();
+            let net = surface.control_point_net().unwrap();
+            if twist {
+                assert_eq!(net.points, original.points);
+            } else {
+                assert_eq!(net.u_count, 2);
+            }
+        }
+    }
 
     fn canonical(
         degree: usize,

@@ -13,7 +13,7 @@ use solidcraft_theme::Tokens;
 const APP_ELEMENTS: &[Element] = &[
     element!("navigation_mapping", |ui, _| {
         let app = crate::test_support::sample_app();
-        let rows = crate::prefs::navigation::mapping_rows(&app);
+        let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
         settings_mouse_mapping(ui, &rows, |_| {});
     }),
     element!("history_icons", |ui, _| history_example(ui, false)),
@@ -66,7 +66,7 @@ fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns(
     let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_mapping").unwrap();
     check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
     let app = crate::test_support::sample_app();
-    let rows = crate::prefs::navigation::mapping_rows(&app);
+    let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
     assert!(rows.len() >= 3);
     for index in 0..rows.len() {
         assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}")).is_some());
@@ -332,6 +332,8 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                             name: "Extrude1",
                             icon_accent: crate::workspace::feature_icon_accent(kind, icon),
                             selected: false,
+                            editing: false,
+                            recent: false,
                             hovered: false,
                             dim: false,
                             suppressed: false,
@@ -363,11 +365,11 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 .values()
                 .flatten()
                 .find_map(|delta| match &delta.image {
-                    egui::ImageData::Color(image) if image.size == [side, side] => Some(image),
+                    egui::ImageData::Color(image) if image.resolution() == [side, side] => Some(image),
                     _ => None,
                 })
                 .expect("the surface must upload its icon texture");
-            let colours: std::collections::HashSet<_> = image.pixels.iter().filter(|pixel| pixel.a() == 255).copied().collect();
+            let colours: std::collections::HashSet<_> = image.pixels().iter().filter(|pixel| pixel.a() == 255).copied().collect();
             assert!(colours.len() >= 2, "{surface}/{icon}/{kind}/{tab}, dark={dark}: opaque artwork is a silhouette");
             let resolved = crate::icon_svg::resolve(icon);
             assert!(!resolved.placeholder, "{icon} needs a master");
@@ -381,7 +383,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
             .unwrap();
             if icon == "delete" {
                 assert!(colours.len() >= 3, "{surface}, dark={dark}: preserve the lid, faces and outline colours");
-                let dominant = colours.iter().max_by_key(|colour| image.pixels.iter().filter(|pixel| *pixel == *colour).count()).unwrap();
+                let dominant = colours.iter().max_by_key(|colour| image.pixels().iter().filter(|pixel| *pixel == *colour).count()).unwrap();
                 assert!(
                     dominant.r() > dominant.g() && dominant.r() > dominant.b(),
                     "{surface}, dark={dark}: dominant bin colour must be red, got {dominant:?}"
@@ -396,7 +398,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 let dominant = ["active-1", "active-2", "active-3"]
                     .map(|role| {
                         let colour = crate::icon_svg::role_colour(role, look);
-                        (image.pixels.iter().filter(|pixel| **pixel == colour).count(), colour)
+                        (image.pixels().iter().filter(|pixel| **pixel == colour).count(), colour)
                     })
                     .into_iter()
                     .max_by_key(|(count, _)| *count)

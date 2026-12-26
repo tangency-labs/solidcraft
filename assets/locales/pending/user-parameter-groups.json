@@ -1,9 +1,9 @@
 {
   "ar": {
-    "cmd.parameters.group.assign": "إسناد معلمة إلى مجموعة",
-    "cmd.parameters.group.create": "مجموعة معلمات جديدة",
-    "cmd.parameters.group.delete": "حذف مجموعة المعلمات",
-    "cmd.parameters.group.rename": "إعادة تسمية مجموعة المعلمات",
+    "cmd.parameters.group.assign": "إسناد معامل إلى مجموعة",
+    "cmd.parameters.group.create": "مجموعة معاملات جديدة",
+    "cmd.parameters.group.delete": "حذف مجموعة المعاملات",
+    "cmd.parameters.group.rename": "إعادة تسمية مجموعة المعاملات",
     "parameters.groups.name": "اسم المجموعة",
     "parameters.groups.unassign": "إزالة من المجموعة"
   },

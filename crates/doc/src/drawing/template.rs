@@ -98,6 +98,7 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.centre_circles.is_empty(), "centre circles"),
         (!template.feature_frames.is_empty(), "feature control frames"),
         (!template.datum_features.is_empty(), "datum features"),
+        (!template.weld_annotations.is_empty(), "weld annotations"),
         (template.revisions.ids().next().is_some(), "revision rows"),
         (template.sheets.iter().any(|sheet| sheet.documents.is_some()), "a sheet that documents a component"),
         (!template.sheet_images.is_empty(), "images placed on its sheets"),
@@ -109,9 +110,9 @@ pub fn check(template: &Drawing) -> Result<()> {
     Err(DocError::Invalid(format!("a template draws no design, and this one has {}", has.join(", "))))
 }
 
-/// A new drawing named `name` from `template`: a copy with the format this build writes, an id
-/// none of `taken` has (its design's drawings'), and each sheet an id of its own, all from
-/// `id_source`.
+/// A new drawing named `name` from `template`: a copy with an id none of `taken` has
+/// (its design's drawings') and each sheet an id of its own, all from `id_source`.
+/// A template with retained newer data keeps the format markers needed to read that data.
 pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_source: &mut IdSource) -> Result<Drawing> {
     check(template)?;
     let mut in_use: BTreeSet<_> = template.object_ids().collect();
@@ -119,16 +120,16 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
     // Allocate in record order, starting with the drawing and its sheets as for a built-in.
     let ids: BTreeMap<_, _> = template.object_ids().map(|old| Ok((old, id_source.next(&in_use)?))).collect::<Result<_>>()?;
     let fresh = |id: u64| ids.get(&id).copied().ok_or_else(|| DocError::Invalid(format!("the template has no object {}", ids::encode(id))));
-    let mut drawing = Drawing {
-        format: DRAWING.format_string(DRAWING.current()),
-        format_pending: DRAWING.pending_names(),
-        id: fresh(template.id)?,
-        name: name.into(),
-        ..template.clone()
-    };
+    let mut drawing = Drawing { id: fresh(template.id)?, name: name.into(), ..template.clone() };
+    if drawing.newer_file.is_none() {
+        drawing.format = DRAWING.format_string(DRAWING.current());
+        drawing.format_pending = DRAWING.pending_names();
+    }
     for sheet in &mut drawing.sheets {
         let sheet = Arc::make_mut(sheet);
         sheet.id = fresh(sheet.id)?;
+        // A new drawing has nothing placed against the border an older template was saved with.
+        sheet.saved_zones = false;
         if let Some(block) = &mut sheet.title_block {
             for cell in &mut block.cells {
                 if let CellKind::Text(text) = &mut cell.kind {

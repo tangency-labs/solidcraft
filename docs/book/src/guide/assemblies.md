@@ -131,13 +131,23 @@ planes work as in Align from the model. It is one undo step, made with `occurren
 (`from_face`, `to_face`, `flip`). Flat faces with round edges (discs, rings) meet flush by their
 rims, too.
 
-**Move along the joint's free axes.** Select a face or a single assembly part, then choose
-**Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
+**Move a jointed part.** Select a face or a single assembly part, then choose **Assemble →
+Move**, **Move/Copy**, or right-click the selected face and choose **Move/Copy**: the panel
+opens on the part, the same as on a part no joint holds. Under **Constrained by joint** it names
+the joint that holds the part, which then moves only along that joint's free axes; a coordinate a
+parameter expression controls stays locked. To swing or slide a jointed part by hand, drag it in
+Assemble mode, or drag a part that joints hold to something grounded anywhere.
+
+**Joint motion handles.** For a jointed part the Move/Copy panel has a **Joint Handles** button:
+it closes the panel and shows handles for the joint's free axes in the view, for this move only;
+the next Move opens the panel again. A part inside a flexible linked subassembly, which Move/Copy
+can't place, gets the handles straight from **Assemble → Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
 starts. A face selected for measurement does not open Move.
-If the selected part has no free joint value, Move shows a warning instead of handles.
+If the part has no free joint value, **Joint Handles** shows a warning instead of handles, and
+so does Move on a grounded part.
 Check rigid joints, grounding, joint limits and parameter-driven values; OK or Escape
 dismisses the warning without changing those constraints.
 
@@ -145,12 +155,9 @@ While dragging, a readout shows the actual distance or angle from the drag's sta
 including when a joint limit or contact stops the part. Distances use the design's display
 units. Rotation uses 10° steps near the ring; pull the pointer outside the dashed guide to
 use 0.1° steps. Crossing the guide changes precision without jumping to another angle.
-Change both step sizes under **Preferences → Design → Assembly Move**. Each drag is one
+Change both step sizes under **Preferences → Tools → Assembly Move**. Each drag is one
 undo step; Escape while dragging restores its starting pose. **Done** (or Escape when idle)
-closes the handles.
-
-To use the previous Move panel, turn off **Use joint motion handles for assembly Move**
-in the same settings section.
+closes the handles. The next Move opens the panel again.
 
 **Place a part from parameters.** `occurrence.move` takes its `translate` as numbers or as length
 expressions over the design's parameters (`"translate": ["0 mm", "tube_front_y", 0]`), as
@@ -223,6 +230,13 @@ In the Joint and Joint Origin dialogs, picking a straight edge puts the origin a
 with the motion axis along that edge. A revolute joint turns about the picked edge; a slider
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
+
+The Browser lists named joint origins under **Joints**, even before you create a joint.
+Click the eye beside an origin to hide its marker. The folder eye hides all the markers
+and remembers the individual choices. To remove an origin, select its row and press **Delete**.
+Scripts hide one with `browser.visibility {"joints": [{"origin": "Hinge seat"}], "visible": false}`
+and select it with `select.set {"items": [{"type": "joint_origin", "name": "Hinge seat"}]}`. A
+plain name in `joints` means the joint of that name first, and the origin when no joint has it.
 
 A joint origin picked on a part inside a sub-assembly that is placed more than once stays on the
 copy it was picked on. A joint at it holds or moves that copy as a whole, since every copy shares
@@ -311,8 +325,8 @@ two nearest points; a contact sharing less than `min_volume` is listed here at 0
 `unchecked`) and `unchecked` (pairs whose overlap could not be worked out, with the reason and
 the non-boolean minimum `distance_mm` when computable).
 `against` limits the check to pairs with one
-body in `bodies` and the other in `against` (one body in `bodies` with no `against` makes no pair,
-and the reply's `note` says so), and `skip_within` leaves out pairs inside one
+body in `bodies` and the other in `against` (a call that leaves no pair, such as one body in `bodies`
+with no `against`, checks nothing, and the reply's `note` says so; `inspect.interference` does the same), and `skip_within` leaves out pairs inside one
 occurrence (`"occurrence"`) or one placed component, its subcomponents included
 (`"component"`): the parts of a bought component that touch by design. Distances are measured on
 the exact faces and edges; the meshes only rule out pairs that are too far apart, and the pairs
@@ -418,8 +432,7 @@ and with closed loops kept closed, and a four-bar's rocker stops at the end of i
 whole drag is one undo step, and Escape puts the part back. A grounded part, or one its joints
 hold fixed, is not moved; a drag on it draws a selection box. While you drag, the part is only
 shown moving (the design, and what depends on where parts are, follow when you let go). With
-contact sets on, each step of the drag changes the design instead, so that the drag stops where
-two parts of a set touch, and Escape leaves the part where it is. A part that a shown exploded
+contact sets on, the drag stops where two parts of a set touch. A part that a shown exploded
 view moves does not drag: turn the view off first. The
 release runs `joint.reach` once, which scripts and agents use directly to put a part's point somewhere: `joint.reach {occurrence, point}` moves the joints on
 its chain from where they are to the nearest pose (the arm keeps its elbow up or down, and a
@@ -439,11 +452,12 @@ The drive says so: `joint.drive` answers `moved: false` with a `reason` and the 
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
 `floating`. Ground a part of the chain, or join it to a grounded part (a rigid as-built joint keeps
-it where it is), and it moves.
+it where it is), and it moves. A joint on a part that isn't placed now, because the active
+configuration suppresses the part, is listed with `inactive: true` and is in no such chain.
 
 An imported assembly holds each of its parts with a rigid joint, so `joint.list` on it can run to
-hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid and
-suppressed joints, `exclude_rigid` every rigid joint, `exclude_rigid_groups` only the rigid joints
+hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid,
+suppressed and inactive joints, `exclude_rigid` every rigid joint, `exclude_rigid_groups` only the rigid joints
 that hold a component's contents together (the ones Unlock Contents removes), `kinds` keeps the
 listed joint types, and `occurrences` keeps the joints with an end at those parts or at a part
 inside them. `dof_free_only` lists only the parts that can still move under `dof`, and
@@ -464,8 +478,10 @@ without `x` takes its x from z alone, so a part turned about z turns back when i
 `x` on both origins, or use `joint.as_built`, to keep it where it is. Without an
 `angle`, a new joint (other than a relation, which starts where its parts are) takes no turn or a half turn about its axis, whichever turns B less: two
 faces that already meet, a plate under a panel, stay as they are instead of B spinning about
-their shared normal. For scripts that drive many steps, `quiet: true` leaves the per-part
-degrees of freedom out of joint answers, and
+their shared normal. That `angle` is a fixed turn, as `offset` is a fixed distance. The joint's
+values start from there and don't include it: a hinge made with `"angle": 30` stands at 30° with its
+value at 0, and driving it to 30 turns it to 60°. `joint.list` gives both. For scripts that drive
+many steps, `quiet: true` leaves the per-part degrees of freedom out of joint answers, and
 `motion.play` with `quiet: true` gives the poses of only the parts that moved. To play a study live
 from a script, step after step, add `preview: true`: each step is only shown, as a joint drag shows
 its frames, with no undo step and no autosave; a last `motion.play` without it applies the step.
@@ -561,7 +577,8 @@ estimate from points of the bodies' contact meshes). When the volume could not b
 every sample they overlap (more than 16 colliding pairs, or past the check's 256 body
 intersections), `volume_mm3` and `deepest_step` are null and `not_measured` says why. It plays the study as `motion.play` does, but
 contact sets don't stop it, and parts are tested at the samples only: a part that passes right
-through another between two samples is missed. Parts are told apart by occurrence, as contact
+through another between two samples is missed. By default it takes one sample per step, at most 1000 (`samples` sets another count); when that is fewer than
+the study's steps + 1, the reply's `note` says how many poses it was to check. Parts are told apart by occurrence, as contact
 sets tell them apart: an occurrence inside a sub-assembly placed twice is one part, so its two
 copies are not checked against each other. A check takes at most 256 bodies; on a large design,
 list the `occurrences` to check (an arm, with `against` the parts it must miss). When the work
@@ -576,14 +593,26 @@ and the point `at` which they touch, or `"loop"` where a closed loop can no long
 `"limit"`), and with `report_gaps` the nearest gap at every sample and the nearest each part came
 to another (`min_gap`). The samples are fine enough that no part passes through another between
 two (or `step` apart), and the first contact is bisected until no part moves more than `refine`
-(0.01 mm by default) across it. Gaps are distances between the parts' tessellations
-(`gap_method: "mesh"`): exact for flat faces, within `gap_tolerance_mm` for curved ones. Pairs
+(0.01 mm by default) across it. The sweep measures solid gaps within a fixed allowance per pair
+at each position. If the solid search runs out of work, it uses the distance between the pair's
+contact triangles at that position. `gap_method` is `"mesh"` if any pair used that distance
+and `"brep"` for solid gaps alone. `gap_tolerance_mm` gives the largest gap error allowance,
+including both bodies' tessellation tolerances when their triangles were used. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
 its bearing, stands as it started: it is not measured, and the pair is listed in
-`turning_in_place`. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
+`turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
+`exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`), such as a
+bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
+the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
+
+**Assemble > Joints > Joint Limits** opens **Edit Joint** at **Limits** for the non-rigid joint
+selected in the browser or history, also a suppressed one. With nothing selected, the only joint
+that can move opens directly. If you select a rigid joint alone, or several non-rigid ones, choose
+from the list. **Reach Point** explains how to drag a part in the view.
+Finish the current edit first and make sure **Drag** on the navigation bar is not set to **Nothing**.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
 value's Minimum and Maximum from where the parts the joint moves first touch another part,
@@ -602,7 +631,8 @@ its `min` and `max` (`null` where a distance meets nothing), what stopped each s
 `max_by`: the two parts and where they touch, or `"loop"`, `"limit"` (the limit of
 another of its values, or of another joint through a motion link), `"turn"` or `"range"`), the `range` searched, and the parts `touching_at_start`
 and `overlapping_at_start` (with `depth_mm`). The joint's own limits are left out of the search,
-closed loops follow, and each side is bisected to `refine` as `joint.sweep` does.
+closed loops follow, each side is bisected to `refine` as `joint.sweep` does, and pairs declared
+intended are left out and listed in `intended`, as there.
 
 **Insert Design** (`component.insert_design {path, translate?}`, on the **ASSEMBLE** panel and
 in the **File** menu) adds a component linked to another saved design, so each part can live in
@@ -991,6 +1021,7 @@ designation) and a description; **Change Part Size** renumbers them, keeping a f
   its row too. The part is still one row, weighed whole.
 - A part a configuration switches off (it has no bodies and a suppressed feature of its own) is
   left out of every list, parts list and balloon; `show_suppressed_parts: true` lists it as placed.
+  The same goes for a linked design that is suppressed, with all its parts.
 - `group_by: ["part_number"]` (the default) puts definitions with the same part number in one
   row; a definition without a part number gets a row of its own. `["definition"]` gives every
   definition its own row.
@@ -1157,9 +1188,10 @@ ignoring case. With `*` (any text) or `?` (any one character) in it, the whole n
 `*:1` finds every first instance. Each placement of a component is found on its own, so a bolt
 placed six times is listed six times, each under the components that hold it.
 
-Only the matches and their parents stay in the tree, opened for the search; closing a row there
-leaves the tree's own folds as they were, and the row stays closed while you tick other kinds (new
-text opens it again). The filter narrows the search to the kinds
+Only the matches and their parents stay in the tree. While text is typed they are opened for the
+search; closing a row there leaves the tree's own folds as they were, and the row stays closed
+while you tick other kinds (new text opens it again). With only kinds ticked, rows you closed stay
+closed, and a row you close or open there stays so when the filter goes. The filter narrows the search to the kinds
 you tick, each with how many it matches, or with nothing typed lists everything of those kinds;
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**

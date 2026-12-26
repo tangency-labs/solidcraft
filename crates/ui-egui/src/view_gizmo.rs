@@ -22,7 +22,7 @@ use solidcraft_engine::geom::{Mesh, Vec3Geom};
 use crate::SolveApp;
 use crate::context_menu::act;
 use crate::dialogs::Kind;
-use crate::prefs::{NavigatorStyle, NavigatorTexture};
+use crate::prefs::{NavigatorPosition, NavigatorStyle, NavigatorTexture};
 use crate::selection::{BODIES, SelInput};
 use crate::ui_kit::Item;
 use solidcraft_engine::Sel;
@@ -354,7 +354,8 @@ fn snapshot(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, faces: &BTreeMap<u
 }
 
 /// The menu a right-click on the view navigator opens: Axes and Custom, the current one
-/// marked. Custom opens the Custom View Navigator panel, which sets it on OK.
+/// marked, the corner Position submenu, then Home. Custom opens the Custom View Navigator panel,
+/// which sets it on OK.
 pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
     let mut items: Vec<Item> = NavigatorStyle::ALL
         .into_iter()
@@ -363,13 +364,26 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
                 NavigatorStyle::Axes => (tr!(app, "prefs.axes"), "origin"),
                 NavigatorStyle::Custom => (solidcraft_ui_text::tr_label("Custom"), "body"),
             };
-            act("ui.navigatorStyle", label, icon).with(json!({ "style": style })).key(if app.preferences.navigator_style == style {
+            act("ui.navigatorStyle", label, icon).with(json!({ "style": style })).key(if app.preferences.navigation.navigator_style == style {
                 "current"
             } else {
                 ""
             })
         })
         .collect();
+    // Which corner of the 3D view shows the navigator (#28233): Top left, Top right (default),
+    // Bottom left, Bottom right.
+    let mut position = act("ui.navigatorPositionMenu", tr!(app, "navbar.custom.position"), "move");
+    position.children = NavigatorPosition::ALL
+        .into_iter()
+        .map(|corner| {
+            act("ui.navigatorPosition", app.tr_by_id(corner.label_id()), "move")
+                .with(json!({ "position": corner }))
+                .key(if app.preferences.navigator_position == corner { "current" } else { "" })
+        })
+        .collect();
+    items.push(Item::sep());
+    items.push(position);
     // The design's own Home view (#19972): the camera as it is now, and back to the iso view.
     items.push(Item::sep());
     items.push(act("ui.setHome", "Set Current View as Home", "home"));
@@ -429,30 +443,30 @@ pub(crate) fn command(app: &mut SolveApp, v: &Value) -> Result<Value, String> {
     }
     let p = &mut app.preferences;
     if let Some(style) = style {
-        p.navigator_style = style;
+        p.navigation.navigator_style = style;
     }
     if let Some(texture) = texture {
-        p.navigator_texture = texture;
+        p.navigation.navigator_texture = texture;
     }
     if let Some(on) = field("arrows").and_then(|x| x.as_bool()) {
-        p.navigator_arrows = on;
+        p.navigation.navigator_arrows = on;
     }
     if let Some(on) = field("home").and_then(|x| x.as_bool()) {
-        p.navigator_home = on;
+        p.navigation.navigator_home = on;
     }
     Ok(json!({
-        "style": p.navigator_style,
+        "style": p.navigation.navigator_style,
         "body": app.view_gizmo.shape.as_ref().map(|s| s.name.clone()),
-        "texture": p.navigator_texture,
-        "arrows": p.navigator_arrows,
-        "home": p.navigator_home,
+        "texture": p.navigation.navigator_texture,
+        "arrows": p.navigation.navigator_arrows,
+        "home": p.navigation.navigator_home,
     }))
 }
 
 /// The custom navigator's texture, arrows and Home, as a settings profile keeps them.
 pub(crate) fn profile_settings(app: &SolveApp) -> Value {
     let p = &app.preferences;
-    json!({"texture": p.navigator_texture, "arrows": p.navigator_arrows, "home": p.navigator_home})
+    json!({"texture": p.navigation.navigator_texture, "arrows": p.navigation.navigator_arrows, "home": p.navigation.navigator_home})
 }
 
 /// A profile's navigator settings cut down to the ones this version reads.
@@ -473,13 +487,13 @@ pub(crate) fn checked_profile_settings(v: &Value) -> Value {
 pub(crate) fn apply_profile_settings(app: &mut SolveApp, v: &Value) {
     let p = &mut app.preferences;
     if let Some(t) = v.get("texture").and_then(|t| serde_json::from_value(t.clone()).ok()) {
-        p.navigator_texture = t;
+        p.navigation.navigator_texture = t;
     }
     if let Some(on) = v.get("arrows").and_then(Value::as_bool) {
-        p.navigator_arrows = on;
+        p.navigation.navigator_arrows = on;
     }
     if let Some(on) = v.get("home").and_then(Value::as_bool) {
-        p.navigator_home = on;
+        p.navigation.navigator_home = on;
     }
 }
 
@@ -506,7 +520,15 @@ pub(crate) fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             body.items.push(Sel::Body { name: shape.name.clone() });
         }
         let p = &app.preferences;
-        (Kind::ViewNavigator(Form { texture: p.navigator_texture, arrows: p.navigator_arrows, home: p.navigator_home, preview: None }), vec![body])
+        (
+            Kind::ViewNavigator(Form {
+                texture: p.navigation.navigator_texture,
+                arrows: p.navigation.navigator_arrows,
+                home: p.navigation.navigator_home,
+                preview: None,
+            }),
+            vec![body],
+        )
     })
 }
 
@@ -565,7 +587,7 @@ pub(crate) struct Shown {
 
 /// The navigator the view lays out for: Custom stands as the signed axes until a body is chosen.
 pub(crate) fn style(app: &SolveApp) -> NavigatorStyle {
-    match app.preferences.navigator_style {
+    match app.preferences.navigation.navigator_style {
         NavigatorStyle::Custom if app.view_gizmo.shape.is_none() => NavigatorStyle::Axes,
         style => style,
     }
@@ -585,11 +607,11 @@ pub(crate) fn shown(app: &SolveApp) -> Shown {
             home: form.home,
         },
         _ => Shown {
-            style: p.navigator_style,
+            style: p.navigation.navigator_style,
             shape: app.view_gizmo.shape.clone(),
-            texture: p.navigator_texture,
-            arrows: p.navigator_arrows,
-            home: p.navigator_home,
+            texture: p.navigation.navigator_texture,
+            arrows: p.navigation.navigator_arrows,
+            home: p.navigation.navigator_home,
         },
     }
 }
@@ -819,21 +841,73 @@ mod tests {
             }
             let rows = items(&h.app, &Target::ViewGizmo);
             let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
-            // Test change: Set as (#6455) and its separator now open the navigator's menu.
+            // Test change: Set as (#6455) opens the navigator's menu and Position (#28233) sits between the types and Home.
             assert_eq!(
                 labels,
-                ["Set as", "", "Axes", "Custom", "", "Set Current View as Home", "Reset Home View"],
-                "Set as, the two types, then Home"
+                ["Set as", "", "Axes", "Custom", "", "Position", "", "Set Current View as Home", "Reset Home View"],
+                "Set as, the two types, Position, then Home"
             );
             let current: Vec<_> = rows.iter().filter(|i| i.shortcut == "current").collect();
             assert_eq!(current.len(), 1);
             assert_eq!(current[0].params.as_ref().map(|p| p["style"].clone()), Some(json!(from)));
             assert_eq!(h.call("ui.menuPick", json!({"item": pick}))["ok"], true, "{pick}");
-            assert_eq!(h.app.preferences.navigator_style, to, "Axes applies at once");
+            assert_eq!(h.app.preferences.navigation.navigator_style, to, "Axes applies at once");
             assert!(h.app.dialog.is_none());
         }
         assert_eq!(h.app.session.doc.to_json(), design);
         assert!(!h.app.session.has_selection(), "a right-click on the navigator selects nothing");
+    }
+
+    /// #28233: right-clicking the navigator offers Position (Top left, Top right, Bottom left,
+    /// Bottom right) and picking a corner moves the navigator and persists across restarts.
+    #[test]
+    fn the_navigator_menu_moves_the_navigator_to_each_corner() {
+        use crate::context_menu::{Target, items};
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        h.settle();
+
+        let open_menu = |h: &mut crate::scenario::Harness| {
+            crate::context_menu::close(&mut h.app);
+            let c = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown").center();
+            h.call("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}));
+            assert_eq!(h.app.menu.target, Target::ViewGizmo);
+        };
+
+        let rows = items(&h.app, &Target::ViewGizmo);
+        let position = rows.iter().find(|r| r.label == "Position").expect("Position submenu");
+        let corner_labels: Vec<_> = position.children.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(corner_labels, ["Top left", "Top right", "Bottom left", "Bottom right"]);
+        assert_eq!(
+            position.children.iter().find(|c| c.shortcut == "current").map(|c| c.label.as_str()),
+            Some("Top right"),
+            "Top right is marked current by default"
+        );
+
+        let mut centers = Vec::new();
+        for (label, expected) in [
+            ("Top left", NavigatorPosition::TopLeft),
+            ("Top right", NavigatorPosition::TopRight),
+            ("Bottom left", NavigatorPosition::BottomLeft),
+            ("Bottom right", NavigatorPosition::BottomRight),
+        ] {
+            open_menu(&mut h);
+            assert_eq!(h.call("ui.menuPick", json!({"item": label}))["ok"], true, "pick {label}");
+            h.settle();
+            assert_eq!(h.app.preferences.navigator_position, expected);
+            let rows = items(&h.app, &Target::ViewGizmo);
+            let position = rows.iter().find(|r| r.label == "Position").expect("Position submenu");
+            assert_eq!(position.children.iter().find(|c| c.shortcut == "current").map(|c| c.label.as_str()), Some(label));
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&h.app.prefs());
+            assert_eq!(restored.preferences.navigator_position, expected, "{label} persists across restart");
+            centers.push(crate::scenario::rect_of("axis_view:outer").expect("navigator rect").center());
+        }
+        assert!(centers[0].x < centers[1].x, "Top left is left of Top right");
+        assert!(centers[2].x < centers[3].x, "Bottom left is left of Bottom right");
+        assert!(centers[0].y < centers[2].y, "Top left is above Bottom left");
+        assert!(centers[1].y < centers[3].y, "Top right is above Bottom right");
     }
 
     /// The navigator's menu sets the camera as it is now as the design's Home view, and Home goes
@@ -841,7 +915,7 @@ mod tests {
     #[test]
     fn the_navigator_menu_sets_and_resets_the_home_view() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
         h.frames(2);
         let menu = |h: &mut crate::scenario::Harness| {
@@ -887,18 +961,18 @@ mod tests {
     #[test]
     fn custom_opens_a_panel_whose_ok_sets_the_navigator_and_cancel_leaves_it() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
         h.frames(2);
         let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
         let open = |h: &mut crate::scenario::Harness| {
-            let before = h.app.preferences.navigator_style;
+            let before = h.app.preferences.navigation.navigator_style;
             let c = crate::scenario::rect_of("axis_view:outer").unwrap().center();
             h.call("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}));
             assert_eq!(h.call("ui.menuPick", json!({"item": "Custom"}))["ok"], true);
             h.frames(2);
             assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::ViewNavigator(_))), "the Custom View Navigator panel");
-            assert_eq!(h.app.preferences.navigator_style, before, "nothing changes before OK");
+            assert_eq!(h.app.preferences.navigation.navigator_style, before, "nothing changes before OK");
         };
         // Pick the body as a click in the view would, turn Home off (it starts on) and pick Themed
         // (it starts Modeled).
@@ -921,8 +995,8 @@ mod tests {
         h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_none());
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes, "Cancel keeps the axes");
-        assert!(h.app.view_gizmo.shape.is_none() && h.app.preferences.navigator_home, "Cancel keeps Home on");
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Axes, "Cancel keeps the axes");
+        assert!(h.app.view_gizmo.shape.is_none() && h.app.preferences.navigation.navigator_home, "Cancel keeps Home on");
 
         let undo = h.app.session.undo.len();
         open(&mut h);
@@ -930,10 +1004,10 @@ mod tests {
         h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.frames(2);
         assert!(h.app.dialog.is_none());
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Custom);
         assert_eq!(h.app.view_gizmo.shape.as_ref().map(|s| s.name.as_str()), Some(body.as_str()));
-        assert!(!h.app.preferences.navigator_home && h.app.preferences.navigator_arrows);
-        assert_eq!(h.app.preferences.navigator_texture, NavigatorTexture::Themed);
+        assert!(!h.app.preferences.navigation.navigator_home && h.app.preferences.navigation.navigator_arrows);
+        assert_eq!(h.app.preferences.navigation.navigator_texture, NavigatorTexture::Themed);
         assert_eq!(h.app.session.undo.len(), undo, "the navigator is never part of the design");
 
         // Opened again, the panel starts from the navigator as it is.

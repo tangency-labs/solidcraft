@@ -101,8 +101,9 @@ struct Faces<'a> {
     /// The body, for what the kernel is asked of it.
     body: &'a Body,
     /// The vertices where a crease closes ([`crate::blend::crease_closings_read`]), asked the
-    /// first time one is; `None` where the query failed, which leaves the faces incomplete.
-    closings: OnceCell<Option<Vec<usize>>>,
+    /// first time one is; [`crate::blend::CreaseClosings::Interrupted`] leaves the faces
+    /// incomplete.
+    closings: OnceCell<crate::blend::CreaseClosings>,
     /// [`Faces::same`]'s answer for each pair of faces asked: the walks of a whole edge ask it
     /// again at every end, and for two free-form faces each answer compares their surfaces
     /// and recognises a revolution in each (#7961: 1.6 s of a ball screw's first hover).
@@ -146,15 +147,14 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether every item a body another kernel holds was asked for so far was given: false
-    /// once its kernel gave no answer for one, or once the crease query failed. Otherwise
-    /// always true for a record.
+    /// Whether every item a body another kernel holds was asked for so far was given, and no
+    /// crease query was transiently interrupted (`Reentered`, `Cancelled`, `OutOfFuel`).
     fn complete(&self) -> bool {
         let given = match &self.shape {
             Shape::Record(_) => true,
             Shape::Held(h) => !h.missing.get(),
         };
-        given && !matches!(self.closings.get(), Some(None))
+        given && !matches!(self.closings.get(), Some(crate::blend::CreaseClosings::Interrupted))
     }
 
     fn face_count(&self) -> usize {
@@ -257,14 +257,13 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). Where the
-    /// query failed (cancelled mid-pick, #30729 review) the crease counts as closing, so the
-    /// pieces stay apart, and [`Self::complete`] is false: a table read from these faces is not
-    /// kept, and the next pick asks again.
+    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). When the
+    /// query was refused or interrupted, the crease counts as closing so the pieces stay apart;
+    /// only a transient interruption leaves [`Self::complete`] false so the next pick asks again.
     fn closes(&self, v: u32) -> bool {
         match self.closings.get_or_init(|| crate::blend::crease_closings_read(self.body)) {
-            Some(closings) => closings.binary_search(&(v as usize)).is_ok(),
-            None => true,
+            crate::blend::CreaseClosings::Known(closings) => closings.binary_search(&(v as usize)).is_ok(),
+            crate::blend::CreaseClosings::Refused | crate::blend::CreaseClosings::Interrupted => true,
         }
     }
 
@@ -383,6 +382,26 @@ fn is_seam(faces: &Faces, e: usize, fs: &[usize]) -> bool {
 pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
     let faces = Faces::of(b, surface_tol(b));
     (0..faces.edge_count()).map(|e| is_seam(&faces, e, &faces.edge_faces(e))).collect()
+}
+
+/// Pairs of distinct faces `(x, y)` that meet along a seam of one curved surface and not along an
+/// authored Split Face line ([`Body::split_keep`]): e.g. the two pieces of a split cylinder half
+/// that crosses the cylinder's own periodic seam. Reads exact geometry only.
+pub fn seam_face_pairs(b: &Body) -> Vec<(usize, usize)> {
+    let faces = Faces::of(b, surface_tol(b));
+    let keep = b.split_keep();
+    let mut pairs = Vec::new();
+    for e in 0..faces.edge_count() {
+        let fs = faces.edge_faces(e);
+        if let [x, y] = fs.as_slice()
+            && *x != *y
+            && is_seam(&faces, e, &fs)
+            && (keep.is_empty() || !on_split_line(&faces.edge_points(e), keep))
+        {
+            pairs.push((*x, *y));
+        }
+    }
+    pairs
 }
 
 /// Most record edges [`whole_edge`] gathers into one edge.
@@ -708,19 +727,52 @@ fn polygon_area(faces: &Faces, f: usize) -> f64 {
 }
 
 /// Merged face/edge/vertex counts (see module docs). Faces of zero area don't count.
+/// Tolerances come from the body's own modelling tolerance (never a fraction of its overall
+/// bounding-box size), so small features on large parts keep their faces, edges and vertices
+/// (#35280).
 pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
-    let tol = (b.size() * 1e-4).max(1e-6);
-    let faces = Faces::of(b, tol * 10.0);
+    let body_tol = b.tolerance().max(1e-9);
+    // Of a moved part, its record is not made for the counts: that proves the bound of every
+    // offset face again, which nothing here reads (#26513).
+    let looked_at = b.record.moved_to_look_at();
+    let faces = match &looked_at {
+        Some(record) => Faces::new(b, record, body_tol),
+        None => Faces::of(b, body_tol),
+    };
     let nf = faces.face_count();
-    let tiny = (b.size() * 1e-6).det_powi(2);
-    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
+    let tiny = (body_tol * 1e-3).min(1e-9).det_powi(2);
+    // A move keeps every area, so a moved part's faces are measured where it was made.
+    let made_at = OnceCell::new();
+    let area = |f: usize| face_area_exact(made_at.get_or_init(|| b.before_its_move()).as_ref().unwrap_or(b), f);
+    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && area(f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
     // Edge → faces, edge → vertices. Vertices and edges lying on each other count once (two
     // tangent holes touch along a line that both bodies' pieces carry): welded by position,
-    // edges by their ends and their middle point.
-    let q = (b.size() * 1e-6).max(1e-9);
-    let cell = |p: Vec3| ((p.x / q).round() as i64, (p.y / q).round() as i64, (p.z / q).round() as i64);
+    // edges by their ends and their middle point. Never weld coarser than a quarter of the
+    // shortest open edge, and anchor the grid at a body vertex so parts far from the origin keep
+    // precision.
+    let mut min_edge = f64::INFINITY;
+    let mut origin: Option<Vec3> = None;
+    for ei in 0..faces.edge_count() {
+        let Some([start, end]) = faces.edge_vertices(ei) else { continue };
+        let (Some(ps), Some(pe)) = (faces.point(start), faces.point(end)) else { continue };
+        if origin.is_none() && ps.is_finite() {
+            origin = Some(ps);
+        }
+        if start != end {
+            let d = ps.dist(pe);
+            if d.is_finite() && d > 0.0 && d < min_edge {
+                min_edge = d;
+            }
+        }
+    }
+    let origin = origin.unwrap_or(Vec3::ZERO);
+    let q = body_tol.min(min_edge * 0.25).max(1e-9);
+    let cell = |p: Vec3| {
+        let d = p - origin;
+        ((d.x / q).round() as i64, (d.y / q).round() as i64, (d.z / q).round() as i64)
+    };
     let mut weld_v: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut vix = |v: u32| -> Option<usize> {
         let p = faces.point(v)?;
@@ -809,9 +861,9 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
         if let (Some(g), Some(p0)) = (gs.first(), pts.first())
             && gs.iter().all(|x| x == g)
             && faces.surf(*g).is_none()
-            && pts.iter().all(|p| p.dist(*p0) < tol * 10.0)
+            && pts.iter().all(|p| p.dist(*p0) < body_tol)
         {
-            if !pinches.iter().any(|q: &Vec3| q.dist(*p0) < tol * 10.0) {
+            if !pinches.iter().any(|q: &Vec3| q.dist(*p0) < body_tol) {
                 pinches.push(*p0);
             }
             continue;
@@ -857,7 +909,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let mut apexes = 0;
     for (root, f) in &groups {
         if let Some(Surf::Cone { v: apex, .. }) = faces.surf(*f) {
-            let reaches = (0..nf).filter(|g| find(&mut fp, *g) == *root).any(|g| faces.vertices(g).iter().any(|p| p.dist(*apex) < tol * 10.0));
+            let reaches = (0..nf).filter(|g| find(&mut fp, *g) == *root).any(|g| faces.vertices(g).iter().any(|p| p.dist(*apex) < body_tol));
             if reaches {
                 apexes += 1;
             }
@@ -872,7 +924,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     })
 }
 
-pub use solidcraft_kernel_api::picks::CylinderFace;
+pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart};
 
 /// A face's cylinder and whether its canonical axis reverses the surface frame's axis.
 fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool, bool)> {
@@ -880,16 +932,6 @@ fn cylinder_of(faces: &Faces, face: usize) -> Option<(UnitVec3, Vec3, f64, bool,
     let a = a.unit()?;
     let reversed = a.x + a.y * 1e-3 + a.z * 1e-6 < 0.0;
     Some((if reversed { -a } else { a }, *o, *r, !*convex, reversed))
-}
-
-/// Face `face` of a body another kernel holds as a cylinder, as [`cylinder_of`] reads a record's
-/// (the same axis direction): the cylinder its kernel gives, its extent and side read from
-/// `mesh`. `None` when the face is not a cylinder.
-fn held_cylinder(b: &Body, mesh: &Mesh, face: u32) -> Option<CylinderFace> {
-    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face as usize)? else { return None };
-    let a = axis.vec();
-    let axis = if a.x + a.y * 1e-3 + a.z * 1e-6 < 0.0 { (-a).unit()? } else { axis };
-    Some(cylinder_extent(mesh, face, axis, origin, radius))
 }
 
 /// The cylinder at an indexed face bounded by circular rims normal to its axis.
@@ -907,59 +949,126 @@ pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
     (end > start).then_some(CylinderFace { axis_point: o, axis, radius: r, start, end, internal: !convex })
 }
 
+/// Pick a cylinder by exact trimmed-face distance and read its B-rep boundary extent.
 pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let size = b.size();
     let tol = (size * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::display_tolerance(size)).ok()?;
-    // Each face's distance from the point (its nearest triangle).
-    let mut near: HashMap<u32, f64> = HashMap::new();
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        let Some([a, bb, c]) = mesh.tri(t) else { continue };
-        let d = solidcraft_geom::compare::closest_on_triangle(p, a, bb, c).dist(p);
-        near.entry(*f).and_modify(|x| *x = x.min(d)).or_insert(d);
-    }
-    let nearest = near.values().copied().fold(f64::INFINITY, f64::min);
+    let near = b.face_distances_near(p, size * 0.05).ok()?;
+    let nearest = near.iter().map(|(_, d)| *d).fold(f64::INFINITY, f64::min);
     if nearest > size * 0.05 {
         return None;
     }
-    // A body another kernel holds: each face's cylinder as its kernel gives it, its side read
-    // from the mesh's normals (`cylinder_extent`), reading no record.
-    let held = b.held_body().is_some();
-    let faces = (!held).then(|| Faces::new(b, b.record(), (size * 1e-4).max(1e-6) * 10.0));
-    // The facets of a curved face lie off it by up to the mesh's tolerance, so the triangle
-    // nearest a point on a hole's wall can be one of the face round its rim (they share the
-    // rim's points; in a thin plate the wall is a few long facets). Of the faces within that
-    // tolerance of the nearest, the point lies on the one whose own surface it is nearest (a
-    // cylinder: within its extent; a planar face's triangles are already exact, so never score it
-    // against its unbounded infinite plane).
-    let mut candidates: Vec<(u32, f64)> = near.into_iter().filter(|(_, d)| *d <= nearest + tol).collect();
-    candidates.sort_by_key(|(f, _)| *f);
-    let eps = (size * 1e-12).max(1e-12);
+    let faces = Faces::of(b, 0.0);
     let mut best: Option<(f64, Option<CylinderFace>)> = None;
-    for (face, d) in candidates {
-        let cylinder = match &faces {
-            Some(faces) => cylinder_of(faces, face as usize)
-                .map(|(axis, o, r, internal, _)| CylinderFace { internal, ..cylinder_extent(&mesh, face, axis, o, r) }),
-            None => held_cylinder(b, &mesh, face),
-        };
-        let (off, cyl) = match cylinder {
-            Some(c) => (d.min(c.off(p)), Some(c)),
-            None => (d, None),
-        };
-        if best.as_ref().is_none_or(|(bo, best_cyl)| off < *bo - eps || ((off - *bo).abs() <= eps && best_cyl.is_none() && cyl.is_some())) {
-            best = Some((off, cyl));
+    let eps = (size * 1e-12).max(1e-12);
+    for (face, d) in near.into_iter().filter(|(_, d)| *d <= nearest + tol) {
+        let cylinder = exact_cylinder(b, &faces, face);
+        let off = cylinder.map_or(d, |c| d.min(c.off(p)));
+        if best.as_ref().is_none_or(|(bo, best_cyl)| off < *bo - eps || ((off - *bo).abs() <= eps && best_cyl.is_none() && cylinder.is_some())) {
+            best = Some((off, cylinder));
         }
     }
     best?.1
 }
 
-/// Face `face` of a body as a cylinder: the axis and radius of its own surface, and its extent
-/// along the axis and side read from `mesh` (the body's tessellation, whose faces are the
-/// body's). `None` when the face is not part of a cylinder, or has no triangles.
-pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
-    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
-    let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
-    (c.start.is_finite() && c.end.is_finite()).then_some(c)
+/// The existing kernel boundary query computes the range; the adapter only maps its frame.
+fn exact_cylinder(b: &Body, faces: &Faces<'_>, face: usize) -> Option<CylinderFace> {
+    use solidcore_ops::face_pair::{CylinderFace as Frame, axial_range_in};
+    let (axis, origin, radius, internal, _) = cylinder_of(faces, face)?;
+    let crate::FaceSurface::Cylinder { origin: native_origin, axis: native_axis, .. } = crate::face_surface(b, face)? else { return None };
+    let tolerance = b.tolerance();
+    // A capped rim still supplies a geometry-derived range; the budget flag does not
+    // change the supporting surface from a cylinder into an unsupported face.
+    let extent = if let Some(query) = b.held_query() {
+        let e = query.cylinder_axial_extent(face, tolerance)?;
+        e.range
+    } else {
+        let e = solidcore_ops::query::Query::new(b.record()).cylinder_axial_extent(face, tolerance)?;
+        e.range
+    };
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let target = Frame { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !internal };
+    let source = Frame { axis_point: arr(native_origin), axis: arr(*native_axis), ..target };
+    let [start, end] = axial_range_in(&target, &source, extent).ok()?;
+    Some(CylinderFace { axis_point: origin, axis, radius, start, end, internal })
+}
+
+/// Face `face` as a cylinder in its surface frame. The boundary curves give the axial extent
+/// and the face sense gives the side. If subdivision reaches its budget, the extent is the
+/// range of the boundary points evaluated so far. Returns `None` for a non-cylinder or an
+/// unreadable boundary.
+pub fn cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
+    if b.is_mesh() || crate::watch::cancelled() {
+        return None;
+    }
+    // The kernel holding the body names the face's surface: any other surface is the answer, and
+    // the record is not read for it.
+    let named = b.held_face_surface(face);
+    if named.is_some_and(|s| !matches!(s, solidcraft_kernel_api::HeldSurface::Cylinder { .. })) {
+        return None;
+    }
+    let from_held = || {
+        let held = b.held_body()?;
+        let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::FaceSurface::from_held(named?)? else { return None };
+        let internal = !b.face_sense(face)?;
+        let tolerance = crate::guard("held cylinder tolerance", || Ok(held.tolerance())).ok().flatten()?;
+        let extent = b.held_query()?.cylinder_axial_extent(face, tolerance)?;
+        Some((origin, axis, radius, internal, extent.range))
+    };
+    let (axis_point, axis, radius, internal, [start, end]) = from_held().or_else(|| {
+        if crate::watch::cancelled() {
+            return None;
+        }
+        // The exported B-rep uses the body's canonical face index as well.
+        let record = b.record();
+        let Surf::Cylinder { o, a, r, convex } = surf_of(record, face)? else { return None };
+        let axis = a.unit()?;
+        let extent = solidcore_ops::query::Query::new(record).cylinder_axial_extent(face, record.tolerance)?;
+        Some((o, axis, r, !convex, extent.range))
+    })?;
+    (start.is_finite() && end.is_finite() && start < end && !crate::watch::cancelled()).then_some(CylinderFace {
+        axis_point,
+        axis,
+        radius,
+        start,
+        end,
+        internal,
+    })
+}
+
+/// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the
+/// axis on the y axis of the frame the cylinder was built on, and along it from the end that
+/// frame's axis starts at. A cylinder's record frame has its x axis where the circle it was made
+/// from starts, and so its seam: that circle's plane turned by the angle `seam` gives for the face
+/// (by its index in `b`), [`crate::SEAM_ANGLE`] for a cylinder primitive, 0 for a circle starting on its
+/// plane's x axis. Turned back by it ([`cad_geom::cylinder::y_turned_back`]), it is the frame of
+/// that plane again, exactly across its y axis when it lies on the world axes. It moves and turns
+/// with the body: a thread started from it lands at the same place on the part however the part is
+/// placed (#16875). The face is the nearest face of `cyl`'s cylinder (its radius, on its axis) by
+/// exact distance, within the reach [`cylinder_face_at`] takes (5 % of the body's size), so
+/// another cylinder of the same radius that meets it at an edge is never taken. `None` for a mesh
+/// body, where no such cylinder of the record lies (one held as a spline, or by another kernel),
+/// or where `seam` does not know the face's.
+pub fn cylinder_start_at(b: &Body, p: Vec3, cyl: &CylinderFace, seam: impl Fn(usize) -> Option<f64>) -> Option<CylinderStart> {
+    if b.is_mesh() {
+        return None;
+    }
+    let (point, axis) = (<[f64; 3]>::from(cyl.axis_point), <[f64; 3]>::from(*cyl.axis));
+    // Off the axis by more than a rounding: another cylinder.
+    let off_axis = (b.size() * 1e-6).max(1e-9);
+    let near = b.faces_within(p, b.size() * 0.05).ok()?;
+    let (_, face, x, y, reversed) = near
+        .into_iter()
+        .filter_map(|(face, d)| match &b.record().faces.get(face)?.surface {
+            solidcore_record::brep::Surface::Cylinder { frame, radius } if (radius - cyl.radius).abs() <= 1e-9 * (1.0 + cyl.radius) => {
+                let reversed = cad_geom::cylinder::frame_on_axis(frame.origin, frame.x_axis, frame.y_axis, point, axis, off_axis)?;
+                Some((d, face, frame.x_axis, frame.y_axis, reversed))
+            }
+            _ => None,
+        })
+        .min_by(|a, c| a.0.total_cmp(&c.0))?;
+    let across = cad_geom::cylinder::y_turned_back(x, y, seam(face)?);
+    Some(CylinderStart { across: Vec3::from(across), reversed })
 }
 
 /// A cylindrical face's extent and side from its exact B-rep, without tessellation.
@@ -1064,6 +1173,111 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     Ok(crate::boolean(b, &ring, crate::BoolOp::Intersect)?.is_some())
 }
 
+/// The cone a thread's end runs out into ([`solidcraft_kernel_api::EndOpening`]): a cone about the
+/// axis through `centre` along `axis` (the way out of the part) that goes all the way round the
+/// crest's circle of `radius` at `centre` with one rim, the other rim further out along the axis,
+/// wider in a `bore`, narrower on a shaft. The matches are within a millionth of the radius. A
+/// cone that covers only part of the circle (the rest milled flat, say) is none. Its outer rim
+/// lies on a flat face when it too goes all the way round and the one other face along it is a
+/// plane square to the axis facing out along it (with air beyond it); that face stays flat out
+/// to the radius of the coaxial circle bounding it further out (a counterbore's wall), or
+/// without limit when it has none (the end of the part).
+pub fn end_opening(b: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<solidcraft_kernel_api::EndOpening> {
+    use std::f64::consts::TAU;
+    if b.is_mesh() || !(centre.is_finite() && axis.is_finite() && radius.is_finite() && radius > 0.0) || crate::watch::cancelled() {
+        return None;
+    }
+    let k = axis.unit()?;
+    // How far a rim's circles may lie off it: the body's own tolerance, or the fit of the pieces a
+    // boolean leaves a rim in (a seam can leave one a few 1e-5 mm off its circle), by the face's
+    // radius and not the part's size.
+    let tol = b.tolerance().max(radius * 1e-4).max(1e-6);
+    // whether circle pieces of radius `r` span the whole way round. An arc of up to 4 `tol` may be
+    // missing (about 0.001 mm on an M5 hole), so on a coarse imported body (`tol` 0.05 mm) a slot
+    // narrower than about 0.2 mm through the cone still counts as the whole way round.
+    let full = |spans: f64, r: f64| spans >= TAU - 1e-6 - 4.0 * tol / r;
+    let parallel = |a: Vec3| cad_geom::vector::directions_aligned(a.into(), (*k).into(), 1.0 - 1e-9, true);
+    let along = |p: Vec3| cad_geom::vector::distance_along(p.into(), centre.into(), (*k).into());
+    let on_axis = |p: Vec3| p.dist(centre + *k * along(p)) <= tol;
+    // a circle square to the axis about it: how far along it lies, its radius, the angle it spans
+    let ring = |e: usize| crate::edge_circle(b, e).filter(|c| parallel(*c.axis) && on_axis(c.center)).map(|c| (along(c.center), c.radius, c.angle));
+    // the angle the edges `of` span in the circle `at` along the axis of `r` radius, and the edges
+    let circle_at = |of: &[usize], at: f64, r: f64| -> (f64, Vec<usize>) {
+        let found: Vec<(usize, f64)> = of
+            .iter()
+            .filter_map(|&e| ring(e).filter(|&(u, rr, _)| (u - at).abs() <= tol && (rr - r).abs() <= tol).map(|(_, _, angle)| (e, angle)))
+            .collect();
+        (found.iter().map(|f| f.1).sum(), found.into_iter().map(|f| f.0).collect())
+    };
+    for face in 0..b.face_count() {
+        // cheap first: only a cone about this axis is read further
+        let Some(crate::FaceSurface::Cone { apex, axis: cone_axis, half_angle }) = crate::face_surface(b, face) else { continue };
+        if !parallel(*cone_axis) || !on_axis(apex) {
+            continue;
+        }
+        let Some((cone, half)) = crate::cone_face(b, face) else { continue };
+        let rim = |s: f64| (along(cone.axis_point + *cone.axis * s), s * half.det_tan());
+        let rims = [rim(cone.start), rim(cone.end)];
+        for (here, far) in [(rims[0], rims[1]), (rims[1], rims[0])] {
+            let opens = if bore { far.1 > here.1 + tol } else { far.1 < here.1 - tol };
+            if here.0.abs() > tol || (here.1 - radius).abs() > tol || far.0 <= tol || !opens {
+                continue;
+            }
+            // the faces of this one cone (a cone may be held as several faces, split along its
+            // seam), and their edges
+            let same: Vec<usize> = (0..b.face_count())
+                .filter(|&g| {
+                    matches!(crate::face_surface(b, g), Some(crate::FaceSurface::Cone { apex: a, axis: x, half_angle: h })
+                        if parallel(*x) && on_axis(a) && (h - half_angle).abs() < 1e-9 && (along(a) - along(apex)).abs() <= tol)
+                })
+                .collect();
+            let mut edges: Vec<usize> = same.iter().flat_map(|&g| crate::face_edge_indices(b, g)).collect();
+            edges.sort_unstable();
+            edges.dedup();
+            // the whole way round the crest's circle
+            if !full(circle_at(&edges, here.0, here.1).0, here.1) {
+                continue;
+            }
+            let (rise, rim_radius) = far;
+            let slope = (far.1 - here.1).abs() / rise;
+            // the outer rim's edges, and the faces other than the cone's along them
+            let flat_to = (|| {
+                let (spans, outer) = circle_at(&edges, rise, rim_radius);
+                if !full(spans, rim_radius) {
+                    return None;
+                }
+                let mut flats: Vec<usize> = Vec::new();
+                for &edge in &outer {
+                    let mut beside = (0..b.face_count()).filter(|&g| !same.contains(&g) && crate::face_edge_indices(b, g).contains(&edge));
+                    let g = beside.next().filter(|_| beside.next().is_none())?;
+                    if !flats.contains(&g) {
+                        flats.push(g);
+                    }
+                }
+                // out to the coaxial circle bounding them further out, if any
+                let mut reach = f64::INFINITY;
+                for &flat in &flats {
+                    let crate::FaceSurface::Plane { normal, point } = crate::face_surface(b, flat)? else { return None };
+                    if !(parallel(*normal)
+                        && cad_geom::vector::directions_aligned((*normal).into(), (*k).into(), 0.0, false)
+                        && (along(point) - rise).abs() <= tol)
+                    {
+                        return None;
+                    }
+                    for other in crate::face_edge_indices(b, flat) {
+                        if let Some((_, r, _)) = ring(other).filter(|&(u, r, _)| (u - rise).abs() <= tol && r > rim_radius + tol) {
+                            reach = reach.min(r);
+                        }
+                    }
+                }
+                (!flats.is_empty()).then_some(reach)
+            })();
+            return Some(solidcraft_kernel_api::EndOpening { rise, rim_radius, slope, flat_to });
+        }
+    }
+    None
+}
+
 /// The cylindrical face whose axial end is centred at `p`, the nearest when several are.
 /// The ends are the extrema of the face's trimmed boundary projected onto the cylinder axis.
 pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
@@ -1104,26 +1318,4 @@ pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
         }
     }
     best.map(|(_, c)| c).filter(|_| !crate::watch::cancelled())
-}
-
-/// The extent along its axis of a cylindrical face of a tessellated body, and its side as the
-/// mesh's normals have it.
-fn cylinder_extent(mesh: &Mesh, face: u32, axis: UnitVec3, ap: Vec3, r: f64) -> CylinderFace {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    let mut inward = 0.0;
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        if *f != face {
-            continue;
-        }
-        for k in t {
-            let (Some(q), Some(n)) = (mesh.positions.get(*k as usize), mesh.normals.get(*k as usize)) else { continue };
-            let s = (*q - ap).dot(axis);
-            lo = lo.min(s);
-            hi = hi.max(s);
-            let radial = *q - ap - axis * s;
-            inward += n.dot(radial);
-        }
-    }
-    CylinderFace { axis_point: ap, axis, radius: r, start: lo, end: hi, internal: inward < 0.0 }
 }

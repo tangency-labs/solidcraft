@@ -139,6 +139,48 @@ fn reduction_refusal_identifies_the_original_uncertain_triangle() {
     assert!(state.body("Mesh Reduced").is_none());
 }
 
+/// #36617: two cubes that share one edge can't be reduced. The refusal says how many edges are at
+/// fault and where, not only that there is one.
+#[test]
+fn reduction_refused_over_bad_edges_counts_them_and_names_the_first() {
+    let mut stl = String::from("solid cubes\n");
+    for corner in [[0.0, 0.0, 0.0], [40.0, 40.0, 0.0]] {
+        // Each face from its corner and its two directions, outward, as 4 x 4 squares.
+        for (at, u, v) in [
+            ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 40.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 40.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([40.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ] {
+            for (i, j) in (0..16).map(|k| (f64::from(k % 4) * 10.0, f64::from(k / 4) * 10.0)) {
+                let p = |a: f64, b: f64| -> [f64; 3] { std::array::from_fn(|k| corner[k] + at[k] + u[k] * a + v[k] * b) };
+                let [a, b, c, d] = [p(i, j), p(i + 10.0, j), p(i + 10.0, j + 10.0), p(i, j + 10.0)];
+                for triangle in [[a, b, c], [a, c, d]] {
+                    stl += "facet normal 0 0 0\nouter loop\n";
+                    for [x, y, z] in triangle {
+                        stl += &format!("vertex {x} {y} {z}\n");
+                    }
+                    stl += "endloop\nendfacet\n";
+                }
+            }
+        }
+    }
+    stl += "endsolid cubes\n";
+    let path = std::env::temp_dir().join(format!("solidcraft-reduce-bad-edges-{}.stl", std::process::id()));
+    std::fs::write(&path, stl).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Cubes"}));
+    std::fs::remove_file(path).unwrap();
+    s.active_component = inserted["component"].as_u64().unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let error = s.execute("mesh.reduce", &json!({"body": body, "triangle_count": 200})).unwrap_err().to_string();
+    assert!(error.contains("4 edges belong to more than two triangles; the first runs from (40, 40, "), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn reduction_uses_source_component_and_its_placements() {
     let path = std::env::temp_dir().join(format!("solidcraft-reduce-placed-{}.stl", std::process::id()));
@@ -402,6 +444,241 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     }
 }
 
+/// A closed 30 x 20 x 10 mm box whose edge `y = 0, z = 10` the top splits at x = 6 and 12 and the
+/// front at x = 18 and 24, the sides joined by four zero-area facets. It converts to the box, 6000
+/// mm3 and six planes, with Repair mesh first and without (#38555).
+#[test]
+fn a_box_with_a_strip_of_zero_area_facets_converts_with_and_without_repair() {
+    for repair in [false, true] {
+        let mut doc = Document::default();
+        // The eight corners, then x = 6, 12, 18 and 24 along the split edge.
+        let positions = vec![
+            0., 0., 0., 30., 0., 0., 30., 20., 0., 0., 20., 0., 0., 0., 10., 30., 0., 10., 30., 20., 10., 0., 20., 10., 6., 0., 10., 12., 0., 10.,
+            18., 0., 10., 24., 0., 10.,
+        ];
+        let triangles = vec![
+            0, 3, 2, 0, 2, 1, 4, 6, 7, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7, 0, 1, 5, 0, 5, 11, 0, 11, 10, 0, 10, 4, 6, 4, 8, 6, 8,
+            9, 6, 9, 5, 4, 10, 8, 8, 10, 11, 8, 11, 9, 9, 11, 5,
+        ];
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "strip-box.stl".into(),
+                meshes: vec![MeshData {
+                    name: "Mesh".into(),
+                    positions: positions.into(),
+                    triangles: triangles.into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh(), "repair {repair}");
+        assert!(solid.validity().is_empty(), "repair {repair}");
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "repair {repair}");
+        assert!((measurement.volume - 6000.).abs() < 1e-6, "repair {repair}: {}", measurement.volume);
+    }
+}
+
+/// A mesh body "Mesh" of `facets`, each given by its corners, as an STL file of them reads: the
+/// coordinates to single precision, and the corners numbered where they first come.
+fn mesh_of_facets(facets: &[[[f64; 3]; 3]]) -> Session {
+    let mut corners: Vec<[f64; 3]> = Vec::new();
+    let mut triangles = Vec::new();
+    for corner in facets.iter().flatten().map(|corner| corner.map(|c| f64::from(c as f32))) {
+        let at = corners.iter().position(|c| *c == corner).unwrap_or_else(|| {
+            corners.push(corner);
+            corners.len() - 1
+        });
+        triangles.push(u32::try_from(at).unwrap());
+    }
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-facets.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: corners.into_iter().flatten().collect(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// A closed 30 x 20 x 10 mm box whose edge `y = 20, z = 10` the top splits at x = 4.35, 13.8,
+/// 16.95 and 27.45 and the back at x = 4.35, 4.8 and 13.5: the two sides share the split point at
+/// 4.35, so the stretch from 0 to it has four facets, two of them of no area. The repair takes the
+/// two with area off it and fills the hole with a notch, the tetrahedron of that stretch,
+/// `(15, 10, 10)` and `(30, 20, 0)`. The order of the facets matters.
+const BOX_THE_REPAIR_NOTCHES: [[[f64; 3]; 3]; 28] = [
+    [[13.8, 20., 10.], [0., 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 10.], [13.5, 20., 10.], [4.8, 20., 10.]],
+    [[30., 20., 0.], [0., 20., 0.], [0., 20., 10.]],
+    [[0., 0., 0.], [30., 0., 0.], [30., 0., 10.]],
+    [[15., 10., 10.], [13.8, 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 0.], [13.5, 20., 10.], [30., 20., 10.]],
+    [[16.95, 20., 10.], [0., 20., 10.], [13.8, 20., 10.]],
+    [[0., 20., 0.], [0., 0., 10.], [0., 20., 10.]],
+    [[27.45, 20., 10.], [0., 20., 10.], [16.95, 20., 10.]],
+    [[15., 10., 10.], [0., 20., 10.], [0., 0., 10.]],
+    [[30., 0., 0.], [30., 20., 10.], [30., 0., 10.]],
+    [[15., 10., 10.], [16.95, 20., 10.], [13.8, 20., 10.]],
+    [[15., 10., 10.], [30., 20., 10.], [27.45, 20., 10.]],
+    [[15., 10., 10.], [0., 0., 10.], [30., 0., 10.]],
+    [[15., 10., 10.], [30., 0., 10.], [30., 20., 10.]],
+    [[0., 0., 0.], [30., 0., 10.], [0., 0., 10.]],
+    [[30., 0., 0.], [30., 20., 0.], [30., 20., 10.]],
+    [[0., 0., 0.], [0., 20., 0.], [30., 20., 0.]],
+    [[30., 20., 0.], [0., 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 0.], [4.8, 20., 10.], [13.5, 20., 10.]],
+    [[27.45, 20., 10.], [4.35, 20., 10.], [0., 20., 10.]],
+    [[0., 20., 0.], [0., 0., 0.], [0., 0., 10.]],
+    [[15., 10., 10.], [4.35, 20., 10.], [0., 20., 10.]],
+    [[15., 10., 10.], [27.45, 20., 10.], [16.95, 20., 10.]],
+    [[30., 20., 10.], [4.8, 20., 10.], [27.45, 20., 10.]],
+    [[30., 20., 0.], [4.35, 20., 10.], [4.8, 20., 10.]],
+    [[27.45, 20., 10.], [4.8, 20., 10.], [4.35, 20., 10.]],
+    [[0., 0., 0.], [30., 20., 0.], [30., 0., 0.]],
+];
+
+/// The solid "Mesh" of `s` is the closed 30 x 20 x 10 mm box: 6000 mm3 on six planes.
+fn assert_box_of_6000(s: &Session, case: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}: {:?}", s.model.results);
+    let state = s.model.state();
+    let solid = &state.body("Mesh").unwrap().body;
+    assert!(!solid.is_mesh(), "{case}");
+    assert!(solid.validity().is_empty(), "{case}");
+    assert_eq!(solid.face_count(), 6, "{case}");
+    let measurement = solidcraft_kernel::measure(solid).unwrap();
+    assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "{case}");
+    assert!((measurement.volume - 6000.).abs() < 1e-6, "{case}: {}", measurement.volume);
+}
+
+/// #38555: the repair cuts a notch of 1/3 x (4.35 x 10 / 2) x 10 = 72.5 mm3 into this box and the
+/// repaired mesh is refused for its open edges, so the mesh is converted as it was given: the
+/// whole box, 30 x 20 x 10 = 6000 mm3, as without the repair, never 5927.5 mm3 on nine faces, and
+/// the step says that the repair was not used (#40802). Reopened, the saved step gives the same.
+#[test]
+fn a_box_the_repair_would_notch_converts_whole_with_and_without_repair() {
+    for repair in [false, true] {
+        let mut s = mesh_of_facets(&BOX_THE_REPAIR_NOTCHES);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+        let cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        for (s, case) in [(&s, "converted"), (&cold, "reopened")] {
+            assert_box_of_6000(s, &format!("repair {repair}, {case}"));
+            let said = s.model.results.last().unwrap().warning.as_deref();
+            let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
+            assert_eq!(said, repair.then_some(without), "repair {repair}, {case}");
+        }
+    }
+}
+
+/// The twelve facets of the box from `lo` to `hi`, turned outward.
+fn box_facets(lo: [f64; 3], hi: [f64; 3]) -> Vec<[[f64; 3]; 3]> {
+    let at = |x: usize, y: usize, z: usize| [[lo[0], hi[0]][x], [lo[1], hi[1]][y], [lo[2], hi[2]][z]];
+    let [a, b, c, d] = [at(0, 0, 0), at(1, 0, 0), at(1, 1, 0), at(0, 1, 0)];
+    let [e, f, g, h] = [at(0, 0, 1), at(1, 0, 1), at(1, 1, 1), at(0, 1, 1)];
+    let sides = [[a, d, c, b], [e, f, g, h], [a, b, f, e], [b, c, g, f], [c, d, h, g], [d, a, e, h]];
+    sides.iter().flat_map(|[p, q, r, s]| [[*p, *q, *r], [*p, *r, *s]]).collect()
+}
+
+/// The box the repair notches with an 8 x 8 mm post through it, 5 mm out of both sides: 6000 mm3
+/// and 1280 mm3, which share 640 mm3. The step says that the repair was not used, and with it what
+/// became of the overlap: united, 6640 mm3, there is nothing more to say; a design from before
+/// parts were united keeps 7280 mm3 and says so; and 256 loose cubes of 1 mm3 are more parts than
+/// are united, so 7536 mm3 may be too high.
+#[test]
+fn a_conversion_without_the_repair_also_says_what_became_of_overlapping_parts() {
+    let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
+    let kept = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
+    let left = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
+    for (older, cubes, volume, said) in
+        [(false, 0, 6640., without.to_string()), (true, 0, 7280., format!("{without} {kept}")), (false, 256, 7536., format!("{without} {left}"))]
+    {
+        let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
+        facets.extend(box_facets([3., 4., -5.], [11., 12., 15.]));
+        for i in 0..cubes {
+            let [x, y] = [f64::from(i % 16) * 3., 40. + f64::from(i / 16) * 3.];
+            facets.extend(box_facets([x, y, 0.], [x + 1., y + 1., 1.]));
+        }
+        let mut doc = (*mesh_of_facets(&facets).doc).clone();
+        let convert = json!({"type": "mesh_convert", "body": "Mesh", "tolerance": "0.05 mm", "repair": true, "parts_apart": older});
+        doc.add_feature(serde_json::from_value(convert).unwrap(), None).unwrap();
+        let s = Session::new(doc);
+        let result = s.model.results.last().unwrap();
+        assert!(result.error.is_none(), "older {older}, {cubes} cubes: {:?}", result.error);
+        assert_eq!(result.warning.as_deref(), Some(said.as_str()), "older {older}, {cubes} cubes");
+        let got = solidcraft_kernel::measure(&s.model.state().body("Mesh").unwrap().body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "older {older}, {cubes} cubes: {got} of {volume}");
+    }
+}
+
+/// The repaired mesh is still the one converted where it converts: a 30 x 20 x 10 mm box, 6000 mm3
+/// on six planes, whose edge `y = 0, z = 10` the top splits at x = 10 and the front at x = 20, with
+/// two facets of no area between them and a facet of its bottom given twice. As given it is
+/// refused for the doubled facet, so only the repaired mesh can give the box.
+#[test]
+fn a_repaired_mesh_that_converts_is_the_one_converted() {
+    let [a, b, c, d] = [[0., 0., 0.], [30., 0., 0.], [30., 20., 0.], [0., 20., 0.]];
+    let [e, f, g, h] = [[0., 0., 10.], [30., 0., 10.], [30., 20., 10.], [0., 20., 10.]];
+    let (top, front) = ([10., 0., 10.], [20., 0., 10.]);
+    let facets = [
+        [a, d, c],
+        [a, c, b],
+        [e, g, h],
+        [g, e, top],
+        [g, top, f],
+        [b, c, g],
+        [b, g, f],
+        [c, d, h],
+        [c, h, g],
+        [d, a, e],
+        [d, e, h],
+        [a, b, f],
+        [a, f, front],
+        [a, front, e],
+        [e, front, top],
+        [top, front, f],
+        [a, c, b],
+    ];
+    let mut s = mesh_of_facets(&facets);
+    assert!(s.execute("mesh.convert", &json!({"body": "Mesh"})).is_err(), "the doubled facet is refused as given");
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert_box_of_6000(&s, "repaired");
+    assert_eq!(s.model.results.last().unwrap().warning, None, "the repair was used");
+}
+
+/// The box the repair notches, with a facet of its bottom given twice. The repair drops the second
+/// copy, which leaves that box, so the repaired mesh is refused for its open edges; the mesh as
+/// given is refused too, for the three edges of the doubled facet, which three facets share. The
+/// refusal is the repaired mesh's: it counts open edges, and the given mesh has none.
+#[test]
+fn a_mesh_refused_repaired_and_as_given_keeps_the_repaired_refusal() {
+    let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
+    facets.push(facets[27]);
+    let mut s = mesh_of_facets(&facets);
+    let before = s.doc.to_json();
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "repair": true})).unwrap_err().to_string();
+    assert!(refused.contains("mesh must be closed") && refused.contains("open edges"), "{refused}");
+    assert!(!refused.contains("found 0 open edges"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
+    let as_given = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(as_given.contains("found 0 open edges, 3 non-manifold edges"), "{as_given}");
+}
+
 /// A 10 x 20 x 30 mm box mesh with its top missing, one side facet given twice and a stray
 /// facet beside it: what downloaded STL files often look like (#22922).
 fn damaged_box() -> Session {
@@ -429,6 +706,32 @@ fn damaged_box() -> Session {
     )
     .unwrap();
     Session::new(doc)
+}
+
+/// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
+/// mesh cannot close it either, so the refusal does not send the user to that option: it is
+/// refused unchanged, and the repair on is refused too.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
+    let mut doc = Document::default();
+    let positions = vec![0., 0., 0., 10., 0., 0., 10., 10., 0., 0., 10., 0.];
+    let triangles = vec![0, 1, 2, 0, 2, 3];
+    let mesh = MeshData {
+        name: "Sheet".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(FeatureKind::MeshImport { file: "public-safe-sheet.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Sheet", "method": method})).unwrap_err().to_string();
+        assert!(!refused.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {refused}");
+    }
+    assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
 }
 
 /// The `repair` field the Convert Mesh feature is saved with, if any.
@@ -480,6 +783,37 @@ fn repair_mesh_first_converts_a_damaged_mesh_that_is_refused_without_it() {
     check(&mut cold);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// T-3005: an open mesh refused with Repair mesh first off names that option, by either method,
+/// since it is what closes the mesh and drops repeated facets; the refusal itself is kept. With the option on
+/// the same mesh converts, so the hint points at a step that works.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method})).unwrap_err().to_string();
+        let hint =
+            "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+        let why = refused.strip_suffix(hint).unwrap_or_else(|| panic!("{method}: the hint ends the refusal: {refused}"));
+        assert!(why.contains("edge"), "the refusal's own reason is kept, {method}: {refused}");
+    }
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
+}
+
+/// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
+/// a zero tolerance, which Repair mesh cannot fix, keeps its message as it was, by either method.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_refused_for_its_tolerance_does_not_name_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method, "tolerance": 0})).unwrap_err().to_string();
+        assert!(refused.contains("tolerance"), "refused for the tolerance, {method}: {refused}");
+        assert!(!refused.contains("Repair mesh first"), "no hint for a tolerance refusal, {method}: {refused}");
+    }
 }
 
 /// Repair mesh first and the Reconstruct method together: the damaged box is repaired, then
@@ -613,6 +947,41 @@ fn convert_without_body_or_selection_is_refused() {
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
 }
 
+/// #34127: Convert Mesh on a body that is not a mesh names it and what it is, and changes
+/// nothing: a body it has already converted (which keeps the mesh body's name), a solid, a
+/// surface, and a full turn of a closed profile, which closes and is still a surface. Reduce Mesh
+/// names it the same way.
+#[test]
+fn convert_of_a_body_that_is_not_a_mesh_names_it_and_what_it_is() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "tolerance": "0.01 mm"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sheet sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Sheet sketch", "body_name": "Sheet"}));
+    // A full turn of a closed profile: its shells close, and it is still a surface body.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [210, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring sketch", "axis": "Z", "body_name": "Ring"}));
+    assert!(s.model.state().body("Ring").is_some_and(|b| b.is_closed_sheet()), "the full turn is a closed surface body");
+    let before = s.doc.to_json();
+    for (command, body, says) in [
+        ("mesh.convert", "Mesh", "`Mesh` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Block", "`Block` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Sheet", "`Sheet` is already a surface body: there is nothing to convert"),
+        ("mesh.convert", "Ring", "`Ring` is already a surface body: there is nothing to convert"),
+        ("mesh.reduce", "Block", "`Block` is a solid body, not a mesh body"),
+        ("mesh.reduce", "Ring", "`Ring` is a surface body, not a mesh body"),
+    ] {
+        let params = if command == "mesh.reduce" { json!({"body": body, "percentage": 50}) } else { json!({"body": body}) };
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(says), "{command} {body}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command} {body}");
+    }
+}
+
 #[test]
 fn an_explicit_body_wins_over_the_selection() {
     let mut s = imported_box();
@@ -682,6 +1051,265 @@ fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
     assert!(s.model.state().bodies[0].body.is_mesh());
 }
 
+/// #38298: two balls joined, or one cut out of the other, come back from their STL as the part, whichever way the
+/// balls lie from each other. About x each ball came back as the small cap on the other side of its rim, the part the
+/// balls share, 421.95 mm³ of 3159.47.
+///
+/// Balls of radius R and r whose centres are d apart meet in a circle a = (d² + R² - r²) / 2d from the first centre.
+/// They share the first one's cap past it, R - a high, and the second one's, r - (d - a) high; a cap h high of a ball
+/// of radius q is π h² (3q - h) / 3.
+/// - R 8, r 7, d 8.5: a = 87.25/17 = 5.13235, caps 2.86765 and 3.63235 high, 181.98 + 239.96 = 421.95 shared, and
+///   the balls' 2144.66 + 1436.76 less that is 3159.47.
+/// - R 10, r 6, d 12: a = 208/24 = 8.66667, caps 4/3 and 8/3 high, 53.37 + 114.19 = 167.55 shared, so 4926.02 joined
+///   and 4021.24 with the small ball cut out.
+///
+/// The mesh's corners are on the balls, so the balls fitted to them are the part's own: the solid is nearer the
+/// formula than the mesh, whose facets cut the balls' bulge off.
+#[test]
+fn reconstruct_keeps_each_balls_side_of_the_rim_two_balls_share() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let (along_x, along_z, slanted) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [h, 0.0, h]);
+    let cases = [
+        ("joined along x", 8.0, 7.0, 8.5, along_x, "join", 3159.47),
+        ("joined along z", 8.0, 7.0, 8.5, along_z, "join", 3159.47),
+        ("joined on a slant", 10.0, 6.0, 12.0, slanted, "join", 4926.02),
+        ("cut along x", 10.0, 6.0, 12.0, along_x, "cut", 4021.24),
+        ("cut along z", 10.0, 6.0, 12.0, along_z, "cut", 4021.24),
+    ];
+    for (k, (case, big, small, apart, way, operation, by_hand)) in cases.into_iter().enumerate() {
+        let cap = |q: f64, h: f64| PI * h * h * (3.0 * q - h) / 3.0;
+        let ball = |q: f64| 4.0 / 3.0 * PI * q * q * q;
+        let a = (apart * apart + big * big - small * small) / (2.0 * apart);
+        let shared = cap(big, big - a) + cap(small, small - (apart - a));
+        let exact = ball(big) - shared + if operation == "join" { ball(small) } else { 0.0 };
+        assert!((exact - by_hand).abs() < 0.01, "{case}: {exact}");
+
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": big, "operation": "new", "body_name": "Balls"}));
+        run(&mut s, "solid.sphere", json!({"center": way.map(|c| c * apart), "radius": small, "operation": operation}));
+        let path = std::env::temp_dir().join(format!("solidcraft-mesh-two-balls-{}-{k}.stl", std::process::id()));
+        run(&mut s, "file.save_mesh", json!({"path": path}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        let name = s.model.state().bodies[0].name.clone();
+        let mesh = volume(&mut s);
+        assert!((mesh - exact).abs() < 0.02 * exact, "{case}: the mesh has {mesh} of {exact}");
+        run(&mut s, "mesh.convert", json!({"body": name, "tolerance": "0.01 mm", "method": "reconstruct"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.bodies[0].body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "{case}");
+            assert_eq!(solidcraft_kernel::measure(solid).unwrap().merged.face_types.get("sphere"), Some(&2), "{case}");
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < (mesh - exact).abs(), "{case}: {got} against {exact}, the mesh {mesh}");
+    }
+}
+
+/// `n` points round z at `radius` and height `z`, the first along x.
+#[cfg(feature = "mesh-convert")]
+fn ring(n: usize, radius: f64, z: f64) -> Vec<[f64; 3]> {
+    (0..n)
+        .map(|i| {
+            let (sin, cos) = (std::f64::consts::TAU * i as f64 / n as f64).det_sin_cos();
+            [radius * cos, radius * sin, z]
+        })
+        .collect()
+}
+
+/// The facets of the side between two rings of as many points, facing out, or in for a hole.
+#[cfg(feature = "mesh-convert")]
+fn side(low: &[[f64; 3]], high: &[[f64; 3]], hole: bool) -> Vec<[[f64; 3]; 3]> {
+    let n = low.len();
+    let quads = (0..n).map(|i| (i, (i + 1) % n));
+    let facets = quads.flat_map(|(i, j)| [[low[i], low[j], high[j]], [low[i], high[j], high[i]]]);
+    facets.map(|[a, b, c]| if hole { [a, c, b] } else { [a, b, c] }).collect()
+}
+
+/// The facets of the flat face between two rings at one height, or inside `outer` alone, facing up or down.
+#[cfg(feature = "mesh-convert")]
+fn flat(outer: &[[f64; 3]], inner: &[[f64; 3]], up: bool) -> Vec<[[f64; 3]; 3]> {
+    let (n, m) = (outer.len(), inner.len());
+    let (mut i, mut j) = (0, 0);
+    let mut facets = Vec::new();
+    while i < n || j < m {
+        // on along the ring that is behind
+        if j < m && (i == n || (j + 1) * n <= (i + 1) * m) {
+            facets.push([outer[i % n], inner[(j + 1) % m], inner[j]]);
+            j += 1;
+        } else {
+            let from = inner.get(j % m.max(1)).copied().unwrap_or([0.0, 0.0, outer[0][2]]);
+            facets.push([outer[i], outer[(i + 1) % n], from]);
+            i += 1;
+        }
+    }
+    facets.into_iter().map(|[a, b, c]| if up { [a, b, c] } else { [a, c, b] }).collect()
+}
+
+/// The solid Reconstruct makes of `facets` at 0.05 mm: its planes, its cylinders, all its faces and its volume. It is
+/// valid, and nothing is said.
+#[cfg(feature = "mesh-convert")]
+fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, f64) {
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    let mut triangles: Vec<u32> = Vec::new();
+    for p in facets.iter().flatten() {
+        let at = points.iter().position(|q| q == p).unwrap_or(points.len());
+        if at == points.len() {
+            points.push(*p);
+        }
+        triangles.push(at as u32);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: points.concat().into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "part.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{case}: {notes:?}");
+    let faces = {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh() && solid.validity().is_empty(), "{case}");
+        solidcraft_kernel::measure(solid).unwrap().merged.face_types
+    };
+    let of = |kind: &str| faces.get(kind).copied().unwrap_or(0);
+    (of("plane"), of("cylinder"), faces.values().sum(), volume(&mut s))
+}
+
+/// #39246: the corners of a nut's flats are on a cylinder about its bore, which was made of them: a washer. The same
+/// of a square plate under a round shaft, and of a hexagon socket in a round body.
+///
+/// A regular prism of `k` flats, `r` from its axis to its corners, has an end of `k r² sin(2π / k) / 2`.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_the_flats_round_a_bore_or_a_shaft() {
+    let prism = |k: usize, r: f64| 0.5 * k as f64 * r * r * (std::f64::consts::TAU / k as f64).det_sin_cos().0;
+    let circle = |r: f64| PI * r * r;
+    for k in [3, 4, 6, 8] {
+        // corners 10 from the axis, 8 high, and a bore or a shaft (12 high) of radius 4 in 24 steps
+        let (low, high) = (ring(k, 10.0, 0.0), ring(k, 10.0, 8.0));
+        let (bore, top) = (ring(24, 4.0, 0.0), ring(24, 4.0, 8.0));
+        let nut = [side(&low, &high, false), side(&bore, &top, true), flat(&low, &bore, false), flat(&high, &top, true)].concat();
+        let (planes, cylinders, faces, got) = reconstructed(&nut, &format!("nut of {k}"));
+        assert_eq!((planes, cylinders, faces), (k + 2, 1, k + 3), "nut of {k}");
+        let exact = (prism(k, 10.0) - circle(4.0)) * 8.0;
+        assert!((got - exact).abs() < 0.01, "nut of {k}: {got} against {exact}");
+
+        let end = ring(24, 4.0, 20.0);
+        let shaft = [side(&low, &high, false), flat(&low, &[], false), flat(&high, &top, true), side(&top, &end, false), flat(&end, &[], true)];
+        let (planes, cylinders, faces, got) = reconstructed(&shaft.concat(), &format!("shaft on {k}"));
+        assert_eq!((planes, cylinders, faces), (k + 3, 1, k + 4), "shaft on {k}");
+        let exact = prism(k, 10.0) * 8.0 + circle(4.0) * 12.0;
+        assert!((got - exact).abs() < 0.01, "shaft on {k}: {got} against {exact}");
+    }
+    // a square plate 10 thick under a shaft with a chamfer at its end, which is one patch with the shaft for a while:
+    // no cylinder tells yet how finely the part is meshed, only its circles do
+    let (low, high) = (ring(4, 18.76 * 2f64.sqrt(), 0.0), ring(4, 18.76 * 2f64.sqrt(), 10.0));
+    let [foot, rim, end] = [(14.4317, 10.0), (14.4317, 69.2775), (12.5507, 71.1585)].map(|(r, z)| ring(32, r, z));
+    let sides = [side(&low, &high, false), side(&foot, &rim, false), side(&rim, &end, false)].concat();
+    let part = [sides, flat(&low, &[], false), flat(&high, &foot, true), flat(&end, &[], true)].concat();
+    let (planes, cylinders, faces, got) = reconstructed(&part, "chamfered shaft on a plate");
+    assert_eq!((planes, cylinders, faces), (7, 1, 9), "chamfered shaft on a plate");
+    let (r, q) = (14.4317, 12.5507);
+    let exact = 4.0 * 18.76 * 18.76 * 10.0 + circle(r) * 59.2775 + PI * 1.881 * (r * r + r * q + q * q) / 3.0;
+    assert!((got - exact).abs() < 0.5, "chamfered shaft on a plate: {got} against {exact}");
+    let (low, high) = (ring(48, 10.0, 0.0), ring(48, 10.0, 8.0));
+    let (socket, top) = (ring(6, 4.0, 0.0), ring(6, 4.0, 8.0));
+    let body = [side(&low, &high, false), side(&socket, &top, true), flat(&low, &socket, false), flat(&high, &top, true)].concat();
+    let (planes, cylinders, faces, got) = reconstructed(&body, "socket");
+    assert_eq!((planes, cylinders, faces), (8, 1, 9), "socket");
+    let exact = (circle(10.0) - prism(6, 4.0)) * 8.0;
+    assert!((got - exact).abs() < 0.01, "socket: {got} against {exact}");
+}
+
+/// A washer meshed coarsely is still a washer: 12 steps round both its circles, or one chord height for both, which
+/// gives the smaller one fewer steps (0.137 mm at 24 of radius 16, 0.152 at 8 of radius 2), or a least chord length, as
+/// OpenSCAD's own settings have it (12 degrees, 2 mm): 30 steps of radius 14.4, 3.01 mm each, and 8 of radius 2.5, 1.91
+/// mm each, which stand 0.190 mm off where the outer ones stand 0.079 off.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_a_coarse_washer_as_round() {
+    for (n, outer, m, inner) in [(12, 10.0, 12, 4.0), (24, 16.0, 8, 2.0), (30, 14.4, 8, 2.5)] {
+        let (low, high) = (ring(n, outer, 0.0), ring(n, outer, 8.0));
+        let (bore, top) = (ring(m, inner, 0.0), ring(m, inner, 8.0));
+        let washer = [side(&low, &high, false), side(&bore, &top, true), flat(&low, &bore, false), flat(&high, &top, true)].concat();
+        let (planes, cylinders, faces, got) = reconstructed(&washer, &format!("{n} and {m} steps"));
+        assert_eq!((planes, cylinders, faces), (2, 2, 4), "{n} and {m} steps");
+        let exact = PI * (outer * outer - inner * inner) * 8.0;
+        assert!((got - exact).abs() < 0.01, "{n} and {m} steps: {got} against {exact}");
+    }
+}
+
+/// `reconstruct-nut-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the hexagon nut above converted
+/// with Reconstruct. 0.70.0 made it a washer, `π (10² - 4²) 8` = 2111.15 mm³ where the nut has 1676.34. Opened, it is
+/// shown as saved and said to come out differently; undo shows the rebuild, with its flats.
+#[test]
+fn a_nut_0_70_0_converted_to_a_washer_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-nut-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 2111.15).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 2111.15).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 1676.34).abs() < 0.01, "rebuilt: {got}");
+}
+
+/// `reconstruct-two-balls-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the STL of balls of
+/// radius 8 and 7 joined 8.5 apart along x, converted with Reconstruct. 0.70.0 kept the part the balls share, 421.95
+/// mm³ where the joined balls have 3159.47 (worked out above). Opened, it is shown as saved and said to come out
+/// differently; undo shows the rebuild, with both balls.
+#[test]
+fn a_reconstruct_0_70_0_saved_as_the_small_part_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-two-balls-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 421.95).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Balls") && said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 421.95).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 3159.47).abs() < 0.01, "rebuilt: {got}");
+}
+
+/// `reconstruct-ball-and-round-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the STL of the shaft
+/// with a ball's zone and a round that
+/// `the_edge_of_a_ball_and_a_round_is_on_the_right_one_of_their_two_circles` (mesh fit) describes, converted with
+/// Reconstruct at 0.05 mm. By hand it has 11032.89 mm³. 0.73.0 put the edge between ball and round on the smaller of the
+/// two circles they meet in, 1.28 % too little (#35873). Opened, it is shown as saved and said to come out differently;
+/// undo shows the rebuild, with the edge where the mesh has it.
+#[test]
+fn a_reconstruct_0_73_0_saved_with_the_edge_on_the_smaller_circle_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-ball-and-round-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 10891.465).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Shaft") && said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 10891.465).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 11035.131).abs() < 0.01, "rebuilt: {got}");
+}
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]
@@ -695,7 +1323,7 @@ fn stl_export_is_closed_where_faces_meet() {
     for name in ["BoxFillet", "CylHole"] {
         let body = &state.bodies.iter().find(|b| b.name == name).unwrap().body;
         let expected = solidcraft_kernel::measure(body).unwrap().volume;
-        for format in [solidcraft_io::Format::StlBinary, solidcraft_io::Format::StlAscii] {
+        for format in [solidcraft_io::Format::STL_BINARY, solidcraft_io::Format::STL_ASCII] {
             let bytes = solidcraft_io::export(&state, &[name.to_string()], format, name).unwrap();
             let tris = solidcraft_io::read_stl(&bytes).unwrap();
             let key = |p: [f32; 3]| p.map(f32::to_bits);
@@ -711,7 +1339,7 @@ fn stl_export_is_closed_where_faces_meet() {
             let p = |v: [f32; 3]| Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
             let v: f64 = tris.iter().map(|t| p(t[0]).dot(p(t[1]).cross(p(t[2]))) / 6.0).sum();
             assert!((v - expected).abs() <= expected * 1e-3, "{name} {format:?}: STL volume {v}, body {expected}");
-            let mf = solidcraft_io::export(&state, &[name.to_string()], solidcraft_io::Format::ThreeMf, name).unwrap();
+            let mf = solidcraft_io::export(&state, &[name.to_string()], solidcraft_io::Format::THREE_MF, name).unwrap();
             let (objs, _) = solidcraft_io::read_3mf(&mf).unwrap();
             assert_eq!(tris.len(), objs.iter().map(|o| o.triangles.len()).sum::<usize>(), "{name} {format:?}: STL and 3MF triangles");
         }
@@ -1646,6 +2274,51 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
+/// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
+#[test]
+fn open_points_a_material_library_at_its_obj() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-mtl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mtl = dir.join("plane.MTL");
+    std::fs::write(&mtl, b"# material library\nnewmtl Body1\nKd 0.8 0.2 0.2\n").unwrap();
+    let open = || {
+        let error = Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string();
+        assert!(error.contains("material library") && error.contains("OBJ model"), "{error}");
+        assert!(!error.contains("export STEP") && !error.contains("importer plugin"), "{error}");
+        error
+    };
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // A folder named like the model is not it.
+    let folder = dir.join("plane.obj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // Past such a folder, the model under the other case is found (where the file system tells
+    // the two names apart).
+    let upper = dir.join("plane.OBJ");
+    if !upper.exists() {
+        std::fs::write(&upper, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let error = open();
+        assert!(error.contains("Open plane.OBJ beside it instead"), "{error}");
+        std::fs::remove_file(&upper).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    let obj = dir.join("plane.obj");
+    std::fs::write(&obj, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let error = open();
+    assert!(error.contains("Open plane.obj beside it instead"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands and nothing is said of
+    // what lies beside it.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
+    assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #18465: a file of another CAD program (a zip as a `.f3d`, text as a `.x_t`) is not a design;
 /// Open says it does not open that kind of file, not what the design reader made of it. A design
 /// under its own extension keeps the reader's words, and a design under an odd name still opens.
@@ -1665,6 +2338,24 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
         assert!(error.contains(&format!("can't open .{ext} files")), "{error}");
         assert!(error.contains("export STEP") && error.contains("importer plugin") && error.contains("Preferences › Plugins"), "{error}");
     }
+    // #33751: of a file that is no design at all, the message ends at the advice, without what the
+    // design reader's first check (of embedded HDR images) made of it.
+    let html = &b"<!DOCTYPE html><html><body>x</body></html>"[..];
+    for (name, bytes) in [
+        ("page.html", html),
+        ("bom.html", b"\xef\xbb\xbf<html></html>"),
+        ("note.rtf", b"{\\rtf1 x}"),
+        ("empty.dat", b""),
+        ("binary.dat", b"\xff\xfe\x00\x01"),
+    ] {
+        let error = s.execute("doc.open", &json!({"path": write(name, bytes)})).unwrap_err().to_string();
+        assert!(error.contains("can't open .") && error.ends_with("(Preferences › Plugins)"), "{name}: {error}");
+    }
+    // A damaged design under another name still says what is wrong with it, and a DWG what to do.
+    let cut = s.execute("doc.open", &json!({"path": write("cut.bak", b"{\"format\": \"solidcraft/1\", ")})).unwrap_err().to_string();
+    assert!(cut.contains("can't open .bak files") && cut.contains("EOF while parsing"), "{cut}");
+    let dwg = s.execute("doc.open", &json!({"path": write("plan.bak2", b"AC1032\0\0\0\0")})).unwrap_err().to_string();
+    assert!(dwg.contains("this is a DWG file"), "{dwg}");
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
     for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
@@ -1772,6 +2463,122 @@ fn automatic_cut_names_convert_mesh_when_the_only_solid_is_hidden() {
     assert!(error.contains("Mesh is a mesh body") && error.contains("Convert Mesh"), "{error}");
 }
 
+/// #33717: a cut that names no body cuts sheet metal and leaves the mesh body beside it alone,
+/// shown or hidden. The sheet is 20 x 20 x 2.5 mm (1000 mm³) from x = 20; a cut over x 5..30,
+/// y 5..15 meets the mesh and takes 10 x 10 x 2.5 = 250 mm³ of the sheet, and a 4 mm hole takes
+/// π 2² x 2.5 = 10π. A cut that names the mesh too is still refused.
+#[test]
+fn automatic_cut_of_sheet_metal_keeps_the_mesh_beside_it() {
+    for hidden in [false, true] {
+        for hole in [false, true] {
+            let mut s = imported_box();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+            assert!(rel(body_volume(&mut s, "Plate"), 1000.0) < 1e-6);
+            cut_sketch(&mut s, [5.0, 5.0], [30.0, 15.0]);
+            if hidden {
+                run(&mut s, "browser.visibility", json!({"items": ["Mesh"], "visible": false}));
+            }
+            let before = s.doc.to_json();
+            let mut cut = json!({"sketch": "Cut", "distance": "-25 mm", "operation": "cut", "targets": ["Plate", "Mesh"]});
+            let error = s.execute("solid.extrude", &cut).unwrap_err().to_string();
+            assert!(error.contains("Mesh is a mesh body") && error.contains("Convert Mesh"), "{error}");
+            assert_eq!(s.doc.to_json(), before);
+            let left = if hole {
+                run(&mut s, "solid.hole", json!({"diameter": 4, "depth": 10, "position": [30, 10, 2.5], "direction": [0, 0, -1]}));
+                1000.0 - 10.0 * PI
+            } else {
+                cut["targets"] = json!([]);
+                cut["all_bodies_touched"] = json!(true);
+                run(&mut s, "solid.extrude", cut);
+                750.0
+            };
+            assert!(rel(body_volume(&mut s, "Plate"), left) < 1e-6, "hidden {hidden}, hole {hole}: {}", body_volume(&mut s, "Plate"));
+            assert!(rel(body_volume(&mut s, "Mesh"), 6000.0) < 1e-6);
+        }
+    }
+}
+
+/// #33717: an imported mesh is a component of its own. With that component active, a cut that
+/// names no body cuts the solid of the root, which it meets, and leaves the mesh alone, shown or
+/// hidden: 10 x 10 x 5 = 500 mm³ of the 4000 mm³ block for the sketched cut, 20 x 20 x 3 = 1200
+/// for the cut from its top face, π 2² x 10 = 40π for the hole through it. With no solid in the
+/// design the cut is refused, naming Convert Mesh.
+#[test]
+fn automatic_cut_from_the_components_own_mesh_cuts_the_solid_beside_it() {
+    let cuts = [
+        ("solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut", "all_bodies_touched": true}), 3500.0),
+        ("solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}), 3500.0),
+        ("solid.extrude", json!({"face": [30, 10, 10], "face_body": "Block", "distance": -3, "operation": "cut"}), 2800.0),
+        ("solid.extrude", json!({"faces": [[30, 10, 10]], "face_body": "Block", "distance": -3, "operation": "auto"}), 2800.0),
+        ("solid.hole", json!({"diameter": 4, "depth": 15, "position": [30, 10, 10], "direction": [0, 0, -1]}), 4000.0 - 40.0 * PI),
+    ];
+    for hidden in [false, true] {
+        for (command, params, left) in &cuts {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+            let (mesh, component) = insert_box_mesh(&mut s, "active");
+            run(&mut s, "component.activate", json!({"component": component}));
+            cut_sketch(&mut s, [5.0, 5.0], [30.0, 15.0]);
+            if hidden {
+                run(&mut s, "browser.visibility", json!({"items": [mesh], "visible": false}));
+            }
+            run(&mut s, command, params.clone());
+            let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+            for s in [&mut s, &mut reopened] {
+                let volume = body_volume(s, "Block");
+                assert!(rel(volume, *left) < 1e-6, "hidden {hidden}, {params}: {volume}");
+                assert!(rel(body_volume(s, &mesh), 6000.0) < 1e-6);
+                assert!(s.model.state().body(&mesh).unwrap().body.is_mesh());
+            }
+        }
+    }
+    let mut s = Session::default();
+    let (_, component) = insert_box_mesh(&mut s, "alone");
+    run(&mut s, "component.activate", json!({"component": component}));
+    cut_sketch(&mut s, [2.0, 2.0], [8.0, 8.0]);
+    let error = s.execute("solid.extrude", &json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"})).unwrap_err().to_string();
+    assert!(error.contains("is a mesh body, and a cut needs a solid: use Convert Mesh"), "{error}");
+}
+
+/// #33717: with another body hidden, a hole keeps the shown bodies as its participants: the solid,
+/// not the mesh body shown beside it. Through the 10 mm block it takes π 2² x 10 = 40π.
+#[test]
+fn a_hole_with_a_hidden_solid_skips_the_visible_mesh() {
+    let mut s = mesh_beside_block([5.0, 5.0], [30.0, 15.0]);
+    run(&mut s, "solid.box", json!({"corner": [50, 0, 0], "length": 5, "width": 5, "height": 10, "operation": "new", "body_name": "Hidden"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Hidden"], "visible": false}));
+    run(&mut s, "solid.hole", json!({"diameter": 4, "depth": 15, "position": [30, 10, 10]}));
+    assert_eq!(s.doc.features.last().unwrap().participants, ["Block"]);
+    assert!(rel(body_volume(&mut s, "Block"), 4000.0 - 40.0 * PI) < 1e-6);
+    assert!(rel(body_volume(&mut s, "Mesh"), 6000.0) < 1e-6);
+}
+
+/// A cut that names no body and meets only a mesh leaves it alone when there is a solid elsewhere:
+/// its warning says why nothing was removed. One clear of the mesh says nothing of it.
+#[test]
+fn automatic_cut_that_meets_only_the_mesh_says_it_needs_a_solid() {
+    for (p0, p1, meets) in [([2.0, 2.0], [8.0, 8.0], true), ([60.0, 2.0], [68.0, 8.0], false)] {
+        let mut s = mesh_beside_block(p0, p1);
+        let reply = run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}));
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains("the cut removes no material"), "{reply}");
+        assert_eq!(warning.contains("Mesh is a mesh body, and a cut needs a solid: use Convert Mesh"), meets, "{reply}");
+    }
+    // A cut made in an empty component takes every body, so the mesh of another component counts.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    let (mesh, _) = insert_box_mesh(&mut s, "elsewhere");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Empty"}));
+    cut_sketch(&mut s, [2.0, 2.0], [8.0, 8.0]);
+    let reply = run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": "-15 mm", "operation": "cut"}));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains(&format!("comes near a mesh, which it leaves alone: {mesh} is a mesh body")), "{reply}");
+}
+
 /// A cut that names a mesh body is refused with the way out: Convert Mesh (#615).
 #[test]
 fn cut_naming_a_mesh_is_refused_naming_convert_mesh() {
@@ -1877,4 +2684,876 @@ fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
     let mut s = imported_box();
     let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
     assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
+}
+
+/// A mesh body's one facet is the whole mesh, so Extrude and Revolve on a flat side of it blamed a
+/// curved face and pointed at Offset Face, which refuses a mesh body too. They name the mesh body
+/// and Convert Mesh.
+#[test]
+fn extrude_and_revolve_on_a_mesh_face_are_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let before = s.doc.to_json();
+    for (command, params) in [
+        ("solid.extrude", json!({"face": [5, 10, 30], "distance": 3})),
+        ("solid.extrude", json!({"face": [5, 10, 30], "face_body": "Mesh", "distance": 3, "operation": "new"})),
+        ("solid.extrude", json!({"faces": [[5, 10, 30]], "distance": 3})),
+        ("solid.revolve", json!({"face": [5, 10, 30], "axis": "X"})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(
+            error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"),
+            "{command} {params}: {error}"
+        );
+        assert_eq!(s.doc.to_json(), before, "{command} {params}");
+    }
+}
+
+/// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
+/// rather than blame the picked point. A pick that misses a solid's faces still says so.
+#[test]
+fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "Block"}));
+    let before = s.doc.to_json();
+    let mut refusal = |params: Value| s.execute("solid.transform_face", &params).unwrap_err().to_string();
+    for params in [json!({"body": "Mesh", "face": [5, 10, 30], "translate": [0, 0, 5]}), json!({"face": [5, 10, 30], "translate": [0, 0, 5]})] {
+        let error = refusal(params);
+        assert!(error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"), "{error}");
+    }
+    let error = refusal(json!({"body": "Block", "face": [5, 10, 30], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a face of `Block`"), "{error}");
+    let error = refusal(json!({"face": [200, 0, 0], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a body face"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// Two frusta on one axis as a closed mesh of 36 sides: radius 7 at z = 0, 8.5 at z = 2 and 10 at z = 10.
+fn two_cones() -> Session {
+    let (n, rings) = (36u32, [(0.0, 7.0), (2.0, 8.5), (10.0, 10.0)]);
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, 0.0, 0.0, 0.0, 10.0]);
+    let (bottom, top) = (3 * n, 3 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 2 * n + i, 2 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "two-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    Session::new(doc)
+}
+
+/// The exact volume of [`two_cones`]: each frustum is `π h (R² + R r + r²) / 3`.
+fn two_cones_volume() -> f64 {
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    frustum(2.0, 7.0, 8.5) + frustum(8.0, 8.5, 10.0)
+}
+
+/// #35873: the vertices of each band lie on a sphere as well as on its cone, and Reconstruct took
+/// both bands as spheres, a solid that failed the check.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_stacked_frusta_as_cones() {
+    let mut s = two_cones();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&2), 4), "{faces:?}");
+    }
+    let got = volume(&mut s);
+    assert!((got - two_cones_volume()).abs() < 0.05, "{got} against {}", two_cones_volume());
+}
+
+/// `mesh-convert-two-cones-0.63.0.sc`, saved by SolidCraft 0.63.0, holds the same mesh converted
+/// with Reconstruct: its two bands are spheres, which bulge to 2817.75 mm³. Opened, it is shown
+/// as saved, and the rebuild says it came out differently (the exchange family's pending result
+/// version, `exchange-reconstruct-ruled-bands.txt`).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_cones_saved_as_spheres_by_0_63_0_are_rebuilt_as_cones() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mesh-convert-two-cones-0.63.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = 2_817.746_754;
+    let got = volume(&mut opened);
+    assert!((got - saved).abs() < 1e-3, "shown as 0.63.0 saved it: {got}");
+    let said = opened.settle_recheck(true);
+    let line = said.iter().find(|line| line.starts_with("ab came out differently")).unwrap_or_else(|| panic!("{said:?}"));
+    if line.contains("Undo shows the rebuilt one") {
+        run(&mut opened, "edit.undo", json!({}));
+    }
+    let got = volume(&mut opened);
+    assert!((got - two_cones_volume()).abs() < 0.05, "rebuilt: {got} against {}", two_cones_volume());
+}
+
+/// #38379: three cones on one axis, meshed 72 round, came back with the upper two bands as one torus through their
+/// three circles, 4360.04 mm³ and no warning.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 520.25, 586.51, and 2953.46, together 4060.22 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_unevenly_turning_frusta_as_cones() {
+    let n = 72u32;
+    let rings: [(f64, f64); 4] = [(0.0, 7.557_565), (3.147_357, 6.945_479), (5.792_896, 9.775_9), (13.546_573, 12.202_003)];
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, 0.0, 0.0, 0.0, 13.546_573]);
+    let (bottom, top) = (4 * n, 4 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n, 2 * n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&3), 5), "{faces:?}");
+    }
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    let exact: f64 = rings.windows(2).map(|w| frustum(w[1].0 - w[0].0, w[0].1, w[1].1)).sum();
+    assert!((exact - 4_060.22).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+    // the upper two bands' corners are on one torus too, and the conversion says so
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.len() == 1 && notes[0].contains("in 1 place(s) could also be one round face"), "{notes:?}");
+}
+
+/// A ball cut by two planes, 24 steps round, rings at latitudes 45°, 60° and 65.4°: its rows turn 15° and 5.4°, uneven
+/// only because the upper plane cuts the last one short, so it stays a sphere.
+///
+/// Between heights `R s1` and `R s2` (`s` the sine of the latitude) a ball holds `π R³ ((s2 - s1) - (s2³ - s1³) / 3)`:
+/// with `R` 14.71, `s1` 0.707107 and `s2` 0.909236, 694.20 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_ball_with_a_short_last_row() {
+    let n = 24u32;
+    let radius = 14.71;
+    let latitudes: [f64; 3] = [45.0, 60.0, 65.4];
+    let mut positions = Vec::new();
+    for latitude in latitudes {
+        let (up, out) = latitude.to_radians().det_sin_cos();
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([radius * out * cos, radius * out * sin, radius * up]);
+        }
+    }
+    let [s1, s2] = [latitudes[0], latitudes[2]].map(|latitude| latitude.to_radians().det_sin_cos().0);
+    positions.extend([0.0, 0.0, radius * s1, 0.0, 0.0, radius * s2]);
+    let (bottom, top) = (3 * n, 3 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 2 * n + i, 2 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "cut-ball.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("sphere"), faces.values().sum::<usize>()), (Some(&2), Some(&1), 3), "{faces:?}");
+    }
+    let exact = PI * radius * radius * radius * ((s2 - s1) - (s2 * s2 * s2 - s1 * s1 * s1) / 3.0);
+    assert!((exact - 694.20).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// A cap of a ball of radius 10, 24 steps round, rings at latitudes 70.5° and 75° and the pole, on a flat face: the
+/// fan at the pole turns 15°, no more than a step round, so it stays a sphere.
+///
+/// The cap above height `10 - h` holds `π h² (3 · 10 - h) / 3`: with `h` 0.5725, 10.100 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_ball_cap_closed_at_the_pole() {
+    let n = 24u32;
+    let rings: [(f64, f64); 2] = [(9.4275, 3.335), (9.6593, 2.5882)];
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, rings[0].0, 0.0, 0.0, 10.0]);
+    let (bottom, pole) = (2 * n, 2 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        triangles.extend([i, k, n + k, i, n + k, n + i]);
+        triangles.extend([bottom, k, i, pole, n + i, n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "cap.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("sphere"), faces.values().sum::<usize>()), (Some(&1), Some(&1), 2), "{faces:?}");
+    }
+    let h = 10.0 - rings[0].0;
+    let exact = PI * h * h * (30.0 - h) / 3.0;
+    assert!((exact - 10.100).abs() < 0.001, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.01, "{got} against {exact}");
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// #38379: `reconstruct-three-cones-0.70.0.sc`, saved by SolidCraft 0.70.0, holds the issue's three cones meshed 72
+/// round, inserted and converted with Reconstruct. 0.70.0 took the upper two bands as one curved face, not a cone each:
+/// a solid of 4 faces and 4360.04 mm³, its saved volume. The design is shown so, then the recheck says it came out
+/// differently, and Undo shows the cones.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 520.25, 586.51, and 2953.46, together 4060.22 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_0_70_0_converted_too_big_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-three-cones-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!((saved - 4_360.04).abs() < 0.01, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("cones came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_no_errors(&s);
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    let exact = frustum(3.147_357, 7.557_565, 6.945_479) + frustum(2.645_539, 6.945_479, 9.775_9) + frustum(7.753_677, 9.775_9, 12.202_003);
+    assert!((exact - 4_060.22).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "after Undo: {got} against {exact}");
+}
+
+/// The facets of rows round z between `rings` (height, radius), `n` round, with a flat fan at each end; `upside_down`
+/// the same turned over.
+#[cfg(feature = "mesh-convert")]
+fn turned_part(rings: &[(f64, f64)], n: u32, upside_down: bool) -> MeshData {
+    let (bottom, top) = (rings[0].0, rings[rings.len() - 1].0);
+    let height = |z: f64| if upside_down { bottom + top - z } else { z };
+    let mut positions = Vec::new();
+    for &(z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, height(z)]);
+        }
+    }
+    positions.extend([0.0, 0.0, height(bottom), 0.0, 0.0, height(top)]);
+    let last = (rings.len() as u32 - 1) * n;
+    let (bottom, top) = (last + n, last + n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for a in (0..last).step_by(n as usize) {
+            let b = a + n;
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, last + i, last + k]);
+    }
+    if upside_down {
+        // mirrored, each facet faces in until two of its corners change places
+        for facet in triangles.as_chunks_mut::<3>().0 {
+            facet.swap(1, 2);
+        }
+    }
+    MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    }
+}
+
+/// Reconstruct at 0.05 mm makes one valid solid of `rings` 64 round, either way up, with one cylinder, two planes and
+/// `rounds` tori (measured as "other" faces), without a message and within 0.5 mm³ of `exact`.
+///
+/// The tolerance alone would allow a surface 0.05 mm off, some 100 mm³ here. The bound is far less because the circles
+/// of these meshes are on the true surfaces, to the 0.00005 mm their four decimals leave at most: over the side's 2400
+/// mm² that is 0.12 mm³, and the rest is for the fit's own precision. The wrong readings are 200 mm³ off and more.
+#[cfg(feature = "mesh-convert")]
+fn assert_shaft_with_rounds(rings: &[(f64, f64)], rounds: usize, exact: f64) {
+    for upside_down in [false, true] {
+        let mesh = turned_part(rings, 64, upside_down);
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "shaft.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+        assert_no_errors(&s);
+        let case = format!("{rings:?}, upside down {upside_down}");
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh(), "{case}");
+            assert!(solid.validity().is_empty(), "{case}");
+            let measurement = solidcraft_kernel::measure(solid).unwrap();
+            let faces = &measurement.merged.face_types;
+            assert_eq!((faces.get("cylinder"), faces.get("plane"), faces.get("other")), (Some(&1), Some(&2), Some(&rounds)), "{case}: {faces:?}");
+            assert_eq!(faces.values().sum::<usize>(), 3 + rounds, "{case}: {faces:?}");
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 0.5, "{case}: {got} against {exact}");
+        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        assert!(notes.is_empty(), "{case}: {notes:?}");
+    }
+}
+
+/// A quarter round of `minor` turned about z, its arc's centre `major` out, over the flat face it ends at:
+/// `π ∫ (major + √(minor² - u²))² du` from 0 to `minor`, which is `π (major² minor + major π minor² / 2 + 2 minor³ / 3)`.
+#[cfg(feature = "mesh-convert")]
+fn quarter_round(major: f64, minor: f64) -> f64 {
+    PI * (major * major * minor + major * PI * minor * minor / 2.0 + 2.0 * minor * minor * minor / 3.0)
+}
+
+/// A shaft with a rounded top edge in two rows of 45°, 64 steps round, and the same upside down. The shaft and the
+/// first row are painted as one group, but the second row turns as far as the first about one centre, so they are the
+/// round and not two cones on the shaft (18844.72 mm³ read so), nor the shaft and the first row one ring (19472.13).
+///
+/// The round's three circles (heights 10.1488, 15.185, 17.271; radii 19.4294, 17.3434, 12.3072) are at equal distances
+/// from height 10.14895 and radius 12.30735: 7.12205, and 12.30735 + 7.12205 = 19.4294, so the round is tangent to the
+/// shaft there, and 10.14895 + 7.12205 = 17.271, so it is to the end too. The shaft holds `π 19.4294² 10.14895` =
+/// 12036.21 mm³ and the quarter round 7226.37: 19262.58.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
+    let rings: [(f64, f64); 4] = [(0.0, 19.4294), (10.1488, 19.4294), (15.185, 17.3434), (17.271, 12.3072)];
+    let exact = PI * 19.4294 * 19.4294 * 10.14895 + quarter_round(12.30735, 7.12205);
+    assert!((exact - 19_262.58).abs() < 0.01, "{exact}");
+    assert_shaft_with_rounds(&rings, 1, exact);
+}
+
+/// A shaft of radius 8 with a round of 2 mm at its foot in two rows, but only 36 steps round: read as a shaft and a
+/// round, the solid fails the kernel's check, which refused a mesh that converted before. It converts still, whichever
+/// way it is read: a valid solid within 0.05 mm of the mesh's surfaces, as the tolerance asks.
+///
+/// The shaft holds `π 8² 30` = 6031.86 mm³ and the quarter round, its centre 6 out, `π (6² 2 + 6 π 2² / 2 + 2 2³ / 3)`
+/// = 361.38: 6393.24. Its faces are 1980 mm² together (the side 1507.96, the ends 201.06 and 113.10, the round at most
+/// 2 π 8 times its arc's length π, 157.91), so 0.05 mm over them is 99 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_converts_a_shaft_whose_round_the_check_refuses() {
+    let rings = [(0.0, 6.0), (0.586, 7.414), (2.0, 8.0), (32.0, 8.0)];
+    let exact = PI * 64.0 * 30.0 + quarter_round(6.0, 2.0);
+    assert!((exact - 6_393.24).abs() < 0.01, "{exact}");
+    for upside_down in [false, true] {
+        let mut doc = Document::default();
+        let meshes = vec![turned_part(&rings, 36, upside_down)];
+        doc.add_feature(FeatureKind::MeshImport { file: "shaft.stl".into(), meshes }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "upside down {upside_down}: {:?}", solid.validity());
+        }
+        let got = volume(&mut s);
+        assert!((got - exact).abs() < 99.0, "upside down {upside_down}: {got} against {exact}");
+    }
+}
+
+/// #38777: a shaft of radius 20, straight for 10 mm, then a round of 7 mm in 2, 3 or 4 equal rows, 64 steps round. In
+/// two rows the shaft and the first row came back as one ring and the second row and the flat end as another, 20730.48
+/// mm³ in 3 faces and no message.
+///
+/// The shaft holds `π 20² 10` = 12566.37 mm³ and the quarter round, its centre 13 out, `π (13² 7 + 13 π 7² / 2 + 2 7³
+/// / 3)` = 7578.35: 20144.72. Rounded alike at both ends, 27723.07.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_a_shaft_and_the_round_at_its_end_as_two_faces() {
+    let shaft = PI * 400.0 * 10.0;
+    let round = quarter_round(13.0, 7.0);
+    assert!((shaft + round - 20_144.72).abs() < 0.01, "{}", shaft + round);
+    // the round's circles past the shaft: height above the shaft's end, and radius
+    let rows = |n: u32| {
+        (1..=n).map(move |i| {
+            let (sin, cos) = (std::f64::consts::FRAC_PI_2 * f64::from(i) / f64::from(n)).det_sin_cos();
+            (7.0 * sin, 13.0 + 7.0 * cos)
+        })
+    };
+    for n in 2..=4 {
+        let mut rings = vec![(0.0, 20.0), (10.0, 20.0)];
+        rings.extend(rows(n).map(|(up, r)| (10.0 + up, r)));
+        assert_shaft_with_rounds(&rings, 1, shaft + round);
+    }
+    let mut both: Vec<(f64, f64)> = rows(2).map(|(up, r)| (-up, r)).collect();
+    both.reverse();
+    both.extend([(0.0, 20.0), (10.0, 20.0)]);
+    both.extend(rows(2).map(|(up, r)| (10.0 + up, r)));
+    assert_shaft_with_rounds(&both, 2, shaft + 2.0 * round);
+}
+
+/// Two stacks of three cones whose lower two bands lie on one torus through their three circles as exactly as on
+/// their cones. Read as that torus, they came out at 2461.92 and 3697.72 mm³ with nothing said; main refused both.
+/// The first is meshed 72 round and its bands turn nearly alike on the torus, the second only 12 round.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 461.64, 673.88, and 1354.82, together 2490.34 mm³, and 939.73, 612.86,
+/// and 2104.36, together 3656.95 mm³. The mesh's corners are on the cones exactly, so the cones through them are
+/// those cones to rounding. The tolerance of 0.05 mm would allow far more, 0.05 mm over the bands' 800 mm² or so, but
+/// 0.05 mm³ is still far under the 28 and 41 mm³ the torus is off.
+///
+/// The third, two cones and a cylinder, had its lowest band alone read as the sphere through its two circles: 12
+/// round, the middles of the band's sides are 0.297 mm from the cone and 0.463 from the sphere. It came out at
+/// 1461.67 mm³. Its frustums are 835.90, 531.49, and 47.23, together 1414.62 mm³. That band fits a ball's zone as
+/// well, so the conversion says so.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_two_bands_on_one_torus_as_cones() {
+    let stacks: [(u32, [(f64, f64); 4], f64, usize); 3] = [
+        (72, [(0.0, 4.192), (6.3562, 5.399), (11.726, 7.1988), (18.8552, 8.3424)], 2_490.342, 3),
+        (12, [(0.0, 8.8231), (3.5838, 9.4453), (5.9055, 8.8848), (12.2072, 11.6722)], 3_656.951, 3),
+        (12, [(0.0, 9.3788), (3.528, 7.9709), (10.0565, 1.5), (16.738, 1.5)], 1_414.62, 2),
+    ];
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    for (n, rings, stated, cones) in stacks {
+        let exact: f64 = rings.windows(2).map(|w| frustum(w[1].0 - w[0].0, w[0].1, w[1].1)).sum();
+        assert!((exact - stated).abs() < 0.001, "{exact}");
+        for upside_down in [false, true] {
+            let height = |z: f64| if upside_down { rings[3].0 - z } else { z };
+            let mut positions = Vec::new();
+            for (z, r) in rings {
+                for i in 0..n {
+                    let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+                    positions.extend([r * cos, r * sin, height(z)]);
+                }
+            }
+            positions.extend([0.0, 0.0, height(rings[0].0), 0.0, 0.0, height(rings[3].0)]);
+            let (bottom, top) = (4 * n, 4 * n + 1);
+            let mut triangles = Vec::new();
+            for i in 0..n {
+                let k = (i + 1) % n;
+                for band in [0, n, 2 * n] {
+                    let (a, b) = (band, band + n);
+                    triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+                }
+                triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+            }
+            if upside_down {
+                // mirrored, each facet faces in until two of its corners change places
+                for facet in triangles.as_chunks_mut::<3>().0 {
+                    facet.swap(1, 2);
+                }
+            }
+            let mesh = MeshData {
+                name: "Mesh".into(),
+                positions: positions.into(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            };
+            let mut doc = Document::default();
+            doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+            let mut s = Session::new(doc);
+            run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+            assert_no_errors(&s);
+            {
+                let state = s.model.state();
+                let solid = &state.body("Mesh").unwrap().body;
+                assert!(!solid.is_mesh());
+                assert!(solid.validity().is_empty());
+                let measurement = solidcraft_kernel::measure(solid).unwrap();
+                let faces = &measurement.merged.face_types;
+                let found = (faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>());
+                assert_eq!(found, (Some(&2), Some(&cones), 5), "{n} round, upside down {upside_down}: {faces:?}");
+            }
+            let got = volume(&mut s);
+            assert!((got - exact).abs() < 0.05, "{n} round, upside down {upside_down}: {got} against {exact}");
+            // where the bands were first read as the torus that holds their corners too, the conversion says so; where
+            // they were read as cones from the start, it has nothing to say
+            let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+            assert!(notes.iter().all(|note| note.contains("in 1 place(s) could also be one round face")), "{notes:?}");
+            assert!(cones == 3 || !notes.is_empty(), "{n} round, upside down {upside_down}: nothing said");
+        }
+    }
+}
+
+/// The volume between the circles of `rings` (height, radius): `π h (a² + a b + b²) / 3` for each pair.
+#[cfg(feature = "mesh-convert")]
+fn frusta(rings: &[(f64, f64)]) -> f64 {
+    rings.windows(2).map(|w| PI * (w[1].0 - w[0].0) * (w[0].1 * w[0].1 + w[0].1 * w[1].1 + w[1].1 * w[1].1) / 3.0).sum()
+}
+
+/// `part` ([`turned_part`], `n` round) with its flat ends cut into triangles from one corner, not from their middle.
+#[cfg(feature = "mesh-convert")]
+fn ends_from_a_corner(mut part: MeshData, n: u32) -> MeshData {
+    let middle = part.positions.len() as u32 / 3 - 2;
+    let mut triangles: Vec<u32> = Vec::new();
+    for facet in part.triangles.as_chunks::<3>().0 {
+        match facet.iter().position(|&v| v >= middle) {
+            None => triangles.extend(facet),
+            Some(at) => {
+                let (a, b) = (facet[(at + 1) % 3], facet[(at + 2) % 3]);
+                let corner = a - a % n;
+                if a != corner && b != corner {
+                    triangles.extend([corner, a, b]);
+                }
+            }
+        }
+    }
+    part.positions = part.positions[..3 * middle as usize].to_vec().into();
+    part.triangles = triangles.into();
+    part
+}
+
+/// A solid a mesh was converted to: its volume, its faces by their kind, and what the conversion says of it.
+#[cfg(feature = "mesh-convert")]
+type Converted = (f64, std::collections::BTreeMap<String, usize>, Vec<String>);
+
+/// `rings` converted with Reconstruct at `tolerance`, either way up, is one valid solid. Its flat ends are cut into
+/// triangles from the middle or `from_a_corner`.
+#[cfg(feature = "mesh-convert")]
+fn converted_and_told(rings: &[(f64, f64)], n: u32, tolerance: Option<&str>, from_a_corner: bool) -> [Converted; 2] {
+    [false, true].map(|upside_down| {
+        let mut doc = Document::default();
+        let part = turned_part(rings, n, upside_down);
+        let meshes = vec![if from_a_corner { ends_from_a_corner(part, n) } else { part }];
+        doc.add_feature(FeatureKind::MeshImport { file: "part.stl".into(), meshes }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        let mut params = json!({"body": "Mesh", "method": "reconstruct"});
+        if let Some(t) = tolerance {
+            params["tolerance"] = json!(t);
+        }
+        run(&mut s, "mesh.convert", params);
+        assert_no_errors(&s);
+        let faces = {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "{rings:?}, upside down {upside_down}: {:?}", solid.validity());
+            let measurement = solidcraft_kernel::measure(solid).unwrap();
+            measurement.merged.face_types.iter().map(|(kind, &count)| (kind.to_string(), count)).collect()
+        };
+        let notes = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        (volume(&mut s), faces, notes)
+    })
+}
+
+/// [`converted_and_told`], and whether it says that bands it reads could also be one round face, the only message it
+/// may have.
+#[cfg(feature = "mesh-convert")]
+fn converted_part(
+    rings: &[(f64, f64)],
+    n: u32,
+    tolerance: Option<&str>,
+    from_a_corner: bool,
+) -> [(f64, std::collections::BTreeMap<String, usize>, bool); 2] {
+    converted_and_told(rings, n, tolerance, from_a_corner).map(|(volume, faces, notes)| {
+        let also_round = notes.iter().any(|n| n.contains("could also be one round face"));
+        assert_eq!(notes.len(), usize::from(also_round), "{rings:?}: {notes:?}");
+        (volume, faces, also_round)
+    })
+}
+
+/// Three cones, 96 round, their flat ends cut into triangles from one corner. The rims of the upper two are on one ring as
+/// exactly as on the cones, and as the two are 7.89 and 7.95 long, nothing in the mesh tells which it is: the ring's
+/// solid is 2.27 % over the cones' 30223 mm³. So the solid is the cones', or the conversion says that it may be them.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_equally_long_cones_are_right_or_the_conversion_says_so() {
+    let rings = [(0.0, 19.55), (7.52, 20.75), (15.35, 21.7), (22.75, 18.79)];
+    let exact = frusta(&rings);
+    assert!((exact - 30223.34).abs() < 0.01, "{exact}");
+    for tolerance in ["0.05 mm", "0.01 mm"] {
+        for (got, faces, notes) in converted_and_told(&rings, 96, Some(tolerance), true) {
+            let told = notes.iter().any(|n| n.contains("could also be two bands of cylinders or cones"));
+            assert!(told || (got / exact - 1.0).abs() < 0.01, "at {tolerance}: {got} against {exact}, {faces:?}, {notes:?}");
+            assert!((got / exact - 1.0).abs() < 0.03, "at {tolerance}: {got} against {exact}, {faces:?}");
+        }
+    }
+}
+
+/// #39761: stacks of cones whose facets are on other faces too, within the tolerance.
+///
+/// Four circles, 12 round: the first three are on one ball, so its two rows came back as a ball, 6.3 % over the cones'
+/// 1450.20 mm³, with no message. Nothing in the mesh tells the two apart, so the conversion says that it may be cones.
+///
+/// In the other two, one row of facets came back as several cones side by side, each bulging its own way: 0.5 % under
+/// 460.04 and 7177.70 mm³, with no message. The flat end says which axis the rows are round, so each is one cone.
+/// Every volume is what is between the circles listed (`frusta`).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_comes_back_as_its_cones_or_the_conversion_says_so() {
+    let on_a_ball = [(0.0, 9.7068), (2.7637, 8.6985), (6.9693, 4.3544), (11.4652, 1.5)];
+    let exact = frusta(&on_a_ball);
+    assert!((exact - 1450.20).abs() < 0.01, "{exact}");
+    for from_a_corner in [false, true] {
+        for (got, faces, notes) in converted_and_told(&on_a_ball, 12, Some("0.05 mm"), from_a_corner) {
+            let told = notes.iter().any(|n| n.contains("could also be two bands of cylinders or cones"));
+            assert!(told || (got / exact - 1.0).abs() < 0.003, "{got} against {exact}, {faces:?}, {notes:?}");
+            assert!((got / exact - 1.0).abs() < 0.07, "{got} against {exact}, {faces:?}");
+        }
+    }
+    let three = [(0.0, 4.7586), (4.5257, 3.3832), (11.664, 2.9059)];
+    let five = [(-17.9539, 16.621), (-13.2326, 12.7788), (-8.5082, 11.0763), (-3.2412, 7.193), (0.0, 5.8992)];
+    for (rings, n, volume) in [(&three[..], 72, 460.04), (&five[..], 48, 7177.70)] {
+        let exact = frusta(rings);
+        assert!((exact - volume).abs() < 0.01, "{exact}");
+        for from_a_corner in [false, true] {
+            for (got, faces, notes) in converted_and_told(rings, n, Some("0.05 mm"), from_a_corner) {
+                assert!((got / exact - 1.0).abs() < 1e-5, "{got} against {exact}, {faces:?}");
+                assert_eq!(
+                    (faces.get("cone"), faces.get("plane"), faces.values().sum::<usize>()),
+                    (Some(&(rings.len() - 1)), Some(&2), rings.len() + 1),
+                    "{faces:?}"
+                );
+                assert!(notes.is_empty(), "{notes:?}");
+            }
+        }
+    }
+}
+
+/// `reconstruct-five-circles-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the five circles
+/// above, upside down, converted with Reconstruct at 0.05 mm. 0.73.0 left one row as 44 facets: 174 faces. Opened, it is
+/// shown as saved and said to come out differently; undo shows the rebuild, the four cones and two flat ends, with the
+/// 7177.70 mm³ between the circles.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_0_73_0_saved_with_a_row_in_facets_says_so_when_opened() {
+    let exact = frusta(&[(-17.9539, 16.621), (-13.2326, 12.7788), (-8.5082, 11.0763), (-3.2412, 7.193), (0.0, 5.8992)]);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-five-circles-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let faces = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.face_count()).collect::<Vec<_>>();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(faces(&s), [174], "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("five10") && said.contains("came out differently"), "{said}");
+    assert_eq!(faces(&s), [174], "kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(faces(&s), [6], "rebuilt");
+    let got = volume(&mut s);
+    assert!((got / exact - 1.0).abs() < 1e-5, "rebuilt: {got} against {exact}");
+}
+
+/// #39152: a long, slightly sloping wall and one row of the round beside it have three circles, and any two circles
+/// round one axis are on a sphere: the wall came back as a ball, bulging up to 10 mm out between its two circles, with
+/// no message.
+///
+/// The first part's wall is a cone, `π 57.9401 (33.0242² + 33.0242 30.1639 + 30.1639²) / 3` = 181817.74 mm³. Its round's
+/// three circles are on a ring of radius 4.56891 about (25.60056, 57.71459), which between them holds 11599.43 mm³:
+/// 193417.16 together, where the ball made it 295509.58. The circles' four decimals leave at most 0.00005 mm over 12723
+/// mm² of side, 0.64 mm³. A round of two rows is not always seen as one; its rows then hold what is between the
+/// circles, or a little more, so the least is `frusta` = 193151.69.
+///
+/// The second part's rows are a round's too, seen as one or not: from what is between its circles, 10281.78, up to the
+/// 10418 mm³ of the part it was made of, whose circles' rounding leaves 0.1 mm³. The third part's rows are each a cone,
+/// what is between their circles; turned over, its wall came back as a ring with a hole of 0.01 mm, 107284.20 mm³ for
+/// 16633.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_a_sloping_wall_beside_a_round_as_a_cone() {
+    let rings = [(0.0, 33.0242), (57.9401, 30.1639), (61.024, 28.7506), (62.2835, 25.6008)];
+    let least = frusta(&rings);
+    assert!((least - 193_151.69).abs() < 0.01, "{least}");
+    for (got, faces, _) in converted_part(&rings, 48, Some("0.01 mm"), false) {
+        assert!(got > least - 0.65 && got < 193_417.16 + 0.65, "{got}");
+        assert!(faces.contains_key("cone") && faces.get("plane") == Some(&2), "{faces:?}");
+    }
+    let rings = [(0.0, 8.5542), (1.4117, 12.0545), (4.8567, 13.5959), (18.1799, 14.0941)];
+    let least = frusta(&rings);
+    assert!((least - 10_281.78).abs() < 0.01, "{least}");
+    for (got, faces, _) in converted_part(&rings, 48, None, false) {
+        assert!(got > least - 0.1 && got < 10_418.0 + 0.1, "{got}");
+        assert!(faces.contains_key("cone") && faces.get("plane") == Some(&2), "{faces:?}");
+    }
+    let rings = [(0.0, 10.6953), (55.715, 8.5676), (56.6483, 8.2501), (57.2556, 7.4734)];
+    let exact = frusta(&rings);
+    for (got, faces, _) in converted_part(&rings, 96, Some("0.01 mm"), false) {
+        assert!((got - exact).abs() < 0.2, "{got} against {exact}");
+        assert_eq!((faces.get("cone"), faces.get("plane"), faces.values().sum()), (Some(&3), Some(&2), 5), "{faces:?}");
+    }
+}
+
+/// A wall so near a cylinder that the kernel's check refuses it as a cone beside its round converted as a ball's zone,
+/// 0.1 mm off the mesh, and still does: the painting before is tried when the check refuses one.
+///
+/// Its circles hold `frusta` = 79980.81 mm³ between them. The mesh is inside the part it was made of, whose faces rise
+/// over it by less than 0.1 mm on a side of 3558 mm²: at most 356 mm³ more.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_still_converts_a_wall_the_check_refuses_as_a_cone() {
+    let rings = [(0.0, 48.2359), (6.0345, 48.3639), (8.8613, 47.7347), (11.0772, 45.87)];
+    let least = frusta(&rings);
+    assert!((least - 79_980.81).abs() < 0.01, "{least}");
+    for (got, _, _) in converted_part(&rings, 96, Some("0.01 mm"), false) {
+        assert!(got > least - 0.01 && got < least + 356.0, "{got} against {least}");
+    }
+}
+
+/// #39152: two shafts with a round of two rows, their flat ends cut into triangles from one corner, as many programs do.
+/// All corners of an end are on the circle where the round's last row ends, so that row's cone took the end in and ran
+/// on to its point: the shaft of #38777 ended 5.4 mm too high, 505 mm³ too big, and the other was 6432 mm³ too big, with
+/// no message.
+///
+/// The first is radius 20, straight for 10, a round of 7: 20144.72 mm³, worked out in
+/// `reconstruct_reads_a_shaft_and_the_round_at_its_end_as_two_faces`. The circles are exact, so 0.5 mm³ is for the fit's
+/// own precision. The second is radius 30, straight for 25, a round of 5, its centre 25 out: `π 30² 25` = 70685.83 and
+/// `π (25² 5 + 25 π 5² / 2 + 2 5³ / 3)` = 13163.53. The third stands on its round, which goes on straight for 55: radius
+/// 17, a round of 5, its centre 12 out: `π 17² 55` = 49935.61 and `π (12² 5 + 12 π 5² / 2 + 2 5³ / 3)` = 4004.19. Their
+/// two rows can also be read as cones, so their volume may be anything from the one between the circles to the true one.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_flat_end_cut_from_one_corner() {
+    for (radius, straight, round, n, volume) in [(20.0, 10.0, 7.0, 64, 20_144.72), (30.0, 25.0, 5.0, 48, 83_849.36), (17.0, 55.0, 5.0, 32, 53_939.80)]
+    {
+        let exact = PI * radius * radius * straight + quarter_round(radius - round, round);
+        assert!((exact - volume).abs() < 0.01, "{exact}");
+        let half = round * std::f64::consts::FRAC_1_SQRT_2;
+        let rings = [(0.0, radius), (straight, radius), (straight + half, radius - round + half), (straight + round, radius - round)];
+        for (got, faces, also_round) in converted_part(&rings, n, Some("0.05 mm"), true) {
+            assert!(!also_round, "radius {radius}");
+            let least = if n == 64 { exact } else { frusta(&rings) };
+            assert!(got > least - 0.5 && got < exact + 0.5, "radius {radius}: {got}, not from {least} to {exact}");
+            assert_eq!((faces.get("cylinder"), faces.get("plane")), (Some(&1), Some(&2)), "radius {radius}: {faces:?}");
+            if n == 64 {
+                assert_eq!((faces.get("other"), faces.values().sum::<usize>()), (Some(&1), 4), "{faces:?}");
+            }
+        }
+    }
+}
+
+/// #39152: flat ends cut into triangles from one corner, beside a round of more rows: they went with it, or a few of
+/// their thin triangles did, with no message.
+///
+/// The first is a ring's: at the angle a, 14 + 40 cos a from the axis and 40 sin a up, in three rows of 0.5 from
+/// a = -0.4 on. With u = 40 sin a its volume is the difference of
+/// `π ((14² + 40²) u - u³/3 + 14 (u √(40² - u²) + 40² asin(u/40)))` at its ends. The second is the zone
+/// of a ball of radius 24 in three rows of 0.4 from 0.4 off its pole on, `π h (3 a² + 3 b² + h²)/6`. The fits hold the corners to the 32-bit precision of the mesh, so 1 mm³ is for that.
+/// The last three are a wall and three rows of a round. Their circles hold `frusta` between them, and the round rises
+/// less than 1 % of that over it. The first two solids were 3 % and 2 % over. The kernel's check refuses the third with
+/// its end whole, and it still converts with a few triangles of the end left with the round.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_flat_end_cut_from_one_corner_beside_a_round_of_more_rows() {
+    let at = |i: u32| (0.5 * f64::from(i) - 0.4).det_sin_cos();
+    let rings: Vec<(f64, f64)> = (0..4).map(at).map(|(sin, cos)| (40.0 * sin, 14.0 + 40.0 * cos)).collect();
+    let up_to = |u: f64| 1796.0 * u - u * u * u / 3.0 + 14.0 * (u * (1600.0 - u * u).sqrt() + 1600.0 * (u / 40.0).det_asin());
+    let exact = PI * (up_to(rings[3].0) - up_to(rings[0].0));
+    let zone: Vec<(f64, f64)> = (1..5).map(|i| (0.4 * f64::from(i)).det_sin_cos()).map(|(sin, cos)| (-24.0 * cos, 24.0 * sin)).collect();
+    let (a, b, h) = (zone[0].1, zone[3].1, zone[3].0 - zone[0].0);
+    let ball = PI * h * (3.0 * a * a + 3.0 * b * b + h * h) / 6.0;
+    for (rings, n, tolerance, exact) in [(&rings[..], 64, "0.05 mm", exact), (&zone[..], 24, "0.01 mm", ball)] {
+        for (got, faces, _) in converted_part(rings, n, Some(tolerance), true) {
+            assert!((got - exact).abs() < 1.0, "{got} against {exact}");
+            assert_eq!((faces.get("plane"), faces.values().sum::<usize>()), (Some(&2), 3), "{faces:?}");
+        }
+    }
+    let walls = [
+        ([(0.0, 38.5836), (16.4899, 38.8126), (17.1966, 38.6998), (17.8238, 38.3553), (18.298, 37.8193)], 24, None),
+        ([(0.0, 16.7099), (6.0728, 16.1617), (8.0057, 15.4849), (9.3872, 13.9731), (9.8875, 11.9872)], 24, Some("0.05 mm")),
+        ([(0.0, 35.5348), (35.1376, 32.6024), (35.9193, 32.3684), (36.5403, 31.8389), (36.8948, 31.1039)], 36, Some("0.05 mm")),
+    ];
+    for (rings, n, tolerance) in walls {
+        let least = frusta(&rings);
+        for (got, faces, _) in converted_part(&rings, n, tolerance, true) {
+            assert!(got > least * 0.9999 && got < least * 1.01, "{got} against {least}");
+            assert_eq!(faces.get("plane"), Some(&2), "{faces:?}");
+        }
+    }
+}
+
+/// The four sides of a square plate stay flat under a shaft whose end is cut into triangles from one corner: the long
+/// sides of those triangles are no steps round the shaft, which would make the part look as coarse as the plate. It came
+/// back as a round plate, 14 % too big, with no message. The plate is 117 wide and 10 thick: 136890 mm³. The shaft on it
+/// is radius 45, straight for 55, a round of 8 in two rows of 48 facets, which can also be read as cones.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_plate_under_a_shaft_with_its_end_cut_from_one_corner() {
+    let half = 8.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let corner = 58.5 * std::f64::consts::SQRT_2;
+    let (low, high) = (ring(4, corner, 0.0), ring(4, corner, 10.0));
+    let outline = [(0.0, 45.0), (55.0, 45.0), (55.0 + half, 37.0 + half), (63.0, 37.0)];
+    let rings = outline.map(|(z, r)| ring(48, r, 10.0 + z));
+    let end: Vec<[[f64; 3]; 3]> = (1..47).map(|i| [rings[3][0], rings[3][i], rings[3][i + 1]]).collect();
+    let shaft = rings.windows(2).flat_map(|w| side(&w[0], &w[1], false)).collect();
+    let part = [side(&low, &high, false), flat(&low, &[], false), flat(&high, &rings[0], true), shaft, end].concat();
+    let (planes, cylinders, _, got) = reconstructed(&part, "shaft on a plate");
+    assert_eq!((planes, cylinders), (7, 1), "shaft on a plate");
+    let (least, most) = (136_890.0 + frusta(&outline), 136_890.0 + PI * 45.0 * 45.0 * 55.0 + quarter_round(37.0, 8.0));
+    assert!(got > least - 0.5 && got < most + 0.5, "shaft on a plate: {got}, not from {least} to {most}");
 }

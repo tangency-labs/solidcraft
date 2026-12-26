@@ -1,5 +1,6 @@
 //! `motion.plot` against the analytic motion of a four-bar and a slider-crank, and
-//! `motion.interference` on two blocks pushed through each other at a known step.
+//! `motion.interference` on two blocks pushed through each other at a known step, and
+//! `motion.simulate` on a drive a loop cannot follow.
 
 use cad_geom::det::DetMath;
 use serde_json::Value;
@@ -268,4 +269,37 @@ fn motion_analysis_refuses_what_it_cannot_do() {
     // A point of a part that does not move has no velocity.
     let r = run(&mut s, "motion.plot", json!({"study": "Push", "occurrence": "A", "point": [5, 5, 5]}));
     assert!(r["point"]["speed"].as_array().is_some_and(|v| v.len() == 16 && v.iter().all(|x| x.as_f64() == Some(0.0))), "{r}");
+}
+
+/// The four-bar's rocker reaches about 50° from where it is assembled (`motion.play` stops there
+/// with `stopped_by_loop`). A run that drives it to 150° cannot go on: the message names the driven
+/// joint. Started from the pose `motion.play` left, the same drive carries on with the joints
+/// torn apart, so the reply warns that its poses are no motion. A drive within reach says nothing.
+#[test]
+fn a_simulated_drive_past_the_loops_reach_names_its_joint() {
+    let (mut s, _, _) = four_bar();
+    run(&mut s, "motion.study", json!({"name": "Past", "steps": 10, "keys": [{"joint": "Rocker", "points": [[0, 0], [10, 150]]}]}));
+    run(&mut s, "motion.study", json!({"name": "Within", "steps": 10, "keys": [{"joint": "Crank", "points": [[0, 0], [10, 60]]}]}));
+    let go = |s: &mut Session, study: &str| {
+        s.execute("motion.simulate", &json!({"duration": 1.0, "step": 0.001, "output_interval": 0.25, "gravity": [0, 0, 0], "study": study}))
+    };
+    let torn = |r: &Value| -> Vec<String> {
+        let all = r["warnings"].as_array().cloned().unwrap_or_default();
+        all.iter().filter_map(|w| w.as_str()).filter(|w| w.contains("came apart")).map(str::to_string).collect()
+    };
+    // From the assembled pose the run diverges.
+    let e = go(&mut s, "Past").err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("diverged") && e.contains("`Rocker`"), "{e}");
+    // From where `motion.play` stopped it does not, and it is torn.
+    run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": 90}));
+    run(&mut s, "joint.drive", json!({"joint": "Rocker", "value": 0}));
+    run(&mut s, "motion.play", json!({"study": "Past", "step": 10}));
+    let r = go(&mut s, "Past").unwrap_or_else(|e| panic!("{e}"));
+    assert!(r["max_constraint_error"].as_f64().unwrap_or(0.0) > 1.0, "{}", r["max_constraint_error"]);
+    let found = torn(&r);
+    assert!(found.len() == 1 && found[0].contains("`Rocker`") && found[0].contains("from t = "), "{:?}", r["warnings"]);
+    // A drive within reach, from the assembled pose, says nothing.
+    run(&mut s, "motion.play", json!({"study": "Within", "step": 0}));
+    let r = go(&mut s, "Within").unwrap_or_else(|e| panic!("{e}"));
+    assert!(r["max_constraint_error"].as_f64().unwrap_or(1.0) < 1e-6 && torn(&r).is_empty(), "{}", r["warnings"]);
 }

@@ -1210,6 +1210,142 @@ fn curve_jets_are_exact_on_every_kind() {
     }
 }
 
+/// A curve's derivatives up to the fourth, exactly: a circle of radius R about `o` in its frame
+/// `(x, y)` is `o + R(x cos t + y sin t)`, whose k-th derivative turns `(cos, sin)` a quarter
+/// turn k times; a line's are zero past the first; the quarter circle of radius 2 about the
+/// origin as a rational quadratic B-spline has its point and tangent as its jet and its
+/// curvature vector `−p/4` as the part of `r''` across it over `|r'|²`.
+#[test]
+fn curve_derivatives_are_exact_to_the_fourth() {
+    let frame = tilted();
+    let (o, x, y) = (
+        Vec3::from(frame.origin),
+        Vec3::from(frame.x_axis),
+        Vec3::from(frame.y_axis),
+    );
+    let circle = CurveEval::new(&Curve::Circle { frame, radius: 3. }).unwrap();
+    for t in [0.0, 0.9, 4.0] {
+        let d = circle.derivatives(t, 4, false).unwrap();
+        let (s, c) = det::sin_cos(t);
+        let want = [
+            o + (x * c + y * s) * 3.,
+            (y * c - x * s) * 3.,
+            (x * c + y * s) * -3.,
+            (x * s - y * c) * 3.,
+            (x * c + y * s) * 3.,
+        ];
+        for (k, (got, want)) in d.iter().zip(want).enumerate() {
+            assert!(
+                close(*got, want, 1e-14),
+                "order {k} at {t}: {got:?} against {want:?}"
+            );
+        }
+        let (p, d1) = circle.derivs(t).unwrap();
+        assert!(
+            close(d[0], p, 1e-15) && close(d[1], d1, 1e-15),
+            "the first-order evaluation's"
+        );
+    }
+    let line = CurveEval::new(&Curve::Line {
+        start: [1., 0., 0.],
+        end: [4., 4., 0.],
+    })
+    .unwrap();
+    assert_eq!(
+        line.derivatives(0.5, 3, false).unwrap(),
+        vec![
+            Vec3::new(2.5, 2., 0.),
+            Vec3::new(3., 4., 0.),
+            Vec3::ZERO,
+            Vec3::ZERO
+        ]
+    );
+    assert_eq!(
+        line.derivatives(0.5, 0, false).unwrap(),
+        vec![Vec3::new(2.5, 2., 0.)]
+    );
+    assert!(
+        line.derivatives(0.5, 5, false).is_none(),
+        "above the fourth"
+    );
+    assert!(line.derivatives(f64::NAN, 1, false).is_none());
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = CurveEval::new(&Curve::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: vec![[2., 0., 0., 1.], [2. * w, 2. * w, 0., w], [0., 2., 0., 1.]],
+    })
+    .unwrap();
+    for t in [0.0, 0.4, 1.0] {
+        let d = quarter.derivatives(t, 2, false).unwrap();
+        let j = quarter.jet(t).unwrap();
+        assert!(close(d[0], j.point, 1e-14) && close(d[1].normalized().unwrap(), j.tangent, 1e-12));
+        let across = (d[2] - j.tangent * d[2].dot(j.tangent)) * (1.0 / d[1].len2());
+        assert!(close(across, d[0] * -0.25, 1e-12), "{t}: {across:?}");
+    }
+    // The quadratic over (0, 0, 0), (1, 0, 0), (2, 1, 0), (3, 0, 0) with knots 0, 0, 0, 1, 2, 2, 2
+    // is C1 at its knot 1: there it is at (P1 + P2)/2 = (1.5, 0.5, 0) moving at (1, 1, 0), but
+    // its second derivative is (−1, 1, 0) on the span that ends there and (1, −3, 0) on the one
+    // that starts there (each span's constant from the control points' second differences).
+    let kinked = CurveEval::new(&Curve::Spline {
+        knots: vec![0., 0., 0., 1., 2., 2., 2.],
+        points: vec![[0., 0., 0.], [1., 0., 0.], [2., 1., 0.], [3., 0., 0.]],
+    })
+    .unwrap();
+    let (below, above) = (
+        kinked.derivatives(1.0, 2, true).unwrap(),
+        kinked.derivatives(1.0, 2, false).unwrap(),
+    );
+    for (d, second) in [
+        (&below, Vec3::new(-1., 1., 0.)),
+        (&above, Vec3::new(1., -3., 0.)),
+    ] {
+        assert!(
+            close(d[0], Vec3::new(1.5, 0.5, 0.), 1e-15)
+                && close(d[1], Vec3::new(1., 1., 0.), 1e-15),
+            "{d:?}"
+        );
+        assert!(close(d[2], second, 1e-14), "{d:?}");
+    }
+    // So its curvature vector there, the part of r'' across (1, 1, 0) over |r'|² = 2, is
+    // (−1/2, 1/2, 0) arriving and (1, −1, 0) leaving.
+    for (below, bend) in [
+        (true, Vec3::new(-0.5, 0.5, 0.)),
+        (false, Vec3::new(1., -1., 0.)),
+    ] {
+        let j = kinked.jet_from(1.0, below).unwrap();
+        assert!(close(j.curvature, bend, 1e-14), "below {below}: {j:?}");
+    }
+    assert_eq!(kinked.jet(1.0), kinked.jet_from(1.0, false));
+    // The planes y = 0 and z = 0 meet on the X axis, traced from a straight leader over [0, 1]:
+    // at t = 2 the point (2, 0, 0) is the traced point's, which needs no tangent of the leader.
+    let plane = |u: [f64; 3], v: [f64; 3]| {
+        Box::new(Surface::Plane {
+            origin: [0.; 3],
+            u_axis: u,
+            v_axis: v,
+        })
+    };
+    let axis = CurveEval::new(&Curve::SurfaceIntersection {
+        surfaces: [
+            plane([1., 0., 0.], [0., 0., 1.]),
+            plane([1., 0., 0.], [0., 1., 0.]),
+        ],
+        leader: Box::new(Curve::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[0.; 3], [1., 0., 0.]],
+        }),
+        tolerance: 1e-9,
+    })
+    .unwrap();
+    let at = axis.point(2.0).unwrap();
+    assert!(close(at, Vec3::new(2., 0., 0.), 1e-12), "{at:?}");
+    assert_eq!(axis.derivatives(2.0, 0, false), Some(vec![at]));
+    assert!(
+        axis.derivatives(0.5, 2, false).is_none(),
+        "a traced curve's first derivative only"
+    );
+}
+
 /// A nest of curves taken apart one level at a time: dropped whole, it would recurse as deep as
 /// it is nested.
 fn take_apart(c: Curve) {
@@ -2322,6 +2458,74 @@ fn a_lune_between_two_poles_keeps_its_width_round_the_axis() {
     }
 }
 
+/// [`form::extent`] takes a lune between two poles as the narrower of the two its meridians
+/// bound, whichever way its loop runs. [`form::extent_by_side`], for a loop known to run the right
+/// way round, takes the one on the loop's left: `width` up the far meridian and down the near
+/// one, the rest of the turn the other way, from wherever the loop starts.
+#[test]
+fn a_lune_whose_loop_is_settled_is_as_wide_as_the_loop_says() {
+    let r = 10.0f64;
+    let sphere = Surface::Sphere {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 1., 0.],
+        },
+        radius: r,
+    };
+    let meridian = |a: f64| Curve::Circle {
+        frame: Frame {
+            origin: [0.; 3],
+            x_axis: [det::cos(a), det::sin(a), 0.],
+            y_axis: [0., 0., 1.],
+        },
+        radius: r,
+    };
+    let (half, whole) = ([-FRAC_PI_2, FRAC_PI_2], TAU);
+    for near in [0.0, 1.0, -0.05, 6.2] {
+        for width in [0.2, 3.0, 3.2, 4.7, 6.2] {
+            let (a, b) = (meridian(near), meridian(near + width));
+            for (name, lune, expected) in [
+                (
+                    "up far, down near",
+                    vec![(&b, half, true), (&a, half, false)],
+                    width,
+                ),
+                (
+                    "up near, down far",
+                    vec![(&a, half, true), (&b, half, false)],
+                    whole - width,
+                ),
+                (
+                    "from the far one's middle",
+                    vec![
+                        (&b, [0., FRAC_PI_2], true),
+                        (&a, half, false),
+                        (&b, [-FRAC_PI_2, 0.], true),
+                    ],
+                    width,
+                ),
+            ] {
+                let wide = |found: [[f64; 2]; 2]| found[0][1] - found[0][0];
+                let by_side = form::extent_by_side(&sphere, std::slice::from_ref(&lune), 1e-9)
+                    .unwrap()
+                    .expect("an extent");
+                assert!(
+                    (wide(by_side) - expected).abs() < 1e-9,
+                    "{near}, {width}, {name}: {by_side:?}"
+                );
+                let nearest = form::extent(&sphere, &[lune], 1e-9)
+                    .unwrap()
+                    .expect("an extent");
+                assert!(
+                    (wide(nearest) - width.min(whole - width)).abs() < 1e-9,
+                    "{near}, {width}, {name}: {nearest:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn attachment_residuals_keep_derivatives_of_the_point_and_the_moving_curve() {
     use super::constraint::{self as k, Dual, Num, V};
@@ -2598,4 +2802,81 @@ fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller(
         assert_eq!(d, [Vec3::new(speed, -1.0, 0.0), Vec3::ZERO, Vec3::ZERO]);
     }
     assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
+}
+
+/// Spline knots retain their own domain when a trim window is unwrapped by a period.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [
+        (9., 0.),
+        (9., 2.),
+        (7., 2.),
+        (5., 2.),
+        (5., 0.),
+        (5., -2.),
+        (7., -2.),
+        (9., -2.),
+        (9., 0.),
+    ];
+    // Independent closed rational quadratic circle on a deliberately nonangular domain.
+    let knots = vec![10., 10., 10., 11., 11., 12., 12., 13., 13., 14., 14., 14.];
+    let homogeneous: Vec<[f64; 4]> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, z))| {
+            let weight = if i % 2 == 0 { 1.0 } else { w };
+            [x * weight, 0.0, z * weight, weight]
+        })
+        .collect();
+    // Pin the producer's contract directly, independently of any importer fallback.
+    for forward in [false, true] {
+        let label = Surface::PlacedRevolution {
+            profile: Box::new(Curve::RationalSpline {
+                knots: knots.clone(),
+                homogeneous: homogeneous.clone(),
+            }),
+            origin: [0.; 3],
+            axis: [0., 0., 1.],
+            matrix: [
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+                [0., 0., 1., 0.],
+                [0., 0., 0., 1.],
+            ],
+            forward,
+        };
+        let extent = if forward {
+            [[6., 10.], [0., 2. * PI]]
+        } else {
+            [[0., 2. * PI], [6., 10.]]
+        };
+        let (_, domain) = form::surface_within(&label, extent, 1e-5).unwrap();
+        assert_eq!(domain[usize::from(!forward)], [10., 14.]);
+    }
+}
+
+/// A point off a surface along its normal has its foot where it left it; one moved sideways as
+/// well (by 0.5, far past the 1e-9 reach) has not, so a projection clamped onto a boundary is
+/// told from a true foot. Read on a cylinder at a general (u, v): the normal there is
+/// ∂S/∂u × ∂S/∂v, and a step along ∂S/∂u made unit lies in the tangent plane.
+#[test]
+fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
+    let cylinder = SurfaceEval::new(&Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    })
+    .unwrap();
+    let uv = [0.7, 1.3];
+    let (q, su, sv) = cylinder.derivs(uv[0], uv[1]).unwrap();
+    let n = su.cross(sv);
+    let n = n * (1.0 / n.length());
+    let t = su * (1.0 / su.length());
+    assert_eq!(cylinder.is_foot(uv, q + n * 3.0, 1e-9), Some(true));
+    assert_eq!(cylinder.is_foot(uv, q - n * 0.5, 1e-9), Some(true));
+    assert_eq!(
+        cylinder.is_foot(uv, q + n * 3.0 + t * 0.5, 1e-9),
+        Some(false)
+    );
 }

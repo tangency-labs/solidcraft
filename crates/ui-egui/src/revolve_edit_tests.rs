@@ -691,6 +691,23 @@ fn a_legacy_closed_surface_revolve_offers_keep_as_surface() {
     assert!(!offered(&mut h, "Turn"));
 }
 
+/// #36288: a closed Surface Sweep along a body's edge that 0.69.0 saved says `stays_surface` and
+/// is a solid, so its edit offers Keep as Surface. Redefined with the setting it is a surface
+/// body, and the option is gone.
+#[test]
+fn a_closed_sweep_along_an_edge_saved_by_0_69_0_offers_keep_as_surface() {
+    let mut h = Harness::new();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/edge-path-closed-sweep-0.69.0.sc");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    let offered = |h: &Harness| crate::dialogs::legacy_closed_sheet(&h.app, h.app.session.doc.find_feature("RingSweep").unwrap());
+    assert!(offered(&h));
+    // The cut after it needs a solid, so it goes first.
+    h.app.run("timeline.delete", json!({"feature": "Groove"})).unwrap();
+    let params = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]], "stays_surface": true});
+    h.app.run("timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": params})).unwrap();
+    assert!(!offered(&h));
+}
+
 /// The bodies the open window's Target Bodies hold.
 fn target_bodies(h: &Harness) -> Option<Vec<String>> {
     crate::dialogs::targets::bodies(h.app.dialog.as_ref()?)

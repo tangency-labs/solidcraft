@@ -1,6 +1,10 @@
 //! A fillet's radius law (`SmFilletLaw` and its kinds): constant, linear, B-spline, and the
 //! law of control radii (`radii`). The surface intersector names it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::blend::fillet_section::section::GN_SHORT_PIECES;
 use crate::blend::round_room;
 use crate::blend::round_room::RoundRefusal;
 use crate::error::blend::trace::defect;
@@ -15,7 +19,12 @@ use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 
+mod arc_length;
+mod hold_line;
 mod radii;
+
+pub use arc_length::ArcLengthMap;
+pub use hold_line::{HoldPoint, HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.
@@ -48,6 +57,59 @@ pub enum FilletLawKind {
     },
 }
 
+/// Which round a variable-radius law builds: what its radius measures (not upstream, which
+/// builds the rolling ball only).
+///
+/// Both put the section's centre in the plane square to the edge at each point of it, the
+/// same distance from both faces; they differ in the section that centre carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoundSection {
+    /// The envelope of balls of radius `r(s)` rolled along the edge touching both faces:
+    /// each section is the circle along which the envelope touches its ball, tilted from
+    /// the plane square to the edge where the radius changes. The radius is the round's
+    /// curvature across it and a ball of that radius touches it without cutting in.
+    #[default]
+    RollingBall,
+    /// The circle of radius `r(s)` in the plane square to the edge at `s`, tangent there to
+    /// both faces' sections: the section definition, whose cross-sections are circles in
+    /// planes square to the spine (brep-bench's variable round). A section square to the edge
+    /// cuts the round in that circle exactly.
+    SquareToEdge,
+}
+
+/// Where the trace of a variable-radius round stops past the ends of a curved edge whose
+/// law falls outward there (not upstream). Both rounds are the same between the edge's ends;
+/// they differ in how far the surface runs on before the end faces trim it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunOn {
+    /// Both ends run on by one share of the edge, the larger that keeps every falling end
+    /// at a tenth of its radius or more.
+    #[default]
+    Held,
+    /// Each end runs on by itself and stops where its own radius reaches a tenth of the
+    /// end's, or where the trace turns back (#32976): it reaches further at the end where
+    /// the radius grows. Builds rounds the held run-on is too short for, and the reverse.
+    PerEnd,
+}
+
+/// The pieces the short proofs of one fillet have enclosed (not upstream, #32976), counted across
+/// its laws, its edges and its tries: every law of the fillet carries a clone of one counter. Its
+/// rounds are solved one after another, so what is left at each proof is the same on every machine.
+#[derive(Debug, Clone, Default)]
+pub struct ProofWork(Arc<AtomicUsize>);
+
+impl ProofWork {
+    /// The pieces left of [`GN_SHORT_PIECES`].
+    fn left(&self) -> usize {
+        GN_SHORT_PIECES.saturating_sub(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Counts `pieces` more.
+    fn count(&self, pieces: usize) {
+        self.0.fetch_add(pieces, Ordering::Relaxed);
+    }
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -62,6 +124,22 @@ pub struct FilletLaw {
     pub edge_arc_length: f64,
     /// `m_pExtended`: the extended edge curve.
     pub extended: Option<BSplineCurve>,
+    /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
+    pub section: RoundSection,
+    /// Not upstream: the law was read off its edge, each radius at the edge's own parameter
+    /// ([`FilletLaw::measured_along_its_edge`]).
+    pub measured: bool,
+    /// Not upstream: where the round's trace stops past the edge ([`RunOn::Held`] by default).
+    pub run_on: RunOn,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
+    /// Not upstream: the round is one only tried since #32976, so its surface's proof takes the
+    /// short way ([`Self::proves_shortly`]).
+    pub short_proof: bool,
+    /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
+    pub proof_work: Option<ProofWork>,
 }
 
 impl FilletLaw {
@@ -74,7 +152,65 @@ impl FilletLaw {
             edge_map: Extent1d::from_raw(0.0, 1.0),
             edge_arc_length: 0.0,
             extended: None,
+            section: RoundSection::RollingBall,
+            measured: false,
+            run_on: RunOn::Held,
+            keeps_parameter: false,
+            short_proof: false,
+            proof_work: None,
         }
+    }
+
+    /// This law building the round `section` ([`RoundSection`]).
+    #[must_use]
+    pub fn with_section(mut self, section: RoundSection) -> Self {
+        self.section = section;
+        self
+    }
+
+    /// This law with the round's trace stopped past the edge as `run_on` says ([`RunOn`]).
+    #[must_use]
+    pub const fn with_run_on(mut self, run_on: RunOn) -> Self {
+        self.run_on = run_on;
+        self
+    }
+
+    /// Whether the round's surface is proved with coarser pieces and a limit on the work
+    /// ([`crate::blend::fillet_section::section::GnSectionFsg::proving_shortly`], #32976): a
+    /// round that runs on per end, or along a chain that was refused before. A round tried
+    /// before is proved as it was.
+    #[must_use]
+    pub fn proves_shortly(&self) -> bool {
+        self.short_proof || self.run_on == RunOn::PerEnd
+    }
+
+    /// This law counting its short proofs in `work`, the whole fillet's.
+    #[must_use]
+    pub fn with_proof_work(mut self, work: &ProofWork) -> Self {
+        self.proof_work = Some(work.clone());
+        self
+    }
+
+    /// The pieces a short proof of this law's round may still enclose.
+    #[must_use]
+    pub fn proof_pieces_left(&self) -> usize {
+        self.proof_work
+            .as_ref()
+            .map_or(GN_SHORT_PIECES, ProofWork::left)
+    }
+
+    /// Counts the pieces a short proof of this law's round enclosed.
+    pub fn count_proof_pieces(&self, pieces: usize) {
+        if let Some(work) = &self.proof_work {
+            work.count(pieces);
+        }
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
+        self
     }
 
     /// `IsLinearLaw`: a linear law, or a B-spline law of degree 1.
@@ -276,6 +412,24 @@ impl FilletLaw {
         interval: &Extent1d,
         reverse: bool,
     ) -> Result<[f64; 3]> {
+        self.evaluate_side(parameter, interval, reverse, true)
+    }
+
+    /// [`Self::evaluate`] with the flag upstream sets (`from_left`, `true`) for a B-spline
+    /// law's evaluation at a knot of its curve passed as given (not upstream:
+    /// [`Self::along_arc_length`] reads both sides). The flag set reads the span above the
+    /// knot, unset the span below it (as [`Self::corner_parameters`] reads them).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::evaluate`].
+    pub fn evaluate_side(
+        &mut self,
+        parameter: f64,
+        interval: &Extent1d,
+        reverse: bool,
+        from_left: bool,
+    ) -> Result<[f64; 3]> {
         let edge_map = self.edge_map;
         match &mut self.kind {
             FilletLawKind::Base => Err(SolidError::blend(OP_EVAL, BlendFailure::LawHasNoValue)),
@@ -300,6 +454,7 @@ impl FilletLaw {
                 parameter,
                 interval,
                 reverse,
+                from_left,
             ),
         }
     }
@@ -369,6 +524,7 @@ fn bspline_evaluate(
     parameter: f64,
     interval: &Extent1d,
     reverse: bool,
+    from_left: bool,
 ) -> Result<[f64; 3]> {
     if interval.length() == 0.0 {
         return Err(SolidError::blend(OP_EVAL, BlendFailure::LawIntervalEmpty));
@@ -413,7 +569,7 @@ fn bspline_evaluate(
             on_curve = Some(curve_ivl.max());
         }
         if let Some(at) = on_curve {
-            return law_values(law_curve, at, param_scale, reverse);
+            return law_values(law_curve, at, param_scale, reverse, from_left);
         }
     }
 
@@ -479,7 +635,7 @@ fn bspline_evaluate(
         }
     }
     let law = extended_law.as_ref().unwrap_or(law_curve);
-    let values = law_values(law, law_t, param_scale, reverse)?;
+    let values = law_values(law, law_t, param_scale, reverse, from_left)?;
 
     // A law continued past its curve's ends is its end span's polynomial (#2706). Where
     // that overflows, the radius is one the solver cannot use: it is refused, naming the
@@ -504,8 +660,14 @@ fn bspline_evaluate(
 /// The radius and its first two derivatives by the edge parameter, from `law` at `law_t`
 /// (`param_scale`: the edge interval's length over the edge map's; `reverse`: the law runs
 /// from the interval's end).
-fn law_values(law: &BSplineCurve, law_t: f64, param_scale: f64, reverse: bool) -> Result<[f64; 3]> {
-    let pv = law.evaluate(law_t, 2, true, true)?;
+fn law_values(
+    law: &BSplineCurve,
+    law_t: f64,
+    param_scale: f64,
+    reverse: bool,
+    from_left: bool,
+) -> Result<[f64; 3]> {
+    let pv = law.evaluate(law_t, 2, from_left, true)?;
     let x = |i: usize| {
         pv.get(i).map(|v| v.x).ok_or_else(|| {
             SolidError::blend(

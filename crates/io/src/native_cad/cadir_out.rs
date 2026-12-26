@@ -177,12 +177,13 @@ impl PartExportCtx<'_> {
             Ok(framed) => (export_body(self.doc, b, Some(framed.as_ref().unwrap_or(&b.body)), offset, self.quality, self.needs), None),
             Err(e) => (export_body(self.doc, b, None, offset, self.quality, self.needs), Some(e.to_string())),
         };
-        let mass = self.physics.then(|| {
+        // A body left out of the mass (`body.mass`) is drawn but not weighed, with no warning.
+        let mass = (self.physics && self.doc.adds_mass(&b.name)).then(|| {
             crate::urdf::measured_body_mass(self.doc, self.model, b)
                 .map(|m| m.map(|(mass, centre, inertia)| BodyMass { mass, centre, inertia }))
                 .map_err(|e| e.to_string())
         });
-        Part { body, frame_error, component, hidden_in, mass }
+        Part { body, frame_error, component, hidden_in, mass, collision: self.doc.collision_shape(&b.name), closed: b.is_closed() }
     }
 
     /// Fallback [`Part`] when a worker thread panics while building `b`.
@@ -194,6 +195,8 @@ impl PartExportCtx<'_> {
             component,
             hidden_in,
             mass: self.physics.then(|| Err("CADIR export worker failed".to_string())),
+            collision: self.doc.collision_shape(&b.name),
+            closed: false,
         }
     }
 }

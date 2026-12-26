@@ -24,6 +24,9 @@
 //!   build for `wasm32-unknown-unknown`); the caller reads the file. The reader is
 //!   [`BrepData::read_from_file`] (unit `topology.brep_data`), which bounds every count it
 //!   reads and the nesting of its polymorphic readers (AGENTS.md section 1).
+//! - **Cavities (not upstream).** After its UV trim curves, a read turns round each inner
+//!   shell of a material region whose faces' volume is proved positive (a cavity the record
+//!   turns inside out, counted as material as read): [`cavity_shells::orient_cavity_shells`].
 //! - **Arena records.** `GlueEdgesGeneral` destroys the deleted edge's stable arena
 //!   record after its last edgeuse pair moves, and the shell it merges away
 //!   (`delete pDelShell`). Other plain `delete`s of edge uses, vertex uses and regions
@@ -129,7 +132,7 @@ use crate::boolean::merge::p1::{MergeState, VertexCopy};
 use crate::boolean::merge::p2::{make_faceuse_with, MergeContext, MergeOperand, TopologyCopy};
 use crate::boolean::topology_intersector::p1::{Relations, TopologyIntersector};
 use crate::curve::crv_on_surf::CrvOnSurf;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{
     ignore_status, ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER,
@@ -155,6 +158,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
+use crate::topology::brep::cavity_shells;
 use crate::topology::brep::p1;
 use crate::topology::brep::p10::{self, MakeTopologyOptions, TopologyEnv};
 use crate::topology::brep::p2;
@@ -789,12 +793,15 @@ fn remove_emptied_region(b: &mut Brep, reg: RegionId) -> Result<()> {
 /// [`Brep::new_with_infinite_region`]), then checks and fixes its UV trim curves, or
 /// rebuilds them with `rebuild_uv_trim_curves`. `env` names the new topology objects and
 /// receives their records and the attributes of the geometry copies (its
-/// `all_attributes` is not used: upstream passes an empty array).
+/// `all_attributes` is not used: upstream passes an empty array). Not upstream: a cavity
+/// whose shell the file turns inside out is then turned round
+/// ([`cavity_shells::orient_cavity_shells`]).
 ///
 /// # Errors
 ///
-/// Those of [`BrepData::read_from_file`] and
-/// [`p10::make_topology_from_data`]; [`SolidError::Unported`]
+/// Those of [`BrepData::read_from_file`],
+/// [`p10::make_topology_from_data`] and [`cavity_shells::orient_cavity_shells`];
+/// [`SolidError::Unported`]
 /// (`sm_CheckAndFixUVTrimCurves`, `RebuildUVTrimCurves`, and the callees of
 /// `MakeTopologyFromData`).
 pub fn read_from_file(
@@ -810,7 +817,8 @@ pub fn read_from_file(
 }
 
 /// [`read_from_file`] after its file is read into `brep_data`: the topology made from it,
-/// then the UV trim curves checked and fixed, or rebuilt with `rebuild_uv_trim_curves_flag`.
+/// then the UV trim curves checked and fixed, or rebuilt with `rebuild_uv_trim_curves_flag`,
+/// then its inside-out cavities turned round ([`cavity_shells::orient_cavity_shells`]).
 ///
 /// # Errors
 ///
@@ -834,7 +842,8 @@ pub fn read_from_data(
     if rebuild_uv_trim_curves_flag {
         rebuild_uv_trim_curves(k, b)?;
     }
-    Ok(())
+    // not upstream: a cavity whose shell the record turns inside out is read as a cavity
+    cavity_shells::orient_cavity_shells(k, b)
 }
 
 // ---- MakeFace -------------------------------------------------------------------------------
@@ -994,7 +1003,8 @@ fn make_face_transfer_attempt_with_state(
     let attempt = if legacy {
         // The copy shares the original's caches: upstream builds the face on the one
         // surface `MakeFace` keeps, so a cache made while building it stays with it.
-        let mut copy = p6::FaceSurfaceTransfer::new(owned_surface(transfer)?.clone_sharing_cache());
+        let mut copy = p6::FaceSurfaceTransfer::new(owned_surface(transfer)?.clone_sharing_cache())
+            .with_outside(transfer.outside());
         p6::make_face_topology_transfer_attempt_with_state(
             k,
             b,
@@ -1039,8 +1049,7 @@ fn make_face_transfer_attempt_with_state(
             transfer.install(b, new_face)?;
         }
         transfer.surface_mut(b)?.set_owner(Some(owner));
-        b.geometry_owner_keys
-            .insert(EntityRef::Face(new_face), owner);
+        b.set_geometry_owner_key(EntityRef::Face(new_face), Some(owner));
         b.sync_face_surface_tolerance(new_face)?;
         Ok(())
     })();
@@ -1050,7 +1059,7 @@ fn make_face_transfer_attempt_with_state(
             // result canonical without changing its status or construction order.
             let owner = this_face(face);
             transfer.surface_mut(b)?.set_owner(Some(owner));
-            b.geometry_owner_keys.insert(EntityRef::Face(face), owner);
+            b.set_geometry_owner_key(EntityRef::Face(face), Some(owner));
             b.sync_face_surface_tolerance(face)?;
         }
     }
@@ -1210,7 +1219,44 @@ pub fn make_face_with_curves(
         b,
         region,
         input,
-        surface,
+        p6::FaceSurfaceTransfer::new(surface),
+        uv_domain,
+        orientation,
+        crv_on_surf,
+        this_face,
+        &mut Vec::new(),
+        &mut ed::NotifyState::from_env(env),
+    )
+}
+
+/// [`make_face_with_curves`] of a face that closes a solid by itself, whose face use of
+/// orientation `outside` (relative to the surface) its maker knows to lie outside that
+/// solid: the split of the infinite region the face makes takes that face use's half as
+/// the infinite one, with no ray fired
+/// ([`p6::FaceSurfaceTransfer::with_outside`]). Not upstream.
+///
+/// # Errors
+/// As [`make_face_with_curves`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_face_with_curves_outside(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    input: FaceCurvesInput,
+    surface: Surface,
+    uv_domain: &Extent2d,
+    orientation: OrientType,
+    crv_on_surf: Option<bool>,
+    outside: Option<OrientType>,
+    this_face: &dyn Fn(FaceId) -> ObjectRef,
+    env: &mut ed::NotifyEnv<'_>,
+) -> Result<NewFace> {
+    make_face_with_curves_impl(
+        k,
+        b,
+        region,
+        input,
+        p6::FaceSurfaceTransfer::new(surface).with_outside(outside),
         uv_domain,
         orientation,
         crv_on_surf,
@@ -1368,7 +1414,7 @@ pub fn make_face_with_curves_with_state(
         b,
         region,
         input,
-        surface,
+        p6::FaceSurfaceTransfer::new(surface),
         uv_domain,
         orientation,
         crv_on_surf,
@@ -1384,7 +1430,7 @@ fn make_face_with_curves_impl(
     b: &mut Brep,
     region: Option<RegionId>,
     input: FaceCurvesInput,
-    surface: Surface,
+    mut transfer: p6::FaceSurfaceTransfer,
     uv_domain: &Extent2d,
     orientation: OrientType,
     crv_on_surf: Option<bool>,
@@ -1392,7 +1438,6 @@ fn make_face_with_curves_impl(
     curve_owners: &mut Vec<Option<EdgeId>>,
     state: &mut ed::NotifyState<'_>,
 ) -> Result<NewFace> {
-    let mut transfer = p6::FaceSurfaceTransfer::new(surface);
     let mut out = NewFace::default();
     make_face_with_curves_transfer_impl(
         k,
@@ -1487,6 +1532,35 @@ pub fn make_face_with_curves_transfer(
         false,
         false,
     )
+}
+
+/// (not upstream) whether the loop has another curve with both ends at `v`: an edge of it
+/// made already starting and ending at `v`, or a curve still to come in `rest` with both ends
+/// within `reach` of it. Two such are a seam's two sides.
+fn seam_partner_at(
+    k: &mut Kernel,
+    b: &Brep,
+    curves: &[Option<Curve>],
+    made: &[EdgeId],
+    rest: std::ops::Range<usize>,
+    v: VertexId,
+    reach: f64,
+) -> Result<bool> {
+    for &e in made {
+        if ed::start_vertex(b, e)? == Some(v) && ed::end_vertex(b, e)? == Some(v) {
+            return Ok(true);
+        }
+    }
+    let at = crate::topology::vertex::point(b, v)?;
+    for curve in curves.get(rest).unwrap_or_default().iter().flatten() {
+        let ivl = curve.natural_interval();
+        let start = curve.evaluate_point(k, ivl.min())?;
+        let end = curve.evaluate_point(k, ivl.max())?;
+        if at.distance(start) < reach && at.distance(end) < reach {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1656,6 +1730,10 @@ fn make_face_with_curves_transfer_impl(
                     let Some(Some(curve)) = s3d.get_mut(ci) else {
                         return Err(null("missing curve"));
                     };
+                    // (not upstream) a line moved to its targets is left on [0, 1], while its
+                    // UV curve, the edge's trim curve, and the edge it is sewn to stay on the
+                    // interval it was lifted from: it is read over that interval again
+                    let lifted_from = curve.natural_interval();
                     let deformed = curve.deform_to_end_point_targets_on_surface(
                         k,
                         new_start,
@@ -1667,6 +1745,9 @@ fn make_face_with_curves_transfer_impl(
                         InValueType::Unconstrained,
                         Some((surface, None)),
                     )?;
+                    if let CurveKind::Line(line) = curve.kind_mut() {
+                        line.read_over(lifted_from)?;
+                    }
                     if let Some(d) = deformed {
                         if let Some(slot) = s3d.get_mut(ci) {
                             *slot = Some(d);
@@ -1693,6 +1774,7 @@ fn make_face_with_curves_transfer_impl(
         // (not upstream) the end vertex of the last edge made, which the next curve starts
         // at when a vertex slot stands between them
         let mut last_end: Option<VertexId> = None;
+        let loop_edges_from = edges.len();
         let is_vertex_slot = |i: usize| vertex_slots.contains(&i);
         for jj in 0..n {
             let slot = curve_total + jj;
@@ -1810,6 +1892,37 @@ fn make_face_with_curves_transfer_impl(
                 }
                 if !me.found {
                     return Err(SolidError::invalid_input(OP, "loop does not close"));
+                }
+            }
+            // (not upstream) an open curve whose ends lie more than the zone tolerance apart
+            // is not an edge from a vertex to itself: an edge made so would have no face
+            // across it and leave the body open. The search above reaches twice the zone
+            // tolerance, so the end of a curve between the zone tolerance and twice it long
+            // (a fillet's rail crossing a crease a few tolerances before the section it ends
+            // at) finds the vertex the curve starts at. Its end is then matched by the
+            // vertex's own tolerance only, as `strict_vertex_tol` matches every end, and
+            // where no vertex is that near the curve ends at a new vertex of its own. Not
+            // for the curve that closes the loop, nor where another curve of the loop has
+            // both ends at that vertex too: a short seam the face lies on both sides of (a
+            // cylinder a few tolerances high) is one edge at one vertex.
+            if !strict_vertex_tol && me.found && found_start && jj + 1 < n && !closes_at_vertex {
+                let end_vertex = *at(&vertices, me.index)?;
+                if end_vertex == start_vertex
+                    && start_pt.distance(end_pt) > zone_tol
+                    && !seam_partner_at(
+                        k,
+                        b,
+                        &curves_3d,
+                        edges.get(loop_edges_from..).unwrap_or_default(),
+                        slot + 1..curve_total + n,
+                        end_vertex,
+                        2.0 * zone_tol,
+                    )?
+                {
+                    let strict = find_first_vertex_within_tol_to_pnt(b, &vertices, end_pt, 0.0)?;
+                    if !(strict.found && *at(&vertices, strict.index)? == start_vertex) {
+                        me = strict;
+                    }
                 }
             }
 
@@ -2304,7 +2417,11 @@ pub(crate) fn glue_edges_general_searching(
             eu1::set_orientation(b, deu2, o1)?;
         }
 
-        let surv_eus = ed::edgeuses(b, surv, None, None)?;
+        let surv_eus = if surv_wire {
+            ed::edgeuses(b, surv, None, None)?
+        } else {
+            Vec::new()
+        };
         ed::add_oriented_eu_pair(b, surv, deu1, deu2, Some(sector))?;
         // The moved edge uses now reference `surv`'s curve, interval and orientation, so
         // any gaps cached against `del` are stale (#21432).
@@ -2359,8 +2476,9 @@ pub(crate) fn glue_edges_general_searching(
 
         // Upstream destroys the deleted edge once its last pair has moved
         // (`delete pDeleteEdge`: its destruction notification and attribute cleanup).
+        // `del` was already unlinked from `b.edge_list` above via `remove_from_edge_list`.
         if b.edge(del)?.edgeuses.is_empty() {
-            ed::destroy(k, b, del, env)?;
+            ed::destroy_unlisted(k, b, del, env)?;
         }
         jj -= 2;
     }
@@ -3434,6 +3552,96 @@ mod tests {
         let (owners, edges, vertices) = build(&[]);
         assert_eq!((edges, vertices), (4, 4));
         assert!(owners.iter().all(Option::is_some), "{owners:?}");
+    }
+
+    /// The unit square again, its first side on the parameters -0.03 to 0.67 and ending 3e-5
+    /// short of the second: the gap is closed by moving both lines, and each edge still runs
+    /// over its UV curve's parameters, so the two agree at every parameter. The first edge's
+    /// line used to be left on 0 to 1, beside a trim curve on -0.03 to 0.67.
+    #[test]
+    fn a_line_moved_to_close_a_gap_keeps_its_parameters() {
+        let mut k = Kernel::default();
+        let mut b = Brep::new();
+        let region = b
+            .add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap();
+        b.set_infinite_region(Some(region));
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let mut uv_curves: Vec<Curve> = (0..4)
+            .map(|i| {
+                let (p, q) = (corners[i], corners[(i + 1) % 4]);
+                let short = if i == 0 { 3e-5 } else { 0.0 };
+                Curve::from(
+                    BSplineCurve::create_line_segment(
+                        2,
+                        Vec3::new(p.0, p.1, 0.0),
+                        Vec3::new(q.0 - short, q.1, 0.0),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let own = Extent1d::from_min_max(-0.03, 0.67);
+        assert!(uv_curves[0].reparam_bspline_to(&own).unwrap());
+        let mut owners = Vec::new();
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = ed::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        make_face_with_curve_owners_at_vertices(
+            &mut k,
+            &mut b,
+            Some(region),
+            FaceCurvesInput {
+                loops: vec![4],
+                curves_3d: None,
+                uv_curves: Some(uv_curves),
+                orientations: vec![OrientType::Same; 4],
+                loop_points: Vec::new(),
+            },
+            plane(),
+            &dom(),
+            OrientType::Same,
+            None,
+            &face_ref,
+            &[],
+            true,
+            &mut owners,
+            &mut env,
+        )
+        .unwrap();
+        let edges = p1::edges(&b, None).unwrap();
+        assert_eq!(edges.len(), 4);
+        let mut on_own = 0;
+        for e in edges {
+            let interval = b.edge(e).unwrap().interval;
+            if (interval.min() - own.min()).abs() < 1e-12 {
+                assert!((interval.max() - own.max()).abs() < 1e-12, "{interval:?}");
+                on_own += 1;
+            }
+            let edge = b.edge(e).unwrap();
+            let curve = edge.curve.as_ref().unwrap();
+            for eu in ed::edgeuses(&b, e, None, None).unwrap() {
+                let (Some(uv), _) = eu1::uv_trim_curve(&b, eu).unwrap() else {
+                    continue;
+                };
+                for f in [0.0, 0.25, 0.5, 1.0] {
+                    let t = interval.evaluate(f);
+                    let q = uv.evaluate_point(&k, t).unwrap();
+                    let on = plane().evaluate_point(&k, Point2::new(q.x, q.y)).unwrap();
+                    let at = curve.evaluate_point(&k, t).unwrap();
+                    assert!(on.distance(at) < 2e-5, "{e:?} at {t}: {on:?} {at:?}");
+                }
+            }
+        }
+        assert_eq!(on_own, 1);
     }
 
     #[test]

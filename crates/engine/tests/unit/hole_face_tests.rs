@@ -2894,6 +2894,29 @@ fn an_air_start_snaps_to_the_entry_face_and_a_position_depth_ending_above_it_is_
     assert!(e.contains("references"), "{e}");
 }
 
+/// The note about a start that moved to the face names the distance in the design's length unit: 3 mm is 0.11811024 in
+/// in an inch design, which says no millimetres, and a millimetre design says 3 mm as before. Every reply that carries
+/// the note says it so: the hole command's, `timeline.inspect` of the hole and the hole's row in `document.inspect`.
+#[test]
+fn the_note_about_a_moved_start_names_its_distance_in_the_designs_unit() {
+    let notes = |units: &str| {
+        let mut s = crate::session();
+        s.doc_mut().units = units.into();
+        run(&mut s, "solid.box", json!({"length": "20 mm", "width": "20 mm", "height": "10 mm", "name": "Plate"}));
+        let off_face = json!({"position": ["10 mm", "10 mm", "13 mm"], "direction": [0, 0, -1], "diameter": "4 mm", "depth": "5 mm", "name": "Hole"});
+        let text = |v: &serde_json::Value| v["note"].as_str().unwrap_or_default().to_string();
+        let reply = text(&run(&mut s, "solid.hole", off_face));
+        let inspected = text(&run(&mut s, "timeline.inspect", json!({"feature": "Hole"})));
+        let document = run(&mut s, "document.inspect", json!({}));
+        let row = document["timeline"].as_array().and_then(|rows| rows.iter().find(|r| r["name"] == "Hole")).map(text).unwrap_or_default();
+        [reply, inspected, row]
+    };
+    let in_mm = "Start moved 3 mm to the first face along the axis.".to_string();
+    let in_inches = "Start moved 0.11811024 in to the first face along the axis.".to_string();
+    assert_eq!(notes("mm"), [in_mm.clone(), in_mm.clone(), in_mm]);
+    assert_eq!(notes("in"), [in_inches.clone(), in_inches.clone(), in_inches]);
+}
+
 /// Editing a hole measured from its position, the Hole window sends back the entry it shows as
 /// the position: the hole keeps its position and so its depth (#21556).
 #[test]
@@ -3748,4 +3771,183 @@ fn a_hole_picked_on_a_concave_bore_facet_snaps_onto_the_face_and_drills() {
         .unwrap_err()
         .to_string();
     assert!(out.contains("is not on a face of a body"), "{out}");
+}
+
+/// What a Hole says in the Hole window and in its command's reply when it goes right through.
+fn remarked(s: &Session, feature: &str) -> String {
+    let id = s.doc.find_feature(feature).unwrap().id;
+    s.model.result(id).unwrap().hole_past_body_note().unwrap_or_default().to_string()
+}
+
+/// A blind hole whose depth runs past the far side of the part is a through hole, and builds as one
+/// with the volume of one. Its command's reply says so, with the depth and the thickness; the
+/// finished hole carries no warning. A depth short of the thickness, one equal to it, a hole with no depth (through
+/// all), and a tapped hole or a counterbore that stops inside the part say nothing.
+#[test]
+fn a_blind_hole_deeper_than_the_part_says_it_goes_through() {
+    let kinds = [
+        ("simple", json!({"diameter": 6})),
+        ("counterbore", json!({"type": "counterbore", "diameter": 6, "cb_diameter": 12, "cb_depth": 3})),
+        ("tapped", json!({"diameter": 5, "thread": "M6"})),
+    ];
+    for (kind, extra) in kinds {
+        for (depth, through) in [(5.0, false), (9.99, false), (10.0, false), (10.5, true), (50.0, true)] {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            let before = volume(&mut s);
+            let mut params = extra.clone();
+            params["position"] = json!([10, 15, 10]);
+            params["depth"] = json!(depth);
+            params["name"] = json!("H");
+            let reply = run(&mut s, "solid.hole", params);
+            let what = format!("{kind} depth={depth}: {}", remarked(&s, "H"));
+            // Nothing is wrong with the finished hole, and the reply says what the result keeps.
+            assert_eq!(said(&s, "H"), "", "{what}");
+            assert_eq!(reply["warning"].as_str().unwrap_or_default(), remarked(&s, "H"), "{what}");
+            if through {
+                assert!(remarked(&s, "H").contains(&format!("the hole is {depth} mm deep but `Plate` ends 10 mm from where it starts")), "{what}");
+            } else {
+                assert_eq!(remarked(&s, "H"), "", "{what}");
+            }
+            if kind == "simple" {
+                // The cut is the one it always was: a 6 mm bore as far as the plate goes.
+                let want = std::f64::consts::PI * 9.0 * f64::min(depth, 10.0);
+                assert!((before - volume(&mut s) - want).abs() < 1e-6, "{what}");
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert!((volume(&mut s) - before).abs() < 1e-9, "{what}");
+        }
+    }
+    // Through all has no depth to be past.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "diameter": 6, "name": "H"}));
+    assert_eq!(remarked(&s, "H"), "");
+    // Two spots past the part: one note counts them.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "HP"}));
+    run(&mut s, "sketch.point", json!({"point": [20, 8], "id": "a"}));
+    run(&mut s, "sketch.point", json!({"point": [30, 22], "id": "b"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "HP", "points": ["a", "b"], "diameter": 3, "depth": 20, "name": "H2"}));
+    assert!(remarked(&s, "H2").contains("2 of 2 holes are 20 mm deep but `Plate` ends 10 mm from where the first starts"), "{}", remarked(&s, "H2"));
+    // An inch design: the depth and the thickness are read in its unit and told in millimetres.
+    let mut inch = crate::session();
+    run(&mut inch, "document.units", json!({"units": "in"}));
+    run(&mut inch, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut inch, "solid.hole", json!({"position": [50, 50, 25.4], "diameter": 0.25, "depth": 0.5, "name": "Short"}));
+    assert_eq!(remarked(&inch, "Short"), "");
+    run(&mut inch, "solid.hole", json!({"position": [80, 80, 25.4], "diameter": 0.25, "depth": 2, "name": "Long"}));
+    assert!(remarked(&inch, "Long").contains("ends 25.4 mm from where it starts"), "{}", remarked(&inch, "Long"));
+}
+
+/// The note about a blind hole that goes right through names the body the cut takes material from:
+/// a hole that names `Boss`, which a Combine edited afterwards joins into `Base`, drills `Base`.
+#[test]
+fn the_through_note_of_a_blind_hole_names_the_body_a_joined_target_is_part_of() {
+    let mut s = crate::session();
+    let cube =
+        |name: &str, corner: [f64; 3]| json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": name});
+    run(&mut s, "solid.box", cube("Base", [0.0, 0.0, 0.0]));
+    run(&mut s, "solid.box", cube("Boss", [10.0, 0.0, 0.0]));
+    run(&mut s, "solid.box", cube("Extra", [0.0, 10.0, 0.0]));
+    run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Extra"], "operation": "join", "name": "Joined"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Spot"}));
+    run(&mut s, "sketch.point", json!({"point": [15, 5], "id": "p"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Spot", "points": ["p"], "diameter": 4, "depth": 30, "targets": ["Boss"], "name": "Joined hole"}));
+    assert!(
+        remarked(&s, "Joined hole").contains("the hole is 30 mm deep but `Boss` ends 10 mm from where it starts"),
+        "{}",
+        remarked(&s, "Joined hole")
+    );
+    run(&mut s, "timeline.edit", json!({"feature": "Joined", "set": {"tools": ["Extra", "Boss"]}}));
+    assert!(
+        remarked(&s, "Joined hole").contains("the hole is 30 mm deep but `Base` ends 10 mm from where it starts"),
+        "{}",
+        remarked(&s, "Joined hole")
+    );
+}
+
+/// A depth counted from the hole's position is counted from the face the hole enters, as the cut
+/// counts it: from a position 5 mm above a 10 mm plate, 12 mm cuts 7 mm and 16 mm cuts 11 mm.
+#[test]
+fn the_through_note_of_a_blind_hole_measured_from_its_position_counts_from_the_entry_face() {
+    for (depth, through) in [(12.0, false), (15.0, false), (16.0, true)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        let hole = json!({"position": [10, 15, 15], "direction": [0, 0, -1], "diameter": 6, "depth": depth, "measure_from": "position", "name": "H"});
+        run(&mut s, "solid.hole", hole);
+        let note = remarked(&s, "H");
+        if through {
+            assert!(note.contains("the hole is 11 mm deep but `Plate` ends 10 mm from where it starts"), "{depth}: {note}");
+        } else {
+            assert_eq!(note, "", "{depth}: {note}");
+        }
+    }
+}
+
+/// A hole feature with more spots than the note looks at (200) gives a lower bound, not a count
+/// of the whole feature: 201 spots through a 10 mm plate are "at least 200 of 201".
+#[test]
+fn the_through_note_of_a_feature_with_many_spots_is_a_lower_bound() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Grid"}));
+    let ids: Vec<String> = (0..201).map(|i| format!("p{i}")).collect();
+    for (i, id) in ids.iter().enumerate() {
+        run(&mut s, "sketch.point", json!({"point": [5.0 + 5.0 * (i % 22) as f64, 5.0 + 5.0 * (i / 22) as f64], "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Grid", "points": ids, "diameter": 2, "depth": 20, "name": "Many"}));
+    assert!(
+        remarked(&s, "Many").contains("at least 200 of 201 holes are 20 mm deep but `Plate` ends 10 mm from where the first starts"),
+        "{}",
+        remarked(&s, "Many")
+    );
+}
+
+/// How near the start a face is no exit is sized by the body the hole cuts, not by another body
+/// on the same axis: a foil 0.5 mm thick, with a body a million times larger below it.
+#[test]
+fn the_through_note_of_a_blind_hole_in_a_thin_body_ignores_a_huge_body_on_its_axis() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 0.5, "body_name": "Foil"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2e6, "width": 2e6, "height": 1e6, "corner": [-1e6, -1e6, -3e6], "operation": "new", "body_name": "Big"}),
+    );
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 0.5], "diameter": 4, "depth": 5, "targets": ["Foil"], "name": "Foil hole"}));
+    assert!(remarked(&s, "Foil hole").contains("the hole is 5 mm deep but `Foil` ends 0.5 mm from where it starts"), "{}", remarked(&s, "Foil hole"));
+}
+
+/// A hole typed onto a partial revolve's round wall drills along the wall's normal, also where the
+/// point lies in the plane of the revolve's end face. A turn of 270 deg ends in the plane x = 0, and
+/// (0, 2, 5) is the middle of the outer wall there; a turn of 300 deg ends in the plane at 300 deg,
+/// which holds the wall's point at 120 deg. The point was taken for "on that flat face", and the hole
+/// drilled sideways along its normal and cut half what it cuts anywhere else on the wall.
+#[test]
+fn a_hole_typed_where_a_partial_revolves_wall_meets_its_end_planes_drills_into_the_wall() {
+    let removed = |angle: &str, at: [f64; 3], direction: Option<[f64; 3]>| -> f64 {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [5, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": angle, "operation": "new", "body_name": "Ring"}));
+        let before = volume(&mut s);
+        let mut hole = json!({"position": at, "diameter": 1.2, "depth": 1, "name": "Hole"});
+        if let Some(d) = direction {
+            hole["direction"] = json!(d);
+        }
+        run(&mut s, "solid.hole", hole);
+        before - volume(&mut s)
+    };
+    for (angle, deg) in [("270 deg", 90.0_f64), ("300 deg", 120.0)] {
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
+        let at = [5.0 * c, 2.0, 5.0 * sn];
+        let into_wall = removed(angle, at, Some([-c, 0.0, -sn]));
+        let typed = removed(angle, at, None);
+        assert!(into_wall > 1.1, "{angle}: the reference hole removes {into_wall} mm3");
+        assert!((typed - into_wall).abs() < 1e-6, "{angle}: a hole typed at {at:?} removes {typed} mm3, along the wall's normal {into_wall} mm3");
+    }
 }
