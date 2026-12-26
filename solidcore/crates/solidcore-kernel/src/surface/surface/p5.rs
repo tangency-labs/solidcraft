@@ -190,18 +190,6 @@ fn at(m: &[Vec<Vec3>], i: usize, j: usize, op: &'static str) -> Result<Vec3> {
 
 // ---- IsSingularity ----------------------------------------------------------------------------
 
-/// Not upstream (tangency-labs/solidcraft#41119): whether the first derivative `d` vanishes at
-/// the point it was taken at but for rounding. Beside a pole it grows with the distance from the
-/// pole, `d = cross * (t - t0)`, `cross` the mixed derivative and `t` the parameter across the
-/// collapsed side, so its zero is `|d| / |cross|` away: under `EFF_ZERO` of the domain's
-/// `length` in `t`, it is here. Upstream's test, `|d|` under a fixed 1e-12, depends on where the
-/// surface is: a collapsed row moved away from the origin rounds to equal points, and one moved
-/// onto it keeps the rounding of the coordinates it came from, more than 1e-12 on a cone a few
-/// metres across.
-fn vanishes_at_the_end(d: Vec3, cross: Vec3, length: f64) -> bool {
-    d.length() < EFF_ZERO * cross.length() * length
-}
-
 /// The result of [`Surface::is_singularity`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Singularity {
@@ -215,6 +203,27 @@ pub struct Singularity {
 }
 
 impl Surface {
+    /// Not upstream (tangency-labs/solidcraft#41119): whether `uv` lies on a natural boundary
+    /// along `along` that [`Surface::get_singularities`] finds to be one point, by the extent of
+    /// the boundary against the surface's size. The derivative along such a side is rounding, over
+    /// a fixed 1e-12 on a cone a few metres across whose apex was moved onto the origin (elsewhere
+    /// the same rounding is lost in the coordinate). A surface that cannot be asked has none.
+    fn is_on_collapsed_side(&self, k: &Kernel, uv: Point2, along: SurfParamType) -> Result<bool> {
+        let domain = self.natural_uv_domain_with_nurb(k)?;
+        let (across, ends, low, high) = if along == SurfParamType::U {
+            (uv.y, domain.v_interval(), SS_VMIN, SS_VMAX)
+        } else {
+            (uv.x, domain.u_interval(), SS_UMIN, SS_UMAX)
+        };
+        let (at_low, at_high) = (are_same(across, ends.min()), are_same(across, ends.max()));
+        if !(at_low || at_high) {
+            return Ok(false);
+        }
+        let sides = ignored(self.get_singularities(k, false, false))?
+            .map_or(SS_NONE, |found| u64::from(found.singular));
+        Ok((at_low && sides & low != 0) || (at_high && sides & high != 0))
+    }
+
     /// Whether `uv` is a singularity (a zero or near zero first derivative, or a point
     /// within `d3d_tol` of a pole) and in which direction (`IsSingularity`; upstream's
     /// defaults are `d3dTol = SM_EFF_ZERO`, `bPtTestOnly = FALSE`). A plane has none.
@@ -318,7 +327,7 @@ impl Surface {
 
                     // Not upstream (tangency-labs/solidcraft#41119): on the pole itself what is
                     // left of Su is rounding, and its direction, read below, is any direction.
-                    singular_u = vanishes_at_the_end(su, suv, dom_size.y);
+                    singular_u = self.is_on_collapsed_side(k, uv, SurfParamType::U)?;
 
                     // At the low end of the domain (the v domain), Su would be
                     // increasing, at the top it's decreasing.
@@ -358,7 +367,7 @@ impl Surface {
                     let mag_sv_u = sv_unit.dot(suv);
 
                     // (as above, for the other direction)
-                    singular_v = vanishes_at_the_end(sv, suv, dom_size.x);
+                    singular_v = self.is_on_collapsed_side(k, uv, SurfParamType::V)?;
 
                     // At the low end of the domain (the u domain), Sv would be
                     // increasing, at the top it's decreasing.
