@@ -381,12 +381,14 @@ mod smlib {
     /// `made`, what a boolean of `operands` gives, or its refusal where the boolean is done in a way
     /// it was not before there was a choice ([`solidcore_ops::session::done_again_another_way`]) and
     /// gives what no boolean of solids does, though the feature's check may accept it: an open body,
-    /// one without a positive volume, or one with a piece thinner than [`LEAF`] or smaller than
-    /// [`CHIP`]. Whether it passes the full check is for [`stands`] and [`passes`].
+    /// one without a positive volume, one with a piece thinner than [`LEAF`] or smaller than
+    /// [`CHIP`], or one that is not `op` of the operands somewhere on their boundaries
+    /// ([`solidcraft_smlib::Brep::holds_all_round`]): a wave's crest past the face it is joined to can be
+    /// left out of a valid solid. Whether it passes the full check is for [`stands`] and [`passes`].
     ///
     /// Refused, the operation goes on as if there were no such way (#39740). The answer there was
     /// before is left as it is, and nothing is asked of it.
-    fn sound(made: Result<Option<Body>>, operands: &[&Body]) -> Result<Option<Body>> {
+    fn sound(made: Result<Option<Body>>, operands: &[&Body], op: BoolOp) -> Result<Option<Body>> {
         let Ok(Some(body)) = &made else { return made };
         if !solidcore_ops::session::done_again_another_way() || !operands.iter().all(|b| solid(b)) {
             return made;
@@ -400,10 +402,17 @@ mod smlib {
             }
             Ok(false)
         };
+        let holds = || -> Result<bool> {
+            let of = operands.iter().map(|b| b.smlib()).collect::<Result<Vec<_>>>()?;
+            let of: Vec<&solidcraft_smlib::Brep> = of.iter().map(|b| &**b).collect();
+            body.smlib()?.holds_all_round(&of, kind(op)).map_err(|e| failed("operation", e))
+        };
         let what = if !solid(body) || !body.has_positive_volume() {
             "is not a closed solid"
         } else if body.material_region_count() > 1 && leaves().unwrap_or(true) {
             "has a piece with no thickness"
+        } else if !holds().unwrap_or(false) {
+            "leaves a part of an operand out"
         } else {
             return made;
         };
@@ -421,7 +430,7 @@ mod smlib {
 
     /// [`boolean`] with the contacts read as this thread's calls read them.
     pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        sound(boolean_as_given(a, b, op), &[a, b])
+        sound(boolean_as_given(a, b, op), &[a, b], op)
     }
 
     /// [`boolean_as_read`], its answer not looked at.
@@ -566,7 +575,7 @@ mod smlib {
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
     fn union_all_as_read(bodies: &[&Body]) -> Result<Body> {
-        let made = sound(union_all_as_given(bodies).map(Some), bodies)?;
+        let made = sound(union_all_as_given(bodies).map(Some), bodies, BoolOp::Union)?;
         made.ok_or_else(|| KernelError::Internal("a union came out empty".into()))
     }
 

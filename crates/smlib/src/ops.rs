@@ -321,6 +321,13 @@ impl Brep {
         r
     }
 
+    /// Whether this is what `op` makes of `operands`, asked at points of all their boundaries, as
+    /// [`solidcore_ops::boolean::holds_all_round`] tells it.
+    pub fn holds_all_round(&self, operands: &[&Brep], op: BooleanOp) -> Result<bool> {
+        let bodies: Vec<_> = operands.iter().map(|b| b.core()).collect();
+        core::boolean::holds_all_round(&bodies, op, self.core())
+    }
+
     /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
     /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
     pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {

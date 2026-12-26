@@ -31,6 +31,7 @@ use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::brep_bounding_box;
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -230,25 +231,17 @@ pub fn refuting_point(
     let (in_a, in_b) = (a.locate_points(points)?, b.locate_points(points)?);
     let in_result = result.map(|r| r.locate_points(points)).transpose()?;
     for (i, point) in points.iter().enumerate() {
-        let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
+        let of = |located: &[Result<PointLocation>]| {
+            located
+                .get(i)
+                .and_then(|l| l.as_ref().ok())
+                .and_then(|&l| side_of(l))
+        };
+        let (Some(of_a), Some(of_b)) = (of(&in_a), of(&in_b)) else {
             continue;
         };
-        // whether the result has material where each of the two does or does not
-        let made = |in_a: bool, in_b: bool| match op {
-            BooleanOp::Union => in_a || in_b,
-            BooleanOp::Intersect => in_a && in_b,
-            BooleanOp::Subtract => in_a && !in_b,
-        };
-        // on a boundary, the result there on either side of it
-        let sides = match (material_at(*of_a), material_at(*of_b)) {
-            (Some(in_a), Some(in_b)) => [made(in_a, in_b); 2],
-            (None, Some(in_b)) if matches!(of_a, PointLocation::OnBoundary) => {
-                [made(true, in_b), made(false, in_b)]
-            }
-            (Some(in_a), None) if matches!(of_b, PointLocation::OnBoundary) => {
-                [made(in_a, true), made(in_a, false)]
-            }
-            _ => continue,
+        let Some(sides) = sides_there(op, &[of_a, of_b]) else {
+            continue;
         };
         let known = match sides {
             [true, true] => PointLocation::Inside,
@@ -269,14 +262,96 @@ pub fn refuting_point(
     Ok(None)
 }
 
-/// Whether a body has material at a point located in it: `None` on its boundary, or where that is
-/// not told.
-const fn material_at(location: PointLocation) -> Option<bool> {
+/// Where a point lies in a body: `Some(true)` in its material, `Some(false)` in its void, `None` on
+/// its boundary.
+type Side = Option<bool>;
+
+/// The [`Side`] of a point located in a body; `None` where that is not told.
+const fn side_of(location: PointLocation) -> Option<Side> {
     match location {
-        PointLocation::Inside => Some(true),
-        PointLocation::Outside => Some(false),
-        _ => None,
+        PointLocation::Inside => Some(Some(true)),
+        PointLocation::Outside => Some(Some(false)),
+        PointLocation::OnBoundary => Some(None),
+        PointLocation::Unsure { .. } => None,
     }
+}
+
+/// Whether the result of `op` has material on either side of the boundary that a point is on, which
+/// lies in the operands as `of` says, in order; the same twice for a point clear of them all. `None`
+/// for one on the boundaries of more than one, where the result there is not known from the sides.
+fn sides_there(op: BooleanOp, of: &[Side]) -> Option<[bool; 2]> {
+    if of.iter().filter(|side| side.is_none()).count() > 1 {
+        return None;
+    }
+    let made = |on_boundary: bool| {
+        let mut has = of.iter().map(|side| side.unwrap_or(on_boundary));
+        match op {
+            BooleanOp::Union => has.any(|m| m),
+            BooleanOp::Intersect => has.all(|m| m),
+            BooleanOp::Subtract => has.next().unwrap_or(false) && !has.any(|m| m),
+        }
+    };
+    Some([made(true), made(false)])
+}
+
+/// Whether `result` is what `op` makes of `bodies` (a difference: the first less the others), to
+/// within a skin ([`skin_reach_3d`]), asked at points of the whole boundaries of them all
+/// ([`boundary_points`]), as [`refuting_point`] is at given ones. An intersection of the boundaries
+/// that was missed shows so: a wave's crest left out of a union, or a groove left in a difference, is
+/// a closed valid solid all the same, and has no vertex of an operand on it. Of two bodies only the
+/// edges and faces in reach of both are asked. Points that cannot be made are no such proof, and a
+/// point that cannot be located shows nothing.
+///
+/// # Errors
+/// A cancellation or a spent work budget; the kernel's error from a copy.
+pub fn holds_all_round(bodies: &[&Body], op: BooleanOp, result: &Body) -> Result<bool> {
+    let named: Vec<(&'static str, &Body)> = bodies.iter().map(|&b| ("operand", b)).collect();
+    run_on("SmApiBoolean", &named, |k| {
+        let made = read_locked(result, |b| brep_copy(k, b))?;
+        let mut of = Vec::with_capacity(bodies.len());
+        let (mut skin, mut near) = (0.0_f64, Vec::new());
+        for body in bodies {
+            let b = read_locked(body, |b| brep_copy(k, b))?;
+            let zone = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
+            skin = skin.max(skin_reach_3d(zone));
+            if bodies.len() == 2 {
+                near.push(brep_bounding_box(k, &b, false)?);
+            }
+            of.push(b);
+        }
+        let mut points: Vec<([f64; 3], f64)> = Vec::new();
+        for (b, against) in of.iter().flat_map(|b| [(b, &made), (&made, b)]) {
+            match boundary_points(k, b, against, skin_reach_3d(skin), &near) {
+                Ok(more) => points.extend(more.iter().map(|p| ([p.x, p.y, p.z], skin))),
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(false),
+            }
+        }
+        let sides = |b: &Brep| -> Vec<Option<Side>> {
+            locate_points_with_tolerances(k, b, &points)
+                .into_iter()
+                .map(|l| match l {
+                    Ok(Located::OnBoundary) => Some(None),
+                    Ok(Located::InRegion { material, .. }) => material.map(Some),
+                    Err(_) => None,
+                })
+                .collect()
+        };
+        let in_result = sides(&made);
+        let in_operands: Vec<Vec<Option<Side>>> = of.iter().map(sides).collect();
+        k.check_cancelled("SmApiBoolean")?;
+        Ok(in_result.iter().enumerate().all(|(i, found)| {
+            let Some(Some(material)) = found else {
+                return true;
+            };
+            let at: Option<Vec<Side>> = in_operands
+                .iter()
+                .map(|located| located.get(i).copied().flatten())
+                .collect();
+            at.and_then(|at| sides_there(op, &at))
+                .is_none_or(|sides| sides == [*material; 2])
+        }))
+    })
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -1153,7 +1228,7 @@ impl Held {
         for b in &self.operands {
             let skin = skin_reach_3d(brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
             for (of, against, material) in [(b, result, true), (result, b, false)] {
-                let points = match boundary_points(k, of, against, skin_reach_3d(skin)) {
+                let points = match boundary_points(k, of, against, skin_reach_3d(skin), &[]) {
                     Ok(points) => points,
                     Err(e) if e.is_cancelled() => return Err(e),
                     Err(_) => return Ok(false),
@@ -1928,6 +2003,26 @@ mod tests {
             refuted(BooleanOp::Subtract, Some(&a), &[on_both, both]),
             Some(both)
         );
+    }
+
+    /// Two unit cubes, the second moved by half along x: each right answer agrees with them all round,
+    /// and the first cube, the second or the two halves of their union apart do not.
+    #[test]
+    fn a_result_that_lost_or_kept_a_part_does_not_hold_all_round() {
+        all_fixes();
+        let (a, b) = (cube([0.0; 3]), cube([0.5, 0.0, 0.0]));
+        for op in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
+            let right = boolean(a.copy().unwrap(), b.copy().unwrap(), op).unwrap();
+            assert!(holds_all_round(&[&a, &b], op, &right.unwrap()).unwrap());
+            for wrong in [&a, &b] {
+                assert!(!holds_all_round(&[&a, &b], op, wrong).unwrap(), "{op:?}");
+            }
+        }
+        let c = cube([0.0, 0.5, 0.0]);
+        let two = union_all(vec![a.copy().unwrap(), b.copy().unwrap()]).unwrap();
+        let three = union_all(vec![two.copy().unwrap(), c.copy().unwrap()]).unwrap();
+        assert!(holds_all_round(&[&a, &b, &c], BooleanOp::Union, &three).unwrap());
+        assert!(!holds_all_round(&[&a, &b, &c], BooleanOp::Union, &two).unwrap());
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
