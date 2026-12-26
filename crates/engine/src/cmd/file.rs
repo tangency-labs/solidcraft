@@ -8986,6 +8986,38 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(warned, "the warning names the hole: {reply}");
     }
 
+    /// #38017 review: a tapped hole whose thread goes deeper than its wall is cut and warns, and a
+    /// later scale drops the records of the threads it scaled. The hole's thread is in the scaled
+    /// body all the same: the file is that of a design with the hole modelled, and counts it. Before,
+    /// the hole was taken for one that cut nothing and was written cosmetic.
+    #[test]
+    fn model_threads_keeps_a_warned_thread_that_is_scaled_later() {
+        let tmp = tempfile::tempdir().unwrap();
+        let export = |modeled: bool, extra: Value| {
+            let mut s = Session::default();
+            let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position": [20, 15, 12], "direction": [0, 0, -1], "diameter": 5, "depth": 30, "thread": "M6", "thread_depth": 20, "modeled": modeled, "name": "Tap"}),
+            );
+            run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2}));
+            let path = tmp.path().join(format!("scaled-{modeled}.stl"));
+            let mut p = json!({"path": path});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let reply = run(&mut s, "file.export", p);
+            (std::fs::read(&path).unwrap().get(80..).unwrap_or_default().to_vec(), reply, s)
+        };
+        let (wanted, _, modelled) = export(true, json!({}));
+        let hole = modelled.doc.features.iter().find(|f| f.name == "Tap").unwrap().id;
+        assert!(modelled.model.result(hole).unwrap().warning.is_some(), "the hole must warn, or the case is not reached");
+        assert!(!modelled.model.state().modelled_threads.contains_key(&hole), "the scale must drop its record");
+        let (written, reply, _) = export(false, json!({"model_threads": "all"}));
+        assert_eq!(reply["modelled_threads"], json!(1), "{reply}");
+        assert!(written == wanted, "the thread is in the file as a modelled design writes it");
+    }
+
     /// #24613: `model_threads` writes cosmetic threads modelled into the exported file only. Each
     /// file is the same, byte for byte, as the export of a design whose threads were modelled when
     /// they were made (an M6 stud's external thread, and an M6 tapped hole's internal one in a

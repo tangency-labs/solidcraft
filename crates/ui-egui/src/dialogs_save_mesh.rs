@@ -183,6 +183,8 @@ pub struct AppExit {
     path: String,
     /// The answer of the send: an exit with an error replaces the status line that named the file's threads.
     sent: Value,
+    /// The status line of the send itself, which a later failure may replace ([`over_unread`]).
+    said: Option<String>,
     /// When to stop looking.
     until: web_time::Instant,
 }
@@ -478,7 +480,7 @@ pub fn tick_wait(app: &mut SolveApp, ctx: &egui::Context) {
     let path = wait.result.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     if ready && path.is_empty() {
         // Nothing was written to send (the answer had no path): say so, rather than open "".
-        app.set_status(tr!("ui.slicer_no_file", slicer = &wait.slicer.name), true);
+        over_unread(app, None, |app| app.set_status(tr!("ui.slicer_no_file", slicer = &wait.slicer.name), true));
     } else if ready {
         // The file is already written: open that one, rather than export the design again.
         let mut result = wait.result;
@@ -491,9 +493,10 @@ pub fn tick_wait(app: &mut SolveApp, ctx: &egui::Context) {
                 Err(e) => obj.insert("slicer_error".into(), json!(e)),
             };
         }
-        report(app, &result);
+        over_unread(app, None, |app| report(app, &result));
     } else {
-        not_opened(app, &tr!("ui.slicer_no_response", slicer = &wait.slicer.name, path = &path), &wait.result);
+        let said = tr!("ui.slicer_no_response", slicer = &wait.slicer.name, path = &path);
+        over_unread(app, None, |app| not_opened(app, &said, &wait.result));
     }
 }
 
@@ -1465,7 +1468,14 @@ fn send_to_app(app: &mut SolveApp, params: Value) {
     if let Some(pid) = started {
         let name = result.get("app").and_then(Value::as_str).unwrap_or_default().to_string();
         let path = result.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
-        app.app_exit = Some(AppExit { pid, name, path, sent: result, until: web_time::Instant::now() + EXIT_WINDOW });
+        app.app_exit = Some(AppExit {
+            pid,
+            name,
+            path,
+            sent: result,
+            said: app.status.as_ref().map(|s| s.0.clone()),
+            until: web_time::Instant::now() + EXIT_WINDOW,
+        });
     }
 }
 
@@ -1508,7 +1518,23 @@ fn report_app(app: &mut SolveApp, result: &Value) {
 fn app_ended(app: &mut SolveApp, started: &AppExit, exit: apps::Exit) {
     if let Some(problem) = exit.problem(&started.name, &started.path) {
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
-        not_started(app, &problem, &started.sent);
+        over_unread(app, started.said.as_deref(), |app| not_started(app, &problem, &started.sent));
+    }
+}
+
+/// `say` a status line that comes a while after the send it is about. A warning still unread by then, such as the one about
+/// a newer file's threads, is not lost to it: it stays below the new line. `own` is the line the same send left, which
+/// the new one replaces.
+fn over_unread(app: &mut SolveApp, own: Option<&str>, say: impl FnOnce(&mut SolveApp)) {
+    let unread = app.status.as_ref().filter(|s| app.status_sticky_at == Some(s.1) && own != Some(s.0.as_str())).map(|s| s.0.clone());
+    say(app);
+    // Both are in the messages already, so only the line shown is put together.
+    if let Some(unread) = unread
+        && let Some((text, at, error)) = &mut app.status
+    {
+        *text = format!("{text}\n{unread}");
+        *error = true;
+        app.status_sticky_at = Some(*at);
     }
 }
 
@@ -2684,7 +2710,8 @@ mod tests {
         };
         let ended: Fail = |h, sent| {
             let (name, path) = ("Ghost Slicer".to_string(), "/tmp/part.3mf".to_string());
-            let started = AppExit { pid: 0, name, path, sent: sent.clone(), until: web_time::Instant::now() };
+            let said = h.app.status.as_ref().map(|s| s.0.clone());
+            let started = AppExit { pid: 0, name, path, sent: sent.clone(), said, until: web_time::Instant::now() };
             app_ended(&mut h.app, &started, apps::Exit { code: Some(3) });
         };
         for (what, fail) in [("lost", lost), ("never ready", never_ready), ("ended with an error", ended)] {
@@ -2696,6 +2723,37 @@ mod tests {
             fail(&mut h, &sent(json!([])));
             assert!(h.app.status_sticky_at.is_none(), "{what}: every thread went in as asked for");
         }
+    }
+
+    /// A failure that comes late does not take the place of the unread warning about a newer file (#38017 review): the first
+    /// app ends with an error after a second file was written, with a thread at its own size, for an app that did not
+    /// start. Whoever opens the second file by hand still sees it. The first send's own warning is replaced, not doubled,
+    /// and the warning goes when it is dismissed. Before, only the first file was named.
+    #[test]
+    fn a_late_failure_leaves_the_unread_warning_of_a_newer_file() {
+        let mut h = crate::scenario::Harness::new();
+        let sent = |path: &str, name: &str| {
+            let warning = format!("{name} is written at its own size, without the clearance: it seals along its taper");
+            json!({"path": path, "modelled_threads": 1, "warnings": [warning]})
+        };
+        let first = sent("/tmp/first.3mf", "Alpha");
+        report_app(&mut h.app, &json!({"app": "Ghost App", "command": ["ghost"], "path": "/tmp/first.3mf", "warnings": first["warnings"]}));
+        let said = h.app.status.as_ref().map(|s| s.0.clone());
+        let (name, path) = ("Ghost App".to_string(), "/tmp/first.3mf".to_string());
+        let started = AppExit { pid: 0, name, path, sent: first, said, until: web_time::Instant::now() };
+        let ends = |h: &mut crate::scenario::Harness| {
+            app_ended(&mut h.app, &started, apps::Exit { code: Some(3) });
+            h.app.status.clone().unwrap().0
+        };
+        let alone = ends(&mut h);
+        assert_eq!(alone.matches("Alpha").count(), 1, "its own warning once: {alone}");
+        not_started(&mut h.app, "No second app", &sent("/tmp/second.3mf", "Beta"));
+        let newer = h.app.status.clone().unwrap().0;
+        let both = ends(&mut h);
+        assert_eq!(both, format!("{alone}\n{newer}"));
+        assert!(newer.contains("Beta") && h.app.status_sticky_at == h.app.status.as_ref().map(|s| s.1), "it must not go unread");
+        h.app.set_status("Something else", false);
+        assert_eq!(ends(&mut h), alone, "nothing was unread");
     }
 
     /// Each warning about a thread is said in the user's language, with the names as the user wrote them; what is

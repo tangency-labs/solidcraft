@@ -158,13 +158,15 @@ impl Chosen {
 
     /// Why the evaluated copy does not hold this thread modelled: its feature fails, or it only
     /// warned and cut nothing (a tapped hole moved off the material has no wall to thread). A
-    /// feature that warns and still cut its thread, such as one deeper than its wall, holds it.
+    /// feature that warns and still cut its thread, such as one deeper than its wall, holds it. That
+    /// is read right after the feature: a later one may drop the record of a thread it scales,
+    /// while its grooves stay in the body.
     fn missing_in(&self, copy: &Session) -> Option<String> {
         let result = copy.model.result(self.id)?;
         if let Some(e) = &result.error {
             return Some(failed(e));
         }
-        let cut = copy.model.state().modelled_threads.get(&self.id).is_some_and(|made| !made.is_empty());
+        let cut = result.state.modelled_threads.get(&self.id).is_some_and(|made| !made.is_empty());
         result.warning.clone().filter(|_| !cut)
     }
 }
