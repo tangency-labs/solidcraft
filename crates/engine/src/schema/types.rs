@@ -1510,6 +1510,8 @@ impl JsonSchema for ProfilesParam {
             "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true,
             "items": {"type": "string", "minLength": 1, "maxLength": 512}
         });
+        // The curves around a profile or one of its holes, in a `whole_boundaries` selection.
+        let boundary = json!({"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 512}});
         // A list is all indices, all points, or all curve selections, as the helper reads it;
         // the `not`s give its precedence (a list whose items all have `point` is points, an
         // item's `curves` wins over its `loops`; `type: whole_boundaries` wins over an
@@ -1548,7 +1550,21 @@ impl JsonSchema for ProfilesParam {
                 {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
-                        {"type": "object", "properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "type": {"enum": ["whole_boundaries"]},
+                                "profiles": {
+                                    "description": "Each profile by every curve of its outline and of each of its holes.",
+                                    "type": "array", "minItems": 1, "maxItems": 128, "items": {
+                                        "type": "object",
+                                        "properties": {"outer": boundary, "holes": {"type": "array", "items": boundary}},
+                                        "required": ["outer", "holes"], "additionalProperties": false
+                                    }
+                                }
+                            },
+                            "required": ["type", "profiles"], "additionalProperties": false
+                        },
                         {"type": "object", "properties": {"type": {"enum": ["drawn_material", "drawn_material_filled"]}}, "required": ["type"], "additionalProperties": false},
                         {"type": "object", "properties": {"type": {"enum": ["text_regions"]}, "links": associations}, "required": ["type", "links"]},
                         {"type": "object", "properties": {"type": {"enum": ["linked_faces"]}, "links": associations}, "required": ["type", "links"]},

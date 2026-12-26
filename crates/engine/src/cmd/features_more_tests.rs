@@ -5299,6 +5299,22 @@ fn loft_joined_onto_a_box_exports_one_connected_mesh() {
     assert_eq!(pieces.len(), 1);
 }
 
+/// A section's `profiles` given as `{"type": "whole_boundaries"}` alone, all the published schema
+/// asked for, was refused as "damaged design: invalid analytic offset topology or boundary
+/// reference". The design is whole: the refusal names the field the value lacks, and leaves the
+/// design as it was.
+#[test]
+fn a_loft_section_with_a_bad_profiles_value_is_told_what_the_value_lacks() {
+    let mut s = loft_on_box("new_body");
+    let before = s.doc.to_json();
+    let sections = |profiles: Value| json!({"sections": [{"sketch": "L0", "profiles": profiles}, {"sketch": "L1"}], "operation": "new_body"});
+    let error = s.execute("solid.loft", &sections(json!({"type": "whole_boundaries"}))).unwrap_err().to_string();
+    assert!(error.contains("whole_boundaries") && error.contains("needs `profiles`"), "{error}");
+    assert!(!error.contains("damaged design"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.loft", sections(json!("all")));
+}
+
 fn loft_between_blocks() -> (Session, Value) {
     let mut s = Session::default();
     for (name, z) in [("Lower", -5), ("Upper", 15)] {

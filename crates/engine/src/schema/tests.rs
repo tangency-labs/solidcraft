@@ -719,8 +719,7 @@ fn the_recorder_keeps_a_bounded_number_of_signatures() {
 }
 
 /// The profiles schema and the contract agree on every listed case; the schema is deliberately
-/// narrower on non-text curve ids and loops past the outer one (and describes the app's
-/// `whole_boundaries` selection only by its `type`).
+/// narrower on non-text curve ids and loops past the outer one.
 #[test]
 fn the_profiles_schema_matches_the_contract() {
     let root = input_schema_for::<ExtrudeParams>();
@@ -747,6 +746,15 @@ fn the_profiles_schema_matches_the_contract() {
         json!({"offset_boundaries": []}),
         json!({"offset_boundaries": ["a", "a"]}),
         json!({"type": "offset_boundaries", "associations": ["a", "b"]}),
+        // The schema gave `type` as all a `whole_boundaries` selection needs, which the reader refuses.
+        json!({"type": "whole_boundaries"}),
+        json!({"type": "whole_boundaries", "profiles": []}),
+        json!({"type": "whole_boundaries", "profiles": "all"}),
+        json!({"type": "whole_boundaries", "profiles": [{"outer": ["a", "b"], "holes": []}]}),
+        json!({"type": "whole_boundaries", "profiles": [{"outer": ["a"], "holes": [["b"], ["c", "d"]]}]}),
+        json!({"type": "whole_boundaries", "profiles": [{"outer": ["a"]}]}),
+        json!({"type": "whole_boundaries", "profiles": [{"outer": [""], "holes": []}]}),
+        json!({"type": "whole_boundaries", "profiles": [{"outer": ["a"], "holes": []}], "links": ["a"]}),
         json!({"type": "drawn_material"}),
         json!({"type": "drawn_material", "loops": []}),
         json!({"type": "drawn_material", "offset_boundaries": ["a"]}),
