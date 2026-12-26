@@ -11246,6 +11246,91 @@ fn a_second_chamfer_left_no_face_wide_enough_says_it_cut_past() {
     assert_eq!(warning(&s), "Couldn't keep the edge here, so the chamfer cuts past it.");
 }
 
+/// What a round of radius `r` along a top edge takes, a unit of length, from a wall `h` high, lower
+/// than the round, whose far edge is square: keeping that edge, its ball touches the top `c` in,
+/// `c^2 = r^2 - (r - h)^2`, and passes through the edge, so it takes `c r` less the integral of
+/// `sqrt(r^2 - t^2)` from 0 to `c`; rolled past it, the whole height for `r - c` more.
+fn taken_by_a_round_taller_than_its_wall(r: f64, h: f64, keeps: bool) -> f64 {
+    let c = (r * r - (r - h) * (r - h)).sqrt();
+    let kept = c * r - (c / 2.0 * (r - h) + r * r / 2.0 * (c / r).det_asin());
+    if keeps { kept } else { kept + (r - c) * h }
+}
+
+/// #39381: a round taller than the face beside it keeps that face's far edge on every copy and on
+/// every body, as the original does, and rolls past it on all of them where it is asked to. The
+/// copies rolled past it whatever was asked, and so did all bodies but one of a fillet over
+/// several. A 15 mm round of a 10 mm high box, mirrored and over three boxes; and a 5 mm round of
+/// a 1 mm step, patterned to 2 (one copy) and to 5, whose copies are tried in one blend.
+#[test]
+fn a_round_taller_than_its_face_keeps_the_far_edge_on_every_copy_and_body() {
+    for (overflow, keeps) in [("keep_edges", true), ("roll_past", false)] {
+        let round = 40.0 * taken_by_a_round_taller_than_its_wall(15.0, 10.0, keeps);
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 15, "overflow": overflow, "name": "Round"}));
+        assert!(rel(volume(&mut s), 12000.0 - round) < 1e-9, "{overflow}: {}", volume(&mut s));
+        run(&mut s, "solid.mirror", json!({"features": ["Round"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}}));
+        assert!(rel(volume(&mut s), 12000.0 - 2.0 * round) < 1e-9, "{overflow} mirrored: {}", volume(&mut s));
+        assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{overflow}: {:?}", s.model.results);
+
+        let mut s = Session::default();
+        for y in [0, 50, 100] {
+            run(&mut s, "solid.box", json!({"corner": [0, y, 0], "length": 40, "width": 30, "height": 10}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10], [20, 50, 10], [20, 100, 10]], "radius": 15, "overflow": overflow}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let volumes: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        assert_eq!(volumes.len(), 3);
+        assert!(volumes.iter().all(|v| rel(*v, 12000.0 - round) < 1e-9), "{overflow} over three bodies: {volumes:?}");
+
+        let round = 60.0 * taken_by_a_round_taller_than_its_wall(5.0, 1.0, keeps);
+        for count in [2i32, 5] {
+            let n = f64::from(count);
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 60, "width": 40 * count, "height": 19}));
+            run(&mut s, "solid.box", json!({"corner": [0, 10, 19], "length": 60, "width": 20, "height": 1, "operation": "join", "name": "Step"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[25, 30, 20]], "radius": 5, "overflow": overflow, "name": "Round"}));
+            run(&mut s, "solid.pattern.rectangular", json!({"features": ["Step", "Round"], "dir1": [0, 1, 0], "count1": count, "spacing1": 40}));
+            let want = n * (60.0 * 40.0 * 19.0 + 60.0 * 20.0 - round);
+            assert!(rel(volume(&mut s), want) < 1e-9, "{overflow}, {count} steps: {} against {want}", volume(&mut s));
+        }
+    }
+}
+
+/// #39381: teeth on a bar, each with a 15 mm round of its 10 mm high side. Rolling past the side's
+/// far edge is refused here, so the pattern failed though its original stands; its copies keep the
+/// edge now, as separate rounds of the teeth do.
+#[test]
+fn copies_of_a_round_that_builds_only_keeping_the_edge_build() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [40, -10, -10], "length": 10, "width": 250, "height": 30}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "join", "name": "Tooth"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 15, "name": "Round"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tooth", "Round"], "dir1": [0, 1, 0], "count1": 5, "spacing1": 50}));
+    let want = 75000.0 + 5.0 * (12000.0 - 40.0 * taken_by_a_round_taller_than_its_wall(15.0, 10.0, true));
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} against {want}", volume(&mut s));
+}
+
+/// #39381: `mirrored-round-keeps-its-edge-0.71.0.sc`, saved by SolidCraft 0.71.0: the 40 x 30 x 10
+/// box, its top front edge rounded 15 and the round mirrored to the back, where the copy rolled
+/// past the bottom edge. Opened, it is shown and kept as it was saved, and says that it came out
+/// differently; Undo takes the rebuild, whose copy keeps the edge.
+#[test]
+fn a_mirrored_round_that_rolled_past_its_edge_saved_by_0_71_0() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-round-keeps-its-edge-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let taken = |keeps| 40.0 * taken_by_a_round_taller_than_its_wall(15.0, 10.0, keeps);
+    let saved = 12000.0 - taken(true) - taken(false);
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), 12000.0 - 2.0 * taken(true)) < 1e-9, "rebuilt: {}", volume(&mut s));
+}
+
 /// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the
 /// top rounded 2 mm and with the sides 5 mm, then the end face's outline (the two sides, the
 /// rounds, the chamfers and the top: nine edges) rounded 2 mm, which failed. Every face along

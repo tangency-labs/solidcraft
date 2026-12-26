@@ -3264,6 +3264,59 @@ fn a_chamfer_over_two_bodies_that_cannot_keep_an_edge_cuts_past_and_says_so() {
     assert_eq!(bodies, past, "both bodies as `roll_past` cuts them");
 }
 
+/// #39381: a mirror's copy of a chamfer that cannot keep its edges cuts past them and says so, as
+/// the chamfer itself does: a 20 mm cube's two top edges along Y, 3 x 3 / 2 x 20 = 90 each. The
+/// copy was refused.
+#[test]
+fn a_copy_of_a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
+    let mut doc = Document::new("cube");
+    let cube = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(cube).unwrap().body_names = vec![crate::eval::KEEP_EDGES_FAIL_BODY.to_string()];
+    let kind = FeatureKind::Chamfer {
+        edges: vec![Position(Vec3::new(0.0, 10.0, 20.0))],
+        distance: "3".into(),
+        distance2: None,
+        angle: None,
+        flip: false,
+        body: None,
+        tangent_chain: false,
+        measure: crate::ChamferMeasure::NEW,
+        corner: crate::ChamferCorner::Mitre,
+        overflow: crate::FilletOverflow::KeepEdges,
+    };
+    let chamfer = doc.add_feature(kind, None).unwrap();
+    let kind = FeatureKind::Mirror {
+        features: vec![FeatureId(chamfer)],
+        plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "10 mm".into() },
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    let mirror = doc.add_feature(kind, None).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    for id in [chamfer, mirror] {
+        let warning = m.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST), "{id}: {warning}");
+    }
+    let v = measure(&m.state().bodies[0].body).unwrap().volume;
+    assert!(rel(v, 8000.0 - 2.0 * 90.0) < 1e-9, "{v}");
+}
+
 #[test]
 fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
@@ -10952,6 +11005,34 @@ fn a_flat_round_face_gives_its_circles_centre() {
     for name in ["Rod", "Drilled", "Hole", "Block", "Block hole", "Split", "Split side", "Drawn"] {
         assert_eq!(error(name), None, "{name}");
     }
+}
+
+/// #39381: a mirror's copy of a knife-edge chamfer saved before is by the ball too, as its
+/// original is ([`a_knife_chamfer_saved_before_rebuilds_by_the_ball`] derives the volume); it
+/// measured along the faces, 9581.49 against 9027.68. The part and its chamfer 5, mirrored whole.
+#[test]
+fn a_copy_of_a_knife_chamfer_saved_before_is_by_the_ball() {
+    const R: f64 = 21.0;
+    const TIP: f64 = 62.0 + 1.0 / 6.0;
+    const D: f64 = 5.0;
+    let b = ((R - D) / (R + D)).det_acos();
+    let triangle = 0.5 * (4.0 * R * D).sqrt() * (2.0 * R * D / (R + D));
+    let want = 10.0 * (TIP * R - std::f64::consts::PI * R * R / 4.0 - triangle + 0.5 * R * R * (b - b.det_sin()));
+    let mut doc = knife_chamfer_doc(D, crate::ChamferMeasure::AsBefore);
+    let kind = FeatureKind::Mirror {
+        features: doc.features.iter().map(|f| FeatureId(f.id)).collect(),
+        plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "-10 mm".into() },
+        bodies: Vec::new(),
+        combine: false,
+        placements: Vec::new(),
+    };
+    doc.add_feature(kind, None).unwrap();
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let volumes: Vec<f64> = m.state().bodies.iter().map(|b| measure(&b.body).unwrap().volume).collect();
+    assert_eq!(volumes.len(), 2);
+    assert!(volumes.iter().all(|v| rel(*v, want) < 1e-8), "{volumes:?}, not {want}");
 }
 
 /// A spreadsheet's "CSV (Macintosh)" ends each line in a carriage return alone: the whole file

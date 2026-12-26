@@ -325,6 +325,17 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::Over
     })
 }
 
+/// The overflow this thread's fillets take now ([`fillet_overflow_scope`]): what a caller that
+/// blends on other threads holds there too, since each thread has its own.
+#[must_use]
+pub fn fillet_overflow() -> FilletOverflow {
+    match solidcraft_smlib::overflow() {
+        solidcraft_smlib::Overflow::KeepEdges => FilletOverflow::KeepEdges,
+        solidcraft_smlib::Overflow::RollPast => FilletOverflow::RollPast,
+        solidcraft_smlib::Overflow::RideEdges => FilletOverflow::RideEdges,
+    }
+}
+
 pub use solidcraft_kernel_api::ChamferCorner;
 
 /// Every equal chamfer this thread makes closes a corner where every edge meeting it is

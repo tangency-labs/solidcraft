@@ -1,0 +1,1 @@
+blend: a copy of a fillet or chamfer in a pattern or mirror, and each body of a fillet over several bodies, keeps the far edge of a face it is bigger than as the original does, and a copy of a chamfer saved without `measure` has the size of its original (#39381)

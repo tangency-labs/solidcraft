@@ -18770,6 +18770,31 @@ fn only_a_new_pattern_blends_its_copies_together_and_both_build_one_body() {
     assert_eq!(new_shape, old_shape);
 }
 
+/// #39381: a round that keeps the far edges of the faces beside it, which a new fillet does, still
+/// has its copies blended together where none is bigger than such a face, and gives the body
+/// rolling past gives, since there is no edge to keep.
+#[test]
+fn copies_of_a_round_keeping_edges_it_does_not_reach_are_still_blended_together() {
+    let run = |overflow| {
+        let mut doc = plate_of_rounded_holes(5);
+        let round = doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Fillet { .. })).unwrap().id;
+        if let FeatureKind::Fillet { overflow: o, .. } = &mut doc.feature_mut(round).unwrap().kind {
+            *o = overflow;
+        }
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+        let b = &m.state().bodies[0];
+        ((b.body.face_count(), b.body.volume_at(0.0).unwrap()), super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get))
+    };
+    let ((faces, volume), together) = run(crate::FilletOverflow::KeepEdges);
+    let ((past_faces, past_volume), past_together) = run(crate::FilletOverflow::RollPast);
+    assert_eq!((together, past_together), (3, 3));
+    assert_eq!(faces, past_faces);
+    assert!((volume - past_volume).abs() <= 1e-9 * past_volume, "{volume} against {past_volume}");
+}
+
 /// The full scan [`super::parallel_tapped_wall`] used before #28618, and how many cylinder faces
 /// it reached. These fixtures have square rims, so each rim's centre gives the axial coordinate
 /// every vertex on it had. Retain the old requirement for mesh triangles.

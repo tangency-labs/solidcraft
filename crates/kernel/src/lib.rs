@@ -431,6 +431,20 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
         FilletOverflowScope
     }
 }
+
+/// The overflow this thread's fillets take now ([`fillet_overflow_scope`]). Each thread has its
+/// own, so a caller that blends on other threads ([`map_on_threads`]) holds this one there.
+#[must_use]
+pub fn fillet_overflow() -> FilletOverflow {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::fillet_overflow()
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        FilletOverflow::RollPast
+    }
+}
 /// What [`kept_rounds_scope`] holds: the rounds it named, until it is dropped.
 #[cfg(feature = "solidcore")]
 pub type KeptRoundsScope = solidcraft_kernel_solidcore::KeptRounds;

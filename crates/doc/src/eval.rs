@@ -21067,6 +21067,50 @@ fn blend_body(
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
 }
 
+/// What the blends of a Fillet or Chamfer do at the far edge of a face they are bigger than
+/// (#30466, #36390): keep it or go past it, as the feature says, for a fillet only where its round
+/// is constant and of the radius asked (a radius reduced or tapered to fit rolls past). `None` for
+/// every other feature.
+fn blend_overflow(kind: &FeatureKind) -> Option<kernel::FilletOverflow> {
+    match kind {
+        FeatureKind::Fillet { overflow, fit, style, .. } => {
+            Some(if fit.is_exact() && style.is_constant() { overflow.kernel() } else { kernel::FilletOverflow::RollPast })
+        }
+        FeatureKind::Chamfer { overflow, .. } => Some(overflow.kernel()),
+        _ => None,
+    }
+}
+
+/// One copy of the Fillet or Chamfer `src`, made by `blend`, doing at the far edge of a face it is
+/// bigger than what `src` does (#39381): the feature's own choice has ended by the time a pattern
+/// or a mirror makes its copies. As the feature does, a copy that fails keeping the edge where
+/// going past it builds goes past it, and says so.
+fn blend_copy(src: &Feature, warning: &mut Option<String>, blend: impl Fn(&Feature) -> Result<Traced>) -> Result<Traced> {
+    let overflow = blend_overflow(&src.kind);
+    let scope = overflow.map(kernel::fillet_overflow_scope);
+    let made = blend(src);
+    // Where a fillet's blend kept no edge, going past it is the blend that just failed.
+    let again = overflow == Some(kernel::FilletOverflow::KeepEdges)
+        && (matches!(src.kind, FeatureKind::Chamfer { .. }) || scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges));
+    if made.is_ok() || !again {
+        return made;
+    }
+    let mut past = src.clone();
+    let note = match &mut past.kind {
+        FeatureKind::Chamfer { overflow, .. } => {
+            *overflow = crate::FilletOverflow::RollPast;
+            KEEP_EDGES_CHAMFER_CUT_PAST
+        }
+        _ => KEEP_EDGES_ROLLED_PAST,
+    };
+    let _past = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
+    let made = blend(&past)?;
+    if !warning.as_deref().is_some_and(|w| w.contains(note)) {
+        append_warning(warning, note.to_string());
+    }
+    Ok(made)
+}
+
 /// The blended body of [`blend_body`], with the stage its last blend started from (the input,
 /// or the body after the edges before the last for a blend made one edge at a time), the radii a
 /// fitted fillet used and the edges it tapered. Every type, fit, corner and setback of `f` is
@@ -21089,6 +21133,12 @@ fn blend_raw(
     // And what it does at the far edge of a face it is bigger than (#36390), for the same reason.
     let overflow_scope = match &f.kind {
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
+        _ => None,
+    };
+    // And how it measures its sizes on a knife edge, for the same reason (#39381). (A Fillet's
+    // overflow is held by its callers: its feature may build it again rolling past or riding.)
+    let _knife_scope = match &f.kind {
+        FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
         _ => None,
     };
     #[cfg(test)]
@@ -33432,6 +33482,18 @@ fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<
     after.blends_kept_apart_from(before, copies)
 }
 
+/// Whether the `others` copies of a blend that made `all` from `one` each took as much volume (of
+/// a sheet, which has none, as much area) as the first copy, which made `one` from `before`.
+/// Copies that differ go one by one; `false` too where a body cannot be measured.
+fn copies_take_as_much(before: &kernel::Body, one: &kernel::Body, all: &kernel::Body, others: usize) -> bool {
+    /// The relative accuracy the kernel measures to.
+    const MEASURED_TO: f64 = 1e-8;
+    let sheet = before.is_surface();
+    let size = |body: &kernel::Body| kernel::measure_mass(body).ok().map(|m| if sheet { m.area } else { m.volume });
+    let (Some(v0), Some(v1), Some(v)) = (size(before), size(one), size(all)) else { return false };
+    ((v1 - v) - (v0 - v1) * others as f64).abs() <= MEASURED_TO * v0.abs()
+}
+
 /// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
 /// one blend of each copy after the other would make them. Each blend rebuilds the whole body and
 /// checks the whole result for openings, so one per copy grows with the copies: 96 copies of a
@@ -33446,17 +33508,22 @@ fn blends_kept_apart(before: &kernel::Body, after: &kernel::Body, copies: &[Vec<
 /// - the other copies' edges are picked on that result, and must fall in separate groups of
 ///   [`kernel::blend_edge_groups`]: no edge of one copy shares a face or a vertex with an edge of
 ///   another, directly or through other picked edges;
-/// - the result must have the first copy's added faces once more for each other copy.
+/// - the result must have the first copy's added faces once more for each other copy;
+/// - where the blend keeps the far edge of a face it is bigger than (`keeps`, #39381), the kernel
+///   does so only for an edge blended alone, so copies of one edge must each take as much as the
+///   first copy took ([`copies_take_as_much`]): together, one bigger than its face goes past it.
 ///
 /// `Ok(false)` (nothing changed) whenever one of these does not hold or the blend of the other
 /// copies fails: the caller then blends one copy after the other, as it always did. An error of
-/// the first copy's blend is the error one copy at a time gives too.
+/// the first copy's blend is the error one copy at a time gives too; not where it keeps edges,
+/// as that copy may then go past them ([`blend_copy`]).
 fn fillet_copies_together(
     st: &mut ModelState,
     picks: &PickFrames,
     found: &[Vec3],
     mats: &[PatternPlacement],
     preferred_body: Option<&str>,
+    keeps: bool,
     copied: Option<&CopiedEdges>,
     blend: impl Fn(&ModelBody, &[Vec3]) -> Result<Option<Traced>>,
 ) -> Result<bool> {
@@ -33512,7 +33579,11 @@ fn fillet_copies_together(
     // each copy's blend stayed apart from the others' ([`blends_kept_apart`], #6478).
     let apart = copies_apart(&before.body, &copies.concat(), found.len());
     // The first copy on its own: the faces one copy adds.
-    let Some(made) = blend(&before, first)? else { return Ok(false) };
+    let made = match blend(&before, first) {
+        Err(_) if keeps => return Ok(false),
+        made => made?,
+    };
+    let Some(made) = made else { return Ok(false) };
     let one = before.remade(made);
     // The other copies together, on that result: `None` where a check below does not hold.
     let all = || -> Option<ModelBody> {
@@ -33521,6 +33592,9 @@ fn fillet_copies_together(
         let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
         let apart = apart && copies_apart(&one.body, &pts, found.len());
         let together = blend(&one, &pts).ok()??;
+        if keeps && found.len() == 1 && !copies_take_as_much(&before.body, &one.body, &together.body, rest.len()) {
+            return None;
+        }
         let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
         (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
             .then(|| one.remade(together))
@@ -35059,13 +35133,17 @@ fn replay_planned(
             // a joint blend would change, so every saved pick of them finds the same face.
             let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
             let _names = crate::lineage::CopiedBlendNames::on(copies_together);
+            // The copies do at the far edge of a face what the original did.
+            let overflow = blend_overflow(&src.kind);
+            let keeps = overflow == Some(kernel::FilletOverflow::KeepEdges);
+            let _overflow_scope = overflow.map(kernel::fillet_overflow_scope);
             let together = copies_together
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
                     (FeatureKind::Fillet { turn, .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), keeps, copied.as_ref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })
@@ -35074,7 +35152,7 @@ fn replay_planned(
                     (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), keeps, copied.as_ref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })
@@ -35084,7 +35162,7 @@ fn replay_planned(
                     // place (no radius law start, no corner setbacks), and it must keep the radius and
                     // taper nothing, as one copy alone does not either.
                     (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), keeps, copied.as_ref(), |mb, pts| {
                             let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
                             Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
                         })
@@ -35154,48 +35232,52 @@ fn replay_planned(
                         }
                         None => moved,
                     };
-                    let nb = match (&src.kind, st.fitted.get(&src.id)) {
-                        // A copy is congruent to the original: the radius it was reduced to first.
-                        (FeatureKind::Fillet { turn, .. }, Some(used)) => {
-                            let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
-                        }
-                        // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
-                        (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
-                            // Before its fillet has run (a pattern placed ahead of it): the radii
-                            // pair with the picks, so their count is checked as the fillet checks it.
-                            let all = each_r.as_deref().unwrap_or(&[]);
-                            if all.len() != edges.len() {
-                                return Err(DocError::Invalid(format!(
-                                    "`edge_radii` gives {} radii for {} picked edges: one per edge, in the order of `edges`",
-                                    all.len(),
-                                    edges.len()
-                                )));
+                    let nb = blend_copy(src, warning, |src| {
+                        Ok(match (&src.kind, st.fitted.get(&src.id)) {
+                            // A copy is congruent to the original: the radius it was reduced to first.
+                            (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                                let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
+                                mb.traced().then(
+                                    kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?,
+                                )
                             }
-                            let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
-                        }
-                        // Otherwise the copy is the same blend, with its type, fit, corners and
-                        // setbacks, at the copied edges (#16912): a curvature or spline fillet's
-                        // copy was a constant-radius round. Its notes are the original's.
-                        _ => {
-                            let copy = moved_blend(src, m);
-                            // The blended edges begin with the picks, in order, unless one is lost.
-                            let on_copy: Vec<(usize, Vec3)> = if found.len() >= edges.len() {
-                                idx.iter().filter(|i| **i < edges.len()).filter_map(|&i| Some((i, *moved_all.get(i)?))).collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let at_corners = with_setbacks_at(&copy, &setback_corners(&mb.body, src, &on_copy));
-                            let (nb, from, _, _) =
-                                blend_raw(vals, &at_corners, &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
-                            // A copy blends edges the pattern's own copies made: named after the
-                            // body so far.
-                            from.then(nb)
-                        }
-                    };
+                            // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
+                            (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
+                                // Before its fillet has run (a pattern placed ahead of it): the radii
+                                // pair with the picks, so their count is checked as the fillet checks it.
+                                let all = each_r.as_deref().unwrap_or(&[]);
+                                if all.len() != edges.len() {
+                                    return Err(DocError::Invalid(format!(
+                                        "`edge_radii` gives {} radii for {} picked edges: one per edge, in the order of `edges`",
+                                        all.len(),
+                                        edges.len()
+                                    )));
+                                }
+                                let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
+                                mb.traced().then(
+                                    kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?,
+                                )
+                            }
+                            // Otherwise the copy is the same blend, with its type, fit, corners and
+                            // setbacks, at the copied edges (#16912): a curvature or spline fillet's
+                            // copy was a constant-radius round. Its notes are the original's.
+                            _ => {
+                                let copy = moved_blend(src, m);
+                                // The blended edges begin with the picks, in order, unless one is lost.
+                                let on_copy: Vec<(usize, Vec3)> = if found.len() >= edges.len() {
+                                    idx.iter().filter(|i| **i < edges.len()).filter_map(|&i| Some((i, *moved_all.get(i)?))).collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let at_corners = with_setbacks_at(&copy, &setback_corners(&mb.body, src, &on_copy));
+                                let (nb, from, _, _) =
+                                    blend_raw(vals, &at_corners, &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
+                                // A copy blends edges the pattern's own copies made: named after the
+                                // body so far.
+                                from.then(nb)
+                            }
+                        })
+                    })?;
                     if let Some(slot) = st.bodies.get_mut(ti) {
                         *slot = mb.remade(nb);
                     }
@@ -38674,6 +38756,20 @@ thread_local! {
 #[cfg(test)]
 pub(crate) const KEEP_EDGES_FAIL_BODY: &str = "a chamfer cannot keep its edges here";
 
+/// What the blends a feature made on other threads did with its overflow: the kernel counts both
+/// for the thread that blends ([`kernel::FilletOverflowScope`]).
+#[derive(Clone, Copy, Default)]
+struct OverflowBeside {
+    kept_edges: bool,
+    left_a_ride: bool,
+}
+
+thread_local! {
+    /// [`OverflowBeside`] of the feature this thread evaluates, cleared as it starts.
+    static OVERFLOW_BESIDE: std::cell::Cell<OverflowBeside> =
+        const { std::cell::Cell::new(OverflowBeside { kept_edges: false, left_a_ride: false }) };
+}
+
 /// Whether a test forces a fillet keeping its edges to fail ([`KEEP_EDGES_FAIL`]).
 fn keep_edges_forced_to_fail() -> bool {
     #[cfg(test)]
@@ -38741,15 +38837,8 @@ fn eval_feature(
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
-    let overflow_scope = match &f.kind {
-        FeatureKind::Fillet { overflow, fit, style, .. } => Some(kernel::fillet_overflow_scope(if fit.is_exact() && style.is_constant() {
-            overflow.kernel()
-        } else {
-            kernel::FilletOverflow::RollPast
-        })),
-        FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
-        _ => None,
-    };
+    let overflow_scope = blend_overflow(&f.kind).map(kernel::fillet_overflow_scope);
+    OVERFLOW_BESIDE.with(|o| o.set(OverflowBeside::default()));
     // How a Chamfer measures its sizes: exactly, or as chamfers saved before were built (a knife
     // edge by the ball, [`crate::ChamferMeasure`]); every other feature's chamfers exactly.
     let _knife_scope = match &f.kind {
@@ -38782,8 +38871,10 @@ fn eval_feature(
     // rolling past are the ones that just failed, step for step, and fail the same way.
     // A Chamfer is always built again: the kernel counts what this thread kept, and a chamfer over
     // several bodies blends them on others.
-    let kept =
-        forced || matches!(f.kind, FeatureKind::Chamfer { .. }) || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
+    let kept = forced
+        || matches!(f.kind, FeatureKind::Chamfer { .. })
+        || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges)
+        || OVERFLOW_BESIDE.with(std::cell::Cell::get).kept_edges;
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
     if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
         let mut again = |f: &Feature, overflow: kernel::FilletOverflow| {
@@ -38822,7 +38913,9 @@ fn eval_feature(
             *warning = rolled_warning;
             append_warning(warning, note.to_string());
             result = Ok(());
-        } else if overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::left_a_ride) {
+        } else if overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::left_a_ride)
+            || OVERFLOW_BESIDE.with(std::cell::Cell::get).left_a_ride
+        {
             // Refused both ways, and a round's contact line left its face partway across a sharp
             // edge: it rolls on that edge there (#16948). Asked last, so a fillet that builds
             // without keeps its result; one that fails here too keeps its refusal.
@@ -41076,10 +41169,26 @@ fn eval_feature_kind(
                 Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
-                kernel::map_on_threads(&active_groups, 16, run_group)
-                    .into_iter()
-                    .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into()))))
-                    .collect()
+                use std::sync::atomic::{AtomicBool, Ordering};
+                // Every body's blend takes the overflow held here, whichever thread makes it, and
+                // what each did with it is told to this one (#39381).
+                let overflow = kernel::fillet_overflow();
+                let (kept, left) = (AtomicBool::new(false), AtomicBool::new(false));
+                let made = kernel::map_on_threads(&active_groups, 16, |group| {
+                    let scope = kernel::fillet_overflow_scope(overflow);
+                    let made = run_group(group);
+                    kept.fetch_or(scope.kept_edges(), Ordering::Relaxed);
+                    left.fetch_or(scope.left_a_ride(), Ordering::Relaxed);
+                    made
+                });
+                OVERFLOW_BESIDE.with(|o| {
+                    let before = o.get();
+                    o.set(OverflowBeside {
+                        kept_edges: before.kept_edges || kept.load(Ordering::Relaxed),
+                        left_a_ride: before.left_a_ride || left.load(Ordering::Relaxed),
+                    });
+                });
+                made.into_iter().map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into())))).collect()
             } else {
                 active_groups.iter().map(run_group).collect()
             };
